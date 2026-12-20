@@ -56,6 +56,10 @@ impl JsRuntime {
             NativeFunction::StyleSheetDeleteRule => {
                 self.style_sheet_delete_rule(dom, receiver, arguments)
             }
+            NativeFunction::StyleSheetReplaceSync => {
+                self.style_sheet_replace_sync(dom, receiver, arguments)
+            }
+            NativeFunction::StyleSheetReplace => self.style_sheet_replace(dom, receiver, arguments),
             NativeFunction::CssRuleListItem => self.css_rule_list_item(dom, receiver, arguments),
             NativeFunction::StyleSheetListItem => {
                 self.style_sheet_list_item(dom, receiver, arguments)
@@ -586,7 +590,9 @@ impl JsRuntime {
         object: ObjectId,
     ) -> Result<NodeId, JsError> {
         match self.realm.host(object) {
-            Some(ObjectHost::CssStyleSheet(node)) => Ok(node),
+            Some(ObjectHost::CssStyleSheet(node) | ObjectHost::ConstructedCssStyleSheet(node)) => {
+                Ok(node)
+            }
             _ => Err(JsError::type_error(
                 "incompatible CSSStyleSheet method receiver",
             )),
@@ -685,6 +691,105 @@ impl JsRuntime {
             reason = "CSSOM rule indices stay far below any precision boundary"
         )]
         Ok(JsValue::Number(index as f64))
+    }
+
+    /// `new CSSStyleSheet()` (CSSOM §6.4.2): a sheet with no owner node whose
+    /// rules live in a detached `<style>` backing node.
+    pub(in crate::runtime) fn construct_style_sheet(
+        &mut self,
+        dom: &mut Dom,
+        constructor: ObjectId,
+    ) -> Result<JsValue, JsError> {
+        let prototype = self.constructor_prototype(constructor)?;
+        if self.dom_nodes_created >= self.limits.max_dom_nodes_created {
+            return Err(JsError::resource("DOM node creation limit exceeded"));
+        }
+        self.ensure_heap_capacity(1)?;
+        self.dom_nodes_created = self.dom_nodes_created.saturating_add(1);
+        let node = dom.create_element("style");
+        if let Some(document) = self.realm_document_node() {
+            dom.set_node_document(node, document);
+        }
+        let object = self.realm.create_object(Some(prototype));
+        if let Some(host) = self.realm.host_mut(object) {
+            *host = ObjectHost::ConstructedCssStyleSheet(node);
+        }
+        Ok(JsValue::Object(object))
+    }
+
+    /// Parse a replacement rule list for `replaceSync`/`replace` (CSSOM
+    /// §6.4.2-§6.4.3): every top-level item must be one complete rule, and
+    /// `@import` rules are rejected by the constructed-sheet replacement path.
+    fn parse_replacement_rules(&mut self, source: &str) -> Result<Vec<String>, JsError> {
+        let mut rules = Vec::new();
+        for rule in split_rule_list(source) {
+            if !is_complete_rule(&rule) {
+                return Err(self.dom_exception(
+                    DomExceptionName::Syntax,
+                    "Failed to execute 'replaceSync' on 'CSSStyleSheet': the rule text is not a complete rule",
+                ));
+            }
+            if rule
+                .trim_start()
+                .to_ascii_lowercase()
+                .starts_with("@import")
+            {
+                return Err(self.dom_exception(
+                    DomExceptionName::NotAllowed,
+                    "Failed to execute 'replaceSync' on 'CSSStyleSheet': @import rules are not allowed in replaceSync",
+                ));
+            }
+            rules.push(rule);
+        }
+        Ok(rules)
+    }
+
+    fn style_sheet_replace_sync(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let node = self.require_style_sheet(receiver)?;
+        let source = required_argument(arguments, 0, "replaceSync")?
+            .to_js_string()
+            .to_lossy();
+        let rules = self.parse_replacement_rules(&source)?;
+        self.write_style_sheet_rules(dom, node, rules)?;
+        Ok(JsValue::Undefined)
+    }
+
+    fn style_sheet_replace(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let node = self.require_style_sheet(receiver)?;
+        let source = required_argument(arguments, 0, "replace")?
+            .to_js_string()
+            .to_lossy();
+        let (promise, value) = self.create_promise()?;
+        match self.parse_replacement_rules(&source) {
+            Ok(rules) => match self.write_style_sheet_rules(dom, node, rules) {
+                Ok(()) => self.resolve_promise(promise, &JsValue::Object(receiver)),
+                Err(error) => {
+                    let message = error.message().to_owned();
+                    let reason = self
+                        .construct_dom_exception(DomExceptionName::NotAllowed, &message)
+                        .unwrap_or(JsValue::String(message.into()));
+                    self.reject_promise(promise, &reason);
+                }
+            },
+            Err(error) => {
+                let message = error.message().to_owned();
+                let reason = self
+                    .construct_dom_exception(DomExceptionName::Syntax, &message)
+                    .unwrap_or(JsValue::String(message.into()));
+                self.reject_promise(promise, &reason);
+            }
+        }
+        Ok(value)
     }
 
     /// `CSSStyleSheet.prototype.deleteRule(index)` (CSSOM §6.4.3).

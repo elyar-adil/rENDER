@@ -1444,6 +1444,8 @@
     IDBRequest: IDBRequest,
     IDBOpenDBRequest: IDBOpenDBRequest,
     IDBCursor: IDBCursor,
+    IDBCursorWithValue: IDBCursor,
+    IDBIndex: IDBIndex,
     IDBKeyRange: IDBKeyRange
   };
   for (var name in interfaces) {

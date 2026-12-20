@@ -2804,13 +2804,29 @@ fn decode_data_url(url: &Url, body_limit: usize) -> Result<(ContentType, Vec<u8>
     let (media_type, is_base64) = data_media_type(metadata)?;
     let body = if is_base64 {
         let encoded_body = percent_decode_data(encoded_body)?;
-        // Data URLs copied out of HTML often carry ASCII whitespace in the
-        // base64 payload (line wrapping, a stray space before `==`). Browsers
-        // strip it before decoding; keeping it made valid images fail.
-        let compact: Vec<u8> = encoded_body
+        // Data URLs copied out of HTML follow the URL Standard's forgiving
+        // base64 decoder: ASCII whitespace is ignored, missing trailing `=`
+        // padding is accepted, and redundant padding is stripped before the
+        // strict alphabet check.
+        let mut compact: Vec<u8> = encoded_body
             .into_iter()
             .filter(|byte| !matches!(*byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
             .collect();
+        if compact.len().is_multiple_of(4) {
+            for _ in 0..2 {
+                if compact.last() == Some(&b'=') {
+                    compact.pop();
+                }
+            }
+        }
+        if compact.len() % 4 == 1 {
+            return Err(FetchError::InvalidUrl(
+                "invalid base64 data URL: invalid length".to_owned(),
+            ));
+        }
+        while !compact.len().is_multiple_of(4) {
+            compact.push(b'=');
+        }
         base64::engine::general_purpose::STANDARD
             .decode(compact)
             .map_err(|error| FetchError::InvalidUrl(format!("invalid base64 data URL: {error}")))?
@@ -3366,6 +3382,12 @@ mod tests {
             .fetch(&FetchRequest::get(whitespace), &CancelToken::default())
             .expect("base64 with ASCII whitespace decodes");
         assert_eq!(response.body, [0, 1, 2, 3]);
+
+        let unpadded = Url::parse("data:text/plain;base64,aGVsbG8").unwrap();
+        let response = transport
+            .fetch(&FetchRequest::get(unpadded), &CancelToken::default())
+            .expect("unpadded base64 data URL decodes");
+        assert_eq!(response.body, b"hello");
     }
 
     #[test]

@@ -15,6 +15,7 @@ use crate::module::{
     ModuleInfo,
 };
 use crate::utf16::JsString;
+use crate::value::PropertyNameKey;
 use crate::value::number_to_string;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -159,7 +160,10 @@ pub(super) struct CatchClause {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PropertyKey {
-    Static(String),
+    /// A literal key, in property-key text form and shared across every
+    /// evaluation of the enclosing literal: parsing allocates at most one
+    /// reference-counted name, so each object/class definition only clones it.
+    Static(PropertyNameKey),
     Computed(Expr),
     /// `#name`: a private class element.
     Private(String),
@@ -430,6 +434,43 @@ impl SourceSpan {
     /// The spanned text, or nothing when the offsets do not describe a slice.
     pub(super) fn as_str(&self) -> &str {
         self.text.get(self.start..self.end).unwrap_or("")
+    }
+}
+
+/// Builds a member reference for `object[property]`. A literal property key is
+/// constant and has no side effects, so fold it into a plain `Member` with the
+/// property-key text computed once here: every evaluation then reads the key
+/// directly instead of evaluating a literal, converting it through
+/// `ToPropertyKey` and allocating a key string (bracket notation is ubiquitous
+/// in generated and obfuscated bundles).
+fn computed_member(object: Expr, property: Expr, offset: usize) -> Expr {
+    if let Some(key) = static_property_key(&property) {
+        return Expr::Member {
+            object: Box::new(object),
+            property: key,
+            offset,
+        };
+    }
+    Expr::ComputedMember {
+        object: Box::new(object),
+        property: Box::new(property),
+        offset,
+    }
+}
+
+/// The property-key text of a literal expression, if it is one. Uses the same
+/// `JsString::to_key` form the runtime uses for computed keys, so lone
+/// surrogates and escaped characters cannot collide with ordinary text.
+fn static_property_key(expression: &Expr) -> Option<String> {
+    let Expr::Literal(value) = expression else {
+        return None;
+    };
+    match value {
+        JsValue::String(text) => Some(text.to_key()),
+        JsValue::Number(_) | JsValue::Boolean(_) | JsValue::Null | JsValue::BigInt(_) => {
+            Some(value.to_js_string().to_key())
+        }
+        _ => None,
     }
 }
 
@@ -768,7 +809,7 @@ fn class_modifier_follows(next: Option<&Token>) -> bool {
 /// no static name; the runtime names it from the evaluated key.
 fn static_key_name(key: &PropertyKey) -> Option<String> {
     match key {
-        PropertyKey::Static(name) => Some(name.clone()),
+        PropertyKey::Static(name) => Some(name.as_str().to_owned()),
         _ => None,
     }
 }
@@ -825,7 +866,7 @@ fn validate_class_elements(elements: &[ClassElement]) -> Result<(), JsError> {
             (_, false) => {
                 if matches!(
                     &element.key,
-                    PropertyKey::Static(name) if name == "constructor"
+                    PropertyKey::Static(name) if name.as_str() == "constructor"
                 ) && matches!(
                     element.kind,
                     ClassElementKind::Field | ClassElementKind::Get | ClassElementKind::Set
@@ -837,14 +878,15 @@ fn validate_class_elements(elements: &[ClassElement]) -> Result<(), JsError> {
                 }
             }
             (_, true) => {
-                if matches!(&element.key, PropertyKey::Static(name) if name == "prototype") {
+                if matches!(&element.key, PropertyKey::Static(name) if name.as_str() == "prototype")
+                {
                     return Err(JsError::syntax(
                         "static class element may not be named prototype",
                         element.offset,
                     ));
                 }
                 if element.kind == ClassElementKind::Field
-                    && matches!(&element.key, PropertyKey::Static(name) if name == "constructor")
+                    && matches!(&element.key, PropertyKey::Static(name) if name.as_str() == "constructor")
                 {
                     return Err(JsError::syntax(
                         "static class field may not be named constructor",
@@ -2298,10 +2340,11 @@ impl Parser {
                     self.binding_pattern()?
                 } else if let PropertyKey::Static(property) = &key
                     && shorthand_candidate
-                    && is_identifier_name(property)
+                    && is_identifier_name(property.as_str())
                 {
-                    self.check_contextual_binding(property)?;
-                    BindingPattern::Identifier(property.clone())
+                    let property = property.as_str().to_owned();
+                    self.check_contextual_binding(&property)?;
+                    BindingPattern::Identifier(property)
                 } else {
                     return Err(self.error("object binding shorthand requires an identifier"));
                 };
@@ -3855,11 +3898,7 @@ impl Parser {
                         &TokenKind::RightBracket,
                         "expected ']' after computed property",
                     )?;
-                    target = Expr::ComputedMember {
-                        offset: self.previous_offset(),
-                        object: Box::new(target),
-                        property: Box::new(property),
-                    };
+                    target = computed_member(target, property, self.previous_offset());
                 } else {
                     break;
                 }
@@ -3936,11 +3975,7 @@ impl Parser {
                         &TokenKind::RightBracket,
                         "expected ']' after computed property",
                     )?;
-                    expression = Expr::ComputedMember {
-                        offset: self.previous_offset(),
-                        object: Box::new(expression),
-                        property: Box::new(property),
-                    };
+                    expression = computed_member(expression, property, self.previous_offset());
                 } else if let TokenKind::PrivateName(name) = self.current().kind.clone() {
                     self.private_reference(&name, self.current().offset)?;
                     self.advance();
@@ -3981,11 +4016,7 @@ impl Parser {
                     &TokenKind::RightBracket,
                     "expected ']' after computed property",
                 )?;
-                expression = Expr::ComputedMember {
-                    offset: self.previous_offset(),
-                    object: Box::new(expression),
-                    property: Box::new(property),
-                };
+                expression = computed_member(expression, property, self.previous_offset());
             } else if self.at(&TokenKind::LeftParen) {
                 // The end of the callee marks the call site (see the
                 // optional-call branch above).
@@ -4319,6 +4350,9 @@ impl Parser {
                 &TokenKind::RightBracket,
                 "expected ']' after computed super property",
             )?;
+            if let Some(property) = static_property_key(&property) {
+                return Ok(Expr::SuperMember { property, offset });
+            }
             return Ok(Expr::SuperComputedMember {
                 property: Box::new(property),
                 offset,
@@ -4443,7 +4477,7 @@ impl Parser {
                 let body = self.static_block_body()?;
                 self.require(&TokenKind::RightBrace, "expected '}' after static block")?;
                 return Ok(ClassElement {
-                    key: PropertyKey::Static("static".to_owned()),
+                    key: PropertyKey::Static(PropertyNameKey::from("static")),
                     kind: ClassElementKind::StaticBlock,
                     is_static: true,
                     is_async: false,
@@ -4498,7 +4532,7 @@ impl Parser {
                 && kind == ClassElementKind::Method
                 && !is_async
                 && !is_generator
-                && matches!(&key, PropertyKey::Static(name) if name == "constructor");
+                && matches!(&key, PropertyKey::Static(name) if name.as_str() == "constructor");
             let (parameters, body, _) =
                 self.method_tail(FunctionKind::new(is_async, is_generator), is_constructor)?;
             // A getter takes no parameters; a setter takes exactly one, which may
@@ -4518,7 +4552,7 @@ impl Parser {
             let kind = if matches!(kind, ClassElementKind::Get | ClassElementKind::Set) {
                 kind
             } else if !is_static
-                && matches!(&key, PropertyKey::Static(name) if name == "constructor")
+                && matches!(&key, PropertyKey::Static(name) if name.as_str() == "constructor")
             {
                 ClassElementKind::Constructor
             } else {
@@ -5101,10 +5135,10 @@ impl Parser {
         match key {
             PropertyKey::Static(name) if shorthand_allowed => {
                 // The shorthand is an IdentifierReference (ECMA-262 13.2.5.1).
-                let restricted = (self.in_generator && name == "yield")
-                    || (self.in_async && name == "await")
-                    || (self.static_block_await && name == "await")
-                    || (self.static_block && name == "arguments");
+                let restricted = (self.in_generator && name.as_str() == "yield")
+                    || (self.in_async && name.as_str() == "await")
+                    || (self.static_block_await && name.as_str() == "await")
+                    || (self.static_block && name.as_str() == "arguments");
                 if restricted {
                     return Err(self.error("name is not a valid identifier reference here"));
                 }
@@ -5118,7 +5152,7 @@ impl Parser {
                         key: PropertyKey::Static(name.clone()),
                         value: Expr::Assignment {
                             offset: self.previous_offset(),
-                            target: Box::new(Expr::Identifier(name)),
+                            target: Box::new(Expr::Identifier(name.as_str().to_owned())),
                             value: Box::new(default),
                             parenthesized_target: false,
                         },
@@ -5129,7 +5163,7 @@ impl Parser {
                 }
                 Ok(ObjectProperty {
                     key: PropertyKey::Static(name.clone()),
-                    value: Expr::Identifier(name),
+                    value: Expr::Identifier(name.as_str().to_owned()),
                     accessor: None,
                     shorthand: true,
                     method: false,
@@ -5208,7 +5242,9 @@ impl Parser {
             )?;
             return Ok(PropertyKey::Computed(key));
         }
-        Ok(PropertyKey::Static(self.property_name()?))
+        Ok(PropertyKey::Static(PropertyNameKey::from(
+            self.property_name()?,
+        )))
     }
 
     /// The name after a `.`: an `IdentifierName`, so a string or numeric literal is

@@ -39,6 +39,7 @@ use crate::value::ErrorKind;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
 use crate::value::PropertyDescriptor;
+use crate::value::ResponseState;
 use crate::value::XhrResponse;
 use crate::value::XmlHttpRequestState;
 use render_dom::Dom;
@@ -234,7 +235,7 @@ impl JsRuntime {
             .get_property(self.realm.global_object(), "location")?;
         match location {
             JsValue::Object(object) => match self.realm.host(object) {
-                Some(ObjectHost::Location(url)) => Some(url),
+                Some(ObjectHost::Location(url)) => Some(url.as_ref().clone()),
                 _ => None,
             },
             _ => None,
@@ -553,12 +554,13 @@ impl JsRuntime {
         *self
             .realm
             .host_mut(response)
-            .expect("newly created Response has host storage") = ObjectHost::Response {
-            status,
-            status_text,
-            headers,
-            body,
-        };
+            .expect("newly created Response has host storage") =
+            ObjectHost::Response(Box::new(ResponseState {
+                status,
+                status_text,
+                headers,
+                body,
+            }));
         let headers_object = self.realm.create_ordinary_object();
         *self
             .realm
@@ -580,7 +582,7 @@ impl JsRuntime {
 
     fn response_text(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
         let body = match self.realm.host(receiver) {
-            Some(ObjectHost::Response { body, .. }) => String::from_utf8_lossy(&body).into_owned(),
+            Some(ObjectHost::Response(state)) => String::from_utf8_lossy(&state.body).into_owned(),
             _ => return Err(JsError::type_error("incompatible Response method receiver")),
         };
         // The body is already available, so the promise settles immediately;
@@ -594,7 +596,7 @@ impl JsRuntime {
     /// `ArrayBuffer`. No lossy string round-trip, so binary payloads survive.
     fn response_array_buffer(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
         let bytes = match self.realm.host(receiver) {
-            Some(ObjectHost::Response { body, .. }) => body.clone(),
+            Some(ObjectHost::Response(state)) => state.body.clone(),
             _ => return Err(JsError::type_error("incompatible Response method receiver")),
         };
         let buffer = self.array_buffer_from_bytes(bytes)?;
@@ -607,12 +609,12 @@ impl JsRuntime {
     /// status, headers and a copy of the body.
     fn response_clone(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
         let (status, status_text, headers, body) = match self.realm.host(receiver) {
-            Some(ObjectHost::Response {
-                status,
-                status_text,
-                headers,
-                body,
-            }) => (status, status_text.clone(), headers.clone(), body.clone()),
+            Some(ObjectHost::Response(state)) => (
+                state.status,
+                state.status_text.clone(),
+                state.headers.clone(),
+                state.body.clone(),
+            ),
             _ => return Err(JsError::type_error("incompatible Response method receiver")),
         };
         let Some(JsValue::Object(constructor)) = self.realm.global("Response") else {
@@ -627,7 +629,7 @@ impl JsRuntime {
 
     fn response_json(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
         let body = match self.realm.host(receiver) {
-            Some(ObjectHost::Response { body, .. }) => String::from_utf8_lossy(&body).into_owned(),
+            Some(ObjectHost::Response(state)) => String::from_utf8_lossy(&state.body).into_owned(),
             _ => return Err(JsError::type_error("incompatible Response method receiver")),
         };
         let (promise, value) = self.create_promise()?;
@@ -664,7 +666,7 @@ impl JsRuntime {
             _ => return Err(JsError::type_error("incompatible Headers method receiver")),
         };
         let headers = match self.realm.host(owner) {
-            Some(ObjectHost::Response { headers, .. }) => headers.clone(),
+            Some(ObjectHost::Response(state)) => state.headers.clone(),
             _ => return Ok(JsValue::Null),
         };
         Ok(
@@ -686,7 +688,7 @@ impl JsRuntime {
             .realm
             .host_mut(instance)
             .expect("newly created XMLHttpRequest has host storage") =
-            ObjectHost::XmlHttpRequest(XmlHttpRequestState::default());
+            ObjectHost::XmlHttpRequest(Box::default());
         for (name, value) in [
             ("readyState", JsValue::Number(0.0)),
             ("status", JsValue::Number(0.0)),
@@ -729,7 +731,7 @@ impl JsRuntime {
             })?;
         match self.realm.host_mut(receiver) {
             Some(ObjectHost::XmlHttpRequest(state)) => {
-                *state = XmlHttpRequestState {
+                **state = XmlHttpRequestState {
                     method: method.to_lossy().to_ascii_uppercase(),
                     url: resolved.to_string(),
                     headers: Vec::new(),
@@ -789,7 +791,7 @@ impl JsRuntime {
 
     fn xhr_send(&mut self, receiver: ObjectId, arguments: &[JsValue]) -> Result<JsValue, JsError> {
         let state = match self.realm.host(receiver) {
-            Some(ObjectHost::XmlHttpRequest(state)) => state.clone(),
+            Some(ObjectHost::XmlHttpRequest(state)) => state.as_ref().clone(),
             _ => {
                 return Err(JsError::type_error(
                     "incompatible XMLHttpRequest method receiver",
@@ -821,9 +823,17 @@ impl JsRuntime {
             FetchCredentials::SameOrigin
         };
         let mut headers = state.headers;
-        let body = match arguments.first() {
-            None | Some(JsValue::Undefined | JsValue::Null) => None,
-            Some(value) => Some(self.request_body(value, &mut headers)),
+        // XHR Standard §4.5.6 `send(body)`: for `GET` and `HEAD` the request
+        // body is ignored, even when the caller passes a string such as `""`.
+        // Real frameworks rely on this; rejecting the queued request would
+        // make every such API call fail at the transport invariant.
+        let body = if state.method == "GET" || state.method == "HEAD" {
+            None
+        } else {
+            match arguments.first() {
+                None | Some(JsValue::Undefined | JsValue::Null) => None,
+                Some(value) => Some(self.request_body(value, &mut headers)),
+            }
         };
         let id = self.next_fetch_id;
         self.next_fetch_id += 1;
@@ -1098,7 +1108,10 @@ impl JsRuntime {
         }
     }
 
-    fn constructor_prototype(&self, constructor: ObjectId) -> Result<ObjectId, JsError> {
+    pub(in crate::runtime) fn constructor_prototype(
+        &self,
+        constructor: ObjectId,
+    ) -> Result<ObjectId, JsError> {
         match self.realm.get_property(constructor, "prototype") {
             Some(JsValue::Object(prototype)) => Ok(prototype),
             _ => Err(JsError::type_error(
@@ -1199,6 +1212,29 @@ mod tests {
             observed,
             JsValue::String("duplicate-blocked|true|17|true|https://example.test/data".into())
         );
+    }
+
+    #[test]
+    fn xhr_send_ignores_a_body_for_get_and_head_requests() {
+        let mut parsed = parse_document("<!doctype html><p></p>");
+        let mut runtime = JsRuntime::new(&parsed.dom);
+        runtime
+            .execute(
+                &mut parsed.dom,
+                r#"
+                    var get = new XMLHttpRequest();
+                    get.open("GET", "https://example.test/get");
+                    get.send("");
+                    var head = new XMLHttpRequest();
+                    head.open("HEAD", "https://example.test/head");
+                    head.send("ignored");
+                "#,
+            )
+            .expect("XHR GET/HEAD send executes");
+        let requests = runtime.take_pending_fetch_requests();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].body.is_none(), "GET body must be ignored");
+        assert!(requests[1].body.is_none(), "HEAD body must be ignored");
     }
 
     #[test]

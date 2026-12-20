@@ -159,6 +159,9 @@ impl JsRuntime {
     /// a Number wrapper, and `Number.prototype` is itself a Number object whose
     /// value is +0, so both pass; any other receiver is a `TypeError`.
     fn this_number_value(&self, receiver: ObjectId) -> Result<f64, JsError> {
+        if let Some(JsValue::Number(value)) = &self.primitive_receiver {
+            return Ok(*value);
+        }
         match self.realm.host(receiver) {
             Some(ObjectHost::NumberPrimitive(value)) => Ok(value),
             _ => Err(JsError::type_error(
@@ -373,17 +376,29 @@ impl JsRuntime {
                     (crate::runtime::convert::number_to_radix_string(value, radix)).into(),
                 ))
             }
-            NativeFunction::BoolToString => match self.realm.host(receiver) {
-                Some(ObjectHost::BooleanPrimitive(value)) => Ok(JsValue::String(
-                    (if value { "true" } else { "false" }.to_owned()).into(),
-                )),
-                _ => Err(JsError::type_error("incompatible Boolean method receiver")),
-            },
+            NativeFunction::BoolToString => {
+                if let Some(JsValue::Boolean(value)) = self.primitive_receiver {
+                    return Ok(JsValue::String(
+                        (if value { "true" } else { "false" }.to_owned()).into(),
+                    ));
+                }
+                match self.realm.host(receiver) {
+                    Some(ObjectHost::BooleanPrimitive(value)) => Ok(JsValue::String(
+                        (if value { "true" } else { "false" }.to_owned()).into(),
+                    )),
+                    _ => Err(JsError::type_error("incompatible Boolean method receiver")),
+                }
+            }
             // ECMA-262 20.3.3.3: `valueOf` returns the Boolean itself.
-            NativeFunction::BoolValueOf => match self.realm.host(receiver) {
-                Some(ObjectHost::BooleanPrimitive(value)) => Ok(JsValue::Boolean(value)),
-                _ => Err(JsError::type_error("incompatible Boolean method receiver")),
-            },
+            NativeFunction::BoolValueOf => {
+                if let Some(JsValue::Boolean(value)) = self.primitive_receiver {
+                    return Ok(JsValue::Boolean(value));
+                }
+                match self.realm.host(receiver) {
+                    Some(ObjectHost::BooleanPrimitive(value)) => Ok(JsValue::Boolean(value)),
+                    _ => Err(JsError::type_error("incompatible Boolean method receiver")),
+                }
+            }
             NativeFunction::ObjectPrototypePropertyIsEnumerable => {
                 self.object_prototype_property_is_enumerable(dom, receiver, arguments)
             }

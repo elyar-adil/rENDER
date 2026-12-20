@@ -27,7 +27,6 @@ use crate::runtime::convert::required_argument;
 use crate::runtime::eval::Completion;
 use crate::runtime::types::CallFrame;
 use crate::runtime::types::ClassFrame;
-use crate::runtime::types::GlobalBinding;
 use crate::runtime::types::PromiseRecord;
 use crate::runtime::types::RegexRecord;
 use crate::runtime::types::UserFunction;
@@ -118,7 +117,7 @@ mod worker_tests;
 pub use types::{
     ConsoleLevel, ConsoleMessage, DocumentReadyState, ElementRect, FetchCredentials, FetchOutcome,
     FormSubmissionRequest, HistoryRequest, JsMicrotask, NavigationRequest, PendingFetch,
-    TimerEntry, TimerHandler, TimerKind, TimerRequest,
+    ScrollRequest, TimerEntry, TimerHandler, TimerKind, TimerRequest,
 };
 
 /// Whether a history change may point `new` at the document URL `current`.
@@ -166,6 +165,10 @@ pub struct JsRuntime {
     /// Finished call-chain vectors kept for reuse, so a call does not allocate
     /// a fresh `Vec` for the environment chain every time.
     environment_pool: Vec<Vec<Environment>>,
+    /// Finished call environments whose bindings maps were not captured by a
+    /// closure, kept so a call reuses the `Rc<RefCell<...>>` allocation and
+    /// hash-table capacity instead of building them again.
+    call_environment_pool: Vec<Environment>,
     /// Declared modules by key (the module's absolute URL), one map per realm,
     /// indexed by [`RealmId`]. A module belongs to the realm that declared it.
     modules: Vec<BTreeMap<String, module::ModuleRecord>>,
@@ -199,6 +202,11 @@ pub struct JsRuntime {
     /// came from (ECMA-262 7.1.18 `ToObject`). A builtin that applies `ToString` to
     /// its `this` reads the primitive, so the prototype's `toString` is not called.
     boxed_receiver: Option<(ObjectId, JsValue)>,
+    /// Inside a native builtin invoked on a primitive receiver this carries
+    /// that primitive, so the method helpers read it without first
+    /// materialising a wrapper object. Saved and restored per call, so a
+    /// callback that runs while it is set observes its own receiver instead.
+    primitive_receiver: Option<JsValue>,
     /// `new.target` of each active construction, `Undefined` for plain calls.
     new_target_stack: Vec<JsValue>,
     /// Set across the `construct` of a `super()` call; see `dispatch_new_target`.
@@ -239,7 +247,11 @@ pub struct JsRuntime {
     /// keyed by the DOM revision it was computed at (see `reflect.rs`).
     reflection_base_cache: Option<(DomRevision, Option<url::Url>)>,
     /// Global lexical declarations of each realm, indexed by [`RealmId`].
-    global_bindings: Vec<BTreeMap<String, GlobalBinding>>,
+    global_bindings: Vec<types::GlobalBindingMap>,
+    /// Shared binding-name keys for the call-path bindings every function
+    /// environment gets, so declaring them never allocates a String.
+    this_binding_key: types::BindingKey,
+    arguments_binding_key: types::BindingKey,
     timers: BTreeMap<u64, TimerEntry>,
     next_timer_id: u64,
     pending_timer_requests: Vec<TimerRequest>,
@@ -250,6 +262,7 @@ pub struct JsRuntime {
     ready_state: DocumentReadyState,
     pending_history_requests: Vec<HistoryRequest>,
     pending_navigations: Vec<NavigationRequest>,
+    pending_scroll_requests: Vec<ScrollRequest>,
     pending_form_submissions: Vec<FormSubmissionRequest>,
     /// Forms whose "firing submission events" flag is set (HTML §4.10.21.3):
     /// a `requestSubmit()` made while the form's `submit` event is being
@@ -482,6 +495,7 @@ impl JsRuntime {
             environment: Vec::new(),
             suspended_environments: Vec::new(),
             environment_pool: Vec::new(),
+            call_environment_pool: Vec::new(),
             modules: vec![BTreeMap::new()],
             module_loader: None,
             async_evaluation_count: 0,
@@ -497,6 +511,7 @@ impl JsRuntime {
             class_frames: Vec::new(),
             root_strict: false,
             boxed_receiver: None,
+            primitive_receiver: None,
             new_target_stack: Vec::new(),
             super_call_pending: false,
             arrays_joining: Vec::new(),
@@ -513,7 +528,9 @@ impl JsRuntime {
             event_flags: BTreeMap::new(),
             event_handlers: BTreeMap::new(),
             reflection_base_cache: None,
-            global_bindings: vec![BTreeMap::new()],
+            global_bindings: vec![types::GlobalBindingMap::default()],
+            this_binding_key: Rc::from("this"),
+            arguments_binding_key: Rc::from("arguments"),
             timers: BTreeMap::new(),
             next_timer_id: 1,
             pending_timer_requests: Vec::new(),
@@ -522,6 +539,7 @@ impl JsRuntime {
             ready_state: DocumentReadyState::Loading,
             pending_history_requests: Vec::new(),
             pending_navigations: Vec::new(),
+            pending_scroll_requests: Vec::new(),
             pending_form_submissions: Vec::new(),
             forms_firing_submission_events: Vec::new(),
             pending_fetch_requests: Vec::new(),
@@ -626,7 +644,8 @@ impl JsRuntime {
 
     /// Adds the per-realm tables for a realm that was just created.
     fn push_realm_state(&mut self, context: BrowsingContextRecord) {
-        self.global_bindings.push(BTreeMap::new());
+        self.global_bindings
+            .push(types::GlobalBindingMap::default());
         self.modules.push(BTreeMap::new());
         self.window_event_handlers.push(BTreeMap::new());
         self.contexts.push(context);
@@ -648,11 +667,11 @@ impl JsRuntime {
     }
 
     /// The global lexical declarations of the current realm.
-    fn global_bindings(&self) -> &BTreeMap<String, GlobalBinding> {
+    fn global_bindings(&self) -> &types::GlobalBindingMap {
         &self.global_bindings[self.realm.current_realm().0]
     }
 
-    fn global_bindings_mut(&mut self) -> &mut BTreeMap<String, GlobalBinding> {
+    fn global_bindings_mut(&mut self) -> &mut types::GlobalBindingMap {
         let realm = self.realm.current_realm().0;
         &mut self.global_bindings[realm]
     }
@@ -841,7 +860,7 @@ impl JsRuntime {
     fn document_location_url(&self) -> Option<Url> {
         match self.realm.global("location") {
             Some(JsValue::Object(object)) => match self.realm.host(object) {
-                Some(ObjectHost::Location(url)) => Some(url),
+                Some(ObjectHost::Location(url)) => Some(url.as_ref().clone()),
                 _ => None,
             },
             _ => None,
@@ -965,6 +984,13 @@ impl JsRuntime {
     /// `href` writes) since the last call. The embedding performs the load.
     pub fn take_pending_navigations(&mut self) -> Vec<NavigationRequest> {
         std::mem::take(&mut self.pending_navigations)
+    }
+
+    /// Drain scroll positions requested by script (`window.scrollTo`/
+    /// `scrollBy`/`scroll` and `element.scrollIntoView()`). Coordinates are
+    /// absolute document-space CSS pixels.
+    pub fn take_pending_scroll_requests(&mut self) -> Vec<ScrollRequest> {
+        std::mem::take(&mut self.pending_scroll_requests)
     }
 
     /// Drain form submissions requested by `form.submit()` or
@@ -1739,7 +1765,7 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let replace = function == NativeFunction::LocationReplace;
         let base = match self.realm.host(receiver) {
-            Some(ObjectHost::Location(url)) => url.clone(),
+            Some(ObjectHost::Location(url)) => url.as_ref().clone(),
             _ => return Err(JsError::type_error("incompatible Location method receiver")),
         };
         let target = required_argument(arguments, 0, if replace { "replace" } else { "assign" })?
@@ -1752,6 +1778,120 @@ impl JsRuntime {
             replace,
         });
         Ok(JsValue::Undefined)
+    }
+
+    /// `location.reload()`: reloads the committed document URL through the
+    /// embedding. A reload keeps the current history entry, so it queues an
+    /// ordinary navigation like `location.href` assignment.
+    fn request_location_reload(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
+        let url = match self.realm.host(receiver) {
+            Some(ObjectHost::Location(url)) => url.to_string(),
+            _ => return Err(JsError::type_error("incompatible Location method receiver")),
+        };
+        self.pending_navigations.push(NavigationRequest {
+            url,
+            replace: false,
+        });
+        Ok(JsValue::Undefined)
+    }
+
+    /// Writes a `Location` URL component (`protocol`, `host`, `hostname`,
+    /// `port`, `pathname`, `search`, or `hash`) per the URL Standard's setter
+    /// algorithms. Invalid component values are ignored by the specification,
+    /// so only URL parsing failures for `href` propagate as an exception.
+    fn assign_location_component(
+        &mut self,
+        base: &Url,
+        property: &str,
+        value: &JsValue,
+    ) -> Result<(), JsError> {
+        let text = value.to_js_string().to_lossy();
+        let mut url = base.clone();
+        match property {
+            "href" => {
+                url = base.join(&text).map_err(|error| {
+                    JsError::dom(format!("invalid navigation URL {text:?}: {error}"))
+                })?;
+            }
+            "protocol" => {
+                let scheme = text.trim_end_matches(':');
+                if !scheme.is_empty() {
+                    let _ = url.set_scheme(scheme);
+                }
+            }
+            "host" => {
+                if let Ok(parsed) = Url::parse(&format!("{}://{text}/", base.scheme())) {
+                    if let Some(host) = parsed.host_str() {
+                        let _ = url.set_host(Some(host));
+                    }
+                    let _ = url.set_port(parsed.port());
+                }
+            }
+            "hostname" => {
+                if let Ok(parsed) = Url::parse(&format!("{}://{text}/", base.scheme()))
+                    && let Some(host) = parsed.host_str()
+                {
+                    let _ = url.set_host(Some(host));
+                }
+            }
+            "port" => {
+                if text.is_empty() {
+                    let _ = url.set_port(None);
+                } else if let Ok(port) = text.parse::<u16>() {
+                    let _ = url.set_port(Some(port));
+                }
+            }
+            "pathname" => {
+                url.set_path(&text);
+            }
+            "search" => {
+                if text.is_empty() || text == "?" {
+                    url.set_query(None);
+                } else {
+                    url.set_query(Some(text.strip_prefix('?').unwrap_or(&text)));
+                }
+            }
+            "hash" => {
+                if text.is_empty() || text == "#" {
+                    url.set_fragment(None);
+                } else {
+                    url.set_fragment(Some(text.strip_prefix('#').unwrap_or(&text)));
+                }
+            }
+            _ => {
+                return Err(JsError::type_error(format!(
+                    "Location property {property:?} is read-only"
+                )));
+            }
+        }
+        self.realm.set_location_url(url.clone());
+        self.pending_navigations.push(NavigationRequest {
+            url: url.to_string(),
+            replace: false,
+        });
+        Ok(())
+    }
+
+    /// Record a script-requested scroll position: clamp to the document
+    /// origin, update the runtime's viewport snapshot so script reads in the
+    /// same turn see the requested coordinates, and queue the absolute
+    /// position for the embedding, which owns clamping to the scroll range.
+    fn record_scroll_position(&mut self, x: f64, y: f64) {
+        let current_x = f64::from(self.viewport.x);
+        let current_y = f64::from(self.viewport.y);
+        let x = if x.is_finite() { x.max(0.0) } else { current_x };
+        let y = if y.is_finite() { y.max(0.0) } else { current_y };
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "viewport coordinates are small CSS pixel offsets"
+        )]
+        self.install_viewport(
+            self.viewport.width,
+            self.viewport.height,
+            x as f32,
+            y as f32,
+        );
+        self.pending_scroll_requests.push(ScrollRequest { x, y });
     }
 
     /// Surface the call-depth limit as a throw-ready `RangeError` instance so
@@ -1843,7 +1983,7 @@ impl JsRuntime {
     }
 
     fn consume_step(&mut self) -> Result<(), JsError> {
-        if Self::step_trace_enabled() && self.steps_remaining.is_multiple_of(1_000_000) {
+        if self.steps_remaining.is_multiple_of(1_000_000) && Self::step_trace_enabled() {
             eprintln!(
                 "render-js steps={} offset={} stack={:?}",
                 self.limits.max_execution_steps - self.steps_remaining,

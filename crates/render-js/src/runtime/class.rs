@@ -123,7 +123,7 @@ impl JsRuntime {
         };
         if let Some(name) = name {
             class_environment.bindings.insert(
-                name.to_owned(),
+                Rc::from(name),
                 Binding {
                     value: JsValue::Undefined,
                     mutable: false,
@@ -281,7 +281,7 @@ impl JsRuntime {
         let mut resolved_keys = Vec::with_capacity(elements.len());
         for element in elements {
             let key = match &element.key {
-                PropertyKey::Static(key) => ResolvedKey::Named(key.clone()),
+                PropertyKey::Static(key) => ResolvedKey::Named(key.as_str().to_owned()),
                 PropertyKey::Computed(expression) => {
                     let value = self.evaluate(dom, expression)?;
                     match self.to_property_key_value(dom, value)? {
@@ -449,7 +449,7 @@ impl JsRuntime {
                 .borrow_mut()
                 .bindings
                 .insert(
-                    binding.to_owned(),
+                    Rc::from(binding),
                     Binding {
                         value: JsValue::Object(constructor),
                         mutable: false,
@@ -564,7 +564,7 @@ impl JsRuntime {
             ..EnvironmentRecord::default()
         };
         environment.bindings.insert(
-            "this".to_owned(),
+            self.this_binding_key.clone(),
             Binding {
                 value,
                 mutable: false,

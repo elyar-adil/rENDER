@@ -1085,8 +1085,40 @@ impl PageState {
             }
         }
         self.sync_js_cookies(cookies);
+        let scroll_changed = self.apply_pending_scroll_requests();
         self.dom_revision = self.page.document().dom().revision().as_u64();
-        self.page.document().dom().revision() != revision_before_execution
+        self.page.document().dom().revision() != revision_before_execution || scroll_changed
+    }
+
+    /// Apply scroll targets requested by page script (`window.scrollTo`,
+    /// `scrollBy`, `scroll` and `scrollIntoView`). The runtime owns the
+    /// coordinates; this updates the tab's scroll state, queues the document
+    /// `scroll` event and reports whether a repaint is needed.
+    pub(super) fn apply_pending_scroll_requests(&mut self) -> bool {
+        let requests = self.page.runtime_mut().take_pending_scroll_requests();
+        if requests.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for request in requests {
+            #[allow(clippy::cast_possible_truncation)]
+            let target = request.y.max(0.0) as f32;
+            changed |= self.scroll.scroll_to(target);
+        }
+        if changed {
+            self.page.runtime_mut().install_viewport(
+                self.viewport.width as f32,
+                self.viewport.height as f32,
+                0.0,
+                self.scroll.offset_y(),
+            );
+            let document = self.page.document().dom().document();
+            let _ = self
+                .page
+                .queue_dom_event(PageDomEvent::new(document, "scroll"));
+            self.page.queue_pending_runtime_microtasks();
+        }
+        changed
     }
 
     /// Logs one script task failure, with the call-site lines the engine
@@ -1278,12 +1310,13 @@ impl PageState {
         }
         self.drain_console();
         self.dispatch_modulepreload_loads();
+        let scroll_changed = self.apply_pending_scroll_requests();
         let revision_after = self.page.document().dom().revision().as_u64();
         self.dom_revision = revision_after;
         // Canvas pixels change outside the DOM revision; they are a repaint
         // reason of their own, exactly as they are in `Page::run_turn`.
         let canvas_changed = self.page.publish_canvas_changes();
-        let changed = revision_after != revision_before || canvas_changed;
+        let changed = revision_after != revision_before || canvas_changed || scroll_changed;
         if changed {
             // Timers, event handlers and fetch callbacks may append scripts
             // long after the initial document scan completed.

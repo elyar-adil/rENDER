@@ -315,6 +315,8 @@ struct HeadlessSession {
     scripts_pending: bool,
     images_pending: bool,
     fonts_pending: bool,
+    scroll_x: f32,
+    scroll_y: f32,
     stylesheets_loaded: usize,
     css_errors: usize,
     css_warnings: usize,
@@ -409,6 +411,8 @@ impl HeadlessSession {
             scripts_pending: true,
             images_pending: true,
             fonts_pending: true,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
             stylesheets_loaded: 0,
             css_errors: 0,
             css_warnings: 0,
@@ -448,6 +452,7 @@ impl HeadlessSession {
             activity |= self.service_page_fetches();
             activity |= self.service_dynamic_imports();
             activity |= self.run_page_turns(PAGE_TURN_BUDGET);
+            activity |= self.apply_scroll_requests();
             self.sync_cookies();
             // A fetch resolved by `settle_fetch` can itself queue another one.
             activity |= self.service_page_fetches();
@@ -692,6 +697,8 @@ impl HeadlessSession {
         self.images = ImageResources::default();
         self.attempted_images.clear();
         self.started_scripts.clear();
+        self.scroll_x = 0.0;
+        self.scroll_y = 0.0;
         self.import_map = ImportMap::default();
         self.font_loader = DocumentFontLoader::new();
         self.attempted_fonts.clear();
@@ -806,13 +813,26 @@ impl HeadlessSession {
         let mut activity = false;
         if !fresh.is_empty() {
             let requests = fresh.iter().map(|r| r.request.clone()).collect();
+            let timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
+            let fetch_started = Instant::now();
             let results = self.fetch_batch(requests);
+            let fetch_elapsed = fetch_started.elapsed();
+            let apply_started = Instant::now();
             let subset = StylesheetFetchPlan {
                 revision: plan.revision,
                 resources: fresh,
                 diagnostics: Vec::new(),
             };
             let application = apply_stylesheet_batch(self.page.document(), &subset, results);
+            if timing {
+                eprintln!(
+                    "render-headless stylesheet batch fetch={:?} apply={:?} loaded={} failed={}",
+                    fetch_elapsed,
+                    apply_started.elapsed(),
+                    application.loaded.len(),
+                    application.failed.len(),
+                );
+            }
             self.count_stylesheet_diagnostics(&application.diagnostics);
             self.stylesheets_loaded += application.loaded.len();
             for loaded in &application.loaded {
@@ -872,12 +892,27 @@ impl HeadlessSession {
         for owner in &owners {
             self.started_scripts.insert(*owner);
         }
+        let timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
+        let started = Instant::now();
         let requests = plan.requests();
+        let fetch_started = Instant::now();
         let results = self.fetch_batch(requests);
+        let fetch_elapsed = fetch_started.elapsed();
+        let prepare_started = Instant::now();
         let mut preparation =
             prepare_script_batch(self.page.document(), &plan, results, &runtime_limits());
         self.fetch_module_dependencies(&mut preparation)?;
         preparation.finish_modules();
+        let prepare_elapsed = prepare_started.elapsed();
+        if timing {
+            eprintln!(
+                "render-headless script batch scripts={} resources={} fetch={:?} fetch_modules_and_compile={:?}",
+                preparation.scripts.len(),
+                plan.resources.len(),
+                fetch_elapsed,
+                prepare_elapsed,
+            );
+        }
         self.count_script_diagnostics(&preparation.diagnostics);
         let origins = sorted_script_origins(&preparation);
         self.scripts_pending = false;
@@ -919,6 +954,13 @@ impl HeadlessSession {
             })
             .collect();
         self.run_script_batch(&task_origins);
+        if timing {
+            eprintln!(
+                "render-headless script batch total={:?} executed={}",
+                started.elapsed(),
+                self.scripts_executed
+            );
+        }
         self.needs_render = true;
         Ok(true)
     }
@@ -937,18 +979,70 @@ impl HeadlessSession {
         }
     }
 
+    /// Apply script-requested scroll positions (`window.scrollTo`,
+    /// `scrollBy`, `scroll` and `scrollIntoView`). The runtime has already
+    /// updated its viewport snapshot; the headless surface renders the next
+    /// frame at the latest target. The renderer clamps to the document range.
+    #[allow(
+        clippy::float_cmp,
+        reason = "scroll requests assign exact f32 offsets; equality detects a real change"
+    )]
+    fn apply_scroll_requests(&mut self) -> bool {
+        let requests = self.page.runtime_mut().take_pending_scroll_requests();
+        if requests.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for request in requests {
+            #[allow(clippy::cast_possible_truncation)]
+            let x = request.x.max(0.0) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let y = request.y.max(0.0) as f32;
+            if x != self.scroll_x || y != self.scroll_y {
+                self.scroll_x = x;
+                self.scroll_y = y;
+                changed = true;
+            }
+        }
+        if changed {
+            self.needs_render = true;
+        }
+        changed
+    }
+
     fn run_script_batch(&mut self, task_origins: &HashMap<TaskId, ScriptOrigin>) {
         let started = Instant::now();
         for _ in 0..SCRIPT_BATCH_TURN_BUDGET {
             if started.elapsed() >= SCRIPT_BATCH_TIME_BUDGET || self.expired() {
                 break;
             }
+            let turn_started = Instant::now();
             match self.page.run_one_turn_without_render() {
                 Ok(Some(turn)) => {
+                    let timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
+                    let execution_count = turn.executions.len();
                     let mut origin = None;
                     for execution in turn.executions {
                         if let PageJob::Task { id, .. } = execution.job {
                             origin = task_origins.get(&id).cloned();
+                        }
+                        if timing {
+                            let label = origin.as_ref().map_or_else(
+                                || "inline".to_owned(),
+                                |(_, order, url)| {
+                                    url.as_ref().map_or_else(
+                                        || format!("inline:{order}"),
+                                        |url| format!("{order}:{url}"),
+                                    )
+                                },
+                            );
+                            eprintln!(
+                                "render-headless script turn elapsed={:?} executions={} source={} result={}",
+                                turn_started.elapsed(),
+                                execution_count,
+                                label,
+                                execution.result.is_ok(),
+                            );
                         }
                         if let Some((owner, _, Some(_))) = &origin {
                             self.scripts_executed = self.scripts_executed.saturating_add(1);
@@ -1331,6 +1425,10 @@ impl HeadlessSession {
                     height: self.options.viewport_height as f32,
                 },
                 ..LayoutOptions::default()
+            },
+            scroll_offset: render_core::layout::PhysicalPoint {
+                x: self.scroll_x,
+                y: self.scroll_y,
             },
             device_scale: self.options.device_scale,
             animation_time: self.created_at.elapsed().as_secs_f32(),

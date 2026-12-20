@@ -210,6 +210,8 @@ pub(super) fn mark_host(
         | ObjectHost::CssStyleDeclaration(_)
         | ObjectHost::ComputedStyleDeclaration { .. }
         | ObjectHost::CssStyleSheet(_)
+        | ObjectHost::ConstructedCssStyleSheet(_)
+        | ObjectHost::CssStyleSheetConstructor
         | ObjectHost::CssRuleList(_)
         | ObjectHost::CssRule { .. }
         | ObjectHost::NativeFunction(_)
@@ -291,7 +293,7 @@ pub(super) fn mark_host(
         | ObjectHost::FormDataConstructor
         | ObjectHost::FormData { .. }
         | ObjectHost::ResponseConstructor
-        | ObjectHost::Response { .. } => {}
+        | ObjectHost::Response(_) => {}
         ObjectHost::Blob { .. }
         | ObjectHost::BlobConstructor
         | ObjectHost::WorkerConstructor
@@ -433,22 +435,20 @@ pub(super) fn mark_host(
         ObjectHost::RegExpStringIterator { matcher, .. } => {
             mark_object(runtime, marked, work, marked_environments, *matcher);
         }
-        ObjectHost::IteratorHelper {
-            source,
-            source_next,
-            callback,
-            inner,
-            inner_next,
-            buffer,
-            ..
-        } => {
-            for object in [source, source_next, callback, inner, inner_next]
-                .into_iter()
-                .flatten()
+        ObjectHost::IteratorHelper(state) => {
+            for object in [
+                state.source,
+                state.source_next,
+                state.callback,
+                state.inner,
+                state.inner_next,
+            ]
+            .into_iter()
+            .flatten()
             {
-                mark_object(runtime, marked, work, marked_environments, *object);
+                mark_object(runtime, marked, work, marked_environments, object);
             }
-            for value in buffer {
+            for value in &state.buffer {
                 mark_value(runtime, marked, work, marked_environments, value);
             }
         }
@@ -493,17 +493,20 @@ impl JsRuntime {
 
     fn collect_garbage_and_update_threshold(&mut self) {
         let occupied = self.realm.object_count();
+        let previous_threshold = self.gc_threshold_objects;
         let reclaimed = self.collect_garbage();
         let live = self.realm.object_count();
         // Grow the next threshold with the live set, with at least half again
-        // as much headroom. A page whose long-lived object graph is large but
-        // stable must not pay a full mark-and-sweep for every allocation once
-        // its dead objects are gone. A collection that reclaimed almost nothing
-        // buys no future headroom, so stop collecting before the hard limit;
-        // `ensure_heap_capacity` still enforces that limit.
+        // as much headroom, and geometrically when collections keep reclaiming
+        // garbage so a temporary-object heavy page amortizes the mark-sweep
+        // instead of collecting every fixed small batch. A collection that
+        // reclaimed almost nothing buys no future headroom, so stop collecting
+        // before the hard limit; `ensure_heap_capacity` still enforces it.
         let headroom = (live / 2).max(self.limits.max_heap_objects / 8);
+        let grown = previous_threshold.saturating_add(previous_threshold / 2);
         let threshold = live
             .saturating_add(headroom)
+            .max(grown)
             .min(self.limits.max_heap_objects);
         self.gc_threshold_objects = if reclaimed < occupied / 8 {
             self.limits.max_heap_objects

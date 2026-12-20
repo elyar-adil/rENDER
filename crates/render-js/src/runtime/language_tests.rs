@@ -3959,3 +3959,51 @@ fn regexp_compile_is_refused_for_an_instance_without_legacy_features() {
     );
     assert_eq!(ok("var p = /a/; p.compile('b'); p.source;"), "b");
 }
+
+#[test]
+fn literal_computed_member_keys_fold_to_named_access() {
+    // Bracket notation with a literal key is constant: the parser folds it to
+    // a named member, which must keep ToPropertyKey semantics for escapes,
+    // numeric/boolean keys and lone surrogates, in reads, calls and writes.
+    assert_eq!(
+        ok(r#"
+            var o = {a: 1, "b-c": 2, \u0064: 3, 4: 5, true: 6};
+            var lone = {};
+            lone["\uD800"] = 9;
+            var calls = 0;
+            var f = {a: 1, m: function () { calls++; return this.a; }};
+            var sum = o["a"] + o['b-c'] + o["\u0064"] + o[4] + o[true] + f["m"]() + (o?.["a"] ?? 0) + lone["\uD800"];
+            var x = {v: 1};
+            x["v"] += 2;
+            x["v"]++;
+            ++x["v"];
+            [sum, calls, x.v].join();
+        "#),
+        "28,1,5"
+    );
+}
+
+#[test]
+fn member_assignment_paths_keep_evaluation_order_and_setters() {
+    assert_eq!(
+        ok(r#"
+            var log = [];
+            var stored = 10;
+            var o = {get v() { log.push("get"); return stored; }, set v(x) { log.push("set:" + x); stored = x; }};
+            o.v += (log.push("rhs"), 5);
+            var r = o.v++;
+            o.v ||= 99;
+            [log.join("|"), r].join("/");
+        "#),
+        "get|rhs|set:15|get|set:16|get/15"
+    );
+    assert_eq!(
+        ok(r#"
+            var order = "";
+            var target = null;
+            try { target["k" + (order += "key")] = (order += "value"); } catch (e) { order += ":" + e.name; }
+            order;
+        "#),
+        "keyvalue:TypeError"
+    );
+}

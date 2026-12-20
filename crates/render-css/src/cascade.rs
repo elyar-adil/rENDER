@@ -2151,6 +2151,7 @@ pub(crate) fn is_shorthand(name: &str) -> bool {
             | "grid-row"
             | "grid-row-gap"
             | "grid-column-gap"
+            | "list-style"
             | "flex"
             | "flex-flow"
             | "overflow"
@@ -2193,6 +2194,10 @@ fn expanded_declaration(name: &str, value: &str) -> Vec<(String, String)> {
     }
     if name.eq_ignore_ascii_case("background") {
         return expand_background_shorthand(value);
+    }
+    if name.eq_ignore_ascii_case("list-style") {
+        return expand_list_style_shorthand(value)
+            .unwrap_or_else(|| vec![(name.to_owned(), value.to_owned())]);
     }
     if matches!(name, "margin" | "padding" | "inset") {
         return expand_box_shorthand(name, value);
@@ -2532,6 +2537,75 @@ fn top_level_slash(value: &str) -> Option<usize> {
 /// The first `<time>` is the duration and the second is the delay (CSS
 /// Animations 1 §3.1). A function component (`cubic-bezier(...)`,
 /// `steps(...)`) is one token, which is why the splitter is bracket-aware.
+fn expand_list_style_shorthand(value: &str) -> Option<Vec<(String, String)>> {
+    let tokens: Vec<&str> = value.split_ascii_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    // CSS Lists 3 §3.4: any omitted component resets to its initial value.
+    let mut position = "outside";
+    let mut image = "none";
+    let mut kind = "disc";
+    let mut position_set = false;
+    let mut image_set = false;
+    let mut kind_set = false;
+    for token in tokens {
+        let lower = token.to_ascii_lowercase();
+        if matches!(lower.as_str(), "inside" | "outside") {
+            if position_set {
+                return None;
+            }
+            position_set = true;
+            position = if lower == "inside" {
+                "inside"
+            } else {
+                "outside"
+            };
+        } else if lower == "none" {
+            // `none` fills whichever of type/image is still unset; with both
+            // unset (`list-style: none`) the common intent is to remove the
+            // marker, so the type becomes none.
+            if !image_set {
+                if !kind_set {
+                    kind = "none";
+                    kind_set = true;
+                } else {
+                    image = "none";
+                    image_set = true;
+                }
+            } else if !kind_set {
+                kind = "none";
+                kind_set = true;
+            } else {
+                return None;
+            }
+        } else if lower.starts_with("url(")
+            || lower.starts_with("image(")
+            || lower.starts_with("image-set(")
+            || lower.starts_with("linear-gradient(")
+            || lower.starts_with("radial-gradient(")
+            || lower.starts_with("conic-gradient(")
+        {
+            if image_set {
+                return None;
+            }
+            image_set = true;
+            image = token;
+        } else {
+            if kind_set {
+                return None;
+            }
+            kind_set = true;
+            kind = token;
+        }
+    }
+    Some(vec![
+        ("list-style-type".to_owned(), kind.to_owned()),
+        ("list-style-position".to_owned(), position.to_owned()),
+        ("list-style-image".to_owned(), image.to_owned()),
+    ])
+}
+
 fn expand_animation_shorthand(value: &str) -> Option<Vec<(String, String)>> {
     let layers = split_top_level_commas(value);
     if layers.is_empty() {
@@ -4579,6 +4653,43 @@ mod tests {
     /// The selectors are `#target` rather than `a` so the shared fixture
     /// matches, but the cascade shape - a user-agent-origin longhand against an
     /// author-origin shorthand - is the one from the report.
+    #[test]
+    fn list_style_shorthand_expands_to_longhands_and_resets_missing_components() {
+        let expanded: std::collections::BTreeMap<_, _> =
+            super::expand_shorthand("list-style", "none")
+                .into_iter()
+                .collect();
+        assert_eq!(
+            expanded.get("list-style-type").map(String::as_str),
+            Some("none")
+        );
+        assert_eq!(
+            expanded.get("list-style-position").map(String::as_str),
+            Some("outside")
+        );
+        assert_eq!(
+            expanded.get("list-style-image").map(String::as_str),
+            Some("none")
+        );
+
+        let expanded: std::collections::BTreeMap<_, _> =
+            super::expand_shorthand("list-style", "square inside url(marker.svg)")
+                .into_iter()
+                .collect();
+        assert_eq!(
+            expanded.get("list-style-type").map(String::as_str),
+            Some("square")
+        );
+        assert_eq!(
+            expanded.get("list-style-position").map(String::as_str),
+            Some("inside")
+        );
+        assert_eq!(
+            expanded.get("list-style-image").map(String::as_str),
+            Some("url(marker.svg)")
+        );
+    }
+
     #[test]
     fn an_author_text_decoration_none_beats_the_user_agent_underline() {
         let (dom, target) = document_and_target();

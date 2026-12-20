@@ -81,6 +81,17 @@ impl PageScrollState {
         self.offset_y.to_bits() != previous.to_bits()
     }
 
+    /// Jump to an absolute document-space offset, clamped to the scroll range,
+    /// and report whether the offset changed.
+    pub fn scroll_to(&mut self, offset_y: f32) -> bool {
+        if !offset_y.is_finite() {
+            return false;
+        }
+        let previous = self.offset_y;
+        self.offset_y = offset_y.clamp(0.0, self.max_offset_y());
+        self.offset_y.to_bits() != previous.to_bits()
+    }
+
     /// Reset on a committed navigation to a new document.
     pub fn reset(&mut self) {
         *self = Self::default();

@@ -66,6 +66,7 @@ use crate::runtime::convert::to_int32;
 use crate::runtime::convert::to_number;
 use crate::runtime::convert::unsigned_shift_right;
 use crate::runtime::coroutine_run::Resume;
+use crate::runtime::types;
 use crate::runtime::types::ActivationPlan;
 use crate::runtime::types::ArgumentsMap;
 use crate::runtime::types::Binding;
@@ -75,15 +76,15 @@ use crate::runtime::types::Environment;
 use crate::runtime::types::EnvironmentRecord;
 use crate::runtime::types::FunctionFlags;
 use crate::runtime::types::GlobalBinding;
-use crate::runtime::types::NavigationRequest;
 use crate::runtime::types::ThisContext;
 use crate::runtime::types::UserFunction;
-use crate::utf16;
 use crate::utf16::JsString;
 use crate::value::ErrorKind;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
+use crate::value::PropertyNameKey;
 use crate::value::TypedKey;
+use crate::value::canonical_index;
 use crate::value::is_canonical_index;
 use render_css::stylesheet::parse_declaration_list;
 use render_dom::Dom;
@@ -352,6 +353,23 @@ impl ArrayDestructuring {
 /// 14.4.2): every variable and class declaration, every function declaration
 /// (15.2.6, B.3.2.3 included), and a block whose own statements all complete
 /// empty.
+/// Whether a statement list needs a block lexical environment because one of
+/// its direct statements declares a lexical binding (ECMA-262 14.2.3). A block
+/// with only expression/`var` statements has nothing to instantiate, so
+/// entering it must not allocate an environment record on every loop iteration.
+fn block_has_lexical_declarations(statements: &[Statement]) -> bool {
+    statements.iter().any(|statement| {
+        let statement = labelled_function(statement).unwrap_or(statement);
+        match statement {
+            Statement::Class { .. } | Statement::Function { .. } => true,
+            Statement::Variable { kind, .. } | Statement::VariableList { kind, .. } => {
+                *kind != VariableKind::Var
+            }
+            _ => false,
+        }
+    })
+}
+
 fn completes_empty(statement: &Statement) -> bool {
     match statement {
         Statement::Variable { .. }
@@ -366,15 +384,46 @@ fn completes_empty(statement: &Statement) -> bool {
 /// The name `SetFunctionName` gives a function defined under a property key
 /// (ECMA-262 8.4.5): a symbol key contributes `[description]`, or the empty name
 /// when the symbol has no description.
-fn property_key_function_name(key: &JsValue) -> String {
-    match key {
-        JsValue::Symbol(symbol) => symbol
+/// The array-index value of a numeric property key, when the number's
+/// `ToString` is its canonical array index (an integer in
+/// `0..2^32-1`). `-0` is `"0"`, and fractional or negative numbers are not
+/// array indices.
+fn number_as_array_index(value: &JsValue) -> Option<u32> {
+    let JsValue::Number(number) = value else {
+        return None;
+    };
+    if !number.is_finite() || *number < 0.0 || number.fract() != 0.0 || *number >= 4_294_967_295.0 {
+        return None;
+    }
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the range check above proves an integer in the array-index range"
+    )]
+    Some(*number as u32)
+}
+
+/// The function name an object-literal key supplies: an ordinary key is its
+/// property-key text, and a symbol key is `[description]` (or empty).
+fn property_key_function_name(key: &str, symbol: Option<&JsSymbol>) -> String {
+    match symbol {
+        Some(symbol) => symbol
             .description()
             .map_or_else(String::new, |description| {
                 format!("[{}]", description.to_key())
             }),
-        other => other.to_js_string().to_key(),
+        None => key.to_owned(),
     }
+}
+
+/// Whether evaluating `expression` unnamed would observe the property name.
+/// Only anonymous functions, arrows and classes consult `NamedEvaluation`;
+/// everything else can skip building the name string.
+fn expression_takes_property_name(expression: &Expr) -> bool {
+    matches!(
+        expression,
+        Expr::Function { name: None, .. } | Expr::Arrow { .. } | Expr::Class { name: None, .. }
+    )
 }
 
 /// ECMA-262 6.1.6.1.3 `Number::exponentiate`. A NaN exponent gives NaN, and so
@@ -476,7 +525,7 @@ impl JsRuntime {
             .last()
             .cloned()
             .expect("the body environment was pushed");
-        let parameter_values: Vec<(String, JsValue)> = {
+        let parameter_values: Vec<(types::BindingKey, JsValue)> = {
             let parameters = parameters.borrow();
             function
                 .parameters
@@ -484,14 +533,14 @@ impl JsRuntime {
                 .filter_map(|name| {
                     parameters
                         .bindings
-                        .get(name)
+                        .get(&**name)
                         .map(|binding| (name.clone(), binding.value.clone()))
                 })
                 .collect()
         };
         let mut body = body.borrow_mut();
         for (name, value) in parameter_values {
-            if let Some(binding) = body.bindings.get_mut(&name)
+            if let Some(binding) = body.bindings.get_mut(&*name)
                 && binding.kind == VariableKind::Var
                 && matches!(binding.value, JsValue::Undefined)
             {
@@ -596,8 +645,15 @@ impl JsRuntime {
         let mut vars = scan.vars;
         vars.extend(scan.hoisted);
         Some(ActivationPlan {
-            lexical: scan.lexical.into_iter().collect(),
-            vars: vars.into_iter().collect(),
+            lexical: scan
+                .lexical
+                .into_iter()
+                .map(|(name, kind)| (Rc::from(name.as_str()), kind))
+                .collect(),
+            vars: vars
+                .into_iter()
+                .map(|name| Rc::from(name.as_str()))
+                .collect(),
             functions: scan.functions,
         })
     }
@@ -609,10 +665,10 @@ impl JsRuntime {
             return self.instantiate_statements(&function.body);
         };
         for (name, kind) in &plan.lexical {
-            self.create_binding(name, *kind, false, JsValue::Undefined)?;
+            self.create_binding_owned(name.clone(), *kind, false, JsValue::Undefined)?;
         }
         for name in &plan.vars {
-            self.create_binding(name, VariableKind::Var, true, JsValue::Undefined)?;
+            self.create_binding_owned(name.clone(), VariableKind::Var, true, JsValue::Undefined)?;
         }
         for &index in &plan.functions {
             let Some(statement) = function.body.get(index) else {
@@ -939,6 +995,8 @@ impl JsRuntime {
         // re-scanning the body or rebuilding declaration maps.
         let activation = Self::activation_plan(&body);
         let (parameters, length, rest) = Self::binding_parameters(parameters);
+        let parameters: Rc<[types::BindingKey]> = parameters.into();
+        let arguments_plan = types::ArgumentsPlan::new(parameters.clone());
         let has_defaults = !default_map.is_empty();
         let has_patterns = !pattern_map.is_empty();
         // An ordinary parameter list needs no per-position table at all; only
@@ -975,6 +1033,7 @@ impl JsRuntime {
         self.functions.push(Rc::new(UserFunction {
             name: name.map(str::to_owned),
             parameters,
+            arguments_plan,
             defaults,
             patterns,
             body,
@@ -1032,21 +1091,23 @@ impl JsRuntime {
     /// names and derive the spec `length`: the parameter count before the
     /// first default initializer, with the rest parameter excluded. The
     /// `\0`-prefixed arrow destructuring temporaries pass through untouched.
-    fn binding_parameters(parameters: &[String]) -> (Vec<String>, usize, bool) {
+    /// Names are converted to shared [`types::BindingKey`]s once per function
+    /// so each call binds its parameters without allocating key strings.
+    fn binding_parameters(parameters: &[String]) -> (Vec<types::BindingKey>, usize, bool) {
         let mut names = Vec::with_capacity(parameters.len());
         let mut length = 0_usize;
         let mut counting = true;
         let mut rest = false;
         for parameter in parameters {
             if let Some(binding) = parameter.strip_prefix(PARAMETER_REST_MARKER) {
-                names.push(binding.to_owned());
+                names.push(Rc::from(binding));
                 counting = false;
                 rest = true;
             } else if let Some(binding) = parameter.strip_prefix(PARAMETER_DEFAULT_MARKER) {
-                names.push(binding.to_owned());
+                names.push(Rc::from(binding));
                 counting = false;
             } else {
-                names.push(parameter.clone());
+                names.push(Rc::from(parameter.as_str()));
                 if counting {
                     length += 1;
                 }
@@ -1523,8 +1584,17 @@ impl JsRuntime {
                 }
             )
         );
-        let scope = Rc::new(RefCell::new(EnvironmentRecord::default()));
-        self.environment.push(Rc::clone(&scope));
+        let lexical_for_scope = per_iteration_bindings
+            || matches!(
+                initializer,
+                Some(
+                    Statement::Variable { kind, .. } | Statement::VariableList { kind, .. }
+                ) if *kind != VariableKind::Var
+            );
+        let scope = lexical_for_scope.then(|| Rc::new(RefCell::new(EnvironmentRecord::default())));
+        if let Some(scope) = &scope {
+            self.environment.push(Rc::clone(scope));
+        }
         let result = (|| {
             if let Some(initializer) = initializer {
                 // Lexical loop variables live in the loop's own scope. `var`
@@ -1586,9 +1656,13 @@ impl JsRuntime {
             Ok(Completion::Normal(value))
         })();
         // The loop's own resources are disposed once the loop is left.
-        let result = self.dispose_scope(dom, &scope, result);
-        self.environment.pop();
-        result
+        if let Some(scope) = &scope {
+            let result = self.dispose_scope(dom, scope, result);
+            self.environment.pop();
+            result
+        } else {
+            result
+        }
     }
 
     pub(super) fn evaluate_for_in_statement(
@@ -1619,7 +1693,7 @@ impl JsRuntime {
             } else {
                 let environment = Rc::new(RefCell::new(EnvironmentRecord::default()));
                 environment.borrow_mut().bindings.insert(
-                    name.to_owned(),
+                    Rc::from(name),
                     Binding {
                         value: JsValue::String((property.clone()).into()),
                         mutable: !kind.is_immutable(),
@@ -1712,7 +1786,7 @@ impl JsRuntime {
         if tdz {
             let environment = Rc::new(RefCell::new(EnvironmentRecord::default()));
             environment.borrow_mut().bindings.insert(
-                name.to_owned(),
+                Rc::from(name),
                 Binding {
                     value: JsValue::Undefined,
                     mutable: !kind.is_immutable(),
@@ -1787,7 +1861,7 @@ impl JsRuntime {
             } else {
                 let environment = Rc::new(RefCell::new(EnvironmentRecord::default()));
                 environment.borrow_mut().bindings.insert(
-                    name.to_owned(),
+                    Rc::from(name),
                     Binding {
                         value: item.clone(),
                         mutable: !kind.is_immutable(),
@@ -1872,7 +1946,7 @@ impl JsRuntime {
                 }
                 for name in parameter.names() {
                     scope.bindings.insert(
-                        name,
+                        Rc::from(name),
                         Binding {
                             value: JsValue::Undefined,
                             mutable: true,
@@ -1955,6 +2029,9 @@ impl JsRuntime {
         dom: &mut Dom,
         statements: &[Statement],
     ) -> Result<Completion, JsError> {
+        if !block_has_lexical_declarations(statements) {
+            return self.evaluate_statements(dom, statements);
+        }
         let scope = Rc::new(RefCell::new(EnvironmentRecord::default()));
         self.environment.push(Rc::clone(&scope));
         let result = self
@@ -2189,6 +2266,41 @@ impl JsRuntime {
                 prefix,
                 ..
             } => {
+                // `i++` is the loop-counter form; resolve the binding once and
+                // avoid the owned-name clone a general assignment reference
+                // would make on every iteration.
+                if let Expr::Identifier(name) = target.as_ref() {
+                    // One chain pass both resolves the binding and reads it;
+                    // the later write uses the resolved record index.
+                    let (previous, scope) = self.lookup_binding_reference(dom, name)?;
+                    let numeric = self.to_numeric_value(dom, &previous)?;
+                    let step = match numeric {
+                        JsValue::BigInt(_) => JsValue::BigInt(JsBigInt::from_i64(1)),
+                        _ => JsValue::Number(1.0),
+                    };
+                    let next = self.binary_operation(dom, *operator, numeric.clone(), step)?;
+                    self.write_resolved_binding(dom, scope, name, next.clone())?;
+                    return Ok(if *prefix { next } else { numeric });
+                }
+                if let Expr::Member {
+                    object, property, ..
+                } = target.as_ref()
+                {
+                    // A static member update resolves straight to the named
+                    // property: no reference object, key conversion or String
+                    // allocation for `obj.count++` in a loop.
+                    let base = self.evaluate(dom, object)?;
+                    let object = self.coerce_member_base(&base, property)?;
+                    let previous = self.get_member(dom, object, property)?;
+                    let numeric = self.to_numeric_value(dom, &previous)?;
+                    let step = match numeric {
+                        JsValue::BigInt(_) => JsValue::BigInt(JsBigInt::from_i64(1)),
+                        _ => JsValue::Number(1.0),
+                    };
+                    let next = self.binary_operation(dom, *operator, numeric.clone(), step)?;
+                    self.set_member(dom, object, property, next.clone())?;
+                    return Ok(if *prefix { next } else { numeric });
+                }
                 let reference = self.resolve_assignment_reference(dom, target)?;
                 let reference = self.settle_reference(dom, reference)?;
                 let previous = self.read_assignment_reference(dom, &reference)?;
@@ -2208,22 +2320,64 @@ impl JsRuntime {
                 object, property, ..
             } => {
                 let evaluated = self.evaluate(dom, object)?;
-                let object = self.coerce_member_base(&evaluated, property)?;
-                self.get_member(dom, object, property)
+                match evaluated {
+                    JsValue::Object(object) => self.get_member(dom, object, property),
+                    JsValue::Null | JsValue::Undefined => {
+                        let object = self.coerce_member_base(&evaluated, property)?;
+                        self.get_member(dom, object, property)
+                    }
+                    primitive => self.get_primitive_member(dom, &primitive, property),
+                }
             }
             Expr::ComputedMember {
                 object, property, ..
             } => {
                 let evaluated = self.evaluate(dom, object)?;
                 let key_value = self.evaluate(dom, property)?;
-                let receiver =
-                    self.coerce_member_base(&evaluated, &(key_value.to_js_string()).to_key())?;
-                let key_value = self.to_property_key_value(dom, key_value)?;
-                if let JsValue::Symbol(symbol) = &key_value {
-                    return self.get_symbol_value(dom, receiver, symbol);
+                if matches!(evaluated, JsValue::Null | JsValue::Undefined) {
+                    return Err(JsError::type_error(format!(
+                        "Cannot read properties of {} (reading '{}')",
+                        if matches!(evaluated, JsValue::Null) {
+                            "null"
+                        } else {
+                            "undefined"
+                        },
+                        key_value.to_js_string().to_lossy()
+                    )));
                 }
-                let key = key_value.to_js_string();
-                self.get_member(dom, receiver, &(key).to_key())
+                if let Some(index) = number_as_array_index(&key_value) {
+                    let index = index as usize;
+                    match &evaluated {
+                        JsValue::Object(object) => {
+                            if let Some(value) = self.realm.dense_array_data(*object, index) {
+                                return Ok(value);
+                            }
+                        }
+                        JsValue::String(text) => {
+                            if let Some(unit) = text.unit_at(index) {
+                                return Ok(JsValue::String(JsString::from_unit(unit)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let key_value = self.to_property_key_value(dom, key_value)?;
+                let key = match key_value {
+                    JsValue::Symbol(symbol) => {
+                        let object = self.coerce_member_base(&evaluated, "[Symbol]")?;
+                        return self.get_symbol_value(dom, object, &symbol);
+                    }
+                    JsValue::String(key) => key,
+                    other => other.to_js_string(),
+                };
+                match evaluated {
+                    JsValue::Object(object) => {
+                        key.with_key(|key| self.get_member(dom, object, key))
+                    }
+                    primitive => {
+                        key.with_key(|key| self.get_primitive_member(dom, &primitive, key))
+                    }
+                }
             }
             Expr::New {
                 constructor,
@@ -2257,6 +2411,46 @@ impl JsRuntime {
                 value,
                 ..
             } => {
+                if let Expr::Identifier(name) = target.as_ref() {
+                    let (current, scope) = self.lookup_binding_reference(dom, name)?;
+                    let right = self.evaluate(dom, value)?;
+                    if *operator == BinaryOp::Add
+                        && matches!(current, JsValue::String(_))
+                        && let Some(depth) = scope
+                    {
+                        match self.try_append_local_string(depth, name, current, right) {
+                            Ok(result) => return Ok(result),
+                            Err((current, right)) => {
+                                let combined =
+                                    self.binary_operation(dom, *operator, current, right)?;
+                                self.write_resolved_binding(
+                                    dom,
+                                    Some(depth),
+                                    name,
+                                    combined.clone(),
+                                )?;
+                                return Ok(combined);
+                            }
+                        }
+                    }
+                    let combined = self.binary_operation(dom, *operator, current, right)?;
+                    self.write_resolved_binding(dom, scope, name, combined.clone())?;
+                    return Ok(combined);
+                }
+                if let Expr::Member {
+                    object, property, ..
+                } = target.as_ref()
+                {
+                    // Evaluate the base, then ToObject before reading the
+                    // current value (ECMA-262 13.15.2 compound assignment).
+                    let base = self.evaluate(dom, object)?;
+                    let object = self.coerce_member_base(&base, property)?;
+                    let current = self.get_member(dom, object, property)?;
+                    let right = self.evaluate(dom, value)?;
+                    let combined = self.binary_operation(dom, *operator, current, right)?;
+                    self.set_member(dom, object, property, combined.clone())?;
+                    return Ok(combined);
+                }
                 let reference = self.resolve_assignment_reference(dom, target)?;
                 let reference = self.settle_reference(dom, reference)?;
                 let current = self.read_assignment_reference(dom, &reference)?;
@@ -2286,6 +2480,98 @@ impl JsRuntime {
                     self.write_super_property(dom, base, receiver, &(key).to_key(), value.clone())?;
                     return Ok(value);
                 }
+                if let Expr::Identifier(name) = target.as_ref()
+                    && !parenthesized_target
+                {
+                    let scope = self.resolve_name(dom, name)?;
+                    if let Expr::Binary {
+                        operator: BinaryOp::Add,
+                        left,
+                        right,
+                        ..
+                    } = value.as_ref()
+                        && let Expr::Identifier(left_name) = left.as_ref()
+                        && left_name == name
+                        && let Some(depth) = scope
+                    {
+                        let current = self.read_resolved_binding(dom, Some(depth), name)?;
+                        let right_value = self.evaluate(dom, right)?;
+                        match self.try_append_local_string(depth, name, current, right_value) {
+                            Ok(result) => return Ok(result),
+                            Err((current, right_value)) => {
+                                let combined = self.binary_operation(
+                                    dom,
+                                    BinaryOp::Add,
+                                    current,
+                                    right_value,
+                                )?;
+                                self.write_resolved_binding(
+                                    dom,
+                                    Some(depth),
+                                    name,
+                                    combined.clone(),
+                                )?;
+                                return Ok(combined);
+                            }
+                        }
+                    }
+                    let value = self.evaluate_named(dom, value, name)?;
+                    self.write_resolved_binding(dom, scope, name, value.clone())?;
+                    return Ok(value);
+                }
+                if let Expr::Member {
+                    object, property, ..
+                } = target.as_ref()
+                {
+                    // `obj.prop = value` writes the named property directly:
+                    // base first, then the value, then the write, matching the
+                    // reference-based path without allocating a JsString key.
+                    let base = self.evaluate(dom, object)?;
+                    let value = self.evaluate(dom, value)?;
+                    let object = self.coerce_member_base(&base, property)?;
+                    self.set_member(dom, object, property, value.clone())?;
+                    return Ok(value);
+                }
+                if let Expr::ComputedMember {
+                    object, property, ..
+                } = target.as_ref()
+                {
+                    let base = self.evaluate(dom, object)?;
+                    let key = self.evaluate(dom, property)?;
+                    let value = self.evaluate(dom, value)?;
+                    if let JsValue::Object(object_id) = &base
+                        && let Some(index) = number_as_array_index(&key)
+                        && !self.realm.numeric_prototype_risk()
+                    {
+                        match self
+                            .realm
+                            .set_dense_array_data(*object_id, index, value.clone())
+                        {
+                            Some(Ok(())) => return Ok(value),
+                            Some(Err(())) => {
+                                return Err(JsError::type_error(format!(
+                                    "property {index:?} is not writable"
+                                )));
+                            }
+                            None => {}
+                        }
+                    }
+                    let object = self.coerce_member_base_for_key(&base, &key)?;
+                    let property = self.to_property_key_value(dom, key)?;
+                    match property {
+                        JsValue::Symbol(symbol) => {
+                            self.set_symbol_value(dom, object, &symbol, value.clone())?;
+                        }
+                        property => {
+                            let key = match property {
+                                JsValue::String(key) => key,
+                                other => other.to_js_string(),
+                            };
+                            key.with_key(|key| self.set_member(dom, object, key, value.clone()))?;
+                        }
+                    }
+                    return Ok(value);
+                }
                 let reference = self.resolve_assignment_reference(dom, target)?;
                 let value = match target.as_ref() {
                     Expr::Identifier(name) if !parenthesized_target => {
@@ -2302,6 +2588,41 @@ impl JsRuntime {
                 value,
                 ..
             } => {
+                if let Expr::Identifier(name) = target.as_ref() {
+                    let (current, scope) = self.lookup_binding_reference(dom, name)?;
+                    let short_circuits = match operator {
+                        BinaryOp::LogicalAnd => !current.is_truthy(),
+                        BinaryOp::LogicalOr => current.is_truthy(),
+                        BinaryOp::Nullish => !matches!(current, JsValue::Null | JsValue::Undefined),
+                        _ => false,
+                    };
+                    if short_circuits {
+                        return Ok(current);
+                    }
+                    let value = self.evaluate_named(dom, value, name)?;
+                    self.write_resolved_binding(dom, scope, name, value.clone())?;
+                    return Ok(value);
+                }
+                if let Expr::Member {
+                    object, property, ..
+                } = target.as_ref()
+                {
+                    let base = self.evaluate(dom, object)?;
+                    let object = self.coerce_member_base(&base, property)?;
+                    let current = self.get_member(dom, object, property)?;
+                    let short_circuits = match operator {
+                        BinaryOp::LogicalAnd => !current.is_truthy(),
+                        BinaryOp::LogicalOr => current.is_truthy(),
+                        BinaryOp::Nullish => !matches!(current, JsValue::Null | JsValue::Undefined),
+                        _ => false,
+                    };
+                    if short_circuits {
+                        return Ok(current);
+                    }
+                    let value = self.evaluate(dom, value)?;
+                    self.set_member(dom, object, property, value.clone())?;
+                    return Ok(value);
+                }
                 let reference = self.resolve_assignment_reference(dom, target)?;
                 let reference = self.settle_reference(dom, reference)?;
                 let current = self.read_assignment_reference(dom, &reference)?;
@@ -2339,7 +2660,7 @@ impl JsRuntime {
         let AssignmentReference::Pending { base, key } = reference else {
             return Ok(reference);
         };
-        let object = self.coerce_member_base(&base, &(key.to_js_string()).to_key())?;
+        let object = self.coerce_member_base_for_key(&base, &key)?;
         Ok(match self.property_name_of(dom, key)? {
             PropertyName::Symbol(symbol) => AssignmentReference::SymbolProperty { object, symbol },
             PropertyName::String(property) => AssignmentReference::Property { object, property },
@@ -2468,7 +2789,7 @@ impl JsRuntime {
                 let mut excluded: Vec<PropertyName> = Vec::new();
                 for (key, pattern) in properties {
                     let name = match key {
-                        PropertyKey::Static(name) => PropertyName::String(name.clone()),
+                        PropertyKey::Static(name) => PropertyName::String(name.as_str().to_owned()),
                         PropertyKey::Computed(expression) => {
                             let computed = self.evaluate(dom, expression)?;
                             self.property_name_of(dom, computed)?
@@ -2687,7 +3008,7 @@ impl JsRuntime {
                         continue;
                     }
                     let key = match &property.key {
-                        PropertyKey::Static(key) => PropertyName::String(key.clone()),
+                        PropertyKey::Static(key) => PropertyName::String(key.as_str().to_owned()),
                         PropertyKey::Computed(expression) => {
                             let computed = self.evaluate(dom, expression)?;
                             self.property_name_of(dom, computed)?
@@ -2769,7 +3090,23 @@ impl JsRuntime {
             AssignmentReference::Binding { name, scope } => {
                 self.write_resolved_binding(dom, *scope, name, value)
             }
-            AssignmentReference::Pending { .. } => {
+            AssignmentReference::Pending { base, key } => {
+                if let (JsValue::Object(object), Some(index)) = (base, number_as_array_index(key))
+                    && !self.realm.numeric_prototype_risk()
+                {
+                    match self
+                        .realm
+                        .set_dense_array_data(*object, index, value.clone())
+                    {
+                        Some(Ok(())) => return Ok(()),
+                        Some(Err(())) => {
+                            return Err(JsError::type_error(format!(
+                                "property {index:?} is not writable"
+                            )));
+                        }
+                        None => {}
+                    }
+                }
                 let settled = self.settle_reference(dom, reference.clone())?;
                 self.write_assignment_reference(dom, &settled, value)
             }
@@ -3160,14 +3497,16 @@ impl JsRuntime {
         key: &str,
         value: JsValue,
     ) -> Result<(), JsError> {
-        // ECMA-262 10.4.5.5 step 1.b: an invalid index of a typed array on the
-        // prototype chain absorbs the write, so nothing is created on `object`.
-        if self.realm.typed_invalid_on_chain(object, key) {
-            return Ok(());
-        }
         // A failed [[Set]] (an accessor without a setter, or a refused write)
         // throws only in strict mode code (PutValue, ECMA-262 6.2.5.6).
         let strict = self.code_is_strict();
+        // An own writable data property is the common `obj.field = value`
+        // case: write it in place without a descriptor clone, a prototype walk
+        // or a second property lookup.
+        let value = match self.realm.try_set_own_data(object, key, value) {
+            Ok(()) => return Ok(()),
+            Err(value) => value,
+        };
         if let Some(own) = self.realm.own_property(object, key) {
             if own.is_accessor() {
                 return match own.setter {
@@ -3181,6 +3520,11 @@ impl JsRuntime {
             if !self.realm.set_property_str(object, key, value) {
                 return Self::failed_set(strict, key);
             }
+            return Ok(());
+        }
+        // ECMA-262 10.4.5.5 step 1.b: an invalid index of a typed array on the
+        // prototype chain absorbs the write, so nothing is created on `object`.
+        if self.realm.has_typed_arrays() && self.realm.typed_invalid_on_chain(object, key) {
             return Ok(());
         }
         let inherited = self.realm.get_descriptor(object, key);
@@ -3338,12 +3682,18 @@ impl JsRuntime {
     ) -> Result<JsString, JsError> {
         // A primitive needs no `ToPrimitive`; this avoids the generic call in
         // every string conversion of a number or boolean.
-        let primitive = match value {
-            JsValue::Object(_) => {
-                self.to_primitive_with_hint(dom, value.clone(), PrimitiveHint::String)?
-            }
-            primitive => primitive.clone(),
-        };
+        if let JsValue::String(text) = value {
+            return Ok(text.clone());
+        }
+        if matches!(value, JsValue::Symbol(_)) {
+            return Err(JsError::type_error(
+                "Cannot convert a Symbol value to a string",
+            ));
+        }
+        if !matches!(value, JsValue::Object(_)) {
+            return Ok(value.to_js_string());
+        }
+        let primitive = self.to_primitive_with_hint(dom, value.clone(), PrimitiveHint::String)?;
         // ECMA-262 7.1.17 ToString: a Symbol has no string conversion.
         if matches!(primitive, JsValue::Symbol(_)) {
             return Err(JsError::type_error(
@@ -3688,6 +4038,37 @@ impl JsRuntime {
                 self.transient_roots.push(*object);
             }
         }
+        let direct_eval = matches!(callee, Expr::Identifier(name) if name == "eval");
+        let no_spread = arguments
+            .iter()
+            .all(|argument| !matches!(argument, Expr::Spread(_)));
+        if no_spread && arguments.len() <= 4 {
+            // Most calls pass zero to two arguments. A four-slot stack array
+            // saves a heap allocation on every one of them; the spread path
+            // still builds a growable vector because its length is dynamic.
+            let mut values = [
+                JsValue::Undefined,
+                JsValue::Undefined,
+                JsValue::Undefined,
+                JsValue::Undefined,
+            ];
+            for (index, argument) in arguments.iter().enumerate() {
+                let value = self.evaluate(dom, argument)?;
+                if let JsValue::Object(object) = &value {
+                    self.transient_roots.push(*object);
+                }
+                values[index] = value;
+            }
+            let slice = &values[..arguments.len()];
+            let callee_object = Self::callable_callee(&callee_value, callee)?;
+            if direct_eval && self.is_intrinsic_eval(callee_object) {
+                let Some(argument) = slice.first().cloned() else {
+                    return Ok(JsValue::Undefined);
+                };
+                return self.perform_eval(dom, argument, strict, true);
+            }
+            return self.call_with_this(dom, callee_object, slice, receiver);
+        }
         let mut values = Vec::with_capacity(arguments.len());
         let mut pinned_values = 0;
         for argument in arguments {
@@ -3702,9 +4083,7 @@ impl JsRuntime {
         let callee_object = Self::callable_callee(&callee_value, callee)?;
         // ECMA-262 13.3.6.1: a call of the intrinsic `eval` through a bare
         // identifier is a direct eval, which runs in the caller's scope.
-        if matches!(callee, Expr::Identifier(name) if name == "eval")
-            && self.is_intrinsic_eval(callee_object)
-        {
+        if direct_eval && self.is_intrinsic_eval(callee_object) {
             let Some(argument) = values.first().cloned() else {
                 return Ok(JsValue::Undefined);
             };
@@ -3784,8 +4163,11 @@ impl JsRuntime {
                     ))
                     .at_offset(*offset));
                 }
-                let object = self.coerce_member_base(&receiver, property)?;
-                (self.get_member(dom, object, property)?, receiver)
+                let callee = match &receiver {
+                    JsValue::Object(object) => self.get_member(dom, *object, property)?,
+                    _ => self.get_primitive_member(dom, &receiver, property)?,
+                };
+                (callee, receiver)
             }
             Expr::ComputedMember {
                 object,
@@ -3812,14 +4194,27 @@ impl JsRuntime {
                     .at_offset(*offset));
                 }
                 let key_value = self.evaluate(dom, property)?;
-                let object =
-                    self.coerce_member_base(&receiver, &(key_value.to_js_string()).to_key())?;
+                if let Some(index) = number_as_array_index(&key_value)
+                    && let JsValue::Object(object) = &receiver
+                    && let Some(value) = self.realm.dense_array_data(*object, index as usize)
+                {
+                    return Ok(Some((value, receiver)));
+                }
                 let key_value = self.to_property_key_value(dom, key_value)?;
-                let key = key_value.to_js_string();
-                let callee = if let JsValue::Symbol(symbol) = &key_value {
-                    self.get_symbol_value(dom, object, symbol)?
-                } else {
-                    self.get_member(dom, object, &(key).to_key())?
+                let key = match key_value {
+                    JsValue::Symbol(symbol) => {
+                        let object = self.coerce_member_base(&receiver, "[Symbol]")?;
+                        let callee = self.get_symbol_value(dom, object, &symbol)?;
+                        return Ok(Some((callee, receiver)));
+                    }
+                    JsValue::String(key) => key,
+                    other => other.to_js_string(),
+                };
+                let callee = match &receiver {
+                    JsValue::Object(object) => {
+                        key.with_key(|key| self.get_member(dom, *object, key))?
+                    }
+                    _ => key.with_key(|key| self.get_primitive_member(dom, &receiver, key))?,
                 };
                 (callee, receiver)
             }
@@ -4023,24 +4418,46 @@ impl JsRuntime {
                 }
                 continue;
             }
-            // The key expression evaluates exactly once (spec); a symbol
-            // result installs a symbol-keyed property instead.
-            let key_value = match &property.key {
-                PropertyKey::Static(key) => JsValue::String((key.clone()).into()),
-                PropertyKey::Computed(expression) => {
-                    let computed = self.evaluate(dom, expression)?;
-                    self.to_property_key_value(dom, computed)?
+            // A static property key is already in property-key text form, so
+            // only a computed key has to run `ToPropertyKey` and allocate.
+            let mut symbol_key = None;
+            let mut computed_key = None;
+            if let PropertyKey::Computed(expression) = &property.key {
+                let computed = self.evaluate(dom, expression)?;
+                match self.to_property_key_value(dom, computed)? {
+                    JsValue::Symbol(symbol) => symbol_key = Some(symbol),
+                    JsValue::String(text) => {
+                        computed_key = Some(PropertyNameKey::from(text.to_key()));
+                    }
+                    other => {
+                        computed_key = Some(PropertyNameKey::from(other.to_js_string().to_key()));
+                    }
+                }
+            }
+            let key_ref = match &property.key {
+                PropertyKey::Static(key) => key.as_str(),
+                PropertyKey::Computed(_) => {
+                    computed_key.as_ref().map_or("", PropertyNameKey::as_str)
                 }
                 PropertyKey::Spread => unreachable!("spread property handled above"),
                 PropertyKey::Private(_) => {
                     unreachable!("object literals cannot carry private names")
                 }
             };
+            let key_key = match &property.key {
+                PropertyKey::Static(key) => key.clone(),
+                PropertyKey::Computed(_) => computed_key
+                    .clone()
+                    .unwrap_or_else(|| PropertyNameKey::from("")),
+                PropertyKey::Spread | PropertyKey::Private(_) => {
+                    unreachable!("handled above")
+                }
+            };
             // ECMA-262 13.2.5.1 step 5.a: only the `__proto__: value` colon
             // member is special. A shorthand `{ __proto__ }`, a method
             // `{ __proto__() {} }`, an accessor, and the computed
             // `{ ["__proto__"]: v }` all install an ordinary own property.
-            if matches!(&property.key, PropertyKey::Static(key) if key == "__proto__")
+            if matches!(&property.key, PropertyKey::Static(key) if key.as_str() == "__proto__")
                 && property.accessor.is_none()
                 && !property.shorthand
                 && !property.method
@@ -4055,17 +4472,16 @@ impl JsRuntime {
                 self.realm.set_prototype(object, prototype);
                 continue;
             }
-            let symbol_key = match &key_value {
-                JsValue::Symbol(symbol) => Some(symbol.clone()),
-                _ => None,
-            };
-            let key = key_value.to_js_string();
             // `PropertyName : AssignmentExpression` names an anonymous function,
             // arrow or class after its key (ECMA-262 13.2.5.5 step 7). Methods and
             // accessors arrive already named by the parser.
             let value = if property.accessor.is_none() && !property.method && !property.shorthand {
-                let name = property_key_function_name(&key_value);
-                self.evaluate_named(dom, &property.value, &name)?
+                if expression_takes_property_name(&property.value) {
+                    let name = property_key_function_name(key_ref, symbol_key.as_ref());
+                    self.evaluate_named(dom, &property.value, &name)?
+                } else {
+                    self.evaluate(dom, &property.value)?
+                }
             } else if let Expr::Function {
                 name,
                 parameters,
@@ -4084,13 +4500,16 @@ impl JsRuntime {
                         ObjectAccessorKind::Getter => "get ",
                         ObjectAccessorKind::Setter => "set ",
                     };
-                    format!("{prefix}{}", property_key_function_name(&key_value))
+                    format!(
+                        "{prefix}{}",
+                        property_key_function_name(key_ref, symbol_key.as_ref())
+                    )
                 });
                 // A computed method key is not known to the parser, so the method
                 // is named by its property key (ECMA-262 15.4.4 SetFunctionName).
                 let name = accessor_name
                     .or_else(|| name.clone())
-                    .unwrap_or_else(|| property_key_function_name(&key_value));
+                    .unwrap_or_else(|| property_key_function_name(key_ref, symbol_key.as_ref()));
                 let value =
                     self.create_method(Some(name.as_str()), parameters, body, *kind, *strict)?;
                 self.attach_function_source(&value, source);
@@ -4118,7 +4537,7 @@ impl JsRuntime {
                 };
                 let existing = match &symbol_key {
                     Some(symbol) => self.realm.own_symbol_property(object, symbol),
-                    None => self.realm.own_property(object, &(key).to_key()),
+                    None => self.realm.own_property(object, key_ref),
                 };
                 let (getter, setter) = match (accessor, existing) {
                     (ObjectAccessorKind::Getter, Some(existing)) => {
@@ -4142,7 +4561,7 @@ impl JsRuntime {
                     Some(symbol) => self
                         .realm
                         .define_symbol_property(object, symbol, descriptor),
-                    None => self.realm.define_property(object, key.to_key(), descriptor),
+                    None => self.realm.define_property(object, key_key, descriptor),
                 };
                 if !defined {
                     return Err(JsError::type_error("could not define object accessor"));
@@ -4171,7 +4590,7 @@ impl JsRuntime {
             // are configurable.
             if !self
                 .realm
-                .define_property(object, key.to_key(), PropertyDescriptor::data(value))
+                .define_property(object, key_key, PropertyDescriptor::data(value))
             {
                 return Err(JsError::type_error("could not define object property"));
             }
@@ -4258,40 +4677,35 @@ impl JsRuntime {
         self.ensure_heap_capacity(1)?;
         let object = self.realm.create_array();
         self.transient_roots.push(object);
-        // One slot per index: an elision leaves its slot empty, so the hole has
-        // no property and reads through the prototype chain like any other.
-        let mut slots: Vec<Option<JsValue>> = Vec::with_capacity(elements.len());
+        // Elements are stored in the rooted array as each one is evaluated, so
+        // no per-element temporary vector or later copy is needed. An elision
+        // leaves a `None` slot, so the hole has no property and reads through
+        // the prototype chain like any other.
+        let mut count = 0usize;
         for expression in elements {
             if matches!(expression, Expr::Elision) {
-                slots.push(None);
+                self.realm.push_array_literal_element(object, None);
+                count += 1;
                 continue;
             }
-            let mut produced = Vec::new();
-            self.evaluate_argument(dom, expression, &mut produced)?;
-            for value in &produced {
-                if let JsValue::Object(element) = value {
-                    self.transient_roots.push(*element);
+            if let Expr::Spread(iterable) = expression {
+                let iterable = self.evaluate(dom, iterable)?;
+                for value in self.iterate_values(dom, &iterable)? {
+                    self.realm.push_array_literal_element(object, Some(value));
+                    count += 1;
                 }
-            }
-            slots.extend(produced.into_iter().map(Some));
-        }
-        for (index, slot) in slots.iter().enumerate() {
-            if let Some(value) = slot
-                && !self
-                    .realm
-                    .set_property(object, index.to_string(), value.clone())
-            {
-                return Err(JsError::type_error("could not define array element"));
+            } else {
+                let value = self.evaluate(dom, expression)?;
+                self.realm.push_array_literal_element(object, Some(value));
+                count += 1;
             }
         }
-        let length = u32::try_from(slots.len())
-            .map_err(|_| JsError::resource("array literal exceeds the supported u32 range"))?;
-        if !self
-            .realm
-            .set_property_str(object, "length", JsValue::Number(f64::from(length)))
-        {
-            return Err(JsError::type_error("could not define array length"));
+        if u32::try_from(count).is_err() {
+            return Err(JsError::resource(
+                "array literal exceeds the supported u32 range",
+            ));
         }
+        self.realm.finish_array_literal(object);
         Ok(JsValue::Object(object))
     }
 
@@ -4443,9 +4857,11 @@ impl JsRuntime {
             BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Nullish => return Ok(right),
             BinaryOp::TemplateConcat => {
                 let text = self.template_substitution_text(dom, &right)?;
-                let mut units = left.to_js_string().units().to_vec();
-                units.extend(text.units().to_vec());
-                return Ok(JsValue::String(utf16::JsString::from_units(&units)));
+                let left = match left {
+                    JsValue::String(text) => text,
+                    other => other.to_js_string(),
+                };
+                return Ok(JsValue::String(left.concat_owned(&text)));
             }
             BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual => {
                 // Only an object operand needs `ToPrimitive`; on primitives it
@@ -4486,10 +4902,17 @@ impl JsRuntime {
                 // side, so `'\uD83D' + '\uDE00'` equals `'\u{1F600}'`, and
                 // `charAt(0) + charAt(1)` and
                 // `String.fromCharCode(0xD83D) + String.fromCharCode(0xDE00)`
-                // both answer the original pair.
-                let mut units = left.to_js_string().units().to_vec();
-                units.extend(right.to_js_string().units().to_vec());
-                return Ok(JsValue::String(utf16::JsString::from_units(&units)));
+                // both answer the original pair. An operand that already is a
+                // string moves its buffer instead of cloning the Arc twice.
+                let left = match left {
+                    JsValue::String(text) => text,
+                    other => other.to_js_string(),
+                };
+                let right = match right {
+                    JsValue::String(text) => text,
+                    other => other.to_js_string(),
+                };
+                return Ok(JsValue::String(left.concat_owned(&right)));
             }
             (left, right)
         } else {
@@ -4623,7 +5046,24 @@ impl JsRuntime {
                     return Ok(name == "length");
                 }
                 // Not an own property: a proxy on the prototype chain answers.
-                self.has_property_value(dom, *object, &PropertyName::String((name).to_key()))
+                // Host objects (`window`, `document`, elements, styles, ...)
+                // expose most of their surface through the runtime's dynamic
+                // property path rather than own descriptors, so `in` and
+                // `with (document)` still have to see those members. A member
+                // whose value is `undefined` is indistinguishable from an
+                // absent one on that path, which only affects optional slots.
+                if self.has_property_value(dom, *object, &PropertyName::String((name).to_key()))? {
+                    return Ok(true);
+                }
+                if self
+                    .realm
+                    .host_ref(*object)
+                    .is_some_and(|host| !matches!(host, ObjectHost::Ordinary))
+                {
+                    let value = self.get_member(dom, *object, &(name).to_lossy())?;
+                    return Ok(!matches!(value, JsValue::Undefined));
+                }
+                Ok(false)
             }
             _ => Err(JsError::type_error(
                 "right-hand side of 'in' must be an object",
@@ -4669,6 +5109,19 @@ impl JsRuntime {
         initialized: bool,
         value: JsValue,
     ) -> Result<(), JsError> {
+        self.create_binding_owned(Rc::from(name), kind, initialized, value)
+    }
+
+    /// `create_binding` with a shared binding key: the call path and activation
+    /// plans already hold one, so the map entry reuses it.
+    pub(super) fn create_binding_owned(
+        &mut self,
+        key: types::BindingKey,
+        kind: VariableKind,
+        initialized: bool,
+        value: JsValue,
+    ) -> Result<(), JsError> {
+        let name = &*key;
         let mutable = !kind.is_immutable();
         if self.environment.is_empty() {
             if let Some(existing) = self.global_bindings().get(name) {
@@ -4746,14 +5199,18 @@ impl JsRuntime {
             .environment
             .get(target_index)
             .expect("non-empty environment chain has a declaration target");
+        let is_document = name == "document";
         let mut target = target.borrow_mut();
-        match target.bindings.entry(name.to_owned()) {
+        match target.bindings.entry(key) {
             Entry::Occupied(existing) => {
                 if kind == VariableKind::Var && existing.get().kind == VariableKind::Var {
                     return Ok(());
                 }
                 return Err(JsError::syntax(
-                    format!("binding {name:?} is already declared in this scope"),
+                    format!(
+                        "binding {:?} is already declared in this scope",
+                        existing.key()
+                    ),
                     0,
                 ));
             }
@@ -4766,7 +5223,7 @@ impl JsRuntime {
                 });
             }
         }
-        if Self::binding_trace_enabled() && name == "document" {
+        if Self::binding_trace_enabled() && is_document {
             eprintln!(
                 "[bind create document depth={} scopes={} initialized={initialized} | stack {:?}]",
                 self.calls_active,
@@ -4866,7 +5323,7 @@ impl JsRuntime {
         {
             let mut record = self.environment[depth].borrow_mut();
             record.bindings.insert(
-                name.to_owned(),
+                Rc::from(name),
                 Binding {
                     value,
                     mutable: true,
@@ -5021,12 +5478,9 @@ impl JsRuntime {
             // machinery (namespace, string and proxy checks) for every global
             // identifier in a loop.
             if binding.kind == VariableKind::Var
-                && let Some(descriptor) = self
-                    .realm
-                    .own_property_map(self.realm.global_object(), name)
-                && !descriptor.is_accessor()
+                && let Some(value) = self.realm.own_data_value(self.realm.global_object(), name)
             {
-                return Ok(descriptor.value);
+                return Ok(value);
             }
         }
         if name == "devicePixelRatio" {
@@ -5035,6 +5489,8 @@ impl JsRuntime {
         if let Some(value) = match name {
             "innerWidth" | "outerWidth" => Some(self.viewport.width),
             "innerHeight" | "outerHeight" => Some(self.viewport.height),
+            "scrollX" | "pageXOffset" => Some(self.viewport.x),
+            "scrollY" | "pageYOffset" => Some(self.viewport.y),
             _ => None,
         } {
             return Ok(JsValue::Number(f64::from(value)));
@@ -5128,6 +5584,62 @@ impl JsRuntime {
         }
         let value = self.read_global_binding(dom, name)?;
         Ok((value, None))
+    }
+
+    /// In-place `s += rhs` / `s = s + rhs` for a local mutable string binding.
+    /// The old buffer is taken out of the binding so the append can reuse its
+    /// capacity when no other value shares it; the result is stored back and
+    /// returned. When the fast path does not apply, returns the operands
+    /// unchanged for the generic operation and write.
+    fn try_append_local_string(
+        &mut self,
+        depth: usize,
+        name: &str,
+        current: JsValue,
+        right: JsValue,
+    ) -> Result<JsValue, (JsValue, JsValue)> {
+        if matches!(right, JsValue::Object(_) | JsValue::Symbol(_)) {
+            return Err((current, right));
+        }
+        let JsValue::String(current_string) = current else {
+            return Err((current, right));
+        };
+        let right_string = match right {
+            JsValue::String(text) => text,
+            other => other.to_js_string(),
+        };
+        let fallback = |current_string: JsString, right_string: JsString| {
+            (
+                JsValue::String(current_string),
+                JsValue::String(right_string),
+            )
+        };
+        let Some(environment) = self.environment.get(depth) else {
+            return Err(fallback(current_string, right_string));
+        };
+        if environment.borrow().with_object.is_some() {
+            return Err(fallback(current_string, right_string));
+        }
+        let Ok(mut scope) = environment.try_borrow_mut() else {
+            return Err(fallback(current_string, right_string));
+        };
+        let Some(binding) = scope.bindings.get_mut(name) else {
+            return Err(fallback(current_string, right_string));
+        };
+        if !binding.mutable || !binding.initialized {
+            return Err(fallback(current_string, right_string));
+        }
+        let JsValue::String(bound) = &binding.value else {
+            return Err(fallback(current_string, right_string));
+        };
+        if !bound.shares_buffer(&current_string) {
+            return Err(fallback(current_string, right_string));
+        }
+        binding.value = JsValue::Undefined;
+        let combined = current_string.concat_owned(&right_string);
+        let result = JsValue::String(combined.clone());
+        binding.value = JsValue::String(combined);
+        Ok(result)
     }
 
     /// `PutValue` of an identifier reference resolved by [`Self::resolve_name`];
@@ -5312,12 +5824,9 @@ impl JsRuntime {
         if !matches!(
             self.realm.host_ref(object),
             Some(ObjectHost::Proxy { .. } | ObjectHost::ModuleNamespace(_))
-        ) && let Some(descriptor) = self.realm.own_property_map(object, property)
+        ) && let Some(value) = self.realm.own_data_value(object, property)
         {
-            if descriptor.is_accessor() {
-                return self.get_value(dom, object, property);
-            }
-            return Ok(descriptor.value);
+            return Ok(value);
         }
         // Import-defer namespaces are rare; skip the realm and namespace
         // lookups entirely on pages that have none. This is the common
@@ -5590,6 +6099,19 @@ impl JsRuntime {
                         (self.ready_state.as_str().to_owned()).into(),
                     ));
                 }
+                "compatMode" => {
+                    return Ok(JsValue::String("CSS1Compat".into()));
+                }
+                "scrollingElement" => {
+                    let root = match self.find_element_by_tag(dom, document, "html")? {
+                        Some(node) => Some(node),
+                        None => self.find_element_by_tag(dom, document, "body")?,
+                    };
+                    return match root {
+                        Some(node) => self.wrap_node(dom, node),
+                        None => Ok(JsValue::Null),
+                    };
+                }
                 "cookie" => {
                     return Ok(JsValue::String((self.js_cookie_jar_serialize()).into()));
                 }
@@ -5854,6 +6376,25 @@ impl JsRuntime {
                         }),
                     });
                 }
+                "paused" | "ended" | "currentTime" | "duration" | "readyState" | "volume"
+                | "playbackRate" | "muted" | "autoplay" | "loop" | "controls"
+                    if super::nested::is_html_element(dom, node, "video")
+                        || super::nested::is_html_element(dom, node, "audio") =>
+                {
+                    let boolean_attribute =
+                        |name: &str| dom.attribute(node, name).ok().flatten().is_some();
+                    return Ok(match property {
+                        "paused" => JsValue::Boolean(true),
+                        "ended" | "loop" => JsValue::Boolean(false),
+                        "muted" => JsValue::Boolean(boolean_attribute("muted")),
+                        "autoplay" => JsValue::Boolean(boolean_attribute("autoplay")),
+                        "controls" => JsValue::Boolean(boolean_attribute("controls")),
+                        "currentTime" | "readyState" => JsValue::Number(0.0),
+                        "duration" => JsValue::Number(f64::NAN),
+                        "volume" | "playbackRate" => JsValue::Number(1.0),
+                        _ => JsValue::Undefined,
+                    });
+                }
                 property if node_attribute_property(property).is_some() => {
                     let attribute = node_attribute_property(property).expect("checked above");
                     if node_boolean_property(property) {
@@ -6050,6 +6591,18 @@ impl JsRuntime {
             // CSSOM §6.4: the members of a style sheet. `cssRules` is the
             // live rule list; `ownerNode`, `href`, `type` and `title` come
             // from the element that owns the sheet.
+            Some(ObjectHost::ConstructedCssStyleSheet(node)) => match property {
+                "ownerNode" | "ownerRule" | "href" | "parentStyleSheet" => {
+                    return Ok(JsValue::Null);
+                }
+                "cssRules" | "rules" => {
+                    self.ensure_heap_capacity(1)?;
+                    return Ok(JsValue::Object(self.realm.css_rule_list_wrapper(node)));
+                }
+                "type" => return Ok(JsValue::String("text/css".into())),
+                "title" => return Ok(JsValue::String(String::new().into())),
+                _ => {}
+            },
             Some(ObjectHost::CssStyleSheet(node)) => match property {
                 "ownerNode" => return self.wrap_node(dom, node),
                 "ownerRule" => return Ok(JsValue::Null),
@@ -6237,6 +6790,10 @@ impl JsRuntime {
             (Some(ObjectHost::Document(_)), "elementFromPoint") => {
                 Some(NativeFunction::DocumentElementFromPoint)
             }
+            (Some(ObjectHost::Document(_)), "elementsFromPoint") => {
+                Some(NativeFunction::DocumentElementsFromPoint)
+            }
+            (Some(ObjectHost::Node(_)), "scrollIntoView") => Some(NativeFunction::ScrollIntoView),
             (Some(ObjectHost::Document(_) | ObjectHost::Node(_)), "querySelector") => {
                 Some(NativeFunction::QuerySelector)
             }
@@ -6305,6 +6862,9 @@ impl JsRuntime {
             }
             (Some(ObjectHost::Node(_)), "setAttribute") => Some(NativeFunction::SetAttribute),
             (Some(ObjectHost::Node(_)), "getAttribute") => Some(NativeFunction::GetAttribute),
+            (Some(ObjectHost::Node(_)), "getAttributeNode") => {
+                Some(NativeFunction::GetAttributeNode)
+            }
             (Some(ObjectHost::Node(_)), "hasAttribute") => Some(NativeFunction::HasAttribute),
             (Some(ObjectHost::Node(_)), "removeAttribute") => Some(NativeFunction::RemoveAttribute),
             (Some(ObjectHost::Node(_)), "appendChild") => Some(NativeFunction::AppendChild),
@@ -6319,6 +6879,7 @@ impl JsRuntime {
             (Some(ObjectHost::Node(_)), "getBoundingClientRect") => {
                 Some(NativeFunction::GetBoundingClientRect)
             }
+            (Some(ObjectHost::Node(_)), "getClientRects") => Some(NativeFunction::GetClientRects),
             (Some(ObjectHost::CssStyleDeclaration(_)), "getPropertyValue") => {
                 Some(NativeFunction::StyleGetProperty)
             }
@@ -6341,12 +6902,22 @@ impl JsRuntime {
             (Some(ObjectHost::ComputedStyleDeclaration { .. }), "item") => {
                 Some(NativeFunction::StyleItem)
             }
-            (Some(ObjectHost::CssStyleSheet(_)), "insertRule") => {
-                Some(NativeFunction::StyleSheetInsertRule)
-            }
-            (Some(ObjectHost::CssStyleSheet(_)), "deleteRule") => {
-                Some(NativeFunction::StyleSheetDeleteRule)
-            }
+            (
+                Some(ObjectHost::CssStyleSheet(_) | ObjectHost::ConstructedCssStyleSheet(_)),
+                "insertRule",
+            ) => Some(NativeFunction::StyleSheetInsertRule),
+            (
+                Some(ObjectHost::CssStyleSheet(_) | ObjectHost::ConstructedCssStyleSheet(_)),
+                "deleteRule",
+            ) => Some(NativeFunction::StyleSheetDeleteRule),
+            (
+                Some(ObjectHost::CssStyleSheet(_) | ObjectHost::ConstructedCssStyleSheet(_)),
+                "replaceSync",
+            ) => Some(NativeFunction::StyleSheetReplaceSync),
+            (
+                Some(ObjectHost::CssStyleSheet(_) | ObjectHost::ConstructedCssStyleSheet(_)),
+                "replace",
+            ) => Some(NativeFunction::StyleSheetReplace),
             (Some(ObjectHost::CssRuleList(_)), "item") => Some(NativeFunction::CssRuleListItem),
             (Some(ObjectHost::RegExp(_)), "exec") => Some(NativeFunction::RegExpExec),
             (Some(ObjectHost::RegExp(_)), "test") => Some(NativeFunction::RegExpTest),
@@ -6357,10 +6928,10 @@ impl JsRuntime {
             (Some(ObjectHost::ArrayIterator { .. }), "next") => {
                 Some(NativeFunction::ArrayIteratorNext)
             }
-            (Some(ObjectHost::IteratorHelper { .. }), "next") => {
+            (Some(ObjectHost::IteratorHelper(_)), "next") => {
                 Some(NativeFunction::IteratorHelperNext)
             }
-            (Some(ObjectHost::IteratorHelper { .. }), "return") => {
+            (Some(ObjectHost::IteratorHelper(_)), "return") => {
                 Some(NativeFunction::IteratorHelperReturn)
             }
             (Some(ObjectHost::StringPrimitive(_)), name) => string_method_native(name),
@@ -6482,7 +7053,7 @@ impl JsRuntime {
             return self.typed_array_set_element(dom, object, property, &value);
         }
         let location_base = match self.realm.host(object) {
-            Some(ObjectHost::Location(url)) => Some(url.clone()),
+            Some(ObjectHost::Location(url)) => Some(url.as_ref().clone()),
             _ => None,
         };
         // `document.cookie = "name=value"`: store in the JS-visible jar.
@@ -6502,15 +7073,11 @@ impl JsRuntime {
             return self.write_document_colour(dom, document, property, &value);
         }
         if let Some(base) = location_base {
-            if property == "href" {
-                let target = value.to_js_string();
-                let resolved = base.join(&(target).to_lossy()).map_err(|error| {
-                    JsError::dom(format!("invalid navigation URL {target:?}: {error}"))
-                })?;
-                self.pending_navigations.push(NavigationRequest {
-                    url: resolved.to_string(),
-                    replace: false,
-                });
+            if matches!(
+                property,
+                "href" | "protocol" | "host" | "hostname" | "port" | "pathname" | "search" | "hash"
+            ) {
+                self.assign_location_component(&base, property, &value)?;
                 return Ok(());
             }
             return Err(JsError::type_error(format!(
@@ -6782,6 +7349,7 @@ impl JsRuntime {
                 | ObjectHost::PromiseConstructor
                 | ObjectHost::EventConstructor
                 | ObjectHost::DomConstructor
+                | ObjectHost::CssStyleSheetConstructor
                 | ObjectHost::ImageConstructor
                 | ObjectHost::VideoConstructor
                 | ObjectHost::AudioConstructor
@@ -7025,6 +7593,9 @@ impl JsRuntime {
                 self.static_range_constructor(dom, arguments)
             }
             Some(ObjectHost::DomConstructor) => Err(JsError::type_error("Illegal constructor")),
+            Some(ObjectHost::CssStyleSheetConstructor) => {
+                self.construct_style_sheet(dom, constructor)
+            }
             Some(ObjectHost::ImageConstructor) => self.image_constructor(dom, arguments),
             Some(ObjectHost::VideoConstructor) => {
                 self.video_constructor(dom, constructor, arguments)
@@ -7345,493 +7916,545 @@ impl JsRuntime {
         self.consume_step()?;
         self.check_call_depth()?;
         self.calls_active = self.calls_active.saturating_add(1);
-        let result = match self.realm.host(callee) {
-            Some(ObjectHost::ObjectConstructor) => self.object_constructor(arguments),
-            Some(ObjectHost::ArrayConstructor) => self.array_constructor(arguments),
-            Some(ObjectHost::FunctionConstructor) => self.function_constructor(dom, arguments),
-            // ECMA-262 22.1.1.1 step 2.a: `String(symbol)` without `new` is the
-            // symbol's descriptive string, not a ToString (which would throw).
-            Some(ObjectHost::StringConstructor) => Ok(JsValue::String(match arguments.first() {
-                None => (String::new()).into(),
-                Some(JsValue::Symbol(symbol)) => symbol.to_display(),
-                Some(value) => self.to_string_value(dom, value)?,
-            })),
-            Some(ObjectHost::NumberConstructor) => Ok(JsValue::Number(match arguments.first() {
-                None => 0.0,
-                Some(value) => self.number_conversion(dom, value)?,
-            })),
-            Some(ObjectHost::BigIntConstructor) => self.bigint_function(dom, arguments),
-            Some(ObjectHost::BooleanConstructor) => Ok(JsValue::Boolean(
-                arguments.first().is_some_and(JsValue::is_truthy),
-            )),
-            // `Date()` called as a function yields the current time string.
-            Some(ObjectHost::DateConstructor) => Ok(JsValue::String(
-                (Self::format_date_utc(Self::now_ms())).into(),
-            )),
-            Some(ObjectHost::SymbolInstance(_)) => {
-                Err(JsError::type_error("Symbol wrapper is not callable"))
-            }
-            // `Symbol(desc)` creates a unique primitive symbol.
-            Some(ObjectHost::SymbolConstructor) => Ok(JsValue::Symbol(self.create_symbol(
-                arguments.first().and_then(|value| {
-                    if matches!(value, JsValue::Undefined) {
-                        None
-                    } else {
-                        Some(value.to_js_string())
-                    }
-                }),
-            ))),
-            Some(ObjectHost::EventConstructor) => {
-                Err(JsError::type_error("Event constructor requires 'new'"))
-            }
-            Some(ObjectHost::Canvas(
-                crate::runtime::builtins::canvas::CanvasObject::Constructor(_),
-            )) => Err(JsError::type_error("Constructor requires 'new'")),
-            Some(ObjectHost::DomConstructor) => Err(JsError::type_error("Illegal constructor")),
-            Some(ObjectHost::DomNodeConstructor(_)) => Err(JsError::type_error(
-                "Failed to construct a DOM node: please use the 'new' operator",
-            )),
-            Some(ObjectHost::RangeConstructor | ObjectHost::StaticRangeConstructor) => Err(
-                JsError::type_error("Failed to construct a Range: please use the 'new' operator"),
-            ),
-            Some(ObjectHost::ImageConstructor) => self.image_constructor(dom, arguments),
-            // Legacy web compatibility: `Video()`/`Audio()` without `new`
-            // construct, exactly like `Image()`.
-            Some(ObjectHost::VideoConstructor) => self.video_constructor(dom, callee, arguments),
-            Some(ObjectHost::AudioConstructor) => self.audio_constructor(dom, callee, arguments),
-            Some(ObjectHost::XmlHttpRequestConstructor) => Err(JsError::type_error(
-                "XMLHttpRequest constructor requires 'new'",
-            )),
-            Some(ObjectHost::AbortControllerConstructor) => Err(JsError::type_error(
-                "AbortController constructor requires 'new'",
-            )),
-            Some(ObjectHost::FormDataConstructor) => {
-                Err(JsError::type_error("FormData constructor requires 'new'"))
-            }
-            // §25.2.5 `DataView`, §10.2.4 `TextEncoder` and
-            // §10.2.4.1 `TextDecoder` are all `new`-only.
-            Some(ObjectHost::TextEncoderConstructor) => Err(JsError::type_error(
-                "TextEncoder constructor requires 'new'",
-            )),
-            Some(ObjectHost::TextDecoderConstructor) => Err(JsError::type_error(
-                "TextDecoder constructor requires 'new'",
-            )),
-            Some(ObjectHost::DataViewConstructor) => {
-                Err(JsError::type_error("DataView constructor requires 'new'"))
-            }
-            Some(ObjectHost::ArrayBufferConstructor) => Err(JsError::type_error(
-                "ArrayBuffer constructor requires 'new'",
-            )),
-            Some(ObjectHost::SharedArrayBufferConstructor) => Err(JsError::type_error(
-                "SharedArrayBuffer constructor requires 'new'",
-            )),
-            Some(ObjectHost::ResponseConstructor) => {
-                Err(JsError::type_error("Response constructor requires 'new'"))
-            }
-            Some(ObjectHost::BlobConstructor) => self.blob_constructor(dom, callee, arguments),
-            Some(ObjectHost::WorkerConstructor) => {
-                Err(JsError::type_error("Worker constructor requires 'new'"))
-            }
-            Some(ObjectHost::ProxyConstructor) => {
-                Err(JsError::type_error("Proxy constructor requires 'new'"))
-            }
-            Some(ObjectHost::IntersectionObserverConstructor) => Err(JsError::type_error(
-                "IntersectionObserver constructor requires 'new'",
-            )),
-            Some(ObjectHost::MutationObserverConstructor) => Err(JsError::type_error(
-                "MutationObserver constructor requires 'new'",
-            )),
-            Some(ObjectHost::ResizeObserverConstructor) => Err(JsError::type_error(
-                "ResizeObserver constructor requires 'new'",
-            )),
-            Some(ObjectHost::CollectionConstructor(_)) => {
-                Err(JsError::type_error("collection constructors require 'new'"))
-            }
-            Some(ObjectHost::TypedArrayConstructor(_)) => Err(JsError::type_error(
-                "typed array constructors require 'new'",
-            )),
-            Some(ObjectHost::RegExpConstructor) => {
-                // `RegExp(re)` called without `new` behaves like construction,
-                // except that a same-realm pattern is returned unchanged.
-                self.regexp_constructor_value(dom, callee, arguments, true)
-            }
-            Some(ObjectHost::UrlConstructor) => self.url_constructor(dom, callee, arguments),
-            Some(ObjectHost::UrlSearchParamsConstructor) => {
-                self.url_search_params_constructor(dom, callee, arguments)
-            }
-            Some(ObjectHost::ErrorConstructor(kind)) => {
-                self.error_constructor(dom, callee, &JsValue::Undefined, kind, arguments)
-            }
-            // AggregateError (ECMA-262 20.5.7.1) may be called without `new`;
-            // its NewTarget is then the active function.
-            Some(ObjectHost::AggregateErrorConstructor) => {
-                self.aggregate_error_constructor(dom, callee, arguments)
-            }
-            Some(ObjectHost::SuppressedErrorConstructor) => {
-                self.suppressed_error_constructor(dom, &JsValue::Object(callee), arguments)
-            }
-            Some(ObjectHost::DisposableStackConstructor(kind)) => {
-                Err(JsError::type_error(if kind.is_async() {
-                    "AsyncDisposableStack constructor requires 'new'"
-                } else {
-                    "DisposableStack constructor requires 'new'"
-                }))
-            }
-            Some(ObjectHost::TemporalConstructor(_)) => {
-                Err(JsError::type_error("Temporal constructors require 'new'"))
-            }
-            Some(ObjectHost::IntlConstructor(
-                crate::runtime::builtins::intl::IntlKind::Segmenter,
-            )) => Err(JsError::type_error(
-                "Intl.Segmenter constructor requires 'new'",
-            )),
-            Some(ObjectHost::IntlConstructor(kind)) => {
-                self.intl_construct(dom, kind, callee, arguments)
-            }
-            Some(ObjectHost::DisposeAwaitResume { stack, rejected }) => {
-                let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-                self.resume_async_disposal(dom, stack, rejected, value)
-            }
-            // WebIDL §4.4's interface object has a constructor operation, so
-            // `DOMException("m", "NotFoundError")` without `new` constructs one
-            // exactly as `new DOMException("m", "NotFoundError")` does.
-            Some(ObjectHost::DomExceptionConstructor) => {
-                self.dom_exception_constructor(callee, arguments)
-            }
-            // Annex B.2.2.1.2 `RequireObjectCoercible(this)` runs before the
-            // argument, so a nullish receiver throws; a native call would
-            // otherwise see the global object in its place.
-            Some(ObjectHost::NativeFunction(NativeFunction::ObjectProtoSetter))
-                if matches!(receiver, JsValue::Null | JsValue::Undefined) =>
-            {
-                Err(JsError::type_error(
-                    "Object.prototype.__proto__ setter called on null or undefined",
-                ))
-            }
-            Some(ObjectHost::NativeFunction(NativeFunction::ObjectPrototypeToString)) => {
-                // `toString.call(primitive)` never materializes an object.
-                Ok(JsValue::String(JsString::from(
-                    self.object_to_string_tag(dom, &receiver)?,
-                )))
-            }
-            // §20.1.3.7 `Object.prototype.valueOf` is `ToObject(this)`: a
-            // primitive yields its wrapper, and a nullish receiver throws.
-            Some(ObjectHost::NativeFunction(NativeFunction::ObjectPrototypeValueOf)) => {
-                Ok(JsValue::Object(self.to_object(&receiver)?))
-            }
-            // ECMA-262 22.2.6.17 `RegExp.prototype.toString` step 2: a `this` that is
-            // not an Object is a `TypeError`, so a primitive or undefined receiver never
-            // reaches a wrapper or the global object.
-            Some(ObjectHost::NativeFunction(NativeFunction::RegExpToString)) => match receiver {
-                JsValue::Object(object) => {
-                    self.call_native(dom, NativeFunction::RegExpToString, object, arguments)
-                }
-                _ => Err(JsError::type_error(
-                    "RegExp.prototype.toString requires an object receiver",
-                )),
-            },
-            // ECMA-262 21.4.4.45 `Date.prototype[@@toPrimitive]` reads `this` as an
-            // Object, so a primitive receiver is a `TypeError`, not a wrapper.
-            Some(ObjectHost::NativeFunction(NativeFunction::DateSymbolToPrimitive)) => {
-                match receiver {
-                    JsValue::Object(object) => self.call_native(
-                        dom,
-                        NativeFunction::DateSymbolToPrimitive,
-                        object,
-                        arguments,
-                    ),
-                    _ => Err(JsError::type_error(
-                        "Date.prototype[Symbol.toPrimitive] called on a non-object",
-                    )),
-                }
-            }
-            Some(ObjectHost::NativeFunction(NativeFunction::FunctionPrototype)) => {
-                Ok(JsValue::Undefined)
-            }
-            // ECMA-262 20.2.3.5: a function written in source answers the text it
-            // was parsed from. A built-in or bound function answers the
-            // implementation-defined NativeFunction form, whose name must be a
-            // PropertyName, so a name that is not one is left out.
-            Some(ObjectHost::NativeFunction(NativeFunction::FunctionToString)) => {
-                let function = Self::require_callable_object(&receiver, &self.realm)?;
-                let source = match self.realm.host(function) {
-                    Some(ObjectHost::UserFunction(index) | ObjectHost::ArrowFunction(index)) => {
-                        self.functions
-                            .get(index)
-                            .and_then(|function| function.source.clone())
-                    }
-                    _ => None,
-                };
-                if let Some(source) = source {
-                    return Ok(JsValue::String(source.as_str().into()));
-                }
-                let name = self
-                    .realm
-                    .get_property(function, "name")
-                    .map_or_else(String::new, |value| (value.to_js_string()).to_lossy());
-                let is_identifier = |text: &str| {
-                    let mut characters = text.chars();
-                    characters
-                        .next()
-                        .is_some_and(|first| first == '_' || first == '$' || first.is_alphabetic())
-                        && characters.all(|character| {
-                            character == '_' || character == '$' || character.is_alphanumeric()
-                        })
-                };
-                let is_computed = |text: &str| text.starts_with('[') && text.ends_with(']');
-                let accessor = name
-                    .strip_prefix("get ")
-                    .or_else(|| name.strip_prefix("set "));
-                let named = is_identifier(&name)
-                    || is_computed(&name)
-                    || accessor.is_some_and(|rest| is_identifier(rest) || is_computed(rest));
-                let native_name = if named { name } else { String::new() };
-                Ok(JsValue::String(
-                    (format!("function {native_name}() {{ [native code] }}")).into(),
-                ))
-            }
-            // §20.2.3.6 `Function.prototype[@@hasInstance](V)`: `this` is `C`.
-            Some(ObjectHost::NativeFunction(NativeFunction::FunctionHasInstance)) => {
-                let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-                Ok(JsValue::Boolean(
-                    self.ordinary_has_instance(dom, &receiver, &value)?,
-                ))
-            }
-            Some(ObjectHost::ShadowRealmConstructor) => Err(JsError::type_error(
-                "ShadowRealm constructor requires 'new'",
-            )),
-            Some(ObjectHost::NativeFunction(NativeFunction::ShadowRealmEvaluate)) => {
-                self.shadow_realm_evaluate(dom, &receiver, arguments)
-            }
-            Some(ObjectHost::NativeFunction(NativeFunction::ShadowRealmImportValue)) => {
-                self.shadow_realm_import_value(dom, &receiver, arguments)
-            }
-            Some(ObjectHost::WrappedFunction(target)) => {
-                self.call_wrapped_function(dom, target, arguments, receiver)
-            }
-            Some(ObjectHost::NativeFunction(NativeFunction::FunctionCall)) => {
-                self.function_call(dom, &receiver, arguments)
-            }
-            Some(ObjectHost::NativeFunction(NativeFunction::FunctionApply)) => {
-                // apply(thisArg, [args...])
-                let callable = Self::require_callable_object(&receiver, &self.realm)?;
-                let this_argument = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-                // §20.2.3.1 step 3: `CreateListFromArrayLike`, which throws for a
-                // primitive argArray; `null` and `undefined` mean no arguments.
-                let call_arguments = match arguments.get(1) {
-                    None | Some(JsValue::Undefined | JsValue::Null) => Vec::new(),
-                    Some(list) => self.create_list_from_array_like(dom, list)?,
-                };
-                self.call_with_this(dom, callable, &call_arguments, this_argument)
-            }
-            Some(ObjectHost::NativeFunction(NativeFunction::FunctionBind)) => {
-                self.function_bind(dom, &receiver, arguments)
-            }
-            Some(ObjectHost::NativeFunction(NativeFunction::UrlToString)) => {
-                Ok(self.url_to_string(&receiver))
-            }
-            Some(ObjectHost::NativeFunction(
-                function @ (NativeFunction::UrlSearchParamsGet
-                | NativeFunction::UrlSearchParamsGetAll
-                | NativeFunction::UrlSearchParamsHas
-                | NativeFunction::UrlSearchParamsSet
-                | NativeFunction::UrlSearchParamsAppend
-                | NativeFunction::UrlSearchParamsDelete
-                | NativeFunction::UrlSearchParamsSort
-                | NativeFunction::UrlSearchParamsToString
-                | NativeFunction::UrlSearchParamsForEach
-                | NativeFunction::UrlSearchParamsKeys
-                | NativeFunction::UrlSearchParamsValues
-                | NativeFunction::UrlSearchParamsEntries
-                | NativeFunction::UrlSearchParamsSize),
-            )) => self.url_search_params_method(&receiver, function, arguments, dom),
-            // §20.1.3.3 `isPrototypeOf` returns false for a primitive V before
-            // ToObject(this), so only an object V reaches a nullish receiver's TypeError.
-            Some(ObjectHost::NativeFunction(NativeFunction::ObjectPrototypeIsPrototypeOf))
-                if matches!(receiver, JsValue::Null | JsValue::Undefined)
-                    && matches!(arguments.first(), Some(JsValue::Object(_))) =>
-            {
-                Err(JsError::type_error(
-                    "Object.prototype.isPrototypeOf called on null or undefined",
-                ))
-            }
-            // A built-in whose receiver is `RequireObjectCoercible`d gets the
-            // nullish `this` as a `TypeError`, not the global object.
-            Some(ObjectHost::NativeFunction(function))
-                if matches!(receiver, JsValue::Null | JsValue::Undefined)
-                    && function.requires_coercible_this() =>
-            {
-                Err(JsError::type_error(format!(
-                    "{function:?} called on null or undefined"
-                )))
-            }
-            // ECMA-262 22.2.6 accessors require an Object `this`; a primitive is a TypeError.
-            Some(ObjectHost::NativeFunction(NativeFunction::RegExpAccessor(_)))
-                if !matches!(receiver, JsValue::Object(_)) =>
-            {
-                Err(JsError::type_error(
-                    "RegExp accessor called on a non-object receiver",
-                ))
-            }
-            Some(ObjectHost::NativeFunction(
-                function @ (NativeFunction::RegExpSymbolMatch
-                | NativeFunction::RegExpSymbolMatchAll
-                | NativeFunction::RegExpSymbolReplace
-                | NativeFunction::RegExpSymbolSearch
-                | NativeFunction::RegExpSymbolSplit),
-            )) => {
-                // ECMA-262 22.2.6.8 step 2: `this` must be an Object, so the
-                // receiver is passed unboxed. Pins follow `call_native`.
-                let pinned = self.transient_roots.len();
-                self.transient_roots.extend(
-                    arguments
-                        .iter()
-                        .chain(std::iter::once(&receiver))
-                        .filter_map(|value| match value {
-                            JsValue::Object(object) => Some(*object),
-                            _ => None,
-                        }),
-                );
-                let result = self.regexp_symbol_method(dom, function, &receiver, arguments);
-                self.transient_roots.truncate(pinned);
-                result
-            }
-            Some(ObjectHost::NativeFunction(function)) => match &receiver {
-                JsValue::Object(object) => self.call_native(dom, function, *object, arguments),
-                // Iterator methods read `this` unchanged: a primitive is a TypeError, not a wrapper.
-                _ if crate::runtime::builtins::iterator::reads_receiver_unchanged(function) => Err(
-                    JsError::type_error("iterator method called on a non-object receiver"),
-                ),
-                _ if crate::runtime::builtins::object::requires_object_receiver(function) => {
-                    Err(JsError::type_error(
-                        "Error.prototype.toString requires that 'this' be an Object",
-                    ))
-                }
-                JsValue::Null | JsValue::Undefined
-                    if crate::runtime::builtins::array::is_array_prototype_method(function) =>
-                {
-                    Err(JsError::type_error(
-                        "Array.prototype method called on null or undefined",
-                    ))
-                }
-                JsValue::Null | JsValue::Undefined => {
-                    let global = self.realm.global_object();
-                    self.call_native(dom, function, global, arguments)
-                }
-                _ => {
-                    let receiver =
-                        self.coerce_member_base(&receiver, &format!("{function:?} receiver"))?;
-                    self.call_native(dom, function, receiver, arguments)
-                }
-            },
-            Some(ObjectHost::BoundFunction { function, receiver }) => {
-                self.call_native(dom, function, receiver, arguments)
-            }
-            Some(ObjectHost::BoundCallable {
-                target,
-                receiver,
-                arguments: bound_arguments,
-            }) => {
-                let mut combined = bound_arguments;
-                combined.extend_from_slice(arguments);
-                self.call_with_this(dom, target, &combined, receiver)
-            }
-            Some(ObjectHost::Proxy { .. }) => self.proxy_call(dom, callee, receiver, arguments),
-            Some(ObjectHost::UserFunction(index)) => {
-                if self
+        // Ordinary function calls are the overwhelming majority. Reading the
+        // host discriminant in place avoids cloning the whole ObjectHost enum
+        // just to dispatch; only user code runs inside call_user.
+        let user_function = match self.realm.host_ref(callee) {
+            Some(ObjectHost::UserFunction(index)) => Some((*index, true)),
+            Some(ObjectHost::ArrowFunction(index)) => Some((*index, false)),
+            _ => None,
+        };
+        let result = if let Some((index, create_arguments)) = user_function {
+            if create_arguments
+                && self
                     .functions
                     .get(index)
                     .and_then(|function| function.class.as_ref())
                     .is_some_and(|class| class.constructor)
+            {
+                Err(JsError::type_error(
+                    "class constructor cannot be invoked without 'new'",
+                ))
+            } else {
+                self.call_user(dom, callee, index, arguments, receiver, create_arguments)
+            }
+        } else {
+            match self.realm.host(callee) {
+                Some(ObjectHost::ObjectConstructor) => self.object_constructor(arguments),
+                Some(ObjectHost::ArrayConstructor) => self.array_constructor(arguments),
+                Some(ObjectHost::FunctionConstructor) => self.function_constructor(dom, arguments),
+                // ECMA-262 22.1.1.1 step 2.a: `String(symbol)` without `new` is the
+                // symbol's descriptive string, not a ToString (which would throw).
+                Some(ObjectHost::StringConstructor) => {
+                    Ok(JsValue::String(match arguments.first() {
+                        None => (String::new()).into(),
+                        Some(JsValue::Symbol(symbol)) => symbol.to_display(),
+                        Some(value) => self.to_string_value(dom, value)?,
+                    }))
+                }
+                Some(ObjectHost::NumberConstructor) => {
+                    Ok(JsValue::Number(match arguments.first() {
+                        None => 0.0,
+                        Some(value) => self.number_conversion(dom, value)?,
+                    }))
+                }
+                Some(ObjectHost::BigIntConstructor) => self.bigint_function(dom, arguments),
+                Some(ObjectHost::BooleanConstructor) => Ok(JsValue::Boolean(
+                    arguments.first().is_some_and(JsValue::is_truthy),
+                )),
+                // `Date()` called as a function yields the current time string.
+                Some(ObjectHost::DateConstructor) => Ok(JsValue::String(
+                    (Self::format_date_utc(Self::now_ms())).into(),
+                )),
+                Some(ObjectHost::SymbolInstance(_)) => {
+                    Err(JsError::type_error("Symbol wrapper is not callable"))
+                }
+                // `Symbol(desc)` creates a unique primitive symbol.
+                Some(ObjectHost::SymbolConstructor) => Ok(JsValue::Symbol(self.create_symbol(
+                    arguments.first().and_then(|value| {
+                        if matches!(value, JsValue::Undefined) {
+                            None
+                        } else {
+                            Some(value.to_js_string())
+                        }
+                    }),
+                ))),
+                Some(ObjectHost::EventConstructor) => {
+                    Err(JsError::type_error("Event constructor requires 'new'"))
+                }
+                Some(ObjectHost::Canvas(
+                    crate::runtime::builtins::canvas::CanvasObject::Constructor(_),
+                )) => Err(JsError::type_error("Constructor requires 'new'")),
+                Some(ObjectHost::DomConstructor) => Err(JsError::type_error("Illegal constructor")),
+                Some(ObjectHost::CssStyleSheetConstructor) => Err(JsError::type_error(
+                    "CSSStyleSheet constructor requires 'new'",
+                )),
+                Some(ObjectHost::DomNodeConstructor(_)) => Err(JsError::type_error(
+                    "Failed to construct a DOM node: please use the 'new' operator",
+                )),
+                Some(ObjectHost::RangeConstructor | ObjectHost::StaticRangeConstructor) => {
+                    Err(JsError::type_error(
+                        "Failed to construct a Range: please use the 'new' operator",
+                    ))
+                }
+                Some(ObjectHost::ImageConstructor) => self.image_constructor(dom, arguments),
+                // Legacy web compatibility: `Video()`/`Audio()` without `new`
+                // construct, exactly like `Image()`.
+                Some(ObjectHost::VideoConstructor) => {
+                    self.video_constructor(dom, callee, arguments)
+                }
+                Some(ObjectHost::AudioConstructor) => {
+                    self.audio_constructor(dom, callee, arguments)
+                }
+                Some(ObjectHost::XmlHttpRequestConstructor) => Err(JsError::type_error(
+                    "XMLHttpRequest constructor requires 'new'",
+                )),
+                Some(ObjectHost::AbortControllerConstructor) => Err(JsError::type_error(
+                    "AbortController constructor requires 'new'",
+                )),
+                Some(ObjectHost::FormDataConstructor) => {
+                    Err(JsError::type_error("FormData constructor requires 'new'"))
+                }
+                // §25.2.5 `DataView`, §10.2.4 `TextEncoder` and
+                // §10.2.4.1 `TextDecoder` are all `new`-only.
+                Some(ObjectHost::TextEncoderConstructor) => Err(JsError::type_error(
+                    "TextEncoder constructor requires 'new'",
+                )),
+                Some(ObjectHost::TextDecoderConstructor) => Err(JsError::type_error(
+                    "TextDecoder constructor requires 'new'",
+                )),
+                Some(ObjectHost::DataViewConstructor) => {
+                    Err(JsError::type_error("DataView constructor requires 'new'"))
+                }
+                Some(ObjectHost::ArrayBufferConstructor) => Err(JsError::type_error(
+                    "ArrayBuffer constructor requires 'new'",
+                )),
+                Some(ObjectHost::SharedArrayBufferConstructor) => Err(JsError::type_error(
+                    "SharedArrayBuffer constructor requires 'new'",
+                )),
+                Some(ObjectHost::ResponseConstructor) => {
+                    Err(JsError::type_error("Response constructor requires 'new'"))
+                }
+                Some(ObjectHost::BlobConstructor) => self.blob_constructor(dom, callee, arguments),
+                Some(ObjectHost::WorkerConstructor) => {
+                    Err(JsError::type_error("Worker constructor requires 'new'"))
+                }
+                Some(ObjectHost::ProxyConstructor) => {
+                    Err(JsError::type_error("Proxy constructor requires 'new'"))
+                }
+                Some(ObjectHost::IntersectionObserverConstructor) => Err(JsError::type_error(
+                    "IntersectionObserver constructor requires 'new'",
+                )),
+                Some(ObjectHost::MutationObserverConstructor) => Err(JsError::type_error(
+                    "MutationObserver constructor requires 'new'",
+                )),
+                Some(ObjectHost::ResizeObserverConstructor) => Err(JsError::type_error(
+                    "ResizeObserver constructor requires 'new'",
+                )),
+                Some(ObjectHost::CollectionConstructor(_)) => {
+                    Err(JsError::type_error("collection constructors require 'new'"))
+                }
+                Some(ObjectHost::TypedArrayConstructor(_)) => Err(JsError::type_error(
+                    "typed array constructors require 'new'",
+                )),
+                Some(ObjectHost::RegExpConstructor) => {
+                    // `RegExp(re)` called without `new` behaves like construction,
+                    // except that a same-realm pattern is returned unchanged.
+                    self.regexp_constructor_value(dom, callee, arguments, true)
+                }
+                Some(ObjectHost::UrlConstructor) => self.url_constructor(dom, callee, arguments),
+                Some(ObjectHost::UrlSearchParamsConstructor) => {
+                    self.url_search_params_constructor(dom, callee, arguments)
+                }
+                Some(ObjectHost::ErrorConstructor(kind)) => {
+                    self.error_constructor(dom, callee, &JsValue::Undefined, kind, arguments)
+                }
+                // AggregateError (ECMA-262 20.5.7.1) may be called without `new`;
+                // its NewTarget is then the active function.
+                Some(ObjectHost::AggregateErrorConstructor) => {
+                    self.aggregate_error_constructor(dom, callee, arguments)
+                }
+                Some(ObjectHost::SuppressedErrorConstructor) => {
+                    self.suppressed_error_constructor(dom, &JsValue::Object(callee), arguments)
+                }
+                Some(ObjectHost::DisposableStackConstructor(kind)) => {
+                    Err(JsError::type_error(if kind.is_async() {
+                        "AsyncDisposableStack constructor requires 'new'"
+                    } else {
+                        "DisposableStack constructor requires 'new'"
+                    }))
+                }
+                Some(ObjectHost::TemporalConstructor(_)) => {
+                    Err(JsError::type_error("Temporal constructors require 'new'"))
+                }
+                Some(ObjectHost::IntlConstructor(
+                    crate::runtime::builtins::intl::IntlKind::Segmenter,
+                )) => Err(JsError::type_error(
+                    "Intl.Segmenter constructor requires 'new'",
+                )),
+                Some(ObjectHost::IntlConstructor(kind)) => {
+                    self.intl_construct(dom, kind, callee, arguments)
+                }
+                Some(ObjectHost::DisposeAwaitResume { stack, rejected }) => {
+                    let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                    self.resume_async_disposal(dom, stack, rejected, value)
+                }
+                // WebIDL §4.4's interface object has a constructor operation, so
+                // `DOMException("m", "NotFoundError")` without `new` constructs one
+                // exactly as `new DOMException("m", "NotFoundError")` does.
+                Some(ObjectHost::DomExceptionConstructor) => {
+                    self.dom_exception_constructor(callee, arguments)
+                }
+                // Annex B.2.2.1.2 `RequireObjectCoercible(this)` runs before the
+                // argument, so a nullish receiver throws; a native call would
+                // otherwise see the global object in its place.
+                Some(ObjectHost::NativeFunction(NativeFunction::ObjectProtoSetter))
+                    if matches!(receiver, JsValue::Null | JsValue::Undefined) =>
                 {
-                    return Err(JsError::type_error(
-                        "class constructor cannot be invoked without 'new'",
-                    ));
+                    Err(JsError::type_error(
+                        "Object.prototype.__proto__ setter called on null or undefined",
+                    ))
                 }
-                self.call_user(dom, callee, index, arguments, receiver, true)
-            }
-            Some(ObjectHost::ArrowFunction(index)) => {
-                self.call_user(dom, callee, index, arguments, receiver, false)
-            }
-            Some(ObjectHost::AsyncResume {
-                coroutine,
-                rejected,
-            }) => {
-                let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-                let resume = if rejected {
-                    Resume::Throw(value)
-                } else {
-                    Resume::Next(value)
-                };
-                self.async_continue(dom, coroutine, resume);
-                Ok(JsValue::Undefined)
-            }
-            Some(ObjectHost::AsyncFromSyncValue { done }) => {
-                let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-                self.iteration_result(value, done)
-            }
-            Some(ObjectHost::AsyncFromSyncClose { iterator }) => {
-                let reason = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-                // IteratorClose with a throw completion: errors from closing are dropped.
-                let _ = self.close_iterator_object(dom, iterator);
-                Err(JsError::thrown(reason))
-            }
-            Some(ObjectHost::PromiseSettler {
-                promise,
-                fulfilled,
-                pair,
-            }) => {
-                let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-                self.call_promise_settler(dom, promise, fulfilled, pair, &value)?;
-                Ok(JsValue::Undefined)
-            }
-            Some(ObjectHost::AsyncModuleStep { module, rejected }) => {
-                let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-                self.async_module_step(dom, &module, rejected, &value);
-                Ok(JsValue::Undefined)
-            }
-            Some(ObjectHost::DynamicImportLinked {
-                module,
-                promise,
-                object,
-                phase,
-            }) => {
-                self.continue_dynamic_import(dom, &module, promise, object, phase)?;
-                Ok(JsValue::Undefined)
-            }
-            Some(ObjectHost::ModuleNamespaceOf { module, deferred }) => self
-                .module_namespace(&module, deferred)
-                .map(JsValue::Object),
-            Some(ObjectHost::ShadowRealmImportFulfilled { realm, export_name }) => {
-                let namespace = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-                self.shadow_import_export(dom, realm, &namespace, &export_name)
-            }
-            Some(ObjectHost::ShadowRealmImportRejected) => Err(JsError::type_error(
-                "ShadowRealm.prototype.importValue could not load the module",
-            )),
-            _ => {
-                // A host call of a non-callable is a real TypeError on the
-                // platform, with a stack. Build it as an error object so the
-                // embedding can report where the call was made.
-                let keys = self
-                    .realm
-                    .own_property_names(callee)
-                    .map(|names| names.join(","))
-                    .unwrap_or_default();
-                let mut message = format!(
-                    "value is not callable (callee host {:?}, keys [{keys}])",
-                    self.realm.host(callee)
-                );
-                if Self::frame_offsets_enabled() {
-                    use std::fmt::Write as _;
-                    let _ = write!(message, " stack {:?}", self.debug_call_stack());
+                Some(ObjectHost::NativeFunction(NativeFunction::ObjectPrototypeToString)) => {
+                    // `toString.call(primitive)` never materializes an object.
+                    Ok(JsValue::String(JsString::from(
+                        self.object_to_string_tag(dom, &receiver)?,
+                    )))
                 }
-                Err(
-                    match self.construct_standard_error(ErrorKind::TypeError, &message) {
-                        Ok(value) => JsError::thrown(value),
-                        Err(error) => error,
-                    },
-                )
+                // §20.1.3.7 `Object.prototype.valueOf` is `ToObject(this)`: a
+                // primitive yields its wrapper, and a nullish receiver throws.
+                Some(ObjectHost::NativeFunction(NativeFunction::ObjectPrototypeValueOf)) => {
+                    Ok(JsValue::Object(self.to_object(&receiver)?))
+                }
+                // ECMA-262 22.2.6.17 `RegExp.prototype.toString` step 2: a `this` that is
+                // not an Object is a `TypeError`, so a primitive or undefined receiver never
+                // reaches a wrapper or the global object.
+                Some(ObjectHost::NativeFunction(NativeFunction::RegExpToString)) => {
+                    match receiver {
+                        JsValue::Object(object) => {
+                            self.call_native(dom, NativeFunction::RegExpToString, object, arguments)
+                        }
+                        _ => Err(JsError::type_error(
+                            "RegExp.prototype.toString requires an object receiver",
+                        )),
+                    }
+                }
+                // ECMA-262 21.4.4.45 `Date.prototype[@@toPrimitive]` reads `this` as an
+                // Object, so a primitive receiver is a `TypeError`, not a wrapper.
+                Some(ObjectHost::NativeFunction(NativeFunction::DateSymbolToPrimitive)) => {
+                    match receiver {
+                        JsValue::Object(object) => self.call_native(
+                            dom,
+                            NativeFunction::DateSymbolToPrimitive,
+                            object,
+                            arguments,
+                        ),
+                        _ => Err(JsError::type_error(
+                            "Date.prototype[Symbol.toPrimitive] called on a non-object",
+                        )),
+                    }
+                }
+                Some(ObjectHost::NativeFunction(NativeFunction::FunctionPrototype)) => {
+                    Ok(JsValue::Undefined)
+                }
+                // ECMA-262 20.2.3.5: a function written in source answers the text it
+                // was parsed from. A built-in or bound function answers the
+                // implementation-defined NativeFunction form, whose name must be a
+                // PropertyName, so a name that is not one is left out.
+                Some(ObjectHost::NativeFunction(NativeFunction::FunctionToString)) => {
+                    let function = Self::require_callable_object(&receiver, &self.realm)?;
+                    let source = match self.realm.host(function) {
+                        Some(
+                            ObjectHost::UserFunction(index) | ObjectHost::ArrowFunction(index),
+                        ) => self
+                            .functions
+                            .get(index)
+                            .and_then(|function| function.source.clone()),
+                        _ => None,
+                    };
+                    if let Some(source) = source {
+                        return Ok(JsValue::String(source.as_str().into()));
+                    }
+                    let name = self
+                        .realm
+                        .get_property(function, "name")
+                        .map_or_else(String::new, |value| (value.to_js_string()).to_lossy());
+                    let is_identifier = |text: &str| {
+                        let mut characters = text.chars();
+                        characters.next().is_some_and(|first| {
+                            first == '_' || first == '$' || first.is_alphabetic()
+                        }) && characters.all(|character| {
+                            character == '_' || character == '$' || character.is_alphanumeric()
+                        })
+                    };
+                    let is_computed = |text: &str| text.starts_with('[') && text.ends_with(']');
+                    let accessor = name
+                        .strip_prefix("get ")
+                        .or_else(|| name.strip_prefix("set "));
+                    let named = is_identifier(&name)
+                        || is_computed(&name)
+                        || accessor.is_some_and(|rest| is_identifier(rest) || is_computed(rest));
+                    let native_name = if named { name } else { String::new() };
+                    Ok(JsValue::String(
+                        (format!("function {native_name}() {{ [native code] }}")).into(),
+                    ))
+                }
+                // §20.2.3.6 `Function.prototype[@@hasInstance](V)`: `this` is `C`.
+                Some(ObjectHost::NativeFunction(NativeFunction::FunctionHasInstance)) => {
+                    let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                    Ok(JsValue::Boolean(
+                        self.ordinary_has_instance(dom, &receiver, &value)?,
+                    ))
+                }
+                Some(ObjectHost::ShadowRealmConstructor) => Err(JsError::type_error(
+                    "ShadowRealm constructor requires 'new'",
+                )),
+                Some(ObjectHost::NativeFunction(NativeFunction::ShadowRealmEvaluate)) => {
+                    self.shadow_realm_evaluate(dom, &receiver, arguments)
+                }
+                Some(ObjectHost::NativeFunction(NativeFunction::ShadowRealmImportValue)) => {
+                    self.shadow_realm_import_value(dom, &receiver, arguments)
+                }
+                Some(ObjectHost::WrappedFunction(target)) => {
+                    self.call_wrapped_function(dom, target, arguments, receiver)
+                }
+                Some(ObjectHost::NativeFunction(NativeFunction::FunctionCall)) => {
+                    self.function_call(dom, &receiver, arguments)
+                }
+                Some(ObjectHost::NativeFunction(NativeFunction::FunctionApply)) => {
+                    // apply(thisArg, [args...])
+                    let callable = Self::require_callable_object(&receiver, &self.realm)?;
+                    let this_argument = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                    // §20.2.3.1 step 3: `CreateListFromArrayLike`, which throws for a
+                    // primitive argArray; `null` and `undefined` mean no arguments.
+                    let call_arguments = match arguments.get(1) {
+                        None | Some(JsValue::Undefined | JsValue::Null) => Vec::new(),
+                        Some(list) => self.create_list_from_array_like(dom, list)?,
+                    };
+                    self.call_with_this(dom, callable, &call_arguments, this_argument)
+                }
+                Some(ObjectHost::NativeFunction(NativeFunction::FunctionBind)) => {
+                    self.function_bind(dom, &receiver, arguments)
+                }
+                Some(ObjectHost::NativeFunction(NativeFunction::UrlToString)) => {
+                    Ok(self.url_to_string(&receiver))
+                }
+                Some(ObjectHost::NativeFunction(
+                    function @ (NativeFunction::UrlSearchParamsGet
+                    | NativeFunction::UrlSearchParamsGetAll
+                    | NativeFunction::UrlSearchParamsHas
+                    | NativeFunction::UrlSearchParamsSet
+                    | NativeFunction::UrlSearchParamsAppend
+                    | NativeFunction::UrlSearchParamsDelete
+                    | NativeFunction::UrlSearchParamsSort
+                    | NativeFunction::UrlSearchParamsToString
+                    | NativeFunction::UrlSearchParamsForEach
+                    | NativeFunction::UrlSearchParamsKeys
+                    | NativeFunction::UrlSearchParamsValues
+                    | NativeFunction::UrlSearchParamsEntries
+                    | NativeFunction::UrlSearchParamsSize),
+                )) => self.url_search_params_method(&receiver, function, arguments, dom),
+                // §20.1.3.3 `isPrototypeOf` returns false for a primitive V before
+                // ToObject(this), so only an object V reaches a nullish receiver's TypeError.
+                Some(ObjectHost::NativeFunction(NativeFunction::ObjectPrototypeIsPrototypeOf))
+                    if matches!(receiver, JsValue::Null | JsValue::Undefined)
+                        && matches!(arguments.first(), Some(JsValue::Object(_))) =>
+                {
+                    Err(JsError::type_error(
+                        "Object.prototype.isPrototypeOf called on null or undefined",
+                    ))
+                }
+                // A built-in whose receiver is `RequireObjectCoercible`d gets the
+                // nullish `this` as a `TypeError`, not the global object.
+                Some(ObjectHost::NativeFunction(function))
+                    if matches!(receiver, JsValue::Null | JsValue::Undefined)
+                        && function.requires_coercible_this() =>
+                {
+                    Err(JsError::type_error(format!(
+                        "{function:?} called on null or undefined"
+                    )))
+                }
+                // ECMA-262 22.2.6 accessors require an Object `this`; a primitive is a TypeError.
+                Some(ObjectHost::NativeFunction(NativeFunction::RegExpAccessor(_)))
+                    if !matches!(receiver, JsValue::Object(_)) =>
+                {
+                    Err(JsError::type_error(
+                        "RegExp accessor called on a non-object receiver",
+                    ))
+                }
+                Some(ObjectHost::NativeFunction(
+                    function @ (NativeFunction::RegExpSymbolMatch
+                    | NativeFunction::RegExpSymbolMatchAll
+                    | NativeFunction::RegExpSymbolReplace
+                    | NativeFunction::RegExpSymbolSearch
+                    | NativeFunction::RegExpSymbolSplit),
+                )) => {
+                    // ECMA-262 22.2.6.8 step 2: `this` must be an Object, so the
+                    // receiver is passed unboxed. Pins follow `call_native`.
+                    let pinned = self.transient_roots.len();
+                    self.transient_roots.extend(
+                        arguments
+                            .iter()
+                            .chain(std::iter::once(&receiver))
+                            .filter_map(|value| match value {
+                                JsValue::Object(object) => Some(*object),
+                                _ => None,
+                            }),
+                    );
+                    let result = self.regexp_symbol_method(dom, function, &receiver, arguments);
+                    self.transient_roots.truncate(pinned);
+                    result
+                }
+                Some(ObjectHost::NativeFunction(function)) => match &receiver {
+                    JsValue::Object(object) => self.call_native(dom, function, *object, arguments),
+                    primitive @ (JsValue::String(_)
+                    | JsValue::Number(_)
+                    | JsValue::Boolean(_)
+                    | JsValue::BigInt(_))
+                        if uses_primitive_receiver_native(function) =>
+                    {
+                        let primitive = primitive.clone();
+                        self.call_native_with_primitive_receiver(
+                            dom, function, primitive, arguments,
+                        )
+                    }
+                    // Iterator methods read `this` unchanged: a primitive is a TypeError, not a wrapper.
+                    _ if crate::runtime::builtins::iterator::reads_receiver_unchanged(function) => {
+                        Err(JsError::type_error(
+                            "iterator method called on a non-object receiver",
+                        ))
+                    }
+                    _ if crate::runtime::builtins::object::requires_object_receiver(function) => {
+                        Err(JsError::type_error(
+                            "Error.prototype.toString requires that 'this' be an Object",
+                        ))
+                    }
+                    JsValue::Null | JsValue::Undefined
+                        if crate::runtime::builtins::array::is_array_prototype_method(function) =>
+                    {
+                        Err(JsError::type_error(
+                            "Array.prototype method called on null or undefined",
+                        ))
+                    }
+                    JsValue::Null | JsValue::Undefined => {
+                        let global = self.realm.global_object();
+                        self.call_native(dom, function, global, arguments)
+                    }
+                    _ => {
+                        let receiver =
+                            self.coerce_member_base(&receiver, &format!("{function:?} receiver"))?;
+                        self.call_native(dom, function, receiver, arguments)
+                    }
+                },
+                Some(ObjectHost::BoundFunction { function, receiver }) => {
+                    self.call_native(dom, function, receiver, arguments)
+                }
+                Some(ObjectHost::BoundCallable {
+                    target,
+                    receiver,
+                    arguments: bound_arguments,
+                }) => {
+                    let mut combined = bound_arguments;
+                    combined.extend_from_slice(arguments);
+                    self.call_with_this(dom, target, &combined, receiver)
+                }
+                Some(ObjectHost::Proxy { .. }) => self.proxy_call(dom, callee, receiver, arguments),
+                Some(ObjectHost::UserFunction(index)) => {
+                    if self
+                        .functions
+                        .get(index)
+                        .and_then(|function| function.class.as_ref())
+                        .is_some_and(|class| class.constructor)
+                    {
+                        return Err(JsError::type_error(
+                            "class constructor cannot be invoked without 'new'",
+                        ));
+                    }
+                    self.call_user(dom, callee, index, arguments, receiver, true)
+                }
+                Some(ObjectHost::ArrowFunction(index)) => {
+                    self.call_user(dom, callee, index, arguments, receiver, false)
+                }
+                Some(ObjectHost::AsyncResume {
+                    coroutine,
+                    rejected,
+                }) => {
+                    let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                    let resume = if rejected {
+                        Resume::Throw(value)
+                    } else {
+                        Resume::Next(value)
+                    };
+                    self.async_continue(dom, coroutine, resume);
+                    Ok(JsValue::Undefined)
+                }
+                Some(ObjectHost::AsyncFromSyncValue { done }) => {
+                    let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                    self.iteration_result(value, done)
+                }
+                Some(ObjectHost::AsyncFromSyncClose { iterator }) => {
+                    let reason = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                    // IteratorClose with a throw completion: errors from closing are dropped.
+                    let _ = self.close_iterator_object(dom, iterator);
+                    Err(JsError::thrown(reason))
+                }
+                Some(ObjectHost::PromiseSettler {
+                    promise,
+                    fulfilled,
+                    pair,
+                }) => {
+                    let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                    self.call_promise_settler(dom, promise, fulfilled, pair, &value)?;
+                    Ok(JsValue::Undefined)
+                }
+                Some(ObjectHost::AsyncModuleStep { module, rejected }) => {
+                    let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                    self.async_module_step(dom, &module, rejected, &value);
+                    Ok(JsValue::Undefined)
+                }
+                Some(ObjectHost::DynamicImportLinked {
+                    module,
+                    promise,
+                    object,
+                    phase,
+                }) => {
+                    self.continue_dynamic_import(dom, &module, promise, object, phase)?;
+                    Ok(JsValue::Undefined)
+                }
+                Some(ObjectHost::ModuleNamespaceOf { module, deferred }) => self
+                    .module_namespace(&module, deferred)
+                    .map(JsValue::Object),
+                Some(ObjectHost::ShadowRealmImportFulfilled { realm, export_name }) => {
+                    let namespace = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                    self.shadow_import_export(dom, realm, &namespace, &export_name)
+                }
+                Some(ObjectHost::ShadowRealmImportRejected) => Err(JsError::type_error(
+                    "ShadowRealm.prototype.importValue could not load the module",
+                )),
+                _ => {
+                    // A host call of a non-callable is a real TypeError on the
+                    // platform, with a stack. Build it as an error object so the
+                    // embedding can report where the call was made.
+                    let keys = self
+                        .realm
+                        .own_property_names(callee)
+                        .map(|names| names.join(","))
+                        .unwrap_or_default();
+                    let mut message = format!(
+                        "value is not callable (callee host {:?}, keys [{keys}])",
+                        self.realm.host(callee)
+                    );
+                    if Self::frame_offsets_enabled() {
+                        use std::fmt::Write as _;
+                        let _ = write!(message, " stack {:?}", self.debug_call_stack());
+                    }
+                    Err(
+                        match self.construct_standard_error(ErrorKind::TypeError, &message) {
+                            Ok(value) => JsError::thrown(value),
+                            Err(error) => error,
+                        },
+                    )
+                }
             }
         };
         self.calls_active = self.calls_active.saturating_sub(1);
@@ -7937,46 +8560,64 @@ impl JsRuntime {
         };
         // The parameter record is built before the scope swap, so a failed
         // allocation of the arguments object leaves the caller's frame untouched.
-        let mut call_environment = EnvironmentRecord {
-            function_scope: true,
-            ..EnvironmentRecord::default()
+        let call_environment = if let Some(environment) = self.call_environment_pool.pop() {
+            {
+                let mut record = environment.borrow_mut();
+                record.bindings.clear();
+                record.function_scope = true;
+                record.simple_catch_parameter = None;
+                record.deletable.clear();
+                record.parameter_scope = false;
+                record.imports.clear();
+                record.module = None;
+                record.with_object = None;
+                record.disposables.clear();
+            }
+            environment
+        } else {
+            Rc::new(RefCell::new(EnvironmentRecord {
+                function_scope: true,
+                ..EnvironmentRecord::default()
+            }))
         };
-        // Every non-arrow function binds its own `this`; a derived
-        // constructor starts with an uninitialized binding that `super()`
-        // replaces, so reading `this` before then is a ReferenceError.
-        if !function.arrow {
-            let derived_constructor = function
-                .class
-                .as_ref()
-                .is_some_and(|class| class.constructor && class.derived);
-            call_environment.bindings.insert(
-                "this".to_owned(),
-                Binding {
-                    value: receiver.clone(),
-                    mutable: true,
-                    initialized: !derived_constructor,
-                    kind: VariableKind::Var,
-                },
-            );
-        }
-        // A parameter list with any default initializer is "non-simple" per
-        // spec: every parameter binding is created uninitialized first so a
-        // default that reads a later (or its own) parameter observes the
-        // temporal dead zone instead of an outer binding.
-        if function.has_defaults {
-            for parameter in &function.parameters {
+        {
+            let mut call_environment = call_environment.borrow_mut();
+            // Every non-arrow function binds its own `this`; a derived
+            // constructor starts with an uninitialized binding that `super()`
+            // replaces, so reading `this` before then is a ReferenceError.
+            if !function.arrow {
+                let derived_constructor = function
+                    .class
+                    .as_ref()
+                    .is_some_and(|class| class.constructor && class.derived);
                 call_environment.bindings.insert(
-                    parameter.clone(),
+                    self.this_binding_key.clone(),
                     Binding {
-                        value: JsValue::Undefined,
+                        value: receiver.clone(),
                         mutable: true,
-                        initialized: false,
+                        initialized: !derived_constructor,
                         kind: VariableKind::Var,
                     },
                 );
             }
+            // A parameter list with any default initializer is "non-simple" per
+            // spec: every parameter binding is created uninitialized first so a
+            // default that reads a later (or its own) parameter observes the
+            // temporal dead zone instead of an outer binding.
+            if function.has_defaults {
+                for parameter in function.parameters.iter() {
+                    call_environment.bindings.insert(
+                        parameter.clone(),
+                        Binding {
+                            value: JsValue::Undefined,
+                            mutable: true,
+                            initialized: false,
+                            kind: VariableKind::Var,
+                        },
+                    );
+                }
+            }
         }
-        let call_environment = Rc::new(RefCell::new(call_environment));
         // The arguments object links to the parameter record, so it is made
         // once that record exists. A failed allocation returns before the
         // scope swap below. The values it copies and the receiver are pinned
@@ -7988,7 +8629,7 @@ impl JsRuntime {
             && !function
                 .parameters
                 .iter()
-                .any(|parameter| parameter == "arguments");
+                .any(|parameter| &**parameter == "arguments");
         if arguments_needed {
             let pinned = self.transient_roots.len();
             self.transient_roots.extend(
@@ -8004,7 +8645,7 @@ impl JsRuntime {
                 self.create_arguments_object(callee, &function, arguments, &call_environment);
             self.transient_roots.truncate(pinned);
             call_environment.borrow_mut().bindings.insert(
-                "arguments".to_owned(),
+                self.arguments_binding_key.clone(),
                 Binding {
                     value: JsValue::Object(created?),
                     mutable: true,
@@ -8111,7 +8752,8 @@ impl JsRuntime {
             finished_chain.clear();
             self.environment_pool.push(finished_chain);
         }
-        match result? {
+        let call_environment_uncaptured = Rc::strong_count(&call_environment) == 1;
+        let outcome = result.and_then(|completion| match completion {
             Completion::Normal(_) if constructor => Ok(final_this.unwrap_or(JsValue::Undefined)),
             Completion::Normal(_) => Ok(JsValue::Undefined),
             // `return;` (or `return undefined`) from a constructor yields its `this`
@@ -8126,7 +8768,20 @@ impl JsRuntime {
                 "loop control escaped a function body",
                 None,
             )),
+        });
+        if call_environment_uncaptured && self.call_environment_pool.len() < 32 {
+            let reusable = match call_environment.try_borrow_mut() {
+                Ok(mut environment) if environment.bindings.capacity() <= 128 => {
+                    environment.bindings.clear();
+                    true
+                }
+                _ => false,
+            };
+            if reusable {
+                self.call_environment_pool.push(call_environment);
+            }
         }
+        outcome
     }
 
     /// `CreateMappedArgumentsObject` (ECMA-262 10.4) for a sloppy function with a
@@ -8144,63 +8799,17 @@ impl JsRuntime {
         // A parameter list is simple (IsSimpleParameterList) when it has no
         // defaults, no rest element and no destructuring; only a sloppy function
         // with a simple list gets a mapped object.
-        let simple = function.simple_parameters;
-        let map = (simple && !function.strict).then(|| {
+        let map = (function.simple_parameters && !function.strict).then(|| {
             // CreateMappedArgumentsObject: a repeated parameter name maps only at its
-            // last position, and an index maps only when an argument was passed for it.
-            let mut seen = BTreeSet::new();
-            let mut names = BTreeMap::new();
-            for (index, name) in function.parameters.iter().enumerate().rev() {
-                if seen.insert(name.as_str()) && index < arguments.len() {
-                    names.insert(index.to_string(), name.clone());
-                }
-            }
-            ArgumentsMap::new(environment.clone(), names)
+            // last position, and an index maps only when an argument was passed for it;
+            // the shared plan carries both facts without per-call maps.
+            ArgumentsMap::new(
+                environment.clone(),
+                function.arguments_plan.clone(),
+                arguments.len(),
+            )
         });
-        let mapped = map.is_some();
-        let object = self.realm.create_arguments_object(map);
-        // Both creation operations: one writable, enumerable, configurable
-        // property per argument.
-        for (index, value) in arguments.iter().enumerate() {
-            self.realm.define_property(
-                object,
-                index.to_string(),
-                PropertyDescriptor::data(value.clone()),
-            );
-        }
-        let length = JsValue::Number(f64::from(
-            u32::try_from(arguments.len()).unwrap_or(u32::MAX),
-        ));
-        self.realm.define_property(
-            object,
-            "length".to_owned(),
-            PropertyDescriptor::builtin(length),
-        );
-        // `@@iterator` is %Array.prototype.values%, writable, non-enumerable and
-        // configurable.
-        self.realm.define_symbol_property(
-            object,
-            &JsSymbol::well_known("@@iterator"),
-            PropertyDescriptor::builtin(JsValue::Object(self.realm.array_prototype_values())),
-        );
-        // A mapped object's `callee` is the function itself. An unmapped one's is
-        // an accessor that throws, which is `%ThrowTypeError%` and non-configurable.
-        let callee_property = if mapped {
-            PropertyDescriptor::builtin(JsValue::Object(callee))
-        } else {
-            let thrower = self.realm.throw_type_error();
-            PropertyDescriptor {
-                value: JsValue::Undefined,
-                writable: false,
-                getter: Some(thrower),
-                setter: Some(thrower),
-                enumerable: false,
-                configurable: false,
-            }
-        };
-        self.realm
-            .define_property(object, "callee".to_owned(), callee_property);
-        Ok(object)
+        Ok(self.realm.create_arguments_object(map, arguments, callee))
     }
 
     /// Bind a user function's parameters in order. Each parameter takes its
@@ -8250,7 +8859,7 @@ impl JsRuntime {
             };
             {
                 let mut environment = call_environment.borrow_mut();
-                match environment.bindings.get_mut(parameter) {
+                match environment.bindings.get_mut(&**parameter) {
                     Some(binding) => {
                         binding.value = value;
                         binding.initialized = true;
@@ -8319,6 +8928,24 @@ impl JsRuntime {
         result
     }
 
+    /// Run a builtin whose receiver is a primitive without allocating the
+    /// wrapper `ToObject` would create. The primitive lives in
+    /// `primitive_receiver` while the native runs; the saved value restores the
+    /// outer call when a nested call or user callback changes it.
+    fn call_native_with_primitive_receiver(
+        &mut self,
+        dom: &mut Dom,
+        function: NativeFunction,
+        receiver: JsValue,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let previous = self.primitive_receiver.replace(receiver);
+        let placeholder = self.realm.global_object();
+        let result = self.call_native(dom, function, placeholder, arguments);
+        self.primitive_receiver = previous;
+        result
+    }
+
     pub(super) fn require_callable_object(
         value: &JsValue,
         realm: &Realm,
@@ -8380,6 +9007,68 @@ impl JsRuntime {
 
     /// Accept an object receiver for member access, wrapping primitives that
     /// carry methods (strings) instead of rejecting them outright.
+    /// `GetV` for a primitive base without first materialising a wrapper
+    /// object. Every `"str".charAt(i)` and `(1).toFixed(2)` used to allocate a
+    /// short-lived wrapper, look the method up through it and box the receiver
+    /// again for the call; on string-heavy bundles that churn alone dominated
+    /// GC. String length and indexed code units answer directly, and an
+    /// ordinary prototype data property is read straight from the prototype
+    /// chain. Only an accessor (whose getter needs a boxed `this`) or an
+    /// uncommon exotic member falls back to `ToObject` + `get_member`.
+    pub(super) fn get_primitive_member(
+        &mut self,
+        dom: &mut Dom,
+        value: &JsValue,
+        property: &str,
+    ) -> Result<JsValue, JsError> {
+        let prototype = match value {
+            JsValue::String(text) => {
+                if property == "length" {
+                    #[allow(
+                        clippy::cast_precision_loss,
+                        reason = "string lengths stay far below any precision boundary"
+                    )]
+                    return Ok(JsValue::Number(text.len() as f64));
+                }
+                if let Some(index) = canonical_index(property) {
+                    let index = index as usize;
+                    if index < text.len() {
+                        return Ok(JsValue::String(JsString::from_unit(
+                            text.unit_at(index).unwrap_or(0),
+                        )));
+                    }
+                }
+                self.realm.string_prototype()
+            }
+            JsValue::Number(_) => self.realm.number_primitive_prototype(),
+            JsValue::Boolean(_) => self.realm.boolean_primitive_prototype(),
+            JsValue::BigInt(_) => self.realm.bigint_prototype(),
+            // A symbol's members live on Symbol.prototype either way; boxing
+            // is rare enough for symbols and keeps SymbolInstance brand checks
+            // working without adding another special case here.
+            JsValue::Symbol(_) => return self.boxed_primitive_member(dom, value, property),
+            JsValue::Null | JsValue::Undefined | JsValue::Object(_) => {
+                return self.boxed_primitive_member(dom, value, property);
+            }
+        };
+        if let Some(descriptor) = self.realm.get_descriptor(prototype, property)
+            && !descriptor.is_accessor()
+        {
+            return Ok(descriptor.value);
+        }
+        self.boxed_primitive_member(dom, value, property)
+    }
+
+    fn boxed_primitive_member(
+        &mut self,
+        dom: &mut Dom,
+        value: &JsValue,
+        property: &str,
+    ) -> Result<JsValue, JsError> {
+        let object = self.to_object(value)?;
+        self.get_member(dom, object, property)
+    }
+
     pub(super) fn coerce_member_base(
         &mut self,
         value: &JsValue,
@@ -8397,6 +9086,24 @@ impl JsRuntime {
                 context.trim_start_matches('.')
             ))),
             _ => self.to_object(value),
+        }
+    }
+
+    /// Coerces the base of a computed property write/read-in-progress. The key
+    /// is converted to text only when the base is nullish and the `TypeError`
+    /// message names it; an ordinary write leaves the key for `ToPropertyKey`.
+    fn coerce_member_base_for_key(
+        &mut self,
+        base: &JsValue,
+        key: &JsValue,
+    ) -> Result<ObjectId, JsError> {
+        match base {
+            JsValue::Object(object) => Ok(*object),
+            JsValue::Null | JsValue::Undefined => {
+                let text = key.to_js_string();
+                text.with_key(|text| self.coerce_member_base(base, text))
+            }
+            _ => self.to_object(base),
         }
     }
 
@@ -8454,6 +9161,51 @@ impl JsRuntime {
         self.transient_roots.push(object);
         Ok(object)
     }
+}
+
+/// Whether `function` reads a primitive receiver through the runtime's
+/// primitive-receiver helpers and therefore must not be boxed first. Keep this
+/// list to builtins that only consume the primitive string/number/boolean and
+/// never leak the receiver object: generic `Array.prototype` methods called on
+/// a primitive still take the wrapper path so their ordinary-object
+/// coercions stay observable.
+fn uses_primitive_receiver_native(function: NativeFunction) -> bool {
+    matches!(
+        function,
+        NativeFunction::StrCharAt
+            | NativeFunction::StrCharCodeAt
+            | NativeFunction::StrCodePointAt
+            | NativeFunction::StrAt
+            | NativeFunction::StrIndexOf
+            | NativeFunction::StrLastIndexOf
+            | NativeFunction::StrIncludes
+            | NativeFunction::StrStartsWith
+            | NativeFunction::StrEndsWith
+            | NativeFunction::StrSlice
+            | NativeFunction::StrSubstring
+            | NativeFunction::StringSubstr
+            | NativeFunction::StrConcat
+            | NativeFunction::StrToLowerCase
+            | NativeFunction::StrToUpperCase
+            | NativeFunction::StrTrim
+            | NativeFunction::StrTrimStart
+            | NativeFunction::StrTrimEnd
+            | NativeFunction::StrRepeat
+            | NativeFunction::StrLocaleCompare
+            | NativeFunction::StrToString
+            | NativeFunction::StrIsWellFormed
+            | NativeFunction::StrToWellFormed
+            | NativeFunction::NumToFixed
+            | NativeFunction::NumToExponential
+            | NativeFunction::NumToPrecision
+            | NativeFunction::NumToLocaleString
+            | NativeFunction::NumToString
+            | NativeFunction::NumValueOf
+            | NativeFunction::BoolToString
+            | NativeFunction::BoolValueOf
+            | NativeFunction::BigIntToString
+            | NativeFunction::BigIntValueOf
+    )
 }
 
 /// Byte offset a parsed expression node carries for diagnostics, when the

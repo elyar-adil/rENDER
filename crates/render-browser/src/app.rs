@@ -6197,6 +6197,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                     let focus_changed = page.sync_focused_from_dom();
                     // A canvas draw changes pixels without a DOM mutation.
                     let canvas_changed = page.page.publish_canvas_changes();
+                    let scroll_changed = page.apply_pending_scroll_requests();
                     if revision_after != revision_before
                         || changed_in_turn
                         || focus_changed
@@ -6206,6 +6207,8 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                         title_candidates.push(*id);
                         page.scripts_resolved = false;
                         script_candidates.push(*id);
+                    } else if scroll_changed {
+                        rendered_active |= *id == active;
                     }
                 }
                 Err(error) => eprintln!("render-browser page pump failed: {error}"),

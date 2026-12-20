@@ -884,6 +884,33 @@ fn text_overflow_ellipsis_replaces_the_clipped_text_with_one_glyph() {
 }
 
 #[test]
+fn text_overflow_ellipsis_keeps_nowrap_text_on_one_line_at_word_boundaries() {
+    // The ellipsis shrinks the fitting limit, so an overflowing word reaches
+    // the `overflows` branch at a UAX #14 opportunity. `white-space: nowrap`
+    // still forbids that soft wrap: the line is clipped and ellipsized rather
+    // than wrapped into a second line.
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='d'>aaa bbb ccc ddd</div></body>",
+        &format!(
+            "{RESET} #d {{ width: 60px; overflow: hidden; text-overflow: ellipsis; \
+             white-space: nowrap }}"
+        ),
+        400.0,
+    );
+    let runs = text_runs(&layout);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(runs[0].0, "aaa bbb ", "{runs:?}");
+    assert_eq!(runs[1].0, "\u{2026}", "{runs:?}");
+    assert_eq!(runs[1].1.origin.y, 0.0, "one line: {runs:?}");
+    let block = find(&output.dom, "#d");
+    let height = box_rect(&layout, block).size.height;
+    assert!(
+        (height - 19.2).abs() < 0.05,
+        "an ellipsized nowrap block is one line tall, got {height}"
+    );
+}
+
+#[test]
 fn text_overflow_ellipsis_keeps_the_lines_after_the_clipped_one() {
     // `white-space: nowrap` suppresses soft wraps but not forced breaks, so
     // `nowrap` plus a `<br>` is a block whose first line clips and whose second

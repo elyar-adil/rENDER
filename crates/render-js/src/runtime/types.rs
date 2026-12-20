@@ -18,6 +18,7 @@ use render_dom::NodeId;
 use crate::JsValue;
 use crate::ObjectId;
 use crate::RealmId;
+use crate::fast_hash::StringHasher;
 use crate::parser::Expr;
 use crate::parser::FunctionKind;
 use crate::parser::SourceSpan;
@@ -25,42 +26,25 @@ use crate::parser::Statement;
 use crate::parser::VariableKind;
 use crate::runtime::builtins::promise::PromiseState;
 use crate::value::TypedBuffer;
+use crate::value::canonical_index;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
-use std::hash::Hasher;
 use std::rc::Rc;
 
-/// A small FNV-1a hasher for environment binding names. The standard
-/// `RandomState` hasher is deliberately collision-resistant and costs more
-/// than a binding lookup on a short identifier; a collision only costs a short
-/// probe sequence. This keeps the map dependency-free and auditable.
-pub(super) struct BindingHasher(u64);
+/// One environment binding name, shared by the function metadata, activation
+/// plan and every call environment that binds it. Looking up a `&str` works
+/// through `Borrow<str>`, and inserting a precomputed parameter, local or
+/// `"this"` is a refcount bump instead of a fresh String allocation.
+pub(super) type BindingKey = Rc<str>;
 
-impl Default for BindingHasher {
-    fn default() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-}
+pub(super) type BindingMap = HashMap<BindingKey, Binding, BuildHasherDefault<StringHasher>>;
 
-impl Hasher for BindingHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        let mut hash = self.0;
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        self.0 = hash;
-    }
-}
-
-pub(super) type BindingMap = HashMap<String, Binding, BuildHasherDefault<BindingHasher>>;
+/// Global declaration bindings use the same cheap string hash as function
+/// parameters and locals; every top-level identifier read checks this map.
+pub(super) type GlobalBindingMap = HashMap<String, GlobalBinding, BuildHasherDefault<StringHasher>>;
 
 #[derive(Clone, Debug)]
 pub(super) struct Binding {
@@ -143,24 +127,79 @@ impl EnvironmentRecord {
     }
 }
 
+/// The per-function parameter-to-index map shared by every mapped arguments
+/// object the function creates. The old per-call `BTreeMap<String, String>`
+/// allocated a tree node, index strings and name strings on every call;
+/// parameter names never change, so the mapping is computed once.
+#[derive(Debug)]
+pub(crate) struct ArgumentsPlan {
+    names: Rc<[BindingKey]>,
+    /// Whether the parameter at this index is the last parameter with its
+    /// name, and therefore maps its argument index to its binding.
+    mapped: Box<[bool]>,
+}
+
+impl ArgumentsPlan {
+    pub(super) fn new(names: Rc<[BindingKey]>) -> Rc<Self> {
+        let mut mapped = vec![true; names.len()];
+        for index in 0..names.len() {
+            if names[index + 1..]
+                .iter()
+                .any(|later| later == &names[index])
+            {
+                mapped[index] = false;
+            }
+        }
+        Rc::new(Self {
+            names,
+            mapped: mapped.into_boxed_slice(),
+        })
+    }
+}
+
 /// The `[[ParameterMap]]` of a mapped arguments object (ECMA-262 10.4.4). Each
 /// index that is still mapped reads and writes the binding of its parameter in
 /// the call's environment record, so the object and the parameter stay in step.
 #[derive(Clone)]
 pub(crate) struct ArgumentsMap {
     environment: Environment,
-    /// Index key to parameter name, for each index still mapped. Shared so that
-    /// cloning the object's host, which the runtime does for every member read,
-    /// does not copy the table.
-    names: Rc<BTreeMap<String, String>>,
+    plan: Rc<ArgumentsPlan>,
+    /// Only argument indices below this count were passed, and thus mapped.
+    mapped_count: usize,
+    /// Indices whose mapping a define/delete operation removed. Empty in
+    /// normal code, so cloning the host copies no allocation.
+    removed: Vec<u32>,
 }
 
 impl ArgumentsMap {
-    pub(crate) fn new(environment: Environment, names: BTreeMap<String, String>) -> Self {
+    pub(crate) fn new(
+        environment: Environment,
+        plan: Rc<ArgumentsPlan>,
+        argument_count: usize,
+    ) -> Self {
+        let mapped_count = argument_count.min(plan.names.len());
         Self {
             environment,
-            names: Rc::new(names),
+            plan,
+            mapped_count,
+            removed: Vec::new(),
         }
+    }
+
+    /// The parameter binding that property key maps to, if any. Only canonical
+    /// argument indices below the passed-argument count can map.
+    fn mapped_parameter(&self, key: &str) -> Option<&BindingKey> {
+        let index = canonical_index(key)? as usize;
+        if index >= self.mapped_count || !self.plan.mapped[index] {
+            return None;
+        }
+        if !self.removed.is_empty()
+            && let Ok(index) = u32::try_from(index)
+            && self.removed.contains(&index)
+        {
+            return None;
+        }
+        Some(&self.plan.names[index])
     }
 
     /// The parameter record that the mapped indices read and write.
@@ -170,14 +209,14 @@ impl ArgumentsMap {
 
     /// Whether the index `key` is still linked to its parameter.
     pub(crate) fn is_mapped(&self, key: &str) -> bool {
-        self.names.contains_key(key)
+        self.mapped_parameter(key).is_some()
     }
 
     /// The value of the parameter that the mapped index `key` is linked to,
     /// which the arguments object's `[[GetOwnProperty]]` and `[[Get]]` report,
     /// or `None` when `key` is not mapped.
     pub(crate) fn mapped_value(&self, key: &str) -> Option<JsValue> {
-        let name = self.names.get(key)?;
+        let name: &str = self.mapped_parameter(key)?;
         match self.environment.borrow().binding_value(name) {
             BindingRead::Value(value) => Some(value),
             BindingRead::Absent | BindingRead::Uninitialized => None,
@@ -188,9 +227,11 @@ impl ArgumentsMap {
     /// as the arguments object's `[[Set]]` and `[[DefineOwnProperty]]` do. Does
     /// nothing when `key` is not mapped.
     pub(crate) fn store(&self, key: &str, value: &JsValue) {
-        if let Some(name) = self.names.get(key)
-            && let Some(binding) = self.environment.borrow_mut().bindings.get_mut(name)
-        {
+        let Some(name) = self.mapped_parameter(key) else {
+            return;
+        };
+        let name: &str = name;
+        if let Some(binding) = self.environment.borrow_mut().bindings.get_mut(name) {
             binding.value = value.clone();
         }
     }
@@ -198,15 +239,23 @@ impl ArgumentsMap {
     /// Removes the link of `key`, as the arguments object's `[[DefineOwnProperty]]`
     /// and `[[Delete]]` do: the index is an ordinary property from now on.
     pub(crate) fn unmap(&mut self, key: &str) {
-        if self.names.contains_key(key) {
-            Rc::make_mut(&mut self.names).remove(key);
+        if self.mapped_parameter(key).is_none() {
+            return;
+        }
+        if let Some(index) = canonical_index(key)
+            && !self.removed.contains(&index)
+        {
+            self.removed.push(index);
         }
     }
 }
 
 impl PartialEq for ArgumentsMap {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.environment, &other.environment) && self.names == other.names
+        Rc::ptr_eq(&self.environment, &other.environment)
+            && Rc::ptr_eq(&self.plan, &other.plan)
+            && self.mapped_count == other.mapped_count
+            && self.removed == other.removed
     }
 }
 
@@ -214,7 +263,9 @@ impl std::fmt::Debug for ArgumentsMap {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ArgumentsMap")
-            .field("names", &self.names)
+            .field("names", &self.plan.names)
+            .field("mapped_count", &self.mapped_count)
+            .field("removed", &self.removed)
             .finish_non_exhaustive()
     }
 }
@@ -297,7 +348,12 @@ pub(super) struct FunctionFlags {
 )]
 pub(super) struct UserFunction {
     pub(super) name: Option<String>,
-    pub(super) parameters: Vec<String>,
+    /// Parameter binding names, shared with the arguments plan and every call
+    /// environment so binding a parameter never allocates a String key.
+    pub(super) parameters: Rc<[BindingKey]>,
+    /// Maps positional argument indices to parameter bindings for the mapped
+    /// arguments object this function creates.
+    pub(super) arguments_plan: Rc<ArgumentsPlan>,
     /// Default initializer expressions parallel to `parameters`; `None` for
     /// parameters without one. A default evaluates left to right whenever
     /// its argument is `undefined` or absent, in the call environment built
@@ -362,9 +418,9 @@ pub(super) struct UserFunction {
 pub(super) struct ActivationPlan {
     /// Lexical declarations in sorted-name order, the order the records are
     /// created in.
-    pub(super) lexical: Vec<(String, VariableKind)>,
+    pub(super) lexical: Vec<(BindingKey, VariableKind)>,
     /// `var` names plus Annex B block-function names, sorted.
-    pub(super) vars: Vec<String>,
+    pub(super) vars: Vec<BindingKey>,
     /// Indices into `UserFunction::body` of hoisted function declarations, in
     /// source order. The declarations are instantiated from the body itself,
     /// so the plan does not copy their parameter lists or nested bodies.
@@ -678,6 +734,19 @@ pub struct NavigationRequest {
     /// `true` for `location.replace()`-style navigation that must not add a
     /// history entry.
     pub replace: bool,
+}
+
+/// A scroll position a script requested through `window.scrollTo`/`scrollBy`,
+/// `window.scroll`, or `element.scrollIntoView()`.
+///
+/// The coordinates are absolute document-space CSS pixels and never negative.
+/// The embedding owns clamping to the document's scroll range and repainting;
+/// the runtime updates its own viewport snapshot at once so script reads see
+/// the requested position in the same turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollRequest {
+    pub x: f64,
+    pub y: f64,
 }
 
 /// A form submission a script requested through `form.submit()` or

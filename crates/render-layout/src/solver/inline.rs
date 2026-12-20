@@ -1051,7 +1051,14 @@ impl<'a> Solver<'a> {
                     (line_right - ellipsis).max(line_left)
                 });
                 let overflows = line_x + bare + extra > limit;
-                let wraps = atom.break_before && overflows && line_x > line_left;
+                // CSS Text 3 §3: `white-space: pre` and `nowrap` forbid
+                // wrapping, so an overflowing unit overflows the line even
+                // when UAX #14 placed a soft wrap opportunity before it. The
+                // ellipsis reservation makes overflow happen at a word
+                // boundary that would otherwise have fit, so forgetting this
+                // check turned every clipped `nowrap` line into several lines.
+                let wraps =
+                    atom.line_breaking.wrap && atom.break_before && overflows && line_x > line_left;
                 let width;
                 let leading_spacing;
                 if wraps {
@@ -1161,16 +1168,21 @@ impl<'a> Solver<'a> {
                     .iter()
                     .position(|atom| atom.forced_break)
                     .map_or(atoms.len(), |offset| cursor + offset + 1);
+                ellipsized = false;
             } else {
                 cursor = segment_end;
             }
         }
         self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
-        let trailing_line_height = if ends_with_forced_break || !has_in_flow_line_content {
-            0.0
-        } else {
-            self.align_inline_line(&line_items, line_top, strut, current_line_height)
-        };
+        // `line_items` is empty only when the last line was already aligned and
+        // closed above (an ellipsis ended it) or a forced break ended it; in
+        // that case the next line has no content and must not add a line box.
+        let trailing_line_height =
+            if ends_with_forced_break || !has_in_flow_line_content || line_items.is_empty() {
+                0.0
+            } else {
+                self.align_inline_line(&line_items, line_top, strut, current_line_height)
+            };
         let height = line_y - containing.origin.y + trailing_line_height;
         let text_align = match (self.text_align(source.style_source), rtl) {
             // `start` is the right edge in RTL; `end` is the right edge in

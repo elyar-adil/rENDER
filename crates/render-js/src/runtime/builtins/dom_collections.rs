@@ -92,7 +92,8 @@ fn element_matches(dom: &Dom, node: NodeId, filter: &CollectionFilter) -> bool {
                 qualified == *name
             }
         }
-        CollectionFilter::TagNameNs { namespace, local } => {
+        CollectionFilter::TagNameNs(names) => {
+            let (namespace, local) = names.as_ref();
             let namespace_matches = namespace
                 .as_deref()
                 .is_none_or(|wanted| element.namespace.uri().unwrap_or("") == wanted);

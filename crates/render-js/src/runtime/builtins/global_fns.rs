@@ -299,6 +299,7 @@ impl JsRuntime {
             NativeFunction::LocationAssign | NativeFunction::LocationReplace => {
                 self.request_location_navigation(receiver, arguments, function)
             }
+            NativeFunction::LocationReload => self.request_location_reload(receiver),
             NativeFunction::ConsoleDebug
             | NativeFunction::ConsoleError
             | NativeFunction::ConsoleInfo
@@ -324,6 +325,16 @@ impl JsRuntime {
                 let node = self.require_node(receiver)?;
                 Ok(self.element_rect_value(node))
             }
+            NativeFunction::GetClientRects => {
+                let node = self.require_node(receiver)?;
+                let rects = if self.element_geometry.contains_key(&node.as_u64()) {
+                    vec![self.element_rect_value(node)]
+                } else {
+                    Vec::new()
+                };
+                Ok(JsValue::Object(self.create_array_from_values(&rects)?))
+            }
+            NativeFunction::ScrollIntoView => self.scroll_into_view(dom, receiver, arguments),
             NativeFunction::SymbolDescription => match self.realm.host(receiver) {
                 Some(ObjectHost::SymbolInstance(symbol)) => Ok(symbol
                     .description()
@@ -456,6 +467,9 @@ impl JsRuntime {
             NativeFunction::StrIterator => self.string_iterator(dom, receiver),
             NativeFunction::WindowPostMessage => self.window_post_message(receiver, arguments),
             NativeFunction::WindowOpen => self.window_open(arguments, receiver),
+            NativeFunction::WindowScrollTo
+            | NativeFunction::WindowScrollBy
+            | NativeFunction::WindowScroll => self.window_scroll(dom, arguments, function),
             NativeFunction::QueueMicrotask => {
                 let callback = Self::require_callable_object(
                     required_argument(arguments, 0, "queueMicrotask")?,
@@ -1179,8 +1193,8 @@ impl JsRuntime {
             | NativeFunction::EventComposedPath => {
                 self.dispatch_events_native(dom, function, receiver, arguments)
             }
-            NativeFunction::GetAttribute => {
-                self.dispatch_dom_native(dom, NativeFunction::GetAttribute, receiver, arguments)
+            NativeFunction::GetAttribute | NativeFunction::GetAttributeNode => {
+                self.dispatch_dom_native(dom, function, receiver, arguments)
             }
             NativeFunction::GetComputedStyle => {
                 self.dispatch_dom_native(dom, NativeFunction::GetComputedStyle, receiver, arguments)
@@ -1191,6 +1205,12 @@ impl JsRuntime {
             NativeFunction::DocumentElementFromPoint => self.dispatch_dom_native(
                 dom,
                 NativeFunction::DocumentElementFromPoint,
+                receiver,
+                arguments,
+            ),
+            NativeFunction::DocumentElementsFromPoint => self.dispatch_dom_native(
+                dom,
+                NativeFunction::DocumentElementsFromPoint,
                 receiver,
                 arguments,
             ),
@@ -1575,6 +1595,8 @@ impl JsRuntime {
             ),
             NativeFunction::StyleSheetInsertRule
             | NativeFunction::StyleSheetDeleteRule
+            | NativeFunction::StyleSheetReplaceSync
+            | NativeFunction::StyleSheetReplace
             | NativeFunction::CssRuleListItem
             | NativeFunction::StyleSheetListItem => {
                 self.dispatch_style_native(dom, function, receiver, arguments)
@@ -2052,6 +2074,104 @@ fn css_supports(arguments: &[JsValue]) -> Result<JsValue, JsError> {
 }
 
 impl JsRuntime {
+    /// CSSOM View §4.1 `window.scrollTo`, `window.scrollBy` and `window.scroll`.
+    ///
+    /// Accepts both the two-coordinate form and a `ScrollToOptions` object.
+    /// Omitted coordinates keep their current value; relative scrolls add the
+    /// requested delta. The runtime records the absolute target for the
+    /// embedding and updates its viewport snapshot in the same turn.
+    fn window_scroll(
+        &mut self,
+        dom: &mut Dom,
+        arguments: &[JsValue],
+        function: NativeFunction,
+    ) -> Result<JsValue, JsError> {
+        let relative = function == NativeFunction::WindowScrollBy;
+        let mut requested_x = None;
+        let mut requested_y = None;
+        if let Some(JsValue::Object(options)) = arguments.first() {
+            if let Some(value) = self.realm.get_property(*options, "left")
+                && !matches!(value, JsValue::Undefined)
+            {
+                requested_x = Some(self.to_number_value(dom, &value)?);
+            }
+            if let Some(value) = self.realm.get_property(*options, "top")
+                && !matches!(value, JsValue::Undefined)
+            {
+                requested_y = Some(self.to_number_value(dom, &value)?);
+            }
+        } else {
+            if let Some(value) = arguments.first()
+                && !matches!(value, JsValue::Undefined | JsValue::Null)
+            {
+                requested_x = Some(self.to_number_value(dom, value)?);
+            }
+            if let Some(value) = arguments.get(1)
+                && !matches!(value, JsValue::Undefined | JsValue::Null)
+            {
+                requested_y = Some(self.to_number_value(dom, value)?);
+            }
+        }
+        let current_x = f64::from(self.viewport.x);
+        let current_y = f64::from(self.viewport.y);
+        let (x, y) = if relative {
+            (
+                current_x + requested_x.unwrap_or(0.0),
+                current_y + requested_y.unwrap_or(0.0),
+            )
+        } else {
+            (
+                requested_x.unwrap_or(current_x),
+                requested_y.unwrap_or(current_y),
+            )
+        };
+        self.record_scroll_position(x, y);
+        Ok(JsValue::Undefined)
+    }
+
+    /// CSSOM View §4.7 `Element.prototype.scrollIntoView`: scroll the element
+    /// into the viewport honouring `{block: start|center|end|nearest}`. The
+    /// inline axis is left unchanged because the document scrollport model
+    /// currently scrolls vertically.
+    fn scroll_into_view(
+        &mut self,
+        _dom: &mut Dom,
+        receiver: ObjectId,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let node = self.require_node(receiver)?;
+        let Some(rect) = self.element_geometry.get(&node.as_u64()).copied() else {
+            return Ok(JsValue::Undefined);
+        };
+        let mut block = "start".to_owned();
+        if let Some(JsValue::Object(options)) = arguments.first()
+            && let Some(value) = self.realm.get_property(*options, "block")
+            && !matches!(value, JsValue::Undefined | JsValue::Null)
+        {
+            block = value.to_js_string().to_lossy();
+        }
+        let viewport_y = f64::from(self.viewport.y);
+        let viewport_height = f64::from(self.viewport.height);
+        let top = f64::from(rect.y);
+        let bottom = top + f64::from(rect.height);
+        let target_y = match block.as_str() {
+            "center" => top + (bottom - top) / 2.0 - viewport_height / 2.0,
+            "end" => bottom - viewport_height,
+            "nearest" => {
+                if top < viewport_y {
+                    top
+                } else if bottom > viewport_y + viewport_height {
+                    bottom - viewport_height
+                } else {
+                    viewport_y
+                }
+            }
+            _ => top,
+        };
+        self.record_scroll_position(f64::from(self.viewport.x), target_y);
+        Ok(JsValue::Undefined)
+    }
+
     /// Format `console.*` arguments the way engines join them: one space
     /// between arguments, objects through their string coercion.
     pub(in crate::runtime) fn console_write(

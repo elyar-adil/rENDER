@@ -465,60 +465,35 @@ impl JsRuntime {
 
     fn helper_snapshot(&self, receiver: ObjectId) -> Option<HelperState> {
         match self.realm.host(receiver) {
-            Some(ObjectHost::IteratorHelper {
-                kind,
-                source,
-                source_next,
-                callback,
-                inner,
-                inner_next,
-                counter,
-                buffer,
-                done,
-                running,
-                started,
-            }) => Some(HelperState {
-                kind,
-                source,
-                source_next,
-                callback,
-                inner,
-                inner_next,
-                counter,
-                buffer,
-                done,
-                running,
-                started,
+            Some(ObjectHost::IteratorHelper(state)) => Some(HelperState {
+                kind: state.kind,
+                source: state.source,
+                source_next: state.source_next,
+                callback: state.callback,
+                inner: state.inner,
+                inner_next: state.inner_next,
+                counter: state.counter,
+                buffer: state.buffer.clone(),
+                done: state.done,
+                running: state.running,
+                started: state.started,
             }),
             _ => None,
         }
     }
 
     fn helper_store(&mut self, receiver: ObjectId, state: &HelperState) {
-        if let Some(ObjectHost::IteratorHelper {
-            source,
-            source_next,
-            callback,
-            inner,
-            inner_next,
-            counter,
-            buffer,
-            done,
-            running,
-            started,
-            ..
-        }) = self.realm.host_mut(receiver)
-        {
-            *source = state.source;
-            *source_next = state.source_next;
-            *callback = state.callback;
-            *inner = state.inner;
-            *inner_next = state.inner_next;
-            *counter = state.counter;
-            buffer.clone_from(&state.buffer);
-            *done = state.done;
-            *running = state.running;
-            *started = state.started;
+        if let Some(ObjectHost::IteratorHelper(helper)) = self.realm.host_mut(receiver) {
+            helper.source = state.source;
+            helper.source_next = state.source_next;
+            helper.callback = state.callback;
+            helper.inner = state.inner;
+            helper.inner_next = state.inner_next;
+            helper.counter = state.counter;
+            helper.buffer.clone_from(&state.buffer);
+            helper.done = state.done;
+            helper.running = state.running;
+            helper.started = state.started;
         }
     }
 
@@ -801,8 +776,8 @@ impl JsRuntime {
         let helper = self
             .realm
             .iterator_helper(IteratorHelperKind::Concat, None, None, None, 0);
-        if let Some(ObjectHost::IteratorHelper { buffer, .. }) = self.realm.host_mut(helper) {
-            *buffer = pairs;
+        if let Some(ObjectHost::IteratorHelper(helper)) = self.realm.host_mut(helper) {
+            helper.buffer = pairs;
         }
         Ok(JsValue::Object(helper))
     }
@@ -960,8 +935,8 @@ impl JsRuntime {
         let helper =
             self.realm
                 .iterator_helper(IteratorHelperKind::Zip(mode, keyed), None, None, None, 0);
-        if let Some(ObjectHost::IteratorHelper { buffer: slot, .. }) = self.realm.host_mut(helper) {
-            *slot = buffer;
+        if let Some(ObjectHost::IteratorHelper(helper)) = self.realm.host_mut(helper) {
+            helper.buffer = buffer;
         }
         Ok(JsValue::Object(helper))
     }
@@ -1132,7 +1107,7 @@ impl JsRuntime {
         match self.realm.host(receiver) {
             Some(ObjectHost::CollectionIterator { .. }) => self.collection_iterator_next(receiver),
             Some(ObjectHost::ArrayIterator { .. }) => self.array_iterator_next(dom, receiver),
-            Some(ObjectHost::IteratorHelper { .. }) => self.iterator_helper_next(dom, receiver),
+            Some(ObjectHost::IteratorHelper(_)) => self.iterator_helper_next(dom, receiver),
             _ => Err(JsError::type_error("incompatible iterator receiver")),
         }
     }

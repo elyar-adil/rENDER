@@ -7,6 +7,7 @@
 
 mod annex_b;
 mod bigint;
+mod fast_hash;
 mod lexer;
 mod module;
 mod parser;
@@ -32,7 +33,7 @@ pub use runtime::{
     ConsoleLevel, ConsoleMessage, DocumentLoader, DocumentReadyState, DynamicModuleUnit,
     ElementRect, FetchCredentials, FetchOutcome, FormSubmissionRequest, HistoryRequest,
     JsMicrotask, JsRuntime, ModuleLoader, NavigationRequest, PendingFetch, PendingModuleLoad,
-    TimerEntry, TimerHandler, TimerKind, TimerRequest,
+    ScrollRequest, TimerEntry, TimerHandler, TimerKind, TimerRequest,
 };
 pub use value::{JsObject, JsSymbol, JsValue, ObjectId, PropertyDescriptor, Realm, RealmId};
 
@@ -97,13 +98,24 @@ pub enum JsErrorKind {
     Throw,
 }
 
+/// The cold, heap-allocated payload of a [`JsError`]. Keeping it behind a
+/// pointer leaves `JsError` itself at 16 bytes, so every `Result<T, JsError>`
+/// in the tree-walking interpreter returns a small value instead of copying a
+/// message String, source position, thrown value and native-error flags on
+/// every expression node. Error details are only allocated when an error is
+/// actually constructed.
 #[derive(Clone, Debug, PartialEq)]
-pub struct JsError {
-    kind: JsErrorKind,
+struct JsErrorDetails {
     message: String,
     offset: Option<usize>,
     position: Option<(usize, usize)>,
     thrown: Option<JsValue>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JsError {
+    kind: JsErrorKind,
+    details: Option<Box<JsErrorDetails>>,
     /// The DOM failure this error reports, when it came from `render-dom`.
     /// Script sees it as the `DOMException` named for this kind (DOM §2.4).
     dom_kind: Option<render_dom::DomErrorKind>,
@@ -127,24 +139,30 @@ impl JsError {
 
     #[must_use]
     pub fn message(&self) -> &str {
-        &self.message
+        self.details
+            .as_deref()
+            .map_or("", |details| details.message.as_str())
     }
 
     #[must_use]
-    pub const fn offset(&self) -> Option<usize> {
-        self.offset
+    pub fn offset(&self) -> Option<usize> {
+        self.details.as_deref().and_then(|details| details.offset)
     }
 
     #[must_use]
     pub fn thrown_value(&self) -> Option<&JsValue> {
-        self.thrown.as_ref()
+        self.details
+            .as_deref()
+            .and_then(|details| details.thrown.as_ref())
     }
 
     /// Attach a source offset to an error that does not carry one yet;
     /// the innermost (first-attached) span wins during unwinding.
     pub(crate) fn at_offset(mut self, offset: usize) -> Self {
-        if self.offset.is_none() {
-            self.offset = Some(offset);
+        if let Some(details) = self.details.as_deref_mut()
+            && details.offset.is_none()
+        {
+            details.offset = Some(offset);
         }
         self
     }
@@ -153,15 +171,26 @@ impl JsError {
     /// Executing runtimes stamp this once when an error escapes, so every
     /// downstream formatter can show real positions.
     pub(crate) fn at_position(mut self, line: usize, column: usize) -> Self {
-        if self.position.is_none() {
-            self.position = Some((line, column));
+        if let Some(details) = self.details.as_deref_mut()
+            && details.position.is_none()
+        {
+            details.position = Some((line, column));
         }
         self
     }
 
     #[must_use]
-    pub const fn position(&self) -> Option<(usize, usize)> {
-        self.position
+    pub fn position(&self) -> Option<(usize, usize)> {
+        self.details.as_deref().and_then(|details| details.position)
+    }
+
+    fn details(message: String, offset: Option<usize>, thrown: Option<JsValue>) -> JsErrorDetails {
+        JsErrorDetails {
+            message,
+            offset,
+            position: None,
+            thrown,
+        }
     }
 
     pub(crate) fn new(
@@ -171,10 +200,7 @@ impl JsError {
     ) -> Self {
         Self {
             kind,
-            message: message.into(),
-            offset,
-            position: None,
-            thrown: None,
+            details: Some(Box::new(Self::details(message.into(), offset, None))),
             dom_kind: None,
             optional_short_circuit: false,
         }
@@ -195,7 +221,7 @@ impl JsError {
         error
     }
 
-    pub(crate) const fn is_optional_short_circuit(&self) -> bool {
+    pub(crate) fn is_optional_short_circuit(&self) -> bool {
         self.optional_short_circuit
     }
 
@@ -225,12 +251,10 @@ impl JsError {
     }
 
     pub(crate) fn thrown(value: JsValue) -> Self {
+        let message = (value.to_js_string()).to_lossy();
         Self {
             kind: JsErrorKind::Throw,
-            message: (value.to_js_string()).to_lossy(),
-            offset: None,
-            position: None,
-            thrown: Some(value),
+            details: Some(Box::new(Self::details(message, None, Some(value)))),
             dom_kind: None,
             optional_short_circuit: false,
         }
@@ -239,10 +263,7 @@ impl JsError {
     pub(crate) fn thrown_with_message(value: JsValue, message: impl Into<String>) -> Self {
         Self {
             kind: JsErrorKind::Throw,
-            message: message.into(),
-            offset: None,
-            position: None,
-            thrown: Some(value),
+            details: Some(Box::new(Self::details(message.into(), None, Some(value)))),
             dom_kind: None,
             optional_short_circuit: false,
         }
@@ -251,10 +272,10 @@ impl JsError {
 
 impl fmt::Display for JsError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{:?}: {}", self.kind, self.message)?;
-        if let Some((line, column)) = self.position {
+        write!(formatter, "{:?}: {}", self.kind, self.message())?;
+        if let Some((line, column)) = self.position() {
             write!(formatter, " at line {line}, column {column}")?;
-        } else if let Some(offset) = self.offset {
+        } else if let Some(offset) = self.offset() {
             write!(formatter, " at byte {offset}")?;
         }
         Ok(())

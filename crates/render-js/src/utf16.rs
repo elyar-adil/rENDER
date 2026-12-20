@@ -29,6 +29,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::sync::OnceLock;
 
 /// The first key scalar standing for an unpaired surrogate: `U+D800` maps to
 /// `U+F0000`, and so on through `U+DFFF` at `U+F07FF`.
@@ -41,9 +42,11 @@ const KEY_ESCAPE: char = '\u{10_FFFF}';
 
 /// An ECMAScript String value (ECMA-262 §6.1.4): an immutable sequence of
 /// UTF-16 code units. Clones share the buffer. The buffer is `Arc` so that
-/// parsed scripts, which hold string literals, stay `Send` and `Sync`.
+/// parsed scripts, which hold string literals, stay `Send` and `Sync`. The
+/// inner `Vec` lets a uniquely owned string append in place during string
+/// building (`s += ch`) with amortized growth instead of copying every step.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct JsString(Arc<[u16]>);
+pub struct JsString(Arc<Vec<u16>>);
 
 impl JsString {
     /// The empty string.
@@ -55,25 +58,39 @@ impl JsString {
     /// A string holding exactly `units`, surrogates included.
     #[must_use]
     pub fn from_units(units: impl AsRef<[u16]>) -> Self {
-        Self(Arc::from(units.as_ref()))
+        Self(Arc::new(units.as_ref().to_vec()))
     }
 
     /// The one-unit string holding `unit`, which may be a lone surrogate.
+    /// Latin-1 units are cached because character iteration, `charAt` and
+    /// `String.fromCharCode` produce single-unit strings in tight loops.
     #[must_use]
     pub fn from_unit(unit: u16) -> Self {
+        if unit < 256 {
+            static UNITS: OnceLock<Vec<JsString>> = OnceLock::new();
+            let units =
+                UNITS.get_or_init(|| (0..=255).map(|value| Self::from_units([value])).collect());
+            return units[usize::from(unit)].clone();
+        }
         Self::from_units([unit])
     }
 
     /// A string owning `units`.
     #[must_use]
     pub fn from_unit_vec(units: Vec<u16>) -> Self {
-        Self(Arc::from(units))
+        Self(Arc::new(units))
     }
 
     /// The code units of this string, in order.
     #[must_use]
     pub fn units(&self) -> &[u16] {
-        &self.0
+        self.0.as_slice()
+    }
+
+    /// Whether two strings share the same backing buffer.
+    #[must_use]
+    pub fn shares_buffer(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// §6.1.4 `length`: the number of code units.
@@ -106,10 +123,34 @@ impl JsString {
     /// The concatenation of `self` and `other`.
     #[must_use]
     pub fn concat(&self, other: &Self) -> Self {
+        if self.0.is_empty() {
+            return other.clone();
+        }
+        if other.0.is_empty() {
+            return self.clone();
+        }
         let mut units = Vec::with_capacity(self.0.len() + other.0.len());
         units.extend_from_slice(&self.0);
         units.extend_from_slice(&other.0);
-        Self::from_unit_vec(units)
+        Self(Arc::new(units))
+    }
+
+    /// Consuming concatenation: when `self` is the only handle to its buffer,
+    /// append `other` into the existing capacity without allocating. This is
+    /// the `s = s + x` / `s += x` string-builder path.
+    #[must_use]
+    pub fn concat_owned(mut self, other: &Self) -> Self {
+        if self.0.is_empty() {
+            return other.clone();
+        }
+        if other.0.is_empty() {
+            return self;
+        }
+        if let Some(buffer) = Arc::get_mut(&mut self.0) {
+            buffer.extend_from_slice(&other.0);
+            return self;
+        }
+        self.concat(other)
     }
 
     /// Whether the string contains no unpaired surrogate (ECMA-262
@@ -133,7 +174,21 @@ impl JsString {
     /// through [`JsString::from_key`] to exactly the same code units. Two
     /// strings have equal keys exactly when they have equal code units.
     #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the ASCII guard proves each code unit fits in a UTF-8 byte"
+    )]
     pub fn to_key(&self) -> String {
+        // Property keys are overwhelmingly ASCII identifiers and numeric
+        // strings. Those map one-to-one onto UTF-8 bytes with no surrogate or
+        // escape processing, so copy them without the UTF-16 decoder walk.
+        if self.0.iter().all(|unit| *unit < 0x80) {
+            let mut key = String::with_capacity(self.0.len());
+            for unit in self.0.iter() {
+                key.push(char::from(*unit as u8));
+            }
+            return key;
+        }
         let mut key = String::with_capacity(self.0.len());
         for unit in char::decode_utf16(self.0.iter().copied()) {
             match unit {
@@ -173,6 +228,29 @@ impl JsString {
             }
         }
         Self::from_unit_vec(units)
+    }
+
+    /// The property-key text of this string, borrowed for the duration of `f`
+    /// when it is short ASCII. Computed member access converts a `JsString` key
+    /// to text on every evaluation; a stack buffer avoids the heap allocation
+    /// for ordinary identifiers, indices and numeric cache keys. Everything
+    /// else falls back to the owned key form.
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "the ASCII guard proves each code unit fits in a UTF-8 byte"
+    )]
+    pub fn with_key<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        const STACK_KEY_MAX: usize = 128;
+        if self.0.len() <= STACK_KEY_MAX && self.0.iter().all(|unit| *unit < 0x80) {
+            let mut bytes = [0_u8; STACK_KEY_MAX];
+            for (slot, unit) in bytes.iter_mut().zip(self.0.iter()) {
+                *slot = *unit as u8;
+            }
+            if let Ok(key) = std::str::from_utf8(&bytes[..self.0.len()]) {
+                return f(key);
+            }
+        }
+        f(&self.to_key())
     }
 
     /// The code points of this string as one-element-or-two-unit strings, in

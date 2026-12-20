@@ -1,10 +1,17 @@
 //! JavaScript values and the realm-owned object arena.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
+use std::hash::BuildHasherDefault;
+use std::hash::Hash;
+use std::hash::Hasher;
 use std::num::FpCategory;
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use crate::JsError;
+use crate::fast_hash::StringHasher;
 use render_dom::{NodeId, RangeId};
 use url::Url;
 
@@ -74,26 +81,29 @@ impl JsSymbol {
     /// symbol show; the registry key itself is never observable.
     #[must_use]
     pub(crate) fn well_known(name: &str) -> Self {
-        let id = match name {
-            "@@iterator" => 1,
-            "@@asyncIterator" => 2,
-            "@@toStringTag" => 3,
-            "@@toPrimitive" => 4,
-            "@@hasInstance" => 5,
-            "@@species" => 6,
-            "@@isConcatSpreadable" => 7,
-            "@@unscopables" => 8,
-            "@@match" => 9,
-            "@@matchAll" => 10,
-            "@@replace" => 11,
-            "@@search" => 12,
-            "@@split" => 13,
-            "@@dispose" => 14,
-            "@@asyncDispose" => 15,
+        let (id, text): (u32, &'static str) = match name {
+            "@@iterator" => (1, "Symbol.iterator"),
+            "@@asyncIterator" => (2, "Symbol.asyncIterator"),
+            "@@toStringTag" => (3, "Symbol.toStringTag"),
+            "@@toPrimitive" => (4, "Symbol.toPrimitive"),
+            "@@hasInstance" => (5, "Symbol.hasInstance"),
+            "@@species" => (6, "Symbol.species"),
+            "@@isConcatSpreadable" => (7, "Symbol.isConcatSpreadable"),
+            "@@unscopables" => (8, "Symbol.unscopables"),
+            "@@match" => (9, "Symbol.match"),
+            "@@matchAll" => (10, "Symbol.matchAll"),
+            "@@replace" => (11, "Symbol.replace"),
+            "@@search" => (12, "Symbol.search"),
+            "@@split" => (13, "Symbol.split"),
+            "@@dispose" => (14, "Symbol.dispose"),
+            "@@asyncDispose" => (15, "Symbol.asyncDispose"),
             _ => return Self::new(0, None),
         };
-        let description = format!("Symbol.{}", name.trim_start_matches("@@"));
-        Self::new(id, Some(JsString::from(description)))
+        let slot = usize::try_from(id - 1).unwrap_or(0);
+        let description = WELL_KNOWN_SYMBOL_DESCRIPTIONS[slot]
+            .get_or_init(|| JsString::from(text))
+            .clone();
+        Self::new(u64::from(id), Some(description))
     }
 
     #[must_use]
@@ -126,15 +136,84 @@ impl JsValue {
     pub fn to_js_string(&self) -> JsString {
         match self {
             Self::String(value) => value.clone(),
-            Self::Undefined => JsString::from("undefined"),
-            Self::Null => JsString::from("null"),
-            Self::Boolean(value) => JsString::from(value.to_string()),
-            Self::Number(value) => JsString::from(number_to_string(*value)),
+            Self::Undefined => cached_js_string(&UNDEFINED_TEXT, "undefined"),
+            Self::Null => cached_js_string(&NULL_TEXT, "null"),
+            Self::Boolean(true) => cached_js_string(&TRUE_TEXT, "true"),
+            Self::Boolean(false) => cached_js_string(&FALSE_TEXT, "false"),
+            Self::Number(value) => number_to_js_string(*value),
             Self::BigInt(value) => JsString::from(value.to_string_radix(10)),
             Self::Symbol(symbol) => symbol.to_display(),
-            Self::Object(_) => JsString::from("[object Object]"),
+            Self::Object(_) => cached_js_string(&OBJECT_TEXT, "[object Object]"),
         }
     }
+}
+
+static UNDEFINED_TEXT: OnceLock<JsString> = OnceLock::new();
+static NULL_TEXT: OnceLock<JsString> = OnceLock::new();
+static TRUE_TEXT: OnceLock<JsString> = OnceLock::new();
+static FALSE_TEXT: OnceLock<JsString> = OnceLock::new();
+static OBJECT_TEXT: OnceLock<JsString> = OnceLock::new();
+// Well-known symbols are queried on every iterator-result and arguments-object
+// creation; their descriptions are constants, not a fresh format!/UTF-16
+// allocation each time.
+static WELL_KNOWN_SYMBOL_DESCRIPTIONS: [OnceLock<JsString>; 15] = [const { OnceLock::new() }; 15];
+
+fn cached_js_string(slot: &'static OnceLock<JsString>, text: &str) -> JsString {
+    slot.get_or_init(|| JsString::from(text)).clone()
+}
+
+/// Integer `0..SMALL_INTEGER_CACHE` strings shared across conversions. Numeric
+/// loops, array index keys and obfuscated-bundle decoders stringify the same
+/// small integers millions of times; sharing their code-unit buffers removes
+/// both number formatting and an allocation from each conversion.
+const SMALL_INTEGER_CACHE: usize = 4096;
+
+fn small_integer_strings() -> &'static [JsString] {
+    static CACHE: OnceLock<Vec<JsString>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        (0..SMALL_INTEGER_CACHE)
+            .map(|value| JsString::from(value.to_string()))
+            .collect()
+    })
+}
+
+/// `ToString(Number)` as a `JsString` without the `String` round trip for
+/// integral values. Every integer with `|x| <= 2^53 - 1` is represented
+/// exactly by IEEE-754 and has exact decimal digits, so writing those digits
+/// directly matches the spec's shortest form while skipping Grisu.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::float_cmp,
+    reason = "the range and fract checks make the casts exact and non-negative"
+)]
+fn number_to_js_string(value: f64) -> JsString {
+    if value >= 0.0 && value < SMALL_INTEGER_CACHE as f64 {
+        let index = value as usize;
+        if index as f64 == value {
+            return small_integer_strings()[index].clone();
+        }
+    }
+    if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_991.0 {
+        let mut digits = value.abs() as u64;
+        let mut buffer = [0_u16; 21];
+        let mut cursor = buffer.len();
+        loop {
+            cursor -= 1;
+            buffer[cursor] = u16::from(b'0') + (digits % 10) as u16;
+            digits /= 10;
+            if digits == 0 {
+                break;
+            }
+        }
+        if value < 0.0 {
+            cursor -= 1;
+            buffer[cursor] = u16::from(b'-');
+        }
+        return JsString::from_units(&buffer[cursor..]);
+    }
+    JsString::from(number_to_string(value))
 }
 
 /// ECMA-262 `ToString(Number)`: shortest round-trip digits with decimal
@@ -297,6 +376,36 @@ fn stored_descriptor(
     descriptor
 }
 
+/// Largest canonical index held in an Array's dense element vector. Real
+/// script arrays are small; a sparse write at a very large index stays in
+/// the property map so `new Array(1e9)[1e9] = 1` does not allocate a billion
+/// slots.
+const MAX_DENSE_ELEMENTS: usize = 65_536;
+
+/// The dense slot index `key` names on `target`, when `target` uses the dense
+/// element vector for canonical indices below the cap. Array exotic objects
+/// and mapped/unmapped arguments objects both store their indexed properties
+/// there; arguments objects are created on every call that observes
+/// `arguments`, so avoiding decimal String keys per argument matters.
+fn dense_array_index(target: &JsObject, key: &str) -> Option<usize> {
+    if !matches!(target.host, ObjectHost::Array | ObjectHost::Arguments(_)) {
+        return None;
+    }
+    let index = canonical_index(key)? as usize;
+    (index < MAX_DENSE_ELEMENTS).then_some(index)
+}
+
+/// Borrow the own property descriptor under `key`, consulting an Array's
+/// dense elements before the named-property map.
+fn own_descriptor_ref<'a>(target: &'a JsObject, key: &str) -> Option<&'a PropertyDescriptor> {
+    if let Some(index) = dense_array_index(target, key)
+        && let Some(descriptor) = target.elements.get(index).and_then(Option::as_ref)
+    {
+        return Some(descriptor);
+    }
+    target.properties.get(key)
+}
+
 /// ECMAScript `SameValue` for two JavaScript values: `NaN` equals itself and
 /// `+0` differs from `-0`.
 #[allow(
@@ -351,11 +460,33 @@ fn non_configurable_redefinition_allowed(
 
 /// ECMA-262 §6.1.7 `CanonicalNumericIndexString`: a property key is a
 /// canonical numeric index string when it is the shortest decimal form of a
-/// non-negative integer below 2^32-1.
+/// non-negative integer below 2^32. `is_canonical_index` is on every array
+/// element lookup and property write, so this walks the bytes without the
+/// `parse` + `to_string` allocation pair the expression used to pay.
+pub(crate) fn canonical_index(key: &str) -> Option<u32> {
+    let bytes = key.as_bytes();
+    let first = *bytes.first()?;
+    if first == b'0' {
+        return (bytes.len() == 1).then_some(0);
+    }
+    if !(b'1'..=b'9').contains(&first) {
+        return None;
+    }
+    let mut value = u64::from(first - b'0');
+    for &byte in &bytes[1..] {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u64::from(byte - b'0');
+        if value > u64::from(u32::MAX) {
+            return None;
+        }
+    }
+    u32::try_from(value).ok()
+}
+
 pub(crate) fn is_canonical_index(key: &str) -> bool {
-    key.parse::<u32>()
-        .ok()
-        .is_some_and(|index| index.to_string() == key)
+    canonical_index(key).is_some()
 }
 
 /// How a property key meets an integer-indexed exotic object (ECMA-262
@@ -825,6 +956,11 @@ pub(crate) enum NativeFunction {
     Intl(IntlOp),
     GetElementById,
     DocumentElementFromPoint,
+    DocumentElementsFromPoint,
+    ScrollIntoView,
+    WindowScrollTo,
+    WindowScrollBy,
+    WindowScroll,
     QuerySelector,
     QuerySelectorAll,
     GetElementsByTagName,
@@ -914,6 +1050,7 @@ pub(crate) enum NativeFunction {
     CreateElement,
     SetAttribute,
     GetAttribute,
+    GetAttributeNode,
     HasAttribute,
     RemoveAttribute,
     AppendChild,
@@ -1021,6 +1158,7 @@ pub(crate) enum NativeFunction {
     LocationToString,
     LocationAssign,
     LocationReplace,
+    LocationReload,
     RegExpExec,
     RegExpTest,
     RegExpToString,
@@ -1103,6 +1241,7 @@ pub(crate) enum NativeFunction {
     RequestAnimationFrame,
     CancelAnimationFrame,
     GetBoundingClientRect,
+    GetClientRects,
     IntersectionObserve,
     IntersectionUnobserve,
     IntersectionDisconnect,
@@ -1119,6 +1258,8 @@ pub(crate) enum NativeFunction {
     /// `CSSRuleList.prototype.item` (CSSOM §6.4, §6.7).
     StyleSheetInsertRule,
     StyleSheetDeleteRule,
+    StyleSheetReplaceSync,
+    StyleSheetReplace,
     CssRuleListItem,
     StyleSheetListItem,
     QueueMicrotask,
@@ -2425,10 +2566,7 @@ pub(crate) enum CollectionFilter {
     TagName(String),
     /// Descendant elements matching a namespace and local name, where `None`
     /// is the `*` wildcard, as `getElementsByTagNameNS` (DOM §4.2.6.2).
-    TagNameNs {
-        namespace: Option<String>,
-        local: Option<String>,
-    },
+    TagNameNs(Box<(Option<String>, Option<String>)>),
     /// Descendant elements carrying every listed class token, as
     /// `getElementsByClassName` (DOM §4.2.6.2).
     ClassNames(Vec<String>),
@@ -2467,6 +2605,38 @@ pub(crate) enum ComputedPseudo {
     Unsupported,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ResponseState {
+    pub(crate) status: u16,
+    pub(crate) status_text: String,
+    pub(crate) headers: Vec<(String, String)>,
+    /// The exact transferred bytes. `text()` and `json()` decode them as
+    /// UTF-8 at read time, and `arrayBuffer()` hands them back unchanged.
+    pub(crate) body: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct IteratorHelperState {
+    pub(crate) kind: IteratorHelperKind,
+    /// The underlying iterator and its `next` method.
+    pub(crate) source: Option<ObjectId>,
+    pub(crate) source_next: Option<ObjectId>,
+    /// The callback carried by map/filter/flatMap/reduce/...
+    pub(crate) callback: Option<ObjectId>,
+    /// A helper-specific inner iterator (flatMap, concat, windows).
+    pub(crate) inner: Option<ObjectId>,
+    pub(crate) inner_next: Option<ObjectId>,
+    /// Generic per-helper counter (`take`/`drop`/`chunks`/`windows`).
+    pub(crate) counter: u64,
+    /// Per-helper buffer (concat pairs, chunks, windows).
+    pub(crate) buffer: Vec<JsValue>,
+    pub(crate) done: bool,
+    /// Set while a `next`/`return` resumption runs (the generator "executing" state).
+    pub(crate) running: bool,
+    /// Set once `next` has run, so `return` can tell "suspended-start" from "suspended-yield".
+    pub(crate) started: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum ObjectHost {
     #[default]
@@ -2500,6 +2670,12 @@ pub(crate) enum ObjectHost {
     /// `NodeId` (CSSOM §6.4). A `<link rel=stylesheet>` sheet has the element
     /// as its owner but no text child, so its CSSOM rule list starts empty.
     CssStyleSheet(NodeId),
+    /// A `CSSStyleSheet` created with `new CSSStyleSheet()` (CSSOM §6.4.2):
+    /// its rules live in a detached `<style>` backing node, and it has no
+    /// owner node.
+    ConstructedCssStyleSheet(NodeId),
+    /// The `CSSStyleSheet` constructor object.
+    CssStyleSheetConstructor,
     /// The live `CSSRuleList` of the style element `NodeId`, read from its text.
     CssRuleList(NodeId),
     /// The `index`th top-level rule of the style element `owner`.
@@ -2593,7 +2769,7 @@ pub(crate) enum ObjectHost {
         /// the microtask that invokes `callback` with the record list.
         queued: Vec<render_dom::MutationRecord>,
     },
-    Location(Url),
+    Location(Box<Url>),
     ErrorConstructor(ErrorKind),
     /// An error instance; the stand-in for the spec's `[[ErrorData]]` slot.
     ErrorInstance,
@@ -2602,15 +2778,15 @@ pub(crate) enum ObjectHost {
     /// `DisposableStack` or `AsyncDisposableStack`, by kind.
     DisposableStackConstructor(DisposeStackKind),
     /// A `DisposableStack` or `AsyncDisposableStack` instance.
-    DisposableStack(DisposeStackState),
+    DisposableStack(Box<DisposeStackState>),
     /// The constructor object of one Temporal class.
     TemporalConstructor(TemporalKind),
     /// An instance of one Temporal class, with the slots that class keeps.
-    Temporal(TemporalValue),
+    Temporal(Box<TemporalValue>),
     /// The constructor object of one `Intl` class.
     IntlConstructor(IntlKind),
     /// One `Intl` formatter, plural-rules or segmenter instance.
-    Intl(IntlValue),
+    Intl(Box<IntlValue>),
     /// The `onFulfilled` (`rejected == false`) or `onRejected` callback of an
     /// `await` inside `disposeAsync` on `stack`: it resumes the disposal.
     DisposeAwaitResume {
@@ -2753,26 +2929,7 @@ pub(crate) enum ObjectHost {
     /// A lazy iterator helper (`%IteratorPrototype%.map/take/chunks/...`).
     /// The state machine is stepped one `next()` call at a time by
     /// [`crate::runtime::builtins::iterator`].
-    IteratorHelper {
-        kind: IteratorHelperKind,
-        /// The underlying iterator and its `next` method.
-        source: Option<ObjectId>,
-        source_next: Option<ObjectId>,
-        /// The callback carried by map/filter/flatMap/reduce/...
-        callback: Option<ObjectId>,
-        /// A helper-specific inner iterator (flatMap, concat, windows).
-        inner: Option<ObjectId>,
-        inner_next: Option<ObjectId>,
-        /// Generic per-helper counter (`take`/`drop`/`chunks`/`windows`).
-        counter: u64,
-        /// Per-helper buffer (concat pairs, chunks, windows).
-        buffer: Vec<JsValue>,
-        done: bool,
-        /// Set while a `next`/`return` resumption runs (the generator "executing" state).
-        running: bool,
-        /// Set once `next` has run, so `return` can tell "suspended-start" from "suspended-yield".
-        started: bool,
-    },
+    IteratorHelper(Box<IteratorHelperState>),
     TypedArrayConstructor(TypedArrayKind),
     TypedArray {
         kind: TypedArrayKind,
@@ -2814,7 +2971,7 @@ pub(crate) enum ObjectHost {
     ArrayBufferConstructor,
     UrlConstructor,
     UrlSearchParamsConstructor,
-    UrlInstance(Url),
+    UrlInstance(Box<Url>),
     UrlSearchParams {
         pairs: Vec<(String, String)>,
         owner: Option<ObjectId>,
@@ -2826,7 +2983,7 @@ pub(crate) enum ObjectHost {
     /// The `XMLHttpRequest` constructor object.
     XmlHttpRequestConstructor,
     /// One `XMLHttpRequest` instance with its captured request state.
-    XmlHttpRequest(XmlHttpRequestState),
+    XmlHttpRequest(Box<XmlHttpRequestState>),
     AbortControllerConstructor,
     AbortController,
     AbortSignal,
@@ -2837,14 +2994,7 @@ pub(crate) enum ObjectHost {
     /// The `Response` constructor object.
     ResponseConstructor,
     /// One settled `fetch` response.
-    Response {
-        status: u16,
-        status_text: String,
-        headers: Vec<(String, String)>,
-        /// The exact transferred bytes. `text()` and `json()` decode them as
-        /// UTF-8 at read time, and `arrayBuffer()` hands them back unchanged.
-        body: Vec<u8>,
-    },
+    Response(Box<ResponseState>),
     /// A `response.headers` instance reading through its owning `Response`.
     ResponseHeaders {
         owner: ObjectId,
@@ -2882,7 +3032,7 @@ pub(crate) enum ObjectHost {
     /// One `HTMLVideoElement` instance with its playback state. Script
     /// visible fields (`src`, `duration`, ...) are plain properties updated
     /// in place, mirroring the `XMLHttpRequest` pattern.
-    VideoElement(VideoElementState),
+    VideoElement(Box<VideoElementState>),
     /// An object of the canvas 2D surface: a constructor, a context, an
     /// offscreen canvas, or an `ImageData` (`builtins/canvas.rs`).
     Canvas(crate::runtime::builtins::canvas::CanvasObject),
@@ -2916,6 +3066,7 @@ impl ObjectHost {
                 | Self::RegExpConstructor
                 | Self::EventConstructor
                 | Self::DomConstructor
+                | Self::CssStyleSheetConstructor
                 | Self::DomNodeConstructor(_)
                 | Self::RangeConstructor
                 | Self::StaticRangeConstructor
@@ -3089,27 +3240,373 @@ impl JsObject {
 
 /// An object stored in a realm. Host identity is intentionally private: DOM
 /// wrappers can only be created by the binding layer.
+/// The property name of an ordinary object property. The engine's common
+/// names are static, and other names are shared reference-counted strings;
+/// the key stored in the property map and the one tracked in `key_order` then
+/// share one allocation, and cloning either never allocates. `Borrow<str>`
+/// and a matching `Hash` keep lookups by `&str` zero-copy.
 #[derive(Clone, Debug)]
+pub(crate) enum PropertyNameKey {
+    Static(&'static str),
+    Shared(Arc<str>),
+}
+
+impl PropertyNameKey {
+    #[must_use]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Static(name) => name,
+            Self::Shared(name) => name,
+        }
+    }
+}
+
+fn common_property_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "length" => "length",
+        "name" => "name",
+        "prototype" => "prototype",
+        "callee" => "callee",
+        "arguments" => "arguments",
+        "caller" => "caller",
+        "constructor" => "constructor",
+        "toString" => "toString",
+        "valueOf" => "valueOf",
+        "hasOwnProperty" => "hasOwnProperty",
+        "isPrototypeOf" => "isPrototypeOf",
+        "propertyIsEnumerable" => "propertyIsEnumerable",
+        "__proto__" => "__proto__",
+        "message" => "message",
+        "stack" => "stack",
+        "then" => "then",
+        "resolve" => "resolve",
+        "reject" => "reject",
+        "next" => "next",
+        "done" => "done",
+        "value" => "value",
+        "return" => "return",
+        "throw" => "throw",
+        "default" => "default",
+        "undefined" => "undefined",
+        "null" => "null",
+        "true" => "true",
+        "false" => "false",
+        "configurable" => "configurable",
+        "enumerable" => "enumerable",
+        "writable" => "writable",
+        "get" => "get",
+        "set" => "set",
+        "type" => "type",
+        "target" => "target",
+        "currentTarget" => "currentTarget",
+        "detail" => "detail",
+        "id" => "id",
+        "src" => "src",
+        "href" => "href",
+        _ => return None,
+    })
+}
+
+impl From<&str> for PropertyNameKey {
+    fn from(name: &str) -> Self {
+        if let Some(static_name) = common_property_name(name) {
+            return Self::Static(static_name);
+        }
+        Self::Shared(Arc::from(name))
+    }
+}
+
+impl From<String> for PropertyNameKey {
+    fn from(name: String) -> Self {
+        if let Some(static_name) = common_property_name(&name) {
+            return Self::Static(static_name);
+        }
+        Self::Shared(Arc::from(name))
+    }
+}
+
+impl std::borrow::Borrow<str> for PropertyNameKey {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for PropertyNameKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for PropertyNameKey {}
+
+impl Hash for PropertyNameKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+/// Object property storage: a contiguous vector for the common small object
+/// and a boxed hash table once an object grows past [`PropertyMap::SMALL_MAX`].
+/// Small objects dominate JavaScript heaps, and a linear scan of one to a few
+/// names avoids both hashing and tree nodes; large objects (the global object,
+/// prototypes, modules) get O(1) lookup from the hash table. Use `HashMap`
+/// iteration directly; key order for enumeration lives in `key_order` and the
+/// integer-index ordering is derived separately.
+#[derive(Clone, Debug)]
+#[allow(
+    clippy::box_collection,
+    reason = "boxing the large variant keeps the property map enum small on every object"
+)]
+pub(crate) enum PropertyMap {
+    Small(Vec<(PropertyNameKey, PropertyDescriptor)>),
+    Large(Box<HashMap<PropertyNameKey, PropertyDescriptor, BuildHasherDefault<StringHasher>>>),
+}
+
+impl Default for PropertyMap {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
+}
+
+impl PartialEq for PropertyMap {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        self.iter().all(|(key, value)| {
+            other
+                .get(key.as_str())
+                .is_some_and(|other| property_descriptors_equal(value, other))
+        })
+    }
+}
+
+fn property_descriptors_equal(left: &PropertyDescriptor, right: &PropertyDescriptor) -> bool {
+    left == right
+}
+
+impl PropertyMap {
+    const SMALL_MAX: usize = 12;
+
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Small(entries) => entries.len(),
+            Self::Large(map) => map.len(),
+        }
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&PropertyDescriptor> {
+        match self {
+            Self::Small(entries) => entries
+                .iter()
+                .find(|(name, _)| name.as_str() == key)
+                .map(|(_, descriptor)| descriptor),
+            Self::Large(map) => map.get(key),
+        }
+    }
+
+    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut PropertyDescriptor> {
+        match self {
+            Self::Small(entries) => entries
+                .iter_mut()
+                .find(|(name, _)| name.as_str() == key)
+                .map(|(_, descriptor)| descriptor),
+            Self::Large(map) => map.get_mut(key),
+        }
+    }
+
+    pub(crate) fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: impl Into<PropertyNameKey>,
+        value: PropertyDescriptor,
+    ) -> Option<PropertyDescriptor> {
+        let key = key.into();
+        match self {
+            Self::Small(entries) => {
+                if let Some((_, existing)) = entries
+                    .iter_mut()
+                    .find(|(name, _)| name.as_str() == key.as_str())
+                {
+                    return Some(std::mem::replace(existing, value));
+                }
+                if entries.len() < Self::SMALL_MAX {
+                    entries.push((key, value));
+                    return None;
+                }
+                let entries = std::mem::take(entries);
+                let mut map = HashMap::with_capacity_and_hasher(
+                    entries.len() + 16,
+                    BuildHasherDefault::default(),
+                );
+                for (name, descriptor) in entries {
+                    map.insert(name, descriptor);
+                }
+                map.insert(key, value);
+                *self = Self::Large(Box::new(map));
+                None
+            }
+            Self::Large(map) => map.insert(key, value),
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> Option<PropertyDescriptor> {
+        match self {
+            Self::Small(entries) => {
+                let index = entries.iter().position(|(name, _)| name.as_str() == key)?;
+                Some(entries.remove(index).1)
+            }
+            Self::Large(map) => map.remove(key),
+        }
+    }
+
+    pub(crate) fn keys(&self) -> PropertyKeys<'_> {
+        match self {
+            Self::Small(entries) => PropertyKeys::Small(entries.iter()),
+            Self::Large(map) => PropertyKeys::Large(map.keys()),
+        }
+    }
+
+    pub(crate) fn values(&self) -> PropertyValues<'_> {
+        match self {
+            Self::Small(entries) => PropertyValues::Small(entries.iter()),
+            Self::Large(map) => PropertyValues::Large(map.values()),
+        }
+    }
+
+    pub(crate) fn iter(&self) -> PropertyIter<'_> {
+        match self {
+            Self::Small(entries) => PropertyIter::Small(entries.iter()),
+            Self::Large(map) => PropertyIter::Large(map.iter()),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a PropertyMap {
+    type Item = (&'a PropertyNameKey, &'a PropertyDescriptor);
+    type IntoIter = PropertyIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+pub(crate) enum PropertyMapIntoIter {
+    Small(std::vec::IntoIter<(PropertyNameKey, PropertyDescriptor)>),
+    Large(std::collections::hash_map::IntoIter<PropertyNameKey, PropertyDescriptor>),
+}
+
+impl Iterator for PropertyMapIntoIter {
+    type Item = (PropertyNameKey, PropertyDescriptor);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Small(entries) => entries.next(),
+            Self::Large(entries) => entries.next(),
+        }
+    }
+}
+
+impl IntoIterator for PropertyMap {
+    type Item = (PropertyNameKey, PropertyDescriptor);
+    type IntoIter = PropertyMapIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Small(entries) => PropertyMapIntoIter::Small(entries.into_iter()),
+            Self::Large(map) => PropertyMapIntoIter::Large((*map).into_iter()),
+        }
+    }
+}
+
+pub(crate) enum PropertyKeys<'a> {
+    Small(std::slice::Iter<'a, (PropertyNameKey, PropertyDescriptor)>),
+    Large(std::collections::hash_map::Keys<'a, PropertyNameKey, PropertyDescriptor>),
+}
+
+impl<'a> Iterator for PropertyKeys<'a> {
+    type Item = &'a PropertyNameKey;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Small(entries) => entries.next().map(|(key, _)| key),
+            Self::Large(keys) => keys.next(),
+        }
+    }
+}
+
+pub(crate) enum PropertyValues<'a> {
+    Small(std::slice::Iter<'a, (PropertyNameKey, PropertyDescriptor)>),
+    Large(std::collections::hash_map::Values<'a, PropertyNameKey, PropertyDescriptor>),
+}
+
+impl<'a> Iterator for PropertyValues<'a> {
+    type Item = &'a PropertyDescriptor;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Small(entries) => entries.next().map(|(_, descriptor)| descriptor),
+            Self::Large(values) => values.next(),
+        }
+    }
+}
+
+pub(crate) enum PropertyIter<'a> {
+    Small(std::slice::Iter<'a, (PropertyNameKey, PropertyDescriptor)>),
+    Large(std::collections::hash_map::Iter<'a, PropertyNameKey, PropertyDescriptor>),
+}
+
+impl<'a> Iterator for PropertyIter<'a> {
+    type Item = (&'a PropertyNameKey, &'a PropertyDescriptor);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Small(entries) => entries.next().map(|(key, descriptor)| (key, descriptor)),
+            Self::Large(entries) => entries.next(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(
+    clippy::box_collection,
+    reason = "boxing the rare private-field maps keeps ordinary objects compact"
+)]
 pub struct JsObject {
-    pub(crate) properties: BTreeMap<String, PropertyDescriptor>,
+    pub(crate) properties: PropertyMap,
+    /// Dense element storage for Array exotic objects. Canonical array indices
+    /// below [`MAX_DENSE_ELEMENTS`] live here rather than in `properties`, so
+    /// an array loop reads and writes elements without allocating a decimal
+    /// key String or paying a `BTreeMap` lookup for every access. `None` is a
+    /// hole; sparse indices at or above the cap stay in `properties` as plain
+    /// canonical-index keys.
+    pub(crate) elements: Vec<Option<PropertyDescriptor>>,
     /// Symbol-keyed properties, keyed by symbol id with the owning symbol
     /// kept alongside so descriptions survive (`getOwnPropertySymbols`).
     symbols: BTreeMap<u64, (JsSymbol, PropertyDescriptor)>,
-    /// String keys in first-insertion order (spec own-key ordering pairs
-    /// this with ascending integer indices). Keys absent from the list
-    /// (bootstrap-installed builtins) enumerate in map order after it.
-    key_order: Vec<String>,
+    /// Shared property keys in first-insertion order (spec own-key ordering
+    /// pairs this with ascending integer indices). Keys absent from the list
+    /// (bootstrap-installed builtins) enumerate in sorted order after it.
+    key_order: Vec<PropertyNameKey>,
     prototype: Option<ObjectId>,
     pub(crate) host: ObjectHost,
     /// `Object.preventExtensions` and friends; every object starts extensible.
     extensible: bool,
     /// Own private field values, keyed by the class-unique private-name id.
-    /// Presence is the brand check for `#field in object`.
-    private_fields: BTreeMap<u64, JsValue>,
+    /// Presence is the brand check for `#field in object`; boxed so ordinary
+    /// objects pay only one pointer instead of two empty tree headers.
+    private_fields: Option<Box<BTreeMap<u64, JsValue>>>,
     /// Private methods and accessors installed on this object (class
     /// prototypes and constructors). Instance lookup walks the prototype
     /// chain, mirroring how private methods are reachable from derived code.
-    private_methods: BTreeMap<u64, PropertyDescriptor>,
+    private_methods: Option<Box<BTreeMap<u64, PropertyDescriptor>>>,
     /// The realm this object was created in: its [[Realm]] slot for a function,
     /// which is the realm a call of the function runs in (ECMA-262 9.3.3).
     realm: RealmId,
@@ -3118,14 +3615,15 @@ pub struct JsObject {
 impl Default for JsObject {
     fn default() -> Self {
         Self {
-            properties: BTreeMap::new(),
+            properties: PropertyMap::default(),
+            elements: Vec::new(),
             symbols: BTreeMap::new(),
             key_order: Vec::new(),
             prototype: None,
             host: ObjectHost::default(),
             extensible: true,
-            private_fields: BTreeMap::new(),
-            private_methods: BTreeMap::new(),
+            private_fields: None,
+            private_methods: None,
             realm: RealmId::default(),
         }
     }
@@ -3151,8 +3649,13 @@ impl JsObject {
         for descriptor in self
             .properties
             .values()
+            .chain(self.elements.iter().flatten())
             .chain(self.symbols.values().map(|(_, descriptor)| descriptor))
-            .chain(self.private_methods.values())
+            .chain(
+                self.private_methods
+                    .iter()
+                    .flat_map(|methods| methods.values()),
+            )
         {
             if descriptor.is_accessor() {
                 references.extend(descriptor.getter);
@@ -3161,9 +3664,11 @@ impl JsObject {
                 references.push(*id);
             }
         }
-        for value in self.private_fields.values() {
-            if let JsValue::Object(id) = value {
-                references.push(*id);
+        if let Some(fields) = &self.private_fields {
+            for value in fields.values() {
+                if let JsValue::Object(id) = value {
+                    references.push(*id);
+                }
             }
         }
         references
@@ -3171,26 +3676,32 @@ impl JsObject {
 
     /// Define (or overwrite) an own private field value.
     pub(crate) fn set_private_field(&mut self, id: u64, value: JsValue) {
-        self.private_fields.insert(id, value);
+        self.private_fields
+            .get_or_insert_with(|| Box::new(BTreeMap::new()))
+            .insert(id, value);
     }
 
     #[must_use]
     pub(crate) fn private_field(&self, id: u64) -> Option<&JsValue> {
-        self.private_fields.get(&id)
+        self.private_fields.as_ref()?.get(&id)
     }
 
     #[must_use]
     pub(crate) fn has_private_field(&self, id: u64) -> bool {
-        self.private_fields.contains_key(&id)
+        self.private_fields
+            .as_ref()
+            .is_some_and(|fields| fields.contains_key(&id))
     }
 
     pub(crate) fn define_private_method(&mut self, id: u64, descriptor: PropertyDescriptor) {
-        self.private_methods.insert(id, descriptor);
+        self.private_methods
+            .get_or_insert_with(|| Box::new(BTreeMap::new()))
+            .insert(id, descriptor);
     }
 
     #[must_use]
     pub(crate) fn private_method(&self, id: u64) -> Option<&PropertyDescriptor> {
-        self.private_methods.get(&id)
+        self.private_methods.as_ref()?.get(&id)
     }
 }
 
@@ -3355,6 +3866,15 @@ pub struct Realm {
     /// How many live object slots hold a Proxy. Zero means a prototype-chain
     /// read cannot meet a proxy, so the extra proxy walk is skipped.
     proxy_objects: usize,
+    /// Number of typed-array view objects allocated. Zero means no prototype
+    /// chain can hold an integer-indexed exotic object, skipping the
+    /// inherited-index walk on every ordinary property write.
+    typed_array_objects: usize,
+    /// Set once any object other than an ordinary Array (or Array.prototype
+    /// itself) can carry a canonical-index property, or an Array is given a
+    /// non-default prototype. Dense element fast paths skip inherited-index
+    /// checks only while this is clear.
+    numeric_prototype_risk: bool,
     /// Every realm of this agent, indexed by [`RealmId`].
     realms: Vec<RealmRecord>,
     current: RealmId,
@@ -3362,6 +3882,10 @@ pub struct Realm {
     /// identities are never moved or reused, so a swept slot always reads as
     /// an empty ordinary object even if some bookkeeping still references it.
     swept_objects: usize,
+    /// Parallel to `objects`: the slot is already a swept tombstone. A later
+    /// sweep skips rewriting it, so releasing garbage is proportional to newly
+    /// dead slots instead of the whole append-only arena.
+    dead_slots: Vec<bool>,
 }
 
 impl std::ops::Deref for Realm {
@@ -3415,6 +3939,7 @@ impl Realm {
             realm,
             ..JsObject::default()
         });
+        self.dead_slots.push(false);
         id
     }
 
@@ -3427,14 +3952,18 @@ impl Realm {
     pub(crate) fn bootstrap(document_node: NodeId, document_url: &Url) -> Self {
         let mut objects = Vec::new();
         let record = Self::install_intrinsics(&mut objects, Some((document_node, document_url)));
+        let dead_slots = vec![false; objects.len()];
         let mut realm = Self {
             objects,
             module_namespaces: Vec::new(),
             deferred_namespaces: 0,
             proxy_objects: 0,
+            typed_array_objects: 0,
+            numeric_prototype_risk: false,
             realms: vec![record],
             current: RealmId(0),
             swept_objects: 0,
+            dead_slots,
         };
         realm.install_temporal();
         realm.install_intl();
@@ -3453,6 +3982,7 @@ impl Realm {
         for object in &mut self.objects[base..] {
             object.realm = id;
         }
+        self.dead_slots.resize(self.objects.len(), false);
         self.realms.push(record);
         let previous = self.enter_realm(id);
         self.install_temporal();
@@ -3472,6 +4002,7 @@ impl Realm {
         for object in &mut self.objects[base..] {
             object.realm = id;
         }
+        self.dead_slots.resize(self.objects.len(), false);
         // `install_intrinsics` leaves the ECMAScript globals alone for a realm
         // without a document. The worker host globals need the same prototypes
         // those installers would find in a page.
@@ -3485,12 +4016,14 @@ impl Realm {
             object_prototype,
             function_prototype,
             error_prototype,
+            record.array_prototype,
             url,
             name,
         );
         for object in &mut self.objects[base..] {
             object.realm = id;
         }
+        self.dead_slots.resize(self.objects.len(), false);
         self.realms.push(record);
         let previous = self.enter_realm(id);
         self.install_temporal();
@@ -3515,6 +4048,7 @@ impl Realm {
         for object in &mut self.objects[base..] {
             object.realm = id;
         }
+        self.dead_slots.resize(self.objects.len(), false);
         self.realms.push(record);
         let previous = self.enter_realm(id);
         self.install_temporal();
@@ -3601,7 +4135,7 @@ impl Realm {
         }
         // ECMA-262 19.1: `globalThis` is a writable, configurable data property.
         objects[global.0].properties.insert(
-            "globalThis".to_owned(),
+            "globalThis",
             PropertyDescriptor::builtin(JsValue::Object(global)),
         );
         let object_prototype = Self::install_object(objects, global);
@@ -3714,6 +4248,7 @@ impl Realm {
                 object_prototype,
                 function_prototype,
                 error_prototype,
+                array_prototype,
                 document_url,
             ),
             None => HostIntrinsics::placeholders(objects, object_prototype),
@@ -3765,6 +4300,7 @@ impl Realm {
                     | ObjectHost::RegExpConstructor
                     | ObjectHost::EventConstructor
                     | ObjectHost::DomConstructor
+                    | ObjectHost::CssStyleSheetConstructor
                     | ObjectHost::DomNodeConstructor(_)
                     | ObjectHost::RangeConstructor
                     | ObjectHost::StaticRangeConstructor
@@ -3984,17 +4520,20 @@ impl Realm {
     /// prototype is skipped so it cannot shadow a script-defined accessor.
     fn install_event_handler_attributes(objects: &mut [JsObject], target: ObjectId) {
         for name in Self::WINDOW_EVENT_HANDLER_NAMES {
-            objects[target.0]
-                .properties
-                .entry((*name).to_owned())
-                .or_insert_with(|| PropertyDescriptor {
+            if objects[target.0].properties.contains_key(name) {
+                continue;
+            }
+            objects[target.0].properties.insert(
+                (*name).to_owned(),
+                PropertyDescriptor {
                     getter: None,
                     setter: None,
                     value: JsValue::Null,
                     writable: true,
                     enumerable: true,
                     configurable: true,
-                });
+                },
+            );
         }
     }
 
@@ -4002,6 +4541,7 @@ impl Realm {
     /// `WebStorage`, console and timers) into the page's realm. Only that realm
     /// has them: a realm from `CreateRealm` carries the ECMAScript globals alone.
     #[allow(
+        clippy::too_many_arguments,
         clippy::too_many_lines,
         reason = "the host globals are installed in one explicit sequence"
     )]
@@ -4012,10 +4552,11 @@ impl Realm {
         object_prototype: ObjectId,
         function_prototype: ObjectId,
         error_prototype: ObjectId,
+        array_prototype: ObjectId,
         document_url: &Url,
     ) -> HostIntrinsics {
         objects[global.0].properties.insert(
-            "document".to_owned(),
+            "document",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4035,7 +4576,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[global.0].properties.insert(
-            "queueMicrotask".to_owned(),
+            "queueMicrotask",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4054,7 +4595,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[global.0].properties.insert(
-            "postMessage".to_owned(),
+            "postMessage",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4133,7 +4674,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[document_prototype.0].properties.insert(
-            "implementation".to_owned(),
+            "implementation",
             PropertyDescriptor {
                 getter: Some(implementation_getter),
                 setter: None,
@@ -4174,6 +4715,10 @@ impl Realm {
                     "getSelection",
                     NativeFunction::Selection(SelectionOp::GetSelection),
                 ),
+                (
+                    "elementsFromPoint",
+                    NativeFunction::DocumentElementsFromPoint,
+                ),
             ],
         );
         Self::install_location(
@@ -4184,7 +4729,13 @@ impl Realm {
             function_prototype,
             document_url,
         );
-        Self::install_navigator(objects, global, object_prototype, function_prototype);
+        Self::install_navigator(
+            objects,
+            global,
+            object_prototype,
+            function_prototype,
+            array_prototype,
+        );
         Self::install_screen(objects, global, object_prototype);
         Self::install_performance(objects, global, object_prototype, function_prototype);
         Self::install_dom_exception(objects, global, error_prototype, function_prototype);
@@ -4210,6 +4761,13 @@ impl Realm {
             NativeFunction::GetComputedStyle,
         );
         Self::define_global_function(objects, global, "open", NativeFunction::WindowOpen);
+        for (name, function) in [
+            ("scrollTo", NativeFunction::WindowScrollTo),
+            ("scrollBy", NativeFunction::WindowScrollBy),
+            ("scroll", NativeFunction::WindowScroll),
+        ] {
+            Self::define_global_function(objects, global, name, function);
+        }
         Self::define_global_function(
             objects,
             global,
@@ -4243,11 +4801,11 @@ impl Realm {
             ..JsObject::default()
         });
         objects[import_meta.0].properties.insert(
-            "url".to_owned(),
+            "url",
             PropertyDescriptor::builtin(JsValue::String((document_url.to_string()).into())),
         );
         objects[dynamic_import.0].properties.insert(
-            "meta".to_owned(),
+            "meta",
             PropertyDescriptor::builtin(JsValue::Object(import_meta)),
         );
         // The source-phase proposals' `import.defer(...)` and `import.source(...)`
@@ -4271,7 +4829,7 @@ impl Realm {
             );
         }
         objects[global.0].properties.insert(
-            "import".to_owned(),
+            "import",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4309,16 +4867,14 @@ impl Realm {
                 PropertyDescriptor::builtin(JsValue::Object(method)),
             );
         }
-        objects[history.0].properties.insert(
-            "length".to_owned(),
-            PropertyDescriptor::builtin(JsValue::Number(1.0)),
-        );
-        objects[history.0].properties.insert(
-            "state".to_owned(),
-            PropertyDescriptor::builtin(JsValue::Null),
-        );
+        objects[history.0]
+            .properties
+            .insert("length", PropertyDescriptor::builtin(JsValue::Number(1.0)));
+        objects[history.0]
+            .properties
+            .insert("state", PropertyDescriptor::builtin(JsValue::Null));
         objects[global.0].properties.insert(
-            "history".to_owned(),
+            "history",
             PropertyDescriptor::builtin(JsValue::Object(history)),
         );
 
@@ -4328,11 +4884,11 @@ impl Realm {
             ..JsObject::default()
         });
         objects[system.0].properties.insert(
-            "import".to_owned(),
+            "import",
             PropertyDescriptor::builtin(JsValue::Object(dynamic_import)),
         );
         objects[global.0].properties.insert(
-            "System".to_owned(),
+            "System",
             PropertyDescriptor::builtin(JsValue::Object(system)),
         );
         // Browser constructors used by page bootstrap and resource discovery.
@@ -4343,7 +4899,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[image.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4366,13 +4922,12 @@ impl Realm {
             ..JsObject::default()
         });
         objects[css.0].properties.insert(
-            "supports".to_owned(),
+            "supports",
             PropertyDescriptor::builtin(JsValue::Object(css_supports)),
         );
-        objects[global.0].properties.insert(
-            "CSS".to_owned(),
-            PropertyDescriptor::builtin(JsValue::Object(css)),
-        );
+        objects[global.0]
+            .properties
+            .insert("CSS", PropertyDescriptor::builtin(JsValue::Object(css)));
 
         // URL and URLSearchParams are small but foundational Web APIs.  Many
         // production bundles use them during startup for query routing and
@@ -4380,7 +4935,7 @@ impl Realm {
         // prototype lookup and method calls the same shape as browsers.
         Self::install_url_globals(objects, global, object_prototype, function_prototype);
         objects[global.0].properties.insert(
-            "Image".to_owned(),
+            "Image",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4421,7 +4976,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[intersection_observer.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4432,7 +4987,7 @@ impl Realm {
             },
         );
         objects[global.0].properties.insert(
-            "IntersectionObserver".to_owned(),
+            "IntersectionObserver",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4462,11 +5017,11 @@ impl Realm {
             ..JsObject::default()
         });
         objects[entry_constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor::builtin(JsValue::Object(entry_prototype)),
         );
         objects[global.0].properties.insert(
-            "IntersectionObserverEntry".to_owned(),
+            "IntersectionObserverEntry",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4505,7 +5060,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[resize_observer.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4516,7 +5071,7 @@ impl Realm {
             },
         );
         objects[global.0].properties.insert(
-            "ResizeObserver".to_owned(),
+            "ResizeObserver",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4538,11 +5093,11 @@ impl Realm {
             ..JsObject::default()
         });
         objects[resize_entry_constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor::builtin(JsValue::Object(resize_entry_prototype)),
         );
         objects[global.0].properties.insert(
-            "ResizeObserverEntry".to_owned(),
+            "ResizeObserverEntry",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4580,7 +5135,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[mutation_observer.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4591,7 +5146,7 @@ impl Realm {
             },
         );
         objects[global.0].properties.insert(
-            "MutationObserver".to_owned(),
+            "MutationObserver",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4668,7 +5223,7 @@ impl Realm {
             );
         }
         objects[media_query_list_prototype.0].properties.insert(
-            "onchange".to_owned(),
+            "onchange",
             // CSSOM declares `onchange` as an `EventHandler` *attribute*, so it
             // is a writable data property rather than an accessor, and it starts
             // `null`.
@@ -4703,7 +5258,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[media_query_list_constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4714,11 +5269,11 @@ impl Realm {
             },
         );
         objects[media_query_list_prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(media_query_list_constructor)),
         );
         objects[global.0].properties.insert(
-            "MediaQueryList".to_owned(),
+            "MediaQueryList",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4761,6 +5316,7 @@ impl Realm {
         object_prototype: ObjectId,
         function_prototype: ObjectId,
         error_prototype: ObjectId,
+        array_prototype: ObjectId,
         url: &Url,
         name: &str,
     ) {
@@ -4770,7 +5326,13 @@ impl Realm {
         Self::install_encoding(objects, global, object_prototype, function_prototype);
         Self::install_fetch(objects, global, object_prototype, function_prototype);
         Self::install_performance(objects, global, object_prototype, function_prototype);
-        Self::install_navigator(objects, global, object_prototype, function_prototype);
+        Self::install_navigator(
+            objects,
+            global,
+            object_prototype,
+            function_prototype,
+            array_prototype,
+        );
         Self::install_url_globals(objects, global, object_prototype, function_prototype);
         Self::install_console(objects, global);
         Self::install_timers(objects, global);
@@ -4819,7 +5381,7 @@ impl Realm {
         let location = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(object_prototype),
-            host: ObjectHost::Location(url.clone()),
+            host: ObjectHost::Location(Box::new(url.clone())),
             ..JsObject::default()
         });
         let to_string = ObjectId(objects.len());
@@ -4829,7 +5391,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[location.0].properties.insert(
-            "toString".to_owned(),
+            "toString",
             PropertyDescriptor::builtin(JsValue::Object(to_string)),
         );
         for (name, value) in location_components(url) {
@@ -4839,7 +5401,7 @@ impl Realm {
             );
         }
         objects[global.0].properties.insert(
-            "location".to_owned(),
+            "location",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4873,11 +5435,11 @@ impl Realm {
                 ..JsObject::default()
             });
             objects[constructor.0].properties.insert(
-                "prototype".to_owned(),
+                "prototype",
                 PropertyDescriptor::builtin(JsValue::Object(prototype)),
             );
             objects[prototype.0].properties.insert(
-                "constructor".to_owned(),
+                "constructor",
                 PropertyDescriptor::builtin(JsValue::Object(constructor)),
             );
             objects[global.0].properties.insert(
@@ -4963,7 +5525,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -4974,11 +5536,11 @@ impl Realm {
             },
         );
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         objects[global.0].properties.insert(
-            "Worker".to_owned(),
+            "Worker",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -5078,7 +5640,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[url_search_prototype.0].properties.insert(
-            "size".to_owned(),
+            "size",
             PropertyDescriptor {
                 getter: Some(size_getter),
                 setter: None,
@@ -5095,11 +5657,11 @@ impl Realm {
             ..JsObject::default()
         });
         objects[url_search_constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor::builtin(JsValue::Object(url_search_prototype)),
         );
         objects[global.0].properties.insert(
-            "URLSearchParams".to_owned(),
+            "URLSearchParams",
             PropertyDescriptor::builtin(JsValue::Object(url_search_constructor)),
         );
 
@@ -5115,7 +5677,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[url_prototype.0].properties.insert(
-            "toString".to_owned(),
+            "toString",
             PropertyDescriptor::builtin(JsValue::Object(url_to_string)),
         );
         let url_constructor = ObjectId(objects.len());
@@ -5125,7 +5687,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[url_constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor::builtin(JsValue::Object(url_prototype)),
         );
         for (name, function) in [
@@ -5146,7 +5708,7 @@ impl Realm {
             );
         }
         objects[global.0].properties.insert(
-            "URL".to_owned(),
+            "URL",
             PropertyDescriptor::builtin(JsValue::Object(url_constructor)),
         );
     }
@@ -5192,6 +5754,7 @@ impl Realm {
             &[
                 ("setAttribute", NativeFunction::SetAttribute),
                 ("getAttribute", NativeFunction::GetAttribute),
+                ("getAttributeNode", NativeFunction::GetAttributeNode),
                 ("hasAttribute", NativeFunction::HasAttribute),
                 ("removeAttribute", NativeFunction::RemoveAttribute),
                 ("appendChild", NativeFunction::AppendChild),
@@ -5208,6 +5771,8 @@ impl Realm {
                     "getBoundingClientRect",
                     NativeFunction::GetBoundingClientRect,
                 ),
+                ("getClientRects", NativeFunction::GetClientRects),
+                ("scrollIntoView", NativeFunction::ScrollIntoView),
                 ("setAttributeNS", NativeFunction::SetAttributeNs),
                 ("getAttributeNS", NativeFunction::GetAttributeNs),
                 ("hasAttributeNS", NativeFunction::HasAttributeNs),
@@ -5374,11 +5939,22 @@ impl Realm {
             ObjectHost::DomConstructor,
             objects,
         );
-        derive(
+        let media_element = derive(
             "HTMLMediaElement",
             "HTMLElement",
             ObjectHost::DomConstructor,
             objects,
+        );
+        Self::install_builtin_methods(
+            objects,
+            function_prototype,
+            media_element,
+            &[
+                ("play", NativeFunction::VideoPlay),
+                ("pause", NativeFunction::VideoPause),
+                ("load", NativeFunction::VideoLoad),
+                ("canPlayType", NativeFunction::VideoCanPlayType),
+            ],
         );
         for (interface, _) in HTML_ELEMENT_INTERFACES {
             if *interface == "HTMLMediaElement" {
@@ -5477,6 +6053,25 @@ impl Realm {
                 &[("item", NativeFunction::CssRuleListItem)][..],
             ),
             ("CSSRule", &[][..]),
+            (
+                "CSSStyleDeclaration",
+                &[
+                    ("getPropertyValue", NativeFunction::StyleGetProperty),
+                    ("setProperty", NativeFunction::StyleSetProperty),
+                    ("removeProperty", NativeFunction::StyleRemoveProperty),
+                    ("item", NativeFunction::StyleItem),
+                ][..],
+            ),
+            ("DOMStringMap", &[][..]),
+            (
+                "NamedNodeMap",
+                &[
+                    ("item", NativeFunction::NamedMapItem),
+                    ("getNamedItem", NativeFunction::NamedMapGetNamedItem),
+                ][..],
+            ),
+            ("Attr", &[][..]),
+            ("DOMStringList", &[][..]),
         ] {
             let proto = ObjectId(objects.len());
             objects.push(JsObject {
@@ -5520,6 +6115,8 @@ impl Realm {
                 &[
                     ("insertRule", NativeFunction::StyleSheetInsertRule),
                     ("deleteRule", NativeFunction::StyleSheetDeleteRule),
+                    ("replaceSync", NativeFunction::StyleSheetReplaceSync),
+                    ("replace", NativeFunction::StyleSheetReplace),
                 ],
             );
             Self::dom_interface(
@@ -5529,7 +6126,7 @@ impl Realm {
                 "CSSStyleSheet",
                 proto,
                 parent_constructor,
-                ObjectHost::DomConstructor,
+                ObjectHost::CssStyleSheetConstructor,
             );
             prototypes.insert("CSSStyleSheet", proto);
         }
@@ -5612,7 +6209,7 @@ impl Realm {
                 ..JsObject::default()
             });
             objects[proto.0].properties.insert(
-                "length".to_owned(),
+                "length",
                 PropertyDescriptor {
                     getter: Some(getter),
                     setter: None,
@@ -6108,7 +6705,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -6135,7 +6732,7 @@ impl Realm {
             );
         }
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         let tag = JsSymbol::well_known("@@toStringTag");
@@ -6288,7 +6885,7 @@ impl Realm {
                 ..JsObject::default()
             });
             objects[constructor.0].properties.insert(
-                "prototype".to_owned(),
+                "prototype",
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -6299,7 +6896,7 @@ impl Realm {
                 },
             );
             objects[prototype.0].properties.insert(
-                "constructor".to_owned(),
+                "constructor",
                 PropertyDescriptor::builtin(JsValue::Object(constructor)),
             );
             // ECMA-262 24.1.1, 24.2.1 and their weak counterparts: the constructor's
@@ -6331,7 +6928,7 @@ impl Realm {
                     2.0,
                 );
                 objects[constructor.0].properties.insert(
-                    "groupBy".to_owned(),
+                    "groupBy",
                     PropertyDescriptor::builtin(JsValue::Object(group_by)),
                 );
             }
@@ -6397,7 +6994,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[intrinsic.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -6408,7 +7005,7 @@ impl Realm {
             },
         );
         objects[intrinsic.0].properties.insert(
-            "name".to_owned(),
+            "name",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -6420,7 +7017,7 @@ impl Realm {
         );
         Self::install_length(objects, intrinsic, 0.0);
         objects[intrinsic_prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(intrinsic)),
         );
         // §23.2.2.1 and §23.2.2.2: `%TypedArray%.from` and `%TypedArray%.of`.
@@ -6560,7 +7157,7 @@ impl Realm {
             )]
             let bytes_per_element = JsValue::Number(kind.element_size() as f64);
             objects[prototype.0].properties.insert(
-                "BYTES_PER_ELEMENT".to_owned(),
+                "BYTES_PER_ELEMENT",
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -6577,7 +7174,7 @@ impl Realm {
                 ..JsObject::default()
             });
             objects[constructor.0].properties.insert(
-                "prototype".to_owned(),
+                "prototype",
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -6588,7 +7185,7 @@ impl Realm {
                 },
             );
             objects[constructor.0].properties.insert(
-                "BYTES_PER_ELEMENT".to_owned(),
+                "BYTES_PER_ELEMENT",
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -6601,7 +7198,7 @@ impl Realm {
             // §23.2.5.1: every concrete constructor declares three parameters.
             Self::install_length(objects, constructor, 3.0);
             objects[prototype.0].properties.insert(
-                "constructor".to_owned(),
+                "constructor",
                 PropertyDescriptor::builtin(JsValue::Object(constructor)),
             );
             objects[global.0].properties.insert(
@@ -6710,7 +7307,7 @@ impl Realm {
             ),
         );
         objects[global.0].properties.insert(
-            "Atomics".to_owned(),
+            "Atomics",
             PropertyDescriptor::builtin(JsValue::Object(atomics)),
         );
     }
@@ -6787,11 +7384,11 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor::builtin(JsValue::Object(prototype)),
         );
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         objects[global.0].properties.insert(
@@ -7013,7 +7610,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[array_buffer_constructor.0].properties.insert(
-            "isView".to_owned(),
+            "isView",
             PropertyDescriptor::builtin(JsValue::Object(is_view)),
         );
 
@@ -7097,7 +7694,7 @@ impl Realm {
         // `TextEncoder.prototype.encoding` is always "utf-8": the constructor
         // takes no arguments, and a UTF-8-only encoder is the whole interface.
         objects[encoder_prototype.0].properties.insert(
-            "encoding".to_owned(),
+            "encoding",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -7114,15 +7711,15 @@ impl Realm {
             ..JsObject::default()
         });
         objects[encoder.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor::builtin(JsValue::Object(encoder_prototype)),
         );
         objects[encoder_prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(encoder)),
         );
         objects[global.0].properties.insert(
-            "TextEncoder".to_owned(),
+            "TextEncoder",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -7150,7 +7747,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[decoder_prototype.0].properties.insert(
-            "decode".to_owned(),
+            "decode",
             PropertyDescriptor::builtin(JsValue::Object(decode)),
         );
         let decoder = ObjectId(objects.len());
@@ -7160,15 +7757,15 @@ impl Realm {
             ..JsObject::default()
         });
         objects[decoder.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor::builtin(JsValue::Object(decoder_prototype)),
         );
         objects[decoder_prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(decoder)),
         );
         objects[global.0].properties.insert(
-            "TextDecoder".to_owned(),
+            "TextDecoder",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -7216,7 +7813,7 @@ impl Realm {
     /// (non-writable, non-enumerable, configurable).
     fn install_length(objects: &mut [JsObject], function: ObjectId, length: f64) {
         objects[function.0].properties.insert(
-            "length".to_owned(),
+            "length",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -7319,12 +7916,11 @@ impl Realm {
             enumerable: false,
             configurable: true,
         };
-        objects[generator_function.0].properties.insert(
-            "prototype".to_owned(),
-            link(JsValue::Object(generator), false),
-        );
+        objects[generator_function.0]
+            .properties
+            .insert("prototype", link(JsValue::Object(generator), false));
         objects[generator.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             link(JsValue::Object(generator_function), false),
         );
         let tag = JsSymbol::well_known("@@toStringTag");
@@ -7348,13 +7944,13 @@ impl Realm {
         for name in names {
             let Some(JsValue::Object(method)) = objects[target.0]
                 .properties
-                .get(*name)
+                .get(name)
                 .map(|descriptor| descriptor.value.clone())
             else {
                 continue;
             };
             objects[method.0].properties.insert(
-                "length".to_owned(),
+                "length",
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -7489,7 +8085,7 @@ impl Realm {
                 ..JsObject::default()
             });
             objects[method.0].properties.insert(
-                "length".to_owned(),
+                "length",
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -7597,7 +8193,7 @@ impl Realm {
                 ..JsObject::default()
             });
             objects[method.0].properties.insert(
-                "length".to_owned(),
+                "length",
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -7613,7 +8209,7 @@ impl Realm {
             );
         }
         objects[constructor.0].properties.insert(
-            "length".to_owned(),
+            "length",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -7624,7 +8220,7 @@ impl Realm {
             },
         );
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -7635,7 +8231,7 @@ impl Realm {
             },
         );
         objects[global.0].properties.insert(
-            "Iterator".to_owned(),
+            "Iterator",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -7674,9 +8270,9 @@ impl Realm {
                     continue;
                 };
                 if names[target.0].is_none() {
-                    names[target.0] = Some(key.clone());
+                    names[target.0] = Some(key.as_str().to_owned());
                 }
-                if key == "prototype" && prototype_owner[target.0].is_none() {
+                if key.as_str() == "prototype" && prototype_owner[target.0].is_none() {
                     prototype_owner[target.0] = Some(ObjectId(index));
                 }
             }
@@ -7702,7 +8298,7 @@ impl Realm {
                 && !object.properties.contains_key("constructor")
             {
                 object.properties.insert(
-                    "constructor".to_owned(),
+                    "constructor",
                     PropertyDescriptor {
                         getter: None,
                         setter: None,
@@ -7719,7 +8315,7 @@ impl Realm {
             let name = names[index].clone().unwrap_or_default();
             if !object.properties.contains_key("name") {
                 object.properties.insert(
-                    "name".to_owned(),
+                    "name",
                     PropertyDescriptor {
                         getter: None,
                         setter: None,
@@ -7737,7 +8333,7 @@ impl Realm {
                 )]
                 let length = Self::builtin_arity(&name) as f64;
                 object.properties.insert(
-                    "length".to_owned(),
+                    "length",
                     PropertyDescriptor {
                         getter: None,
                         setter: None,
@@ -7953,7 +8549,7 @@ impl Realm {
             );
         }
         objects[global.0].properties.insert(
-            "console".to_owned(),
+            "console",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -8042,7 +8638,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -8053,7 +8649,7 @@ impl Realm {
             },
         );
         objects[global.0].properties.insert(
-            "Storage".to_owned(),
+            "Storage",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -8105,7 +8701,7 @@ impl Realm {
         let location = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(object_prototype),
-            host: ObjectHost::Location(url.clone()),
+            host: ObjectHost::Location(Box::new(url.clone())),
             ..JsObject::default()
         });
         let to_string = ObjectId(objects.len());
@@ -8115,12 +8711,13 @@ impl Realm {
             ..JsObject::default()
         });
         objects[location.0].properties.insert(
-            "toString".to_owned(),
+            "toString",
             PropertyDescriptor::builtin(JsValue::Object(to_string)),
         );
         for (name, function) in [
             ("assign", NativeFunction::LocationAssign),
             ("replace", NativeFunction::LocationReplace),
+            ("reload", NativeFunction::LocationReload),
         ] {
             let method = ObjectId(objects.len());
             objects.push(JsObject {
@@ -8144,7 +8741,7 @@ impl Realm {
         }
         for owner in [global, document] {
             objects[owner.0].properties.insert(
-                "location".to_owned(),
+                "location",
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -8172,11 +8769,16 @@ impl Realm {
         location
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the navigator interface and its reflected attributes install together"
+    )]
     fn install_navigator(
         objects: &mut Vec<JsObject>,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
+        array_prototype: ObjectId,
     ) {
         let navigator = ObjectId(objects.len());
         objects.push(JsObject {
@@ -8211,6 +8813,44 @@ impl Realm {
                 PropertyDescriptor::builtin(JsValue::String((value.to_owned()).into())),
             );
         }
+        // HTML §8.8.3: `navigator.languages` is a frozen array of BCP 47 tags
+        // whose first entry equals `navigator.language`. Pages read it
+        // unconditionally (`navigator.languages.some(...)`), so a missing
+        // property throws before their bootstrap continues.
+        let languages = ObjectId(objects.len());
+        objects.push(JsObject {
+            prototype: Some(array_prototype),
+            host: ObjectHost::Array,
+            ..JsObject::default()
+        });
+        for (index, tag) in ["zh-CN", "zh"].into_iter().enumerate() {
+            objects[languages.0].properties.insert(
+                index.to_string(),
+                PropertyDescriptor {
+                    getter: None,
+                    setter: None,
+                    value: JsValue::String((tag.to_owned()).into()),
+                    writable: false,
+                    enumerable: true,
+                    configurable: false,
+                },
+            );
+        }
+        objects[languages.0].properties.insert(
+            "length",
+            PropertyDescriptor {
+                getter: None,
+                setter: None,
+                value: JsValue::Number(2.0),
+                writable: false,
+                enumerable: false,
+                configurable: false,
+            },
+        );
+        objects[navigator.0].properties.insert(
+            "languages",
+            PropertyDescriptor::builtin(JsValue::Object(languages)),
+        );
         let java_enabled = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(function_prototype),
@@ -8218,13 +8858,23 @@ impl Realm {
             ..JsObject::default()
         });
         objects[navigator.0].properties.insert(
-            "javaEnabled".to_owned(),
+            "javaEnabled",
             PropertyDescriptor::builtin(JsValue::Object(java_enabled)),
         );
         for (name, value) in [("cookieEnabled", true), ("onLine", true)] {
             objects[navigator.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor::builtin(JsValue::Boolean(value)),
+            );
+        }
+        for (name, value) in [
+            ("hardwareConcurrency", 8.0),
+            ("deviceMemory", 8.0),
+            ("maxTouchPoints", 0.0),
+        ] {
+            objects[navigator.0].properties.insert(
+                name.to_owned(),
+                PropertyDescriptor::builtin(JsValue::Number(value)),
             );
         }
         // `navigator.mimeTypes` and `navigator.plugins` are always present in
@@ -8237,10 +8887,9 @@ impl Realm {
                 prototype: Some(object_prototype),
                 ..JsObject::default()
             });
-            objects[collection.0].properties.insert(
-                "length".to_owned(),
-                PropertyDescriptor::builtin(JsValue::Number(0.0)),
-            );
+            objects[collection.0]
+                .properties
+                .insert("length", PropertyDescriptor::builtin(JsValue::Number(0.0)));
             for method in ["item", "namedItem"] {
                 let function = ObjectId(objects.len());
                 objects.push(JsObject {
@@ -8268,16 +8917,15 @@ impl Realm {
             prototype: Some(object_prototype),
             ..JsObject::default()
         });
-        objects[service_worker.0].properties.insert(
-            "controller".to_owned(),
-            PropertyDescriptor::builtin(JsValue::Null),
-        );
+        objects[service_worker.0]
+            .properties
+            .insert("controller", PropertyDescriptor::builtin(JsValue::Null));
         objects[navigator.0].properties.insert(
-            "serviceWorker".to_owned(),
+            "serviceWorker",
             PropertyDescriptor::builtin(JsValue::Object(service_worker)),
         );
         objects[global.0].properties.insert(
-            "navigator".to_owned(),
+            "navigator",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -8313,7 +8961,7 @@ impl Realm {
             );
         }
         objects[global.0].properties.insert(
-            "screen".to_owned(),
+            "screen",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -8345,12 +8993,11 @@ impl Realm {
             },
             ..JsObject::default()
         });
+        objects[performance.0]
+            .properties
+            .insert("now", PropertyDescriptor::builtin(JsValue::Object(now)));
         objects[performance.0].properties.insert(
-            "now".to_owned(),
-            PropertyDescriptor::builtin(JsValue::Object(now)),
-        );
-        objects[performance.0].properties.insert(
-            "timeOrigin".to_owned(),
+            "timeOrigin",
             PropertyDescriptor::builtin(JsValue::Number(0.0)),
         );
         let timing = ObjectId(objects.len());
@@ -8359,11 +9006,11 @@ impl Realm {
             ..JsObject::default()
         });
         objects[timing.0].properties.insert(
-            "navigationStart".to_owned(),
+            "navigationStart",
             PropertyDescriptor::builtin(JsValue::Number(0.0)),
         );
         objects[performance.0].properties.insert(
-            "timing".to_owned(),
+            "timing",
             PropertyDescriptor::builtin(JsValue::Object(timing)),
         );
         // The legacy `performance.navigation` (Navigation Timing Level 1). A
@@ -8388,7 +9035,7 @@ impl Realm {
             );
         }
         objects[performance.0].properties.insert(
-            "navigation".to_owned(),
+            "navigation",
             PropertyDescriptor::builtin(JsValue::Object(navigation)),
         );
         for (name, function) in [
@@ -8418,12 +9065,12 @@ impl Realm {
             );
         }
         objects[global.0].properties.insert(
-            "performance".to_owned(),
+            "performance",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
                 value: JsValue::Object(performance),
-                writable: false,
+                writable: true,
                 enumerable: false,
                 configurable: true,
             },
@@ -8517,7 +9164,7 @@ impl Realm {
             *slot = Some(accessor);
         }
         objects[prototype.0].properties.insert(
-            "__proto__".to_owned(),
+            "__proto__",
             PropertyDescriptor {
                 value: JsValue::Undefined,
                 writable: false,
@@ -8575,7 +9222,7 @@ impl Realm {
             );
         }
         objects[object.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -8586,7 +9233,7 @@ impl Realm {
             },
         );
         objects[global.0].properties.insert(
-            "Object".to_owned(),
+            "Object",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -8665,7 +9312,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[global.0].properties.insert(
-            "String".to_owned(),
+            "String",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -8748,7 +9395,7 @@ impl Realm {
         Self::install_string_iterator(objects, prototype, function_prototype);
         Self::install_string_html(objects, prototype, function_prototype);
         objects[string.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -8769,7 +9416,7 @@ impl Realm {
         constructor: ObjectId,
     ) {
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -8783,10 +9430,7 @@ impl Realm {
 
     /// The `name` and `length` own properties of a built-in function whose
     /// arity the name table cannot give (a symbol-keyed or a species method).
-    pub(crate) fn function_metadata(
-        name: &str,
-        length: f64,
-    ) -> BTreeMap<String, PropertyDescriptor> {
+    pub(crate) fn function_metadata(name: &str, length: f64) -> PropertyMap {
         let read_only = |value: JsValue| PropertyDescriptor {
             getter: None,
             setter: None,
@@ -8795,13 +9439,10 @@ impl Realm {
             enumerable: false,
             configurable: true,
         };
-        BTreeMap::from([
-            ("length".to_owned(), read_only(JsValue::Number(length))),
-            (
-                "name".to_owned(),
-                read_only(JsValue::String(JsString::from_key(name))),
-            ),
-        ])
+        let mut properties = PropertyMap::new();
+        properties.insert("length", read_only(JsValue::Number(length)));
+        properties.insert("name", read_only(JsValue::String(JsString::from_key(name))));
+        properties
     }
 
     /// `%RegExpStringIteratorPrototype%` (ECMA-262 22.2.9): its `next`, and the
@@ -8823,10 +9464,9 @@ impl Realm {
             properties: Self::function_metadata("next", 0.0),
             ..JsObject::default()
         });
-        objects[prototype.0].properties.insert(
-            "next".to_owned(),
-            PropertyDescriptor::builtin(JsValue::Object(next)),
-        );
+        objects[prototype.0]
+            .properties
+            .insert("next", PropertyDescriptor::builtin(JsValue::Object(next)));
         let tag = JsSymbol::well_known("@@toStringTag");
         objects[prototype.0].symbols.insert(
             tag.id(),
@@ -9001,7 +9641,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "escape".to_owned(),
+            "escape",
             PropertyDescriptor::builtin(JsValue::Object(escape)),
         );
         // ECMA-262 22.2.5.2: `get RegExp[@@species]` returns `this`.
@@ -9028,7 +9668,7 @@ impl Realm {
             ),
         );
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9039,11 +9679,11 @@ impl Realm {
             },
         );
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         objects[global.0].properties.insert(
-            "RegExp".to_owned(),
+            "RegExp",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9109,7 +9749,7 @@ impl Realm {
             );
         }
         objects[global.0].properties.insert(
-            "Number".to_owned(),
+            "Number",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9147,11 +9787,11 @@ impl Realm {
             );
         }
         objects[num_proto.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9178,7 +9818,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[global.0].properties.insert(
-            "Boolean".to_owned(),
+            "Boolean",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9209,11 +9849,11 @@ impl Realm {
             );
         }
         objects[bool_proto.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9245,10 +9885,9 @@ impl Realm {
             host: ObjectHost::NativeFunction(NativeFunction::DateNow),
             ..JsObject::default()
         });
-        objects[constructor.0].properties.insert(
-            "now".to_owned(),
-            PropertyDescriptor::builtin(JsValue::Object(now)),
-        );
+        objects[constructor.0]
+            .properties
+            .insert("now", PropertyDescriptor::builtin(JsValue::Object(now)));
         let prototype = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(object_prototype),
@@ -9343,7 +9982,7 @@ impl Realm {
             .map(|descriptor| descriptor.value.clone())
         {
             objects[utc_string.0].properties.insert(
-                "name".to_owned(),
+                "name",
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -9354,12 +9993,12 @@ impl Realm {
                 },
             );
             objects[prototype.0].properties.insert(
-                "toGMTString".to_owned(),
+                "toGMTString",
                 PropertyDescriptor::builtin(JsValue::Object(utc_string)),
             );
         }
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9384,7 +10023,7 @@ impl Realm {
             );
         }
         objects[global.0].properties.insert(
-            "Date".to_owned(),
+            "Date",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9436,7 +10075,7 @@ impl Realm {
             && let JsValue::Object(getter) = descriptor.value
         {
             objects[prototype.0].properties.insert(
-                "description".to_owned(),
+                "description",
                 PropertyDescriptor {
                     value: JsValue::Undefined,
                     writable: false,
@@ -9482,7 +10121,7 @@ impl Realm {
             );
         }
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9493,7 +10132,7 @@ impl Realm {
             },
         );
         objects[global.0].properties.insert(
-            "Symbol".to_owned(),
+            "Symbol",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9555,7 +10194,7 @@ impl Realm {
             );
         }
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         // `BigInt.prototype[Symbol.toStringTag] === "BigInt"`
@@ -9578,7 +10217,7 @@ impl Realm {
             );
         }
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9589,7 +10228,7 @@ impl Realm {
             },
         );
         objects[global.0].properties.insert(
-            "BigInt".to_owned(),
+            "BigInt",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9640,7 +10279,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[prototype.0].properties.insert(
-            "preventDefault".to_owned(),
+            "preventDefault",
             PropertyDescriptor::builtin(JsValue::Object(prevent_default)),
         );
         for (name, function) in [
@@ -9690,7 +10329,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9701,7 +10340,7 @@ impl Realm {
             },
         );
         objects[global.0].properties.insert(
-            "Event".to_owned(),
+            "Event",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9739,7 +10378,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[error_prototype.0].properties.insert(
-            "toString".to_owned(),
+            "toString",
             PropertyDescriptor::builtin(JsValue::Object(to_string)),
         );
         // The error-stack-accessor proposal replaces the old own `stack` data
@@ -9760,7 +10399,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[error_prototype.0].properties.insert(
-            "stack".to_owned(),
+            "stack",
             PropertyDescriptor {
                 value: JsValue::Undefined,
                 writable: false,
@@ -9802,12 +10441,12 @@ impl Realm {
                 });
                 Self::install_length(objects, method, 1.0);
                 objects[constructor.0].properties.insert(
-                    "isError".to_owned(),
+                    "isError",
                     PropertyDescriptor::builtin(JsValue::Object(method)),
                 );
             }
             objects[constructor.0].properties.insert(
-                "prototype".to_owned(),
+                "prototype",
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -9838,7 +10477,7 @@ impl Realm {
                 );
             }
             objects[prototype.0].properties.insert(
-                "constructor".to_owned(),
+                "constructor",
                 PropertyDescriptor::builtin(JsValue::Object(constructor)),
             );
             objects[global.0].properties.insert(
@@ -9940,7 +10579,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -9951,7 +10590,7 @@ impl Realm {
             },
         );
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         // WebIDL §2.5.1: a constant is readable through the interface object and
@@ -9974,7 +10613,7 @@ impl Realm {
                 .insert(constant.to_owned(), value);
         }
         objects[global.0].properties.insert(
-            "DOMException".to_owned(),
+            "DOMException",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10015,12 +10654,11 @@ impl Realm {
             ..JsObject::default()
         });
         // ECMA-262 20.2.3: `Function.prototype` is itself a function named "" of length 0.
+        objects[prototype.0]
+            .properties
+            .insert("length", Self::function_metadata_slot(JsValue::Number(0.0)));
         objects[prototype.0].properties.insert(
-            "length".to_owned(),
-            Self::function_metadata_slot(JsValue::Number(0.0)),
-        );
-        objects[prototype.0].properties.insert(
-            "name".to_owned(),
+            "name",
             Self::function_metadata_slot(JsValue::String((String::new()).into())),
         );
         for (name, function, length) in [
@@ -10036,11 +10674,11 @@ impl Realm {
                 ..JsObject::default()
             });
             objects[method.0].properties.insert(
-                "length".to_owned(),
+                "length",
                 Self::function_metadata_slot(JsValue::Number(length)),
             );
             objects[method.0].properties.insert(
-                "name".to_owned(),
+                "name",
                 Self::function_metadata_slot(JsValue::String((name.to_owned()).into())),
             );
             objects[prototype.0].properties.insert(
@@ -10063,12 +10701,11 @@ impl Realm {
             host: ObjectHost::NativeFunction(NativeFunction::FunctionHasInstance),
             ..JsObject::default()
         });
+        objects[has_instance.0]
+            .properties
+            .insert("length", Self::function_metadata_slot(JsValue::Number(1.0)));
         objects[has_instance.0].properties.insert(
-            "length".to_owned(),
-            Self::function_metadata_slot(JsValue::Number(1.0)),
-        );
-        objects[has_instance.0].properties.insert(
-            "name".to_owned(),
+            "name",
             Self::function_metadata_slot(JsValue::String(
                 ("[Symbol.hasInstance]".to_owned()).into(),
             )),
@@ -10135,7 +10772,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[function.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10146,7 +10783,7 @@ impl Realm {
             },
         );
         objects[global.0].properties.insert(
-            "Function".to_owned(),
+            "Function",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10262,7 +10899,7 @@ impl Realm {
             ),
         );
         objects[global.0].properties.insert(
-            "Math".to_owned(),
+            "Math",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10324,7 +10961,7 @@ impl Realm {
             ),
         );
         objects[global.0].properties.insert(
-            "JSON".to_owned(),
+            "JSON",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10417,7 +11054,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[response_constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10428,11 +11065,11 @@ impl Realm {
             },
         );
         objects[response_prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(response_constructor)),
         );
         objects[global.0].properties.insert(
-            "Response".to_owned(),
+            "Response",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10495,7 +11132,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[xhr_constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10518,11 +11155,11 @@ impl Realm {
             );
         }
         objects[xhr_prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(xhr_constructor)),
         );
         objects[global.0].properties.insert(
-            "XMLHttpRequest".to_owned(),
+            "XMLHttpRequest",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10563,15 +11200,15 @@ impl Realm {
             ..JsObject::default()
         });
         objects[blob_constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor::builtin(JsValue::Object(blob_prototype)),
         );
         objects[blob_prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(blob_constructor)),
         );
         objects[global.0].properties.insert(
-            "Blob".to_owned(),
+            "Blob",
             PropertyDescriptor::builtin(JsValue::Object(blob_constructor)),
         );
     }
@@ -10616,11 +11253,11 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor::builtin(JsValue::Object(prototype)),
         );
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         objects[global.0].properties.insert(
@@ -10650,12 +11287,11 @@ impl Realm {
             host: ObjectHost::ProxyConstructor,
             ..JsObject::default()
         });
-        objects[proxy_constructor.0].properties.insert(
-            "length".to_owned(),
-            PropertyDescriptor::builtin(JsValue::Number(2.0)),
-        );
+        objects[proxy_constructor.0]
+            .properties
+            .insert("length", PropertyDescriptor::builtin(JsValue::Number(2.0)));
         objects[global.0].properties.insert(
-            "Proxy".to_owned(),
+            "Proxy",
             PropertyDescriptor::builtin(JsValue::Object(proxy_constructor)),
         );
         // `Proxy.revocable` (ECMA-262 28.2.2.1) is a method of the constructor.
@@ -10666,7 +11302,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[revocable.0].properties.insert(
-            "length".to_owned(),
+            "length",
             PropertyDescriptor {
                 value: JsValue::Number(2.0),
                 writable: false,
@@ -10677,7 +11313,7 @@ impl Realm {
             },
         );
         objects[proxy_constructor.0].properties.insert(
-            "revocable".to_owned(),
+            "revocable",
             PropertyDescriptor::builtin(JsValue::Object(revocable)),
         );
 
@@ -10719,7 +11355,7 @@ impl Realm {
             );
         }
         objects[global.0].properties.insert(
-            "Reflect".to_owned(),
+            "Reflect",
             PropertyDescriptor::builtin(JsValue::Object(reflect)),
         );
     }
@@ -10773,7 +11409,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[video_constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10784,11 +11420,11 @@ impl Realm {
             },
         );
         objects[video_prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(video_constructor)),
         );
         objects[global.0].properties.insert(
-            "Video".to_owned(),
+            "Video",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10807,7 +11443,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[audio_constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10818,7 +11454,7 @@ impl Realm {
             },
         );
         objects[global.0].properties.insert(
-            "Audio".to_owned(),
+            "Audio",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10928,11 +11564,11 @@ impl Realm {
             );
         }
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(promise)),
         );
         objects[promise.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -10962,7 +11598,7 @@ impl Realm {
             );
         }
         objects[global.0].properties.insert(
-            "Promise".to_owned(),
+            "Promise",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -11001,7 +11637,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -11012,13 +11648,12 @@ impl Realm {
             },
         );
         objects[constructor.0].properties.insert(
-            "name".to_owned(),
+            "name",
             PropertyDescriptor::builtin(JsValue::String(("AggregateError".to_owned()).into())),
         );
-        objects[constructor.0].properties.insert(
-            "length".to_owned(),
-            PropertyDescriptor::builtin(JsValue::Number(2.0)),
-        );
+        objects[constructor.0]
+            .properties
+            .insert("length", PropertyDescriptor::builtin(JsValue::Number(2.0)));
         for (name, value) in [("name", "AggregateError"), ("message", "")] {
             objects[prototype.0].properties.insert(
                 name.to_owned(),
@@ -11033,11 +11668,11 @@ impl Realm {
             );
         }
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         objects[global.0].properties.insert(
-            "AggregateError".to_owned(),
+            "AggregateError",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -11075,7 +11710,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -11102,7 +11737,7 @@ impl Realm {
             );
         }
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         let tag = JsSymbol::well_known("@@toStringTag");
@@ -11121,7 +11756,7 @@ impl Realm {
             ),
         );
         objects[global.0].properties.insert(
-            "ShadowRealm".to_owned(),
+            "ShadowRealm",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         prototype
@@ -11153,7 +11788,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -11170,11 +11805,11 @@ impl Realm {
             );
         }
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         objects[global.0].properties.insert(
-            "SuppressedError".to_owned(),
+            "SuppressedError",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -11217,7 +11852,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[constructor.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -11229,7 +11864,7 @@ impl Realm {
         );
         Self::install_disposable_stack_methods(objects, prototype, function_prototype, kind);
         objects[prototype.0].properties.insert(
-            "constructor".to_owned(),
+            "constructor",
             PropertyDescriptor::builtin(JsValue::Object(constructor)),
         );
         // `@@toStringTag` is read-only, like `Promise.prototype`'s.
@@ -11328,7 +11963,7 @@ impl Realm {
             0.0,
         );
         objects[prototype.0].properties.insert(
-            "disposed".to_owned(),
+            "disposed",
             PropertyDescriptor {
                 getter: Some(getter),
                 setter: None,
@@ -11374,20 +12009,18 @@ impl Realm {
             host: ObjectHost::NativeFunction(NativeFunction::ArrayFrom),
             ..JsObject::default()
         });
-        objects[array.0].properties.insert(
-            "from".to_owned(),
-            PropertyDescriptor::builtin(JsValue::Object(from)),
-        );
+        objects[array.0]
+            .properties
+            .insert("from", PropertyDescriptor::builtin(JsValue::Object(from)));
         let of = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(function_prototype),
             host: ObjectHost::NativeFunction(NativeFunction::ArrayOf),
             ..JsObject::default()
         });
-        objects[array.0].properties.insert(
-            "of".to_owned(),
-            PropertyDescriptor::builtin(JsValue::Object(of)),
-        );
+        objects[array.0]
+            .properties
+            .insert("of", PropertyDescriptor::builtin(JsValue::Object(of)));
         let from_async = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(function_prototype),
@@ -11395,7 +12028,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[array.0].properties.insert(
-            "fromAsync".to_owned(),
+            "fromAsync",
             PropertyDescriptor::builtin(JsValue::Object(from_async)),
         );
         let species_getter = ObjectId(objects.len());
@@ -11481,7 +12114,7 @@ impl Realm {
             ..JsObject::default()
         });
         objects[prototype.0].properties.insert(
-            "length".to_owned(),
+            "length",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -11570,16 +12203,16 @@ impl Realm {
             ..JsObject::default()
         });
         objects[array.0].properties.insert(
-            "isArray".to_owned(),
+            "isArray",
             PropertyDescriptor::builtin(JsValue::Object(is_array)),
         );
         Self::install_array_statics(objects, array, prototype, function_prototype);
         objects[array.0].properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor::data(JsValue::Object(prototype)),
         );
         objects[global.0].properties.insert(
-            "Array".to_owned(),
+            "Array",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -11638,18 +12271,65 @@ impl Realm {
         });
         if let Some(message) = message {
             self.objects[error.0].properties.insert(
-                "message".to_owned(),
+                "message",
                 PropertyDescriptor::builtin(JsValue::String((message).into())),
             );
         }
         error
     }
 
-    /// A fresh arguments object of the current realm with no own properties
-    /// yet: its prototype is `%Object.prototype%`, as both creation operations
-    /// of ECMA-262 10.4 make it. `map` is its `[[ParameterMap]]`, if it is mapped.
-    pub(crate) fn create_arguments_object(&mut self, map: Option<ArgumentsMap>) -> ObjectId {
+    /// A fresh arguments object of the current realm: its indices live in the
+    /// dense element vector with one writable, enumerable, configurable data
+    /// property per argument; `length` and `callee` follow, and `@@iterator`
+    /// is `%Array.prototype.values%`. `map` is its `[[ParameterMap]]` when
+    /// mapped. Arguments objects are created on every call whose function can
+    /// observe `arguments`, so constructing the slots directly avoids decimal
+    /// key Strings and the generic define-property path for each argument.
+    pub(crate) fn create_arguments_object(
+        &mut self,
+        map: Option<ArgumentsMap>,
+        arguments: &[JsValue],
+        callee: ObjectId,
+    ) -> ObjectId {
+        let mapped = map.is_some();
+        let length = JsValue::Number(f64::from(
+            u32::try_from(arguments.len()).unwrap_or(u32::MAX),
+        ));
+        // A mapped object's `callee` is the function itself. An unmapped one's
+        // is an accessor that throws, `%ThrowTypeError%` and non-configurable.
+        let callee_property = if mapped {
+            PropertyDescriptor::builtin(JsValue::Object(callee))
+        } else {
+            let thrower = self.throw_type_error;
+            PropertyDescriptor {
+                value: JsValue::Undefined,
+                writable: false,
+                getter: Some(thrower),
+                setter: Some(thrower),
+                enumerable: false,
+                configurable: false,
+            }
+        };
+        let iterator_symbol = JsSymbol::well_known("@@iterator");
+        let iterator_descriptor =
+            PropertyDescriptor::builtin(JsValue::Object(self.array_prototype_values));
+        let mut properties = PropertyMap::new();
+        properties.insert("length", PropertyDescriptor::builtin(length));
+        properties.insert("callee", callee_property);
+        let mut symbols = BTreeMap::new();
+        symbols.insert(iterator_symbol.id(), (iterator_symbol, iterator_descriptor));
+        let elements = arguments
+            .iter()
+            .map(|value| Some(PropertyDescriptor::data(value.clone())))
+            .collect();
         self.allocate(JsObject {
+            properties,
+            elements,
+            symbols,
+            key_order: vec![
+                PropertyNameKey::Static("length"),
+                PropertyNameKey::Static("callee"),
+            ],
             prototype: Some(self.object_prototype),
             host: ObjectHost::Arguments(map),
             ..JsObject::default()
@@ -11664,16 +12344,6 @@ impl Realm {
         }
     }
 
-    /// The realm's `%ThrowTypeError%`.
-    pub(crate) fn throw_type_error(&self) -> ObjectId {
-        self.throw_type_error
-    }
-
-    /// The realm's `%Array.prototype.values%`.
-    pub(crate) fn array_prototype_values(&self) -> ObjectId {
-        self.array_prototype_values
-    }
-
     pub(crate) fn create_array(&mut self) -> ObjectId {
         let array = self.allocate(JsObject {
             prototype: Some(self.array_prototype),
@@ -11681,7 +12351,7 @@ impl Realm {
             ..JsObject::default()
         });
         self.objects[array.0].properties.insert(
-            "length".to_owned(),
+            "length",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -11694,20 +12364,110 @@ impl Realm {
         array
     }
 
+    /// Fill a fresh Array with `slots` (a `None` slot is an elision hole) and
+    /// set its length. Array literals and every `create_array_from_values`
+    /// result used to allocate a decimal key String and walk the generic
+    /// property path for each element; the array is fresh, extensible and has
+    /// no intercepted indices, so storing the dense slots directly is exact.
+    /// Append one element slot (a `None` slot is an elision hole) to an Array
+    /// literal being evaluated. The partially built array is rooted, so the
+    /// stored values stay alive across later element evaluations without a
+    /// temporary slots vector.
+    pub(crate) fn push_array_literal_element(&mut self, object: ObjectId, slot: Option<JsValue>) {
+        if let Some(target) = self.objects.get_mut(object.0) {
+            target.elements.push(slot.map(PropertyDescriptor::data));
+        }
+    }
+
+    /// Publish the dense element count of a just-built array literal as its
+    /// `length`. `create_array` installed the writable length property.
+    pub(crate) fn finish_array_literal(&mut self, object: ObjectId) {
+        if let Some(target) = self.objects.get_mut(object.0)
+            && let Some(length_property) = target.properties.get_mut("length")
+        {
+            let length = u32::try_from(target.elements.len()).unwrap_or(u32::MAX);
+            length_property.value = JsValue::Number(f64::from(length));
+        }
+    }
+
+    pub(crate) fn store_array_elements<I>(&mut self, object: ObjectId, slots: I)
+    where
+        I: IntoIterator<Item = Option<JsValue>>,
+    {
+        let Some(target) = self.objects.get_mut(object.0) else {
+            return;
+        };
+        target.elements.clear();
+        for slot in slots {
+            target.elements.push(slot.map(PropertyDescriptor::data));
+        }
+        let length = u32::try_from(target.elements.len()).unwrap_or(u32::MAX);
+        if let Some(length_property) = target.properties.get_mut("length") {
+            length_property.value = JsValue::Number(f64::from(length));
+        }
+    }
+
+    /// Writes `value` into an existing own writable data property `key`,
+    /// returning it untouched when the property is absent, an accessor, or
+    /// read-only so the caller can run the full `[[Set]]` algorithm. This is
+    /// the common `obj.field = value` write without a descriptor clone or a
+    /// second property lookup.
+    pub(crate) fn try_set_own_data(
+        &mut self,
+        object: ObjectId,
+        key: &str,
+        value: JsValue,
+    ) -> Result<(), JsValue> {
+        let Some(target) = self.objects.get_mut(object.0) else {
+            return Err(value);
+        };
+        if let Some(index) = dense_array_index(target, key) {
+            if let Some(Some(property)) = target.elements.get_mut(index) {
+                if !property.writable || property.is_accessor() {
+                    return Err(value);
+                }
+                if let ObjectHost::Arguments(Some(map)) = &target.host {
+                    map.store(key, &value);
+                }
+                property.value = value;
+                return Ok(());
+            }
+            return Err(value);
+        }
+        let mapped = matches!(target.host, ObjectHost::Arguments(_));
+        let Some(property) = target.properties.get_mut(key) else {
+            return Err(value);
+        };
+        if !property.writable || property.is_accessor() {
+            return Err(value);
+        }
+        // An arguments object's mapped index also writes its parameter. The
+        // host keeps the binding record; `stored_value` overrides the slot.
+        if mapped && let ObjectHost::Arguments(Some(map)) = &target.host {
+            map.store(key, &value);
+        }
+        property.value = value;
+        Ok(())
+    }
+
     /// Define or replace an own data property.
     ///
     /// Returns `false` if a non-configurable property prevents replacement or
     /// the object does not exist.
-    pub fn define_property(
+    pub(crate) fn define_property(
         &mut self,
         object: ObjectId,
-        key: impl Into<String>,
+        key: impl Into<PropertyNameKey>,
         descriptor: PropertyDescriptor,
     ) -> bool {
         let key = key.into();
+        let key_text = key.as_str();
+        if is_canonical_index(key_text) {
+            self.note_indexed_property_write(object);
+        }
         // A typed array's canonical numeric keys are elements, never stored
         // properties; the runtime's [[DefineOwnProperty]] writes them.
-        if self.typed_key(object, &key) != TypedKey::Ordinary {
+        if self.typed_key(object, key_text) != TypedKey::Ordinary {
             return false;
         }
         let Some(target) = self.objects.get_mut(object.0) else {
@@ -11718,11 +12478,17 @@ impl Realm {
         // or `"length"`; those slots are non-configurable and non-writable, so
         // the caller's ordinary property machinery reports the failure.
         if matches!(target.host, ObjectHost::StringPrimitive(_))
-            && (key == "length" || is_canonical_index(&key))
+            && (key_text == "length" || is_canonical_index(key_text))
         {
             return false;
         }
-        if let Some(current) = target.properties.get(&key) {
+        let dense_index = dense_array_index(target, key_text)
+            .filter(|_| !target.properties.contains_key(key_text));
+        let existing = match dense_index {
+            Some(index) => target.elements.get(index).and_then(Option::as_ref),
+            None => target.properties.get(key_text),
+        };
+        if let Some(current) = existing {
             if !current.configurable && !non_configurable_redefinition_allowed(current, &descriptor)
             {
                 return false;
@@ -11734,8 +12500,7 @@ impl Realm {
         // the length to cover it, and a read-only length refuses it.
         let mut grown_length = None;
         if matches!(target.host, ObjectHost::Array)
-            && let Ok(index) = key.parse::<u32>()
-            && index.to_string() == key
+            && let Some(index) = canonical_index(key_text)
             && index < u32::MAX
             && let Some(length) = target.properties.get("length")
             && let JsValue::Number(current) = length.value
@@ -11751,9 +12516,16 @@ impl Realm {
         {
             length.value = JsValue::Number(new_length);
         }
+        if let Some(index) = dense_index {
+            if target.elements.len() <= index {
+                target.elements.resize_with(index + 1, || None);
+            }
+            target.elements[index] = Some(descriptor);
+            return true;
+        }
         // Integer indices enumerate in ascending order, so only named keys
         // take a place in the insertion order.
-        if !target.properties.contains_key(&key) && !is_canonical_index(&key) {
+        if !target.properties.contains_key(key_text) && !is_canonical_index(key_text) {
             target.key_order.push(key.clone());
         }
         target.properties.insert(key, descriptor);
@@ -11792,7 +12564,7 @@ impl Realm {
             return;
         };
         target.properties.insert(
-            "prototype".to_owned(),
+            "prototype",
             PropertyDescriptor {
                 getter: None,
                 setter: None,
@@ -11853,6 +12625,15 @@ impl Realm {
         if target.prototype == prototype {
             return true;
         }
+        // A changed Array prototype, or a changed default prototype shared by
+        // every Array, can introduce inherited indexed properties; dense
+        // element fast paths must then check the chain.
+        if (matches!(target.host, ObjectHost::Array) && prototype != Some(self.array_prototype))
+            || object == self.array_prototype
+            || object == self.object_prototype
+        {
+            self.numeric_prototype_risk = true;
+        }
         if !target.extensible {
             return false;
         }
@@ -11892,13 +12673,15 @@ impl Realm {
         &self,
         object: ObjectId,
     ) -> Vec<(u64, PropertyDescriptor)> {
-        self.objects.get(object.0).map_or_else(Vec::new, |target| {
-            target
-                .private_methods
-                .iter()
-                .map(|(id, descriptor)| (*id, descriptor.clone()))
-                .collect()
-        })
+        self.objects
+            .get(object.0)
+            .and_then(|target| target.private_methods.as_ref())
+            .map_or_else(Vec::new, |methods| {
+                methods
+                    .iter()
+                    .map(|(id, descriptor)| (*id, descriptor.clone()))
+                    .collect()
+            })
     }
 
     /// Whether `object` already holds a private field or method for `id`, which
@@ -11958,6 +12741,22 @@ impl RealmRecord {
     /// accessor's setter.
     pub(crate) const fn error_prototype(&self) -> ObjectId {
         self.error_prototype
+    }
+
+    pub(crate) const fn string_prototype(&self) -> ObjectId {
+        self.string_prototype
+    }
+
+    pub(crate) const fn number_primitive_prototype(&self) -> ObjectId {
+        self.number_primitive_prototype
+    }
+
+    pub(crate) const fn boolean_primitive_prototype(&self) -> ObjectId {
+        self.boolean_primitive_prototype
+    }
+
+    pub(crate) const fn bigint_prototype(&self) -> ObjectId {
+        self.bigint_prototype
     }
 
     /// The identity roots of this realm (see [`Realm::gc_identity_roots`]).
@@ -12041,14 +12840,16 @@ impl Realm {
         debug_assert_eq!(marked.len(), self.objects.len());
         let mut swept = 0usize;
         for (index, alive) in marked.iter().enumerate() {
-            if !alive {
+            if !alive && !self.dead_slots.get(index).copied().unwrap_or(true) {
                 self.objects[index] = JsObject::default();
+                if let Some(dead) = self.dead_slots.get_mut(index) {
+                    *dead = true;
+                }
                 swept = swept.saturating_add(1);
             }
         }
-        let reclaimed = swept.saturating_sub(self.swept_objects);
-        self.swept_objects = swept;
-        reclaimed
+        self.swept_objects = self.swept_objects.saturating_add(swept);
+        swept
     }
 
     /// Replace the URL the global `location` object reports. `pushState` and
@@ -12069,7 +12870,7 @@ impl Realm {
             );
         }
         if let ObjectHost::Location(current) = &mut object.host {
-            *current = url;
+            **current = url;
         }
     }
 
@@ -12120,7 +12921,7 @@ impl Realm {
         let mut visited = 0usize;
         while let Some(id) = candidate {
             let current = self.objects.get(id.0)?;
-            if let Some(property) = current.properties.get(key) {
+            if let Some(property) = own_descriptor_ref(current, key) {
                 return Some((stored_descriptor(current, key, property), id));
             }
             candidate = current.prototype;
@@ -12213,6 +13014,107 @@ impl Realm {
         self.proxy_objects = self.proxy_objects.saturating_add(1);
     }
 
+    /// Whether any object in the realm can be a typed-array view.
+    pub(crate) const fn has_typed_arrays(&self) -> bool {
+        self.typed_array_objects > 0
+    }
+
+    /// Whether a dense-array element fast path must still inspect the
+    /// prototype chain for inherited indexed properties.
+    pub(crate) const fn numeric_prototype_risk(&self) -> bool {
+        self.numeric_prototype_risk
+    }
+
+    /// Note that a canonical-index property is being written to `object`.
+    /// An ordinary object's indexed properties cannot be inherited by an Array
+    /// unless that object becomes part of an Array's prototype chain, and
+    /// linking a custom prototype is recorded in [`Self::set_prototype`]; the
+    /// default chains are only `Array.prototype` and `Object.prototype`.
+    /// Marking every arguments or object-literal integer key as a risk used to
+    /// disable the dense Array fast paths for the rest of the page.
+    fn note_indexed_property_write(&mut self, object: ObjectId) {
+        if object == self.array_prototype || object == self.object_prototype {
+            self.numeric_prototype_risk = true;
+        }
+    }
+
+    /// Read one own dense data element of an Array without materialising a
+    /// key String. `None` for a hole, an accessor, a sparse index or a
+    /// non-Array object; the caller then takes the ordinary member path.
+    pub(crate) fn dense_array_data(&self, object: ObjectId, index: usize) -> Option<JsValue> {
+        let target = self.objects.get(object.0)?;
+        if !matches!(target.host, ObjectHost::Array) {
+            return None;
+        }
+        let descriptor = target.elements.get(index)?.as_ref()?;
+        (!descriptor.is_accessor()).then(|| descriptor.value.clone())
+    }
+
+    /// Store `value` at dense Array index `index`, growing the array's
+    /// `length` like `OrdinarySet` when needed. `None` means the ordinary
+    /// [[Set]] path must handle the case (not an Array, an accessor, a
+    /// sparse index or a non-extensible target); `Some(Err(()))` is a
+    /// refused write of a non-writable element or length.
+    pub(crate) fn set_dense_array_data(
+        &mut self,
+        object: ObjectId,
+        index: u32,
+        value: JsValue,
+    ) -> Option<Result<(), ()>> {
+        let index = index as usize;
+        if index >= MAX_DENSE_ELEMENTS {
+            return None;
+        }
+        let target = self.objects.get_mut(object.0)?;
+        if !matches!(target.host, ObjectHost::Array) {
+            return None;
+        }
+        if let Some(Some(descriptor)) = target.elements.get_mut(index) {
+            if descriptor.is_accessor() {
+                return None;
+            }
+            if !descriptor.writable {
+                return Some(Err(()));
+            }
+            descriptor.value = value;
+            return Some(Ok(()));
+        }
+        if !target.extensible {
+            return Some(Err(()));
+        }
+        let current_length =
+            target
+                .properties
+                .get("length")
+                .and_then(|length| match length.value {
+                    JsValue::Number(value) => Some(value),
+                    _ => None,
+                });
+        if let Some(current) = current_length
+            && f64::from(u32::try_from(index).unwrap_or(u32::MAX)) >= current
+        {
+            let writable = target
+                .properties
+                .get("length")
+                .is_some_and(|length| length.writable);
+            if !writable {
+                return Some(Err(()));
+            }
+        }
+        if target.elements.len() <= index {
+            target.elements.resize_with(index + 1, || None);
+        }
+        target.elements[index] = Some(PropertyDescriptor::data(value));
+        if let Some(current) = current_length
+            && f64::from(u32::try_from(index).unwrap_or(u32::MAX)) >= current
+            && let Some(length) = target.properties.get_mut("length")
+        {
+            length.value =
+                JsValue::Number(f64::from(u32::try_from(index).unwrap_or(u32::MAX)) + 1.0);
+        }
+        Some(Ok(()))
+    }
+
     /// The module whose deferred namespace `object` is, when it is one.
     pub(crate) fn deferred_namespace_module(&self, object: ObjectId) -> Option<String> {
         let index = self.namespace_index(object)?;
@@ -12283,7 +13185,7 @@ impl Realm {
         let mut visited = 0usize;
         while let Some(id) = candidate {
             let current = self.objects.get(id.0)?;
-            if let Some(property) = current.properties.get(key) {
+            if let Some(property) = own_descriptor_ref(current, key) {
                 return Some(stored_value(current, key, property));
             }
             candidate = current.prototype;
@@ -12309,7 +13211,7 @@ impl Realm {
     pub(crate) fn own_accessor_lacks_setter(&self, object: ObjectId, key: &str) -> bool {
         self.objects
             .get(object.0)
-            .and_then(|record| record.properties.get(key))
+            .and_then(|record| own_descriptor_ref(record, key))
             .is_some_and(|property| property.is_accessor() && property.setter.is_none())
     }
 
@@ -12317,7 +13219,7 @@ impl Realm {
     /// is writable. `None` for an accessor or an absent property. No descriptor
     /// is cloned.
     pub(crate) fn own_writable_data(&self, object: ObjectId, key: &str) -> Option<bool> {
-        let property = self.objects.get(object.0)?.properties.get(key)?;
+        let property = own_descriptor_ref(self.objects.get(object.0)?, key)?;
         (!property.is_accessor()).then_some(property.writable)
     }
 
@@ -12325,7 +13227,7 @@ impl Realm {
     /// property is a data property, has no getter, or is absent. No descriptor
     /// is cloned.
     pub(crate) fn own_getter(&self, object: ObjectId, key: &str) -> Option<ObjectId> {
-        let property = self.objects.get(object.0)?.properties.get(key)?;
+        let property = own_descriptor_ref(self.objects.get(object.0)?, key)?;
         if property.is_accessor() {
             property.getter
         } else {
@@ -12340,7 +13242,7 @@ impl Realm {
         }
         self.objects
             .get(object.0)
-            .is_some_and(|target| target.properties.contains_key(key))
+            .is_some_and(|target| own_descriptor_ref(target, key).is_some())
     }
 
     pub(crate) fn own_property(&self, object: ObjectId, key: &str) -> Option<PropertyDescriptor> {
@@ -12348,7 +13250,7 @@ impl Realm {
             return Some(namespace_export_descriptor(export));
         }
         let target = self.objects.get(object.0)?;
-        if let Some(descriptor) = target.properties.get(key) {
+        if let Some(descriptor) = own_descriptor_ref(target, key) {
             return Some(stored_descriptor(target, key, descriptor));
         }
         match &target.host {
@@ -12369,14 +13271,13 @@ impl Realm {
     /// without namespace exports, string characters or typed-array elements.
     /// `None` means no plain own property answers, so an exotic internal method
     /// may still handle the key.
-    pub(crate) fn own_property_map(
-        &self,
-        object: ObjectId,
-        key: &str,
-    ) -> Option<PropertyDescriptor> {
+    /// The value of an own plain data property without cloning the whole
+    /// [`PropertyDescriptor`]. `None` covers both an absent property and an
+    /// accessor, both of which need the slower member path.
+    pub(crate) fn own_data_value(&self, object: ObjectId, key: &str) -> Option<JsValue> {
         let target = self.objects.get(object.0)?;
-        let property = target.properties.get(key)?;
-        Some(stored_descriptor(target, key, property))
+        let property = own_descriptor_ref(target, key)?;
+        (!property.is_accessor()).then(|| stored_value(target, key, property))
     }
 
     /// ECMA-262 10.4.5 integer-indexed exotic object: classifies `key` for
@@ -12590,7 +13491,7 @@ impl Realm {
         let mut visited = 0usize;
         while let Some(id) = candidate {
             let current = self.objects.get(id.0)?;
-            if let Some(descriptor) = current.properties.get(key) {
+            if let Some(descriptor) = own_descriptor_ref(current, key) {
                 if descriptor.is_accessor() {
                     if let Some(getter) = descriptor.getter {
                         return Some(getter);
@@ -12619,7 +13520,7 @@ impl Realm {
         let mut visited = 0usize;
         while let Some(id) = candidate {
             let current = self.objects.get(id.0)?;
-            if let Some(descriptor) = current.properties.get(key) {
+            if let Some(descriptor) = own_descriptor_ref(current, key) {
                 return Some(stored_descriptor(current, key, descriptor));
             }
             candidate = current.prototype;
@@ -12667,11 +13568,19 @@ impl Realm {
         // first-insertion order, then any bootstrap keys the order list
         // does not track.
         let mut indices = target
-            .properties
-            .keys()
-            .filter(|key| is_canonical_index(key))
-            .cloned()
+            .elements
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| slot.is_some())
+            .map(|(index, _)| index.to_string())
             .collect::<Vec<_>>();
+        indices.extend(
+            target
+                .properties
+                .keys()
+                .filter(|key| is_canonical_index(key.as_str()))
+                .map(|key| key.as_str().to_owned()),
+        );
         if let ObjectHost::StringPrimitive(text) = &target.host {
             // ECMA-262 §10.4.3: a String exotic object lists its characters as
             // ascending integer indices ahead of the ordinary string keys.
@@ -12695,20 +13604,31 @@ impl Realm {
                 .unwrap_or(0);
             indices.extend((0..count).map(|index| index.to_string()));
         }
-        indices.sort_by_cached_key(|key| key.parse::<u32>().unwrap_or(0));
+        indices.sort_by_cached_key(|key| canonical_index(key).unwrap_or(0));
         indices.dedup();
         let ordered = target
             .key_order
             .iter()
-            .filter(|key| target.properties.contains_key(*key) && !is_canonical_index(key))
-            .cloned()
+            .filter(|key| {
+                target.properties.contains_key(key.as_str()) && !is_canonical_index(key.as_str())
+            })
+            .map(|key| key.as_str().to_owned())
             .collect::<Vec<_>>();
-        let untracked = target
+        let mut untracked = target
             .properties
             .keys()
-            .filter(|key| !is_canonical_index(key) && !target.key_order.contains(key))
-            .cloned()
+            .filter(|key| {
+                !is_canonical_index(key.as_str())
+                    && !target
+                        .key_order
+                        .iter()
+                        .any(|ordered| ordered.as_str() == key.as_str())
+            })
+            .map(|key| key.as_str().to_owned())
             .collect::<Vec<_>>();
+        // A hash map does not preserve the sorted key order a BTreeMap gave the
+        // bootstrap-installed (untracked) properties; restore it explicitly.
+        untracked.sort();
         let mut names = indices;
         names.extend(ordered);
         names.extend(untracked);
@@ -12757,7 +13677,7 @@ impl Realm {
     pub(crate) fn remove_method_prototype(&mut self, object: ObjectId) {
         if let Some(target) = self.objects.get_mut(object.0) {
             target.properties.remove("prototype");
-            target.key_order.retain(|key| key != "prototype");
+            target.key_order.retain(|key| key.as_str() != "prototype");
         }
     }
 
@@ -12776,6 +13696,20 @@ impl Realm {
         let Some(target) = self.objects.get_mut(object.0) else {
             return false;
         };
+        if let Some(index) = dense_array_index(target, key) {
+            match target.elements.get_mut(index) {
+                Some(Some(descriptor)) if !descriptor.configurable => return false,
+                Some(slot @ Some(_)) => {
+                    *slot = None;
+                    if let ObjectHost::Arguments(Some(map)) = &mut target.host {
+                        map.unmap(key);
+                    }
+                    return true;
+                }
+                // A hole falls through to any ordinary property map entry.
+                Some(None) | None => {}
+            }
+        }
         if target
             .properties
             .get(key)
@@ -12790,7 +13724,7 @@ impl Realm {
         if !is_canonical_index(key) {
             // A truncating `length` deletes many index keys in a row, so only
             // named keys pay for a scan of the insertion order.
-            target.key_order.retain(|ordered| ordered != key);
+            target.key_order.retain(|ordered| ordered.as_str() != key);
         }
         true
     }
@@ -12830,6 +13764,9 @@ impl Realm {
     /// the value without allocating a fresh `String` for its name, which is the
     /// common assignment (`x = v`, `obj.field = v`) and loop-counter case.
     pub(crate) fn set_property_str(&mut self, object: ObjectId, key: &str, value: JsValue) -> bool {
+        if is_canonical_index(key) {
+            self.note_indexed_property_write(object);
+        }
         // ECMA-262 10.4.6.8: a namespace's [[Set]] never succeeds, since it is not extensible.
         if self.namespace_index(object).is_some() {
             return false;
@@ -12847,6 +13784,28 @@ impl Realm {
         let Some(target) = self.objects.get_mut(object.0) else {
             return false;
         };
+        if let Some(index) = dense_array_index(target, key) {
+            if let Some(Some(property)) = target.elements.get_mut(index) {
+                if !property.writable || property.is_accessor() {
+                    return false;
+                }
+                if let ObjectHost::Arguments(Some(map)) = &target.host {
+                    map.store(key, &value);
+                }
+                property.value = value;
+                return true;
+            }
+            if !target.properties.contains_key(key) {
+                if !target.extensible {
+                    return false;
+                }
+                if target.elements.len() <= index {
+                    target.elements.resize_with(index + 1, || None);
+                }
+                target.elements[index] = Some(PropertyDescriptor::data(value));
+                return true;
+            }
+        }
         if let Some(property) = target.properties.get_mut(key) {
             if !property.writable {
                 return false;
@@ -12868,12 +13827,13 @@ impl Realm {
             if !target.extensible {
                 return false;
             }
+            let key_owned = PropertyNameKey::from(key);
             if !is_canonical_index(key) {
-                target.key_order.push(key.to_owned());
+                target.key_order.push(key_owned.clone());
             }
             target
                 .properties
-                .insert(key.to_owned(), PropertyDescriptor::data(value));
+                .insert(key_owned, PropertyDescriptor::data(value));
         }
         true
     }
@@ -13085,8 +14045,9 @@ impl Realm {
         if let Some(wrapper) = self.style_declaration_wrappers.get(&node) {
             return *wrapper;
         }
+        let prototype = self.dom_prototype("CSSStyleDeclaration");
         let wrapper = self.allocate(JsObject {
-            prototype: Some(self.object_prototype),
+            prototype: Some(prototype),
             host: ObjectHost::CssStyleDeclaration(node),
             ..JsObject::default()
         });
@@ -13109,7 +14070,7 @@ impl Realm {
             return *wrapper;
         }
         let wrapper = self.allocate(JsObject {
-            prototype: Some(self.object_prototype),
+            prototype: Some(self.dom_prototype("CSSStyleDeclaration")),
             host: ObjectHost::ComputedStyleDeclaration { node, pseudo },
             ..JsObject::default()
         });
@@ -13192,7 +14153,7 @@ impl Realm {
             return *wrapper;
         }
         let wrapper = self.allocate(JsObject {
-            prototype: Some(self.object_prototype),
+            prototype: Some(self.dom_prototype("DOMStringMap")),
             host: ObjectHost::DataSet(node),
             ..JsObject::default()
         });
@@ -13256,7 +14217,7 @@ impl Realm {
     /// Create the `element.attributes` map wrapper.
     pub(crate) fn named_node_map_wrapper(&mut self, node: NodeId) -> ObjectId {
         self.allocate(JsObject {
-            prototype: Some(self.object_prototype),
+            prototype: Some(self.dom_prototype("NamedNodeMap")),
             host: ObjectHost::NamedNodeMap(node),
             ..JsObject::default()
         })
@@ -13265,7 +14226,7 @@ impl Realm {
     /// Create an `Attr` wrapper for `name` on `owner`.
     pub(crate) fn attr_wrapper(&mut self, owner: NodeId, name: String) -> ObjectId {
         self.allocate(JsObject {
-            prototype: Some(self.object_prototype),
+            prototype: Some(self.dom_prototype("Attr")),
             host: ObjectHost::Attr { owner, name },
             ..JsObject::default()
         })
@@ -13365,7 +14326,7 @@ impl Realm {
         });
         if let Some(prototype) = prototype {
             self.objects[callable.0].properties.insert(
-                "prototype".to_owned(),
+                "prototype",
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -13377,7 +14338,7 @@ impl Realm {
             );
             if kind == FunctionKind::Normal {
                 self.objects[prototype.0].properties.insert(
-                    "constructor".to_owned(),
+                    "constructor",
                     PropertyDescriptor {
                         getter: None,
                         setter: None,
@@ -13395,9 +14356,9 @@ impl Realm {
         let target = &mut self.objects[callable.0];
         target
             .key_order
-            .extend(["length", "name"].map(str::to_owned));
+            .extend(["length", "name"].map(PropertyNameKey::from));
         if prototype.is_some() {
-            target.key_order.push("prototype".to_owned());
+            target.key_order.push(PropertyNameKey::Static("prototype"));
         }
         callable
     }
@@ -13420,7 +14381,7 @@ impl Realm {
             ("length", JsValue::Number(length)),
         ] {
             self.objects[object.0].properties.insert(
-                property.to_owned(),
+                property,
                 PropertyDescriptor {
                     getter: None,
                     setter: None,
@@ -13553,7 +14514,7 @@ impl Realm {
     ) -> ObjectId {
         self.allocate(JsObject {
             prototype: Some(prototype),
-            host: ObjectHost::DisposableStack(state),
+            host: ObjectHost::DisposableStack(Box::new(state)),
             ..JsObject::default()
         })
     }
@@ -13649,6 +14610,7 @@ impl Realm {
         length: Option<usize>,
         prototype: Option<ObjectId>,
     ) -> ObjectId {
+        self.typed_array_objects = self.typed_array_objects.saturating_add(1);
         self.allocate(JsObject {
             prototype,
             host: ObjectHost::TypedArray {
@@ -13722,7 +14684,7 @@ impl Realm {
         };
         self.allocate(JsObject {
             prototype: Some(prototype),
-            host: ObjectHost::IteratorHelper {
+            host: ObjectHost::IteratorHelper(Box::new(IteratorHelperState {
                 kind,
                 source,
                 source_next,
@@ -13734,7 +14696,7 @@ impl Realm {
                 done: false,
                 running: false,
                 started: false,
-            },
+            })),
             ..JsObject::default()
         })
     }
@@ -13749,6 +14711,7 @@ impl Realm {
         let id = ObjectId(self.objects.len());
         object.realm = self.current;
         self.objects.push(object);
+        self.dead_slots.push(false);
         id
     }
 }
@@ -13800,7 +14763,7 @@ mod tests {
             dom.document(),
             &Url::parse("about:blank").expect("test URL"),
         );
-        let mut installed = std::collections::BTreeSet::new();
+        let mut installed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for object in realm.objects() {
             for (key, descriptor) in &object.properties {
                 // A name is "installed" when some callable in the realm answers
@@ -13814,7 +14777,7 @@ mod tests {
                     && let Some(target) = realm.object(target)
                     && target.host.is_callable()
                 {
-                    installed.insert(key.clone());
+                    installed.insert(key.as_str().to_owned());
                 }
             }
         }

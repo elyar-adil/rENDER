@@ -2559,7 +2559,14 @@ fn prepared_scripts_mutate_the_persistent_page_document() {
     );
 
     let mut cookies = crate::profile::ProfileCookies::open(None);
-    assert!(page.execute_script_batch(preparation, &mut cookies));
+    let mut changed = page.execute_script_batch(preparation, &mut cookies);
+    // The batch's wall-clock budget may yield before every queued script has
+    // run under load; the page pump finishes the remaining immediate work.
+    while page.has_pending_script_work() {
+        let (turn_changed, _) = page.run_page_turns();
+        changed |= turn_changed;
+    }
+    assert!(changed);
     let dom = page.page.document().dom();
     let mut pending = vec![dom.document()];
     let message = loop {

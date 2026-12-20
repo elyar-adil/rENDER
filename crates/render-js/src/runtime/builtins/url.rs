@@ -197,7 +197,7 @@ impl JsRuntime {
             };
         }
         if let Some(object) = self.realm.object_mut(instance) {
-            object.host = ObjectHost::UrlInstance(parsed.clone());
+            object.host = ObjectHost::UrlInstance(Box::new(parsed.clone()));
         }
         for (name, value) in crate::value::location_components(parsed) {
             self.realm
@@ -484,7 +484,7 @@ fn sync_url_from_pairs(
     let Some(ObjectHost::UrlInstance(url)) = realm.host(owner) else {
         return;
     };
-    let mut url = url;
+    let mut url = url.as_ref().clone();
     let query = serialize_pairs(pairs);
     if query.is_empty() {
         url.set_query(None);
@@ -496,7 +496,7 @@ fn sync_url_from_pairs(
         .query()
         .map_or_else(String::new, |query| format!("?{query}"));
     if let Some(host) = realm.host_mut(owner) {
-        *host = ObjectHost::UrlInstance(url);
+        *host = ObjectHost::UrlInstance(Box::new(url));
     }
     realm.set_property(owner, "href".to_owned(), JsValue::String(href.into()));
     realm.set_property(owner, "search".to_owned(), JsValue::String(search.into()));

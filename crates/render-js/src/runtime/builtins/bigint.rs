@@ -200,6 +200,9 @@ impl JsRuntime {
     /// `thisBigIntValue` (ECMA-262 21.2.3): the primitive behind a `BigInt`
     /// wrapper, or a `TypeError` for any other receiver.
     fn this_bigint_value(&self, receiver: ObjectId, method: &str) -> Result<JsBigInt, JsError> {
+        if let Some(JsValue::BigInt(value)) = &self.primitive_receiver {
+            return Ok(value.clone());
+        }
         match self.realm.host(receiver) {
             Some(ObjectHost::BigIntPrimitive(value)) => Ok(value),
             _ => Err(JsError::type_error(format!(

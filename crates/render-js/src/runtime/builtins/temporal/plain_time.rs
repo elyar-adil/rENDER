@@ -177,7 +177,7 @@ impl JsRuntime {
         self.ensure_heap_capacity(1)?;
         Ok(JsValue::Object(self.realm.allocate_host(
             Some(prototype),
-            crate::value::ObjectHost::Temporal(TemporalValue::PlainTime(time)),
+            crate::value::ObjectHost::Temporal(Box::new(TemporalValue::PlainTime(time))),
         )))
     }
 

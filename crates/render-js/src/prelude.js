@@ -2297,4 +2297,369 @@
       value: ReadableStreamDefaultController, writable: true, configurable: true, enumerable: false
     });
   }
+
+  // --------------------------------------------------- common layout surfaces
+  // Browser feature detection and responsive scripts read these objects
+  // unconditionally. Keep each one honest: the viewport metrics track the
+  // engine's own CSS viewport, and the font set reports the loaded state the
+  // document actually has (webfonts are installed before layout, so `ready`
+  // is already fulfilled and `load` resolves with an empty face list).
+  if (global.navigator) {
+    define(global.navigator, 'hardwareConcurrency', 8);
+    define(global.navigator, 'deviceMemory', 8);
+    define(global.navigator, 'maxTouchPoints', 0);
+    if (typeof global.navigator.userAgentData === 'undefined') {
+      var uaBrand = { brand: 'Chromium', version: '120' };
+      defineProperty(global.navigator, 'userAgentData', {
+        value: {
+          brands: [uaBrand, { brand: 'Not_A Brand', version: '8' }],
+          mobile: false,
+          platform: 'Windows',
+          getHighEntropyValues: function getHighEntropyValues(hints) {
+            var result = {
+              architecture: 'x86',
+              bitness: '64',
+              brands: this.brands,
+              fullVersionList: [
+                { brand: 'Chromium', version: '120.0.0.0' },
+                { brand: 'Not_A Brand', version: '8.0.0.0' }
+              ],
+              mobile: false,
+              model: '',
+              platform: 'Windows',
+              platformVersion: '15.0.0',
+              uaFullVersion: '120.0.0.0',
+              wow64: false
+            };
+            if (hints && typeof hints[Symbol.iterator] === 'function') {
+              var wanted = Array.from(hints).map(String);
+              var filtered = {};
+              for (var index = 0; index < wanted.length; index++) {
+                if (Object.prototype.hasOwnProperty.call(result, wanted[index])) {
+                  filtered[wanted[index]] = result[wanted[index]];
+                }
+              }
+              return Promise.resolve(filtered);
+            }
+            return Promise.resolve(result);
+          }
+        },
+        writable: true,
+        configurable: true,
+        enumerable: false
+      });
+    }
+  }
+
+  if (typeof global.visualViewport === 'undefined') {
+    var visualViewport = Object.create(EventTarget.prototype);
+    defineGetter(visualViewport, 'width', function () { return global.innerWidth; });
+    defineGetter(visualViewport, 'height', function () { return global.innerHeight; });
+    defineGetter(visualViewport, 'scale', function () { return 1; });
+    defineGetter(visualViewport, 'offsetLeft', function () { return 0; });
+    defineGetter(visualViewport, 'offsetTop', function () { return 0; });
+    defineGetter(visualViewport, 'pageLeft', function () { return global.scrollX || 0; });
+    defineGetter(visualViewport, 'pageTop', function () { return global.scrollY || 0; });
+    defineProperty(visualViewport, Symbol.toStringTag, { value: 'VisualViewport', configurable: true });
+    defineProperty(global, 'visualViewport', {
+      value: visualViewport, writable: true, configurable: true, enumerable: false
+    });
+  }
+
+  if (typeof global.Document !== 'undefined' && !('fonts' in Document.prototype)) {
+    var fontSets = typeof WeakMap === 'function' ? new WeakMap() : null;
+    var makeFontSet = function () {
+      var set = Object.create(EventTarget.prototype);
+      var faces = [];
+      var ready = Promise.resolve(set);
+      defineProperty(set, 'status', { value: 'loaded', writable: false, configurable: true, enumerable: true });
+      defineProperty(set, 'ready', { value: ready, writable: false, configurable: true, enumerable: true });
+      defineProperty(set, 'size', { get: function () { return faces.length; }, configurable: true });
+      define(set, 'check', function check() { return false; });
+      define(set, 'load', function load() { return Promise.resolve([]); });
+      define(set, 'add', function add() { return set; });
+      define(set, 'delete', function deleteFace() { return false; });
+      define(set, 'clear', function clear() {});
+      define(set, 'forEach', function forEach(callback) { for (var i = 0; i < faces.length; i++) callback(faces[i], faces[i], set); });
+      defineProperty(set, Symbol.iterator, { value: function () { return faces[Symbol.iterator](); }, configurable: true });
+      defineProperty(set, Symbol.toStringTag, { value: 'FontFaceSet', configurable: true });
+      return set;
+    };
+    defineProperty(Document.prototype, 'fonts', {
+      get: function fonts() {
+        if (fontSets) {
+          var existing = fontSets.get(this);
+          if (!existing) { existing = makeFontSet(); fontSets.set(this, existing); }
+          return existing;
+        }
+        if (!this.__renderFonts) defineProperty(this, '__renderFonts', { value: makeFontSet() });
+        return this.__renderFonts;
+      },
+      configurable: true,
+      enumerable: true
+    });
+  }
+
+  if (typeof global.Document !== 'undefined' && !('adoptedStyleSheets' in Document.prototype)) {
+    var adoptedSheets = typeof WeakMap === 'function' ? new WeakMap() : null;
+    defineProperty(Document.prototype, 'adoptedStyleSheets', {
+      get: function adoptedStyleSheets() { return (adoptedSheets && adoptedSheets.get(this)) || []; },
+      set: function adoptedStyleSheets(value) {
+        if (adoptedSheets) adoptedSheets.set(this, value);
+      },
+      configurable: true,
+      enumerable: true
+    });
+  }
+
+  // ----------------------------------------------------------------- File API
+  // `Blob` is a native host object; `File` wraps one with a name and
+  // modification time, and `FileReader` drives the same event surface the
+  // platform exposes through an EventTarget prototype. Reads complete on a
+  // microtask, matching the asynchronous Blob promises.
+  if (typeof global.File === 'undefined' && typeof Blob === 'function') {
+    var FileImpl = function File(parts, name, options) {
+      if (!(this instanceof FileImpl)) {
+        throw new TypeError("Failed to construct 'File': Please use the 'new' operator");
+      }
+      if (arguments.length < 2) {
+        throw new TypeError("Failed to construct 'File': 2 arguments required, but only " + arguments.length + ' present.');
+      }
+      options = options !== null && typeof options === 'object' ? options : {};
+      var blob = new Blob(parts, options);
+      Object.setPrototypeOf(blob, FileImpl.prototype);
+      defineProperty(blob, 'name', {
+        value: String(name), writable: false, enumerable: true, configurable: true
+      });
+      var lastModified = options.lastModified === undefined ? Date.now() : Number(options.lastModified);
+      if (!isFinite(lastModified)) lastModified = 0;
+      defineProperty(blob, 'lastModified', {
+        value: Math.trunc(lastModified), writable: false, enumerable: true, configurable: true
+      });
+      return blob;
+    };
+    FileImpl.prototype = Object.create(Blob.prototype, {
+      constructor: { value: FileImpl, writable: true, configurable: true, enumerable: false }
+    });
+    defineProperty(FileImpl.prototype, Symbol.toStringTag, { value: 'File', configurable: true });
+    defineProperty(global, 'File', {
+      value: FileImpl, writable: true, configurable: true, enumerable: false
+    });
+  }
+
+  if (typeof global.FileReader === 'undefined') {
+    var fileReaderBase64 = function (bytes) {
+      var binary = '';
+      for (var offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
+      }
+      return btoa(binary);
+    };
+    var fileReaderFire = function (reader, type) {
+      var event = {
+        type: type, target: reader, currentTarget: reader,
+        bubbles: false, cancelable: false, defaultPrevented: false,
+        preventDefault: function () {}, stopPropagation: function () {}, stopImmediatePropagation: function () {}
+      };
+      var handler = reader['on' + type];
+      if (typeof handler === 'function') {
+        try { handler.call(reader, event); }
+        catch (error) { reportError(error); }
+      }
+      reader.dispatchEvent(event);
+    };
+    var FileReaderImpl = function FileReader() {
+      if (!(this instanceof FileReaderImpl)) {
+        throw new TypeError("Failed to construct 'FileReader': Please use the 'new' operator");
+      }
+      this.readyState = 0;
+      this.result = null;
+      this.error = null;
+      this.onloadstart = null;
+      this.onprogress = null;
+      this.onload = null;
+      this.onerror = null;
+      this.onloadend = null;
+      this.onabort = null;
+      this.__fileReaderToken = 0;
+    };
+    FileReaderImpl.prototype = Object.create(EventTarget.prototype, {
+      constructor: { value: FileReaderImpl, writable: true, configurable: true, enumerable: false }
+    });
+    defineProperty(FileReaderImpl.prototype, Symbol.toStringTag, { value: 'FileReader', configurable: true });
+    ['EMPTY', 'LOADING', 'DONE'].forEach(function (name, value) {
+      defineProperty(FileReaderImpl, name, { value: value, writable: false, enumerable: true, configurable: false });
+      defineProperty(FileReaderImpl.prototype, name, { value: value, writable: false, enumerable: true, configurable: false });
+    });
+    FileReaderImpl.prototype._read = function (blob, mode) {
+      if (this.readyState === 1) {
+        throw new DOMException("Failed to execute 'readAsText' on 'FileReader': The object is already busy reading Blobs.", 'InvalidStateError');
+      }
+      if (blob === null || blob === undefined || typeof blob.arrayBuffer !== 'function') {
+        throw new TypeError("Failed to execute 'readAsText' on 'FileReader': parameter 1 is not of type 'Blob'.");
+      }
+      var reader = this;
+      var token = ++reader.__fileReaderToken;
+      reader.readyState = 1;
+      reader.result = null;
+      reader.error = null;
+      fileReaderFire(reader, 'loadstart');
+      blob.arrayBuffer().then(function (buffer) {
+        if (reader.__fileReaderToken !== token) return;
+        var bytes = new Uint8Array(buffer);
+        if (mode === 'text') {
+          var encoding = (arguments.length > 2 && arguments[2]) || 'utf-8';
+          reader.result = new TextDecoder(encoding).decode(bytes);
+        } else if (mode === 'dataurl') {
+          var type = blob.type || 'application/octet-stream';
+          reader.result = 'data:' + type + ';base64,' + fileReaderBase64(bytes);
+        } else if (mode === 'binary') {
+          var binary = '';
+          for (var offset = 0; offset < bytes.length; offset += 0x8000) {
+            binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
+          }
+          reader.result = binary;
+        } else {
+          reader.result = buffer;
+        }
+        reader.readyState = 2;
+        fileReaderFire(reader, 'load');
+        fileReaderFire(reader, 'loadend');
+      }, function (error) {
+        if (reader.__fileReaderToken !== token) return;
+        reader.readyState = 2;
+        reader.error = error;
+        fileReaderFire(reader, 'error');
+        fileReaderFire(reader, 'loadend');
+      });
+    };
+    FileReaderImpl.prototype.readAsText = function readAsText(blob, encoding) {
+      var reader = this;
+      var token = ++reader.__fileReaderToken;
+      if (reader.readyState === 1) {
+        reader.__fileReaderToken = token;
+        throw new DOMException("Failed to execute 'readAsText' on 'FileReader': The object is already busy reading Blobs.", 'InvalidStateError');
+      }
+      if (blob === null || blob === undefined || typeof blob.arrayBuffer !== 'function') {
+        throw new TypeError("Failed to execute 'readAsText' on 'FileReader': parameter 1 is not of type 'Blob'.");
+      }
+      reader.readyState = 1;
+      reader.result = null;
+      reader.error = null;
+      fileReaderFire(reader, 'loadstart');
+      blob.arrayBuffer().then(function (buffer) {
+        if (reader.__fileReaderToken !== token) return;
+        var decoder;
+        try { decoder = new TextDecoder(encoding === undefined ? 'utf-8' : String(encoding)); }
+        catch (error) {
+          reader.readyState = 2;
+          reader.error = error;
+          fileReaderFire(reader, 'error');
+          fileReaderFire(reader, 'loadend');
+          return;
+        }
+        reader.result = decoder.decode(new Uint8Array(buffer));
+        reader.readyState = 2;
+        fileReaderFire(reader, 'load');
+        fileReaderFire(reader, 'loadend');
+      }, function (error) {
+        if (reader.__fileReaderToken !== token) return;
+        reader.readyState = 2;
+        reader.error = error;
+        fileReaderFire(reader, 'error');
+        fileReaderFire(reader, 'loadend');
+      });
+    };
+    FileReaderImpl.prototype.readAsDataURL = function readAsDataURL(blob) {
+      this._read(blob, 'dataurl');
+    };
+    FileReaderImpl.prototype.readAsArrayBuffer = function readAsArrayBuffer(blob) {
+      this._read(blob, 'arraybuffer');
+    };
+    FileReaderImpl.prototype.readAsBinaryString = function readAsBinaryString(blob) {
+      this._read(blob, 'binary');
+    };
+    FileReaderImpl.prototype.abort = function abort() {
+      if (this.readyState !== 1) {
+        this.result = null;
+        return;
+      }
+      ++this.__fileReaderToken;
+      this.readyState = 2;
+      this.result = null;
+      this.error = null;
+      fileReaderFire(this, 'abort');
+      fileReaderFire(this, 'loadend');
+    };
+    defineProperty(global, 'FileReader', {
+      value: FileReaderImpl, writable: true, configurable: true, enumerable: false
+    });
+  }
+
+  if (typeof global.NodeList !== 'undefined' && NodeList.prototype) {
+    var nodeListProto = NodeList.prototype;
+    define(nodeListProto, 'forEach', function forEach(callback, thisArg) {
+      return Array.prototype.forEach.call(this, callback, thisArg);
+    });
+    define(nodeListProto, 'keys', function keys() {
+      return Array.prototype.keys.call(this);
+    });
+    define(nodeListProto, 'values', function values() {
+      return Array.prototype.values.call(this);
+    });
+    define(nodeListProto, 'entries', function entries() {
+      return Array.prototype.entries.call(this);
+    });
+    if (typeof nodeListProto[Symbol.iterator] !== 'function') {
+      define(nodeListProto, Symbol.iterator, function iterator() {
+        return Array.prototype.values.call(this);
+      });
+    }
+  }
+  if (typeof global.DOMTokenList !== 'undefined' && DOMTokenList.prototype) {
+    var tokenListProto = DOMTokenList.prototype;
+    if (typeof tokenListProto[Symbol.iterator] !== 'function') {
+      define(tokenListProto, Symbol.iterator, function iterator() {
+        return Array.prototype.values.call(this);
+      });
+    }
+  }
+  if (typeof global.FileList === 'undefined') {
+    var FileListImpl = function FileList() { throw new TypeError('Illegal constructor'); };
+    FileListImpl.prototype.item = function item(index) {
+      var position = Number(index);
+      return Number.isInteger(position) && position >= 0 ? this[position] : null;
+    };
+    defineProperty(FileListImpl.prototype, Symbol.toStringTag, { value: 'FileList', configurable: true });
+    defineProperty(global, 'FileList', {
+      value: FileListImpl, writable: true, configurable: true, enumerable: false
+    });
+  }
+
+  // ----------------------------------------------------- permissions / clipboard
+  if (global.navigator && typeof global.navigator.permissions === 'undefined') {
+    defineProperty(global.navigator, 'permissions', {
+      value: {
+        query: function query(descriptor) {
+          var name = descriptor && descriptor.name ? String(descriptor.name) : '';
+          var state = (name === 'notifications' || name === 'geolocation') ? 'prompt' : 'granted';
+          return Promise.resolve({ state: state, onchange: null });
+        }
+      },
+      writable: true, configurable: true, enumerable: false
+    });
+  }
+  if (global.navigator && typeof global.navigator.sendBeacon === 'undefined') {
+    defineProperty(global.navigator, 'sendBeacon', {
+      value: function sendBeacon(url, data) {
+        try {
+          fetch(String(url), { method: 'POST', body: data, keepalive: true });
+          return true;
+        } catch (error) {
+          return false;
+        }
+      },
+      writable: true, configurable: true, enumerable: false
+    });
+  }
 })(this);

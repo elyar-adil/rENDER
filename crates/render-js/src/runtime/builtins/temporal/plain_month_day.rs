@@ -172,7 +172,7 @@ impl JsRuntime {
         self.ensure_heap_capacity(1)?;
         Ok(JsValue::Object(self.realm.allocate_host(
             Some(prototype),
-            ObjectHost::Temporal(TemporalValue::PlainMonthDay(date)),
+            ObjectHost::Temporal(Box::new(TemporalValue::PlainMonthDay(date))),
         )))
     }
 

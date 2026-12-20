@@ -397,7 +397,7 @@ impl JsRuntime {
                 self.ensure_heap_capacity(1)?;
                 let object = self.realm.allocate_host(
                     Some(prototype),
-                    ObjectHost::Intl(IntlValue::Segments { input, entries }),
+                    ObjectHost::Intl(Box::new(IntlValue::Segments { input, entries })),
                 );
                 Ok(JsValue::Object(object))
             }
@@ -452,13 +452,13 @@ impl JsRuntime {
         self.ensure_heap_capacity(1)?;
         let object = self
             .realm
-            .allocate_host(Some(prototype), ObjectHost::Intl(value));
+            .allocate_host(Some(prototype), ObjectHost::Intl(Box::new(value)));
         Ok(JsValue::Object(object))
     }
 
     fn intl_receiver(&self, receiver: ObjectId) -> Result<IntlValue, JsError> {
         match self.realm.host(receiver) {
-            Some(ObjectHost::Intl(value)) => Ok(value.clone()),
+            Some(ObjectHost::Intl(value)) => Ok(value.as_ref().clone()),
             _ => Err(JsError::type_error("Illegal invocation")),
         }
     }
@@ -1412,29 +1412,32 @@ impl JsRuntime {
         self.ensure_heap_capacity(1)?;
         let object = self.realm.allocate_host(
             Some(prototype),
-            ObjectHost::Intl(IntlValue::SegmentIterator {
+            ObjectHost::Intl(Box::new(IntlValue::SegmentIterator {
                 input,
                 entries,
                 index: 0,
-            }),
+            })),
         );
         Ok(JsValue::Object(object))
     }
 
     fn intl_segment_iterator_next(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
         let (input, entry) = match self.realm.host_mut(receiver) {
-            Some(ObjectHost::Intl(IntlValue::SegmentIterator {
-                input,
-                entries,
-                index,
-            })) => {
-                if *index >= entries.len() {
-                    return Ok(self.intl_iterator_result(JsValue::Undefined, true));
+            Some(ObjectHost::Intl(value)) => match value.as_mut() {
+                IntlValue::SegmentIterator {
+                    input,
+                    entries,
+                    index,
+                } => {
+                    if *index >= entries.len() {
+                        return Ok(self.intl_iterator_result(JsValue::Undefined, true));
+                    }
+                    let entry = entries[*index].clone();
+                    *index += 1;
+                    (input.clone(), entry)
                 }
-                let entry = entries[*index].clone();
-                *index += 1;
-                (input.clone(), entry)
-            }
+                _ => return Err(JsError::type_error("Illegal invocation")),
+            },
             _ => return Err(JsError::type_error("Illegal invocation")),
         };
         let data = self.intl_segment_data(&input, &entry);

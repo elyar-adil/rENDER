@@ -56,6 +56,8 @@ pub(in crate::runtime) enum DomExceptionName {
     /// `atob`/`btoa` on a non-base64 or non-Latin-1 character, and
     /// `createElement`/`DOMTokenList` on a name no element or token can have.
     InvalidCharacter,
+    /// `replaceSync` on a sheet containing an `@import` rule (CSSOM §6.4.3).
+    NotAllowed,
     /// `outerHTML` on a node with no parent to splice into.
     NoModificationAllowed,
     /// `cloneNode` on a node the algorithm cannot copy, and a `play()` with
@@ -105,6 +107,7 @@ impl DomExceptionName {
         match self {
             Self::Syntax => "SyntaxError",
             Self::InvalidCharacter => "InvalidCharacterError",
+            Self::NotAllowed => "NotAllowedError",
             Self::NoModificationAllowed => "NoModificationAllowedError",
             Self::NotSupported => "NotSupportedError",
             Self::DataClone => "DataCloneError",

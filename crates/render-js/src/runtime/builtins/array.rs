@@ -116,8 +116,7 @@ impl JsRuntime {
 }
 
 pub(in crate::runtime) fn array_index(property: &str) -> Option<u32> {
-    let index = property.parse::<u32>().ok()?;
-    (index.to_string() == property && index < u32::MAX).then_some(index)
+    crate::value::canonical_index(property).filter(|index| *index < u32::MAX)
 }
 
 /// The `thisArg` that every `callbackfn` parameter accepts as its second
@@ -402,13 +401,13 @@ impl JsRuntime {
     ) -> Result<ObjectId, JsError> {
         self.ensure_heap_capacity(1)?;
         let array = self.realm.create_array();
-        for (index, value) in values.iter().enumerate() {
-            self.realm
-                .set_property(array, index.to_string(), value.clone());
+        if u32::try_from(values.len()).is_err() {
+            return Err(JsError::resource(
+                "array result exceeds the supported u32 range",
+            ));
         }
-        let length = u32::try_from(values.len())
-            .map_err(|_| JsError::resource("array result exceeds the supported u32 range"))?;
-        self.set_array_length(array, length)?;
+        self.realm
+            .store_array_elements(array, values.iter().cloned().map(Some));
         Ok(array)
     }
 
@@ -2254,6 +2253,36 @@ mod tests {
     /// gets wrong, and it is wrong silently: the result is still an array. The
     /// `.length` assertions are the load-bearing ones, because `join` flattens
     /// nested arrays however deep they are.
+    #[test]
+    fn dense_array_elements_observe_canonical_indices_holes_and_length() {
+        assert_eq!(
+            run("var a = []; for (var i = 0; i < 300; i++) a[i] = i * 2; \
+                 a[0] + ':' + a[299] + ':' + a.length"),
+            "0:598:300"
+        );
+        assert_eq!(
+            run("var a = []; a[0] = 1; a[4] = 5; Object.keys(a).join(',')"),
+            "0,4"
+        );
+        assert_eq!(
+            run("var a = [1, 2, 3]; delete a[1]; a.length = 2; \
+                 a[0] + ':' + String(a[1]) + ':' + a.length + ':' + Object.keys(a).join(',')"),
+            "1:undefined:2:0"
+        );
+        assert_eq!(
+            run("var a = []; a[70000] = 7; a.length + ':' + a[70000] + ':' + a[69999]"),
+            "70001:7:undefined"
+        );
+        assert_eq!(
+            run("var hit = 0; \
+                 Object.defineProperty(Array.prototype, '1', { set: function (v) { hit = v; }, configurable: true }); \
+                 var a = []; a[1] = 9; \
+                 delete Array.prototype[1]; \
+                 hit + ':' + a.hasOwnProperty('1') + ':' + a.length"),
+            "9:false:0"
+        );
+    }
+
     #[test]
     fn flat_honours_its_depth_argument() {
         // Three levels: one level removed leaves `[1, 2, [3]]`, which

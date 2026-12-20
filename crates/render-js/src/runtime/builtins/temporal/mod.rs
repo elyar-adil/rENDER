@@ -273,7 +273,7 @@ impl JsRuntime {
     /// The slots of `receiver` if it is a Temporal instance of any class.
     pub(super) fn temporal_host(&self, receiver: ObjectId) -> Option<TemporalValue> {
         match self.realm.host(receiver) {
-            Some(ObjectHost::Temporal(value)) => Some(value),
+            Some(ObjectHost::Temporal(value)) => Some(*value.as_ref()),
             _ => None,
         }
     }
@@ -289,7 +289,7 @@ impl JsRuntime {
         let prototype = self.realm.temporal_prototype(kind);
         Ok(JsValue::Object(self.realm.allocate_host(
             Some(prototype),
-            ObjectHost::Temporal(value),
+            ObjectHost::Temporal(Box::new(value)),
         )))
     }
 

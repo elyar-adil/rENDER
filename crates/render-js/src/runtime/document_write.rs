@@ -415,8 +415,8 @@ impl JsRuntime {
                 objects[owner.0]
                     .properties
                     .keys()
-                    .filter(|key| key.starts_with("on") && key.len() > 2)
-                    .cloned()
+                    .filter(|key| key.as_str().starts_with("on") && key.as_str().len() > 2)
+                    .map(|key| key.as_str().to_owned())
                     .collect()
             };
             for key in on_keys {

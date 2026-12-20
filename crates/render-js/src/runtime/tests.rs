@@ -464,15 +464,54 @@ fn window_open_navigates_only_a_same_tab_target() {
 }
 
 #[test]
-fn location_non_href_writes_still_fail_instead_of_faking_navigation() {
+fn location_component_writes_queue_navigations_and_update_the_url() {
     let mut parsed = parse_document("<!doctype html><p></p>");
-    let url = Url::parse("https://example.test/current").expect("test URL");
+    let url = Url::parse("https://example.test/current?old=1#part").expect("test URL");
     let mut runtime = JsRuntime::with_url(&parsed.dom, &url);
-    let error = runtime
-        .execute(&mut parsed.dom, "location.pathname = '/next';")
-        .expect_err("unsupported navigation must be explicit");
-    assert_eq!(error.kind(), crate::JsErrorKind::Type);
-    assert!(error.message().contains("embedding browser"));
+    runtime
+        .execute(
+            &mut parsed.dom,
+            r##"
+                    location.pathname = "/next";
+                    location.search = "?q=rust";
+                    location.hash = "#top";
+                    location.protocol = "http:";
+                    location.port = "8443";
+                    location.hostname = "other.test";
+                    location.host = "example.test:9000";
+                    location.search = "";
+                    location.hash = "";
+                    location.reload();
+                "##,
+        )
+        .expect("Location component writes should queue navigations");
+    let navigations = runtime.take_pending_navigations();
+    let urls: Vec<&str> = navigations
+        .iter()
+        .map(|request| request.url.as_str())
+        .collect();
+    assert_eq!(
+        urls,
+        vec![
+            "https://example.test/next?old=1#part",
+            "https://example.test/next?q=rust#part",
+            "https://example.test/next?q=rust#top",
+            "http://example.test/next?q=rust#top",
+            "http://example.test:8443/next?q=rust#top",
+            "http://other.test:8443/next?q=rust#top",
+            "http://example.test:9000/next?q=rust#top",
+            "http://example.test:9000/next#top",
+            "http://example.test:9000/next",
+            "http://example.test:9000/next",
+        ]
+    );
+    let outcome = runtime
+        .execute(&mut parsed.dom, "location.href")
+        .expect("location href reads after component writes");
+    assert_eq!(
+        outcome.value,
+        JsValue::String("http://example.test:9000/next".into())
+    );
 }
 
 #[test]
@@ -487,6 +526,10 @@ fn navigator_exposes_browser_bootstrap_properties() {
                     navigator.userAgent.indexOf("Chrome/120.0.0.0") > 0 &&
                     navigator.userAgent.indexOf("rENDER/") > 0 &&
                     navigator.language === "zh-CN" &&
+                    Array.isArray(navigator.languages) &&
+                    navigator.languages.length === 2 &&
+                    navigator.languages[0] === "zh-CN" &&
+                    navigator.languages.some(function (tag) { return tag === "zh"; }) &&
                     navigator.mimeTypes.length === 0 &&
                     navigator.plugins.length === 0 &&
                     typeof navigator.mimeTypes.item === "function" &&
@@ -2192,6 +2235,215 @@ fn get_rect_bounds_reports_installed_geometry() {
         )
         .expect("geometry-backed rect should read back");
     assert_eq!(outcome.value, JsValue::String("8,16,100,20,108,36".into()));
+    let rects = runtime
+        .execute(
+            &mut parsed.dom,
+            r#"
+                    var rects = document.getElementById("p").getClientRects();
+                    var detached = document.createElement("div").getClientRects();
+                    rects.length + ":" + rects[0].x + ":" + rects[0].width + ":" + detached.length;
+                "#,
+        )
+        .expect("getClientRects should read installed geometry");
+    assert_eq!(rects.value, JsValue::String("1:8:100:0".into()));
+}
+
+#[test]
+fn get_attribute_node_returns_a_live_attr_wrapper_and_null_when_absent() {
+    let mut parsed = parse_document("<!doctype html><p id='p' data-X='1'>x</p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r#"
+                    var node = document.getElementById("p").getAttributeNode("data-x");
+                    var missing = document.getElementById("p").getAttributeNode("data-missing");
+                    node.name + ":" + node.value + ":" + (missing === null);
+                "#,
+        )
+        .expect("getAttributeNode executes");
+    assert_eq!(outcome.value, JsValue::String("data-x:1:true".into()));
+}
+
+#[test]
+fn window_scroll_and_scroll_into_view_queue_absolute_targets() {
+    let mut parsed = parse_document(
+        "<!doctype html><body><p id='p'>x</p><div style='height:500px'></div></body>",
+    );
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime.install_viewport(800.0, 600.0, 0.0, 0.0);
+    let body = crate::runtime::builtins::dom::find_body_node(&parsed.dom, parsed.dom.document())
+        .expect("body exists");
+    let paragraph = parsed.dom.children(body).unwrap_or_default()[0];
+    let mut geometry = std::collections::BTreeMap::new();
+    geometry.insert(
+        paragraph.as_u64(),
+        crate::ElementRect {
+            x: 8.0,
+            y: 400.0,
+            width: 100.0,
+            height: 20.0,
+        },
+    );
+    runtime.install_element_geometry(geometry);
+    runtime
+        .execute(
+            &mut parsed.dom,
+            r#"
+                    window.scrollTo(0, 40);
+                    window.scrollBy({ left: 5, top: 10 });
+                    document.getElementById("p").scrollIntoView({ block: "center" });
+                "#,
+        )
+        .expect("scroll APIs execute");
+    assert_eq!(
+        runtime.take_pending_scroll_requests(),
+        vec![
+            crate::ScrollRequest { x: 0.0, y: 40.0 },
+            crate::ScrollRequest { x: 5.0, y: 50.0 },
+            crate::ScrollRequest { x: 5.0, y: 110.0 },
+        ]
+    );
+    let viewport = runtime
+        .execute(&mut parsed.dom, "[scrollX, scrollY].join(',')")
+        .expect("scroll position reads");
+    assert_eq!(viewport.value, JsValue::String("5,110".into()));
+}
+
+#[test]
+fn source_document_video_elements_expose_media_methods_and_properties() {
+    let mut parsed = parse_document("<!doctype html><video id='v'></video><audio id='a'></audio>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r#"
+                    var v = document.getElementById("v");
+                    var a = document.getElementById("a");
+                    var play = v.play();
+                    v.pause();
+                    a.pause();
+                    [typeof HTMLMediaElement,
+                     typeof HTMLMediaElement.prototype.play,
+                     play instanceof Promise,
+                     v.paused,
+                     v.readyState,
+                     v.duration !== v.duration,
+                     v.canPlayType("video/mp4")].join("|");
+                "#,
+        )
+        .expect("media element methods execute");
+    assert_eq!(
+        outcome.value,
+        JsValue::String("function|function|true|true|0|true|maybe".into())
+    );
+}
+
+#[test]
+fn file_and_file_reader_read_a_blob_on_a_microtask() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime
+        .execute(
+            &mut parsed.dom,
+            r#"
+                    window.log = [];
+                    var file = new File(["hello"], "note.txt", { type: "text/plain" });
+                    var reader = new FileReader();
+                    reader.onload = function () { log.push(reader.result); };
+                    reader.onloadend = function () { log.push(String(reader.readyState)); };
+                    log.push(file.name + ":" + (file instanceof Blob) + ":" + file.size);
+                    reader.readAsText(file);
+                "#,
+        )
+        .expect("File and FileReader execute");
+    drain_microtasks(&mut runtime, &mut parsed.dom);
+    let outcome = runtime
+        .execute(&mut parsed.dom, "log.join('|')")
+        .expect("FileReader result reads");
+    assert_eq!(
+        outcome.value,
+        JsValue::String("note.txt:true:5|hello|2".into())
+    );
+}
+
+#[test]
+fn with_statement_resolves_dynamic_document_properties() {
+    let mut parsed = parse_document("<!doctype html><body id='b'><p id='p'>x</p></body>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r#"
+                    var seen = "";
+                    with (document) { seen = body && body.id; }
+                    var inCheck = ("body" in document) && !("missing" in document);
+                    seen + "|" + inCheck;
+                "#,
+        )
+        .expect("with(document) resolves host properties");
+    assert_eq!(outcome.value, JsValue::String("b|true".into()));
+}
+
+#[test]
+fn constructable_style_sheets_replace_and_expose_rules() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime
+        .execute(
+            &mut parsed.dom,
+            r#"
+                    window.log = [];
+                    var sheet = new CSSStyleSheet();
+                    sheet.replaceSync("p { color: red }");
+                    log.push(sheet instanceof CSSStyleSheet);
+                    log.push(sheet.ownerNode === null);
+                    log.push(sheet.cssRules.length + ":" + sheet.cssRules[0].cssText);
+                    sheet.replace("a { color: blue }").then(function (value) {
+                        log.push(value === sheet);
+                    });
+                    log.push(sheet.cssRules[0].cssText);
+                "#,
+        )
+        .expect("constructable style sheet executes");
+    drain_microtasks(&mut runtime, &mut parsed.dom);
+    let outcome = runtime
+        .execute(&mut parsed.dom, "log.join('|')")
+        .expect("style sheet log reads");
+    assert_eq!(
+        outcome.value,
+        JsValue::String("true|true|1:p { color: red }|a { color: blue }|true".into())
+    );
+}
+
+#[test]
+fn document_layout_properties_and_style_interface_are_exposed() {
+    let mut parsed = parse_document("<!doctype html><html><body><p id='p'>x</p></body></html>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime.install_viewport(640.0, 480.0, 0.0, 0.0);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r#"
+                    var p = document.getElementById("p");
+                    [document.compatMode,
+                     document.scrollingElement && document.scrollingElement.tagName,
+                     p.style instanceof CSSStyleDeclaration,
+                     p.dataset instanceof DOMStringMap,
+                     p.attributes instanceof NamedNodeMap,
+                     document.fonts.status,
+                     typeof document.fonts.addEventListener,
+                     visualViewport.width,
+                     visualViewport.height,
+                     Array.isArray(document.adoptedStyleSheets),
+                     navigator.hardwareConcurrency > 0].join("|");
+                "#,
+        )
+        .expect("document layout surfaces execute");
+    assert_eq!(
+        outcome.value,
+        JsValue::String("CSS1Compat|HTML|true|true|true|loaded|function|640|480|true|true".into())
+    );
 }
 
 #[test]

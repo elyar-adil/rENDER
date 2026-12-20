@@ -106,6 +106,50 @@ impl JsRuntime {
                     None => Ok(JsValue::Null),
                 }
             }
+            NativeFunction::DocumentElementsFromPoint => {
+                let root = self.require_document(receiver)?;
+                let x = self
+                    .to_number_value(dom, required_argument(arguments, 0, "elementsFromPoint")?)?;
+                let y = self
+                    .to_number_value(dom, required_argument(arguments, 1, "elementsFromPoint")?)?;
+                if !x.is_finite() || !y.is_finite() {
+                    return Ok(JsValue::Object(self.create_array_from_values(&[])?));
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                let document_x = (x + f64::from(self.viewport.x)) as f32;
+                #[allow(clippy::cast_possible_truncation)]
+                let document_y = (y + f64::from(self.viewport.y)) as f32;
+                let mut hits: Vec<(f32, u64, NodeId)> = Vec::new();
+                for (raw, rect) in &self.element_geometry {
+                    if document_x < rect.x
+                        || document_y < rect.y
+                        || document_x >= rect.x + rect.width
+                        || document_y >= rect.y + rect.height
+                    {
+                        continue;
+                    }
+                    let node = NodeId::from_u64(*raw);
+                    if dom.root_node(node, false) != root {
+                        continue;
+                    }
+                    hits.push((rect.width * rect.height, *raw, node));
+                }
+                // DOM Painting Order: the topmost hit is the smallest painted
+                // box, with document order breaking ties. Geometry carries no
+                // stacking metadata, so smallest-area-first is the same
+                // approximation `elementFromPoint` uses; the last element is
+                // the document element.
+                hits.sort_by(|left, right| {
+                    left.0
+                        .total_cmp(&right.0)
+                        .then_with(|| right.1.cmp(&left.1))
+                });
+                let mut values = Vec::with_capacity(hits.len());
+                for (_, _, node) in hits {
+                    values.push(self.wrap_node(dom, node)?);
+                }
+                Ok(JsValue::Object(self.create_array_from_values(&values)?))
+            }
             NativeFunction::NonElementGetElementById => {
                 let root = self.require_node(receiver)?;
                 let id = required_argument(arguments, 0, "getElementById")?
@@ -312,7 +356,7 @@ impl JsRuntime {
                 self.ensure_heap_capacity(1)?;
                 Ok(JsValue::Object(self.realm.live_collection_wrapper(
                     root,
-                    CollectionFilter::TagNameNs { namespace, local },
+                    CollectionFilter::TagNameNs(Box::new((namespace, local))),
                     "HTMLCollection",
                 )))
             }
@@ -515,6 +559,23 @@ impl JsRuntime {
                     .map_or(JsValue::Null, |value| {
                         JsValue::String((value.to_owned()).into())
                     }))
+            }
+            NativeFunction::GetAttributeNode => {
+                let node = self.require_node(receiver)?;
+                let name = required_argument(arguments, 0, "getAttributeNode")?.to_js_string();
+                let lookup = match dom.node(node).map(render_dom::Node::kind) {
+                    Some(NodeKind::Element(element))
+                        if element.namespace == render_dom::Namespace::Html =>
+                    {
+                        name.to_lossy().to_ascii_lowercase()
+                    }
+                    _ => name.to_lossy(),
+                };
+                if dom.attribute(node, &lookup)?.is_none() {
+                    return Ok(JsValue::Null);
+                }
+                self.ensure_heap_capacity(1)?;
+                Ok(JsValue::Object(self.realm.attr_wrapper(node, lookup)))
             }
             NativeFunction::HasAttribute => {
                 let node = self.require_node(receiver)?;

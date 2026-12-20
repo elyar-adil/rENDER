@@ -81,10 +81,36 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         match function {
-            NativeFunction::VideoPlay => self.video_play(receiver),
-            NativeFunction::VideoPause => self.video_pause(receiver),
-            NativeFunction::VideoLoad => self.video_load(receiver),
-            NativeFunction::VideoCanPlayType => self.video_can_play_type(receiver, arguments),
+            NativeFunction::VideoPlay => {
+                if self.node_media_element(dom, receiver).is_some() {
+                    self.node_media_play(receiver)
+                } else {
+                    self.video_play(receiver)
+                }
+            }
+            NativeFunction::VideoPause => {
+                if self.node_media_element(dom, receiver).is_some() {
+                    self.node_media_pause(receiver);
+                    Ok(JsValue::Undefined)
+                } else {
+                    self.video_pause(receiver)
+                }
+            }
+            NativeFunction::VideoLoad => {
+                if self.node_media_element(dom, receiver).is_some() {
+                    self.node_media_load(receiver);
+                    Ok(JsValue::Undefined)
+                } else {
+                    self.video_load(receiver)
+                }
+            }
+            NativeFunction::VideoCanPlayType => {
+                if self.node_media_element(dom, receiver).is_some() {
+                    Ok(Self::node_media_can_play_type(arguments))
+                } else {
+                    self.video_can_play_type(receiver, arguments)
+                }
+            }
             NativeFunction::VideoAddEventListener => {
                 self.media_add_event_listener(receiver, arguments)
             }
@@ -120,7 +146,7 @@ impl JsRuntime {
             .realm
             .host_mut(instance)
             .expect("newly created Video has host storage") =
-            ObjectHost::VideoElement(VideoElementState::default());
+            ObjectHost::VideoElement(Box::default());
         for (name, value) in [
             ("src", JsValue::String((String::new()).into())),
             ("videoWidth", JsValue::Number(0.0)),
@@ -183,6 +209,76 @@ impl JsRuntime {
                 .set_property(instance_object, "src".to_owned(), JsValue::String(src));
         }
         Ok(JsValue::Object(instance_object))
+    }
+
+    /// The `<video>` or `<audio>` node a media method receiver wraps, if it is
+    /// a DOM element rather than a `new Video()` host object.
+    fn node_media_element(&self, dom: &Dom, receiver: ObjectId) -> Option<NodeId> {
+        let ObjectHost::Node(node) = self.realm.host(receiver)? else {
+            return None;
+        };
+        match dom.node(node).map(render_dom::Node::kind) {
+            Some(NodeKind::Element(element))
+                if element.namespace == Namespace::Html
+                    && matches!(element.local_name.as_str(), "video" | "audio") =>
+            {
+                Some(node)
+            }
+            _ => None,
+        }
+    }
+
+    /// `HTMLMediaElement.play()` on a DOM `<video>`/`<audio>` element. The
+    /// pixel/audio backend is not wired into document layout, so the element
+    /// keeps its streamed state but promises resolution once the command is
+    /// accepted, as the platform does for a ready media element.
+    fn node_media_play(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
+        let (promise, value) = self.create_promise()?;
+        self.realm
+            .set_property(receiver, "paused".to_owned(), JsValue::Boolean(false));
+        self.resolve_promise(promise, &JsValue::Undefined);
+        Ok(value)
+    }
+
+    fn node_media_pause(&mut self, receiver: ObjectId) {
+        self.realm
+            .set_property(receiver, "paused".to_owned(), JsValue::Boolean(true));
+    }
+
+    fn node_media_load(&mut self, receiver: ObjectId) {
+        for (name, value) in [
+            ("paused", JsValue::Boolean(true)),
+            ("ended", JsValue::Boolean(false)),
+            ("currentTime", JsValue::Number(0.0)),
+            ("readyState", JsValue::Number(0.0)),
+        ] {
+            self.realm.set_property(receiver, name.to_owned(), value);
+        }
+    }
+
+    fn node_media_can_play_type(arguments: &[JsValue]) -> JsValue {
+        let requested = arguments
+            .first()
+            .map(JsValue::to_js_string)
+            .unwrap_or_default();
+        let requested = requested.to_lossy().trim().to_ascii_lowercase();
+        let answer = if requested.is_empty() {
+            ""
+        } else {
+            let mut parts = requested.split(';');
+            let mime = parts.next().unwrap_or("").trim();
+            let codecs = parts
+                .next()
+                .and_then(|parameter| parameter.split_once('='))
+                .filter(|(name, _)| name.trim() == "codecs")
+                .map(|(_, value)| value.trim().trim_matches('"').to_ascii_lowercase());
+            match (mime, codecs) {
+                ("video/mp4", None) => "maybe",
+                ("video/mp4", Some(codecs)) if supports_avc(codecs.as_str()) => "maybe",
+                _ => "",
+            }
+        };
+        JsValue::String(JsString::from(answer))
     }
 
     /// `video.play()`: starts playback when media is ready, otherwise queues
@@ -290,9 +386,7 @@ impl JsRuntime {
         if was_playing {
             self.queue_video_event(receiver, "pause");
         }
-        let (promise, value) = self.create_promise()?;
-        self.resolve_promise(promise, &JsValue::Undefined);
-        Ok(value)
+        Ok(JsValue::Undefined)
     }
 
     /// `video.load()`: drops loaded media and pending play waiters, then

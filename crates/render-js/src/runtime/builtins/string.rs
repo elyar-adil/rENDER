@@ -77,7 +77,7 @@ impl JsRuntime {
                 if !position.is_finite() || position < 0.0 {
                     return Ok(JsValue::Undefined);
                 }
-                let units = text.units().to_vec();
+                let units = text.units();
                 #[allow(
                     clippy::cast_possible_truncation,
                     clippy::cast_sign_loss,
@@ -88,7 +88,7 @@ impl JsRuntime {
                     return Ok(JsValue::Undefined);
                 }
                 Ok(JsValue::Number(f64::from(utf16::code_point_at(
-                    &units, index,
+                    units, index,
                 ))))
             }
             // ECMA-262 22.1.3.1 `String.prototype.at`, over code units: step 5
@@ -119,7 +119,7 @@ impl JsRuntime {
                 )]
                 let index = index as usize;
                 Ok(JsValue::String(utf16::JsString::from_unit(
-                    text.units().to_vec()[index],
+                    text.units()[index],
                 )))
             }
             // ECMA-262 22.1.3.17 `padStart` and 22.1.3.18 `padEnd`, which is
@@ -216,7 +216,7 @@ impl JsRuntime {
                     reason = "the range check above bounds the count to a non-negative integer"
                 )]
                 let count = count as usize;
-                let units = text.units().to_vec();
+                let units = text.units();
                 // An empty string repeated any number of times is empty, and
                 // the copy loop below would otherwise spin for the whole count.
                 if units.is_empty() {
@@ -233,7 +233,7 @@ impl JsRuntime {
                 };
                 let mut repeated: Vec<u16> = Vec::with_capacity(total);
                 for _ in 0..count {
-                    repeated.extend_from_slice(&units);
+                    repeated.extend_from_slice(units);
                 }
                 Ok(JsValue::String(utf16::JsString::from_units(&repeated)))
             }
@@ -358,7 +358,7 @@ impl JsRuntime {
             // is always in range.
             NativeFunction::StringSubstr => {
                 let text = self.require_string_receiver(dom, receiver)?;
-                let units = text.units().to_vec();
+                let units = text.units();
                 #[allow(
                     clippy::cast_precision_loss,
                     reason = "a code-unit length is a usize and f64 represents every usize on this target"
@@ -444,13 +444,13 @@ pub(in crate::runtime) fn split_by_units(
     separator: &JsString,
     limit: usize,
 ) -> Vec<JsString> {
-    let units = text.units().to_vec();
-    let needle = separator.units().to_vec();
+    let units = text.units();
+    let needle = separator.units();
     let mut pieces = Vec::new();
     let mut cursor = 0usize;
     while pieces.len() < limit {
         let found = (cursor..=units.len().saturating_sub(needle.len()))
-            .find(|start| units[*start..].starts_with(&needle));
+            .find(|start| units[*start..].starts_with(needle));
         let Some(found) = found else {
             pieces.push(utf16::JsString::from_units(&units[cursor..]));
             break;
@@ -671,6 +671,15 @@ impl JsRuntime {
         dom: &mut Dom,
         receiver: ObjectId,
     ) -> Result<JsString, JsError> {
+        if let Some(value) = &self.primitive_receiver {
+            return match value {
+                JsValue::String(text) => Ok(text.clone()),
+                JsValue::Symbol(_) => Err(JsError::type_error(
+                    "Cannot convert a Symbol value to a string",
+                )),
+                other => Ok(other.to_js_string()),
+            };
+        }
         if let Some(ObjectHost::StringPrimitive(text)) = self.realm.host(receiver) {
             return Ok(text);
         }
@@ -708,6 +717,9 @@ impl JsRuntime {
         &self,
         receiver: ObjectId,
     ) -> Result<JsString, JsError> {
+        if let Some(JsValue::String(text)) = &self.primitive_receiver {
+            return Ok(text.clone());
+        }
         match self.realm.host(receiver) {
             Some(ObjectHost::StringPrimitive(text)) => Ok(text.clone()),
             other => Err(JsError::type_error(format!(
@@ -796,7 +808,7 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let text = self.require_string_receiver(dom, receiver)?;
         let position = self.optional_integer_value(dom, arguments.first())?;
-        let units = text.units().to_vec();
+        let units = text.units();
         let Some(position) = valid_position(position, units.len()) else {
             return Ok(JsValue::Number(f64::NAN));
         };
@@ -808,6 +820,24 @@ impl JsRuntime {
         dom: &mut Dom,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
+        // `String.fromCharCode(c)` is the character-building primitive every
+        // obfuscated string decoder and many polyfills run in a tight loop.
+        // One argument skips the intermediate Vec entirely.
+        if let [value] = arguments {
+            let number = self.to_number_value(dom, value)?;
+            let integer = if number.is_finite() {
+                number.trunc()
+            } else {
+                0.0
+            };
+            #[allow(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "ECMAScript fromCharCode wraps every numeric argument modulo 2^16"
+            )]
+            let unit = integer.rem_euclid(65_536.0) as u16;
+            return Ok(JsValue::String(utf16::JsString::from_unit(unit)));
+        }
         let mut units = Vec::with_capacity(arguments.len());
         for value in arguments {
             let number = self.to_number_value(dom, value)?;
@@ -877,8 +907,8 @@ impl JsRuntime {
         let text = self.require_string_receiver(dom, receiver)?;
         let search = arguments.first().unwrap_or(&JsValue::Undefined);
         let needle = self.to_string_coerced(dom, search)?;
-        let units = text.units().to_vec();
-        let needle = needle.units().to_vec();
+        let units = text.units();
+        let needle = needle.units();
         let length = units.len();
         let start = if from_end {
             // §22.1.3.12 steps 3-4: `ToNumber(position)`, where NaN means +∞, so
@@ -902,9 +932,9 @@ impl JsRuntime {
         } else if from_end {
             (0..=start.min(length - needle.len()))
                 .rev()
-                .find(|index| units[*index..].starts_with(&needle))
+                .find(|index| units[*index..].starts_with(needle))
         } else {
-            (start..=length - needle.len()).find(|index| units[*index..].starts_with(&needle))
+            (start..=length - needle.len()).find(|index| units[*index..].starts_with(needle))
         };
         Ok(match found {
             #[allow(
@@ -933,12 +963,11 @@ impl JsRuntime {
         }
         let needle = self.to_string_coerced(dom, search)?;
         let position = self.optional_integer_value(dom, arguments.get(1))?;
-        let units = text.units().to_vec();
-        let needle = needle.units().to_vec();
+        let units = text.units();
+        let needle = needle.units();
         let start = clamp_position(position, units.len());
         let found = needle.len() <= units.len()
-            && (start..=units.len() - needle.len())
-                .any(|index| units[index..].starts_with(&needle));
+            && (start..=units.len() - needle.len()).any(|index| units[index..].starts_with(needle));
         Ok(JsValue::Boolean(found))
     }
 
@@ -960,20 +989,20 @@ impl JsRuntime {
             ));
         }
         let needle = self.to_string_coerced(dom, search)?;
-        let units = text.units().to_vec();
-        let needle = needle.units().to_vec();
+        let units = text.units();
+        let needle = needle.units();
         let length = units.len();
         let matched = if starts {
             // §22.1.3.24 steps 6-9: `ToIntegerOrInfinity(position)`, absent is 0.
             let start = clamp_position(self.optional_integer_value(dom, arguments.get(1))?, length);
-            start + needle.len() <= length && units[start..start + needle.len()] == needle
+            start + needle.len() <= length && &units[start..start + needle.len()] == needle
         } else {
             // §22.1.3.7 steps 6-8: an absent end position is the length.
             let end = match arguments.get(1) {
                 None | Some(JsValue::Undefined) => length,
                 Some(value) => clamp_position(self.to_integer_value(dom, value)?, length),
             };
-            end >= needle.len() && units[end - needle.len()..end] == needle
+            end >= needle.len() && &units[end - needle.len()..end] == needle
         };
         Ok(JsValue::Boolean(matched))
     }
@@ -987,7 +1016,7 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let text = self.require_string_receiver(dom, receiver)?;
-        let units = text.units().to_vec();
+        let units = text.units();
         #[allow(
             clippy::cast_precision_loss,
             reason = "a code-unit length is a usize and f64 represents every usize on this target"
@@ -1034,7 +1063,7 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let text = self.require_string_receiver(dom, receiver)?;
-        let units = text.units().to_vec();
+        let units = text.units();
         #[allow(
             clippy::cast_precision_loss,
             reason = "a code-unit length is a usize and f64 represents every usize on this target"
@@ -1165,8 +1194,8 @@ impl JsRuntime {
         needle: &JsString,
         replacement: &JsValue,
     ) -> Result<JsValue, JsError> {
-        let units = text.units().to_vec();
-        let pattern = needle.units().to_vec();
+        let units = text.units();
+        let pattern = needle.units();
         // The output is accumulated as code units rather than as text, because a
         // substitution can put a lone surrogate next to one the copy left
         // behind, and only re-decoding at the end knows whether the two halves
@@ -1181,7 +1210,7 @@ impl JsRuntime {
                 groups: Vec::new(),
                 names: std::sync::Arc::from(Vec::new()),
             };
-            let matched = !pattern.is_empty() && units[cursor..].starts_with(pattern.as_slice());
+            let matched = !pattern.is_empty() && units[cursor..].starts_with(pattern);
             if matched {
                 if let JsValue::Object(callable) = replacement
                     && Self::is_callable_object(*callable, &self.realm)
@@ -1201,11 +1230,11 @@ impl JsRuntime {
                             JsValue::String(text.clone()),
                         ],
                     )?;
-                    output.extend(produced.to_js_string().units().to_vec());
+                    output.extend_from_slice(produced.to_js_string().units());
                 } else {
                     output.extend(expand_units_replacement(
                         replacement_template.units(),
-                        &units,
+                        units,
                         &found,
                     ));
                 }
@@ -1221,7 +1250,7 @@ impl JsRuntime {
                 // the two wrong answers a `split`/`join` produces.
                 output.extend(expand_units_replacement(
                     replacement_template.units(),
-                    &units,
+                    units,
                     &found,
                 ));
                 if cursor < units.len() {
@@ -1247,15 +1276,20 @@ impl JsRuntime {
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let mut units = self
-            .require_string_receiver(dom, receiver)?
-            .units()
-            .to_vec();
+        let text = self.require_string_receiver(dom, receiver)?;
+        let mut parts = Vec::with_capacity(arguments.len());
+        let mut total = text.len();
         for argument in arguments {
-            let text = self.to_string_coerced(dom, argument)?;
-            units.extend(text.units().to_vec());
+            let part = self.to_string_coerced(dom, argument)?;
+            total = total.saturating_add(part.len());
+            parts.push(part);
         }
-        Ok(JsValue::String(utf16::JsString::from_units(&units)))
+        let mut units = Vec::with_capacity(total);
+        units.extend_from_slice(text.units());
+        for part in &parts {
+            units.extend_from_slice(part.units());
+        }
+        Ok(JsValue::String(utf16::JsString::from_unit_vec(units)))
     }
 
     /// Split by a literal separator or a regular expression.
@@ -1455,9 +1489,9 @@ impl JsRuntime {
             let template = self.to_string_coerced(dom, &replace_value)?;
             template.units().to_vec()
         };
-        let units = text.units().to_vec();
-        let pattern = needle.units().to_vec();
-        let Some(position) = Self::find_units(&units, &pattern, 0) else {
+        let units = text.units();
+        let pattern = needle.units();
+        let Some(position) = Self::find_units(units, pattern, 0) else {
             return Ok(JsValue::String(text));
         };
         let replacement = match replacer {
@@ -1477,15 +1511,16 @@ impl JsRuntime {
             }
             None => self.get_substitution(
                 dom,
-                &pattern,
-                &units,
+                pattern,
+                units,
                 position,
                 &[],
                 &JsValue::Undefined,
                 &template,
             )?,
         };
-        let mut output = units[..position].to_vec();
+        let mut output = Vec::with_capacity(units.len() - pattern.len() + replacement.len());
+        output.extend_from_slice(&units[..position]);
         output.extend(replacement);
         output.extend_from_slice(&units[position + pattern.len()..]);
         Ok(JsValue::String(utf16::JsString::from_units(&output)))

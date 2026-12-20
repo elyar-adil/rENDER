@@ -80,6 +80,10 @@ fn run_bundle(path: &str) {
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "the benchmark cases are one literal table"
+)]
 fn cases() -> Vec<(&'static str, &'static str)> {
     vec![
         (
@@ -161,6 +165,116 @@ fn cases() -> Vec<(&'static str, &'static str)> {
             for (var n = 0; n < 40000; n++) {
                 var point = new Point(n, n + 1);
                 total = total + point.length();
+            }
+            total;
+            ",
+        ),
+        (
+            "array_index_loop",
+            r"
+            var a = [];
+            for (var i = 0; i < 256; i++) a[i] = i;
+            var total = 0;
+            for (var r = 0; r < 1500; r++) {
+                for (var j = 0; j < 256; j++) {
+                    var k = a[j];
+                    a[j] = a[255 - j];
+                    total = (total + k) & 1048575;
+                }
+            }
+            total;
+            ",
+        ),
+        (
+            "string_methods_loop",
+            r"
+            var s = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=';
+            var total = 0;
+            for (var r = 0; r < 600; r++) {
+                for (var i = 0; i < s.length; i++) {
+                    var c = s.charCodeAt(i);
+                    var ch = s.charAt(i);
+                    var idx = s.indexOf(ch);
+                    total = (total + c + idx + ch.length) & 1048575;
+                }
+            }
+            total;
+            ",
+        ),
+        (
+            "string_numeric_loop",
+            r"
+            var total = 0;
+            for (var r = 0; r < 1500; r++) {
+                for (var i = 0; i < 256; i++) {
+                    var ch = String.fromCharCode(65 + (i & 31));
+                    var hex = (i & 255).toString(16);
+                    total = (total + ch.length + hex.length) & 1048575;
+                }
+            }
+            total;
+            ",
+        ),
+        (
+            "function_vars_loop",
+            r"
+            function run() {
+                var total = 0;
+                for (var i = 0; i < 400000; i++) {
+                    var a = i + 1;
+                    var b = a * 2;
+                    var c = b - 3;
+                    var d = c + a;
+                    total = (total + d) & 1048575;
+                }
+                return total;
+            }
+            run();
+            ",
+        ),
+        (
+            "function_calls_loop",
+            r"
+            function add(a, b) { return (a + b) | 0; }
+            function run() {
+                var total = 0;
+                for (var i = 0; i < 250000; i++) {
+                    total = add(total, i);
+                }
+                return total;
+            }
+            run();
+            ",
+        ),
+        (
+            "function_array_loop",
+            r"
+            function run() {
+                var a = [];
+                for (var i = 0; i < 256; i++) a[i] = i;
+                var total = 0;
+                for (var r = 0; r < 1500; r++) {
+                    for (var j = 0; j < 256; j++) {
+                        var k = a[j];
+                        a[j] = a[255 - j];
+                        total = (total + k) & 1048575;
+                    }
+                }
+                return total;
+            }
+            run();
+            ",
+        ),
+        (
+            "local_vars_loop",
+            r"
+            var total = 0;
+            for (var i = 0; i < 400000; i++) {
+                var a = i + 1;
+                var b = a * 2;
+                var c = b - 3;
+                var d = c + a;
+                total = (total + d) & 1048575;
             }
             total;
             ",
