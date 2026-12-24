@@ -2867,10 +2867,9 @@ fn parse_drop_shadow(
     for token in clip_components(value) {
         if let Some(Ok(TypedPropertyValue::Color(parsed))) = parse_typed_property("color", token) {
             color = SystemPalette::default().resolve(parsed, current_color);
-        } else if let Some(length) = resolve_clip_length(token, 0.0, font_size, viewport) {
-            lengths.push(length);
         } else {
-            return None;
+            let length = resolve_clip_length(token, 0.0, font_size, viewport)?;
+            lengths.push(length);
         }
     }
     let (Some(offset_x), Some(offset_y)) = (lengths.first().copied(), lengths.get(1).copied())
@@ -6161,7 +6160,7 @@ mod tests {
             DisplayListBuilderOptions::default(),
             &ReferenceTextShaper,
         );
-        assert!(display.diagnostics.is_empty());
+        assert_eq!(display.diagnostics, []);
         assert!(
             display
                 .list
@@ -6463,7 +6462,7 @@ mod tests {
             &ReferenceTextShaper,
         );
 
-        assert!(display.diagnostics.is_empty());
+        assert_eq!(display.diagnostics, []);
         assert!(display.list.items().iter().any(|item| {
             matches!(
                 &item.command,
@@ -6799,7 +6798,7 @@ mod tests {
             &ReferenceTextShaper,
             Some(&images),
         );
-        assert!(display.diagnostics.is_empty());
+        assert_eq!(display.diagnostics, []);
 
         // The wrapper's padding-top hack gives it a 400x225 padding box while
         // its content box stays empty; the absolute cover must still draw the
@@ -6873,7 +6872,7 @@ mod tests {
             &ReferenceTextShaper,
             Some(&images),
         );
-        assert!(display.diagnostics.is_empty());
+        assert_eq!(display.diagnostics, []);
 
         // The static intermediate collapses, so the absolute cover's laid-out
         // box is degenerate. Paint must still recover the wrapper's padding
@@ -6947,7 +6946,7 @@ mod tests {
             &ReferenceTextShaper,
             Some(&images),
         );
-        assert!(display.diagnostics.is_empty());
+        assert_eq!(display.diagnostics, []);
 
         // 56.25% of the 1280px viewport width is a 720px-tall padding box.
         let paints = cover_image_paints(&display, cover);
@@ -7044,7 +7043,7 @@ mod tests {
             &ReferenceTextShaper,
             Some(&images),
         );
-        assert!(display.diagnostics.is_empty());
+        assert_eq!(display.diagnostics, []);
 
         // Paint restores the wrapper's padding box as the cover's content box
         // and still emits the bitmap draw.
@@ -7401,7 +7400,7 @@ mod tests {
             .iter()
             .filter(|item| item.source == Some(inner_node))
             .collect();
-        assert!(!items.is_empty());
+        assert_ne!(items.len(), 0);
         // CSS Position 3 §2.1: the containment box is the fixed positioned
         // box's containing block, so it scrolls with the document.
         assert!(
@@ -7822,8 +7821,8 @@ mod tests {
             "<p id=t>Hi</p>",
             "html, body { display:block; margin:0 } #t { display:block }",
         );
-        assert!(decorations(&display).is_empty());
-        assert!(shadows(&display).is_empty());
+        assert_eq!(decorations(&display), []);
+        assert_eq!(shadows(&display), []);
     }
 
     #[test]
@@ -7977,7 +7976,7 @@ mod tests {
              ul { display:block; padding-left:40px; list-style-type:disc } \
              li { display:block }",
         );
-        assert!(markers(&display).is_empty());
+        assert_eq!(markers(&display), []);
     }
 
     #[test]
@@ -7988,6 +7987,6 @@ mod tests {
              ul { display:block; padding-left:40px; list-style-type:none } \
              li { display:list-item }",
         );
-        assert!(markers(&display).is_empty());
+        assert_eq!(markers(&display), []);
     }
 }

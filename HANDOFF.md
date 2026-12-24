@@ -1,3 +1,30 @@
+# 交接文档 (2026-12-23) — 体检收口、`::part()`/`exportparts` 与 Rust 1.99 兼容
+
+## 体检发现
+
+- `cargo test --workspace` 在 Linux 上失败 1 项：`font_backend::tests::normal_line_height_follows_the_selected_face`。根因是 Linux 的 `Noto Sans CJK SC` 表只声明了 Noto/Source Han 别名，常见跨平台中文家族名（`PingFang SC`、`Microsoft YaHei` 等）全部落空并回退到拉丁字体，中文行高坍缩；不是测试写错。
+- `cargo clippy --workspace --all-targets -- -D warnings` 在 Rust 1.99 下报 112 处新 lint（测试里的 `assert_is_empty`、常量 `chunks_exact(_mut)`、`manual_midpoint`、`question_mark` 等）。
+- `docs/visual_fidelity_gaps.md`、`docs/capability_matrix.md` 等文档存在已关闭却仍标 OPEN 的条目（例如 S31 的 block-in-inline 已由 `split_block_in_inlines` 修复，S30 的 iframe painting、shadow-scoped styling 等行也已过时）。本轮只更新与本次改动直接相关的状态行，不删除历史登记。
+
+## 本轮推进
+
+1. **CSS Shadow Parts 1 §2：`::part()` / `exportparts` 落地**（此前解析通过但永不匹配）。`crates/render-css/src/selector.rs` 新增 `visible_exported_part_names`、`exportparts_mapping`、`matches_exported_part`，沿 shadow host 链逐层映射 `part` 与 `exportparts`（支持 `inner as outer` 与多层链式导出）；`MatchContext::part_style_tree` 让外层作者样式表只经 `::part()` 跨树命中；`subject_pseudo` 保持普通元素上下文，`::part()` 使用伪类 specificity（0,1,0）。`crates/render-css/src/cascade.rs` 在树作用域检查处放行可导出的 part 元素。新增 4 个测试覆盖重命名、嵌套链式导出、复合选择器、组合器停在边界、大小写敏感、伪元素隔离与级联竞争。
+2. **Linux CJK 字体别名**：`crates/render-browser/src/font_backend.rs` 给 `Noto Sans CJK SC` 的 regular/bold 表补齐 fontconfig 等价的简体中文家族别名（CSS Fonts 4 §5.2），失败的跨平台行高测试恢复通过。
+3. **Rust 1.99 工具链兼容**：全 workspace 的 `chunks_exact(_mut)` → `as_chunks(_mut)`、`manual_midpoint`、`question_mark`、`ok().is_some_and` → `is_ok_and`、`assert_is_empty` 等机械适配；断言语义保持不变。
+
+## 验证
+
+```text
+cargo fmt --all --check                                    clean
+cargo clippy --workspace --all-targets -- -D warnings      clean (Rust 1.99)
+python3 tools/check_site_neutrality.py                     0 blocking, 32 advisory
+cargo test --workspace                                     3,474 passed, 2 failed, 4 ignored
+  render-css lib: 344 passed (4 new ::part tests)
+  render-browser lib: 249 passed
+```
+
+2 个失败均在 `render-net --test connect_budget`，因为沙箱透明代理对 RFC 5737 `192.0.2.1` 返回 `502 server: ingress` 或 `ResponseHeaders` 超时，而非 TCP 连接失败；与引擎代码无关，在无非透明代理的直连环境下应恢复通过。test262 全量 conformance gate（`--ignored`，release，约 15 分钟）本轮未重跑。
+
 # 交接文档 (2026-11-08, 续二) — Bilibili 布局/合成器/JS 三线收敛
 
 本轮由 3 个并行 agent 分线推进：布局保真、retained compositor、JS 解释器；主线负责图片缓存、

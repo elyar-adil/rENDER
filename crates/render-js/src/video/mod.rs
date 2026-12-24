@@ -456,13 +456,13 @@ mod tests {
             .expect("decode proceeds")
             .expect("first frame");
         assert_eq!(first.timestamp, 0.0);
-        assert!(pipeline.take_ready_frames().is_empty());
+        assert_eq!(pipeline.take_ready_frames(), []);
         let second = pipeline
             .decode_next_frame()
             .expect("decode proceeds")
             .expect("second frame");
         assert_eq!(second.timestamp, 0.5);
-        assert!(pipeline.take_ready_frames().is_empty());
+        assert_eq!(pipeline.take_ready_frames(), []);
 
         let mut queue = crate::video::FrameQueue::new(2);
         for timestamp in [0.0, 1.0, 2.0, 3.0] {

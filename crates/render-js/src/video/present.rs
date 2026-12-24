@@ -634,11 +634,7 @@ mod tests {
         assert!(video.playback_ended());
         assert_eq!(video.published_position(), 2.0);
         // Later advances are inert.
-        assert!(
-            video
-                .advance_playback(Duration::from_secs(3), false)
-                .is_empty()
-        );
+        assert_eq!(video.advance_playback(Duration::from_secs(3), false), []);
         assert_eq!(video.published_position(), 2.0);
         assert_eq!(video.current_frame_timestamp(), Some(1.5));
         // Restarting after the end rewinds to the start.
@@ -647,7 +643,7 @@ mod tests {
         video.start_playback();
         let signals = video.advance_playback(Duration::from_millis(2_100), false);
         // The throttle window from the ended step still applies.
-        assert!(signals.is_empty());
+        assert_eq!(signals, []);
         assert_eq!(video.published_position(), 0.0);
         video.advance_playback(Duration::from_millis(2_200), false);
         assert_eq!(video.published_position(), 0.1);
@@ -728,11 +724,11 @@ mod tests {
         let first = video.advance_playback(Duration::from_millis(0), false);
         assert_eq!(first, vec![PlaybackSignal::TimeUpdate]);
         let within = video.advance_playback(Duration::from_millis(100), false);
-        assert!(within.is_empty());
+        assert_eq!(within, []);
         let due = video.advance_playback(Duration::from_millis(250), false);
         assert_eq!(due, vec![PlaybackSignal::TimeUpdate]);
         let next_window = video.advance_playback(Duration::from_millis(400), false);
-        assert!(next_window.is_empty());
+        assert_eq!(next_window, []);
         let due_again = video.advance_playback(Duration::from_millis(500), false);
         assert_eq!(due_again, vec![PlaybackSignal::TimeUpdate]);
     }
@@ -747,10 +743,9 @@ mod tests {
         let signals = video.advance_playback(Duration::from_millis(100), false);
         assert_eq!(signals, vec![PlaybackSignal::DecodeFailed]);
         assert!(video.presentation_failed());
-        assert!(
-            video
-                .advance_playback(Duration::from_millis(200), false)
-                .is_empty()
+        assert_eq!(
+            video.advance_playback(Duration::from_millis(200), false),
+            []
         );
     }
 
@@ -772,12 +767,12 @@ mod tests {
         let luma = [81, 81, 81, 81];
         let chroma = [90, 240, 90, 240];
         let rgba = super::nv12_to_rgba(2, 2, &luma, &chroma);
-        for pixel in rgba.chunks_exact(4) {
+        for pixel in rgba.as_chunks::<4>().0 {
             assert_eq!(pixel, &[254, 0, 0, 255]);
         }
         // Missing chroma paints neutral.
         let rgba = super::nv12_to_rgba(2, 2, &luma, &[]);
-        assert!(rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
     }
 
     #[test]

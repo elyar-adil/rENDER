@@ -543,7 +543,7 @@ fn request_body_waits_for_stream_window_updates() {
     let stream_id = client.send_request(&request).expect("send POST");
     let response = client.read_response(stream_id).expect("read 204");
     assert_eq!(response.status, 204);
-    assert!(response.body.is_empty());
+    assert_eq!(response.body, []);
     server.join().expect("server thread");
 }
 

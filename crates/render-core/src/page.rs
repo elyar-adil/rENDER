@@ -2181,8 +2181,8 @@ mod tests {
         );
 
         assert_eq!(queue.queued.len(), 2);
-        assert!(queue.diagnostics.is_empty());
-        assert!(queue.errors.is_empty());
+        assert_eq!(queue.diagnostics, []);
+        assert_eq!(queue.errors, []);
 
         let first = page
             .run_one_turn_reference()
@@ -2342,9 +2342,9 @@ mod tests {
             ScriptDiscoveryLimits::default(),
         );
 
-        assert!(queue.queued.is_empty());
+        assert_eq!(queue.queued, []);
         assert_eq!(page.event_loop().pending_task_count(), 0);
-        assert!(queue.diagnostics.is_empty());
+        assert_eq!(queue.diagnostics, []);
         assert!(matches!(
             queue.errors.as_slice(),
             [DocumentScriptQueueError::ExternalScriptPending { resolved_url, .. }]
@@ -2368,8 +2368,8 @@ mod tests {
         );
 
         assert_eq!(queue.queued.len(), 4);
-        assert!(queue.diagnostics.is_empty());
-        assert!(queue.errors.is_empty());
+        assert_eq!(queue.diagnostics, []);
+        assert_eq!(queue.errors, []);
 
         while page
             .run_one_turn_reference()
@@ -2434,7 +2434,7 @@ mod tests {
             &Url::parse("https://example.test/page").expect("base URL"),
             ScriptDiscoveryLimits::default(),
         );
-        assert!(queue.queued.is_empty());
+        assert_eq!(queue.queued, []);
         assert!(matches!(
             queue.errors.as_slice(),
             [DocumentScriptQueueError::Module { message, .. }] if message.contains("a.js")
@@ -2463,7 +2463,7 @@ mod tests {
             )),
             &limits,
         );
-        assert!(graph.take_pending().is_empty());
+        assert_eq!(graph.take_pending(), []);
         let queue = page.queue_prepared_scripts(
             revision,
             vec![PreparedPageScript {
@@ -2474,7 +2474,7 @@ mod tests {
                 module: graph.entry("entry"),
             }],
         );
-        assert!(queue.errors.is_empty());
+        assert_eq!(queue.errors, []);
         let turn = page
             .run_one_turn_reference()
             .expect("turn renders")
@@ -2565,7 +2565,7 @@ mod tests {
             ],
         );
         assert_eq!(queue.queued.len(), 5);
-        assert!(queue.errors.is_empty());
+        assert_eq!(queue.errors, []);
         page.queue_script("document.getElementById('message').setAttribute('data-order', order);")
             .expect("observer script fits");
 
@@ -2607,7 +2607,7 @@ mod tests {
             }],
         );
 
-        assert!(queue.queued.is_empty());
+        assert_eq!(queue.queued, []);
         assert_eq!(page.event_loop().pending_task_count(), 0);
         assert!(matches!(
             queue.errors.as_slice(),
@@ -2675,7 +2675,7 @@ mod tests {
         assert_eq!(diff.from_revision, initial_revision);
         assert_eq!(diff.to_revision, page.snapshot().revision);
         assert!(!diff.inserted.is_empty() || !diff.changed.is_empty());
-        assert!(!diff.dirty_rects.is_empty());
+        assert_ne!(diff.dirty_rects, []);
         assert_eq!(page.queued_script_source_bytes(), 0);
     }
 
@@ -3495,7 +3495,7 @@ fn page_settle_fetch_completes_script_promise_chains() {
     assert_eq!(requests.len(), 1);
     let request = requests.pop().expect("one pending fetch");
     assert_eq!(request.url, "https://example.test/api/session");
-    assert!(page.take_pending_fetch_requests().is_empty());
+    assert_eq!(page.take_pending_fetch_requests(), []);
 
     page.settle_fetch(
         request.id,

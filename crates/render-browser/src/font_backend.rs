@@ -737,6 +737,12 @@ const PLATFORM_FACES: &[FaceSource] = &[
         style: FontStyle::Normal,
         local_names: &["Liberation Mono", "LiberationMono"],
     },
+    // CSS Fonts 4 §5.2 leaves the substitution of an unavailable family to
+    // the user agent. On Linux, fontconfig maps the common Simplified Chinese
+    // family names to Noto Sans CJK SC; carrying the same aliases here keeps
+    // `font-family: "PingFang SC", "Microsoft YaHei", sans-serif` on the CJK
+    // face instead of letting every CJK name fall through to a Latin face with
+    // the wrong ascent/descent.
     FaceSource {
         family: "Noto Sans CJK SC",
         aliases: &[
@@ -744,6 +750,16 @@ const PLATFORM_FACES: &[FaceSource] = &[
             "noto sans sc",
             "source han sans sc",
             "思源黑体",
+            "pingfang sc",
+            "pingfang",
+            "heiti sc",
+            "microsoft yahei",
+            "msyh",
+            "yahei",
+            "微软雅黑",
+            "hiragino sans gb",
+            "simhei",
+            "黑体",
         ],
         generics: &[],
         files: &["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"],
@@ -754,7 +770,19 @@ const PLATFORM_FACES: &[FaceSource] = &[
     },
     FaceSource {
         family: "Noto Sans CJK SC",
-        aliases: &["noto sans cjk sc", "noto sans sc", "source han sans sc"],
+        aliases: &[
+            "noto sans cjk sc",
+            "noto sans sc",
+            "source han sans sc",
+            "pingfang sc",
+            "pingfang",
+            "microsoft yahei",
+            "msyh",
+            "yahei",
+            "微软雅黑",
+            "simhei",
+            "黑体",
+        ],
         generics: &[],
         files: &["/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"],
         collection_index: 0,

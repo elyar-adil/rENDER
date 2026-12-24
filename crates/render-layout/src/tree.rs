@@ -1655,7 +1655,7 @@ mod tests {
                 context: FormattingContextKind::Block
             }
         ));
-        assert!(!tile_box.children.is_empty());
+        assert_ne!(tile_box.children, []);
     }
 
     #[test]

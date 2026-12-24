@@ -24,15 +24,12 @@ impl Hasher for StringHasher {
 
     fn write(&mut self, bytes: &[u8]) {
         let mut hash = self.0;
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let Ok(word) = <[u8; 8]>::try_from(chunk) else {
-                unreachable!("chunks_exact(8) yields eight-byte chunks");
-            };
-            hash ^= u64::from_ne_bytes(word);
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for word in chunks {
+            hash ^= u64::from_ne_bytes(*word);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3).rotate_left(29);
         }
-        for &byte in chunks.remainder() {
+        for &byte in remainder {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }

@@ -461,7 +461,7 @@ fn fill_rgba(frame: &[u32], width: u32, height: u32, rgba: &mut Vec<u8>) -> Resu
     for (row, source) in frame.chunks_exact(width).enumerate() {
         let start = row * row_bytes;
         let destination = &mut rgba[start..start + row_pixels];
-        for (pixel, output) in source.iter().zip(destination.chunks_exact_mut(4)) {
+        for (pixel, output) in source.iter().zip(destination.as_chunks_mut::<4>().0) {
             output[0] = channel(*pixel, 16);
             output[1] = channel(*pixel, 8);
             output[2] = channel(*pixel, 0);
@@ -682,7 +682,7 @@ impl PlatformPresenter for GpuPresenter {
                     })?;
                 for (pixel, output) in frame[start..end]
                     .iter()
-                    .zip(destination_row.chunks_exact_mut(4))
+                    .zip(destination_row.as_chunks_mut::<4>().0)
                 {
                     output[0] = channel(*pixel, 16);
                     output[1] = channel(*pixel, 8);
@@ -776,7 +776,7 @@ fn write_page_rgba(
         let destination = &mut rgba[destination_start..destination_start + copy_width * 4];
         for (color, output) in pixels[source_start..source_start + copy_width]
             .iter()
-            .zip(destination.chunks_exact_mut(4))
+            .zip(destination.as_chunks_mut::<4>().0)
         {
             output[0] = color.red;
             output[1] = color.green;

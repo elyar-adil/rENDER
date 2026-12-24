@@ -663,7 +663,7 @@ mod tests {
         let discovery = discover_inline_svgs(&dom, ImageLimits::default());
 
         assert_eq!(discovery.resources.len(), 1);
-        assert!(discovery.diagnostics.is_empty());
+        assert_eq!(discovery.diagnostics, []);
         let raster = &discovery.resources[0];
         assert_eq!((raster.image.width(), raster.image.height()), (10, 10));
         assert_eq!(raster.image.pixel(4, 4), Some(Color::rgb(255, 0, 0)));
@@ -683,7 +683,7 @@ mod tests {
         let discovery = discover_inline_svgs(&dom, ImageLimits::default());
 
         assert_eq!(discovery.resources.len(), 1);
-        assert!(discovery.diagnostics.is_empty());
+        assert_eq!(discovery.diagnostics, []);
         let image = &discovery.resources[0].image;
         let centre = image.pixel(6, 6).expect("centre pixel");
         let edge = image.pixel(4, 6).expect("blurred edge pixel");
@@ -749,7 +749,7 @@ mod tests {
         let mut images = ImageResources::default();
         let (installed, diagnostics) = discovery.install(&mut images, limits);
         assert_eq!(installed.len(), 1);
-        assert!(diagnostics.is_empty());
+        assert_eq!(diagnostics, []);
         let render = document.render_with_images(
             crate::document::DocumentRenderOptions::default(),
             crate::document::DocumentBackends {
@@ -852,7 +852,7 @@ mod tests {
         let mut images = ImageResources::default();
         let (installed, diagnostics) = discovery.install(&mut images, ImageLimits::default());
         assert_eq!(installed.len(), 1);
-        assert!(diagnostics.is_empty());
+        assert_eq!(diagnostics, []);
 
         let render = document.render_with_images(
             crate::document::DocumentRenderOptions::default(),
@@ -950,10 +950,10 @@ mod tests {
         let mut images = ImageResources::default();
         let limits = ImageLimits::default();
         let (first, diagnostics) = discover_inline_svgs(&dom, limits).install(&mut images, limits);
-        assert!(diagnostics.is_empty());
+        assert_eq!(diagnostics, []);
         let (second, diagnostics) = discover_inline_svgs(&dom, limits).install(&mut images, limits);
 
-        assert!(diagnostics.is_empty());
+        assert_eq!(diagnostics, []);
         assert_eq!(first, second);
         assert_eq!(images.len(), 1);
 
@@ -965,7 +965,7 @@ mod tests {
         );
         let (third, diagnostics) =
             discover_inline_svgs(&changed, limits).install(&mut images, limits);
-        assert!(diagnostics.is_empty());
+        assert_eq!(diagnostics, []);
         assert_eq!(third.len(), 1);
         assert_ne!(
             third[0], first[0],
@@ -991,10 +991,10 @@ mod tests {
 
         let (first, diagnostics) =
             discover_inline_svgs_with_colors(&dom, limits, |_| green).install(&mut images, limits);
-        assert!(diagnostics.is_empty());
+        assert_eq!(diagnostics, []);
         let (second, diagnostics) =
             discover_inline_svgs_with_colors(&dom, limits, |_| blue).install(&mut images, limits);
-        assert!(diagnostics.is_empty());
+        assert_eq!(diagnostics, []);
 
         assert_eq!(first.len(), 1);
         assert_ne!(first[0], second[0], "a new colour needs a new resource id");
@@ -1077,7 +1077,7 @@ mod tests {
             discovery.resources.is_empty(),
             "an HTML-namespace svg is not foreign content and must keep its own layout"
         );
-        assert!(discovery.diagnostics.is_empty());
+        assert_eq!(discovery.diagnostics, []);
 
         // The parser's own namespace assignment is the other half, and it is
         // what the guard exists to respect.

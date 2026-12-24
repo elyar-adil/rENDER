@@ -498,7 +498,7 @@ mod tests {
             ScriptSource::External { resolved_url, .. }
                 if resolved_url.as_str() == "https://example.test/app.js"
         ));
-        assert!(discovery.diagnostics.is_empty());
+        assert_eq!(discovery.diagnostics, []);
     }
 
     #[test]
@@ -623,7 +623,7 @@ mod tests {
             .map(|diagnostic| diagnostic.code)
             .collect::<Vec<_>>();
 
-        assert!(discovery.scripts.is_empty());
+        assert_eq!(discovery.scripts, []);
         assert_eq!(
             codes,
             [

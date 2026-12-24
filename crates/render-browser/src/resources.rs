@@ -753,7 +753,7 @@ mod tests {
             vec![0, 2]
         );
         assert_eq!(application.loaded[0].encoding, "Shift_JIS");
-        assert!(application.diagnostics.is_empty());
+        assert_eq!(application.diagnostics, []);
         for resource in &plan.resources {
             assert!(application.style_sheets.get(&resource.key).is_some());
         }
@@ -850,7 +850,7 @@ mod tests {
                 .map(|resource| resource.key.owner)
                 .collect::<Vec<_>>()
         );
-        assert!(application.loaded.is_empty());
+        assert_eq!(application.loaded, []);
     }
 
     #[test]

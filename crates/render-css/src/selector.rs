@@ -275,10 +275,15 @@ impl ComplexSelector {
             .and_then(|compound| compound.pseudo_element.as_ref())
         {
             None => SubjectPseudo::None,
-            // `::slotted()` is an alias for the slotted element itself, not a
-            // generated box, so its declarations are collected in the ordinary
-            // element context (CSS Shadow 1 §3.2.4).
-            Some(element) if element.name.eq_ignore_ascii_case("slotted") => SubjectPseudo::None,
+            // `::slotted()` is an alias for the slotted element itself, and
+            // `::part()` is an alias for the exported element (CSS Shadow 1
+            // §3.2.4, CSS Shadow Parts 1 §2.1). Neither generates a box, so
+            // their declarations belong to the ordinary element context.
+            Some(element)
+                if element.name.eq_ignore_ascii_case("slotted") || element.part.is_some() =>
+            {
+                SubjectPseudo::None
+            }
             Some(element) if element.argument.is_some() => SubjectPseudo::Never,
             Some(element) => SubjectPseudo::Named(&element.name),
         }
@@ -332,9 +337,12 @@ struct CompoundSelector {
 ///
 /// Selectors 4 §3.9: unknown pseudo-elements are syntactically valid and
 /// simply match nothing. The same holds for functional pseudo-elements this
-/// renderer does not generate (view transitions, custom highlights, shadow
-/// DOM parts): the argument is preserved but the compound can never match,
-/// because [`MatchContext::pseudo_element`] carries no argument.
+/// renderer does not generate (view transitions, custom highlights): the
+/// argument is preserved but the compound can never match, because
+/// [`MatchContext::pseudo_element`] carries no argument. `::slotted()` and
+/// `::part()` are exceptions: they alias a real element and are matched
+/// through [`MatchContext::slotted_element`] and
+/// [`MatchContext::part_style_tree`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PseudoElementSelector {
     name: String,
@@ -344,6 +352,8 @@ struct PseudoElementSelector {
     /// rather than at match time; a selector whose argument is invalid is
     /// dropped with the rule that carried it.
     slotted: Option<SelectorList>,
+    /// The `<ident>+` argument of `::part()` (CSS Shadow Parts 1 §2.1).
+    part: Option<Vec<String>>,
 }
 
 impl CompoundSelector {
@@ -369,7 +379,13 @@ impl CompoundSelector {
             result = result.add(selector.specificity());
         }
         if let Some(pseudo_element) = &self.pseudo_element {
-            result = result.add(Specificity::type_selector());
+            // CSS Shadow Parts 1 §2.1: `::part()` has the specificity of a
+            // pseudo-class, not that of a pseudo-element.
+            result = result.add(if pseudo_element.part.is_some() {
+                Specificity::class()
+            } else {
+                Specificity::type_selector()
+            });
             // CSS Shadow 1 §3.2.4: the specificity of `::slotted()` is that of
             // a pseudo-element plus the specificity of its argument.
             if let Some(argument) = &pseudo_element.slotted {
@@ -549,6 +565,10 @@ pub struct MatchContext {
     /// subject on the DOM side is the slot the element is assigned to, which
     /// is why matching runs against the slot and not against this element.
     pub slotted_element: Option<NodeId>,
+    /// The tree root of the author stylesheet currently being matched, when
+    /// its selector targets an element in a nested shadow tree through
+    /// `::part()` (CSS Shadow Parts 1 §2.2). `None` outside that path.
+    pub part_style_tree: Option<NodeId>,
     pub quirks_mode: bool,
     pub pseudo_element: Option<String>,
     pub focused: Option<NodeId>,
@@ -1116,6 +1136,28 @@ fn parse_compound_selector_argument(
     })
 }
 
+/// Parse the `<ident>+` argument of `::part()` (CSS Shadow Parts 1 §2.1).
+/// Part names are case-sensitive, so identifiers are kept as written. A
+/// malformed argument drops the rule that carried it.
+fn parse_part_argument(input: &str) -> Result<Vec<String>, SelectorParseError> {
+    let mut parser = Parser::new(input, 0);
+    let mut names = Vec::new();
+    loop {
+        parser.skip_whitespace_and_comments()?;
+        if parser.is_eof() {
+            break;
+        }
+        names.push(parser.parse_identifier()?);
+    }
+    if names.is_empty() {
+        return Err(SelectorParseError::new(
+            0,
+            "::part() requires an identifier",
+        ));
+    }
+    Ok(names)
+}
+
 fn parse_relative_list(input: &str) -> Result<Vec<RelativeSelector>, SelectorParseError> {
     let mut selectors = Vec::new();
     for (offset, fragment) in split_top_level(input, ',')? {
@@ -1266,6 +1308,7 @@ impl<'a> Parser<'a> {
                                 name: legacy_name,
                                 argument: None,
                                 slotted: None,
+                                part: None,
                             });
                         } else {
                             self.offset = saved;
@@ -1307,10 +1350,15 @@ impl<'a> Parser<'a> {
             }
             _ => None,
         };
+        let part = match (name.as_str(), argument.as_deref()) {
+            ("part", Some(contents)) => Some(parse_part_argument(contents)?),
+            _ => None,
+        };
         Ok(PseudoElementSelector {
             name,
             argument,
             slotted,
+            part,
         })
     }
 
@@ -1992,6 +2040,11 @@ fn matches_compound(
         // match; ordinary shadow rules must not reach the assigned element.
         return matches_slotted_subject(dom, selector, context);
     }
+    if let Some(style_tree) = context.part_style_tree {
+        // An author sheet from an outer tree reaches a shadow-tree element
+        // only through `::part()` and an unbroken `exportparts` chain.
+        return matches_exported_part(dom, element, selector, context, style_tree);
+    }
     match (&selector.pseudo_element, &context.pseudo_element) {
         (None, None) => true,
         (Some(expected), Some(actual)) => {
@@ -2001,6 +2054,104 @@ fn matches_compound(
         }
         _ => false,
     }
+}
+
+/// CSS Shadow Parts 1 §2.2: the part names `element` exposes to a stylesheet
+/// in `style_tree`, following `exportparts` across every shadow boundary from
+/// the element's tree out to `style_tree`. Empty when the element is in the
+/// same tree as the stylesheet, or when any boundary fails to export.
+pub(crate) fn visible_exported_part_names(
+    dom: &Dom,
+    element: NodeId,
+    style_tree: NodeId,
+) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut root = dom.root_node(element, false);
+    if root == style_tree {
+        return Vec::new();
+    }
+    loop {
+        let Some(host) = dom.shadow_host(root) else {
+            return Vec::new();
+        };
+        hosts.push(host);
+        root = dom.root_node(host, false);
+        if root == style_tree {
+            break;
+        }
+    }
+    let mut names: Vec<String> = dom
+        .attribute(element, "part")
+        .ok()
+        .flatten()
+        .map(|value| value.split_ascii_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    for host in hosts {
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let mappings = exportparts_mapping(dom, host);
+        names = names
+            .into_iter()
+            .flat_map(|inner| {
+                mappings
+                    .iter()
+                    .filter(move |mapping| mapping.0 == inner)
+                    .map(|mapping| mapping.1.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+    }
+    names
+}
+
+/// The `(inner, outer)` pairs of a host's `exportparts` attribute. An
+/// unaccompanied token exports under its own name; `inner as outer` renames it.
+/// Stray `as` tokens are ignored (CSS Shadow Parts 1 §2.2).
+fn exportparts_mapping(dom: &Dom, host: NodeId) -> Vec<(String, String)> {
+    let Some(value) = dom.attribute(host, "exportparts").ok().flatten() else {
+        return Vec::new();
+    };
+    let tokens: Vec<&str> = value.split_ascii_whitespace().collect();
+    let mut mappings = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let inner = tokens[index];
+        if inner.eq_ignore_ascii_case("as") {
+            index += 1;
+            continue;
+        }
+        if index + 2 < tokens.len() && tokens[index + 1].eq_ignore_ascii_case("as") {
+            mappings.push((inner.to_owned(), tokens[index + 2].to_owned()));
+            index += 3;
+        } else {
+            mappings.push((inner.to_owned(), inner.to_owned()));
+            index += 1;
+        }
+    }
+    mappings
+}
+
+fn matches_exported_part(
+    dom: &Dom,
+    element: NodeId,
+    selector: &CompoundSelector,
+    context: &MatchContext,
+    style_tree: NodeId,
+) -> bool {
+    if context.pseudo_element.is_some() {
+        return false;
+    }
+    let Some(wanted) = selector
+        .pseudo_element
+        .as_ref()
+        .and_then(|pseudo| pseudo.part.as_ref())
+    else {
+        return false;
+    };
+    visible_exported_part_names(dom, element, style_tree)
+        .iter()
+        .any(|name| wanted.iter().any(|candidate| candidate == name))
 }
 
 /// Whether `selector` may match a featureless shadow host (CSS Shadow 1
@@ -2173,6 +2324,7 @@ fn outer_selector_context(context: &MatchContext) -> Cow<'_, MatchContext> {
     if context.tree_root.is_none()
         && context.shadow_host.is_none()
         && context.slotted_element.is_none()
+        && context.part_style_tree.is_none()
         && context.pseudo_element.is_none()
     {
         Cow::Borrowed(context)
@@ -2181,6 +2333,7 @@ fn outer_selector_context(context: &MatchContext) -> Cow<'_, MatchContext> {
         outer.tree_root = None;
         outer.shadow_host = None;
         outer.slotted_element = None;
+        outer.part_style_tree = None;
         outer.pseudo_element = None;
         Cow::Owned(outer)
     }
@@ -3499,5 +3652,165 @@ mod tests {
                 types: 1
             }
         );
+    }
+
+    /// CSS Shadow Parts 1 §2.1-§2.2: `::part()` exposes an element's `part`
+    /// names through the host's `exportparts`, and aliases the element itself.
+    #[test]
+    fn part_selectors_match_exported_elements_across_shadow_boundaries() {
+        use render_dom::{ShadowRootMode, SlotAssignmentMode};
+
+        let output = parse_document("<!doctype html><div id=h class=host></div>");
+        let mut dom = output.dom;
+        let query = |dom: &render_dom::Dom, selector: &str| {
+            select_all(
+                dom,
+                dom.document(),
+                &parse_selector_list(selector).unwrap(),
+                &MatchContext::default(),
+            )[0]
+        };
+        let host = query(&dom, "#h");
+        let root = dom
+            .attach_shadow(host, ShadowRootMode::Open, false, SlotAssignmentMode::Named)
+            .unwrap();
+        dom.set_attribute(host, "exportparts", "p as outer q")
+            .unwrap();
+        let button = dom.create_element("button");
+        dom.set_attribute(button, "class", "primary").unwrap();
+        dom.set_attribute(button, "part", "p q r").unwrap();
+        dom.append_child(root, button).unwrap();
+
+        let outer = MatchContext {
+            part_style_tree: Some(dom.document()),
+            ..MatchContext::default()
+        };
+        let matches = |element, selector: &str, context: &MatchContext| {
+            matches_selector_list(
+                &dom,
+                element,
+                &parse_selector_list(selector).unwrap(),
+                context,
+            )
+        };
+        // Renamed and unrenamed exports reach the outer tree's stylesheet.
+        assert!(matches(button, "::part(outer)", &outer));
+        assert!(matches(button, "::part(q)", &outer));
+        assert!(matches(button, "::part(outer q)", &outer));
+        // Compound selectors on the part element work; combinators stop at
+        // the shadow boundary instead of crossing out to the host.
+        assert!(matches(button, "button::part(outer)", &outer));
+        assert!(matches(button, ".primary::part(outer)", &outer));
+        assert!(!matches(button, ".host::part(outer)", &outer));
+        assert!(!matches(button, "#h ::part(outer)", &outer));
+        // Unexported and shadowed part names are invisible outside.
+        assert!(!matches(button, "::part(p)", &outer));
+        assert!(!matches(button, "::part(r)", &outer));
+        assert!(!matches(button, "::part(OUTER)", &outer));
+        // Without an export parts context the same selector matches nothing,
+        // including inside the shadow tree's own stylesheet.
+        assert!(!matches(button, "::part(outer)", &MatchContext::default()));
+        let shadow = MatchContext {
+            tree_root: Some(root),
+            shadow_host: Some(host),
+            ..MatchContext::default()
+        };
+        assert!(!matches(button, "::part(outer)", &shadow));
+        // Part selectors do not alias generated pseudo-elements.
+        let with_pseudo = MatchContext {
+            pseudo_element: Some("before".to_owned()),
+            ..outer.clone()
+        };
+        assert!(!matches(button, "::part(outer)", &with_pseudo));
+    }
+
+    /// CSS Shadow Parts 1 §2.2: every host on the chain out to the stylesheet's
+    /// tree must export the name under the next host's expected inner name.
+    #[test]
+    fn part_exports_chain_through_nested_shadow_trees() {
+        use render_dom::{ShadowRootMode, SlotAssignmentMode};
+
+        let output = parse_document("<!doctype html><div id=h1></div>");
+        let mut dom = output.dom;
+        let query = |dom: &render_dom::Dom, selector: &str| {
+            select_all(
+                dom,
+                dom.document(),
+                &parse_selector_list(selector).unwrap(),
+                &MatchContext::default(),
+            )[0]
+        };
+        let host1 = query(&dom, "#h1");
+        let root1 = dom
+            .attach_shadow(
+                host1,
+                ShadowRootMode::Open,
+                false,
+                SlotAssignmentMode::Named,
+            )
+            .unwrap();
+        let host2 = dom.create_element("div");
+        dom.append_child(root1, host2).unwrap();
+        let root2 = dom
+            .attach_shadow(
+                host2,
+                ShadowRootMode::Open,
+                false,
+                SlotAssignmentMode::Named,
+            )
+            .unwrap();
+        let leaf = dom.create_element("span");
+        dom.set_attribute(leaf, "part", "deep").unwrap();
+        dom.append_child(root2, leaf).unwrap();
+
+        let outer = MatchContext {
+            part_style_tree: Some(dom.document()),
+            ..MatchContext::default()
+        };
+        let matches = |dom: &render_dom::Dom, selector: &str| {
+            matches_selector_list(dom, leaf, &parse_selector_list(selector).unwrap(), &outer)
+        };
+        assert!(!matches(&dom, "::part(outer)"));
+        dom.set_attribute(host2, "exportparts", "deep as mid")
+            .unwrap();
+        dom.set_attribute(host1, "exportparts", "mid as outer")
+            .unwrap();
+        assert!(matches(&dom, "::part(outer)"));
+        assert!(!matches(&dom, "::part(mid)"));
+        assert!(!matches(&dom, "::part(deep)"));
+        // Breaking one link in the chain hides the part again.
+        dom.set_attribute(host1, "exportparts", "other as outer")
+            .unwrap();
+        assert!(!matches(&dom, "::part(outer)"));
+    }
+
+    #[test]
+    fn part_specificity_and_argument_validation() {
+        assert_eq!(
+            parse_selector_list("::part(button)")
+                .unwrap()
+                .max_specificity(),
+            Specificity {
+                ids: 0,
+                classes: 1,
+                types: 0
+            }
+        );
+        assert_eq!(
+            parse_selector_list("button.primary::part(a b)")
+                .unwrap()
+                .max_specificity(),
+            Specificity {
+                ids: 0,
+                classes: 2,
+                types: 1
+            }
+        );
+        for invalid in ["::part()", "::part(.a)", "::part(a, b)", "::part(a > b)"] {
+            assert!(
+                parse_selector_list(invalid).is_err(),
+                "{invalid} must not parse"
+            );
+        }
     }
 }

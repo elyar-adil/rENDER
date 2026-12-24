@@ -637,7 +637,9 @@ impl DecodedImage {
             });
         }
         let pixels = bytes
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| Color::rgba(pixel[0], pixel[1], pixel[2], pixel[3]))
             .collect();
         Ok(Self {
@@ -1781,7 +1783,7 @@ mod tests {
             discovery.resources[0].key.requested_url.as_str(),
             "https://cdn.example/assets/a@2x.png"
         );
-        assert!(discovery.diagnostics.is_empty());
+        assert_eq!(discovery.diagnostics, []);
     }
 
     #[test]
@@ -1849,7 +1851,7 @@ mod tests {
         parsed.dom.set_attribute(lazy, "src", "lazy.png").unwrap();
         discovery = discover_images(&parsed.dom, &document_url, ImageLimits::default());
         assert_eq!(discovery.resources.len(), 2);
-        assert!(discovery.diagnostics.is_empty());
+        assert_eq!(discovery.diagnostics, []);
     }
 
     #[test]
@@ -1919,7 +1921,7 @@ mod tests {
             discovery.resources[0].key.requested_url.as_str(),
             "data:image/png;base64,AA=="
         );
-        assert!(discovery.diagnostics.is_empty());
+        assert_eq!(discovery.diagnostics, []);
     }
 
     #[test]
@@ -1978,7 +1980,7 @@ mod tests {
         );
 
         images.remove_video_frame(node);
-        assert!(images.video_frame_nodes().is_empty());
+        assert_eq!(images.video_frame_nodes(), []);
         assert_eq!(
             images.get_for_node(node).map(|loaded| loaded.id),
             Some(poster_id),

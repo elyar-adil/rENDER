@@ -63,6 +63,8 @@ Removing it needs one thing: the per-side conflict result - width, style, colour
 carried on the fragment, so the display-list builder can paint a shared edge entirely from
 the winner. `BoxGeometry` has no slot for it today. That is a `render-core` change, and it
 is recorded as a dependency rather than papered over with a placeholder field.
+| **`::part()` parsed but could never match, and `exportparts` had no consumer.** An outer-tree author stylesheet could not style any part of a shadow tree, even though the selector was accepted as valid syntax. | `crates/render-css/src/{selector,cascade}.rs` | `visible_exported_part_names` walks the element's shadow-host chain out to the stylesheet's tree and maps its `part` names through each host's `exportparts` (`inner as outer` and bare tokens); `MatchContext::part_style_tree` admits only `::part()` rules across that boundary, `subject_pseudo` keeps their declarations in the ordinary element context, and specificity uses the pseudo-class level (CSS Shadow Parts 1 §2). Four tests cover renaming, nested chained exports, compound selectors, boundary stopping, case sensitivity and outer-sheet cascade. `render-css`: **344 passed**. |
+| **Linux CJK family names fell through to a Latin face.** `Noto Sans CJK SC` declared only Noto/Source Han aliases, so `font-family: "PingFang SC", "Microsoft YaHei", sans-serif` resolved to a Latin fallback with the wrong ascent/descent, collapsing Chinese line height. | `crates/render-browser/src/font_backend.rs` | The Linux `Noto Sans CJK SC` faces now carry the common Simplified Chinese family aliases that fontconfig maps to the installed CJK face (CSS Fonts 4 §5.2), for both regular and bold weights. `normal_line_height_follows_the_selected_face` passes on Linux as well as Windows/macOS. |
 | **`max_content_width` summed the lines of an inline sequence** instead of taking the widest, so `<br>`-separated content measured too wide. | shared `min_content_width` / `inline_sequence_max_content_width` / `is_forced_break` in `solver/inline.rs`; `intrinsic_flex_size` in `solver/flex.rs` | Four consumers measured `"aaaaaaaaaa<br>bb"` at 96 → **80**: table cell, shrink-to-fit absolute block, `inline-block`, and flex item with `flex-basis: content`. |
 | **`is_out_of_flow` keyed off `style_source`**, so an anonymous block inside an absolutely positioned box was classed as positioned and contributed 0 to the parent's height - every auto-height `position: absolute` block reported height 0. | `solver/block.rs`, now following the source element like `float_side` already did | Found while writing the shrink-to-fit test; a general bug, not a table one. |
 | **Per-site branches were enforced only by review** while nine agents worked in parallel. | `tools/check_site_neutrality.py` plus `tools/check_site_neutrality_test.py` | 23-case self-test (13 must-flag, 10 must-pass) all green; 150 engine source files scanned clean; wired into `tools/check.sh`, CI, `CLAUDE.md`, `README.md`, `CONTRIBUTING.md`. Four identifier rules - domain, brand token, bare address, site-selecting env/feature - plus a match-scoped allowlist, so a reserved token on a line cannot excuse a site identifier on the same line. |
@@ -2726,14 +2728,20 @@ video discovery through the shadow-including tree, so a shadow tree's images loa
   rounds. `assignedNodes`, `assignedElements` and `assignedSlot` continue to read the
   live assignment.
 
-Still open on this row: `::part()` and `:has-slotted()` do not match,
+`::part()` and `exportparts` are now implemented (CSS Shadow Parts 1 §2): an outer
+author sheet can style exported elements across one or more nested shadow trees,
+with pseudo-class specificity and combinators stopping at the shadow boundary.
+
+Still open on this row: `:has-slotted()` does not match,
 declarative shadow roots (`shadowrootmode`) are not parsed, `::slotted()::before` /
 `::slotted()::after` are rejected because the selector parser still allows only one
 pseudo-element, and style invalidation still keys on the mutation target rather than
 adding a shadow host root.
 
 Evidence: `crates/render-css/src/selector.rs`
-(`host_and_slotted_selectors_match_in_a_shadow_tree_context`),
+(`host_and_slotted_selectors_match_in_a_shadow_tree_context`,
+`part_selectors_match_exported_elements_across_shadow_boundaries`,
+`part_exports_chain_through_nested_shadow_trees`),
 `crates/render-core/src/document.rs` (isolation, nested-tree, host, slotted, external
 shadow link and implicit-`@scope` tests), and
 `crates/render-core/src/page.rs`

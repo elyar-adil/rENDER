@@ -598,7 +598,6 @@ impl SessionHistory {
         self.current()
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &HistoryEntry> {
         self.entries.iter()
     }
@@ -725,8 +724,7 @@ fn looks_like_host_with_numeric_port(value: &str) -> bool {
         return true;
     }
     Url::parse(&format!("https://{host}"))
-        .ok()
-        .is_some_and(|url| matches!(url.host(), Some(Host::Domain(domain)) if domain.contains('.')))
+        .is_ok_and(|url| matches!(url.host(), Some(Host::Domain(domain)) if domain.contains('.')))
 }
 
 fn looks_like_host_input(value: &str) -> bool {
@@ -744,13 +742,11 @@ fn looks_like_host_input(value: &str) -> bool {
         return true;
     }
     let candidate = format!("https://{value}");
-    Url::parse(&candidate)
-        .ok()
-        .is_some_and(|url| match url.host() {
-            Some(Host::Domain(domain)) => domain.contains('.'),
-            Some(Host::Ipv4(_) | Host::Ipv6(_)) => true,
-            None => false,
-        })
+    Url::parse(&candidate).is_ok_and(|url| match url.host() {
+        Some(Host::Domain(domain)) => domain.contains('.'),
+        Some(Host::Ipv4(_) | Host::Ipv6(_)) => true,
+        None => false,
+    })
 }
 
 fn is_port(value: &str) -> bool {

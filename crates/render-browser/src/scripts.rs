@@ -997,7 +997,7 @@ mod tests {
             &CancelToken::default(),
         );
         preparation.absorb_module_results(&requests, results, &limits);
-        assert!(preparation.pending_module_requests().is_empty());
+        assert_eq!(preparation.pending_module_requests(), []);
         preparation.finish_modules();
         server.join().expect("server thread");
         assert!(
@@ -1026,7 +1026,7 @@ mod tests {
         let preparation =
             prepare_script_batch(&document, &plan, Vec::new(), &RuntimeLimits::default());
 
-        assert!(preparation.scripts.is_empty());
+        assert_eq!(preparation.scripts, []);
         assert_eq!(preparation.revision, document.dom().revision());
         assert_eq!(preparation.diagnostics.len(), 1);
         assert_eq!(

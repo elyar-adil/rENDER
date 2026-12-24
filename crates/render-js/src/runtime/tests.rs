@@ -357,7 +357,7 @@ fn location_href_writes_and_assign_replace_queue_navigations() {
             },
         ]
     );
-    assert!(runtime.take_pending_navigations().is_empty());
+    assert_eq!(runtime.take_pending_navigations(), []);
 }
 
 #[test]
@@ -421,7 +421,7 @@ fn form_submit_and_request_submit_queue_form_submissions() {
              document.getElementById('f').requestSubmit();",
         )
         .expect("a prevented requestSubmit executes");
-    assert!(runtime.take_pending_form_submissions().is_empty());
+    assert_eq!(runtime.take_pending_form_submissions(), []);
 
     // A requestSubmit() made from the form's own submit listener returns
     // without a second submission instead of recursing (HTML §4.10.21.3,
@@ -436,7 +436,7 @@ fn form_submit_and_request_submit_queue_form_submissions() {
              if (calls !== 1) throw new Error('submit fired ' + calls + ' times');",
         )
         .expect("a nested requestSubmit returns");
-    assert!(runtime.take_pending_form_submissions().is_empty());
+    assert_eq!(runtime.take_pending_form_submissions(), []);
 }
 
 #[test]
@@ -460,7 +460,7 @@ fn window_open_navigates_only_a_same_tab_target() {
         .execute(&mut parsed.dom, "window.open('/popup', '_blank') === null;")
         .expect("blank-target window.open executes");
     assert_eq!(new_tab.value, JsValue::Boolean(true));
-    assert!(runtime.take_pending_navigations().is_empty());
+    assert_eq!(runtime.take_pending_navigations(), []);
 }
 
 #[test]
@@ -1243,7 +1243,7 @@ fn fire_timer_invokes_callback_once_and_clear_removes_it() {
         .fire_timer(&mut parsed.dom, 1)
         .expect("firing a registered timer succeeds");
     assert_eq!(rearm, None);
-    assert!(runtime.take_pending_timer_requests().is_empty());
+    assert_eq!(runtime.take_pending_timer_requests(), []);
 
     runtime
         .execute(&mut parsed.dom, "hits")
@@ -5103,7 +5103,7 @@ fn fetch_queues_exactly_one_pending_request_with_method_headers_and_body() {
     assert_eq!(request.body.as_deref(), Some("{\"user\":\"zdy\"}"));
 
     // Draining consumed the queue; re-draining stays empty.
-    assert!(runtime.take_pending_fetch_requests().is_empty());
+    assert_eq!(runtime.take_pending_fetch_requests(), []);
 }
 
 #[test]
@@ -5233,7 +5233,7 @@ fn settle_fetch_ok_resolves_response_text_through_microtasks() {
         JsValue::String("200:true:OK:text/plain;hello fetch".into())
     );
     // Settled ids leave no bookkeeping behind.
-    assert!(runtime.take_pending_fetch_requests().is_empty());
+    assert_eq!(runtime.take_pending_fetch_requests(), []);
 }
 
 #[test]
@@ -5402,7 +5402,7 @@ fn xhr_synchronous_send_throws_and_queues_nothing() {
         )
         .expect("sync XHR probe should execute");
     assert_eq!(outcome.value, JsValue::String("TypeError".into()));
-    assert!(runtime.take_pending_fetch_requests().is_empty());
+    assert_eq!(runtime.take_pending_fetch_requests(), []);
 }
 
 #[test]
@@ -5456,7 +5456,7 @@ fn response_constructor_text_settles_without_a_transfer() {
             "#,
         )
         .expect("Response construction should execute");
-    assert!(runtime.take_pending_fetch_requests().is_empty());
+    assert_eq!(runtime.take_pending_fetch_requests(), []);
     drain_microtasks(&mut runtime, &mut parsed.dom);
     let outcome = runtime
         .execute(&mut parsed.dom, "parts.join('#')")
@@ -7661,7 +7661,7 @@ fn history_refuses_another_origin_and_file_documents_may_move_between_files() {
         panic!("the script reports the refusal as a string");
     };
     assert!(message.to_lossy().contains("SecurityError"), "{message}");
-    assert!(runtime.take_pending_history_requests().is_empty());
+    assert_eq!(runtime.take_pending_history_requests(), []);
 
     let mut parsed = parse_document("<!doctype html><p></p>");
     let file = Url::parse("file:///rENDER-test-fixtures/page.html").expect("test URL");

@@ -34,6 +34,17 @@ interaction-state changes (committed as `e05c2f1`), with the counts re-run after
 These numbers are the arbitration baseline. When an agent reports a pass count, check
 it against the crate's own previous count rather than taking the report at face value.
 
+### 2026-12-23 Linux / Rust 1.99 re-verification
+
+| Check | Result |
+| --- | --- |
+| `cargo test --workspace` | 3,474 passed, 2 failed, 4 ignored across 29 targets. The two failures are both in `render-net --test connect_budget` (`a_dead_address_costs_only_the_connect_budget`, `every_request_reports_a_terminal_outcome`): the sandbox's transparent HTTP proxy answers RFC 5737 `192.0.2.1` with `502 server: ingress` or a `ResponseHeaders` timeout instead of letting TCP connect fail. No engine test failed. |
+| `render-css` lib | **344 passed** (4 new `::part()`/`exportparts` tests) |
+| `render-browser` lib | **249 passed** (Linux CJK family alias fix makes `normal_line_height_follows_the_selected_face` pass) |
+| `cargo fmt --all --check` | clean |
+| `cargo clippy --workspace --all-targets -- -D warnings` | clean on Rust 1.99 after adapting 112 new-lint sites (mostly `assert_is_empty` in tests) |
+| site-neutrality gate | 0 blocking violations, 32 advisory findings, 325 Rust source files |
+
 ## Diagnostic tools
 
 Headless HTML-to-pixels and layout probes. All are `cargo run` targets.

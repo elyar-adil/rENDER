@@ -97,7 +97,7 @@ impl JsRuntime {
         };
         let bytes = compact.as_bytes();
         let mut decoded = Vec::with_capacity(bytes.len() / 4 * 3);
-        for chunk in bytes.chunks_exact(4) {
+        for chunk in bytes.as_chunks::<4>().0 {
             let Some(first) = value(chunk[0]) else {
                 return Err(invalid(self));
             };

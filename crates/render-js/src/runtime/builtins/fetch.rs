@@ -1332,7 +1332,7 @@ mod tests {
         ",
             )
             .expect("abort should execute");
-        assert!(runtime.take_pending_fetch_requests().is_empty());
+        assert_eq!(runtime.take_pending_fetch_requests(), []);
         drain(&mut runtime, &mut parsed.dom);
         let result = runtime
             .execute(

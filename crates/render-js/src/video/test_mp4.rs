@@ -533,7 +533,7 @@ impl VideoDecoder for ColorTestDecoder {
         self.next_color = self.next_color.wrapping_add(1).max(1);
         let pixel_count = (self.width * self.height) as usize;
         let mut bytes = vec![0_u8; pixel_count * 4];
-        for pixel in bytes.chunks_exact_mut(4) {
+        for pixel in bytes.as_chunks_mut::<4>().0 {
             pixel[0] = color;
             pixel[1] = color.wrapping_add(64);
             pixel[2] = color.wrapping_add(128);

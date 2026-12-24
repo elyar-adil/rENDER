@@ -276,7 +276,7 @@ mod tests {
     fn bare_specifiers_are_diagnosed_not_fetched() {
         let mut graph = ModuleGraph::new();
         graph.add("main", url("https://a.test/"), compile("import 'react';"));
-        assert!(graph.take_pending().is_empty());
+        assert_eq!(graph.take_pending(), []);
         let diagnostics = graph.take_diagnostics();
         assert_eq!(diagnostics.len(), 1);
         assert!(diagnostics[0].contains("react"));
@@ -350,6 +350,6 @@ mod tests {
                 "https://a.test/app/vendor/pkg/deep/x.js"
             ]
         );
-        assert!(graph.take_diagnostics().is_empty());
+        assert_eq!(graph.take_diagnostics().len(), 0);
     }
 }

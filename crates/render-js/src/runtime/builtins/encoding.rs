@@ -1016,10 +1016,10 @@ mod tests {
             held.pending == vec![0xe2, 0x82],
             "a partial sequence is kept"
         );
-        assert!(held.text.is_empty());
+        assert_eq!(held.text, "");
         assert!(!held.errored, "a partial sequence is not an error yet");
         let flushed = decode_utf8(&[0xe2, 0x82], false, false);
-        assert!(flushed.pending.is_empty());
+        assert_eq!(flushed.pending, []);
         assert_eq!(flushed.text, "\u{fffd}");
         assert!(flushed.errored);
         assert!(get_encoding("utf-16le").is_none());

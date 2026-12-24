@@ -1588,10 +1588,9 @@ mod tests {
         let document = DocumentFonts::new();
         assert!(document.is_empty());
         assert_eq!(document.rule_count(), 0);
-        assert!(
-            document
-                .plan_fetches(["Anything"], &BTreeSet::from(['A']))
-                .is_empty()
+        assert_eq!(
+            document.plan_fetches(["Anything"], &BTreeSet::from(['A'])),
+            []
         );
     }
 

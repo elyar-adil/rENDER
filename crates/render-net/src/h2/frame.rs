@@ -905,7 +905,7 @@ fn decode_frame(
                     ));
                 }
                 let mut settings = Vec::with_capacity(payload.len() / 6);
-                for chunk in payload.chunks_exact(6) {
+                for chunk in payload.as_chunks::<6>().0 {
                     let id = SettingId::from_u16(u16::from_be_bytes([chunk[0], chunk[1]]));
                     let value = read_u32(&chunk[2..6]);
                     validate_setting(id, value)?;

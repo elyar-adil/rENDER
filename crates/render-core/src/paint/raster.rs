@@ -5612,7 +5612,7 @@ mod tests {
             )],
         );
         let output = CpuRasterizer.rasterize(&list, Color::WHITE, &NoGlyphMasks);
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
         assert_eq!(output.surface.pixel(2, 5), Some(Color::rgb(0, 0, 255)));
         assert_eq!(output.surface.pixel(7, 5), Some(Color::rgb(0, 0, 255)));
         assert_eq!(output.surface.pixel(8, 5), Some(Color::WHITE));
@@ -5879,7 +5879,7 @@ mod tests {
 
         let output = CpuRasterizer.rasterize(&list, Color::WHITE, &provider);
 
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
         assert_eq!(provider.shared_calls.load(Ordering::Relaxed), 1);
         assert_eq!(provider.legacy_calls.load(Ordering::Relaxed), 0);
     }
@@ -5914,7 +5914,7 @@ mod tests {
         let output = CpuRasterizer.rasterize(&list, Color::WHITE, &NoGlyphMasks);
         assert_eq!(output.surface.pixel(0, 0), Some(Color::WHITE));
         assert_eq!(output.surface.pixel(1, 1), Some(Color::rgb(255, 127, 127)));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -5963,7 +5963,7 @@ mod tests {
         let right = output.surface.pixel(3, 0).expect("right gradient pixel");
         assert!(left.red > left.blue);
         assert!(right.blue > right.red);
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -6021,7 +6021,7 @@ mod tests {
         assert!(top_right.red > top_right.blue);
         assert!(bottom_right.blue > bottom_right.red);
         assert!(top_left.red > top_left.blue);
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -6072,7 +6072,7 @@ mod tests {
         assert_eq!(first, Color::rgb(191, 0, 64));
         assert_eq!(second, first);
         assert_eq!(third, Color::rgb(64, 0, 191));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -6126,7 +6126,7 @@ mod tests {
         assert_eq!(second, first);
         assert_eq!(third, first);
         assert_eq!(opposite, Color::rgb(64, 0, 191));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -6210,7 +6210,7 @@ mod tests {
         assert_eq!(output.surface.pixel(4, 3), Some(Color::rgb(30, 120, 220)));
         assert_ne!(output.surface.pixel(2, 2), Some(Color::rgb(30, 120, 220)));
         assert_ne!(output.surface.pixel(4, 7), Some(Color::WHITE));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     /// A clip made of a rectangle and one or more rounded rectangles keeps the
@@ -6303,7 +6303,7 @@ mod tests {
             Some(Color::WHITE),
             "the rectangle and rounded clips exclude this cell"
         );
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     fn black_box_shadow(
@@ -6359,7 +6359,7 @@ mod tests {
         assert_eq!(output.surface.pixel(15, 15), Some(Color::rgb(30, 120, 220)));
         assert_eq!(output.surface.pixel(45, 15), Some(Color::BLACK));
         assert_eq!(output.surface.pixel(35, 15), Some(Color::WHITE));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -6670,7 +6670,7 @@ mod tests {
                 "rounded border ring fades out at ({x:.2},{y:.2}): {pixel:?}"
             );
         }
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -6912,7 +6912,7 @@ mod tests {
         let expected = CpuRasterizer.rasterize(&direct, Color::WHITE, &NoGlyphMasks);
 
         assert_eq!(shifted.surface, expected.surface);
-        assert!(shifted.diagnostics.is_empty());
+        assert_eq!(shifted.diagnostics, []);
     }
 
     #[test]
@@ -6953,7 +6953,7 @@ mod tests {
         let direct_output = CpuRasterizer.rasterize(&direct, Color::WHITE, &NoGlyphMasks);
 
         assert_eq!(grouped_output.surface, direct_output.surface);
-        assert!(grouped_output.diagnostics.is_empty());
+        assert_eq!(grouped_output.diagnostics, []);
     }
 
     #[test]
@@ -6996,7 +6996,7 @@ mod tests {
             output.surface.pixel(19, 19),
             Some(Color::rgb(255, 191, 191))
         );
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -7038,7 +7038,7 @@ mod tests {
         assert_eq!(output.surface.pixel(8, 5), Some(Color::WHITE));
         assert_eq!(output.surface.pixel(11, 5), Some(Color::WHITE));
         assert_eq!(output.surface.pixel(9, 1), Some(Color::WHITE));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -7073,7 +7073,7 @@ mod tests {
         assert_eq!(output.surface.pixel(0, 0), Some(Color::rgb(255, 128, 128)));
         // Outside the magnified rectangle the background is untouched.
         assert_eq!(output.surface.pixel(21, 21), Some(Color::WHITE));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -7115,7 +7115,7 @@ mod tests {
         assert_eq!(output.surface.pixel(1, 80), Some(Color::rgb(255, 0, 0)));
         assert_eq!(output.surface.pixel(1, 89), Some(Color::rgb(255, 0, 0)));
         assert_eq!(output.surface.pixel(1, 40), Some(Color::WHITE));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -7161,7 +7161,7 @@ mod tests {
         assert_eq!(output.surface.pixel(8, 4), Some(Color::rgb(255, 0, 0)));
         assert_eq!(output.surface.pixel(4, 2), Some(Color::WHITE));
         assert_eq!(output.surface.pixel(10, 3), Some(Color::WHITE));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -7192,7 +7192,7 @@ mod tests {
         let output = CpuRasterizer.rasterize(&collapsed, Color::WHITE, &NoGlyphMasks);
 
         assert_eq!(output.surface, Surface::new(6, 6, Color::WHITE));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]
@@ -7236,7 +7236,7 @@ mod tests {
         assert_eq!(output.surface.pixel(7, 7), Some(Color::rgb(255, 0, 0)));
         // Red source pixels warp here too, but the clip cuts them off.
         assert_eq!(output.surface.pixel(9, 9), Some(Color::WHITE));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]

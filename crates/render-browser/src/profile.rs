@@ -634,7 +634,7 @@ mod tests {
             "https://example.test/login",
             "session=abc; Path=/; Max-Age=86400; Secure",
         ));
-        assert!(issues.is_empty());
+        assert_eq!(issues, []);
         first.flush_if_dirty();
         drop(first);
 
@@ -727,7 +727,7 @@ mod tests {
         assert_eq!(store.area(ORIGIN), entries(&[("keep", "k")]));
 
         store.apply_changes(ORIGIN, &entries(&[("keep", "k")]), &[]);
-        assert!(store.area(ORIGIN).is_empty());
+        assert_eq!(store.area(ORIGIN), []);
         assert!(store.origins.is_empty(), "an empty area is not kept");
     }
 
@@ -781,7 +781,7 @@ mod tests {
             .expect("foreign file");
 
         let store = ProfileStorage::open(Some(directory.clone()));
-        assert!(store.area(ORIGIN).is_empty());
+        assert_eq!(store.area(ORIGIN), []);
         let _ = std::fs::remove_dir_all(&directory);
     }
 }

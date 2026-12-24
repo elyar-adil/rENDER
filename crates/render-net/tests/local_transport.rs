@@ -181,7 +181,7 @@ fn cookie_jar_absorbs_set_cookie_and_decorates_the_next_request() {
         .fetch(&FetchRequest::get(login_url), &CancelToken::default())
         .expect("login response");
     let mut jar = CookieJar::default();
-    assert!(jar.absorb_response(&login).is_empty());
+    assert_eq!(jar.absorb_response(&login), []);
     let profile_request = jar.decorate_request(FetchRequest::get(profile_url));
     client
         .fetch(&profile_request, &CancelToken::default())
@@ -300,7 +300,7 @@ fn follows_redirects_and_reports_final_url() {
     assert_eq!(result.body, b"done");
 
     let mut jar = CookieJar::default();
-    assert!(jar.absorb_response(&result).is_empty());
+    assert_eq!(jar.absorb_response(&result), []);
     assert_eq!(jar.cookie_header(&final_url), Some("redirect=1".to_owned()));
 }
 

@@ -468,7 +468,7 @@ mod tests {
         let disabled = ProxyUiState::saved(None);
         assert_eq!(disabled.status_state(), "success");
         assert!(disabled.status_text().contains("直接连接"));
-        assert!(disabled.input.is_empty());
+        assert_eq!(disabled.input, "");
         assert!(disabled.direct);
         assert!(ProxyUiState::direct().status_text().contains("直接连接"));
     }

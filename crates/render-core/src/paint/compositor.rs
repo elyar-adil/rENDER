@@ -1963,7 +1963,7 @@ mod tests {
                 );
             }
         }
-        assert!(composited.diagnostics.is_empty());
+        assert_eq!(composited.diagnostics, []);
     }
 
     #[test]
@@ -2011,7 +2011,7 @@ mod tests {
         // The child moves right by 10 and is half transparent over white.
         assert_eq!(output.surface.pixel(15, 5), Some(Color::rgb(128, 128, 128)));
         assert_eq!(output.surface.pixel(5, 5), Some(Color::WHITE));
-        assert!(output.diagnostics.is_empty());
+        assert_eq!(output.diagnostics, []);
     }
 
     #[test]

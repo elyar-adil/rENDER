@@ -3650,7 +3650,7 @@ fn paint_stroke(
 fn transform_scale(transform: Affine) -> f32 {
     let horizontal = transform.a.hypot(transform.b);
     let vertical = transform.c.hypot(transform.d);
-    ((horizontal + vertical) * 0.5).max(f32::EPSILON)
+    horizontal.midpoint(vertical).max(f32::EPSILON)
 }
 
 /// A gradient resolved against one shape: the maps from device pixels back to
@@ -4841,8 +4841,8 @@ fn arc_points(
     }
     let cxp = coefficient * rx * y1p / ry;
     let cyp = -coefficient * ry * x1p / rx;
-    let cx = cos_phi.mul_add(cxp, -sin_phi * cyp) + (x1 + x2) * 0.5;
-    let cy = sin_phi.mul_add(cxp, cos_phi * cyp) + (y1 + y2) * 0.5;
+    let cx = cos_phi.mul_add(cxp, -sin_phi * cyp) + x1.midpoint(x2);
+    let cy = sin_phi.mul_add(cxp, cos_phi * cyp) + y1.midpoint(y2);
     let vector_angle =
         |ux: f32, uy: f32, vx: f32, vy: f32| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
     let start_vector = ((x1p - cxp) / rx, (y1p - cyp) / ry);
@@ -5685,7 +5685,7 @@ mod tests {
         let (image, diagnostics) =
             decode_svg_with_diagnostics(svg.as_bytes(), ImageLimits::default()).expect("decodes");
         assert_eq!(image.pixel(5, 5), Some(Color::TRANSPARENT));
-        assert!(!diagnostics.is_empty());
+        assert_ne!(diagnostics, []);
         assert!(
             diagnostics
                 .iter()

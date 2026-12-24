@@ -925,10 +925,27 @@ fn cascade_element_with_origins_impl(
         } else {
             None
         };
+        // CSS Shadow Parts 1 §2.2: an author sheet in an outer tree reaches
+        // an element in a nested shadow tree only when `part` and every host's
+        // `exportparts` chain expose a name to that sheet.
+        let part_style_tree = if source.origin == CascadeOrigin::Author
+            && context.pseudo_element.is_none()
+            && context.part_style_tree.is_none()
+            && sheet_tree != element_tree
+            && element_host_root != Some(sheet_tree)
+            && slot.is_none()
+            && dom.has_shadow_roots()
+        {
+            (!super::selector::visible_exported_part_names(dom, element, sheet_tree).is_empty())
+                .then_some(sheet_tree)
+        } else {
+            None
+        };
         if source.origin == CascadeOrigin::Author
             && sheet_tree != element_tree
             && element_host_root != Some(sheet_tree)
             && slot.is_none()
+            && part_style_tree.is_none()
         {
             continue;
         }
@@ -936,6 +953,13 @@ fn cascade_element_with_origins_impl(
         // tree element matched against document sheets does not pay for a
         // clone.
         let owned_context = match source.origin {
+            CascadeOrigin::Author if part_style_tree.is_some() => Some(MatchContext {
+                tree_root: part_style_tree,
+                shadow_host: None,
+                slotted_element: None,
+                part_style_tree,
+                ..context.clone()
+            }),
             CascadeOrigin::Author if sheet_tree == element_tree => {
                 element_tree_is_shadow.then(|| MatchContext {
                     tree_root: Some(element_tree),
@@ -5458,5 +5482,71 @@ mod tests {
         assert_eq!(expansion["animation-iteration-count"], "1, infinite");
         assert_eq!(expansion["animation-direction"], "normal, alternate");
         assert_eq!(expansion["animation-fill-mode"], "both, none");
+    }
+
+    /// CSS Shadow Parts 1 §2.2: an outer-tree author sheet reaches into a
+    /// shadow tree only through `::part()` and `exportparts`, with pseudo-class
+    /// specificity for `::part()` itself.
+    #[test]
+    fn part_selectors_apply_outer_stylesheet_declarations_to_exported_elements() {
+        use render_dom::{ShadowRootMode, SlotAssignmentMode};
+
+        let output = parse_document("<!doctype html><div id=h></div>");
+        let mut dom = output.dom;
+        let host = select_all(
+            &dom,
+            dom.document(),
+            &parse_selector_list("#h").unwrap(),
+            &MatchContext::default(),
+        )[0];
+        let root = dom
+            .attach_shadow(host, ShadowRootMode::Open, false, SlotAssignmentMode::Named)
+            .unwrap();
+        let button = dom.create_element("button");
+        dom.set_attribute(button, "part", "action").unwrap();
+        dom.append_child(root, button).unwrap();
+        let secret = dom.create_element("span");
+        dom.set_attribute(secret, "part", "secret").unwrap();
+        dom.append_child(root, secret).unwrap();
+
+        let sheet = parse_stylesheet(
+            "::part(action) { color: green } \
+             button::part(action) { color: blue } \
+             ::part(secret) { color: red }",
+        );
+        let sources = [CascadeInput {
+            sheet: &sheet,
+            origin: CascadeOrigin::Author,
+        }];
+        let index = CascadeRuleIndex::new(&sources);
+        let lookup = CascadeLookup {
+            rule_index: Some(&index),
+            style_queries: &NoStyleQueries,
+            include_starting_style: false,
+        };
+        let color = |dom: &render_dom::Dom, node| {
+            cascade_element_with_origins_indexed(
+                dom,
+                node,
+                &sources,
+                &MatchContext::default(),
+                &[],
+                &[],
+                &lookup,
+            )
+            .get("color")
+            .map(|value| value.value.clone())
+        };
+        dom.set_attribute(host, "exportparts", "action").unwrap();
+        assert_eq!(color(&dom, button), Some("blue".to_owned()));
+        assert_eq!(
+            color(&dom, secret),
+            None,
+            "an unexported part is not styleable"
+        );
+
+        dom.set_attribute(host, "exportparts", "action secret")
+            .unwrap();
+        assert_eq!(color(&dom, secret), Some("red".to_owned()));
     }
 }

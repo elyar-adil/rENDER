@@ -1967,11 +1967,11 @@ pub fn address_index_at_x(
         return 0;
     }
     let mut previous_offset = 0;
-    let mut previous_width = 0.0;
+    let mut previous_width: f32 = 0.0;
     for (offset, character) in editor.text().char_indices() {
         let next_offset = offset + character.len_utf8();
         let next_width = text.measure(&editor.text()[..next_offset], geometry.size);
-        if local_x < (previous_width + next_width) * 0.5 {
+        if local_x < previous_width.midpoint(next_width) {
             return previous_offset;
         }
         previous_offset = next_offset;

@@ -325,7 +325,7 @@ fn frame_damage_switches_to_full_for_large_updates() {
         100,
     );
     assert!(damage.full);
-    assert!(damage.rects.is_empty());
+    assert_eq!(damage.rects, []);
 }
 
 #[test]
@@ -337,7 +337,7 @@ fn network_start_source_preserves_the_requested_url() {
         source.target,
         render_browser::navigation::NavigationTarget::Url(url)
     );
-    assert!(source.html.is_empty());
+    assert_eq!(source.html, "");
 }
 
 #[test]
@@ -994,7 +994,7 @@ fn a_document_without_a_persistent_origin_keeps_its_storage_to_itself() {
         .runtime_mut()
         .seed_local_storage(&[("k".to_owned(), "v".to_owned())]);
     page.sync_local_storage(&mut store);
-    assert!(store.area("file://").is_empty());
+    assert_eq!(store.area("file://"), []);
 }
 
 #[test]
@@ -1378,7 +1378,7 @@ fn first_paint_waits_for_blocking_stylesheets() {
         page.committed_render.is_none(),
         "the pre-stylesheet frame must not be installed"
     );
-    assert!(page.frame.is_empty());
+    assert_eq!(page.frame.len(), 0);
     assert!(
         page.pending_style_sheets.is_some(),
         "the blocking sheet is started while the page waits"
@@ -3695,7 +3695,7 @@ fn ime_preedit_previews_and_commit_lands_in_the_input_value() {
     assert_eq!(committed_value(&app, tab, kw), "a搜索单词");
     let content = app.content_editor.as_ref().expect("editor stays focused");
     assert_eq!(content.editor.text(), "a搜索单词");
-    assert!(content.editor.preedit().is_empty());
+    assert_eq!(content.editor.preedit(), "");
     let page = app.pages.get(&tab).expect("page stays open");
     assert!(
         page.expected_render.is_some(),

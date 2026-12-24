@@ -1660,7 +1660,7 @@ mod tests {
             .dom
             .remove_attribute(node, "src")
             .expect("src is removable");
-        assert!(harness.advance_ms(1_200).is_empty());
+        assert_eq!(harness.advance_ms(1_200), []);
     }
 
     #[test]

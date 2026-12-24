@@ -139,7 +139,7 @@ host 能力仍被分类为 unsupported 时，不得宣称 test262 100%。
   `repeat` 已有：`crates/render-layout/src/grid.rs`、`solver/grid.rs`；命名线/`grid-area` 密度 ❓ 未核实）；
 - **Shadow DOM、Custom Elements、slotting**（shadow trees、`attachShadow`、自主 `customElements`、
   named/manual slots、shadow-tree stylesheets、`:host`/`:host-context()`/`::slotted()` 与
-  `slotchange` 已实现；仍缺 customized built-ins、declarative shadow roots、`::part()` 与
+  `slotchange`、`::part()`/`exportparts` 已实现；仍缺 customized built-ins、declarative shadow roots 与
   `::slotted()::before/after`。`ResizeObserver` 仍缺，`crates/render-js/examples/qq_bundle_probe.rs` 自行 polyfill）；
 - CSSOM（🟡 内联 `element.style` 已实现，`runtime/builtins/style.rs`；
   `document.styleSheets`/`insertRule`/`cssRules` 🔴）、`ResizeObserver` 🔴、

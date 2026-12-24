@@ -973,7 +973,7 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, String> {
         return Err("base64 payload length is not a multiple of four".to_owned());
     }
     let mut decoded = Vec::with_capacity(compact.len() / 4 * 3);
-    for chunk in compact.chunks_exact(4) {
+    for chunk in compact.as_chunks::<4>().0 {
         let first = value(chunk[0]).ok_or_else(|| "invalid base64".to_owned())?;
         let second = value(chunk[1]).ok_or_else(|| "invalid base64".to_owned())?;
         decoded.push((first << 2) | (second >> 4));

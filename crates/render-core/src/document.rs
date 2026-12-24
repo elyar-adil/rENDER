@@ -3293,7 +3293,7 @@ mod tests {
                     if color.red == 0x24 && color.green == 0x68 && color.blue == 0xac
             )
         }));
-        assert!(render.diagnostics.document.is_empty());
+        assert_eq!(render.diagnostics.document, []);
     }
 
     /// CSS Cascade 6 §3.5.4: an `@scope` with no `<scope-start>` is rooted at
@@ -4423,11 +4423,11 @@ mod tests {
         );
         let base = Url::parse("https://example.test/index.html").expect("base URL");
         let initial_revision = document.dom().revision();
-        assert!(
+        assert_eq!(
             document
                 .discover_author_style_slots(&base, DocumentLimits::default())
-                .slots
-                .is_empty()
+                .slots,
+            []
         );
 
         let head = target_id(document.dom(), "#head");
@@ -5040,7 +5040,7 @@ mod tests {
         assert_eq!(second.revision, document.dom().revision());
         assert!(!diff.full_repaint);
         assert!(!diff.changed.is_empty() || !diff.inserted.is_empty());
-        assert!(!diff.dirty_rects.is_empty());
+        assert_ne!(diff.dirty_rects, []);
     }
 
     #[test]
@@ -5145,7 +5145,7 @@ mod tests {
         );
         assert_eq!(painted, vec![laid_out]);
         assert_eq!(centre_pixel(&output, icon), Some(Color::rgb(255, 0, 0)));
-        assert!(output.diagnostics.inline_svg.is_empty());
+        assert_eq!(output.diagnostics.inline_svg, []);
     }
 
     /// An `svg` appended after the document was parsed is discovered and
@@ -5200,7 +5200,7 @@ mod tests {
         });
         assert!(painted, "the appended svg was not painted as an image");
         assert_eq!(centre_pixel(&output, svg), Some(Color::rgb(0, 255, 0)));
-        assert!(output.diagnostics.inline_svg.is_empty());
+        assert_eq!(output.diagnostics.inline_svg, []);
     }
 
     /// CSS `filter: brightness()` applies to the element's offscreen layer.
@@ -5695,7 +5695,7 @@ mod tests {
                 .map(render_css::computed::ComputedValue::css_text),
             Some("1")
         );
-        assert!(output.transition_events.is_empty());
+        assert_eq!(output.transition_events, []);
         assert!(!transitions.has_active());
     }
 
@@ -5756,7 +5756,7 @@ mod tests {
         let mut transitions = TransitionState::default();
 
         let hidden = render_with_transitions(&document, &mut transitions, 0.0);
-        assert!(hidden.transition_events.is_empty());
+        assert_eq!(hidden.transition_events, []);
         assert!(!transitions.has_active());
         assert_eq!(
             hidden.styles[&node]
@@ -5803,7 +5803,7 @@ mod tests {
         );
         let mut transitions = TransitionState::default();
         let initial = render_with_transitions(&document, &mut transitions, 0.0);
-        assert!(initial.transition_events.is_empty());
+        assert_eq!(initial.transition_events, []);
 
         let node = {
             let dom = document.dom_mut();
@@ -5845,7 +5845,7 @@ mod tests {
                 .map(render_css::computed::ComputedValue::css_text),
             Some("1")
         );
-        assert!(output.transition_events.is_empty());
+        assert_eq!(output.transition_events, []);
         assert!(!transitions.has_active());
     }
 

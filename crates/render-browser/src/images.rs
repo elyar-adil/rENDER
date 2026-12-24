@@ -665,7 +665,7 @@ mod tests {
             "diagnostics: {:?}",
             application.diagnostics
         );
-        assert!(application.diagnostics.is_empty());
+        assert_eq!(application.diagnostics, []);
         assert_eq!(images.len(), 2);
         assert!(application.loaded.iter().all(|loaded| {
             loaded.width == 1 && loaded.height == 1 && images.get(loaded.resource_id).is_some()
@@ -817,7 +817,7 @@ mod tests {
         );
 
         assert_eq!(application.loaded.len(), 1, "{application:?}");
-        assert!(application.diagnostics.is_empty());
+        assert_eq!(application.diagnostics, []);
         assert_eq!(images.len(), 1);
     }
 

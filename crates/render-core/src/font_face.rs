@@ -1961,7 +1961,7 @@ mod tests {
         // to name the format, because "this engine cannot decode embedded-opentype"
         // is a fact the author cannot see from the sheet.
         let parsed = parse_src("url(a.eot) format('embedded-opentype')");
-        assert!(parsed.sources.is_empty());
+        assert_eq!(parsed.sources, []);
         let problem = parsed.problem.expect("no supported entry is a parse error");
         assert_eq!(
             problem,
@@ -2047,8 +2047,8 @@ mod tests {
         // §4.3.3.1's own counter-example, `local(inherit)`, is a parse error
         // because CSS-wide keywords are not allowed inside `local()`; an empty
         // name is the same shape of fault.
-        assert!(parse_src("local()").sources.is_empty());
-        assert!(parse_src("local(\"\")").sources.is_empty());
+        assert_eq!(parse_src("local()").sources, []);
+        assert_eq!(parse_src("local(\"\")").sources, []);
     }
 
     #[test]
@@ -2080,7 +2080,7 @@ mod tests {
         }
         // Quoting does not make it a name either, because §4.3.3.1 restricts the
         // keyword rather than the spelling.
-        assert!(parse_src("local(\"serif\")").sources.is_empty());
+        assert_eq!(parse_src("local(\"serif\")").sources, []);
         // And the rest of the list is still honoured: a `local()` with one bad item
         // is a malformed item, so the `src` list walks on to the URL beside it.
         let parsed = parse_src("local(sans-serif, Arial), url(a.ttf) format(truetype)");
@@ -2129,7 +2129,7 @@ mod tests {
         // malformed declaration. The second is worth a diagnostic; the first is
         // already reported by the format.
         let parsed = parse_src("url( /* nothing */ )");
-        assert!(parsed.sources.is_empty());
+        assert_eq!(parsed.sources, []);
         assert!(
             matches!(parsed.problem, Some(SrcProblem::Malformed(_))),
             "{:?}",
