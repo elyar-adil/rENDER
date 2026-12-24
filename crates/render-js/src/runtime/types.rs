@@ -422,8 +422,10 @@ pub(super) struct UserFunction {
     /// `None` when the body has a declaration error: the call path re-scans it
     /// so the error is still reported as a `SyntaxError` at call time.
     pub(super) activation: Option<ActivationPlan>,
-    /// Lazily compiled safe scalar bytecode; None in the cell means AST-only.
-    pub(super) numeric_vm: std::cell::OnceCell<Option<super::numeric_vm::Program>>,
+    /// Lazily compiled safe scalar bytecode. Keep only a pointer-sized cache
+    /// in every function record: a fallback function stores None and never
+    /// allocates a Program. The immutable compiled scalar frame has no GC roots.
+    pub(super) numeric_vm: std::cell::OnceCell<Option<Box<super::numeric_vm::Program>>>,
 }
 
 /// Precomputed hoisting information for one function body (ECMA-262 10.2.11).

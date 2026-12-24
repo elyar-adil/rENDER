@@ -23,6 +23,7 @@ from pathlib import Path
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from html.parser import HTMLParser
@@ -271,33 +272,81 @@ def child_cpu_ms():
     return (usage.ru_utime + usage.ru_stime) * 1000
 
 
-def measure(binary, fixture, output, mode, dpr, workload, diagnostics=True):
+def measured_child(command, env, timeout):
+    """On Linux obtain *this* child's CPU and peak RSS, not a cumulative max.
+
+    File-backed stdout/stderr avoid pipe deadlocks while waiting for wait4;
+    sampling stays independent of the browser's own script timers. On other
+    platforms preserve existing CPU/wall behavior with RSS reported as absent.
+    """
+    if sys.platform != "linux" or not hasattr(os, "wait4"):
+        cpu_before = child_cpu_ms()
+        started = time.perf_counter()
+        result = subprocess.run(command, env=env, capture_output=True, text=True,
+                                check=True, timeout=timeout)
+        elapsed = (time.perf_counter() - started) * 1000
+        cpu_after = child_cpu_ms()
+        return result, elapsed, None if cpu_before is None else cpu_after - cpu_before, None
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        started = time.perf_counter()
+        with subprocess.Popen(command, env=env, stdout=stdout, stderr=stderr) as child:
+            try:
+                while True:
+                    pid, status, usage = os.wait4(child.pid, os.WNOHANG)
+                    if pid:
+                        child.returncode = os.waitstatus_to_exitcode(status)
+                        break
+                    if time.perf_counter() - started > timeout:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    time.sleep(0.001)
+            except BaseException:
+                # Popen owns the still-live child on any exceptional path;
+                # its context manager alone would otherwise block on wait.
+                child.kill()
+                child.wait()
+                raise
+        elapsed = (time.perf_counter() - started) * 1000
+        stdout.seek(0)
+        stderr.seek(0)
+        result = subprocess.CompletedProcess(command, child.returncode,
+                                             stdout.read().decode(), stderr.read().decode())
+        result.check_returncode()
+        return result, elapsed, (usage.ru_utime + usage.ru_stime) * 1000, usage.ru_maxrss
+
+
+def measure(binary, fixture, output, mode, dpr, workload, diagnostics=True, require_number=False, require_fusion=False):
     screenshot, dom = output.with_suffix(".png"), output.with_suffix(".html")
     env = dict(os.environ)
-    env.pop("RENDER_JS_NO_BYTECODE", None)
-    env.pop("RENDER_JS_BYTECODE_STATS", None)
+    for knob in tuple(env):
+        if knob.startswith("RENDER_JS_") or knob.startswith("RENDER_TRACE_NATIVE"):
+            env.pop(knob, None)
     if diagnostics:
         env["RENDER_JS_BYTECODE_STATS"] = "1"
     if mode == "ast":
         env["RENDER_JS_NO_BYTECODE"] = "1"
-    cpu_before = child_cpu_ms()
-    started = time.perf_counter()
-    result = subprocess.run(
+    result, elapsed, cpu_elapsed, peak_rss = measured_child(
         [str(binary), "--proxy", "direct", "--url", str(fixture),
          "--out", str(screenshot), "--dump-dom", str(dom), "--width", "1180",
          "--height", "780", "--dpr", str(dpr), "--wait-ms", "15000", "--print-health"],
-        env=env, capture_output=True, text=True, check=True, timeout=60,
+        env, timeout=60,
     )
-    elapsed = (time.perf_counter() - started) * 1000
-    cpu_after = child_cpu_ms()
-    cpu_elapsed = None if cpu_before is None else cpu_after - cpu_before
     health = json.loads(result.stdout)
     if health["timed_out"] or health["ready_state"] != "complete" or health["scripts_failed"] or health["scripts_threw"]:
         raise RuntimeError(f"Unsuccessful page: {health}")
     tracked = [f"{kind}{i}" for kind in ("label", "status") for i in range(ROWS)] if workload.endswith("dashboard") else []
     parsed = Output(tracked)
-    parsed.feed(dom.read_text(encoding="utf-8"))
+    dom_html = dom.read_text(encoding="utf-8")
+    parsed.feed(dom_html)
     report = json.loads(parsed.data["metrics"])
+    # The hidden metrics element contains measured durations as well as its
+    # independently verified checksums. Exclude only that one element's text
+    # when comparing the entire serialized DOM, not the rendered row/status
+    # labels, structure, attributes, or script source.
+    stable_dom, matches = re.subn(r'(<pre\b[^>]*\bid=(["\'])metrics\2[^>]*>).*?(</pre>)',
+                                  r'\1<metrics-excluded>\3', dom_html,
+                                  flags=re.IGNORECASE | re.DOTALL)
+    if matches != 1:
+        raise RuntimeError(f"Expected exactly one hidden metrics element, got {matches}")
     if workload.endswith("dashboard"):
         if parsed.data["state"] != f"READY: {BATCHES} updates · {ROWS} live rows":
             raise RuntimeError("Dashboard event handlers never completed")
@@ -331,9 +380,19 @@ def measure(binary, fixture, output, mode, dpr, workload, diagnostics=True):
     guarded = sum(int(match) for line in stats for match in re.findall(r"\bguarded_fields_executed: (\d+)", line))
     if diagnostics and workload.startswith("property-") and mode != "baseline" and (guarded > 0) != (mode == "vm"):
         raise RuntimeError(f"Expected actual guarded-field {mode} execution counters, got: {stats}")
+    number_calls = sum(int(match) for line in stats for match in re.findall(r"\bnumber_executed: (\d+)", line))
+    if diagnostics and require_number and mode != "baseline" and (number_calls > 0) != (mode == "vm"):
+        raise RuntimeError(f"Expected actual typed Number loop {mode} counters, got: {stats}")
+    fused_calls = sum(int(match) for line in stats for match in re.findall(r"\bfused_calls_executed: (\d+)", line))
+    if diagnostics and require_fusion and mode != "baseline" and (fused_calls > 0) != (mode == "vm"):
+        raise RuntimeError(f"Expected actual fused compact {mode} counters, got: {stats}")
     return {
         "mode": mode, "dpr": dpr, "workload": workload, "diagnostics": diagnostics, "fresh_process_ms": elapsed, "child_cpu_ms": cpu_elapsed, "workloads": report,
+        "peak_rss_kib": peak_rss,
         "png_sha256": hashlib.sha256(png).hexdigest(),
+        "stable_dom_sha256": hashlib.sha256(stable_dom.encode()).hexdigest(),
+        "stable_health_sha256": hashlib.sha256(json.dumps({k: v for k, v in health.items()
+            if k not in ("url", "final_url", "elapsed_ms")}, sort_keys=True).encode()).hexdigest(),
         "stats": stats,
     }
 
@@ -348,6 +407,10 @@ def main():
     parser.add_argument("--dpr", type=int, choices=(1, 2), nargs="+", default=[1, 2])
     parser.add_argument("--diagnostics-off", action="store_true",
                         help="production timing only, after a diagnostic tier/checksum smoke; disables counter assertion")
+    parser.add_argument("--require-number-tier", action="store_true",
+                        help="assert actual typed Number loop execution in diagnostic JS workload")
+    parser.add_argument("--require-fusion-tier", action="store_true",
+                        help="assert actual fused compact execution in diagnostic eligible workload")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -367,6 +430,8 @@ def main():
                          properties=args.workload.startswith("property-"))
         for dpr in args.dpr:
             hashes = set()
+            health_hashes = set()
+            dom_hashes = set()
             for rep in range(args.runs):
                 names = list(modes)
                 # Each complete cycle places every arm exactly once in each
@@ -378,19 +443,27 @@ def main():
                 names = names[offset:] + names[:offset]
                 for mode in names:
                     row = measure(modes[mode], fixture, root / f"{dpr}-{rep}-{mode}", mode, dpr, args.workload,
-                                  diagnostics=not args.diagnostics_off)
+                                  diagnostics=not args.diagnostics_off, require_number=args.require_number_tier, require_fusion=args.require_fusion_tier)
                     row["repeat"] = rep
                     hashes.add(row["png_sha256"])
+                    health_hashes.add(row["stable_health_sha256"])
+                    dom_hashes.add(row["stable_dom_sha256"])
                     rows.append(row)
                     print(json.dumps(row), flush=True)
             if len(hashes) != 1:
                 raise RuntimeError(f"DPR {dpr}: page pixels changed across modes")
+            if len(health_hashes) != 1:
+                raise RuntimeError(f"DPR {dpr}: stable page health/geometry changed across modes")
+            if len(dom_hashes) != 1:
+                raise RuntimeError(f"DPR {dpr}: serialized DOM changed across modes")
     for dpr in args.dpr:
         for mode in modes:
             series = [row for row in rows if row["dpr"] == dpr and row["mode"] == mode]
             cpu = [row["child_cpu_ms"] for row in series if row["child_cpu_ms"] is not None]
             cpu_label = f", child CPU {statistics.median(cpu):.2f} ms" if cpu else ""
-            print(f"DPR={dpr} {mode}: fresh process {statistics.median(row['fresh_process_ms'] for row in series):.2f} ms{cpu_label}")
+            rss = [row["peak_rss_kib"] for row in series if row["peak_rss_kib"] is not None]
+            rss_label = f", peak RSS {statistics.median(rss):.0f} KiB" if rss else ""
+            print(f"DPR={dpr} {mode}: fresh process {statistics.median(row['fresh_process_ms'] for row in series):.2f} ms{cpu_label}{rss_label}")
             if args.workload.endswith("dashboard"):
                 handlers = [row["workloads"]["durations"] for row in series]
                 print(f"  scripted handler: first {statistics.median(item[0] for item in handlers):.3f} ms, "

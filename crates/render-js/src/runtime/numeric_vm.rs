@@ -9,8 +9,13 @@
 //! Unsupported syntax or argument types stay on the AST evaluator. No operation
 //! in this tier invokes host code, allocates a JS object, or reads an outer
 //! environment; the registers and operand stack therefore contain no GC roots.
-//! Exact interpreter step accounting bounds the VM; budget exhaustion returns
+//! Pure basic blocks charge exact interpreter steps once, with compressed
+//! statement-offset checkpoints; tracing uses the precise AST evaluator.
+//! Budget exhaustion returns
 //! the same source-positioned resource error without replaying the loop.
+mod number;
+
+use self::number::NumberProof;
 use super::JsRuntime;
 use super::convert::uint32_of_number;
 use super::eval::statement_offset;
@@ -25,6 +30,19 @@ use std::collections::BTreeMap;
 const MAX_CODE: usize = 4096;
 const MAX_LOCALS: usize = 256;
 const MAX_DEPTH: usize = 64;
+
+// Disable-only process-wide diagnostics for attributable tier measurements.
+// Defaults are the full safe compiler; no flag enables an unsupported path.
+// Read once at first compilation, not in the hot instruction dispatch.
+fn fusion_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RENDER_JS_NO_FUSION").is_none())
+}
+
+fn number_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RENDER_JS_NO_NUMBER").is_none())
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Scalar {
@@ -162,12 +180,252 @@ enum Op {
     Return,
 }
 
+/// Compact executable instructions: constants and control targets use bounded
+/// indices. Unlike the compiler's raw `Op` stream, there are no per-node `Step`
+/// dispatches or embedded `usize` offsets in the hot instruction array.
+#[derive(Clone, Copy, Debug)]
+enum Instruction {
+    Constant(u16),
+    Load(u16),
+    Store(u16),
+    StorePop(u16),
+    Pop,
+    Dup,
+    Unary(UnaryOp),
+    Binary(BinaryOp),
+    BinaryConst(u16, BinaryOp),
+    BinaryLocal(u16, BinaryOp),
+    LocalConst(u16, u16, BinaryOp),
+    ConstLocal(u16, u16, BinaryOp),
+    LocalLocal(u16, u16, BinaryOp),
+    Update(u16, BinaryOp, bool),
+    Jump(u16),
+    JumpFalse(u16),
+    JumpTrue(u16),
+    JumpNotNullish(u16),
+    Return,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StepMarker {
+    /// Zero-based charge index; offset changes before that charge, including
+    /// when it is the failing charge.
+    step: u16,
+    offset: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Block {
+    begin: u16,
+    end: u16,
+    charges: u16,
+    first_marker: u16,
+    end_marker: u16,
+}
+
+#[derive(Clone, Debug)]
+struct CompactCode {
+    instructions: Box<[Instruction]>,
+    blocks: Box<[Block]>,
+    constants: Box<[Scalar]>,
+    markers: Box<[StepMarker]>,
+    fused_operations: u16,
+}
+
+impl CompactCode {
+    /// Split at every jump target and every control transfer. The emitted
+    /// instruction allowlist is intentionally exhaustive: every operation is
+    /// total scalar arithmetic, a private local/stack operation, or control
+    /// flow. There are no dynamic errors, JS allocations, callbacks, object
+    /// effects or externally observable intermediate states inside a block.
+    /// Any future fallible/effectful opcode must use precise execution or AST,
+    /// not be admitted to this block charging scheme by default.
+    fn compile(ops: &[Op], fuse: bool) -> Option<Self> {
+        let mut starts = vec![false; ops.len()];
+        *starts.first_mut()? = true;
+        for (index, op) in ops.iter().copied().enumerate() {
+            let target = match op {
+                Op::Jump(target)
+                | Op::JumpFalse(target)
+                | Op::JumpTrue(target)
+                | Op::JumpNotNullish(target) => Some(target),
+                _ => None,
+            };
+            if let Some(target) = target {
+                *starts.get_mut(target)? = true;
+            }
+            if (target.is_some() || matches!(op, Op::Return))
+                && let Some(next) = starts.get_mut(index + 1)
+            {
+                *next = true;
+            }
+        }
+        let starts: Vec<usize> = starts
+            .iter()
+            .enumerate()
+            .filter_map(|(index, start)| start.then_some(index))
+            .collect();
+        let mut targets = vec![None; ops.len()];
+        for (block, start) in starts.iter().copied().enumerate() {
+            targets[start] = Some(u16::try_from(block).ok()?);
+        }
+        let target = |index| targets.get(index).copied().flatten();
+        let mut instructions = Vec::new();
+        let mut blocks = Vec::with_capacity(starts.len());
+        let mut constants = Vec::new();
+        let mut markers = Vec::new();
+        let mut nonstep_count = 0u16;
+        for (index, start) in starts.iter().copied().enumerate() {
+            let end = starts.get(index + 1).copied().unwrap_or(ops.len());
+            let begin = u16::try_from(instructions.len()).ok()?;
+            let first_marker = u16::try_from(markers.len()).ok()?;
+            let mut charges = 0u16;
+            for op in ops.get(start..end)?.iter().copied() {
+                let instruction = match op {
+                    Op::Step(offset) => {
+                        if let Some(offset) = offset {
+                            markers.push(StepMarker {
+                                step: charges,
+                                offset,
+                            });
+                        }
+                        charges = charges.checked_add(1)?;
+                        continue;
+                    }
+                    Op::Constant(value) => {
+                        let slot = u16::try_from(constants.len()).ok()?;
+                        constants.push(value);
+                        Instruction::Constant(slot)
+                    }
+                    Op::Load(slot) => Instruction::Load(slot),
+                    Op::Store(slot) => Instruction::Store(slot),
+                    Op::Pop => Instruction::Pop,
+                    Op::Dup => Instruction::Dup,
+                    Op::Unary(op) => Instruction::Unary(op),
+                    Op::Binary(op) => Instruction::Binary(op),
+                    Op::Update(slot, op, prefix) => Instruction::Update(slot, op, prefix),
+                    Op::Jump(pc) => Instruction::Jump(target(pc)?),
+                    Op::JumpFalse(pc) => Instruction::JumpFalse(target(pc)?),
+                    Op::JumpTrue(pc) => Instruction::JumpTrue(target(pc)?),
+                    Op::JumpNotNullish(pc) => Instruction::JumpNotNullish(target(pc)?),
+                    Op::Return => Instruction::Return,
+                };
+                nonstep_count = nonstep_count.checked_add(1)?;
+                if fuse {
+                    Self::emit(&mut instructions, usize::from(begin), instruction);
+                } else {
+                    instructions.push(instruction);
+                }
+            }
+            blocks.push(Block {
+                begin,
+                end: u16::try_from(instructions.len()).ok()?,
+                charges,
+                first_marker,
+                end_marker: u16::try_from(markers.len()).ok()?,
+            });
+        }
+        let fused_operations =
+            nonstep_count.checked_sub(u16::try_from(instructions.len()).ok()?)?;
+        Some(Self {
+            instructions: instructions.into_boxed_slice(),
+            blocks: blocks.into_boxed_slice(),
+            constants: constants.into_boxed_slice(),
+            markers: markers.into_boxed_slice(),
+            fused_operations,
+        })
+    }
+
+    /// Fuse common register/constant operands with the scalar operation.
+    /// The original AST charges/statement offsets were already recorded and
+    /// are not changed by this purely private-stack rewrite. A jump can only
+    /// target the beginning of a block: never fuse across that boundary.
+    fn emit(code: &mut Vec<Instruction>, begin: usize, next: Instruction) {
+        if let Instruction::Binary(operator) = next {
+            let len = code.len();
+            if len >= begin + 2 {
+                let fused = match (code[len - 2], code[len - 1]) {
+                    (Instruction::Load(left), Instruction::Load(right)) => {
+                        Some(Instruction::LocalLocal(left, right, operator))
+                    }
+                    (Instruction::Load(left), Instruction::Constant(right)) => {
+                        Some(Instruction::LocalConst(left, right, operator))
+                    }
+                    (Instruction::Constant(left), Instruction::Load(right)) => {
+                        Some(Instruction::ConstLocal(left, right, operator))
+                    }
+                    _ => None,
+                };
+                if let Some(fused) = fused {
+                    code.truncate(len - 2);
+                    code.push(fused);
+                    return;
+                }
+            }
+            if len > begin {
+                match code[len - 1] {
+                    Instruction::Constant(right) => {
+                        code[len - 1] = Instruction::BinaryConst(right, operator);
+                        return;
+                    }
+                    Instruction::Load(right) => {
+                        code[len - 1] = Instruction::BinaryLocal(right, operator);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if matches!(next, Instruction::Pop)
+            && code.len() > begin
+            && let Some(last) = code.last_mut()
+            && let Instruction::Store(slot) = *last
+        {
+            *last = Instruction::StorePop(slot);
+            return;
+        }
+        code.push(next);
+    }
+
+    /// For a pure, total block, an exhausted budget is its only possible
+    /// dynamic error. It is safe not to perform any private register/stack
+    /// writes in that failed block. Locate the exact charge/statement offset
+    /// the original per-op interpreter would reach, including offset updates
+    /// on the *first unpayable* charge. No earlier dynamic error can be masked
+    /// because fallible/effectful operations are not representable here.
+    fn charge(
+        &self,
+        block: Block,
+        remaining: usize,
+        offset: usize,
+    ) -> Result<(usize, usize), usize> {
+        if let Some(next) = remaining.checked_sub(usize::from(block.charges)) {
+            let last_offset = if block.first_marker == block.end_marker {
+                offset
+            } else {
+                self.markers[usize::from(block.end_marker) - 1].offset
+            };
+            Ok((next, last_offset))
+        } else {
+            let markers =
+                &self.markers[usize::from(block.first_marker)..usize::from(block.end_marker)];
+            let failing_offset = markers
+                .iter()
+                .rev()
+                .find(|marker| usize::from(marker.step) <= remaining)
+                .map_or(offset, |marker| marker.offset);
+            Err(failing_offset)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Program {
-    code: Vec<Op>,
+    code: CompactCode,
     locals: usize,
     parameters: usize,
     property_plan: Option<Box<PropertyPlan>>,
+    number: Option<Box<NumberProof>>,
 }
 
 /// A bounded set of scalar snapshots from read-only ordinary parameters.
@@ -281,11 +539,24 @@ impl Program {
                 fields: compiler.snapshots,
             })
         });
+        let code = CompactCode::compile(&compiler.code, fusion_enabled())?;
+        let number = if number_enabled() {
+            NumberProof::compile(
+                &code,
+                compiler.locals,
+                function.parameters.len(),
+                property_plan.as_deref(),
+            )
+            .map(Box::new)
+        } else {
+            None
+        };
         Some(Self {
-            code: compiler.code,
+            code,
             locals: compiler.locals,
             parameters: function.parameters.len(),
             property_plan,
+            number,
         })
     }
 
@@ -350,69 +621,106 @@ impl Program {
     }
 
     fn run(&self, mut values: Vec<Scalar>, mut remaining: usize, mut offset: usize) -> RunResult {
-        let mut pc = 0;
+        let mut block_index = 0;
         loop {
-            let op = self.code[pc];
-            pc += 1;
-            match op {
-                Op::Step(statement) => {
-                    if let Some(statement) = statement {
-                        offset = statement;
-                    }
-                    let Some(next) = remaining.checked_sub(1) else {
-                        return RunResult::Exhausted(offset);
-                    };
+            let block = self.code.blocks[block_index];
+            match self.code.charge(block, remaining, offset) {
+                Ok((next, last_offset)) => {
                     remaining = next;
+                    offset = last_offset;
                 }
-                Op::Constant(value) => values.push(value),
-                Op::Load(slot) => values.push(values[usize::from(slot)]),
-                Op::Store(slot) => {
-                    values[usize::from(slot)] = *values.last().expect("compiled operand");
-                }
-                Op::Pop => {
-                    values.pop();
-                }
-                Op::Dup => values.push(*values.last().expect("compiled operand")),
-                Op::Unary(operator) => {
-                    let top = values.last_mut().expect("compiled operand");
-                    *top = top.unary(operator);
-                }
-                Op::Binary(operator) => {
-                    let right = values.pop().expect("compiled operand");
-                    let left = values.last_mut().expect("compiled operand");
-                    *left = left.binary(operator, right);
-                }
-                Op::Update(slot, operator, prefix) => {
-                    let local = &mut values[usize::from(slot)];
-                    let previous = Scalar::Number(local.number());
-                    let next = previous.binary(operator, Scalar::Number(1.0));
-                    *local = next;
-                    values.push(if prefix { next } else { previous });
-                }
-                Op::Jump(target) => pc = target,
-                Op::JumpFalse(target) => {
-                    if !values.pop().expect("compiled operand").truthy() {
-                        pc = target;
+                Err(failing_offset) => return RunResult::Exhausted(failing_offset),
+            }
+            // A control transfer is the final instruction of its block.
+            // Branch fallthrough proceeds to the next block, whose charges
+            // have not been paid yet; untaken branches are never precharged.
+            let mut next_block = block_index + 1;
+            for instruction in
+                &self.code.instructions[usize::from(block.begin)..usize::from(block.end)]
+            {
+                match *instruction {
+                    Instruction::Constant(slot) => {
+                        values.push(self.code.constants[usize::from(slot)]);
                     }
-                }
-                Op::JumpTrue(target) => {
-                    if values.pop().expect("compiled operand").truthy() {
-                        pc = target;
+                    Instruction::Load(slot) => values.push(values[usize::from(slot)]),
+                    Instruction::Store(slot) => {
+                        values[usize::from(slot)] = *values.last().expect("compiled operand");
                     }
-                }
-                Op::JumpNotNullish(target) => {
-                    if !values.pop().expect("compiled operand").nullish() {
-                        pc = target;
+                    Instruction::StorePop(slot) => {
+                        let value = values.pop().expect("compiled operand");
+                        values[usize::from(slot)] = value;
                     }
-                }
-                Op::Return => {
-                    return RunResult::Complete(Execution {
-                        value: values.pop().expect("compiled return").into_js(),
-                        remaining,
-                        offset,
-                    });
+                    Instruction::Pop => {
+                        values.pop();
+                    }
+                    Instruction::Dup => values.push(*values.last().expect("compiled operand")),
+                    Instruction::Unary(operator) => {
+                        let top = values.last_mut().expect("compiled operand");
+                        *top = top.unary(operator);
+                    }
+                    Instruction::Binary(operator) => {
+                        let right = values.pop().expect("compiled operand");
+                        let left = values.last_mut().expect("compiled operand");
+                        *left = left.binary(operator, right);
+                    }
+                    Instruction::BinaryConst(right, operator) => {
+                        let right = self.code.constants[usize::from(right)];
+                        let left = values.last_mut().expect("compiled operand");
+                        *left = left.binary(operator, right);
+                    }
+                    Instruction::BinaryLocal(right, operator) => {
+                        let right = values[usize::from(right)];
+                        let left = values.last_mut().expect("compiled operand");
+                        *left = left.binary(operator, right);
+                    }
+                    Instruction::LocalConst(left, right, operator) => {
+                        let left = values[usize::from(left)];
+                        let right = self.code.constants[usize::from(right)];
+                        values.push(left.binary(operator, right));
+                    }
+                    Instruction::ConstLocal(left, right, operator) => {
+                        let left = self.code.constants[usize::from(left)];
+                        let right = values[usize::from(right)];
+                        values.push(left.binary(operator, right));
+                    }
+                    Instruction::LocalLocal(left, right, operator) => {
+                        let left = values[usize::from(left)];
+                        let right = values[usize::from(right)];
+                        values.push(left.binary(operator, right));
+                    }
+                    Instruction::Update(slot, operator, prefix) => {
+                        let local = &mut values[usize::from(slot)];
+                        let previous = Scalar::Number(local.number());
+                        let next = previous.binary(operator, Scalar::Number(1.0));
+                        *local = next;
+                        values.push(if prefix { next } else { previous });
+                    }
+                    Instruction::Jump(target) => next_block = usize::from(target),
+                    Instruction::JumpFalse(target) => {
+                        if !values.pop().expect("compiled operand").truthy() {
+                            next_block = usize::from(target);
+                        }
+                    }
+                    Instruction::JumpTrue(target) => {
+                        if values.pop().expect("compiled operand").truthy() {
+                            next_block = usize::from(target);
+                        }
+                    }
+                    Instruction::JumpNotNullish(target) => {
+                        if !values.pop().expect("compiled operand").nullish() {
+                            next_block = usize::from(target);
+                        }
+                    }
+                    Instruction::Return => {
+                        return RunResult::Complete(Execution {
+                            value: values.pop().expect("compiled return").into_js(),
+                            remaining,
+                            offset,
+                        });
+                    }
                 }
             }
+            block_index = next_block;
         }
     }
 }
@@ -941,6 +1249,8 @@ pub(super) struct Stats {
     pub(super) steps: usize,
     pub(super) guarded_fields_executed: usize,
     pub(super) guarded_fields_rejected: usize,
+    pub(super) number_executed: usize,
+    pub(super) fused_calls_executed: usize,
 }
 
 impl JsRuntime {
@@ -955,12 +1265,16 @@ impl JsRuntime {
         index: usize,
         arguments: &[JsValue],
     ) -> Option<Result<JsValue, JsError>> {
+        // numeric_vm_enabled already excludes statement, depth, binding,
+        // step and frame tracing at runtime initialization. A future
+        // debugger/interrupt checkpoint must likewise disable compact
+        // execution or use a precise tier before entry, not silently skip it.
         if !self.numeric_vm_enabled || !self.pending_loop_labels.is_empty() {
             return None;
         }
         let program = function
             .numeric_vm
-            .get_or_init(|| Program::compile(function));
+            .get_or_init(|| Program::compile(function).map(Box::new));
         let Some(program) = program else {
             if self.numeric_vm_stats_enabled {
                 self.numeric_vm_stats.fallback += 1;
@@ -990,7 +1304,22 @@ impl JsRuntime {
         // Preserve the ordinary symbolic frame and exact budget/offset; no GC,
         // callback, or JS allocation can run while the scalar frame is active.
         self.call_stack.push(CallFrame::Function(index));
-        let output = match program.run(frame, self.steps_remaining, self.last_statement_offset) {
+        let typed = program.number.as_ref().and_then(|proof| {
+            proof.run(
+                &program.code,
+                &frame,
+                self.steps_remaining,
+                self.last_statement_offset,
+            )
+        });
+        if self.numeric_vm_stats_enabled {
+            self.numeric_vm_stats.number_executed += usize::from(typed.is_some());
+            self.numeric_vm_stats.fused_calls_executed +=
+                usize::from(program.code.fused_operations > 0);
+        }
+        let output = match typed
+            .unwrap_or_else(|| program.run(frame, self.steps_remaining, self.last_statement_offset))
+        {
             RunResult::Complete(result) => {
                 if self.numeric_vm_stats_enabled {
                     self.numeric_vm_stats.executed += 1;
@@ -1083,6 +1412,325 @@ mod tests {
         assert_eq!(vm.active_calls, ast.active_calls, "call depth parity");
         assert_eq!(vm.stack_frames, ast.stack_frames, "call stack parity");
         vm.stats
+    }
+
+    #[test]
+    fn fallback_function_metadata_keeps_only_lazy_pointer_cache() {
+        use std::{cell::OnceCell, mem::size_of};
+        // Measure the actual formerly-inline Program cell type against the
+        // new lazily boxed cell on this compiler/target. The Program itself
+        // is unchanged; only eligible calls can allocate its Box.
+        let inline = size_of::<OnceCell<Option<Program>>>();
+        let boxed = size_of::<OnceCell<Option<Box<Program>>>>();
+        let function = size_of::<UserFunction>();
+        eprintln!(
+            "numeric VM metadata: inline cell {inline}, boxed cell {boxed}, UserFunction {function}"
+        );
+        assert!(
+            boxed < inline,
+            "fallback metadata must not embed the VM program"
+        );
+        assert!(boxed <= 2 * size_of::<usize>());
+        let cell: OnceCell<Option<Box<Program>>> = OnceCell::new();
+        assert!(cell.get().is_none());
+        cell.set(None).unwrap();
+        assert!(cell.get().is_some_and(Option::is_none));
+    }
+
+    #[test]
+    fn typed_number_loop_proves_lexical_reentry_and_guards_nonnumeric_arguments() {
+        let stats = parity(
+            r"
+            function calc(seed,n){
+                let x=seed|0;
+                for(let j=0;j<n;j++){
+                    const next=((x*31+j)^17)|0;
+                    x=next;
+                }
+                return x>>>0;
+            }
+            [calc(3,5),calc(true,5)].join('|');
+            ",
+            "69698062|12470544",
+        );
+        assert_eq!(stats.executed, 2);
+        assert_eq!(stats.number_executed, 1);
+    }
+
+    #[test]
+    fn typed_number_guarded_fields_and_nonfinite_signed_zero_match_scalar() {
+        let stats = parity(
+            r"
+            function calc(p,n){let x=0;for(let i=0;i<n;i++){x=x+p.a*p.b+i;}return x;}
+            function signs(n){let z=-0;for(let i=0;i<n;i++){z=z*1;}return 1/z;}
+            function nan(n){let v=0/0;for(let i=0;i<n;i++){v=v+1;}return v!==v?1:0;}
+            [calc({a:2,b:3},4),calc({a:true,b:3},4),signs(2),nan(3)].join('|');
+            ",
+            "30|18|-Infinity|1",
+        );
+        assert_eq!(stats.executed, 4);
+        assert_eq!(stats.guarded_fields_executed, 2);
+        assert_eq!(stats.number_executed, 3);
+    }
+
+    #[test]
+    fn typed_number_bitwise_wrap_shift_fraction_nonfinite_and_remainder_are_exact() {
+        let stats = parity(
+            r"
+            function bits(a,b,n){
+                let x=a;
+                for(let i=0;i<n;i++){
+                    x=(x|0)^(b&-1);
+                    x=(x<<33)^(x>>>35);
+                    x=(x>>2)+(~i);
+                }
+                return x>>>0;
+            }
+            function rem(a,b,n){
+                let x=a;
+                for(let i=0;i<n;i++){x=(x%b)/1;}
+                return 1/x;
+            }
+            [bits(4294967297.75,-4294967298.25,3),bits(NaN,Infinity,1),bits(-0,-0,2),
+                rem(-0,3,2),rem(1,0,1)].join('|');
+            ",
+            "4198367229|4294967295|4160749566|-Infinity|NaN",
+        );
+        assert_eq!(stats.executed, 5);
+        assert_eq!(stats.number_executed, 5);
+    }
+
+    #[test]
+    fn typed_number_branch_resource_budget_exact_at_every_charge() {
+        let source = "function branch(n){let sum=0;for(let i=0;i<n;i++){if(i&1){sum+=i*2;}else{sum+=i+1;}}return sum;} branch(3);";
+        let complete = run(source, false, None);
+        assert_eq!(complete.value.unwrap(), "6");
+        for budget in 1..=complete.steps + 1 {
+            let ast = run(source, false, Some(budget));
+            let vm = run(source, true, Some(budget));
+            assert_eq!(ast.value, vm.value, "value/error parity budget {budget}");
+            assert_eq!(ast.steps, vm.steps, "step parity budget {budget}");
+            assert_eq!(ast.offset, vm.offset, "offset parity budget {budget}");
+            assert_eq!(
+                ast.active_calls, vm.active_calls,
+                "call depth budget {budget}"
+            );
+            assert_eq!(
+                ast.stack_frames, vm.stack_frames,
+                "call stack budget {budget}"
+            );
+        }
+        assert_eq!(run(source, true, None).stats.number_executed, 1);
+    }
+
+    #[test]
+    fn typed_number_rejects_ambiguous_joins_and_boolean_number_identity() {
+        let stats = parity(
+            r"
+            function mixed(n){
+                let total=0;for(let i=0;i<n;i++){
+                    if((i<1)===1){total+=100;}else{total+=i;}
+                }return total;
+            }
+            function ambiguous(n){
+                let x=0;for(let i=0;i<n;i++){
+                    if(i&1){x=true;}else{x=2;}
+                }return x+1;
+            }
+            [mixed(3),ambiguous(3)].join('|');
+            ",
+            "3|3",
+        );
+        assert_eq!(stats.executed, 2);
+        assert_eq!(stats.number_executed, 0);
+    }
+
+    #[test]
+    fn pure_superinstructions_fuse_register_constant_and_store_pop_without_changing_charge() {
+        let raw = [
+            Op::Step(Some(1)),
+            Op::Load(0),
+            Op::Constant(Scalar::Number(2.0)),
+            Op::Binary(BinaryOp::Multiply),
+            Op::Constant(Scalar::Number(3.0)),
+            Op::Binary(BinaryOp::Add),
+            Op::Store(0),
+            Op::Pop,
+            Op::Load(0),
+            Op::Load(1),
+            Op::Binary(BinaryOp::BitwiseXor),
+            Op::Return,
+        ];
+        let plain = CompactCode::compile(&raw, false).unwrap();
+        assert_eq!(plain.instructions.len(), 11);
+        assert_eq!(plain.fused_operations, 0);
+        assert_eq!(plain.blocks[0].charges, 1);
+        let plain_program = Program {
+            code: plain,
+            locals: 2,
+            parameters: 0,
+            property_plan: None,
+            number: None,
+        };
+        let RunResult::Complete(plain_result) =
+            plain_program.run(vec![Scalar::Number(4.0), Scalar::Number(1.0)], 1, 0)
+        else {
+            panic!("compact-only tier");
+        };
+        assert_eq!(plain_result.value, JsValue::Number(10.0));
+        assert_eq!((plain_result.remaining, plain_result.offset), (0, 1));
+        let code = CompactCode::compile(&raw, true).unwrap();
+        assert_eq!(code.instructions.len(), 5);
+        assert_eq!(code.fused_operations, 6);
+        assert!(matches!(
+            code.instructions[0],
+            Instruction::LocalConst(0, 0, BinaryOp::Multiply)
+        ));
+        assert!(matches!(
+            code.instructions[1],
+            Instruction::BinaryConst(1, BinaryOp::Add)
+        ));
+        assert!(matches!(code.instructions[2], Instruction::StorePop(0)));
+        assert!(matches!(
+            code.instructions[3],
+            Instruction::LocalLocal(0, 1, BinaryOp::BitwiseXor)
+        ));
+        assert_eq!(code.blocks[0].charges, 1);
+        assert!(std::mem::size_of::<Instruction>() < std::mem::size_of::<Op>());
+        let program = Program {
+            code,
+            locals: 2,
+            parameters: 0,
+            property_plan: None,
+            number: None,
+        };
+        let RunResult::Complete(result) =
+            program.run(vec![Scalar::Number(4.0), Scalar::Number(1.0)], 1, 0)
+        else {
+            panic!("fused operations must complete on the original budget");
+        };
+        assert_eq!(result.value, JsValue::Number(10.0));
+        assert_eq!((result.remaining, result.offset), (0, 1));
+
+        let stats = parity(
+            r"
+            function noncommutative(a,b){
+                let x = 20-a;
+                x = x-b;
+                x = x / a;
+                x = x - b;
+                return x + (1 / -0 < 0 ? 2 : 0);
+            }
+            noncommutative(2,3);
+            ",
+            "6.5",
+        );
+        assert_eq!(stats.executed, 1);
+    }
+
+    #[test]
+    fn compact_code_removes_step_dispatch_and_precharges_only_taken_blocks() {
+        let raw = [
+            Op::Step(Some(10)),
+            Op::Constant(Scalar::Boolean(false)),
+            Op::JumpFalse(6),
+            Op::Step(Some(20)),
+            Op::Constant(Scalar::Number(99.0)),
+            Op::Return,
+            Op::Step(None),
+            Op::Step(Some(30)),
+            Op::Constant(Scalar::Number(7.0)),
+            Op::Return,
+        ];
+        let code = CompactCode::compile(&raw, true).unwrap();
+        assert_eq!(code.instructions.len(), 6);
+        assert_eq!(code.blocks.len(), 3);
+        assert_eq!(code.constants.len(), 3);
+        assert_eq!(code.markers.len(), 3);
+        assert!(std::mem::size_of::<Instruction>() < std::mem::size_of::<Op>());
+        assert!(matches!(code.instructions[1], Instruction::JumpFalse(2)));
+        assert_eq!(code.charge(code.blocks[2], 0, 10), Err(10));
+        assert_eq!(code.charge(code.blocks[2], 1, 10), Err(30));
+        assert_eq!(code.charge(code.blocks[2], 2, 10), Ok((0, 30)));
+        assert!(CompactCode::compile(&[Op::Jump(99)], true).is_none());
+        let program = Program {
+            code,
+            locals: 0,
+            parameters: 0,
+            property_plan: None,
+            number: None,
+        };
+        assert!(matches!(
+            program.run(Vec::new(), 0, 0),
+            RunResult::Exhausted(10)
+        ));
+        assert!(matches!(
+            program.run(Vec::new(), 1, 0),
+            RunResult::Exhausted(10)
+        ));
+        assert!(matches!(
+            program.run(Vec::new(), 2, 0),
+            RunResult::Exhausted(30)
+        ));
+        let RunResult::Complete(result) = program.run(Vec::new(), 3, 0) else {
+            panic!("untaken branch must not be charged");
+        };
+        assert_eq!(result.value, JsValue::Number(7.0));
+        assert_eq!((result.remaining, result.offset), (0, 30));
+    }
+
+    #[test]
+    fn compact_branch_budget_and_short_circuit_errors_match_ast_at_every_charge() {
+        let source = r"
+          function branch(n) {
+              let x=0;
+              for(let i=0;i<n;i++) {
+                  x += i & 1 ? 2 : 1;
+                  if(i & 1){ x = x + (false && (x = 999) || 3); }
+                  else { x += null ?? 4; }
+              }
+              return x;
+          }
+          branch(3);
+        ";
+        let complete = run(source, false, None);
+        assert_eq!(complete.value.unwrap(), "15");
+        for budget in 1..=complete.steps + 1 {
+            let ast = run(source, false, Some(budget));
+            let vm = run(source, true, Some(budget));
+            assert_eq!(ast.value, vm.value, "value/error parity budget {budget}");
+            assert_eq!(ast.steps, vm.steps, "step parity budget {budget}");
+            assert_eq!(ast.offset, vm.offset, "offset parity budget {budget}");
+            assert_eq!(
+                ast.active_calls, vm.active_calls,
+                "call depth budget {budget}"
+            );
+            assert_eq!(
+                ast.stack_frames, vm.stack_frames,
+                "call stack budget {budget}"
+            );
+        }
+        assert_eq!(run(source, true, None).stats.executed, 1);
+    }
+
+    #[test]
+    fn potentially_throwing_or_observable_member_calls_still_use_precise_ast() {
+        let stats = parity(
+            r"
+            let trace = '';
+            function read(o, choose){
+                if (choose) { return o.value + 1; }
+                return 0;
+            }
+            const o = { get value(){ trace += 'g'; throw new Error('first'); } };
+            const first = read(o,false);
+            try { read(o,true); } catch(e){ trace += e.message; }
+            [first, trace].join('|');
+            ",
+            "0|gfirst",
+        );
+        assert_eq!(stats.executed, 0);
+        assert_eq!(stats.guarded_fields_rejected, 2);
     }
 
     #[test]
@@ -1224,7 +1872,9 @@ mod tests {
                 "call stack budget {budget}"
             );
         }
-        assert_eq!(run(source, true, None).stats.executed, 1);
+        let stats = run(source, true, None).stats;
+        assert_eq!(stats.executed, 1);
+        assert_eq!(stats.number_executed, 1);
     }
 
     #[test]
@@ -1237,6 +1887,7 @@ mod tests {
         assert_eq!(ast.steps, vm.steps);
         assert_eq!(ast.heap_objects, vm.heap_objects);
         assert_eq!(vm.stats.executed, 1);
+        assert_eq!(vm.stats.number_executed, 0);
         assert_eq!((ast.call_scopes, ast.scope_chains), (1, 1));
         assert_eq!((vm.call_scopes, vm.scope_chains), (0, 0));
         assert_eq!((vm.active_calls, vm.stack_frames), (0, 0));
