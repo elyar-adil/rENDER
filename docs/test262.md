@@ -112,6 +112,27 @@ timeout。对象索引和避免复制 entry vector 后，在相同 release profi
 entry vector。禁止用空 hook、按测试路径特判或删除用例改变判定。继续单独追踪
 跨 Realm 构造器原型语义；本轮不修改全量 baseline。
 
+## String replacement 内存安全
+
+四分片 Linux CI 的活跃 worker 诊断定位到了 `staging/sm/String/replace-math.js`：
+一个约 1 Mi UTF-16 unit 捕获被模板中的 32,768 个 `$1` 引用扩张，原实现
+反复复制 capture 并无界累积输出，worker RSS 曾升至约 14.4 GiB，随后 runner
+终止。不能把这种中止视为随机基础设施失败。
+
+`replace`、`replaceAll`（literal 与 RegExp）现共用带 checked 长度/pre-allocation
+检查的 GetSubstitution 输出路径，遵守原 repeat/pad 的 materialization cap
+（16,777,216 个 UTF-16 units），超过时抛出可捕获 RangeError；实际 callback、
+named capture getter 和 ToString 仍按所需顺序执行，异常清理 RegExp 临时根。
+没有按测试路径特判，也没有修改测试超时或 baseline。
+
+同一 release-mode 官方文件、1.25 GiB 地址空间上限：原 worker 分配 1 GiB
+时 abort（峰值 588,684 KiB，两个变体 crash）；修复后 direct worker 峰值
+92,940 KiB、0.287 秒，sloppy/strict 均真正 pass。相关 350 个其他官方
+变体结果逐条对比，无新增失败：String.replace 108/108 和 RegExp Symbol.replace
+138/138 保持 pass，literal replaceAll 额外修复 8 个 coercion/empty callback
+变体，staging replaceAll 额外修复 2 个变体；2 个既有自定义 Symbol.replace
+接收者语义失败仍未解决。局部结果不是 Linux 全量门禁已通过的声明。
+
 ## 更新固定版本
 
 不要直接跟随 `main` 修改基线。更新版本时：

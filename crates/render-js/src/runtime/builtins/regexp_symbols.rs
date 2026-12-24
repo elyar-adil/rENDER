@@ -524,7 +524,23 @@ impl JsRuntime {
         text: &JsString,
         replace_value: &JsValue,
     ) -> Result<JsValue, JsError> {
-        let input = text.units().to_vec();
+        // Exec-result objects and named-group objects are pinned while
+        // building replacements. A getter, callback or materialization
+        // error must release them as reliably as a successful replacement.
+        let pinned = self.transient_roots.len();
+        let result = self.symbol_replace_inner(dom, rx, text, replace_value);
+        self.transient_roots.truncate(pinned);
+        result
+    }
+
+    fn symbol_replace_inner(
+        &mut self,
+        dom: &mut Dom,
+        rx: ObjectId,
+        text: &JsString,
+        replace_value: &JsValue,
+    ) -> Result<JsValue, JsError> {
+        let input = text.units();
         let replacer = match replace_value {
             JsValue::Object(callable) if Self::is_callable_object(*callable, &self.realm) => {
                 Some(*callable)
@@ -545,10 +561,9 @@ impl JsRuntime {
         // Each exec result object is held only by this Rust vector until its
         // replacement is built, and a later exec can collect garbage, so every
         // result is pinned until the replacement is complete.
-        let pinned = self.transient_roots.len();
         let mut results = Vec::new();
         loop {
-            match self.regexp_exec_step(dom, rx, text, &input)? {
+            match self.regexp_exec_step(dom, rx, text, input)? {
                 Exec::None => break,
                 Exec::Native(found) => {
                     let empty = found.start == found.end;
@@ -561,7 +576,7 @@ impl JsRuntime {
                             Some(Exec::Native(found)) => found.end as f64,
                             _ => 0.0,
                         };
-                        self.advance_last_index(dom, rx, &input, full_unicode, end)?;
+                        self.advance_last_index(dom, rx, input, full_unicode, end)?;
                     }
                 }
                 Exec::Object(result) => {
@@ -575,7 +590,7 @@ impl JsRuntime {
                     if matched.is_empty() {
                         let stored = self.get_member(dom, rx, "lastIndex")?;
                         let this_index = self.to_length_value(dom, &stored)?;
-                        self.advance_last_index(dom, rx, &input, full_unicode, this_index)?;
+                        self.advance_last_index(dom, rx, input, full_unicode, this_index)?;
                     }
                 }
             }
@@ -585,7 +600,7 @@ impl JsRuntime {
         for result in results {
             let parts = match result {
                 Exec::Native(found) => {
-                    self.native_match_parts(&found, &input, replacer, &template)?
+                    self.native_match_parts(&found, input, replacer, &template)?
                 }
                 Exec::Object(object) => self.object_match_parts(dom, object, input.len())?,
                 Exec::None => continue,
@@ -604,8 +619,7 @@ impl JsRuntime {
                     arguments.push(parts.groups.clone());
                 }
                 let produced = self.call(dom, callable, &arguments)?;
-                let produced = self.to_string_value(dom, &produced)?;
-                produced.units().to_vec()
+                self.to_string_value(dom, &produced)?
             } else {
                 let named = match &parts.groups {
                     JsValue::Undefined => JsValue::Undefined,
@@ -615,27 +629,29 @@ impl JsRuntime {
                         JsValue::Object(object)
                     }
                 };
-                self.get_substitution(
+                JsString::from_unit_vec(self.get_substitution(
                     dom,
                     &parts.matched,
-                    &input,
+                    input,
                     parts.position,
                     &parts.captures,
                     &named,
                     &template,
-                )?
+                )?)
             };
             if parts.position >= next_source {
-                accumulated.extend_from_slice(&input[next_source..parts.position]);
-                accumulated.extend(replacement);
-                next_source = parts.position + parts.matched.len();
+                self.append_replacement_units(
+                    &mut accumulated,
+                    &input[next_source..parts.position],
+                )?;
+                self.append_replacement_units(&mut accumulated, replacement.units())?;
+                next_source = parts.position.saturating_add(parts.matched.len());
             }
         }
         if next_source < input.len() {
-            accumulated.extend_from_slice(&input[next_source..]);
+            self.append_replacement_units(&mut accumulated, &input[next_source..])?;
         }
-        self.transient_roots.truncate(pinned);
-        Ok(JsValue::String(utf16::JsString::from_units(&accumulated)))
+        Ok(JsValue::String(JsString::from_unit_vec(accumulated)))
     }
 
     /// The `@@replace` fields of a span the built-in matcher found.
@@ -734,33 +750,44 @@ impl JsRuntime {
         named: &JsValue,
         template: &[u16],
     ) -> Result<Vec<u16>, JsError> {
-        let mut output = Vec::with_capacity(template.len());
+        let mut output = Vec::new();
         let capture_count = captures.len();
-        let tail = (position + matched.len()).min(input.len());
+        let tail = position.saturating_add(matched.len()).min(input.len());
         let mut index = 0usize;
         while index < template.len() {
             let character = template[index];
-            if character != DOLLAR || index + 1 >= template.len() {
-                output.push(character);
-                index += 1;
+            if character != DOLLAR {
+                let end = template[index..]
+                    .iter()
+                    .position(|unit| *unit == DOLLAR)
+                    .map_or(template.len(), |offset| index + offset);
+                self.append_replacement_units(&mut output, &template[index..end])?;
+                index = end;
                 continue;
+            }
+            if index + 1 >= template.len() {
+                self.append_replacement_units(&mut output, &[character])?;
+                break;
             }
             let next = template[index + 1];
             match next {
                 0x24 => {
-                    output.push(DOLLAR);
+                    self.append_replacement_units(&mut output, &[DOLLAR])?;
                     index += 2;
                 }
                 0x26 => {
-                    output.extend_from_slice(matched);
+                    self.append_replacement_units(&mut output, matched)?;
                     index += 2;
                 }
                 0x60 => {
-                    output.extend_from_slice(&input[..position.min(input.len())]);
+                    self.append_replacement_units(
+                        &mut output,
+                        &input[..position.min(input.len())],
+                    )?;
                     index += 2;
                 }
                 0x27 => {
-                    output.extend_from_slice(&input[tail..]);
+                    self.append_replacement_units(&mut output, &input[tail..])?;
                     index += 2;
                 }
                 0x30..=0x39 => {
@@ -780,11 +807,11 @@ impl JsRuntime {
                     let length = 1 + digit_count;
                     if (1..=capture_count).contains(&reference) {
                         if let JsValue::String(capture) = &captures[reference - 1] {
-                            output.extend(capture.units().to_vec());
+                            self.append_replacement_units(&mut output, capture.units())?;
                         }
                     } else {
                         let end = (index + length).min(template.len());
-                        output.extend_from_slice(&template[index..end]);
+                        self.append_replacement_units(&mut output, &template[index..end])?;
                     }
                     index += length;
                 }
@@ -798,17 +825,16 @@ impl JsRuntime {
                         let capture = self.get_member(dom, *object, &(name).to_key())?;
                         if !matches!(capture, JsValue::Undefined) {
                             let text = self.to_string_value(dom, &capture)?;
-                            output.extend(text.units().to_vec());
+                            self.append_replacement_units(&mut output, text.units())?;
                         }
                         index += close + 3;
                     } else {
-                        output.push(DOLLAR);
-                        output.push(u16::from(b'<'));
+                        self.append_replacement_units(&mut output, &[DOLLAR, u16::from(b'<')])?;
                         index += 2;
                     }
                 }
                 _ => {
-                    output.push(DOLLAR);
+                    self.append_replacement_units(&mut output, &[DOLLAR])?;
                     index += 1;
                 }
             }
@@ -1041,6 +1067,82 @@ mod tests {
             ),
             "1@1|22@3"
         );
+    }
+
+    #[test]
+    fn replacement_expansion_limits_are_catchable_and_preserve_regexp_order() {
+        // A capture can be repeated by the template into an enormous result
+        // without spending any interpreted script steps in between.
+        assert_eq!(
+            run(r"var x = 'x'.repeat(1 << 20); var out = '';
+                try { x.replace(/(.+)/g, '$1'.repeat(17)); }
+                catch (e) { out = e.name; }
+                out + ':' + 'abc'.replace(/b/, 'B')"),
+            "RangeError:aBc"
+        );
+        // All RegExpExec calls must finish before replacement callbacks run;
+        // run each callback/coercion before rejecting its actual contribution.
+        assert_eq!(
+            run(r"var huge = 'x'.repeat(1 << 23), log = [], rx = /./g;
+                try { 'abc'.replace(rx, function(m, p) {
+                    log.push(m + p + ':' + rx.lastIndex);
+                    return huge;
+                }); } catch (e) { log.push(e.name); }
+                log.join(',') + ':' + rx.lastIndex"),
+            "a0:0,b1:0,c2:0,RangeError:0"
+        );
+        // Named captures are property reads in template order, not a length
+        // preflight that invokes (or skips) observable getters incorrectly.
+        assert_eq!(
+            run(r"var huge = 'x'.repeat(1 << 20), reads = 0, rx = /x/;
+                rx.exec = function() {
+                    return {0:'x',length:1,index:0,groups:{
+                        get n() { reads++; return huge; }
+                    }};
+                };
+                var result = '';
+                try { 'x'.replace(rx, '$<n>'.repeat(17)); }
+                catch(e) { result = e.name; }
+                result + ':' + reads"),
+            "RangeError:17"
+        );
+    }
+
+    #[test]
+    fn failed_regexp_replacement_releases_transient_result_roots() {
+        use crate::JsValue;
+        use crate::utf16::JsString;
+
+        let mut parsed = parse_document("<!doctype html><p></p>");
+        let mut runtime = JsRuntime::new(&parsed.dom);
+        runtime
+            .execute(
+                &mut parsed.dom,
+                r"var rx = /x/;
+                rx.exec = function () {
+                    return {0:'x', 1:'a'.repeat(1 << 20), length:2, index:0};
+                };",
+            )
+            .expect("custom regexp setup");
+        let Some(JsValue::Object(rx)) = runtime.realm().global("rx") else {
+            panic!("regexp not installed");
+        };
+        let roots = runtime.transient_roots.len();
+        for _ in 0..2 {
+            let result = runtime.symbol_replace(
+                &mut parsed.dom,
+                rx,
+                &JsString::from("x"),
+                &JsValue::String(JsString::from("$1".repeat(17))),
+            );
+            assert!(result.is_err(), "overlong substitution must throw");
+            assert_eq!(runtime.transient_roots.len(), roots);
+            runtime.collect_garbage();
+        }
+        let result = runtime
+            .execute(&mut parsed.dom, "'aba'.replace(/a/g, 'X')")
+            .expect("normal regexp remains usable after error and GC");
+        assert_eq!(result.value.to_js_string().to_lossy(), "XbX");
     }
 
     #[test]

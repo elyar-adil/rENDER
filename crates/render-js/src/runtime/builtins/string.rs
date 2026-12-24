@@ -16,7 +16,6 @@
 use crate::JsError;
 use crate::JsValue;
 use crate::ObjectId;
-use crate::regex::MatchRanges;
 use crate::runtime::JsRuntime;
 use crate::runtime::builtins::array::MAX_MATERIALIZED_ELEMENTS;
 use crate::runtime::convert::integer_or_infinity;
@@ -459,98 +458,6 @@ pub(in crate::runtime) fn split_by_units(
         cursor = found + needle.len();
     }
     pieces
-}
-
-/// Expand `$&`, `` $` ``, `$'`, `$$`, and `$1`–`$9` in a replacement string
-/// against a **code-unit** input.
-///
-/// `GetSubstitution` (§22.1.3.19.1) slices the search string, so the spans it
-/// indexes are code-unit offsets. `$&` is the matched substring, and the
-/// backtick and apostrophe forms are the text before and after it - all of
-/// which a surrogate pair can split, so replacing the trailing half of a pair
-/// with a backtick expansion yields the lone high surrogate.
-pub(in crate::runtime) fn expand_units_replacement(
-    replacement: &[u16],
-    input: &[u16],
-    found: &crate::regex::MatchRanges,
-) -> Vec<u16> {
-    let mut output: Vec<u16> = Vec::new();
-    let units = replacement;
-    let dollar = u16::from(b'$');
-    let mut index = 0usize;
-    while index < units.len() {
-        let unit = units[index];
-        if unit != dollar || index + 1 >= units.len() {
-            output.push(unit);
-            index += 1;
-            continue;
-        }
-        let next = units[index + 1];
-        match next {
-            unit if unit == dollar => {
-                output.push(dollar);
-                index += 2;
-            }
-            unit if unit == u16::from(b'&') => {
-                output.extend_from_slice(&input[found.start..found.end]);
-                index += 2;
-            }
-            unit if unit == u16::from(b'`') => {
-                output.extend_from_slice(&input[..found.start]);
-                index += 2;
-            }
-            unit if unit == u16::from(b'\'') => {
-                output.extend_from_slice(&input[found.end.min(input.len())..]);
-                index += 2;
-            }
-            digit if (u16::from(b'1')..=u16::from(b'9')).contains(&digit) => {
-                let reference_start = index;
-                let mut group = usize::from(digit - u16::from(b'1'));
-                index += 2;
-                if let Some(second) = units
-                    .get(index)
-                    .filter(|unit| (u16::from(b'0')..=u16::from(b'9')).contains(unit))
-                {
-                    let two_digit = (group + 1) * 10 + usize::from(second - u16::from(b'0'));
-                    if (1..=found.groups.len()).contains(&two_digit) {
-                        group = two_digit - 1;
-                        index += 1;
-                    }
-                }
-                if let Some(Some((start, end))) = found.groups.get(group) {
-                    output.extend_from_slice(&input[*start..*end]);
-                } else if group >= found.groups.len() {
-                    // ECMA-262 22.1.3.19.1: a `$n` past the last capture is not a
-                    // reference, so it is copied as written.
-                    output.extend_from_slice(&units[reference_start..index]);
-                }
-            }
-            unit if unit == u16::from(b'<') && !found.names.is_empty() => {
-                let rest = &units[index + 2..];
-                if let Some(close) = rest.iter().position(|unit| *unit == u16::from(b'>')) {
-                    let name = &rest[..close];
-                    if let Some((_, group)) = found
-                        .names
-                        .iter()
-                        .find(|(candidate, _)| utf16::JsString::from_key(candidate).units() == name)
-                        && let Some(Some((start, end))) = found.groups.get(group - 1)
-                    {
-                        output.extend_from_slice(&input[*start..*end]);
-                    }
-                    index += close + 3;
-                } else {
-                    output.extend_from_slice(&[u16::from(b'$'), u16::from(b'<')]);
-                    index += 2;
-                }
-            }
-            other => {
-                output.push(dollar);
-                output.push(other);
-                index += 2;
-            }
-        }
-    }
-    output
 }
 
 /// ECMA-262 22.1.1's `WhiteSpace` and `LineTerminator` productions, which is
@@ -1176,17 +1083,44 @@ impl JsRuntime {
         Ok(JsValue::String(JsString::from_units(&units[from..to])))
     }
 
+    /// Append a replacement fragment without exceeding the existing engine
+    /// cap for eagerly materialized strings (the same one repeat/pad use).
+    /// Check the actual UTF-16 length before reserving or copying; never
+    /// materialize an impossible capture expansion and then check its size.
+    pub(in crate::runtime) fn append_replacement_units(
+        &mut self,
+        output: &mut Vec<u16>,
+        units: &[u16],
+    ) -> Result<(), JsError> {
+        let Some(total) = output
+            .len()
+            .checked_add(units.len())
+            .filter(|total| *total <= MAX_MATERIALIZED_ELEMENTS)
+        else {
+            return Err(self.range_error("Invalid string length"));
+        };
+        if total > output.capacity() {
+            // Amortized, fallible growth, with capacity itself bounded by
+            // the cap. Reserving an exact length for each code unit would
+            // otherwise make a normal replacement quadratic.
+            let capacity = output
+                .capacity()
+                .saturating_mul(2)
+                .max(8)
+                .max(total)
+                .min(MAX_MATERIALIZED_ELEMENTS);
+            output
+                .try_reserve_exact(capacity - output.len())
+                .map_err(|_| self.range_error("Invalid string length"))?;
+        }
+        output.extend_from_slice(units);
+        Ok(())
+    }
+
     /// `replaceAll` with a **string** search value: every non-overlapping
-    /// occurrence, with the same substitution rules `replace` uses, all over
-    /// the code-unit sequence. The search and the reported offset are both in
-    /// code units, so `'\u{1F600}a'.replaceAll('\uDE00', fn)` matches the
-    /// trailing half of the pair at offset 1.
-    ///
-    /// The empty search value is the interesting case. ECMA-262's search loop
-    /// advances by one code unit after a zero-length match, so
-    /// `"ab".replaceAll("", "-")` inserts a separator at every boundary
-    /// *including* both ends: `"-a-b-"`. The end insertions are what a naive
-    /// `split`/`join` gets wrong, and they are visible in the answer.
+    /// occurrence uses the same `GetSubstitution` as `replace`, over UTF-16
+    /// code units. An empty needle matches every boundary, including both
+    /// ends and either half of a surrogate pair.
     pub(in crate::runtime) fn string_replace_all_literal(
         &mut self,
         dom: &mut Dom,
@@ -1196,75 +1130,61 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let units = text.units();
         let pattern = needle.units();
-        // The output is accumulated as code units rather than as text, because a
-        // substitution can put a lone surrogate next to one the copy left
-        // behind, and only re-decoding at the end knows whether the two halves
-        // form a pair.
-        let mut output: Vec<u16> = Vec::with_capacity(units.len());
-        let replacement_template = replacement.to_js_string();
-        let mut cursor = 0usize;
-        while cursor <= units.len() {
-            let found = MatchRanges {
-                start: cursor,
-                end: cursor + pattern.len(),
-                groups: Vec::new(),
-                names: std::sync::Arc::from(Vec::new()),
-            };
-            let matched = !pattern.is_empty() && units[cursor..].starts_with(pattern);
-            if matched {
-                if let JsValue::Object(callable) = replacement
-                    && Self::is_callable_object(*callable, &self.realm)
-                {
-                    let matched_text =
-                        utf16::JsString::from_units(&units[cursor..cursor + pattern.len()]);
-                    #[allow(
-                        clippy::cast_precision_loss,
-                        reason = "string offsets stay far below any precision boundary"
-                    )]
-                    let produced = self.call(
-                        dom,
-                        *callable,
-                        &[
-                            JsValue::String(matched_text),
-                            JsValue::Number(cursor as f64),
-                            JsValue::String(text.clone()),
-                        ],
-                    )?;
-                    output.extend_from_slice(produced.to_js_string().units());
-                } else {
-                    output.extend(expand_units_replacement(
-                        replacement_template.units(),
-                        units,
-                        &found,
-                    ));
-                }
-                cursor += pattern.len().max(1);
-                continue;
+        let replacer = match replacement {
+            JsValue::Object(callable) if Self::is_callable_object(*callable, &self.realm) => {
+                Some(*callable)
             }
-            if pattern.is_empty() {
-                // Zero-length match at `cursor`: the substitution goes *before*
-                // the code unit, and one more goes after the last one. The
-                // order is the whole of the spec's answer here -
-                // `"ab".replaceAll("", "-")` is `"-a-b-"`, and an implementation
-                // that emits the unit first gets `"a-b--"` or `"-ab"`, which are
-                // the two wrong answers a `split`/`join` produces.
-                output.extend(expand_units_replacement(
-                    replacement_template.units(),
+            _ => None,
+        };
+        let template = if replacer.is_some() {
+            JsString::empty()
+        } else {
+            // ToString can have observable side effects, including throwing,
+            // and must happen once even if there are no matches.
+            self.to_string_value(dom, replacement)?
+        };
+        let mut output = Vec::new();
+        let mut next_source = 0usize;
+        let mut search_from = 0usize;
+        let mut found = false;
+        while let Some(position) = Self::find_units(units, pattern, search_from) {
+            found = true;
+            let produced = if let Some(callable) = replacer {
+                let result = self.call(
+                    dom,
+                    callable,
+                    &[
+                        JsValue::String(needle.clone()),
+                        JsValue::Number(position as f64),
+                        JsValue::String(text.clone()),
+                    ],
+                )?;
+                self.to_string_value(dom, &result)?
+            } else {
+                JsString::from_unit_vec(self.get_substitution(
+                    dom,
+                    pattern,
                     units,
-                    &found,
-                ));
-                if cursor < units.len() {
-                    output.push(units[cursor]);
-                }
-                cursor += 1;
-                continue;
-            }
-            if cursor < units.len() {
-                output.push(units[cursor]);
-            }
-            cursor += 1;
+                    position,
+                    &[],
+                    &JsValue::Undefined,
+                    template.units(),
+                )?)
+            };
+            // Compute the actual replacement (including its callback) before
+            // appending the preceding unchanged segment and the replacement.
+            self.append_replacement_units(&mut output, &units[next_source..position])?;
+            self.append_replacement_units(&mut output, produced.units())?;
+            next_source = position + pattern.len();
+            search_from = position + pattern.len().max(1);
         }
-        Ok(JsValue::String(utf16::JsString::from_units(&output)))
+        if !found {
+            // An unchanged string is already materialized; no allocation or
+            // resource error is needed just to return it.
+            return Ok(JsValue::String(text.clone()));
+        }
+        self.append_replacement_units(&mut output, &units[next_source..])?;
+        Ok(JsValue::String(JsString::from_unit_vec(output)))
     }
 
     /// §22.1.3.3 `String.prototype.concat`, which is a code-unit
@@ -1506,10 +1426,9 @@ impl JsRuntime {
                     JsValue::String(text.clone()),
                 ];
                 let produced = self.call(dom, callable, &arguments)?;
-                let produced = self.to_string_value(dom, &produced)?;
-                produced.units().to_vec()
+                self.to_string_value(dom, &produced)?
             }
-            None => self.get_substitution(
+            None => JsString::from_unit_vec(self.get_substitution(
                 dom,
                 pattern,
                 units,
@@ -1517,13 +1436,13 @@ impl JsRuntime {
                 &[],
                 &JsValue::Undefined,
                 &template,
-            )?,
+            )?),
         };
-        let mut output = Vec::with_capacity(units.len() - pattern.len() + replacement.len());
-        output.extend_from_slice(&units[..position]);
-        output.extend(replacement);
-        output.extend_from_slice(&units[position + pattern.len()..]);
-        Ok(JsValue::String(utf16::JsString::from_units(&output)))
+        let mut output = Vec::new();
+        self.append_replacement_units(&mut output, &units[..position])?;
+        self.append_replacement_units(&mut output, replacement.units())?;
+        self.append_replacement_units(&mut output, &units[position + pattern.len()..])?;
+        Ok(JsValue::String(JsString::from_unit_vec(output)))
     }
 
     /// The first index at or after `from` where `pattern` occurs in `units`.
@@ -1858,6 +1777,62 @@ mod tests {
         assert_eq!(
             run("'a'.localeCompare()"),
             run("'a'.localeCompare(undefined)")
+        );
+    }
+
+    #[test]
+    fn replacement_materialization_limit_applies_to_literal_and_accumulated_output() {
+        // Exactly the repeat/pad materialization boundary is still allowed;
+        // the unchanged suffix or repeated replacement must not overflow it.
+        assert_eq!(
+            length_of("'a'.replace('a', 'x'.repeat(1 << 24))"),
+            "16777216"
+        );
+        for expression in [
+            "'ab'.replace('a', 'x'.repeat(1 << 24))",
+            "('x' + 'a'.repeat(1 << 20)).replace('x', \"$'\".repeat(17))",
+            "'aaa'.replaceAll('a', 'x'.repeat(1 << 23))",
+            "'ab'.replaceAll('', 'x'.repeat(1 << 23))",
+        ] {
+            assert_eq!(caught(expression), "RangeError: Invalid string length");
+        }
+        // The third contribution triggers a length error only after its
+        // callback has run: do not estimate lengths by skipping JS calls.
+        assert_eq!(
+            run(r"var log = [], big = 'x'.repeat((1 << 23) - 1);
+                try { 'ab'.replaceAll('', function(m, p) {
+                    log.push(p); return big;
+                }); } catch (e) { log.push(e.name); }
+                log.join(',')"),
+            "0,1,2,RangeError"
+        );
+    }
+
+    #[test]
+    fn replace_all_literal_uses_substitution_and_coercion_without_losing_utf16() {
+        assert_eq!(
+            run("'ab'.replaceAll('', function(m,p) { return p; })"),
+            "0a1b2"
+        );
+        assert_eq!(
+            units_of("'\\u{1f600}'.replaceAll('', function(m,p) { return p; })"),
+            "0030 d83d 0031 de00 0032"
+        );
+        assert_eq!(
+            run("'abc'.replaceAll('b', '[$&][$1][$01][$99][$$]')"),
+            "a[b][$1][$01][$99][$]c"
+        );
+        assert_eq!(
+            run(
+                r"var log = [], replacement = {toString() { log.push('coerce'); return 'X'; }};
+                var a = 'ab'.replaceAll('a', replacement);
+                var b = 'ab'.replaceAll('q', replacement);
+                var c = 'ab'.replaceAll('', function(m,p) {
+                    log.push(p); return {toString(){return '-';}};
+                });
+                a + ':' + b + ':' + c + ':' + log.join(',')"
+            ),
+            "Xb:ab:-a-b-:coerce,coerce,0,1,2"
         );
     }
 
