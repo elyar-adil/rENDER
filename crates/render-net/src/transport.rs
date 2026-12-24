@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use parking_lot::{Mutex as H2ConnectionMutex, MutexGuard as H2ConnectionGuard};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use ureq::ResponseExt;
@@ -34,8 +35,9 @@ const MIN_BODY_BYTES_PER_SECOND: usize = 1024;
 ///
 /// The mutex is what serialises socket access for a shared `H2Connection`; the
 /// bound is what keeps one idle stream from preventing another from sending a
-/// request. Frames themselves are still multiplexed and dispatched by stream
-/// id as they arrive.
+/// request. The polling guard is released fairly: a queued writer must get
+/// the connection before the polling thread can reacquire it. Frames are
+/// still multiplexed and dispatched by stream id as they arrive.
 const H2_POLL_READ_TIMEOUT: Duration = Duration::from_millis(20);
 
 /// Request bodies up to the default HTTP/2 initial stream window are sent
@@ -976,13 +978,13 @@ type H2Stream = StreamOwned<ClientConnection, TcpStream>;
 ///
 /// The socket itself can only be read by one thread at a time. Each streaming
 /// request holds the mutex for at most [`H2_POLL_READ_TIMEOUT`] while waiting
-/// for a frame, then releases it so another stream can send or consume its
+/// for a frame, then hands it off fairly so another stream can send or consume its
 /// response. A request write briefly holds the same mutex and is bounded by the
 /// socket write timeout. Frames for all streams on the connection are
 /// dispatched by stream id by [`H2Connection::poll_frame`], so the requests do
 /// share one TCP connection even though byte-level socket access is serialised.
 struct H2Entry {
-    connection: Mutex<H2Connection<H2Stream>>,
+    connection: H2ConnectionMutex<H2Connection<H2Stream>>,
 }
 
 /// Per-origin HTTP/2 connection pool.
@@ -1086,11 +1088,7 @@ impl H2Pool {
             .get(origin)
             .cloned();
         if let Some(entry) = existing {
-            let closed = entry
-                .connection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_closed();
+            let closed = entry.connection.lock().is_closed();
             if !closed {
                 return Ok(entry);
             }
@@ -1116,11 +1114,7 @@ impl H2Pool {
             .get(origin)
             .cloned();
         if let Some(entry) = existing {
-            let closed = entry
-                .connection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_closed();
+            let closed = entry.connection.lock().is_closed();
             if !closed {
                 return Ok(entry);
             }
@@ -1129,7 +1123,7 @@ impl H2Pool {
 
         let connection = self.connect(origin, config, cancel)?;
         let entry = Arc::new(H2Entry {
-            connection: Mutex::new(connection),
+            connection: H2ConnectionMutex::new(connection),
         });
 
         let mut entries = self
@@ -1478,10 +1472,7 @@ fn send_h2_request(
 
     let send_started = Instant::now();
     let stream_id = {
-        let mut connection = entry
-            .connection
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut connection = entry.connection.lock();
         if connection.is_closed() {
             return Err(H2Failure {
                 error: FetchError::Protocol("HTTP/2 connection is closed".to_owned()),
@@ -1536,10 +1527,7 @@ fn send_h2_request(
         let mut stream_error = None;
         let mut connection_error = None;
         {
-            let mut connection = entry
-                .connection
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut connection = entry.connection.lock();
             match connection.take_response(stream_id) {
                 Ok(Some(response)) => completed = Some(response),
                 Ok(None) => {
@@ -1575,6 +1563,12 @@ fn send_h2_request(
                 }
                 Err(error) => stream_error = Some(error),
             }
+            // A timed-out read must hand the connection to a queued sender or
+            // another poller. An unfair unlock followed by immediate lock
+            // reacquisition can starve the second request until both peers'
+            // deadlines expire (the server may await its HEADERS before
+            // responding on the first stream).
+            H2ConnectionGuard::unlock_fair(connection);
         }
 
         if let Some(response) = completed {
@@ -1638,10 +1632,7 @@ fn send_h2_request(
 }
 
 fn cancel_h2_stream(entry: &H2Entry, stream_id: StreamId) {
-    let mut connection = entry
-        .connection
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut connection = entry.connection.lock();
     let _ = connection.cancel_stream(stream_id);
 }
 
@@ -3791,6 +3782,56 @@ mod tests {
         let mut paths = seen.lock().expect("read captured paths").clone();
         paths.sort();
         assert_eq!(paths, ["/one", "/two"]);
+    }
+
+    #[test]
+    fn h2_idle_poller_hands_connection_to_a_late_sender() {
+        let config = test_server_config(&["h2"]);
+        let (first_seen, first_arrival) = std::sync::mpsc::channel();
+        let (address, server) = spawn_tls_server(
+            config,
+            vec![Box::new(move |stream, config| {
+                let mut server = TestH2Server::new(stream, &config);
+                assert_eq!(server.handshake().as_deref(), Some("h2"));
+                let (first, first_fields) = server.read_request();
+                assert_eq!(field(&first_fields, ":path"), Some(&b"/first"[..]));
+                first_seen.send(()).expect("report first open stream");
+                // The first stream cannot make progress until the later
+                // request gets the very same socket to send its HEADERS.
+                let (second, second_fields) = server.read_request();
+                assert_eq!(field(&second_fields, ":path"), Some(&b"/late"[..]));
+                assert_ne!(first, second);
+                server.send_response(second, 201, b"late");
+                server.send_response(first, 200, b"first");
+                server.drain_window_updates(2);
+            })],
+        );
+        let transport = test_transport();
+        let first = transport.clone();
+        let first = thread::spawn(move || {
+            let url = Url::parse(&format!("https://127.0.0.1:{}/first", address.port()))
+                .expect("first URL");
+            first
+                .fetch(&FetchRequest::get(url), &CancelToken::default())
+                .expect("first response")
+        });
+        first_arrival
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first HEADERS arrived");
+        // Let the first request enter the bounded socket poll before starting
+        // the late sender. The existing response and server budgets are unchanged.
+        thread::sleep(super::H2_POLL_READ_TIMEOUT * 2);
+        let url =
+            Url::parse(&format!("https://127.0.0.1:{}/late", address.port())).expect("late URL");
+        let late = transport
+            .fetch(&FetchRequest::get(url), &CancelToken::default())
+            .expect("late response without poll starvation");
+        let first = first.join().expect("first worker");
+        assert_eq!(late.status.as_u16(), 201);
+        assert_eq!(late.body, b"late");
+        assert_eq!(first.status.as_u16(), 200);
+        assert_eq!(first.body, b"first");
+        server.join().expect("one TLS h2 server");
     }
 
     #[test]

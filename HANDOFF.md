@@ -1,3 +1,10 @@
+# 交接文档 (2026-12-24) — HTTP/2 多路复用 socket 锁公平交接
+
+- Linux Rust Core #193（job 159216679861）和 #196（job 159234349551）反复在原 multiplex 测试失败：TLS 服务已接收首个请求，等待第二个 HEADERS 超过现有 10 秒 read timeout，关闭连接后客户端安全重试遭遇 connection refused。原共享 std Mutex 在每次 20ms socket poll 返回后立刻重新抢锁，Linux 下可让待发第二请求长期饥饿。
+- 仅 HTTP/2 每连接锁改用 Cargo.lock 中已有版本 parking_lot，轮询结束后显式 unlock_fair 交给已等待 sender/poller。没有调长超时、跳过测试或弱化原 multiplex 断言。新增 late sender TLS 测试：首个 stream 已进入 poll 后，服务器必须先收到同一连接上的第二个 HEADERS，再按相反顺序返回两个 response，均核对状态和 body。
+- 本地：原 multiplex 与新增 late-sender 各 30 轮通过（60/60），单 CPU 压力各 5 轮通过（10/10），完整 render-net lib 67 项以 16 test threads 重复三轮全部通过（201/201）。修改前原测试在本机重复未复现超时，因此 Linux 托管 CI 仍需确认；不声称原问题在本机稳定复现。
+- 完整 workspace 3,548 passed, 0 failed, 4 ignored；cargo fmt --all --check、cargo clippy --locked --workspace --all-targets -- -D warnings、site-neutrality（60 自测/0 blocking）全部通过。外部 release test262/WPT 未本地重跑。托管 CI 待确认。
+
 # 交接文档 (2026-12-24) — Desktop #2 Windows smoke 环境修复
 
 - Desktop #2（51522091884）：Linux x64 再次完整成功，artifact 17742580338；Windows release 编译及 ZIP 已通过上轮修复，解包 smoke 时 Python 的 Windows `os.environ` 键大写，复制成普通 dict 后 `env["SystemRoot"]` 引发 KeyError（job 159228072631）。ARM64 排队、Intel 仍在 Homebrew 安装依赖。

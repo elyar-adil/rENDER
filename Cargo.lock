@@ -2234,6 +2234,7 @@ dependencies = [
  "base64",
  "flate2",
  "log",
+ "parking_lot",
  "rustls",
  "ureq",
  "url",
