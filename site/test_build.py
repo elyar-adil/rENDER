@@ -153,8 +153,38 @@ class BuildTests(unittest.TestCase):
                                         ("zh/index.html", "需要 macOS 26+")):
                     self.assertEqual(label in (output / relative).read_text(encoding="utf-8"), required)
 
+    def test_preview3_minimum_os_bound_to_exact_archives(self):
+        full = fixture("v0.1.0-preview.3")
+        for missing in (None, "darwin-arm64.zip", "darwin-x64.zip"):
+            candidate = deepcopy(full)
+            if missing is not None:
+                candidate["assets"] = [a for a in candidate["assets"] if not a["name"].endswith(missing)]
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as temp:
+                output = Path(temp) / "_site"
+                selected = build(output, [candidate])
+                for relative, prefix in (("index.html", "Requires macOS "), ("zh/index.html", "需要 macOS ")):
+                    text = (output / relative).read_text(encoding="utf-8")
+                    parser = Page()
+                    parser.feed(text)
+                    self.assertEqual({link for link in parser.links if "/releases/download/" in link},
+                                     set(selected["assets"].values()))
+                    for suffix, version in (("darwin-arm64.zip", "15.0+"), ("darwin-x64.zip", "14.0+")):
+                        label = prefix + version
+                        self.assertEqual(label in text, missing != suffix)
+                        if missing != suffix:
+                            url = next(u for n, u in selected["assets"].items() if n.endswith(suffix))
+                            anchor = text.split(f'<a href="{url}">', 1)[1].split("</a>", 1)[0]
+                            self.assertIn(label, anchor)
+                    self.assertNotIn(prefix + "26+", text)
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            build(output, [fixture("v0.1.0-preview.4")])
+            for relative in ("index.html", "zh/index.html"):
+                text = (output / relative).read_text(encoding="utf-8")
+                self.assertNotIn('class="asset-requirement"', text)
+
     def test_build_both_languages_and_project_relative_assets(self):
-        for tag in (FALLBACK_TAG, "v0.1.0-preview.2", "v0.2.3-preview.4"):
+        for tag in (FALLBACK_TAG, "v0.1.0-preview.2", "v0.1.0-preview.3", "v0.2.3-preview.4"):
             with self.subTest(tag=tag), tempfile.TemporaryDirectory() as temp:
                 output = Path(temp) / "_site"
                 selected = build(output, [fixture(tag)])
