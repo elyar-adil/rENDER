@@ -50,18 +50,6 @@ jobs:
           "SYSTEM_DEPS_DAV1D_INCLUDE=$(Join-Path $prefix 'include')" >> $env:GITHUB_ENV
           (Join-Path $prefix "bin") >> $env:GITHUB_PATH
 
-      - name: Fetch pinned test262
-        shell: bash
-        run: tools/fetch-test262.sh
-
-      # The test262 checkout is large and its revision is pinned, so caching it
-      # saves the slowest step in the job.
-      - name: Cache pinned test262 checkout
-        uses: actions/cache@v4
-        with:
-          path: third_party/test262
-          key: test262-${{ runner.os }}-${{ hashFiles('tools/fetch-test262.sh') }}
-
       - uses: Swatinem/rust-cache@v2
         with:
           # Only the engine workspace. The standalone roots under tests/ are their own
@@ -91,12 +79,6 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --locked
 
-      # The full pinned test262 suite is ignored by the workspace test because
-      # the debug profile times out its generated RegExp property-escape files.
-      # Measure it in release, which is what the checked-in baseline records.
-      - name: test262 conformance gate
-        run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
-
       # The real-site acceptance harness is a standalone crate outside the
       # workspace, so it does not run as part of `cargo test --workspace`. It is
       # guarded on the manifest existing so that CI stays green while the harness
@@ -109,6 +91,82 @@ jobs:
       - name: Real-site acceptance harness
         if: runner.os == 'ubuntu-latest' && hashFiles('tests/real_site_tasks/Cargo.toml') != ''
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
+
+  test262:
+    # Keep the full release-only conformance gate on each platform, but on a
+    # separate runner from workspace checks. A runner shutdown during this
+    # long measurement can then be retried without repeating a green workspace.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install native AVIF dependency (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev
+          pkg-config --atleast-version=1.3.0 dav1d
+
+      - name: Install native AVIF dependency (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install dav1d:x64-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prefix = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/x64-windows"
+          if (!(Test-Path (Join-Path $prefix "lib/dav1d.lib"))) {
+            throw "vcpkg did not install dav1d.lib"
+          }
+          "SYSTEM_DEPS_DAV1D_NO_PKG_CONFIG=1" >> $env:GITHUB_ENV
+          "SYSTEM_DEPS_DAV1D_LIB=dav1d" >> $env:GITHUB_ENV
+          "SYSTEM_DEPS_DAV1D_SEARCH_NATIVE=$(Join-Path $prefix 'lib')" >> $env:GITHUB_ENV
+          "SYSTEM_DEPS_DAV1D_INCLUDE=$(Join-Path $prefix 'include')" >> $env:GITHUB_ENV
+          (Join-Path $prefix "bin") >> $env:GITHUB_PATH
+
+      # Restore the pinned suite before attempting the network fetch; the
+      # runner itself also checks the revision against the compiled-in pin.
+      - name: Cache pinned test262 checkout
+        id: test262-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/test262
+          key: test262-${{ runner.os }}-${{ hashFiles('tools/fetch-test262.sh') }}
+
+      - name: Fetch pinned test262
+        if: steps.test262-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: tools/fetch-test262.sh
+
+      - name: Require pinned conformance inputs
+        shell: bash
+        run: |
+          test -s third_party/test262/.render-revision
+          test -d third_party/test262/test
+          test -s third_party/test262/harness/assert.js
+          test -s third_party/test262/harness/sta.js
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test262-release
+          workspaces: |
+            . -> target
+
+      # Workspace self-tests run without the optional corpus; explicitly run
+      # the official harness compilation here against the required checkout.
+      - name: Official test262 harness self-test
+        run: cargo test --release --locked -p render-core --test test262 runner_tests::official_default_harness_compiles_when_checkout_is_present -- --exact --nocapture
+
+      # The full pinned test262 suite is ignored by the workspace test because
+      # the debug profile times out its generated RegExp property-escape files.
+      # Measure it in release, which is what the checked-in baseline records.
+      - name: test262 conformance gate
+        run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
     # WPT needs a full checkout that is not vendored, so it runs on its own and is

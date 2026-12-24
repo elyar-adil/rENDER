@@ -29,9 +29,19 @@ cargo test --workspace
 All four must pass. CI enforces them. `tools/check.sh` runs them in the same order
 locally.
 
-`cargo test --workspace` includes the test262 conformance gate, which takes about eight
-minutes and holds the build lock. While iterating, scope to `cargo test -p <crate> --lib`
-or name the test targets explicitly.
+`cargo test --workspace` includes the test262 runner self-tests, not the full
+pinned measurement. CI runs the complete release-mode conformance gate in
+separate Linux and Windows jobs so a runner interruption does not require
+repeating the workspace checks. For the same local gate, fetch inputs with
+`tools/fetch-test262.sh` and run:
+
+```sh
+cargo test --release --locked -p render-core --test test262 \
+  pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
+```
+
+The full run can take tens of minutes. While iterating, scope to
+`cargo test -p <crate> --lib` or name the test targets explicitly.
 
 ## Change Guidelines
 
