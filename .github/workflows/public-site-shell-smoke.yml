@@ -1,0 +1,55 @@
+name: Public document-shell smoke (manual, media-free)
+
+# A bounded diagnostic, not a compatibility/release gate. No secrets, account
+# sign-in, CAPTCHA or denial bypass, media playback, or external subresources.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  shell:
+    if: github.ref == 'refs/heads/master' && github.repository == 'elyar-adil/rENDER'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: public-document-shell-smoke
+      - name: Install native headless build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 \
+            libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 \
+            libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 \
+            libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk
+      - name: Build real rENDER document transport and headless browser
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p render-net --example public_document_probe
+          cargo build --locked --release -p render-browser --bin render-headless
+      - name: Verify policy with actual controlled loopback fixture
+        shell: bash
+        env:
+          RENDER_PUBLIC_PROBE: ${{ github.workspace }}/target/release/examples/public_document_probe
+          RENDER_PUBLIC_BROWSER: ${{ github.workspace }}/target/release/render-headless
+        run: python3 tools/test_public_site_smoke.py
+      - name: Observe fixed public HTML routes through normal runner network
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/public_site_smoke.py \
+            --probe target/release/examples/public_document_probe \
+            --browser target/release/render-headless --output public-document-smoke
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('public-document-smoke/report.json') != ''
+        with:
+          name: public-document-shell-smoke
+          if-no-files-found: error
+          path: public-document-smoke/
