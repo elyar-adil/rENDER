@@ -24,10 +24,11 @@ use crate::image::{DecodedImage, ImageLimits, ImageResources};
 use crate::interaction::{FocusNavigationDirection, FocusTransition, sequential_focus_target};
 use crate::invalidation::{InvalidationCursor, InvalidationError, RenderingInvalidationPlan};
 use crate::js::{
-    CompiledScript, DynamicModuleUnit, ElementRect, FetchOutcome, JsError, JsMicrotask, JsRuntime,
-    JsValue, PendingFetch, PendingModuleLoad, RuntimeLimits, ScriptOutcome, TimerRequest,
+    CompiledScript, DynamicModuleUnit, ElementMetrics, ElementRect, FetchOutcome, JsError,
+    JsMicrotask, JsRuntime, JsValue, PendingFetch, PendingModuleLoad, RuntimeLimits, ScriptOutcome,
+    TimerRequest,
 };
-use crate::layout::{FragmentKind, SimpleTextMeasurer};
+use crate::layout::SimpleTextMeasurer;
 use crate::module_graph::{ModuleEntry, ModuleGraph, module_key};
 use crate::paint::{DisplayListDiff, NoGlyphMasks, ReferenceTextShaper};
 use crate::script::{
@@ -764,6 +765,26 @@ impl Page {
         }
         self.geometry_index = geometry.clone();
         self.runtime.install_element_geometry(geometry);
+        self.queue_pending_runtime_microtasks();
+        true
+    }
+
+    /// Install the actual used border, padding and scroll metrics computed by
+    /// a committed layout, with the same revision gate as legacy border boxes.
+    pub fn publish_render_metrics(
+        &mut self,
+        revision: u64,
+        metrics: BTreeMap<u64, ElementMetrics>,
+    ) -> bool {
+        if self.document.dom().revision().as_u64() != revision {
+            return false;
+        }
+        self.geometry_index = metrics
+            .iter()
+            .map(|(&node, metrics)| (node, metrics.border))
+            .collect();
+        self.runtime
+            .install_element_metrics(self.document.dom().revision(), metrics);
         self.queue_pending_runtime_microtasks();
         true
     }
@@ -2081,24 +2102,13 @@ impl Page {
             self.runtime.clear_computed_styles();
             return;
         };
-        let mut index = BTreeMap::new();
-        for fragment in snapshot.layout.fragments.iter() {
-            let FragmentKind::Box(geometry) = &fragment.kind else {
-                continue;
-            };
-            let Some(source) = fragment.source else {
-                continue;
-            };
-            let rect = geometry.border_rect();
-            index.entry(source.as_u64()).or_insert(ElementRect {
-                x: rect.origin.x,
-                y: rect.origin.y,
-                width: rect.size.width,
-                height: rect.size.height,
-            });
-        }
-        self.geometry_index = index.clone();
-        self.runtime.install_element_geometry(index);
+        let metrics = crate::document::element_metrics_from_layout(&snapshot.layout.fragments);
+        self.geometry_index = metrics
+            .iter()
+            .map(|(&node, metrics)| (node, metrics.border))
+            .collect();
+        self.runtime
+            .install_element_metrics(snapshot.revision, metrics);
         self.runtime
             .install_computed_styles(snapshot.revision, &snapshot.styles);
     }

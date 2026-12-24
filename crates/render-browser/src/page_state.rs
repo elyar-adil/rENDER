@@ -98,6 +98,7 @@ const SCRIPT_BATCH_TIME_BUDGET: Duration = Duration::from_millis(150);
 pub(super) struct PageState {
     pub(super) navigation: PageNavigation<CachedRequestHandle>,
     pub(super) page: Page,
+    pub(super) geometry_host: Option<render_browser::geometry::GeometryHandle>,
     /// This document's `localStorage` as of the last sync with the profile.
     /// Changes are reported as a difference from it, so other documents of the
     /// same origin are not overwritten by a stale copy.
@@ -424,6 +425,7 @@ impl PageState {
         Self {
             navigation: PageNavigation::new(source),
             page,
+            geometry_host: None,
             storage_baseline: Vec::new(),
             indexed_db_baseline: String::new(),
             style_sheets: ExternalStyleSheets::default(),
@@ -579,6 +581,7 @@ impl PageState {
         self.attempted_images.clear();
         self.computed_styles.clear();
         self.transition_state = TransitionState::default();
+        self.geometry_host = None;
         self.interaction = interaction_state::initial_state(
             self.page.document().dom(),
             &self.navigation.committed().target.history_url(),
@@ -1003,6 +1006,7 @@ impl PageState {
         preparation: ScriptBatchPreparation,
         cookies: &mut ProfileCookies,
     ) -> bool {
+        self.sync_geometry_interaction();
         self.sync_js_cookies(cookies);
         let revision_before_execution = self.page.document().dom().revision();
         self.fire_script_element_errors(&preparation.diagnostics);
@@ -1327,12 +1331,23 @@ impl PageState {
         Some(result)
     }
 
+    fn sync_geometry_interaction(&mut self) {
+        if self
+            .geometry_host
+            .as_ref()
+            .is_some_and(|host| host.update_interaction(&self.interaction))
+        {
+            self.page.runtime_mut().invalidate_element_geometry();
+        }
+    }
+
     pub(super) fn pump_native_aware(
         &mut self,
         now: Duration,
         turn_budget: usize,
         deadline: Option<Instant>,
     ) -> Result<PagePumpOutcome, PageError> {
+        self.sync_geometry_interaction();
         if self
             .native_input_task
             .is_some_and(|(_, result)| result.is_some())
@@ -1396,6 +1411,7 @@ impl PageState {
         &mut self,
         turn_budget: usize,
     ) -> (bool, HashMap<render_core::event_loop::TaskId, bool>) {
+        self.sync_geometry_interaction();
         // `history.length` reflects the session list as of the turn's start.
         self.page
             .runtime_mut()

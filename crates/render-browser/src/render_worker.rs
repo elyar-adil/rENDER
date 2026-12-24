@@ -1,7 +1,6 @@
 //! Native browser shell for the self-owned Rust rendering pipeline.
 #![allow(clippy::cast_precision_loss)]
 use crate::UserEvent;
-use crate::frame::geometry_from_layout;
 use crate::frame::surface_to_softbuffer;
 use crate::frame::viewport_dimension;
 use render_browser::font_backend::SystemFontBackend;
@@ -126,6 +125,8 @@ pub(super) struct PageRenderFrame {
     pub(super) computed_styles: Option<BTreeMap<render_core::dom::NodeId, ComputedStyle>>,
     pub(super) hover_dependencies: Option<HoverDependencies>,
     pub(super) geometry: Option<BTreeMap<u64, ElementRect>>,
+    pub(super) geometry_metrics: Option<BTreeMap<u64, render_core::js::ElementMetrics>>,
+    pub(super) geometry_fonts: Option<Arc<DocumentFontLoader>>,
     pub(super) document_revision: u64,
     /// Updated transition state, returned on a full render.
     pub(super) transition_state: Option<TransitionState>,
@@ -338,7 +339,12 @@ pub(super) fn process_page_render(
             );
             let content_height = output.layout.fragments.scrollable_content_size.height;
             let viewport_height = output.layout.fragments.viewport.height;
-            let geometry = geometry_from_layout(&output.layout.fragments);
+            let geometry_metrics =
+                render_core::document::element_metrics_from_layout(&output.layout.fragments);
+            let geometry = geometry_metrics
+                .iter()
+                .map(|(&node, metrics)| (node, metrics.border))
+                .collect();
             if env::var_os("RENDER_DEBUG_FRAME").is_some() {
                 eprintln!(
                     "render-browser render stylesheets={} computed_styles={} fragments={} diagnostics={{document:{}, style:{}, layout:{}, display:{}, raster:{}}}",
@@ -468,6 +474,8 @@ pub(super) fn process_page_render(
                 computed_styles: Some(output.styles),
                 hover_dependencies: Some(output.hover_dependencies),
                 geometry: Some(geometry),
+                geometry_metrics: Some(geometry_metrics),
+                geometry_fonts: Some(Arc::new(font_loader.fork_document_table())),
                 document_revision: output.revision.as_u64(),
                 transition_state: Some(transition_state),
                 transition_events: output.transition_events,
@@ -515,6 +523,8 @@ pub(super) fn process_page_render(
                 computed_styles: None,
                 hover_dependencies: None,
                 geometry: None,
+                geometry_metrics: None,
+                geometry_fonts: None,
                 document_revision: job.identity.dom_revision,
                 transition_state: None,
                 transition_events: Vec::new(),

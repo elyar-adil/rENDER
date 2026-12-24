@@ -2249,6 +2249,117 @@ fn get_rect_bounds_reports_installed_geometry() {
 }
 
 #[test]
+fn geometry_host_reads_once_per_dirty_dom_revision() {
+    use std::{cell::Cell, rc::Rc};
+
+    #[derive(Debug)]
+    struct CountedGeometry {
+        node: render_dom::NodeId,
+        calls: Rc<Cell<u32>>,
+    }
+
+    impl crate::GeometryHost for CountedGeometry {
+        fn layout(
+            &mut self,
+            _dom: &render_dom::Dom,
+            _viewport: ElementRect,
+            _device_pixel_ratio: f64,
+        ) -> BTreeMap<u64, crate::ElementMetrics> {
+            let call = self.calls.get() + 1;
+            self.calls.set(call);
+            let width = (call * 100) as f32;
+            BTreeMap::from([(
+                self.node.as_u64(),
+                crate::ElementMetrics {
+                    border: ElementRect {
+                        width,
+                        height: 30.0,
+                        ..ElementRect::default()
+                    },
+                    fragmented_borders: None,
+                    client_width: width - 8.0,
+                    client_height: 22.0,
+                    client_left: 4.0,
+                    client_top: 4.0,
+                    scroll_width: width + 40.0,
+                    scroll_height: 80.0,
+                },
+            )])
+        }
+    }
+
+    let mut parsed = parse_document("<!doctype html><p id='p'>x</p>");
+    let body =
+        crate::runtime::builtins::dom::find_body_node(&parsed.dom, parsed.dom.document()).unwrap();
+    let node = parsed.dom.children(body).unwrap()[0];
+    let calls = Rc::new(Cell::new(0));
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime.install_geometry_host(Box::new(CountedGeometry {
+        node,
+        calls: Rc::clone(&calls),
+    }));
+    let outcome = runtime.execute(&mut parsed.dom, r"
+        var p = document.getElementById('p');
+        var initial = [p.offsetWidth, p.clientWidth, p.scrollWidth, p.getBoundingClientRect().width].join(',');
+        p.style.width = '200px';
+        initial + '|' + [p.getBoundingClientRect().width, p.clientWidth, p.offsetWidth, p.scrollWidth].join(',');
+    ").unwrap();
+    assert_eq!(
+        outcome.value,
+        JsValue::String("100,92,140,100|200,192,200,240".into())
+    );
+    assert_eq!(
+        calls.get(),
+        2,
+        "clean property reads cannot trigger extra layout"
+    );
+    runtime.invalidate_element_geometry();
+    let outcome = runtime.execute(&mut parsed.dom, "p.clientWidth").unwrap();
+    assert_eq!(outcome.value, JsValue::Number(292.0));
+    assert_eq!(calls.get(), 3);
+}
+
+#[test]
+fn cssom_fragmented_rects_preserve_pieces_and_do_not_hit_union_gaps() {
+    let mut parsed = parse_document("<!doctype html><p id='p'>x</p>");
+    let body =
+        crate::runtime::builtins::dom::find_body_node(&parsed.dom, parsed.dom.document()).unwrap();
+    let node = parsed.dom.children(body).unwrap()[0];
+    let first = ElementRect {
+        x: 10.0,
+        y: 10.0,
+        width: 30.0,
+        height: 10.0,
+    };
+    let second = ElementRect {
+        x: 20.0,
+        y: 40.0,
+        width: 50.0,
+        height: 10.0,
+    };
+    let mut metrics = crate::ElementMetrics {
+        border: first,
+        ..crate::ElementMetrics::default()
+    };
+    metrics.add_border_fragment(second);
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime.install_element_metrics(
+        parsed.dom.revision(),
+        BTreeMap::from([(node.as_u64(), metrics)]),
+    );
+    let outcome = runtime.execute(&mut parsed.dom, r"
+      var p = document.getElementById('p'), union = p.getBoundingClientRect(), rects = p.getClientRects();
+      [union.x, union.y, union.width, union.height, rects.length, rects[0].y, rects[1].y,
+       document.elementFromPoint(15, 15) === p, document.elementFromPoint(25,45) === p,
+       document.elementFromPoint(25,30) === null].join(',');
+    ").unwrap();
+    assert_eq!(
+        outcome.value,
+        JsValue::String("10,10,60,40,2,10,40,true,true,true".into())
+    );
+}
+
+#[test]
 fn get_attribute_node_returns_a_live_attr_wrapper_and_null_when_absent() {
     let mut parsed = parse_document("<!doctype html><p id='p' data-X='1'>x</p>");
     let mut runtime = JsRuntime::new(&parsed.dom);

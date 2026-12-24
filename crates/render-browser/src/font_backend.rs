@@ -1095,7 +1095,7 @@ struct FontState {
 pub struct SystemFontBackend {
     /// The installed faces. Immutable after `load`, so it needs no lock and the
     /// `local()` lookup it serves is available while a table is being rebuilt.
-    installed: InstalledFaces,
+    installed: Arc<InstalledFaces>,
     /// The current table.
     state: RwLock<FontState>,
     /// The generation currently published, readable without taking the write lock
@@ -1161,7 +1161,7 @@ impl SystemFontBackend {
             .with_fallback(&installed.fallback);
         let loaded = installed.loaded.clone();
         Ok(Self {
-            installed,
+            installed: Arc::new(installed),
             state: RwLock::new(FontState {
                 table,
                 loaded,
@@ -1171,6 +1171,29 @@ impl SystemFontBackend {
             instances: RwLock::new(HashMap::new()),
             glyph_cache: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Use the same platform faces for synchronous layout without sharing the
+    /// worker's mutable current-document font table. Installed face slots
+    /// remain Arc-backed and lazy; no font scan or I/O occurs here.
+    #[must_use]
+    pub fn fork_document_table(&self) -> Self {
+        let installed = Arc::clone(&self.installed);
+        let table = FaceTable::empty()
+            .with_installed_families(installed.families.clone())
+            .with_fallback(&installed.fallback);
+        let loaded = installed.loaded.clone();
+        Self {
+            installed,
+            state: RwLock::new(FontState {
+                table,
+                loaded,
+                generation: 1,
+            }),
+            published_generation: AtomicU64::new(1),
+            instances: RwLock::new(HashMap::new()),
+            glyph_cache: Mutex::new(HashMap::new()),
+        }
     }
 
     /// Installs a document's `@font-face` faces, replacing any previous document's.

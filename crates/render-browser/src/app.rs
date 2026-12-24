@@ -1249,16 +1249,59 @@ impl BrowserApp {
                 0.0,
                 page.scroll.offset_y(),
             );
-            if let Some(geometry) = frame.geometry {
-                let _published = page
-                    .page
-                    .publish_render_geometry(frame.document_revision, geometry);
-            }
             if let Some(style_sheets) = frame.applied_style_sheets {
                 page.style_sheets = style_sheets;
                 page.style_batch = None;
                 page.styles_resolved = true;
                 self.tabs.set_loading(id, false);
+            }
+            if let Some(font_loader) = frame.geometry_fonts {
+                let (_, canvas_images) = page.page.publish_render_resources();
+                let mut images = page.images.clone();
+                if let Err(error) = images.overlay(&canvas_images, ImageLimits::default()) {
+                    eprintln!("render-browser could not publish geometry canvas pixels: {error}");
+                }
+                let context = render_browser::geometry::GeometryContext {
+                    quirks_mode: page.page.document().quirks_mode(),
+                    base_url: page.navigation.committed().target.history_url(),
+                    styles: page.style_sheets.clone(),
+                    images,
+                    interaction: page.interaction.clone(),
+                    transitions: page.transition_state.clone(),
+                    options: render_core::document::DocumentRenderOptions {
+                        device_scale: completed.identity.device_scale,
+                        color_scheme: if completed.identity.dark_mode {
+                            render_core::css::selector::ColorScheme::Dark
+                        } else {
+                            render_core::css::selector::ColorScheme::Light
+                        },
+                        ..render_core::document::DocumentRenderOptions::default()
+                    },
+                    document_started: page.created_at,
+                    font_loader,
+                };
+                if let Some(host) = &page.geometry_host {
+                    host.update(context);
+                    page.page.runtime_mut().invalidate_element_geometry();
+                } else {
+                    let host = render_browser::geometry::GeometryHandle::new(
+                        Arc::new(self.fonts.fork_document_table()),
+                        context,
+                    );
+                    page.page
+                        .runtime_mut()
+                        .install_geometry_host(Box::new(host.clone()));
+                    page.geometry_host = Some(host);
+                }
+            }
+            if let Some(metrics) = frame.geometry_metrics {
+                let _published = page
+                    .page
+                    .publish_render_metrics(frame.document_revision, metrics);
+            } else if let Some(geometry) = frame.geometry {
+                let _published = page
+                    .page
+                    .publish_render_geometry(frame.document_revision, geometry);
             }
             // HTML's "update the style sheet" steps fire `load` after the
             // sheet is applied and `error` when its fetch fails. Deferring
@@ -3790,6 +3833,18 @@ impl BrowserApp {
             ) {
                 let _ = page.page.queue_dom_event(PageDomEvent::new(owner, "error"));
             }
+        }
+        if let Some(host) = &page.geometry_host {
+            // The queued load/error callback can run before the worker's next
+            // paint commit. Publish decoded image inputs now for any forced
+            // layout it requests, without synchronously painting a frame.
+            let (_, canvas_images) = page.page.publish_render_resources();
+            let mut images = page.images.clone();
+            if let Err(error) = images.overlay(&canvas_images, ImageLimits::default()) {
+                eprintln!("render-browser could not publish geometry image pixels: {error}");
+            }
+            host.update_images(images);
+            page.page.runtime_mut().invalidate_element_geometry();
         }
         // Every applied image result marks the page dirty, not only one that
         // decoded something. A result whose pixels were stale or failed still

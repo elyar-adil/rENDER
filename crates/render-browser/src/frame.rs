@@ -6,8 +6,10 @@
 
 use std::num::NonZeroU32;
 
+#[cfg(test)]
 use render_core::js::ElementRect;
-use render_core::layout::{FragmentKind, FragmentTree};
+#[cfg(test)]
+use render_core::layout::FragmentTree;
 use render_core::paint::Surface;
 use softbuffer::Rect as SoftBufferRect;
 use winit::dpi::PhysicalSize;
@@ -183,24 +185,12 @@ pub(crate) fn surface_to_softbuffer(surface: &Surface) -> Vec<u32> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn geometry_from_layout(
     fragments: &FragmentTree,
 ) -> std::collections::BTreeMap<u64, ElementRect> {
-    let mut geometry = std::collections::BTreeMap::new();
-    for fragment in fragments.iter() {
-        let FragmentKind::Box(box_geometry) = &fragment.kind else {
-            continue;
-        };
-        let Some(source) = fragment.source else {
-            continue;
-        };
-        let rect = box_geometry.border_rect();
-        geometry.entry(source.as_u64()).or_insert(ElementRect {
-            x: rect.origin.x,
-            y: rect.origin.y,
-            width: rect.size.width,
-            height: rect.size.height,
-        });
-    }
-    geometry
+    render_core::document::element_metrics_from_layout(fragments)
+        .into_iter()
+        .map(|(node, metrics)| (node, metrics.border))
+        .collect()
 }

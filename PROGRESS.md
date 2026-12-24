@@ -47,6 +47,13 @@ it against the crate's own previous count rather than taking the report at face 
 
 ## WPT-first roadmap and real-site acceptance (2026-12-24)
 
+- CSSOM View: actual shared layout-only dirty-read flush fixes first-parser and
+  same-handler geometry, distinguishes used border/client/scroll dimensions,
+  and preserves real font/layout context. Native trusted click and Chrome
+  oracle verified immediate size reads; selected pinned official script gate
+  improves from 1/17 to 11/17, with all six remaining failures reported.
+  Nested visual scrolling, offset coordinates, transforms and root/fragment
+  special cases are still open; see `docs/wpt.md`.
 - Prioritize actual WPT behavior and reusable browser primitives over site-specific
   workarounds. The first mandatory selected visual gate is 213 CSS Display pairs:
   22 pass, 4 fail, 187 unsupported, 0 crash or infrastructure failures, at the

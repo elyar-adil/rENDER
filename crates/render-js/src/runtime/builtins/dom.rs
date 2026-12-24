@@ -80,20 +80,17 @@ impl JsRuntime {
                 let document_x = (x + f64::from(self.viewport.x)) as f32;
                 #[allow(clippy::cast_possible_truncation)]
                 let document_y = (y + f64::from(self.viewport.y)) as f32;
+                self.ensure_element_geometry(dom);
                 let mut best: Option<(f32, u64, NodeId)> = None;
                 for (raw, rect) in &self.element_geometry {
-                    if document_x < rect.x
-                        || document_y < rect.y
-                        || document_x >= rect.x + rect.width
-                        || document_y >= rect.y + rect.height
-                    {
+                    let Some(area) = self.geometry_hit_area(*raw, *rect, document_x, document_y)
+                    else {
                         continue;
-                    }
+                    };
                     let node = NodeId::from_u64(*raw);
                     if dom.root_node(node, false) != root {
                         continue;
                     }
-                    let area = rect.width * rect.height;
                     let replace = best.is_none_or(|(best_area, best_raw, _)| {
                         area < best_area || (area == best_area && *raw > best_raw)
                     });
@@ -119,20 +116,18 @@ impl JsRuntime {
                 let document_x = (x + f64::from(self.viewport.x)) as f32;
                 #[allow(clippy::cast_possible_truncation)]
                 let document_y = (y + f64::from(self.viewport.y)) as f32;
+                self.ensure_element_geometry(dom);
                 let mut hits: Vec<(f32, u64, NodeId)> = Vec::new();
                 for (raw, rect) in &self.element_geometry {
-                    if document_x < rect.x
-                        || document_y < rect.y
-                        || document_x >= rect.x + rect.width
-                        || document_y >= rect.y + rect.height
-                    {
+                    let Some(area) = self.geometry_hit_area(*raw, *rect, document_x, document_y)
+                    else {
                         continue;
-                    }
+                    };
                     let node = NodeId::from_u64(*raw);
                     if dom.root_node(node, false) != root {
                         continue;
                     }
-                    hits.push((rect.width * rect.height, *raw, node));
+                    hits.push((area, *raw, node));
                 }
                 // DOM Painting Order: the topmost hit is the smallest painted
                 // box, with document order breaking ties. Geometry carries no
@@ -1109,17 +1104,29 @@ impl JsRuntime {
         self.wrap_node(dom, image)
     }
 
+    // A bounding rect can span blank space between line/page fragments.
+    // Existing area-based hit ordering is approximate, but must at least
+    // require a real painted fragment rather than a point in that union gap.
+    fn geometry_hit_area(&self, raw: u64, border: ElementRect, x: f32, y: f32) -> Option<f32> {
+        let area = |rect: &ElementRect| {
+            (x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height)
+                .then_some(rect.width * rect.height)
+        };
+        if let Some(rects) = self
+            .element_metrics
+            .get(&raw)
+            .and_then(|metrics| metrics.fragmented_borders.as_ref())
+        {
+            rects.iter().filter_map(area).min_by(f32::total_cmp)
+        } else {
+            area(&border)
+        }
+    }
+
     pub(in crate::runtime) fn element_rect_value(&mut self, node: NodeId) -> JsValue {
-        let mut rect = self
-            .element_geometry
-            .get(&node.as_u64())
-            .copied()
-            .unwrap_or(ElementRect {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 0.0,
-            });
+        let Some(mut rect) = self.element_geometry.get(&node.as_u64()).copied() else {
+            return self.rect_value(ElementRect::default());
+        };
         rect.x -= self.viewport.x;
         rect.y -= self.viewport.y;
         self.rect_value(rect)

@@ -897,10 +897,66 @@ pub struct ConsoleMessage {
 /// Border-box geometry of one element in CSS pixels, captured from the latest
 /// layout pass and installed into the runtime by the embedding. Values are
 /// stale by at most one render turn; elements without boxes read as zero.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub struct ElementRect {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
+}
+
+/// Used layout metrics in CSS pixels. A border box, visible padding box,
+/// and scrolling area are different CSSOM View concepts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ElementMetrics {
+    /// Bounding union of non-empty border boxes, or the first box when all
+    /// are empty. Extra fragment storage is allocated only for split boxes.
+    pub border: ElementRect,
+    pub fragmented_borders: Option<Vec<ElementRect>>,
+    pub client_width: f32,
+    pub client_height: f32,
+    pub client_left: f32,
+    pub client_top: f32,
+    pub scroll_width: f32,
+    pub scroll_height: f32,
+}
+
+impl ElementMetrics {
+    /// Add another real border box of this same element. Anonymous/generated
+    /// content has no DOM source and is not attributed to its host.
+    pub fn add_border_fragment(&mut self, rect: ElementRect) {
+        self.fragmented_borders
+            .get_or_insert_with(|| vec![self.border])
+            .push(rect);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        if self.border.width <= 0.0 || self.border.height <= 0.0 {
+            self.border = rect;
+            return;
+        }
+        let x = self.border.x.min(rect.x);
+        let y = self.border.y.min(rect.y);
+        let right = (self.border.x + self.border.width).max(rect.x + rect.width);
+        let bottom = (self.border.y + self.border.height).max(rect.y + rect.height);
+        self.border = ElementRect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        };
+    }
+}
+
+/// The embedding resolves geometry with the same layout engine used for paint.
+/// The runtime invokes this only when a geometry read sees a dirty revision.
+/// Keeping it a host boundary also leaves standalone ECMAScript runtimes free
+/// of layout, fonts and browser resource state.
+pub trait GeometryHost: std::fmt::Debug {
+    fn layout(
+        &mut self,
+        dom: &render_dom::Dom,
+        viewport: ElementRect,
+        device_pixel_ratio: f64,
+    ) -> std::collections::BTreeMap<u64, ElementMetrics>;
 }

@@ -326,15 +326,31 @@ impl JsRuntime {
             NativeFunction::CancelAnimationFrame => Ok(self.cancel_timer(arguments)),
             NativeFunction::GetBoundingClientRect => {
                 let node = self.require_node(receiver)?;
+                self.ensure_element_geometry(dom);
                 Ok(self.element_rect_value(node))
             }
             NativeFunction::GetClientRects => {
                 let node = self.require_node(receiver)?;
-                let rects = if self.element_geometry.contains_key(&node.as_u64()) {
-                    vec![self.element_rect_value(node)]
-                } else {
-                    Vec::new()
-                };
+                self.ensure_element_geometry(dom);
+                let borders = self
+                    .element_metrics
+                    .get(&node.as_u64())
+                    .and_then(|metrics| metrics.fragmented_borders.clone())
+                    .unwrap_or_else(|| {
+                        self.element_geometry
+                            .get(&node.as_u64())
+                            .copied()
+                            .into_iter()
+                            .collect()
+                    });
+                let rects = borders
+                    .into_iter()
+                    .map(|mut rect| {
+                        rect.x -= self.viewport.x;
+                        rect.y -= self.viewport.y;
+                        self.rect_value(rect)
+                    })
+                    .collect::<Vec<_>>();
                 Ok(JsValue::Object(self.create_array_from_values(&rects)?))
             }
             NativeFunction::ScrollIntoView => self.scroll_into_view(dom, receiver, arguments),

@@ -1,0 +1,141 @@
+//! Synchronous CSSOM geometry reads share the document renderer's layout phase.
+//! Layout runs only on a dirty read; a fresh committed frame installs identical
+//! metrics without a second cascade or raster. Native render workers and this
+//! resolver keep separate mutable document font tables.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Instant;
+
+use render_core::css::selector::InteractionState;
+use render_core::css::transition::TransitionState;
+use render_core::document::{
+    DocumentBackends, DocumentRenderOptions, ExternalStyleSheets, element_metrics_from_layout,
+    layout_document_geometry,
+};
+use render_core::dom::Dom;
+use render_core::html::QuirksMode;
+use render_core::image::ImageResources;
+use render_core::js::{ElementMetrics, ElementRect, GeometryHost};
+use render_core::layout::PhysicalSize;
+use render_net::Url;
+
+use crate::font_backend::SystemFontBackend;
+use crate::font_faces::{DocumentFontLoader, SystemFontFaceInstaller};
+
+pub struct GeometryContext {
+    pub quirks_mode: QuirksMode,
+    pub base_url: Url,
+    pub styles: ExternalStyleSheets,
+    pub images: ImageResources,
+    pub interaction: InteractionState,
+    pub transitions: TransitionState,
+    pub options: DocumentRenderOptions,
+    pub document_started: Instant,
+    pub font_loader: Arc<DocumentFontLoader>,
+}
+
+struct Resolver {
+    fonts: Arc<SystemFontBackend>,
+    context: GeometryContext,
+}
+
+#[derive(Clone)]
+pub struct GeometryHandle(Rc<RefCell<Resolver>>);
+
+impl std::fmt::Debug for GeometryHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GeometryHandle { .. }")
+    }
+}
+
+impl GeometryHandle {
+    #[must_use]
+    pub fn new(fonts: Arc<SystemFontBackend>, context: GeometryContext) -> Self {
+        Self(Rc::new(RefCell::new(Resolver { fonts, context })))
+    }
+
+    pub fn update(&self, context: GeometryContext) {
+        self.0.borrow_mut().context = context;
+    }
+
+    /// Image decode can unblock an onload handler before the background
+    /// renderer commits its new frame. Read the actual current image store.
+    pub fn update_images(&self, images: ImageResources) {
+        self.0.borrow_mut().context.images = images;
+    }
+
+    /// Interaction-dependent selector changes can invalidate layout even at
+    /// the same DOM revision. Only mark the snapshot dirty if state changed.
+    #[must_use]
+    pub fn update_interaction(&self, interaction: &InteractionState) -> bool {
+        let mut resolver = self.0.borrow_mut();
+        if &resolver.context.interaction == interaction {
+            return false;
+        }
+        resolver.context.interaction = interaction.clone();
+        true
+    }
+}
+
+impl GeometryHost for GeometryHandle {
+    fn layout(
+        &mut self,
+        dom: &Dom,
+        viewport: ElementRect,
+        device_pixel_ratio: f64,
+    ) -> BTreeMap<u64, ElementMetrics> {
+        let timing = std::env::var_os("RENDER_GEOMETRY_TIMING")
+            .is_some()
+            .then(Instant::now);
+        let resolver = self.0.borrow();
+        let context = &resolver.context;
+        let mut options = context.options;
+        options.layout.viewport = PhysicalSize {
+            width: viewport.width,
+            height: viewport.height,
+        };
+        // The browser publishes its native f32 device scale to the runtime
+        // as a JS number (f64); pass it back in the renderer's actual type.
+        #[allow(clippy::cast_possible_truncation)]
+        let device_scale = device_pixel_ratio as f32;
+        options.device_scale = device_scale;
+        options.animation_time = context.document_started.elapsed().as_secs_f32();
+        let installer = SystemFontFaceInstaller {
+            backend: &resolver.fonts,
+            loader: &context.font_loader,
+        };
+        // A read must not consume transition events owned by the next full
+        // render. Sample from its last committed transition state instead.
+        let mut transitions = context.transitions.clone();
+        let layout = layout_document_geometry(
+            dom,
+            dom.document(),
+            context.quirks_mode,
+            options,
+            DocumentBackends {
+                text_measurer: resolver.fonts.as_ref(),
+                text_shaper: resolver.fonts.as_ref(),
+                glyph_masks: resolver.fonts.as_ref(),
+                font_face_installer: Some(&installer),
+            },
+            Some(&context.base_url),
+            &context.styles,
+            &context.images,
+            &context.interaction,
+            &mut transitions,
+        );
+        let metrics = element_metrics_from_layout(&layout.fragments);
+        if let Some(started) = timing {
+            eprintln!(
+                "geometry-sync revision={} boxes={} elapsed_us={}",
+                dom.revision().as_u64(),
+                metrics.len(),
+                started.elapsed().as_micros()
+            );
+        }
+        metrics
+    }
+}

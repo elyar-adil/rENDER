@@ -2042,7 +2042,24 @@ fn rendered_elements(
     rendered
 }
 
-fn render_dom(
+struct PreparedLayout {
+    ua_sheet: StyleSheet,
+    collected: CollectedStyleSheets,
+    styles: BTreeMap<NodeId, ComputedStyle>,
+    formatting: FormattingTree,
+    layout: LayoutOutput,
+    inline_images: Option<ImageResources>,
+    inline_svg_diagnostics: Vec<InlineSvgDiagnostic>,
+    match_context: MatchContext,
+    hover_dependencies: HoverDependencies,
+    transition_events: Vec<TransitionEvent>,
+    stages: RenderStageTimings,
+}
+
+/// Run exactly the style and layout phases used by full painting. In particular,
+/// container-query feedback, animated used values and intrinsic image dimensions
+/// are not approximated by a second CSSOM-specific solver.
+fn prepare_layout(
     dom: &Dom,
     root: NodeId,
     quirks_mode: QuirksMode,
@@ -2050,15 +2067,10 @@ fn render_dom(
     backends: DocumentBackends<'_>,
     environment: RenderEnvironment<'_>,
     transitions: &mut TransitionState,
-) -> DocumentRenderOutput {
+) -> PreparedLayout {
     let stage_timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
-    let render_started = std::time::Instant::now();
     let mut stages = RenderStageTimings::default();
     let mut stage_mark = std::time::Instant::now();
-    let mut options = options;
-    // The used color scheme is a single answer for the frame: media queries,
-    // `light-dark()` and the palette's system colors must not disagree.
-    options.display_list.palette.dark = options.color_scheme == ColorScheme::Dark;
     let stage_elapsed = |name: &str, mark: &mut std::time::Instant| {
         let now = std::time::Instant::now();
         let elapsed = now.duration_since(*mark);
@@ -2346,6 +2358,68 @@ fn render_dom(
         );
         dump_fragment_tree(dom, &styles, &layout.fragments);
     }
+    PreparedLayout {
+        ua_sheet,
+        collected,
+        styles,
+        formatting,
+        layout,
+        inline_images,
+        inline_svg_diagnostics,
+        match_context,
+        hover_dependencies,
+        transition_events,
+        stages,
+    }
+}
+
+fn render_dom(
+    dom: &Dom,
+    root: NodeId,
+    quirks_mode: QuirksMode,
+    options: DocumentRenderOptions,
+    backends: DocumentBackends<'_>,
+    environment: RenderEnvironment<'_>,
+    transitions: &mut TransitionState,
+) -> DocumentRenderOutput {
+    let stage_timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
+    let render_started = std::time::Instant::now();
+    let mut options = options;
+    // The used color scheme is a single answer for the frame: media queries,
+    // `light-dark()` and the palette's system colors must not disagree.
+    options.display_list.palette.dark = options.color_scheme == ColorScheme::Dark;
+    let PreparedLayout {
+        ua_sheet,
+        collected,
+        styles,
+        formatting,
+        layout,
+        inline_images,
+        inline_svg_diagnostics,
+        match_context,
+        hover_dependencies,
+        transition_events,
+        mut stages,
+    } = prepare_layout(
+        dom,
+        root,
+        quirks_mode,
+        options,
+        backends,
+        environment,
+        transitions,
+    );
+    let images = inline_images.as_ref().or(environment.images);
+    let mut stage_mark = std::time::Instant::now();
+    let stage_elapsed = |name: &str, mark: &mut std::time::Instant| {
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(*mark);
+        if stage_timing {
+            eprintln!("stage {name}: {elapsed:?}");
+        }
+        *mark = now;
+        elapsed
+    };
     // A frame's content box is known only after the embedding layout has run,
     // so nested documents are rendered here, between the two parent stages.
     // Their viewports become surface images in `image_resources`, and the
@@ -2472,6 +2546,87 @@ fn render_dom(
         transition_events,
         frames,
     }
+}
+
+/// CSSOM View values derived from the used box geometry. The viewport and
+/// overflow clip are CSS pixel dimensions, without raster scale.
+#[must_use]
+pub fn element_metrics_from_layout(
+    fragments: &crate::layout::FragmentTree,
+) -> BTreeMap<u64, render_js::ElementMetrics> {
+    use render_js::{ElementMetrics, ElementRect};
+    let mut result = BTreeMap::new();
+    for fragment in fragments.reachable_fragments() {
+        let (FragmentKind::Box(geometry), Some(source)) = (&fragment.kind, fragment.source) else {
+            continue;
+        };
+        let border = geometry.border_rect();
+        let padding = geometry.padding_rect();
+        let scroll = fragments
+            .scrollport(fragment.id)
+            .map_or(padding.size, |port| port.scrollable);
+        let rect = ElementRect {
+            x: border.origin.x,
+            y: border.origin.y,
+            width: border.size.width,
+            height: border.size.height,
+        };
+        result
+            .entry(source.as_u64())
+            .and_modify(|metrics: &mut ElementMetrics| {
+                metrics.add_border_fragment(rect);
+            })
+            .or_insert(ElementMetrics {
+                border: rect,
+                fragmented_borders: None,
+                client_width: padding.size.width,
+                client_height: padding.size.height,
+                client_left: geometry.border.left,
+                client_top: geometry.border.top,
+                scroll_width: scroll.width,
+                scroll_height: scroll.height,
+            });
+    }
+    result
+}
+
+/// A synchronous layout snapshot for script geometry APIs, without display-list
+/// construction, nested-frame painting, or viewport rasterization. The DOM is
+/// borrowed from the executing realm, not reparsed or copied.
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the geometry query needs the same render context as painting"
+)]
+pub fn layout_document_geometry(
+    dom: &Dom,
+    root: NodeId,
+    quirks_mode: QuirksMode,
+    options: DocumentRenderOptions,
+    backends: DocumentBackends<'_>,
+    base_url: Option<&Url>,
+    external: &ExternalStyleSheets,
+    images: &ImageResources,
+    interaction: &InteractionState,
+    transitions: &mut TransitionState,
+) -> LayoutOutput {
+    prepare_layout(
+        dom,
+        root,
+        quirks_mode,
+        options,
+        backends,
+        RenderEnvironment {
+            base_url,
+            external,
+            images: Some(images),
+            interaction,
+            frames: &FrameDocuments::new(),
+            frame_depth: 0,
+        },
+        transitions,
+    )
+    .layout
 }
 
 /// Render every direct-child iframe of the document whose layout is `layout`.
@@ -3232,6 +3387,167 @@ mod tests {
     use crate::layout::{FragmentKind, PhysicalPoint, PhysicalSize};
     use crate::paint::{Color, DisplayCommand};
     use url::Url;
+
+    #[test]
+    fn layout_only_cssom_snapshot_matches_the_full_document_layout() {
+        let document = Document::parse(
+            r#"<!doctype html>
+<style>
+#outer { container-type:inline-size; width: 300px; }
+#box { width: 50%; border: 4px solid black; padding: 8px; overflow: auto; height: 65px; }
+@container (min-width: 200px) { #box { width: 65%; } }
+#inside { width: 350px; height: 130px; }
+</style>
+<div id="outer"><div id="box"><div id="inside"></div></div></div>"#,
+        );
+        let options = DocumentRenderOptions::default();
+        let backends = DocumentBackends {
+            text_measurer: &crate::layout::SimpleTextMeasurer,
+            text_shaper: &crate::paint::ReferenceTextShaper,
+            glyph_masks: &crate::paint::NoGlyphMasks,
+            font_face_installer: None,
+        };
+        let url = Url::parse("https://layout.example/").unwrap();
+        let sheets = ExternalStyleSheets::default();
+        let images = ImageResources::default();
+        let interaction = InteractionState::default();
+        let full = document.render_with_interaction_and_transitions(
+            options,
+            backends,
+            &url,
+            &sheets,
+            &images,
+            &interaction,
+            &mut TransitionState::default(),
+        );
+        let cssom = super::layout_document_geometry(
+            document.dom(),
+            document.dom().document(),
+            document.quirks_mode(),
+            options,
+            backends,
+            Some(&url),
+            &sheets,
+            &images,
+            &interaction,
+            &mut TransitionState::default(),
+        );
+        assert_eq!(cssom.fragments, full.layout.fragments);
+        let metrics = super::element_metrics_from_layout(&cssom.fragments);
+        let box_metrics = &metrics[&target_id(document.dom(), "#box").as_u64()];
+        assert_eq!(box_metrics.client_width, 211.0);
+        assert_eq!(box_metrics.border.width, 219.0);
+        assert_eq!(box_metrics.client_left, 4.0);
+        // This test verifies the new CSSOM path against the actual final
+        // layout, not a guessed scroll extent. The existing scrollport solver
+        // incorrectly excludes a wide block's border when its used end
+        // margin is negative; that separately diagnosed issue remains open.
+        let box_source = target_id(document.dom(), "#box");
+        let painted_box = full
+            .layout
+            .fragments
+            .reachable_fragments()
+            .find(|fragment| fragment.source == Some(box_source))
+            .unwrap();
+        let scrollport = full.layout.fragments.scrollport(painted_box.id).unwrap();
+        assert_eq!(box_metrics.scroll_width, scrollport.scrollable.width);
+        assert_eq!(box_metrics.scroll_height, scrollport.scrollable.height);
+    }
+
+    #[test]
+    fn cssom_geometry_excludes_abandoned_fragments_and_unions_real_split_boxes() {
+        use crate::layout::{
+            BoxGeometry, EdgeSizes, Fragment, FragmentId, FragmentTree, PhysicalRect,
+        };
+        let document =
+            Document::parse("<!doctype html><div id='live'></div><div id='orphan'></div>");
+        let output = document.render_reference(DocumentRenderOptions::default());
+        let formatting_node = output.formatting.root();
+        let live = target_id(document.dom(), "#live");
+        let orphan = target_id(document.dom(), "#orphan");
+        let box_fragment = |index, source, rect, children| Fragment {
+            id: FragmentId::from_index(index),
+            formatting_node,
+            source,
+            rect,
+            kind: FragmentKind::Box(BoxGeometry {
+                margin: EdgeSizes::default(),
+                border: EdgeSizes::default(),
+                padding: EdgeSizes::default(),
+                content_rect: rect,
+            }),
+            children,
+        };
+        let tree = FragmentTree::new(
+            document.dom().revision(),
+            PhysicalSize {
+                width: 800.0,
+                height: 600.0,
+            },
+            FragmentId::from_index(0),
+            vec![
+                box_fragment(
+                    0,
+                    None,
+                    PhysicalRect::new(0.0, 0.0, 800.0, 600.0),
+                    [3, 4, 5, 6]
+                        .into_iter()
+                        .map(FragmentId::from_index)
+                        .collect(),
+                ),
+                box_fragment(
+                    1,
+                    Some(live),
+                    PhysicalRect::new(500.0, 500.0, 90.0, 90.0),
+                    vec![],
+                ),
+                box_fragment(
+                    2,
+                    Some(orphan),
+                    PhysicalRect::new(900.0, 900.0, 10.0, 10.0),
+                    vec![],
+                ),
+                box_fragment(
+                    3,
+                    Some(live),
+                    PhysicalRect::new(10.0, 20.0, 30.0, 10.0),
+                    vec![],
+                ),
+                box_fragment(
+                    4,
+                    Some(live),
+                    PhysicalRect::new(20.0, 40.0, 40.0, 10.0),
+                    vec![],
+                ),
+                box_fragment(
+                    5,
+                    Some(live),
+                    PhysicalRect::new(200.0, 300.0, 0.0, 10.0),
+                    vec![],
+                ),
+                box_fragment(
+                    6,
+                    None,
+                    PhysicalRect::new(600.0, 600.0, 100.0, 100.0),
+                    vec![],
+                ),
+            ],
+        );
+        let metrics = super::element_metrics_from_layout(&tree);
+        assert_eq!(metrics.len(), 1);
+        let actual = &metrics[&live.as_u64()];
+        assert_eq!(
+            actual.border,
+            render_js::ElementRect {
+                x: 10.0,
+                y: 20.0,
+                width: 50.0,
+                height: 30.0
+            }
+        );
+        assert_eq!(actual.fragmented_borders.as_ref().map(Vec::len), Some(3));
+        assert!(!metrics.contains_key(&orphan.as_u64()));
+    }
 
     fn target_id(dom: &Dom, selector: &str) -> NodeId {
         let selectors = parse_selector_list(selector).expect("test selector must parse");

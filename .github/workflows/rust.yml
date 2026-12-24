@@ -324,7 +324,7 @@ jobs:
           git -C "$root" config remote.origin.partialclonefilter blob:none
           git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
           git -C "$root" sparse-checkout init --cone
-          git -C "$root" sparse-checkout set css/css-display css/css-flexbox/abspos css/css-flexbox/reference css/css-flexbox/support css/css-grid/alignment css/css-grid/reference css/css-grid/support css/reference css/support common resources fonts
+          git -C "$root" sparse-checkout set css/css-display css/css-flexbox/abspos css/css-flexbox/reference css/css-flexbox/support css/css-grid/alignment css/css-grid/reference css/css-grid/support css/cssom-view css/reference css/support common resources fonts
           git -C "$root" checkout --detach FETCH_HEAD
           test "$(git -C "$root" rev-parse HEAD)" = "$revision"
           printf '%s' "$revision" > "$root/.render-revision"
@@ -429,6 +429,22 @@ jobs:
               cargo test --release --locked -p render-browser --test wpt_reftests \
                 -- --ignored --exact official_wpt_reftests --nocapture
           done | tee "$RUNNER_TEMP/wpt-flex-static-position-results.log"
+
+      - name: Official CSSOM View sync geometry regression
+        id: wpt-cssom-view
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p render-browser --bin render-headless
+          python3 tools/wpt/probe-cssom-view.py --binary target/release/render-headless \
+            --suite "$RUNNER_TEMP/wpt" --out "$RUNNER_TEMP/wpt-cssom-view-results"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.wpt-cssom-view.outcome != 'skipped'
+        with:
+          name: wpt-cssom-view-results
+          path: ${{ runner.temp }}/wpt-cssom-view-results
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         if: always() && steps.wpt-manifest.outcome == 'success'

@@ -116,9 +116,10 @@ mod using_tests;
 mod worker_tests;
 
 pub use types::{
-    ConsoleLevel, ConsoleMessage, DocumentReadyState, ElementRect, FetchCredentials, FetchOutcome,
-    FormSubmissionRequest, HistoryRequest, JsMicrotask, NavigationRequest, PendingFetch,
-    ScrollRequest, TimerEntry, TimerHandler, TimerKind, TimerRequest,
+    ConsoleLevel, ConsoleMessage, DocumentReadyState, ElementMetrics, ElementRect,
+    FetchCredentials, FetchOutcome, FormSubmissionRequest, GeometryHost, HistoryRequest,
+    JsMicrotask, NavigationRequest, PendingFetch, ScrollRequest, TimerEntry, TimerHandler,
+    TimerKind, TimerRequest,
 };
 
 /// Whether a history change may point `new` at the document URL `current`.
@@ -376,6 +377,9 @@ pub struct JsRuntime {
     dialog_return_values: BTreeMap<NodeId, String>,
     random_state: u64,
     element_geometry: BTreeMap<u64, ElementRect>,
+    element_metrics: BTreeMap<u64, ElementMetrics>,
+    element_geometry_revision: Option<DomRevision>,
+    geometry_host: Option<Box<dyn GeometryHost>>,
     /// Computed styles from the latest render the embedding committed, keyed
     /// by DOM node. `getComputedStyle` serves these values; an element that is
     /// absent (created since the render, or in a page before its first render)
@@ -386,7 +390,8 @@ pub struct JsRuntime {
     /// informational: a later mutation does not invalidate the snapshot,
     /// because node ids are stable and the next render replaces it. Scripts
     /// therefore see at most one committed turn of staleness, which is the
-    /// same boundary `getBoundingClientRect` geometry has.
+    /// existing computed-style publication boundary. Geometry host reads,
+    /// unlike the computed-style snapshot, may synchronously refresh layout.
     computed_styles_revision: DomRevision,
     viewport: ElementRect,
     /// Device pixel ratio exposed as `window.devicePixelRatio` (CSSOM View
@@ -615,6 +620,9 @@ impl JsRuntime {
                 nanos | 1
             },
             element_geometry: BTreeMap::new(),
+            element_metrics: BTreeMap::new(),
+            element_geometry_revision: None,
+            geometry_host: None,
             computed_styles: BTreeMap::new(),
             computed_styles_revision: dom.revision(),
             viewport: ElementRect {
@@ -1173,8 +1181,58 @@ impl JsRuntime {
     /// are DOM node ids as produced by `NodeId::as_u64`.
     pub fn install_element_geometry(&mut self, geometry: BTreeMap<u64, ElementRect>) {
         self.element_geometry = geometry;
+        self.element_metrics.clear();
+        self.element_geometry_revision = None;
         self.queue_intersection_observers();
         self.queue_resize_observers();
+    }
+
+    /// Install/reconfigure the embedding's synchronous geometry resolver.
+    pub fn install_geometry_host(&mut self, host: Box<dyn GeometryHost>) {
+        self.geometry_host = Some(host);
+        self.invalidate_element_geometry();
+    }
+
+    /// Invalidate layout for non-DOM changes such as loaded CSS or fonts.
+    pub fn invalidate_element_geometry(&mut self) {
+        self.element_geometry_revision = None;
+    }
+
+    /// Publish the exact metrics from a committed layout revision.
+    pub fn install_element_metrics(
+        &mut self,
+        revision: DomRevision,
+        metrics: BTreeMap<u64, ElementMetrics>,
+    ) {
+        self.replace_element_metrics(revision, metrics);
+        self.queue_intersection_observers();
+        self.queue_resize_observers();
+    }
+
+    fn replace_element_metrics(
+        &mut self,
+        revision: DomRevision,
+        metrics: BTreeMap<u64, ElementMetrics>,
+    ) {
+        self.element_geometry = metrics
+            .iter()
+            .map(|(&node, metrics)| (node, metrics.border))
+            .collect();
+        self.element_metrics = metrics;
+        self.element_geometry_revision = Some(revision);
+    }
+
+    /// A clean geometry read is just a revision comparison. Forced layout
+    /// refreshes the entire snapshot once for the current DOM revision.
+    fn ensure_element_geometry(&mut self, dom: &Dom) {
+        let revision = dom.revision();
+        if self.element_geometry_revision == Some(revision) {
+            return;
+        }
+        if let Some(host) = self.geometry_host.as_mut() {
+            let metrics = host.layout(dom, self.viewport, self.device_pixel_ratio);
+            self.replace_element_metrics(revision, metrics);
+        }
     }
 
     /// Install the computed styles of the document as of `revision`.
@@ -1213,6 +1271,11 @@ impl JsRuntime {
 
     /// Publish the current CSS viewport and document scroll position.
     pub fn install_viewport(&mut self, width: f32, height: f32, scroll_x: f32, scroll_y: f32) {
+        if self.viewport.width.to_bits() != width.max(0.0).to_bits()
+            || self.viewport.height.to_bits() != height.max(0.0).to_bits()
+        {
+            self.invalidate_element_geometry();
+        }
         self.viewport = ElementRect {
             x: scroll_x.max(0.0),
             y: scroll_y.max(0.0),
@@ -1236,6 +1299,9 @@ impl JsRuntime {
     /// `srcset` candidate) or report density to a server.
     pub fn install_device_pixel_ratio(&mut self, ratio: f64) {
         if ratio.is_finite() && ratio > 0.0 {
+            if self.device_pixel_ratio.to_bits() != ratio.to_bits() {
+                self.invalidate_element_geometry();
+            }
             self.device_pixel_ratio = ratio;
         }
     }

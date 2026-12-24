@@ -629,7 +629,7 @@ fn resolve_url(url: &str, base: Option<&Url>) -> Option<Url> {
     base?.join(url).ok()
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct DocumentFontState {
     document: DocumentFonts,
     sources: Vec<FontFaceSource>,
@@ -732,6 +732,23 @@ impl DocumentFontLoader {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Clone the decoded font resource state and timeline for a separate
+    /// document table. The new table needs one install even if its rules
+    /// are unchanged. Font bytes/outlines remain Arc-backed.
+    #[must_use]
+    pub fn fork_document_table(&self) -> Self {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        state.dirty = true;
+        Self {
+            state: Mutex::new(state),
+            clock: Arc::clone(&self.clock),
+        }
     }
 
     /// A loader whose timeline is read from `clock`.

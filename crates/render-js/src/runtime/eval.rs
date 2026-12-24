@@ -6207,19 +6207,26 @@ impl JsRuntime {
                         None => Ok(JsValue::Null),
                     };
                 }
-                "clientWidth" | "offsetWidth" | "scrollWidth" => {
-                    let width = self
+                "clientWidth" | "offsetWidth" | "scrollWidth" | "clientHeight" | "offsetHeight"
+                | "scrollHeight" | "clientLeft" | "clientTop" => {
+                    self.ensure_element_geometry(dom);
+                    let metrics = self.element_metrics.get(&node.as_u64());
+                    let border = self
                         .element_geometry
                         .get(&node.as_u64())
-                        .map_or(0.0, |rect| rect.width);
-                    return Ok(JsValue::Number(f64::from(width)));
-                }
-                "clientHeight" | "offsetHeight" | "scrollHeight" => {
-                    let height = self
-                        .element_geometry
-                        .get(&node.as_u64())
-                        .map_or(0.0, |rect| rect.height);
-                    return Ok(JsValue::Number(f64::from(height)));
+                        .copied()
+                        .unwrap_or_default();
+                    let value = match property {
+                        "clientWidth" => metrics.map_or(border.width, |m| m.client_width),
+                        "scrollWidth" => metrics.map_or(border.width, |m| m.scroll_width),
+                        "clientLeft" => metrics.map_or(0.0, |m| m.client_left),
+                        "clientTop" => metrics.map_or(0.0, |m| m.client_top),
+                        "offsetWidth" => border.width,
+                        "clientHeight" => metrics.map_or(border.height, |m| m.client_height),
+                        "scrollHeight" => metrics.map_or(border.height, |m| m.scroll_height),
+                        _ => border.height,
+                    };
+                    return Ok(JsValue::Number(f64::from(value.round())));
                 }
                 "attributes" => {
                     self.ensure_heap_capacity(1)?;

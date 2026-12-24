@@ -228,6 +228,32 @@ impl FragmentTree {
         self.fragments.iter()
     }
 
+    /// Iterate the final painted layout tree, excluding abandoned fragments
+    /// from tentative flex/grid measurements. The arena intentionally keeps
+    /// such slots for stable fragment identities but geometry APIs must never
+    /// select those stale boxes. Preorder preserves the tree's box order.
+    pub fn reachable_fragments(&self) -> impl Iterator<Item = &Fragment> {
+        let mut stack = vec![self.root];
+        let mut seen = vec![false; self.fragments.len()];
+        std::iter::from_fn(move || {
+            while let Some(id) = stack.pop() {
+                let index = id.as_u32() as usize;
+                let Some(visited) = seen.get_mut(index) else {
+                    continue;
+                };
+                if std::mem::replace(visited, true) {
+                    continue;
+                }
+                let Some(fragment) = self.get(id) else {
+                    continue;
+                };
+                stack.extend(fragment.children.iter().rev().copied());
+                return Some(fragment);
+            }
+            None
+        })
+    }
+
     /// Largest valid document-space origin for a viewport-sized scrollport.
     #[must_use]
     pub fn max_scroll_offset(&self) -> super::geometry::PhysicalPoint {

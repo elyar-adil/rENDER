@@ -300,7 +300,8 @@ struct HeadlessSession {
     started_scripts: HashSet<NodeId>,
     import_map: ImportMap,
     fonts: Arc<SystemFontBackend>,
-    font_loader: DocumentFontLoader,
+    font_loader: Arc<DocumentFontLoader>,
+    geometry_host: crate::geometry::GeometryHandle,
     attempted_fonts: HashSet<Url>,
     transitions: TransitionState,
     last_render: Option<DocumentRenderOutput>,
@@ -338,6 +339,10 @@ struct HeadlessSession {
 }
 
 impl HeadlessSession {
+    #[allow(
+        clippy::too_many_lines,
+        reason = "bootstrap initializes a single coherent document/resource/geometry context before any script runs"
+    )]
     fn new(options: HeadlessOptions) -> Result<Self, String> {
         if options.viewport_width == 0 || options.viewport_height == 0 {
             return Err("viewport dimensions must be non-zero".to_owned());
@@ -382,6 +387,23 @@ impl HeadlessSession {
             .install_device_pixel_ratio(f64::from(options.device_scale));
         let now = Instant::now();
         let wait = options.wait;
+        let font_loader = Arc::new(DocumentFontLoader::new());
+        let geometry_host = crate::geometry::GeometryHandle::new(
+            Arc::clone(&fonts),
+            crate::geometry::GeometryContext {
+                quirks_mode: page.document().quirks_mode(),
+                base_url: final_url.clone(),
+                styles: ExternalStyleSheets::default(),
+                images: ImageResources::default(),
+                interaction: InteractionState::default(),
+                transitions: TransitionState::default(),
+                options: render_options,
+                document_started: now,
+                font_loader: Arc::clone(&font_loader),
+            },
+        );
+        page.runtime_mut()
+            .install_geometry_host(Box::new(geometry_host.clone()));
         Ok(Self {
             options,
             page,
@@ -396,7 +418,8 @@ impl HeadlessSession {
             started_scripts: HashSet::new(),
             import_map: ImportMap::default(),
             fonts,
-            font_loader: DocumentFontLoader::new(),
+            font_loader,
+            geometry_host,
             attempted_fonts: HashSet::new(),
             transitions: TransitionState::default(),
             last_render: None,
@@ -475,8 +498,12 @@ impl HeadlessSession {
             }
             let output = self.last_render.take();
             if let Some(output) = output.as_ref() {
-                activity |= self.apply_fonts(output);
-                activity |= self.apply_images(Some(output));
+                let fonts_changed = self.apply_fonts(output);
+                let images_changed = self.apply_images(Some(output));
+                if fonts_changed || images_changed {
+                    self.refresh_geometry_context();
+                }
+                activity |= fonts_changed || images_changed;
             }
             self.last_render = output;
             activity |= self.advance_ready_state();
@@ -700,7 +727,7 @@ impl HeadlessSession {
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         self.import_map = ImportMap::default();
-        self.font_loader = DocumentFontLoader::new();
+        self.font_loader = Arc::new(DocumentFontLoader::new());
         self.attempted_fonts.clear();
         self.transitions = TransitionState::default();
         self.last_render = None;
@@ -718,6 +745,10 @@ impl HeadlessSession {
         self.fired_meta_refresh = None;
         self.document_started_at = Instant::now();
         self.sync_cookies();
+        self.refresh_geometry_context();
+        self.page
+            .runtime_mut()
+            .install_geometry_host(Box::new(self.geometry_host.clone()));
     }
 
     /// The first `<meta http-equiv="refresh">` in tree order, resolved against
@@ -848,8 +879,15 @@ impl HeadlessSession {
             self.merge_stylesheets(&plan, &application.style_sheets);
             self.needs_render = true;
             activity = true;
-        } else if !self.style_sheets.is_empty() {
+        } else if current
+            .iter()
+            .filter(|key| self.style_sheets.get(key).is_some())
+            .count()
+            != self.style_sheets.len()
+        {
             // A removed or retargeted <link> must also leave the external map.
+            // Do not invalidate geometry merely because a clean turn re-scanned
+            // the same already-loaded sheets.
             self.merge_stylesheets(&plan, &ExternalStyleSheets::default());
         }
         self.styles_pending = false;
@@ -864,6 +902,7 @@ impl HeadlessSession {
             }
         }
         self.style_sheets = merged;
+        self.refresh_geometry_context();
     }
 
     fn apply_scripts(&mut self) -> Result<bool, String> {
@@ -1413,6 +1452,26 @@ impl HeadlessSession {
         false
     }
 
+    fn refresh_geometry_context(&mut self) {
+        let (_, canvas_images) = self.page.publish_render_resources();
+        let mut images = self.images.clone();
+        if let Err(error) = images.overlay(&canvas_images, ImageLimits::default()) {
+            eprintln!("render-headless could not publish geometry canvas pixels: {error}");
+        }
+        self.geometry_host.update(crate::geometry::GeometryContext {
+            quirks_mode: self.page.document().quirks_mode(),
+            base_url: self.base_url.clone(),
+            styles: self.style_sheets.clone(),
+            images,
+            interaction: InteractionState::default(),
+            transitions: self.transitions.clone(),
+            options: self.page_options.render,
+            document_started: self.document_started_at,
+            font_loader: Arc::clone(&self.font_loader),
+        });
+        self.page.runtime_mut().invalidate_element_geometry();
+    }
+
     fn render(&mut self) -> Result<(), String> {
         let (_, canvas_images) = self.page.publish_render_resources();
         let mut render_images = self.images.clone();
@@ -1433,7 +1492,7 @@ impl HeadlessSession {
                 y: self.scroll_y,
             },
             device_scale: self.options.device_scale,
-            animation_time: self.created_at.elapsed().as_secs_f32(),
+            animation_time: self.document_started_at.elapsed().as_secs_f32(),
             ..DocumentRenderOptions::default()
         };
         self.font_loader.begin_document((1, 1));
@@ -1463,10 +1522,13 @@ impl HeadlessSession {
         };
         self.debug_compositor_report(&options, &output.display.list);
         let revision = output.revision.as_u64();
-        let geometry = geometry_from_layout(&output.layout.fragments);
-        let _ = self
-            .page
-            .publish_render_geometry(revision, geometry.clone());
+        let metrics = render_core::document::element_metrics_from_layout(&output.layout.fragments);
+        let geometry = metrics
+            .iter()
+            .map(|(&node, metrics)| (node, metrics.border))
+            .collect();
+        self.refresh_geometry_context();
+        let _ = self.page.publish_render_metrics(revision, metrics);
         let _ = self.page.publish_computed_styles(revision, &output.styles);
         self.page.queue_pending_runtime_microtasks();
         self.computed_styles = output.styles.clone();
@@ -1848,28 +1910,6 @@ fn used_font_families(styles: &BTreeMap<NodeId, ComputedStyle>) -> Vec<String> {
                 .map(|value| value.css_text().to_owned())
         })
         .collect()
-}
-
-fn geometry_from_layout(
-    fragments: &render_core::layout::FragmentTree,
-) -> BTreeMap<u64, ElementRect> {
-    let mut geometry = BTreeMap::new();
-    for fragment in fragments.iter() {
-        let render_core::layout::FragmentKind::Box(box_geometry) = &fragment.kind else {
-            continue;
-        };
-        let Some(source) = fragment.source else {
-            continue;
-        };
-        let rect = box_geometry.border_rect();
-        geometry.entry(source.as_u64()).or_insert(ElementRect {
-            x: rect.origin.x,
-            y: rect.origin.y,
-            width: rect.size.width,
-            height: rect.size.height,
-        });
-    }
-    geometry
 }
 
 fn build_transport(proxy: Option<&str>) -> Result<HttpTransport, String> {

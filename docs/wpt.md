@@ -235,6 +235,72 @@ change. The other two failed pairs have independent nested-float clearance
 problems. This change is a semantic layout improvement, not a promoted visual
 WPT pass.
 
+## Selected CSSOM View script geometry gate
+
+The static reftest gate above remains unchanged. A separate product-level
+probe runs three files from the **same** pinned official WPT checkout through
+the actual `render-headless` binary, the original `testharness.js` and
+`testharnessreport.js`. Only a completion callback is registered before the
+original test scripts, and actual harness results are read from the serialized
+DOM. The test and resource bytes are checked against Git's pinned objects.
+
+```sh
+git -C "$RENDER_WPT_ROOT" sparse-checkout add css/cssom-view
+cargo build --release --locked -p render-browser --bin render-headless
+python3 tools/wpt/probe-cssom-view.py --binary target/release/render-headless \
+  --suite "$RENDER_WPT_ROOT" --out /tmp/render-cssom-view-results
+```
+
+Measured on the exact pinned revision c7fdee80f3f17b4e9813964916afdfd57ace863f
+(three complete files, 17 official subtests):
+
+| Official file | Before | After |
+|---|---:|---:|
+| `pt-to-px-width.html` | 0/1 | 1/1 |
+| `cssom-getBoundingClientRect-002.html` | 1/1 | 1/1 |
+| `subpixel-sizes-and-offsets.tentative.html` | 0/15 | 9/15 |
+| **Selected total** | **1/17** | **11/17** |
+
+The six remaining assertions fail for unimplemented offsetLeft/offsetTop and
+element scrollTo. The gate requires every previous/promoted pass, the exact
+complete selected subtest population, no script/resource/harness timeout or
+missing results. Known assertion failures remain visible in results.json.
+This is **not** a full CSSOM View score.
+
+The same actual local page, viewport and font on Chrome for Testing 159 and
+rENDER proved first parser-script reads of a 120px border box and 112px client
+box (previously zeros), synchronous mutation to 180/172 (previously stale
+120/120), and actual nested scroll extent 350×160 (previously incorrectly
+200×80), with correct values after requestAnimationFrame. A native X11 click
+changed the width to 220/client212 in the very same handler, not just after
+a background render. Geometry now resolves the shared cascade/layout phase
+only on a dirty DOM revision or resource/viewport/interaction invalidation,
+using actual platform fonts, not a JS-side guessed size. A clean read uses the
+committed snapshot. The native renderer's mutable document font table is
+separate from the synchronous provider's table.
+
+Limitations: nested scrolling still does not visually move child content or
+its viewport rect (after scrollLeft=25/scrollTop=30, Chrome reports 17,152
+but rENDER remains 42,182), offset coordinates, transforms, full fragmented
+inline boxes, root viewport special cases and CSSOM computed-style flushing
+are separate work. The final-tree geometry index also excludes abandoned
+flex/grid sizing-pass fragments: the actual painted card descendants in a
+nested feed are at successively different positions, not all at their stale
+tentative y87; legitimate split boxes retain their real rectangles and union.
+An additional genuine scrollport extent gap is tracked separately: a container
+query fixture with a 219px border box and a 350px overflowing child reports
+211px scrollWidth in rENDER versus 366px in Chrome (which includes trailing
+padding); its used negative end margin obscures the child's border edge in the
+current scrollport solver. A simpler empty 350px wide child inside a 200px
+border-box scroller reports 196px instead of 350px; the presence of an inline
+text descendant can incidentally expose the missing width. This remains an
+explicit expected current failure:
+`cargo test -p render-browser --test headless_runner headless_cssom_empty_overwide_child_contributes_its_border_extent -- --ignored --exact`.
+The ordinary external-CSS sync geometry test uses the independently verified
+nonempty scroller scenario. The new geometry path reports actual existing
+layout extents, not invented spec-conformant values. No claim is made that arbitrary geometry APIs or all
+real sites are fully correct.
+
 ## Scope
 
 This adapter covers official static reftests. It does not claim full WPT

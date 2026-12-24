@@ -613,6 +613,140 @@ fn headless_final_pass_paints_an_image_discovered_after_timeout() {
 }
 
 #[test]
+fn headless_cssom_geometry_reflects_styles_before_first_paint_and_after_mutation() {
+    const PAGE: &str = r#"<!doctype html><link rel="stylesheet" href="/geometry.css">
+<div id="box" class="narrow">box</div><div id="scroller"><div id="child">scroll content</div></div>
+<p id="result">not-run</p>
+<script>
+var box = document.getElementById('box'), scroller = document.getElementById('scroller');
+function read() {
+    return [box.getBoundingClientRect().width, box.offsetWidth, box.clientWidth,
+        box.clientLeft, box.clientTop, scroller.scrollWidth, scroller.scrollHeight].join(',');
+}
+var initial = read();
+box.className = 'wide';
+var changed = read();
+box.style.width = '220px';
+var inline = read();
+requestAnimationFrame(function() {
+    var raf = read();
+    box.style.display = 'none';
+    var hidden = box.getBoundingClientRect().width + ',' + box.offsetWidth;
+    var detached = document.createElement('div').getBoundingClientRect();
+    document.getElementById('result').textContent = [initial, changed, inline, raf,
+        hidden, detached.x + ',' + detached.width].join('|');
+});
+</script>"#;
+    const CSS: &str = r"
+html, body { margin: 0; }
+#box { position:absolute; top:10px; height:64px; border:4px solid #123456;
+    padding:8px; box-sizing:border-box; }
+.narrow { width:120px; }
+.wide { width:180px; }
+#scroller { position:absolute; top:100px; width:200px; height:80px;
+    box-sizing:border-box; border:2px solid black; overflow:auto; }
+#child { width:350px; height:160px; }
+";
+    let run = run_fixture(
+        "cssom-geometry",
+        HashMap::from([
+            (
+                "/",
+                Response::ok("text/html; charset=utf-8", PAGE.as_bytes()),
+            ),
+            ("/geometry.css", Response::ok("text/css", CSS.as_bytes())),
+        ]),
+        "/",
+        5_000,
+    );
+    let expected = "120,120,112,4,4,350,160|180,180,172,4,4,350,160|220,220,212,4,4,350,160|220,220,212,4,4,350,160|0,0|0,0";
+    assert!(
+        run.dom.contains(expected),
+        "actual browser geometry: {}\nhealth: {}\nerrors: {}",
+        run.dom,
+        run.stdout,
+        run.stderr
+    );
+    assert!(run.stdout.contains("\"scripts_threw\":0"));
+    run.finish();
+}
+
+/// Tracked genuine layout limitation, not a CSSOM snapshot regression:
+/// an empty overwide block's negative used end margin currently hides its
+/// border edge from the scrollport. Run explicitly when repairing overflow.
+#[test]
+#[ignore = "known scrollable-overflow solver gap: empty child's negative used end margin obscures its border box"]
+fn headless_cssom_empty_overwide_child_contributes_its_border_extent() {
+    const PAGE: &str = r#"<!doctype html><style>
+body { margin: 0; } #scroller { width:200px; height:80px; border:2px solid black;
+box-sizing:border-box; overflow:auto; } #child { width:350px; height:160px; }
+</style>
+<div id="scroller"><div id="child"></div></div><p id="result">not-run</p>
+<script>var e=document.getElementById('scroller');
+document.getElementById('result').textContent=e.scrollWidth+','+e.scrollHeight;
+</script>"#;
+    let run = run_fixture(
+        "cssom-empty-scroll-extent",
+        HashMap::from([(
+            "/",
+            Response::ok("text/html; charset=utf-8", PAGE.as_bytes()),
+        )]),
+        "/",
+        5_000,
+    );
+    assert!(
+        run.dom.contains("<p id=\"result\">350,160</p>"),
+        "overwide child must contribute its actual border extent: {}\nhealth: {}",
+        run.dom,
+        run.stdout
+    );
+    run.finish();
+}
+
+#[test]
+fn headless_nested_flex_grid_reports_final_descendants_not_abandoned_sizing_boxes() {
+    const PAGE: &str = r#"<!doctype html><style>
+body { margin: 0; } .feed { display:flex; flex-direction:column; gap:8px; width:240px; height:180px; overflow:auto; }
+.card { display:grid; grid-template-columns:70px 1fr; min-height:90px; padding:8px; border:1px solid black; }
+.copy { height:120px; background:#acf; }
+</style>
+<section class="feed">
+ <article class="card"><div></div><div class="copy"></div></article>
+ <article class="card"><div></div><div class="copy"></div></article>
+ <article class="card"><div></div><div class="copy"></div></article>
+</section><p id="result">not-run</p>
+<script>
+var cards = document.querySelectorAll('.card'), copies = document.querySelectorAll('.copy');
+var valid = true, previousY = -1, detail=[];
+for (var i=0; i<cards.length; i++) {
+  var card = cards[i].getBoundingClientRect(), copy = copies[i].getBoundingClientRect();
+  detail.push(card.y+','+copy.y);
+  valid = valid && card.y > previousY && copy.y === card.y + 9 &&
+    copies[i].getClientRects().length === 1;
+  previousY = card.y;
+}
+document.getElementById('result').textContent = (valid ? 'final-fragments-ok:' : 'wrong-fragments:')+detail.join('|');
+</script>"#;
+    let run = run_fixture(
+        "cssom-final-fragments",
+        HashMap::from([(
+            "/",
+            Response::ok("text/html; charset=utf-8", PAGE.as_bytes()),
+        )]),
+        "/",
+        5_000,
+    );
+    assert!(
+        run.dom.contains("final-fragments-ok:"),
+        "actual nested geometry: {}\nhealth: {}",
+        run.dom,
+        run.stdout
+    );
+    assert!(run.stdout.contains("\"scripts_threw\":0"));
+    run.finish();
+}
+
+#[test]
 fn headless_fixture_loads_css_scripts_fetch_and_image_at_device_scale() {
     let server = TestServer::start(fixture_routes());
     let directory = scratch_directory("fixture");
