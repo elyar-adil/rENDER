@@ -522,7 +522,7 @@ impl VideoDecoder for ColorTestDecoder {
     fn decode(
         &mut self,
         access_unit: &[u8],
-        _keyframe: bool,
+        sample: crate::video::VideoSample,
     ) -> Result<Vec<DecodedPicture>, VideoError> {
         // The pipeline must deliver Annex-B with parameter sets in-band, so
         // the first NAL is the SPS.
@@ -540,6 +540,7 @@ impl VideoDecoder for ColorTestDecoder {
             pixel[3] = 255;
         }
         Ok(vec![DecodedPicture {
+            sample,
             data: FrameData::Rgba {
                 width: self.width,
                 height: self.height,

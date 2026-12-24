@@ -862,16 +862,11 @@ pub static CURRENT_FEATURES: &[FeatureDefinition] = &[
         specification: "ISO/IEC 14496-12 and ISO/IEC 14496-10",
         section: "Container sample descriptions, avcC and the H.264 bitstream",
         status: SupportStatus::Partial,
-        notes: "The container and bitstream layers are done: MP4 sample description \
-                parsing, `avcC` record parsing, NAL unit classification, SPS parsing \
-                for the coded picture size, emulation-prevention byte stripping and \
-                Annex-B conversion. Pixel decode is not: entropy decoding and \
-                reconstruction sit behind a `VideoDecoder` trait and the shipped \
-                default is a placeholder that always reports \
-                `DecoderUnavailable`, so no site ever presents a decoded frame and a \
-                `<video>` shows its poster and nothing else. Decoding is not a \
-                self-contained deliverable: it needs `render-net` to fetch the media \
-                and a decoder, and neither is in this registry.",
+        notes: "Progressive MP4/AVC 8-bit 4:2:0 software decoding with bounded \
+                resource/picture queues, presentation-order timestamps and DOM \
+                play/pause/seek. Real silent fixture verifies pixel output. \
+                Audio output, adaptive/fragmented media, MSE, range streaming \
+                and other video codecs remain unsupported.",
         dependencies: &[JS],
         tests: VIDEO_TESTS,
     },

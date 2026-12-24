@@ -594,7 +594,7 @@ impl JsMicrotask {
                     None => {}
                 }
             }
-            Self::DialogClosed(_) => {}
+            Self::DialogClosed(_) | Self::MediaElementEvent(_, _) => {}
         }
     }
 }
@@ -619,6 +619,8 @@ pub enum JsMicrotask {
     /// `requestClose()` remove the `open` attribute synchronously but queue
     /// the event, and this is the queue.
     DialogClosed(NodeId),
+    /// Non-bubbling trusted DOM media lifecycle event.
+    MediaElementEvent(NodeId, String),
     IntersectionObserver(ObjectId),
     ResizeObserver(ObjectId),
     MutationObserver(ObjectId),

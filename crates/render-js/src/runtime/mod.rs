@@ -244,6 +244,10 @@ pub struct JsRuntime {
     /// `EventTarget`s but not nodes, so they neither capture, bubble nor join
     /// a DOM event path; their events are dispatched directly at the target.
     media_event_listeners: BTreeMap<ObjectId, BTreeMap<String, Vec<types::Listener>>>,
+    /// DOM video wrappers retain their node identity while sharing the real
+    /// media pipeline with the standalone media host implementation.
+    dom_video_states: BTreeMap<ObjectId, crate::value::VideoElementState>,
+    legacy_video_constructed: bool,
     /// Per-event dispatch state, present only while the event is dispatched.
     event_flags: BTreeMap<ObjectId, types::EventFlags>,
     event_handlers: BTreeMap<NodeId, BTreeMap<String, ObjectId>>,
@@ -537,6 +541,8 @@ impl JsRuntime {
             numeric_vm_stats: numeric_vm::Stats::default(),
             event_listeners: BTreeMap::new(),
             media_event_listeners: BTreeMap::new(),
+            dom_video_states: BTreeMap::new(),
+            legacy_video_constructed: false,
             event_flags: BTreeMap::new(),
             event_handlers: BTreeMap::new(),
             reflection_base_cache: None,
@@ -1370,6 +1376,9 @@ impl JsRuntime {
             JsMicrotask::MutationObserver(observer) => self.notify_mutation_observer(dom, observer),
             JsMicrotask::DialogClosed(dialog) => self
                 .dispatch_dom_event(dom, dialog, "close", false, false, false, &[])
+                .map(|_| JsValue::Undefined),
+            JsMicrotask::MediaElementEvent(node, event_type) => self
+                .dispatch_dom_event(dom, node, &event_type, false, false, false, &[])
                 .map(|_| JsValue::Undefined),
             JsMicrotask::MediaQueryListChange(list) => self.notify_media_query_list(dom, list),
             JsMicrotask::PromiseReaction {

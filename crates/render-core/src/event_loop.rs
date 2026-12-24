@@ -28,6 +28,7 @@ pub enum TaskSource {
     PostedMessage,
     Timer,
     PerformanceTimeline,
+    MediaElement,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

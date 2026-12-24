@@ -713,26 +713,17 @@ inert is recorded in the entry below.
 served without a doctype - which is most of the older web - is laid out with
 standards-mode box model rules and therefore wrong.
 
-## S8 - Video stops at the bitstream layer
+## S8 - Partial: real progressive AVC video, streaming/audio still missing
 
-This needs a precise statement, because the code is further along than the older
-handoff notes suggest.
+The container, AVC bitstream, software pixel decoder and presentation-clock path
+now produce real frames in a connected DOM video element. The bounded progressive
+MP4 path supports 8-bit 4:2:0 video, PTS reorder, playback, pause and seek.
+A synthetic silent B-frame fixture verifies actual output pixels and timestamps.
 
-Done: `crates/render-js/src/video/demuxer.rs` and `crates/render-js/src/video/avc.rs`
-implement the container and bitstream layers - MP4 sample description parsing,
-`avcC` record parsing (`parse_avc_decoder_config`), NAL unit classification, SPS
-parsing to recover the coded picture size behind `videoWidth`/`videoHeight`,
-emulation-prevention byte stripping, and Annex-B conversion.
-
-Not done: entropy decoding and reconstruction. `avc.rs` says so itself - "Pixel
-decoding itself lives behind the `VideoDecoder` trait". The shipped default in
-`crates/render-js/src/video/mod.rs:242` is still `PlaceholderDecoder`, which always
-returns `VideoError::DecoderUnavailable`, so no site ever presents a decoded frame.
-Tests inject a synthetic `ColorTestDecoder`, so the bitstream path is exercised but
-real playback is not reachable.
-
-Consequence: `<video>` shows its poster and nothing else. Bilibili, and every other
-video site, renders a static poster.
+This is not a streaming media implementation. Audio output, adaptive segments,
+MSE, range requests and other video codecs remain open. The public video sites
+must be validated end to end, not inferred from this local milestone. See
+[mainstream acceptance](mainstream-acceptance.md).
 
 ## S9 - Closed: the capability registry now tracks the gaps, and cannot decay back
 
@@ -2281,7 +2272,7 @@ it is deliberately not expressed as a percentage, because the percentages were r
 | **WebSocket / `requestIdleCallback` / `PerformanceObserver`** | absent |
 | **Iframe painting** | S11 - a nested document runs its scripts in its own realm, but it is not laid out or painted, so embedded content is invisible |
 | **Animations and transitions** | `@keyframes` and CSS transitions are sampled by a browser-driven 16 ms timeline clock. Multi-animation lists, CSS Transitions reversing shortening, WAAPI and some discrete/easing edge cases remain open. |
-| **Video pixel decode** | S8 - container parsing only |
+| **Video pixel decode** | Progressive H.264 software decoding landed; streaming, audio and MSE remain open (see [mainstream acceptance](mainstream-acceptance.md)) |
 | **Selection / Range** | S13 |
 | **Shadow-scoped styling** | shadow trees, `attachShadow` and autonomous `customElements` exist; shadow-tree stylesheets are not collected, `:host`/`::slotted` match nothing, and `slotchange` is not dispatched |
 | **HTTP/2** | structurally rejected: a pooled connection is removed from the pool while in use and `run()` holds it for the whole request, so one connection carries one in-flight request, and multiplexing is the inverse |

@@ -21,6 +21,7 @@ sha2 = "0.10.9"
 unicode-ident = "1.0.24"
 unicode-segmentation = "1.13.3"
 url = "2.5.4"
+ps-rust_h264 = "=0.5.0"
 
 [lints]
 workspace = true

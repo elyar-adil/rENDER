@@ -81,6 +81,13 @@ pub struct SeqParameterSet {
     pub height: u32,
     /// `frame_mbs_only_flag`: `false` means the stream may carry fields.
     pub frame_mbs_only: bool,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub bit_depth_luma: u32,
+    pub bit_depth_chroma: u32,
+    pub reference_frames: u32,
+    pub full_range: bool,
+    pub matrix: u8,
 }
 
 /// Parse an `avcC` decoder configuration record.
@@ -233,13 +240,24 @@ pub fn parse_seq_parameter_set(nal: &[u8]) -> Result<SeqParameterSet, VideoError
     })?;
     let _seq_parameter_set_id = reader.read_ue()?;
     let mut chroma_format_idc = 1_u8;
+    let mut bit_depth_luma = 8u32;
+    let mut bit_depth_chroma = 8u32;
     if HIGH_PROFILE_IDCS.contains(&profile_idc) {
-        chroma_format_idc = u8::try_from(reader.read_ue()?.min(3)).unwrap_or(1);
+        chroma_format_idc = u8::try_from(reader.read_ue()?)
+            .ok()
+            .filter(|v| *v <= 3)
+            .ok_or_else(|| VideoError::Bitstream("invalid SPS chroma format".to_owned()))?;
         if chroma_format_idc == 3 {
             let _separate_colour_plane = reader.read_bit()?;
         }
-        let _bit_depth_luma_minus8 = reader.read_ue()?;
-        let _bit_depth_chroma_minus8 = reader.read_ue()?;
+        bit_depth_luma = reader
+            .read_ue()?
+            .checked_add(8)
+            .ok_or_else(|| VideoError::Bitstream("SPS luma depth overflow".to_owned()))?;
+        bit_depth_chroma = reader
+            .read_ue()?
+            .checked_add(8)
+            .ok_or_else(|| VideoError::Bitstream("SPS chroma depth overflow".to_owned()))?;
         let _qpprime_y_zero_transform_bypass = reader.read_bit()?;
         let seq_scaling_matrix_present = reader.read_bit()? != 0;
         if seq_scaling_matrix_present {
@@ -275,7 +293,7 @@ pub fn parse_seq_parameter_set(nal: &[u8]) -> Result<SeqParameterSet, VideoError
             )));
         }
     }
-    let _max_num_ref_frames = reader.read_ue()?;
+    let reference_frames = reader.read_ue()?;
     let _gaps_in_frame_num_allowed = reader.read_bit()?;
     let pic_width_in_mbs_minus1 = reader.read_ue()?;
     let pic_height_in_map_units_minus1 = reader.read_ue()?;
@@ -303,11 +321,54 @@ pub fn parse_seq_parameter_set(nal: &[u8]) -> Result<SeqParameterSet, VideoError
         1 => (2, 2),
         _ => (2, 1),
     };
-    let width =
-        (pic_width_in_mbs_minus1 + 1) * 16 - crop_left * crop_unit_x - crop_right * crop_unit_x;
-    let height = ((2 - u32::from(frame_mbs_only)) * (pic_height_in_map_units_minus1 + 1) * 16)
-        - crop_top * crop_unit_y
-        - crop_bottom * crop_unit_y;
+    let bad_geometry = || VideoError::Bitstream("SPS dimensions/crop overflow".to_owned());
+    let coded_width = pic_width_in_mbs_minus1
+        .checked_add(1)
+        .and_then(|v| v.checked_mul(16))
+        .ok_or_else(bad_geometry)?;
+    let coded_height = pic_height_in_map_units_minus1
+        .checked_add(1)
+        .and_then(|v| v.checked_mul((2 - u32::from(frame_mbs_only)) * 16))
+        .ok_or_else(bad_geometry)?;
+    let width = coded_width
+        .checked_sub(
+            crop_left
+                .checked_add(crop_right)
+                .and_then(|v| v.checked_mul(crop_unit_x))
+                .ok_or_else(bad_geometry)?,
+        )
+        .filter(|v| *v > 0)
+        .ok_or_else(bad_geometry)?;
+    let height = coded_height
+        .checked_sub(
+            crop_top
+                .checked_add(crop_bottom)
+                .and_then(|v| v.checked_mul(crop_unit_y))
+                .ok_or_else(bad_geometry)?,
+        )
+        .filter(|v| *v > 0)
+        .ok_or_else(bad_geometry)?;
+    // VUI prefix: read color range and matrix for correct software output.
+    let mut full_range = false;
+    let mut matrix = 2_u8;
+    if reader.read_bit()? != 0 {
+        if reader.read_bit()? != 0 && reader.read_bits(8)? == 255 {
+            let _ = reader.read_bits(16)?;
+            let _ = reader.read_bits(16)?;
+        }
+        if reader.read_bit()? != 0 {
+            let _ = reader.read_bit()?;
+        }
+        if reader.read_bit()? != 0 {
+            let _ = reader.read_bits(3)?;
+            full_range = reader.read_bit()? != 0;
+            if reader.read_bit()? != 0 {
+                let _ = reader.read_bits(8)?;
+                let _ = reader.read_bits(8)?;
+                matrix = reader.read_bits(8)? as u8;
+            }
+        }
+    }
     Ok(SeqParameterSet {
         profile_idc,
         level_idc,
@@ -315,6 +376,13 @@ pub fn parse_seq_parameter_set(nal: &[u8]) -> Result<SeqParameterSet, VideoError
         width,
         height,
         frame_mbs_only,
+        coded_width,
+        coded_height,
+        bit_depth_luma,
+        bit_depth_chroma,
+        reference_frames,
+        full_range,
+        matrix,
     })
 }
 
@@ -409,7 +477,7 @@ impl<'a> BitReader<'a> {
         let mut zeroes = 0_u32;
         while self.read_bit()? == 0 {
             zeroes += 1;
-            if zeroes > 32 {
+            if zeroes >= 32 {
                 return Err(VideoError::Bitstream(
                     "sequence parameter set Exp-Golomb prefix is unbounded".to_owned(),
                 ));
@@ -601,6 +669,13 @@ mod tests {
                 width: 64,
                 height: 48,
                 frame_mbs_only: true,
+                coded_width: 64,
+                coded_height: 48,
+                bit_depth_luma: 8,
+                bit_depth_chroma: 8,
+                reference_frames: 1,
+                full_range: false,
+                matrix: 2,
             }
         );
         assert_eq!(nal_unit_type(&sps), Some(NAL_TYPE_SPS));

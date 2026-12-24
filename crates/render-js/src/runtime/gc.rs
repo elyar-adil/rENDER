@@ -722,6 +722,17 @@ impl JsRuntime {
         }
         // Pending network transfers keep their promise or XHR object alive so
         // a late settle still reaches registered reactions and callbacks.
+        for state in self.dom_video_states.values() {
+            for promise in &state.pending_play_promises {
+                mark_object(
+                    self,
+                    &mut marked,
+                    &mut work,
+                    &mut marked_environments,
+                    promise.object,
+                );
+            }
+        }
         for target in self.pending_fetch_targets.values() {
             mark_object(
                 self,
@@ -775,7 +786,7 @@ impl JsRuntime {
                 }
                 // A queued close event names a node, which the DOM keeps
                 // alive; there is no object reference to mark.
-                JsMicrotask::DialogClosed(_) => {}
+                JsMicrotask::DialogClosed(_) | JsMicrotask::MediaElementEvent(_, _) => {}
                 JsMicrotask::IntersectionObserver(observer)
                 | JsMicrotask::ResizeObserver(observer)
                 | JsMicrotask::MutationObserver(observer)

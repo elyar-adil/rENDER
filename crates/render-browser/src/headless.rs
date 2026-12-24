@@ -1123,7 +1123,9 @@ impl HeadlessSession {
         if send_cookies {
             let _ = self.cookies.absorb_response(&response);
         }
-        let cross_origin = !same_origin;
+        let inline_media =
+            target.scheme() == "data" && self.page.runtime().is_pending_video_fetch(request.id);
+        let cross_origin = !same_origin && !inline_media;
         if cross_origin && !cors_response_allows(&response.headers, &self.base_url) {
             return Err(BLOCKED_BY_CORS.to_owned());
         }

@@ -56,6 +56,8 @@ pub struct VideoTrackInfo {
 /// One decoded-input sample: its byte range in the container plus timing.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoSample {
+    /// Identity of this sample in the track's decode table.
+    pub index: usize,
     /// Byte offset of the sample payload inside the container buffer.
     pub offset: u64,
     /// Payload length in bytes.
@@ -129,7 +131,7 @@ pub fn demux_h264_track(bytes: &[u8]) -> Result<DemuxedTrack, VideoError> {
             "video track has no media timescale".to_owned(),
         ));
     }
-    let samples = build_sample_table(track, timescale)?;
+    let mut samples = build_sample_table(track, timescale)?;
     if samples.is_empty() {
         return Err(VideoError::Container(
             "video track sample table lists no samples".to_owned(),
@@ -148,9 +150,31 @@ pub fn demux_h264_track(bytes: &[u8]) -> Result<DemuxedTrack, VideoError> {
     let width = pick_dimension(entry_size.0, tkhd_width, sps.map_or(0, |sps| sps.width));
     let height = pick_dimension(entry_size.1, tkhd_height, sps.map_or(0, |sps| sps.height));
 
+    // A normal MP4 edit shifts the track media timeline onto movie time
+    // (e.g. x264 B-frame priming). Keep original decode order while carrying
+    // edited display timestamps through the decoder.
+    let movie_scale = context.timescale.map_or(0, |scale| scale.0);
+    let empty = track
+        .empty_duration
+        .filter(|_| movie_scale > 0)
+        .map_or(0.0, |value| value.0 as f64 / movie_scale as f64);
+    let shift = empty
+        - track
+            .media_time
+            .map_or(0.0, |value| value.0 as f64 / timescale as f64);
+    for sample in &mut samples {
+        sample.decode_timestamp += shift;
+        sample.composition_timestamp += shift;
+    }
     let duration_seconds = track
-        .duration
-        .map(|duration| duration.0 as f64 / timescale as f64);
+        .edited_duration
+        .filter(|_| movie_scale > 0)
+        .map(|duration| empty + duration.0 as f64 / movie_scale as f64)
+        .or_else(|| {
+            track
+                .duration
+                .map(|duration| duration.0 as f64 / timescale as f64)
+        });
     let info = VideoTrackInfo {
         codec: VideoCodec::H264,
         timescale,
@@ -195,11 +219,17 @@ fn build_sample_table(
         .as_ref()
         .ok_or_else(|| VideoError::Container("video track has no time-to-sample box".to_owned()))?;
 
-    let total_samples: usize = deltas
+    let total_samples = deltas
         .samples
         .iter()
-        .map(|run| usize::try_from(run.sample_count).unwrap_or(usize::MAX))
-        .sum();
+        .try_fold(0usize, |total, run| {
+            total
+                .checked_add(usize::try_from(run.sample_count).ok()?)
+                .filter(|value| *value <= 120_000)
+        })
+        .ok_or_else(|| {
+            VideoError::Container("video sample table exceeds 120000 sample budget".to_owned())
+        })?;
     let sample_sizes: Vec<u32> = if sizes.sample_size != 0 {
         vec![sizes.sample_size; total_samples]
     } else {
@@ -254,13 +284,16 @@ fn build_sample_table(
                 }
                 let size = sample_sizes[sample_index];
                 samples.push(VideoSample {
+                    index: sample_index,
                     offset: payload_offset,
                     size,
                     decode_timestamp: 0.0,
                     composition_timestamp: 0.0,
                     keyframe: false,
                 });
-                payload_offset += u64::from(size);
+                payload_offset = payload_offset.checked_add(u64::from(size)).ok_or_else(|| {
+                    VideoError::Container("video sample offset overflow".to_owned())
+                })?;
                 sample_index += 1;
             }
             chunk_index += 1;
@@ -306,6 +339,11 @@ fn build_sample_table(
                     sample.decode_timestamp + offset_ticks / timescale as f64;
                 sample_position += 1;
             }
+        }
+        if sample_position != total_samples {
+            return Err(VideoError::Container(
+                "video composition timing does not cover every sample".to_owned(),
+            ));
         }
     } else {
         for sample in &mut samples {

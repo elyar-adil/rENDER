@@ -2654,24 +2654,21 @@ impl BrowserApp {
         if let Some(body) = &request.body {
             fetch_request = fetch_request.with_body(body.clone().into_bytes());
         }
-        let cross_origin = cors::is_cross_origin(&page_url, &url);
+        // Inline data media is consumed only by the internal decoder, not
+        // exposed as a script-readable cross-origin Fetch response.
+        let inline_media = url.scheme() == "data"
+            && self
+                .pages
+                .get(&tab)
+                .is_some_and(|page| page.page.runtime().is_pending_video_fetch(request.id));
+        let cross_origin = !inline_media && cors::is_cross_origin(&page_url, &url);
         let include_credentials = match request.credentials {
             render_core::js::FetchCredentials::Include => true,
             render_core::js::FetchCredentials::SameOrigin => !cross_origin,
             render_core::js::FetchCredentials::Omit => false,
         };
         if !cross_origin {
-            let fetch_request = self.cookies.decorate_request(fetch_request);
-            let handle = self.submit_cached_fetch(fetch_request);
-            self.pending_fetches.push(PendingPageFetch {
-                tab,
-                id: request.id,
-                handle,
-                stage: PageFetchStage::Response {
-                    origin: None,
-                    credentials: true,
-                },
-            });
+            self.submit_local_page_fetch(tab, request.id, fetch_request, inline_media);
             return;
         }
         // The default referrer policy is strict-origin-when-cross-origin:
@@ -2725,6 +2722,30 @@ impl BrowserApp {
                 },
             });
         }
+    }
+
+    fn submit_local_page_fetch(
+        &mut self,
+        tab: TabId,
+        id: u64,
+        fetch_request: FetchRequest,
+        inline_media: bool,
+    ) {
+        let fetch_request = if inline_media {
+            fetch_request
+        } else {
+            self.cookies.decorate_request(fetch_request)
+        };
+        let handle = self.submit_cached_fetch(fetch_request);
+        self.pending_fetches.push(PendingPageFetch {
+            tab,
+            id,
+            handle,
+            stage: PageFetchStage::Response {
+                origin: None,
+                credentials: !inline_media,
+            },
+        });
     }
 
     pub(super) fn submit_cached_fetch(&mut self, request: FetchRequest) -> CachedRequestHandle {

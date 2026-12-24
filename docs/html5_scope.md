@@ -415,14 +415,10 @@ WebGL/WebGL2、WebGPU 全部不做。`DisplayCommand::Canvas` 变体存在
 
 ### 5.3 媒体
 
-`<video>` / `<audio>`：元素状态机与呈现帧发布已落地
-（`crates/render-js/src/video/present.rs`、`video/mod.rs`），demuxer 与 AVC 骨架在
-`video/demuxer.rs` / `video/avc.rs`。**像素解码未写**：shipped 的 `PlaceholderDecoder`
-恒返回 `VideoError::DecoderUnavailable`（`video/mod.rs:40-41,58`），所以目前只能显示 poster。
-实施顺序（保留上一版的顺序判断，理由改为通用能力而非"PyQt 没有解码器"）：
-HTTP Range 与资源状态 → HTMLMediaElement 状态机 → MP4 解复用 → H.264/AAC 解码与音频输出
-→ A/V 同步与视频合成 → Media Source Extensions 子集。WebVTT、Picture-in-Picture、
-完整自动播放策略排在基础点播链路之后。
+**部分实现**：DOM `<video>` 可通过 MP4 解复用和有界纯 Rust AVC 解码器
+播放 8-bit 4:2:0 渐进式 H.264 视频，按实际 PTS 呈现并支持播放、暂停和定位。
+音频解码/输出、A/V 同步、HTTP Range、分段媒体、MSE、完整自动播放策略仍未完成。
+详见 [主流站点验收与媒体范围](mainstream-acceptance.md)。
 
 ---
 

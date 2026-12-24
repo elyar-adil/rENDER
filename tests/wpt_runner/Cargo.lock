@@ -699,6 +699,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "ps-rust_h264"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dcb00c4856636fa729a6d913c71cf86c8d4761395b143f0554589c82d00412fa"
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -787,6 +793,7 @@ dependencies = [
  "getrandom",
  "icu_properties",
  "mp4parse",
+ "ps-rust_h264",
  "render-css",
  "render-dom",
  "render-html",

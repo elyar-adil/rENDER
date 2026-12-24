@@ -37,11 +37,9 @@
 //!   `timeupdate` throttling, fixed 1.0 playback rate), forward-only decode
 //!   driven by the clock, retained-frame selection for the presented frame,
 //!   and the RGBA hand-off the paint phase consumes through the page.
-//! - Pixel decoding sits behind the [`VideoDecoder`] trait. The shipped
-//!   [`PlaceholderDecoder`] reports [`VideoError::DecoderUnavailable`]: the
-//!   suggested `openh264` crate compiles vendored C and was rejected under
-//!   this workspace's pure-Rust dependency rule, so a real backend is
-//!   integration work for a later phase.
+//! - Pixel decoding uses the bounded pure-Rust [`SoftwareDecoder`]
+//!   backend. Metadata remains attached to pictures through AVC reorder.
+//!   [`PlaceholderDecoder`] is retained only as an explicit negative test backend.
 
 pub mod avc;
 pub mod decoder;
@@ -51,11 +49,12 @@ pub mod present;
 #[cfg(test)]
 pub(crate) mod test_mp4;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 pub use decoder::DecodedPicture;
 pub use decoder::PlaceholderDecoder;
+pub use decoder::SoftwareDecoder;
 pub use decoder::VideoDecoder;
 pub use demuxer::DemuxedTrack;
 pub use demuxer::VideoCodec;
@@ -227,19 +226,42 @@ pub struct VideoPipeline {
     decoder: Box<dyn VideoDecoder>,
     decoder_ready: bool,
     queue: FrameQueue,
+    /// Exact container presentation permutation (including B-frame offsets).
+    presentation_order: Vec<usize>,
+    next_presentation: usize,
+    pending_pictures: BTreeMap<usize, VideoFrame>,
     presentation: PresentationState,
 }
 
 impl VideoPipeline {
     /// Open a pipeline over a fully buffered progressive MP4 with the
-    /// placeholder decoder.
+    /// portable, bounded pure-Rust software decoder.
     ///
     /// # Errors
     ///
     /// [`VideoError::Container`] when no H.264 video track can be demuxed,
     /// plus whatever [`Self::with_decoder`] propagates.
     pub fn open(container: &[u8]) -> Result<Self, VideoError> {
-        Self::with_decoder(container, Box::new(PlaceholderDecoder::new()))
+        if container.len() > 16 * 1024 * 1024 {
+            return Err(VideoError::Container(
+                "progressive media exceeds 16 MiB buffer budget".to_owned(),
+            ));
+        }
+        let mut pipeline = Self::with_decoder(container, Box::new(SoftwareDecoder::new()))?;
+        if pipeline.track.samples.is_empty() || pipeline.track.samples.len() > 120_000 {
+            return Err(VideoError::Container(
+                "invalid or excessive AVC sample count".to_owned(),
+            ));
+        }
+        pipeline.decoder.configure(&pipeline.track.avc_config)?;
+        pipeline.decoder_ready = true;
+        // A real play/load is not successful solely because MP4 metadata
+        // parsed: require at least one decoded picture first.
+        let first = pipeline
+            .decode_next_frame()?
+            .ok_or_else(|| VideoError::Decode("AVC stream has no decoded picture".to_owned()))?;
+        pipeline.queue.frames.push_front(first);
+        Ok(pipeline)
     }
 
     /// Open a pipeline with an explicit decoder backend (tests now, the real
@@ -255,6 +277,7 @@ impl VideoPipeline {
     ) -> Result<Self, VideoError> {
         let track = demux_h264_track(container)?;
         let duration = track.info.duration_seconds;
+        let presentation_order = Self::ordered_samples(&track.samples, 0);
         Ok(Self {
             track,
             container: container.to_vec(),
@@ -263,8 +286,68 @@ impl VideoPipeline {
             decoder,
             decoder_ready: false,
             queue: FrameQueue::new(DEFAULT_FRAME_QUEUE_CAPACITY),
+            presentation_order,
+            next_presentation: 0,
+            pending_pictures: BTreeMap::new(),
             presentation: PresentationState::new(duration),
         })
+    }
+
+    fn ordered_samples(samples: &[VideoSample], start: usize) -> Vec<usize> {
+        let mut order: Vec<_> = (start..samples.len()).collect();
+        order.sort_by(|a, b| {
+            samples[*a]
+                .composition_timestamp
+                .total_cmp(&samples[*b].composition_timestamp)
+                .then(a.cmp(b))
+        });
+        order
+    }
+
+    fn reset_decoder_to_sample(&mut self, index: usize) {
+        self.next_sample = index;
+        self.flushed = false;
+        self.decoder_ready = false;
+        self.queue.frames.clear();
+        self.pending_pictures.clear();
+        self.presentation_order = Self::ordered_samples(&self.track.samples, index);
+        self.next_presentation = 0;
+    }
+
+    fn store_pictures(&mut self, pictures: Vec<DecodedPicture>) -> Result<(), VideoError> {
+        for picture in pictures {
+            let sample = picture.sample;
+            if self.track.samples.get(sample.index) != Some(&sample)
+                || self.pending_pictures.contains_key(&sample.index)
+            {
+                return Err(VideoError::Decode(
+                    "decoder returned invalid or duplicate sample identity".to_owned(),
+                ));
+            }
+            self.pending_pictures.insert(
+                sample.index,
+                VideoFrame {
+                    timestamp: sample.composition_timestamp,
+                    decode_timestamp: sample.decode_timestamp,
+                    keyframe: sample.keyframe,
+                    data: picture.data,
+                },
+            );
+            let bytes = self.pending_pictures.values().fold(0usize, |total, frame| {
+                total.saturating_add(match &frame.data {
+                    FrameData::Rgba { bytes, .. } => bytes.len(),
+                    FrameData::Nv12 {
+                        luma, chroma_uv, ..
+                    } => luma.len().saturating_add(chroma_uv.len()),
+                })
+            });
+            if self.pending_pictures.len() > 16 || bytes > 64 * 1024 * 1024 {
+                return Err(VideoError::Decode(
+                    "AVC presentation reorder exceeds picture/byte budget".to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Metadata of the demuxed track.
@@ -293,10 +376,9 @@ impl VideoPipeline {
     /// Decode forward until one frame is available; `None` means the stream
     /// is exhausted (and flushed).
     ///
-    /// Frames produced by one access unit inherit that access unit's
-    /// container timestamps; decoders that reorder output emit their
-    /// pictures on a later call, so presentation order can lag decode order
-    /// by design.
+    /// Decoders carry each picture's original sample timing through delayed
+    /// output/reorder, so the presentation timestamp never inherits the
+    /// later access unit that happened to release a picture.
     ///
     /// # Errors
     ///
@@ -306,7 +388,37 @@ impl VideoPipeline {
         if let Some(frame) = self.queue.pop() {
             return Ok(Some(frame));
         }
-        while self.next_sample < self.track.samples.len() {
+        let mut samples_without_picture = 0usize;
+        loop {
+            let Some(&expected) = self.presentation_order.get(self.next_presentation) else {
+                if !self.pending_pictures.is_empty() {
+                    return Err(VideoError::Decode(
+                        "decoder emitted unexpected extra pictures".to_owned(),
+                    ));
+                }
+                return Ok(None);
+            };
+            if let Some(frame) = self.pending_pictures.remove(&expected) {
+                self.next_presentation += 1;
+                return Ok(Some(frame));
+            }
+            if self.next_sample >= self.track.samples.len() {
+                if self.flushed {
+                    return Err(VideoError::Decode(
+                        "decoder did not produce every AVC sample".to_owned(),
+                    ));
+                }
+                self.flushed = true;
+                let pictures = self.decoder.flush()?;
+                self.store_pictures(pictures)?;
+                continue;
+            }
+            if samples_without_picture >= 64 {
+                return Err(VideoError::Decode(
+                    "AVC output stalled for 64 samples".to_owned(),
+                ));
+            }
+            samples_without_picture += 1;
             let index = self.next_sample;
             let sample = self.track.samples[index];
             let start = usize::try_from(sample.offset).map_err(|_| {
@@ -339,35 +451,10 @@ impl VideoPipeline {
                 self.track.avc_config.nal_length_size,
                 &parameter_sets,
             )?;
-            let pictures = self.decoder.decode(&access_unit, sample.keyframe)?;
-            for picture in pictures {
-                self.queue.push(VideoFrame {
-                    timestamp: sample.composition_timestamp,
-                    decode_timestamp: sample.decode_timestamp,
-                    keyframe: sample.keyframe,
-                    data: picture.data,
-                });
-            }
+            let pictures = self.decoder.decode(&access_unit, sample)?;
+            self.store_pictures(pictures)?;
             self.next_sample += 1;
-            if let Some(frame) = self.queue.pop() {
-                return Ok(Some(frame));
-            }
         }
-        if !self.flushed {
-            self.flushed = true;
-            for picture in self.decoder.flush()? {
-                self.queue.push(VideoFrame {
-                    timestamp: self.track.info.duration_seconds.unwrap_or(0.0),
-                    decode_timestamp: self.track.info.duration_seconds.unwrap_or(0.0),
-                    keyframe: false,
-                    data: picture.data,
-                });
-            }
-            if let Some(frame) = self.queue.pop() {
-                return Ok(Some(frame));
-            }
-        }
-        Ok(None)
     }
 }
 
@@ -408,7 +495,7 @@ mod tests {
         fn decode(
             &mut self,
             _access_unit: &[u8],
-            _keyframe: bool,
+            _sample: crate::video::VideoSample,
         ) -> Result<Vec<DecodedPicture>, VideoError> {
             Err(VideoError::Decode("backend exploded".to_owned()))
         }
@@ -511,10 +598,62 @@ mod tests {
         assert_eq!(decoded, 3);
     }
 
+    // Generated from FFmpeg testsrc2 (96x64, 6 fps, 2 s, no audio),
+    // x264 High profile with 2 B-frames and explicit BT.709 limited range.
+    // Expected selected pixel samples were independently decoded by ffmpeg.
+    const REAL_AVC: &[u8] = include_bytes!("../../tests/fixtures/progressive-avc-silent.mp4");
+
+    #[test]
+    fn software_decoder_real_b_frames_keep_edited_pts_and_pixels() {
+        let mut pipeline = VideoPipeline::open(REAL_AVC).expect("valid real AVC opens");
+        let mut frames = Vec::new();
+        while let Some(frame) = pipeline.decode_next_frame().expect("real AVC decodes") {
+            frames.push(frame);
+        }
+        assert_eq!(frames.len(), 12);
+        for (index, frame) in frames.iter().enumerate() {
+            assert!(
+                (frame.timestamp - index as f64 / 6.0).abs() < 0.000_01,
+                "frame {index} timestamp {}",
+                frame.timestamp
+            );
+            assert_eq!(frame.data.dimensions(), (96, 64));
+        }
+        for (index, expected) in [
+            (0, [3u8, 61, 0]),
+            (1, [32, 61, 0]),
+            (2, [26, 61, 0]),
+            (5, [34, 0, 47]),
+            (11, [0, 62, 2]),
+        ] {
+            let FrameData::Rgba { bytes, .. } = &frames[index].data else {
+                panic!("expected RGBA frame");
+            };
+            let p = (25 * 96 + 23) * 4;
+            for (actual, reference) in bytes[p..p + 3].iter().zip(expected) {
+                assert!(
+                    actual.abs_diff(reference) <= 2,
+                    "frame {index}: pixel {actual} differs from {reference}"
+                );
+            }
+            assert_eq!(bytes[p + 3], 255);
+        }
+    }
+
+    #[test]
+    fn real_software_media_rejects_truncation_and_oversize() {
+        assert!(VideoPipeline::open(&REAL_AVC[..REAL_AVC.len() / 2]).is_err());
+        assert!(VideoPipeline::open(&vec![0; 16 * 1024 * 1024 + 1]).is_err());
+    }
+
     #[test]
     fn placeholder_decoder_reports_unavailable() {
         let fixture = TestMp4Builder::new().build();
-        let mut pipeline = VideoPipeline::open(&fixture).expect("fixture opens");
+        let mut pipeline = VideoPipeline::with_decoder(
+            &fixture,
+            Box::new(crate::video::PlaceholderDecoder::new()),
+        )
+        .expect("fixture opens");
         assert!(matches!(
             pipeline.decode_next_frame(),
             Err(VideoError::DecoderUnavailable)

@@ -1519,7 +1519,15 @@ impl Page {
     /// Virtual-clock instant of the earliest pending timer, if any.
     #[must_use]
     pub fn next_wake_deadline(&self) -> Option<Duration> {
-        self.event_loop.next_timer_deadline()
+        let next_media = self
+            .runtime
+            .has_playing_video()
+            .then(|| self.event_loop.now() + Duration::from_millis(33));
+        self.event_loop
+            .next_timer_deadline()
+            .into_iter()
+            .chain(next_media)
+            .min()
     }
 
     /// Advance the page's virtual clock to `now` without running a turn.
@@ -1815,6 +1823,10 @@ impl Page {
         let limits = ImageLimits::default();
         let mut live: BTreeMap<NodeId, bool> = BTreeMap::new();
         for publication in publications {
+            live.insert(publication.node, true);
+            if !publication.changed {
+                continue;
+            }
             let applied = match &publication.frame {
                 Some(frame) => DecodedImage::from_rgba8(frame.width, frame.height, &frame.bytes)
                     .ok()
@@ -1837,7 +1849,6 @@ impl Page {
             if applied.is_some() {
                 self.video_frames_dirty = true;
             }
-            live.insert(publication.node, true);
         }
         for node in self.video_frames.video_frame_nodes() {
             if !live.contains_key(&node) {
@@ -1845,7 +1856,25 @@ impl Page {
                 self.video_frames_dirty = true;
             }
         }
-        self.queue_pending_runtime_microtasks();
+        // HTML media-element events have their own task source. The
+        // presentation clock runs even on an otherwise idle page, so placing
+        // these events in a checkpoint that needs an unrelated ready task
+        // would strand seeking/seeked and batch timeupdate until a later click.
+        // Preserve the original checkpoint route for unrelated runtime jobs.
+        for microtask in self.runtime.take_pending_microtasks() {
+            let queued = match microtask {
+                JsMicrotask::MediaElementEvent(node, event_type) => self
+                    .queue_task(
+                        TaskSource::MediaElement,
+                        PageTask::DispatchEvent(PageDomEvent::new(node, &event_type)),
+                    )
+                    .is_ok(),
+                other => self.queue_microtask(PageTask::JsMicrotask(other)).is_ok(),
+            };
+            if !queued {
+                break;
+            }
+        }
     }
 
     /// Invoke the runtime's still-pending microtasks directly (media event
@@ -1958,7 +1987,8 @@ impl Page {
     /// changed a bitmap, without copying the store. An embedder that renders
     /// elsewhere uses this on every turn to know a repaint is due.
     pub fn publish_canvas_changes(&mut self) -> bool {
-        self.publish_canvas_bitmaps()
+        self.publish_canvas_bitmaps();
+        std::mem::take(&mut self.video_frames_dirty)
     }
 
     /// Capture border-box geometry from the latest layout and publish it to
@@ -2181,6 +2211,81 @@ mod tests {
             pending.extend(dom.children(node).unwrap_or_default().iter().rev());
         }
         panic!("test element #{id} must exist");
+    }
+
+    #[test]
+    fn real_video_wakes_native_pump_and_publishes_only_changed_frames() {
+        let url = Url::parse("https://example.test/app").unwrap();
+        let mut page = Page::with_url(
+            "<!doctype html><video id=player src='silent.mp4'></video>",
+            &url,
+        );
+        page.queue_script(
+            "var v = document.getElementById('player'); var seen = []; \
+             for (const name of ['timeupdate','seeking','seeked']) { \
+               v.addEventListener(name, e => { seen.push(e.type + ':' + e.isTrusted + ':' + (e.target === v)); \
+                 document.title = seen.join(','); }); } v.play();",
+        )
+        .unwrap();
+        page.pump_until_idle_without_render(Duration::ZERO).unwrap();
+        let requests = page.take_pending_fetch_requests();
+        assert_eq!(requests.len(), 1);
+        page.settle_fetch(
+            requests[0].id,
+            Ok(crate::js::FetchOutcome {
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers: Vec::new(),
+                body: include_bytes!("../../render-js/tests/fixtures/progressive-avc-silent.mp4")
+                    .to_vec(),
+            }),
+        )
+        .unwrap();
+        let node = element_with_id(page.document().dom(), "player");
+        page.pump_until_idle_without_render(Duration::ZERO).unwrap();
+        let (dirty, first) = page.publish_render_resources();
+        assert!(dirty);
+        let first = &first.get_for_node(node).unwrap().image;
+        assert_eq!((first.width(), first.height()), (96, 64));
+        assert!(!page.publish_canvas_changes());
+        assert_eq!(page.next_wake_deadline(), Some(Duration::from_millis(33)));
+        page.pump_until_idle_without_render(Duration::from_millis(500))
+            .unwrap();
+        let (dirty, later) = page.publish_render_resources();
+        assert!(dirty);
+        assert_ne!(
+            first.pixels(),
+            later.get_for_node(node).unwrap().image.pixels()
+        );
+        assert!(
+            page.document_title()
+                .unwrap_or_default()
+                .contains("timeupdate:true:true"),
+            "an otherwise idle presentation clock must deliver timeupdate"
+        );
+        page.queue_script("v.pause();").unwrap();
+        page.pump_until_idle_without_render(Duration::from_millis(500))
+            .unwrap();
+        page.publish_canvas_changes();
+        page.pump_until_idle_without_render(Duration::from_millis(900))
+            .unwrap();
+        assert!(!page.publish_canvas_changes());
+        assert_eq!(page.next_wake_deadline(), None);
+        page.queue_script("v.currentTime = 0.25;").unwrap();
+        page.pump_until_idle_without_render(Duration::from_millis(900))
+            .unwrap();
+        // No unrelated input/timer is queued after the seek. The media task
+        // must nevertheless execute and expose the original trusted target.
+        page.pump_until_idle_without_render(Duration::from_millis(950))
+            .unwrap();
+        let events = page.document_title().unwrap_or_default();
+        assert_eq!(events.matches("seeking:true:true").count(), 1, "{events}");
+        assert_eq!(events.matches("seeked:true:true").count(), 1, "{events}");
+        let seek_events = events.split("seeking:true:true").nth(1).unwrap();
+        assert!(
+            seek_events.contains("timeupdate:true:true,seeked:true:true"),
+            "{events}"
+        );
     }
 
     fn text_of(dom: &Dom, id: &str) -> String {

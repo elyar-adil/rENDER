@@ -51,11 +51,13 @@ pub const TIMEUPDATE_INTERVAL: Duration = Duration::from_millis(250);
 /// backward-seek window; when it is exceeded the oldest frames before the
 /// presented one are dropped, so early positions become unreachable by a seek
 /// until the element is reloaded.
-pub const MAX_RETAINED_FRAME_BYTES: usize = 192 * 1024 * 1024;
+pub const MAX_RETAINED_FRAME_BYTES: usize = 96 * 1024 * 1024;
 
 /// Assumed frame duration when the end of the media must be inferred from a
 /// lone decoded frame (containers without a usable track duration).
 const FALLBACK_FRAME_DURATION: f64 = 1.0 / 30.0;
+/// Do not decode an entire long forward seek on a single UI pump.
+const MAX_DECODE_FRAMES_PER_ADVANCE: usize = 8;
 
 /// Element-layer work produced by one [`VideoPipeline::advance_playback`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +88,9 @@ pub struct FramePublication {
     pub node: NodeId,
     pub media_url: Url,
     pub frame: Option<PresentedFrame>,
+    /// False when the node still presents the same picture; the embedding
+    /// retains its existing image resource instead of copying pixels again.
+    pub changed: bool,
 }
 
 /// Media position anchored to the embedding's virtual clock.
@@ -187,6 +192,8 @@ pub(crate) struct PresentationState {
     last_timeupdate: Option<Duration>,
     /// DOM `<video>` element whose box presents this pipeline's frames.
     bound_node: Option<NodeId>,
+    pending_seek: Option<f64>,
+    last_publication: Option<(NodeId, f64)>,
 }
 
 impl PresentationState {
@@ -204,6 +211,8 @@ impl PresentationState {
             published_position: 0.0,
             last_timeupdate: None,
             bound_node: None,
+            pending_seek: None,
+            last_publication: None,
         }
     }
 }
@@ -233,6 +242,11 @@ impl VideoPipeline {
     #[must_use]
     pub fn is_playing(&self) -> bool {
         self.presentation.clock.is_playing()
+    }
+
+    #[must_use]
+    pub fn is_seeking(&self) -> bool {
+        self.presentation.pending_seek.is_some()
     }
 
     /// Whether playback reached the end of the media (non-looping).
@@ -273,12 +287,16 @@ impl VideoPipeline {
 
     /// Bind (or rebind) the DOM `<video>` node whose box presents frames.
     pub fn bind_to_node(&mut self, node: NodeId) {
-        self.presentation.bound_node = Some(node);
+        if self.presentation.bound_node != Some(node) {
+            self.presentation.last_publication = None;
+            self.presentation.bound_node = Some(node);
+        }
     }
 
     /// Drop the DOM node binding; the element stops publishing frames.
     pub fn unbind_node(&mut self) {
         self.presentation.bound_node = None;
+        self.presentation.last_publication = None;
     }
 
     /// The current frame as packed RGBA for the paint phase; `None` while no
@@ -316,23 +334,73 @@ impl VideoPipeline {
         })
     }
 
-    /// Reposition playback to `position` seconds (negative values clamp to
-    /// the start, values past the end clamp to the end). Seeking is supported
-    /// within the retained decoded-frame window; a forward target decodes
-    /// more frames on demand. A seek to the end marks playback ended, and any
-    /// ended state clears on a seek away from the end.
+    /// Emit pixels only when the presented picture or its bound node changed.
+    pub fn take_frame_publication(&mut self) -> (bool, Option<PresentedFrame>) {
+        let identity = self
+            .presentation
+            .bound_node
+            .zip(self.presentation.current_pts);
+        if identity == self.presentation.last_publication {
+            return (false, None);
+        }
+        self.presentation.last_publication = identity;
+        (true, self.current_frame_rgba())
+    }
+
+    /// Reposition playback. A seek beyond the retained window can restart at
+    /// the previous sync sample. Long prerolls advance in bounded batches.
     pub fn seek_to(&mut self, position: f64) {
         if !position.is_finite() || self.presentation.failed {
             return;
         }
         let end = self.end_of_media();
         let clamped = position.clamp(0.0, if end.is_finite() { end } else { f64::MAX });
-        self.decode_until_covering(clamped);
-        let state = &mut self.presentation;
-        state.clock.seek(clamped);
-        state.ended = end.is_finite() && clamped >= end;
-        state.published_position = clamped;
-        self.select_current_frame(clamped);
+        let keyframe = self
+            .track
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(_, sample)| sample.keyframe && sample.composition_timestamp <= clamped)
+            .map(|(index, _)| index)
+            .next_back()
+            .unwrap_or(0);
+        let outside_before = self
+            .presentation
+            .frames
+            .front()
+            .is_some_and(|frame| clamped < frame.timestamp);
+        let skip_forward = self
+            .presentation
+            .frames
+            .back()
+            .is_some_and(|frame| clamped > frame.timestamp + 1.0)
+            && keyframe > self.next_sample;
+        if outside_before || skip_forward {
+            self.reset_decoder_to_sample(keyframe);
+            self.presentation.frames.clear();
+            self.presentation.retained_bytes = 0;
+            self.presentation.exhausted = false;
+            self.presentation.current_pts = None;
+            self.presentation.last_publication = None;
+        }
+        self.presentation.clock.seek(clamped);
+        self.presentation.published_position = clamped;
+        self.presentation.ended = false;
+        if self.decode_until_covering(clamped) {
+            self.complete_seek(clamped);
+        } else if !self.presentation.failed {
+            self.presentation.pending_seek = Some(clamped);
+        }
+    }
+
+    fn complete_seek(&mut self, position: f64) {
+        self.presentation.pending_seek = None;
+        self.select_current_frame(position);
+        let end = self.end_of_media();
+        self.presentation.ended = end.is_finite() && position >= end;
+        if self.presentation.ended {
+            self.presentation.clock.pause();
+        }
     }
 
     /// Advance playback to the virtual instant `now`, decoding forward only
@@ -345,6 +413,19 @@ impl VideoPipeline {
         let mut signals = Vec::new();
         if self.presentation.failed {
             self.report_decode_failure_once(&mut signals);
+            return signals;
+        }
+        if let Some(position) = self.presentation.pending_seek {
+            if self.decode_until_covering(position) {
+                self.complete_seek(position);
+                self.presentation.clock.rebase(now, position);
+                signals.push(PlaybackSignal::TimeUpdate);
+            }
+            if self.presentation.failed {
+                self.presentation.pending_seek = None;
+                self.presentation.clock.pause();
+                self.report_decode_failure_once(&mut signals);
+            }
             return signals;
         }
         self.presentation.clock.anchor(now);
@@ -366,9 +447,13 @@ impl VideoPipeline {
         };
         if at_end && !wrap {
             // Decode through the end so the final frame is presented.
-            self.decode_until_covering(end);
+            let covered = self.decode_until_covering(end);
             if self.presentation.failed {
                 self.report_decode_failure_once(&mut signals);
+                return signals;
+            }
+            if !covered {
+                self.publish_caught_up_position(now, end);
                 return signals;
             }
             self.presentation.clock.pause();
@@ -382,9 +467,13 @@ impl VideoPipeline {
             return signals;
         }
         if self.presentation.clock.is_playing() {
-            self.decode_until_covering(position);
+            let covered = self.decode_until_covering(position);
             if self.presentation.failed {
                 self.report_decode_failure_once(&mut signals);
+                return signals;
+            }
+            if !covered {
+                self.publish_caught_up_position(now, position);
                 return signals;
             }
             self.select_current_frame(position);
@@ -413,59 +502,68 @@ impl VideoPipeline {
     /// Decode forward until a retained frame's timestamp passes `position`
     /// (or the stream ends). One frame beyond the target is retained for the
     /// next advance.
-    fn decode_until_covering(&mut self, position: f64) {
+    fn decode_until_covering(&mut self, position: f64) -> bool {
         if self.presentation.failed {
-            return;
+            return false;
         }
-        let mut decoded: Vec<VideoFrame> = Vec::new();
-        loop {
+        for _ in 0..MAX_DECODE_FRAMES_PER_ADVANCE {
             if self
                 .presentation
                 .frames
                 .back()
                 .is_some_and(|frame| frame.timestamp > position)
-                || decoded
-                    .last()
-                    .is_some_and(|frame| frame.timestamp > position)
+                || self.presentation.exhausted
             {
-                break;
-            }
-            if self.presentation.exhausted {
-                break;
+                return true;
             }
             match self.decode_next_frame() {
-                Ok(Some(frame)) => decoded.push(frame),
+                Ok(Some(frame)) => {
+                    self.presentation.retained_bytes = self
+                        .presentation
+                        .retained_bytes
+                        .saturating_add(frame_data_bytes(&frame.data));
+                    self.presentation.frames.push_back(frame);
+                    self.evict_oversized_history(position);
+                }
                 Ok(None) => {
                     self.presentation.exhausted = true;
-                    break;
+                    return true;
                 }
                 Err(_) => {
                     self.presentation.failed = true;
-                    break;
+                    return false;
                 }
             }
         }
-        for frame in decoded {
-            self.presentation.retained_bytes = self
-                .presentation
-                .retained_bytes
-                .saturating_add(frame_data_bytes(&frame.data));
-            self.presentation.frames.push_back(frame);
-        }
-        self.evict_oversized_history();
+        self.presentation
+            .frames
+            .back()
+            .is_some_and(|frame| frame.timestamp > position)
     }
 
-    /// Drop the oldest retained frames (strictly before the presented one)
-    /// while the byte budget is exceeded.
-    fn evict_oversized_history(&mut self) {
+    fn publish_caught_up_position(&mut self, now: Duration, target: f64) {
+        let position = self
+            .presentation
+            .frames
+            .back()
+            .map_or(self.presentation.published_position, |frame| {
+                frame.timestamp.min(target)
+            });
+        self.select_current_frame(position);
+        self.presentation.published_position = position;
+        self.presentation.clock.rebase(now, position);
+    }
+
+    /// Evict old history while decoding, retaining the closest picture at or
+    /// before the requested position. The byte budget remains meaningful on
+    /// a seek across a long clip instead of accumulating every skipped frame.
+    fn evict_oversized_history(&mut self, position: f64) {
         while self.presentation.retained_bytes > MAX_RETAINED_FRAME_BYTES
-            && self.presentation.frames.len() > 1
-            && self.presentation.current_pts.is_some_and(|pts| {
-                self.presentation
-                    .frames
-                    .front()
-                    .is_some_and(|frame| frame.timestamp < pts)
-            })
+            && self
+                .presentation
+                .frames
+                .get(1)
+                .is_some_and(|frame| frame.timestamp <= position)
         {
             if let Some(frame) = self.presentation.frames.pop_front() {
                 self.presentation.retained_bytes = self
@@ -491,6 +589,9 @@ impl VideoPipeline {
     fn end_of_media(&self) -> f64 {
         if let Some(duration) = self.presentation.duration {
             return duration;
+        }
+        if !self.presentation.exhausted {
+            return f64::INFINITY;
         }
         let mut last_two = self
             .presentation
@@ -738,7 +839,11 @@ mod tests {
         // The shipped build has no pixel decoder: the placeholder backend
         // fails on the first access unit.
         let fixture = TestMp4Builder::new().build();
-        let mut video = VideoPipeline::open(&fixture).expect("fixture opens");
+        let mut video = VideoPipeline::with_decoder(
+            &fixture,
+            Box::new(crate::video::PlaceholderDecoder::new()),
+        )
+        .expect("fixture opens");
         video.start_playback();
         let signals = video.advance_playback(Duration::from_millis(100), false);
         assert_eq!(signals, vec![PlaybackSignal::DecodeFailed]);
@@ -782,6 +887,7 @@ mod tests {
             node: render_dom::NodeId::from_u64(7),
             media_url: url::Url::parse("https://example.test/movie.mp4").unwrap(),
             frame: video.current_frame_rgba(),
+            changed: true,
         };
     }
 }
