@@ -11,6 +11,9 @@ on:
       - 'tools/desktop-notices/**'
       - 'docs/desktop-packaging.md'
       - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'tools/setup_macos_dav1d.sh'
+      - 'tools/test_setup_macos_dav1d.py'
 permissions:
   contents: read
 jobs:
@@ -67,22 +70,15 @@ jobs:
           "DAV1D_LIBRARY=$dll" >> $env:GITHUB_ENV
           "DAV1D_LICENSE=$license" >> $env:GITHUB_ENV
           (Join-Path $prefix "bin") >> $env:GITHUB_PATH
-      - name: Install macOS native AVIF dependency
+      - name: Set up compatible macOS native AVIF dependency
         if: runner.os == 'macOS'
         shell: bash
-        run: |
-          brew install dav1d pkg-config
-          prefix="$(brew --prefix dav1d)"
-          license="$(find -L "$prefix" -type f \( -iname 'COPYING*' -o -iname 'LICENSE*' \) -print -quit)"
-          test -f "$prefix/lib/libdav1d.dylib"
-          test -n "$license"
-          test -f "$license"
-          echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "DAV1D_LIBRARY=$prefix/lib/libdav1d.dylib" >> "$GITHUB_ENV"
-          echo "DAV1D_LICENSE=$license" >> "$GITHUB_ENV"
-          echo "RUSTFLAGS=-C link-arg=-Wl,-headerpad_max_install_names" >> "$GITHUB_ENV"
+        run: bash tools/setup_macos_dav1d.sh
       - name: Packaging script self-tests
         run: python tools/test_package_desktop.py
+      - name: macOS dependency setup decision self-tests
+        if: runner.os != 'Windows'
+        run: python tools/test_setup_macos_dav1d.py
       - name: Build release desktop and headless binaries
         run: cargo build --locked --release -p render-browser --bin render-browser --bin render-headless
       - name: Record target dependency metadata

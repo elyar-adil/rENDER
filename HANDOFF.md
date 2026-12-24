@@ -1,3 +1,8 @@
+# 交接文档 (2026-12-24) — macOS Intel 打包依赖复用
+
+- Desktop #1 Intel job 159222816394 因 Homebrew 无条件把 runner 已安装的 dav1d 1.5.4 升级为 1.5.5，连带源码构建 openssl@4、cmake、python@3.15 等依赖最终被超时取消。新 setup 脚本先验证现有 dav1d >=1.3.0、dylib、目标架构、pkg-config 文件、有效 license，再复用；仅在缺失/过旧/错误架构/缺 license 时安装或重装，关闭不必要的 auto-update。没有绕过验收或移除头/桌面 smoke。
+- 5 个隔离 mock runner 测试通过（已有版本复用、缺库安装、错误架构、旧版、缺 license 重装），8 个原桌面打包测试通过，Bash/YAML 校验通过。Cargo.lock 变更现在自动触发四平台桌面构建。本机无 macOS hosted runner，实际复用和 Intel 包待新 CI。
+
 # 交接文档 (2026-12-24) — HTTP/2 多路复用 socket 锁公平交接
 
 - Linux Rust Core #193（job 159216679861）和 #196（job 159234349551）反复在原 multiplex 测试失败：TLS 服务已接收首个请求，等待第二个 HEADERS 超过现有 10 秒 read timeout，关闭连接后客户端安全重试遭遇 connection refused。原共享 std Mutex 在每次 20ms socket poll 返回后立刻重新抢锁，Linux 下可让待发第二请求长期饥饿。

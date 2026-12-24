@@ -3,7 +3,7 @@
 The [Desktop builds workflow](../.github/workflows/desktop.yml) builds rENDER's
 own Rust desktop and headless binaries (no Electron or system WebView). Run it
 manually from Actions, or push a version tag; a master change to packaging files
-also runs it. It only uploads Actions artifacts and has read-only repository
+or the locked dependency graph also runs it. It only uploads Actions artifacts and has read-only repository
 permission. It does not create tags, draft/published releases, installers with
 a paid signing identity, or Apple notarization.
 
@@ -48,7 +48,10 @@ python3 tools/package_desktop.py linux-x64 --bin-dir target/release --cargo-meta
 The renderer's Linux desktop surface also needs the X11 or Wayland runtime
 libraries and a working display. On a machine without a display server or
 Xvfb, omit `--native-smoke` to perform the headless package test only; do not
-claim the real window launch passed. Windows/macOS require explicit
+claim the real window launch passed. The macOS CI step reuses the runner's installed dav1d when it has the required ABI,
+matching native architecture and copyright file (no unnecessary Homebrew upgrade);
+it installs/reinstalls only when the existing installation cannot satisfy these checks.
+Windows/macOS require explicit
 `--dav1d-library` and `--dav1d-license`; the workflow shows native setup.
 
 ## Verification contract
