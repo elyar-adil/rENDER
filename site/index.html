@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="rENDER is an independent browser engine written in Rust. Explore its architecture, preview desktop builds, and follow its progress toward web compatibility.">
+  <meta name="theme-color" content="#f4f7fc">
+  <title>rENDER — An independent browser engine</title>
+  <link rel="icon" href="mark.webp" type="image/webp">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="nav wrap">
+    <a class="wordmark" href="./" aria-label="rENDER home"><img src="mark.webp" alt="" width="42" height="42"><span>rENDER<span class="dot">.</span></span></a>
+    <nav aria-label="Main navigation">
+      <a href="#engine">Engine</a>
+      <a href="#progress">Progress</a>
+      <a href="#download">Downloads</a>
+      <a class="github" href="https://github.com/elyar-adil/rENDER">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="signal"></span> INDEPENDENT BROWSER PROJECT · PREVIEW</p>
+        <h1>A different<br>way to <em>render.</em></h1>
+        <p class="lead">A browser built from the engine up. rENDER is written in Rust, with its own HTML, CSS, JavaScript, layout, and rendering pipeline. No Chromium. No system WebView.</p>
+        <div class="buttons">
+          <a class="button primary" href="#download">Explore desktop builds <span aria-hidden="true">↓</span></a>
+          <a class="button secondary" href="https://github.com/elyar-adil/rENDER">View source <span aria-hidden="true">↗</span></a>
+        </div>
+        <p class="caption">Early preview · Windows, Linux, and macOS</p>
+      </div>
+      <div class="hero-visual" role="img" aria-label="The rENDER mark: two blue ribbon shapes forming a stylized R, bird and negative-space arrow">
+        <div class="orbit orbit-outer"></div><div class="orbit orbit-inner"></div>
+        <div class="cross cross-top">+</div><div class="cross cross-bottom">+</div>
+        <span class="trace trace-top">R / 001</span><span class="trace trace-bottom">INDEPENDENT BY DESIGN</span>
+        <img class="hero-mark" src="mark.webp" width="640" height="640" fetchpriority="high" alt="">
+        <div class="visual-line"></div>
+      </div>
+    </section>
+    <div class="system-bar wrap" aria-label="Project foundations">
+      <span><b>01</b> Rust native</span><span><b>02</b> Independent engine</span><span><b>03</b> Standards-driven</span><span><b>04</b> Source available</span>
+    </div>
+
+    <section class="section wrap" id="engine">
+      <div class="section-heading">
+        <div><p class="index">01 / ENGINE</p><h2>From markup to pixels.<br><span>Every layer, ours.</span></h2></div>
+        <p>Follow a page through a real browser pipeline. The implementation is split into readable Rust crates, not wrapped around an existing browser engine.</p>
+      </div>
+      <div class="pipeline" aria-label="Simplified rendering pipeline">
+        <article><span class="step">01 · INPUT</span><div class="glyph" aria-hidden="true">&lt;/&gt;</div><h3>Parse</h3><p>HTML tokenization, tree construction, and document structure.</p><code>render-html · render-dom</code></article>
+        <article><span class="step">02 · RULES</span><div class="glyph brackets" aria-hidden="true">{ }</div><h3>Style &amp; execute</h3><p>CSS selectors and cascade, plus a JavaScript runtime and DOM bindings.</p><code>render-css · render-js</code></article>
+        <article><span class="step">03 · GEOMETRY</span><div class="glyph boxes" aria-hidden="true"><i></i><i></i><i></i><i></i></div><h3>Layout</h3><p>Blocks, inline text, flex, grid, tables, and positioned boxes.</p><code>render-layout</code></article>
+        <article><span class="step">04 · OUTPUT</span><div class="glyph layers" aria-hidden="true"><i></i><i></i><i></i></div><h3>Paint</h3><p>Display lists, rasterization, scroll composition and native presentation.</p><code>render-core · render-browser</code></article>
+      </div>
+      <aside class="network"><span class="network-badge" aria-hidden="true">↔</span><div><strong>Network &amp; resources</strong><p>HTTP(S), TLS, resource loading, compression and caching connect the pipeline to the web.</p></div><code>render-net</code></aside>
+    </section>
+
+    <section class="deep" id="progress">
+      <div class="wrap section">
+        <div class="section-heading">
+          <div><p class="index">02 / DEVELOPMENT</p><h2>Earn compatibility.<br><span>One test at a time.</span></h2></div>
+          <p>rENDER is an engineering project in active development. Standards conformance and real-site behavior are tested separately from desktop packaging.</p>
+        </div>
+        <div class="progress-grid">
+          <article>
+            <div class="meta"><span class="status-pill">Implemented foundations</span><span class="tag">NOW</span></div>
+            <h3>Real browser primitives</h3>
+            <p>Native window and tabs, document rendering, image loading, scrolling and early web interactions are in the repository today.</p>
+            <a href="https://github.com/elyar-adil/rENDER/blob/master/PROGRESS.md">Engineering progress ↗</a>
+          </article>
+          <article>
+            <div class="meta"><span class="status-pill">Conformance</span><span class="tag">ONGOING</span></div>
+            <h3>Standards, not shortcuts</h3>
+            <p>test262 exercises JavaScript semantics. Web Platform Tests cover browser behavior. The site-neutrality gate guards against per-site hardcoding.</p>
+            <div class="inline-links"><a href="https://github.com/elyar-adil/rENDER/blob/master/docs/test262.md">test262 ↗</a><a href="https://github.com/elyar-adil/rENDER/blob/master/docs/wpt.md">WPT ↗</a></div>
+          </article>
+          <article>
+            <div class="meta"><span class="status-pill">Roadmap</span><span class="tag">NEXT</span></div>
+            <h3>The long flight</h3>
+            <p>Broader Web APIs, accessibility, advanced layout and paint, and real-site compatibility remain open work. No claim of full web compatibility.</p>
+            <a href="https://github.com/elyar-adil/rENDER/blob/master/docs/visual_fidelity_gaps.md">Evidence and known gaps ↗</a>
+          </article>
+        </div>
+        <div class="build-tools">
+          <div><p class="index">FOR DEVELOPERS</p><h3>Render without a window.</h3><p>Capture pages as PNG using the same document, layout and rendering pipeline with the headless executable.</p></div>
+          <div class="terminal"><div class="terminal-bar"><span></span><span></span><span></span><b>terminal / rust</b></div><pre><code><span>$</span> cargo run --release -p render-browser \
+  --bin render-headless -- \
+  --url https://example.com/ \
+  --out page.png</code></pre></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section wrap" id="download">
+      <div class="section-heading">
+        <div><p class="index">03 / DESKTOP</p><h2>Take it for a flight.<br><span>Preview builds.</span></h2></div>
+        <p>Native packages are built on each supported operating system. Check GitHub Releases for published downloads, or view the desktop build workflow for CI artifacts.</p>
+      </div>
+      <div class="download-grid">
+        <article><span class="os-symbol" aria-hidden="true">⌘</span><h3>macOS</h3><p>Apple Silicon &amp; Intel</p><code>.app.zip</code></article>
+        <article><span class="os-symbol windows" aria-hidden="true"><i></i><i></i><i></i><i></i></span><h3>Windows</h3><p>x86-64 portable</p><code>.zip</code></article>
+        <article><span class="os-symbol" aria-hidden="true">$_</span><h3>Linux</h3><p>x86-64 · Ubuntu 24.04+</p><code>.deb / .tar.gz</code></article>
+      </div>
+      <div class="download-actions">
+        <a class="button primary" href="https://github.com/elyar-adil/rENDER/releases">View Releases <span aria-hidden="true">↗</span></a>
+        <a class="button secondary" href="https://github.com/elyar-adil/rENDER/actions/workflows/desktop.yml">Build artifacts <span aria-hidden="true">↗</span></a>
+        <a class="text-link" href="https://github.com/elyar-adil/rENDER/blob/master/docs/desktop-packaging.md">Install and verify ↗</a>
+      </div>
+      <aside class="notice"><span class="notice-symbol" aria-hidden="true">i</span><p><strong>Preview, not production.</strong> macOS bundles are ad-hoc signed, not Developer ID signed or notarized; Windows executables are unsigned. Use the published checksums and installation guidance. Expect incomplete website support.</p></aside>
+    </section>
+
+    <section class="closing wrap">
+      <div>
+        <p class="index">BUILT IN THE OPEN</p>
+        <h2>Small beginnings.<br>Independent by choice.</h2>
+        <p>Explore the source, follow the implementation, and contribute to a different kind of browser engine.</p>
+      </div>
+      <a class="button primary" href="https://github.com/elyar-adil/rENDER">Explore the repository ↗</a>
+    </section>
+  </main>
+  <footer class="wrap footer">
+    <a class="wordmark" href="./"><img src="mark.webp" width="32" height="32" alt=""><span>rENDER<span class="dot">.</span></span></a>
+    <p>By Elyar Adil · <a href="https://github.com/elyar-adil/rENDER/blob/master/LICENSE">rENDER Non-Commercial License 1.0</a></p>
+    <div><a href="https://github.com/elyar-adil/rENDER/issues">Issues ↗</a><a href="https://github.com/elyar-adil/rENDER/blob/master/CONTRIBUTING.md">Contribute ↗</a></div>
+  </footer>
+</body>
+</html>
