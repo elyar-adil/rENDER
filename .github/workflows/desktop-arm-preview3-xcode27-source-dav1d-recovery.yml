@@ -1,0 +1,390 @@
+name: Preview 3 Apple Silicon Xcode 27 source-dav1d recovery
+
+# Manual only: recovery of the verified Preview 3 candidate on Xcode 27.
+# The previous native build/smoke passed, but its Homebrew dav1d bottle
+# required macOS 27.2 on a 27.1 runner. Build the same dav1d release from
+# its verified source with deployment target 26.0; no paid/larger runner.
+# This workflow uploads verified artifacts; it never modifies tags/releases.
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "Candidate preview tag (exactly v0.1.0-preview.3)"
+        required: true
+        type: string
+      source_sha:
+        description: "Full commit SHA of the tested Preview 3 candidate"
+        required: true
+        type: string
+      runner:
+        description: "Standard free Apple Silicon Xcode 27 runner"
+        required: true
+        type: choice
+        default: xcode-27
+        options:
+          - xcode-27
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Xcode 27 GA uses macOS 27 on standard hosted ARM64/M1 runners.
+    # This is a distinct image, not a guarantee of independent hardware capacity.
+    # Hard-coded selection also prevents an API input from choosing a paid runner.
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      SOURCE_TAG: ${{ inputs.source_tag }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      SOURCE_RUNNER: ${{ inputs.runner }}
+      TARGET: darwin-arm64
+      RUST_TARGET: aarch64-apple-darwin
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: target
+      RENDER_MACOS_OUTER_SMOKE: "1"
+    steps:
+      - name: Verify exact candidate, optional tag and native runner before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/master
+          test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
+          test "$SOURCE_TAG" = v0.1.0-preview.3
+          test "$SOURCE_SHA" = 55cb3af9bbaa00b4fe6ea2420abffa280aef5087
+          test "$SOURCE_RUNNER" = xcode-27
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 27
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          ref="refs/tags/$SOURCE_TAG"
+          refs="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")"
+          tag_sha="$(printf '%s\n' "$refs" | awk -v ref="$ref" '$2 == ref {print $1}')"
+          peeled_sha="$(printf '%s\n' "$refs" | awk -v ref="$ref^{}" '$2 == ref {print $1}')"
+          if [ -n "$tag_sha" ]; then
+            test "${peeled_sha:-$tag_sha}" = "$SOURCE_SHA"
+            echo "CANDIDATE_TAG_STATUS=existing-matches-source" >> "$GITHUB_ENV"
+          else
+            test -z "$peeled_sha"
+            echo "CANDIDATE_TAG_STATUS=unpublished" >> "$GITHUB_ENV"
+          fi
+          printf 'Verified candidate %s is pinned to %s (tag not created by this workflow)\n' "$SOURCE_TAG" "$SOURCE_SHA"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out source pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-darwin-arm64-preview3-recovery-xcode27-dav1d-1.5.5-source-minos26
+
+      - name: Build verified dav1d 1.5.5 source for macOS 26
+        shell: bash
+        run: |
+          set -euo pipefail
+          # VideoLAN release checksum: https://download.videolan.org/videolan/dav1d/1.5.5/
+          dav1d_version=1.5.5
+          digest=ca96b1d0ba3f01f55de7231d775892b64994ba061aaeeaaa4f662a390b3abf9e
+          url="https://download.videolan.org/videolan/dav1d/$dav1d_version/dav1d-$dav1d_version.tar.xz"
+          root="$RUNNER_TEMP/preview3-dav1d-source"
+          mkdir -p "$root"
+          cd "$root"
+          archive="dav1d-$dav1d_version.tar.xz"
+          curl --fail --location --retry 3 --proto '=https' --tlsv1.2 --output "$archive" "$url"
+          printf '%s  %s\n' "$digest" "$archive" | shasum -a 256 -c -
+          tar -xf "$archive"
+          source="$root/dav1d-$dav1d_version"
+          prefix="$root/install"
+          # Meson PyPI universal wheel integrity; Ninja, Xcode/clang, and
+          # pkgconf already ship with the standard Xcode 27 runner.
+          printf '%s\n' 'meson==1.9.2 --hash=sha256:1a284dc1912929098a6462401af58dc49ae3f324e94814a38a8f1020cee07cba' > meson-requirements.txt
+          python -m venv meson-env
+          meson-env/bin/python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: --no-deps -r meson-requirements.txt
+          command -v ninja
+          command -v pkg-config
+          # Set both Meson/clang deployment mechanisms explicitly. This
+          # is a real build/link target, never a patched Mach-O header.
+          export MACOSX_DEPLOYMENT_TARGET=26.0
+          export CC="$(xcrun --find clang)"
+          export CFLAGS="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+          export LDFLAGS="-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET -Wl,-headerpad_max_install_names"
+          meson-env/bin/meson setup build "$source" --prefix "$prefix" --libdir=lib \
+            --buildtype=release -Ddefault_library=shared -Denable_tests=false -Denable_tools=false
+          meson-env/bin/meson compile -C build -j 3
+          meson-env/bin/meson install -C build
+          library="$prefix/lib/libdav1d.dylib"
+          license="$source/COPYING"
+          test -f "$library" && test -f "$prefix/lib/libdav1d.7.dylib"
+          test -s "$license" && grep -q 'Redistribution and use' "$license"
+          grep -Eq '^#define DAV1D_API_VERSION_MAJOR +7$' "$source/include/dav1d/version.h"
+          grep -Eq '^#define DAV1D_API_VERSION_MINOR +0$' "$source/include/dav1d/version.h"
+          grep -Eq '^#define DAV1D_API_VERSION_PATCH +0$' "$source/include/dav1d/version.h"
+          export PKG_CONFIG_PATH="$prefix/lib/pkgconfig"
+          export PKG_CONFIG_LIBDIR="$PKG_CONFIG_PATH"
+          test "$(pkg-config --modversion dav1d)" = "$dav1d_version"
+          test "$(pkg-config --variable=libdir dav1d)" = "$prefix/lib"
+          lipo "$library" -verify_arch arm64
+          xcrun vtool -show-build "$library"
+          otool -D "$library"
+          export DAV1D_SOURCE_URL="$url" DAV1D_SOURCE_SHA256="$digest"
+          export DAV1D_LIBRARY="$library" DAV1D_LICENSE="$license"
+          export DAV1D_PREFIX="$prefix" DAV1D_PROVENANCE="$root/source-provenance.json"
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+
+          def checked(*args):
+              return subprocess.check_output(args, text=True).strip()
+
+          def sha(path):
+              with Path(path).open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          library = os.environ["DAV1D_LIBRARY"]
+          info = checked("xcrun", "vtool", "-show-build", library)
+          versions = re.findall(r"^\s*minos\s+([0-9]+(?:\.[0-9]+){1,2})\s*$", info, re.MULTILINE)
+          platforms = re.findall(r"^\s*platform\s+(\S+)\s*$", info, re.MULTILINE)
+          if versions != [os.environ["MACOSX_DEPLOYMENT_TARGET"]] or platforms != ["MACOS"]:
+              raise RuntimeError(f"source build did not genuinely target macOS 26.0: {info}")
+          install_id = checked("otool", "-D", library).splitlines()[-1].strip()
+          if Path(install_id).name != "libdav1d.7.dylib":
+              raise RuntimeError(f"unexpected dav1d ABI install name: {install_id}")
+          source = {
+              "source_url": os.environ["DAV1D_SOURCE_URL"],
+              "source_sha256": os.environ["DAV1D_SOURCE_SHA256"],
+              "version": checked("pkg-config", "--modversion", "dav1d"),
+              "api_version": "7.0.0",
+              "deployment_target": os.environ["MACOSX_DEPLOYMENT_TARGET"],
+              "macho_build_info": info,
+              "macho_minimum_macos": versions[0],
+              "library_install_id": install_id,
+              "library_sha256_before_packaging": sha(library),
+              "license_sha256": sha(os.environ["DAV1D_LICENSE"]),
+              "compiler": checked(os.environ["CC"], "--version"),
+              "meson": "1.9.2",
+              "ninja": checked("ninja", "--version"),
+          }
+          Path(os.environ["DAV1D_PROVENANCE"]).write_text(
+              json.dumps(source, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(source, indent=2))
+          PY
+          {
+            echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH"
+            echo "PKG_CONFIG_LIBDIR=$PKG_CONFIG_LIBDIR"
+            echo "DAV1D_PREFIX=$DAV1D_PREFIX"
+            echo "DAV1D_LIBRARY=$DAV1D_LIBRARY"
+            echo "DAV1D_LICENSE=$DAV1D_LICENSE"
+            echo "DAV1D_PROVENANCE=$DAV1D_PROVENANCE"
+            echo "RUSTFLAGS=-C link-arg=-Wl,-headerpad_max_install_names"
+          } >> "$GITHUB_ENV"
+
+      - name: Packaging script self-tests
+        run: python tools/test_package_desktop.py
+      - name: macOS dependency setup decision self-tests
+        run: python tools/test_setup_macos_dav1d.py
+
+      - name: Build release desktop and headless binaries
+        run: cargo build --locked --release -p render-browser --bin render-browser --bin render-headless
+      - name: Verify source library linkage and exact AVIF unit fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from tools.package_desktop import mac_dependencies
+          source = json.loads(Path(os.environ["DAV1D_PROVENANCE"]).read_text())
+          expected = source["library_install_id"]
+          for binary in (Path("target/release/render-browser"), Path("target/release/render-headless")):
+              refs = [ref for ref in mac_dependencies(binary) if "libdav1d" in ref]
+              if refs != [expected]:
+                  raise RuntimeError(f"{binary} did not link the source-built ABI: {refs}, expected {expected}")
+          PY
+          # The exact candidate's real 16x16 red AVIF decode test must
+          # execute, not a filtered zero-test success. Supply the new
+          # prefix for the unbundled test binary; extracted smoke below
+          # deliberately removes all dynamic-loader overrides.
+          DYLD_LIBRARY_PATH="$DAV1D_PREFIX/lib" cargo test --release --locked -p render-core \
+            --lib image::tests::sniffs_and_decodes_avif -- --exact | tee "$RUNNER_TEMP/preview3-avif-unit.log"
+          grep -F 'test image::tests::sniffs_and_decodes_avif ... ok' "$RUNNER_TEMP/preview3-avif-unit.log"
+
+      - name: Record target dependency metadata
+        shell: bash
+        run: cargo metadata --locked --format-version 1 --filter-platform "$RUST_TARGET" > desktop-metadata.json
+
+      - name: Package and launch extracted macOS bundle
+        shell: bash
+        run: |
+          python tools/package_desktop.py "$TARGET" --bin-dir target/release --cargo-metadata desktop-metadata.json \
+            --dav1d-library "$DAV1D_LIBRARY" --dav1d-license "$DAV1D_LICENSE" --native-smoke
+
+      - name: Verify digest, native smoke, and record source provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          (
+            cd release
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          from pathlib import Path
+          import subprocess
+          import tempfile
+          from tools.package_desktop import (png_rows, png_window_corners, png_window_content,
+                                             smoke_environment, window_content_ready)
+
+          def checked(*args):
+              return subprocess.check_output(args, text=True).strip()
+
+          release = Path("release")
+          packages = sorted(release.glob("rENDER-*-darwin-arm64.zip"))
+          if len(packages) != 1:
+              raise RuntimeError(f"expected one Apple Silicon package: {packages}")
+          package = packages[0]
+          smoke = json.loads((release / "smoke.json").read_text())
+          if (smoke["headless"][:2] != [120, 100] or smoke["headless"][2] < 1000
+                  or not smoke["native"] or smoke["native"][2] < 1000
+                  or smoke["icon"] != {"bundle_icon": "render.icns"}):
+              raise RuntimeError(f"packaged application did not pass required smoke: {smoke}")
+          # For Preview 3 real WindowServer content is a release gate. The
+          # package's offscreen frame or a skipped capture is NOT sufficient.
+          outer = smoke.get("macos_outer_window", {})
+          capture = release / (package.stem + "-outer-window.png")
+          if outer.get("status") != "passed" or not capture.is_file():
+              raise RuntimeError(f"mandatory visible macOS WindowServer smoke unavailable: {outer}")
+          geometry = png_window_corners(capture)
+          visible = png_window_content(capture)
+          if geometry is None or not window_content_ready(visible) or outer != {"status": "passed", **geometry, **visible}:
+              raise RuntimeError(f"WindowServer screenshot did not prove visible chrome and fixture: {outer}")
+          with capture.open("rb") as stream:
+              outer_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+          with tempfile.TemporaryDirectory(prefix="render-arm-provenance-") as directory:
+              extracted = Path(directory)
+              subprocess.run(["ditto", "-x", "-k", package, extracted], check=True)
+              contents = extracted / "rENDER.app/Contents"
+              files = [contents / "MacOS/render-browser", contents / "MacOS/render-headless",
+                       *sorted((contents / "Frameworks").glob("libdav1d*.dylib"))]
+              if len(files) != 3:
+                  raise RuntimeError(f"unexpected bundled libraries: {files}")
+              build_info = {}
+              minimum_os = {}
+              for binary in files:
+                  subprocess.run(["lipo", binary, "-verify_arch", "arm64"], check=True)
+                  name = str(binary.relative_to(contents))
+                  build_info[name] = checked("xcrun", "vtool", "-show-build", str(binary))
+                  versions = re.findall(r"^\s*minos\s+([0-9]+(?:\.[0-9]+){1,2})\s*$",
+                                        build_info[name], re.MULTILINE)
+                  platforms = re.findall(r"^\s*platform\s+(\S+)\s*$",
+                                         build_info[name], re.MULTILINE)
+                  if len(versions) != 1 or platforms != ["MACOS"]:
+                      raise RuntimeError(f"cannot establish minimum macOS for {name}: {build_info[name]}")
+                  minimum_os[name] = versions[0]
+              source = json.loads(Path(os.environ["DAV1D_PROVENANCE"]).read_text())
+              library = files[-1]
+              if library.name != "libdav1d.7.dylib" or minimum_os[str(library.relative_to(contents))] != source["deployment_target"]:
+                  raise RuntimeError(f"bundled dav1d does not preserve real source deployment target: {minimum_os}")
+              with (contents / "Resources/dav1d-LICENSE.txt").open("rb") as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != source["license_sha256"]:
+                      raise RuntimeError("bundled dav1d license is not the source release license")
+              # Independently decode the exact candidate's AVIF fixture
+              # after extracting the final ZIP, with sanitized loader vars.
+              source_test = Path("crates/render-core/src/image.rs").read_text()
+              fixtures = re.findall(r'const AVIF_PROBE: &str = "([A-Za-z0-9+/=]+)";', source_test)
+              if len(fixtures) != 1:
+                  raise RuntimeError("expected exactly one pinned AVIF fixture")
+              work = extracted / "avif-smoke"
+              work.mkdir()
+              fixture = work / "avif.html"
+              fixture.write_text('<!doctype html><style>html,body{margin:0;background:white}'
+                                 'img{display:block;width:16px;height:16px}</style>'
+                                 '<img src="data:image/avif;base64,' + fixtures[0] + '">', encoding="utf-8")
+              avif_capture = release / (package.stem + "-avif.png")
+              env = smoke_environment(contents / "MacOS", work, "darwin-arm64")
+              run = subprocess.run([contents / "MacOS/render-headless", "--url", fixture.as_uri(),
+                                    "--out", avif_capture.resolve(), "--width", "120", "--height", "100",
+                                    "--wait-ms", "30000", "--print-health"], env=env,
+                                   capture_output=True, text=True, check=True, timeout=90)
+              health = json.loads(run.stdout.strip().splitlines()[-1])
+              width, height, channels, rows = png_rows(avif_capture)
+              red = sum(sum(row[i] >= 250 and row[i+1] < 5 and row[i+2] < 5
+                            for i in range(0, 16 * channels, channels))
+                        for y, row in enumerate(rows) if y < 16)
+              if (width, height) != (120, 100) or red < 240 or health["ready_state"] != "complete" \
+                      or health["timed_out"] or health["images_loaded"] < 1 or health["images_failed"] != 0:
+                  raise RuntimeError(f"extracted package failed real AVIF decode: {red=} {health}")
+              with avif_capture.open("rb") as stream:
+                  avif_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+              avif_smoke = {"name": avif_capture.name, "sha256": avif_sha256,
+                            "red_decoded_pixels": red, "health": health, "unit_fixture": "passed"}
+          # The dylib may need a newer OS than the executables. Publish the
+          # maximum, not the build-host OS or the executable version alone.
+          def version_tuple(value):
+              parts = tuple(map(int, value.split(".")))
+              return parts + (0,) * (3 - len(parts))
+
+          package_minimum_macos = max(minimum_os.values(), key=version_tuple)
+          if version_tuple(package_minimum_macos) > version_tuple(source["deployment_target"]):
+              raise RuntimeError(f"bundle minimum OS exceeds macOS 26 deployment target: {minimum_os}")
+          if version_tuple(package_minimum_macos) > version_tuple(checked("sw_vers", "-productVersion")):
+              raise RuntimeError(f"bundle minimum OS exceeds native smoke host: {minimum_os}")
+          print(f"Bundle LC_BUILD_VERSION minimum macOS: {package_minimum_macos} ({minimum_os})")
+          with package.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          manifest = {
+              "source_tag": os.environ["SOURCE_TAG"],
+              "source_sha": checked("git", "rev-parse", "HEAD"),
+              "candidate_tag_status": os.environ["CANDIDATE_TAG_STATUS"],
+              "workflow_sha": os.environ["GITHUB_WORKFLOW_SHA"],
+              "dispatch_sha": os.environ["GITHUB_SHA"],
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+              "workflow_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "target": os.environ["RUST_TARGET"],
+              "runner_label": os.environ["SOURCE_RUNNER"],
+              "runner_os_version": checked("sw_vers", "-productVersion"),
+              "xcode_version": checked("xcodebuild", "-version"),
+              "runner_architecture": checked("uname", "-m"),
+              "rustc": checked("rustc", "-V"),
+              "dav1d_version": checked("pkg-config", "--modversion", "dav1d"),
+              "dav1d_source_provenance": source,
+              "packaged_avif_smoke": avif_smoke,
+              "package": package.name,
+              "sha256": digest,
+              "outer_window_png": capture.name,
+              "outer_window_sha256": outer_sha256,
+              "macho_build_info": build_info,
+              "macho_minimum_macos": minimum_os,
+              "package_minimum_macos": package_minimum_macos,
+              "smoke": smoke,
+          }
+          (release / "source-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rENDER-darwin-arm64-preview3-xcode27-source-dav1d-recovery
+          if-no-files-found: error
+          compression-level: 0
+          path: release/
