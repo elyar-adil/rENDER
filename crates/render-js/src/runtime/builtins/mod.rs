@@ -27,6 +27,7 @@ mod dom_dialog;
 pub(super) mod dom_document;
 pub(super) mod dom_exception;
 pub(super) mod dom_forms;
+mod dom_offset;
 pub(super) mod dom_range;
 pub(super) mod dom_selection;
 pub(super) mod encoding;

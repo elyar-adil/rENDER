@@ -32,9 +32,9 @@ pub use bigint::JsBigInt;
 pub use runtime::{
     ConsoleLevel, ConsoleMessage, DocumentLoader, DocumentReadyState, DynamicModuleUnit,
     ElementMetrics, ElementRect, FetchCredentials, FetchOutcome, FormSubmissionRequest,
-    GeometryHost, HistoryRequest, JsMicrotask, JsRuntime, ModuleLoader, NavigationRequest,
-    PendingFetch, PendingModuleLoad, ScrollRequest, TimerEntry, TimerHandler, TimerKind,
-    TimerRequest,
+    GeometryHost, GeometrySnapshot, HistoryRequest, JsMicrotask, JsRuntime, ModuleLoader,
+    NavigationRequest, PendingFetch, PendingModuleLoad, ScrollRequest, TimerEntry, TimerHandler,
+    TimerKind, TimerRequest,
 };
 pub use value::{JsObject, JsSymbol, JsValue, ObjectId, PropertyDescriptor, Realm, RealmId};
 

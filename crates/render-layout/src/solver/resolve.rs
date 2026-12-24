@@ -27,10 +27,7 @@ use render_css::properties::TypedPropertyValue;
 use render_dom::NodeId;
 
 pub(crate) fn position(style: Option<&ComputedStyle>) -> Position {
-    match style.and_then(|style| style.typed("position")) {
-        Some(TypedPropertyValue::Position(position)) => *position,
-        _ => Position::Static,
-    }
+    render_css::positioning::position(style)
 }
 
 /// CSS Writing Modes 3 §2.1: the used `direction` of a box.

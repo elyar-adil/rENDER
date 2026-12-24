@@ -959,6 +959,13 @@ impl ElementMetrics {
     }
 }
 
+/// Geometry and computed styles from one fresh style+layout revision.
+#[derive(Clone, Debug, Default)]
+pub struct GeometrySnapshot {
+    pub metrics: BTreeMap<u64, ElementMetrics>,
+    pub styles: BTreeMap<NodeId, render_css::computed::ComputedStyle>,
+}
+
 /// The embedding resolves geometry with the same layout engine used for paint.
 /// The runtime invokes this only when a geometry read sees a dirty revision.
 /// Keeping it a host boundary also leaves standalone ECMAScript runtimes free
@@ -969,5 +976,5 @@ pub trait GeometryHost: std::fmt::Debug {
         dom: &render_dom::Dom,
         viewport: ElementRect,
         device_pixel_ratio: f64,
-    ) -> std::collections::BTreeMap<u64, ElementMetrics>;
+    ) -> GeometrySnapshot;
 }

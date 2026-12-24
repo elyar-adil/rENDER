@@ -2590,6 +2590,13 @@ pub fn element_metrics_from_layout(
     result
 }
 
+/// The style map is moved out of the same preparation used for the layout;
+/// CSSOM View offset geometry must not recompute styles or use a prior frame.
+pub struct CssomLayoutSnapshot {
+    pub layout: LayoutOutput,
+    pub styles: BTreeMap<NodeId, ComputedStyle>,
+}
+
 /// A synchronous layout snapshot for script geometry APIs, without display-list
 /// construction, nested-frame painting, or viewport rasterization. The DOM is
 /// borrowed from the executing realm, not reparsed or copied.
@@ -2609,8 +2616,8 @@ pub fn layout_document_geometry(
     images: &ImageResources,
     interaction: &InteractionState,
     transitions: &mut TransitionState,
-) -> LayoutOutput {
-    prepare_layout(
+) -> CssomLayoutSnapshot {
+    let prepared = prepare_layout(
         dom,
         root,
         quirks_mode,
@@ -2625,8 +2632,11 @@ pub fn layout_document_geometry(
             frame_depth: 0,
         },
         transitions,
-    )
-    .layout
+    );
+    CssomLayoutSnapshot {
+        layout: prepared.layout,
+        styles: prepared.styles,
+    }
 }
 
 /// Render every direct-child iframe of the document whose layout is `layout`.
@@ -3432,8 +3442,12 @@ mod tests {
             &interaction,
             &mut TransitionState::default(),
         );
-        assert_eq!(cssom.fragments, full.layout.fragments);
-        let metrics = super::element_metrics_from_layout(&cssom.fragments);
+        assert_eq!(cssom.layout.fragments, full.layout.fragments);
+        assert_eq!(
+            cssom.styles, full.styles,
+            "CSSOM must use the exact cascade snapshot paired with layout"
+        );
+        let metrics = super::element_metrics_from_layout(&cssom.layout.fragments);
         let box_metrics = &metrics[&target_id(document.dom(), "#box").as_u64()];
         assert_eq!(box_metrics.client_width, 211.0);
         assert_eq!(box_metrics.border.width, 219.0);

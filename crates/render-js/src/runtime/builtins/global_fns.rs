@@ -324,6 +324,9 @@ impl JsRuntime {
                 Ok(self.cancel_timer(arguments))
             }
             NativeFunction::CancelAnimationFrame => Ok(self.cancel_timer(arguments)),
+            NativeFunction::OffsetParentGet
+            | NativeFunction::OffsetLeftGet
+            | NativeFunction::OffsetTopGet => self.offset_property(dom, receiver, function),
             NativeFunction::GetBoundingClientRect => {
                 let node = self.require_node(receiver)?;
                 self.ensure_element_geometry(dom);

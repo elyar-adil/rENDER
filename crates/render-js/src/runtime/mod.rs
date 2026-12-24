@@ -118,9 +118,9 @@ mod worker_tests;
 
 pub use types::{
     ConsoleLevel, ConsoleMessage, DocumentReadyState, ElementMetrics, ElementRect,
-    FetchCredentials, FetchOutcome, FormSubmissionRequest, GeometryHost, HistoryRequest,
-    JsMicrotask, NavigationRequest, PendingFetch, ScrollRequest, TimerEntry, TimerHandler,
-    TimerKind, TimerRequest,
+    FetchCredentials, FetchOutcome, FormSubmissionRequest, GeometryHost, GeometrySnapshot,
+    HistoryRequest, JsMicrotask, NavigationRequest, PendingFetch, ScrollRequest, TimerEntry,
+    TimerHandler, TimerKind, TimerRequest,
 };
 
 /// Whether a history change may point `new` at the document URL `current`.
@@ -1236,8 +1236,12 @@ impl JsRuntime {
             return;
         }
         if let Some(host) = self.geometry_host.as_mut() {
-            let metrics = host.layout(dom, self.viewport, self.device_pixel_ratio);
-            self.replace_element_metrics(revision, metrics);
+            let snapshot = host.layout(dom, self.viewport, self.device_pixel_ratio);
+            self.replace_element_metrics(revision, snapshot.metrics);
+            // Both maps come from the same forced style+layout snapshot. An
+            // offsetParent read must not combine fresh boxes with stale styles.
+            self.computed_styles = snapshot.styles;
+            self.computed_styles_revision = revision;
         }
     }
 

@@ -30,7 +30,6 @@ use render_css::properties::DisplayInside;
 use render_css::properties::Float;
 use render_css::properties::Overflow;
 use render_css::properties::Position;
-use render_css::properties::TransformList;
 use render_css::properties::TypedPropertyValue;
 use render_dom::NodeId;
 
@@ -96,40 +95,15 @@ pub(super) fn has_inline_size_containment(style: Option<&ComputedStyle>) -> bool
 /// paint containment; a transform or filter also establishes one for fixed
 /// positioned descendants (CSS Position 3 §2.1).
 pub(super) fn establishes_positioning_containing_block(style: Option<&ComputedStyle>) -> bool {
-    let containment = declared_containment(style);
-    containment.has_layout_containment()
-        || containment.has_paint_containment()
-        || content_visibility_hidden(style)
+    render_css::positioning::establishes_fixed_containing_block(style)
 }
 
-/// Whether the box establishes a fixed positioning containing block.
-///
-/// In addition to containment, CSS Position 3 §2.1 lists transforms, filters,
-/// perspective and will-change. The transform and filter grammars this engine
-/// supports are checked directly; the effect is the same one that makes the
-/// box a stacking context.
+/// Whether the box establishes a fixed positioning containing block. The
+/// shared predicate is also used by CSSOM View's offsetParent getter.
 pub(super) fn establishes_fixed_positioning_containing_block(
     style: Option<&ComputedStyle>,
 ) -> bool {
-    let containment = declared_containment(style);
-    if containment.has_layout_containment()
-        || containment.has_paint_containment()
-        || content_visibility_hidden(style)
-    {
-        return true;
-    }
-    let transform = matches!(
-        style.and_then(|style| style.typed("transform")),
-        Some(TypedPropertyValue::Transform(TransformList(functions))) if !functions.is_empty()
-    );
-    let filter = style
-        .and_then(|style| style.get("filter"))
-        .is_some_and(|value| {
-            let text = value.css_text();
-            let text = text.trim();
-            !text.is_empty() && !text.eq_ignore_ascii_case("none")
-        });
-    transform || filter
+    render_css::positioning::establishes_fixed_containing_block(style)
 }
 
 /// The computed `overflow-x` and `overflow-y` of a box. An absent value is
@@ -416,8 +390,10 @@ impl Solver<'_> {
         // positioned descendants. `container-type` only establishes an
         // independent formatting context and size containment; it does not
         // create a positioning containing block.
-        let positioning_contained = establishes_positioning_containing_block(style);
+        // The static containing-block creators are the same for absolute and
+        // fixed positioning. Compute the shared predicate once per block.
         let establishes_fixed_containing = establishes_fixed_positioning_containing_block(style);
+        let positioning_contained = establishes_fixed_containing;
         let saved_fixed_containing = self.fixed_positioning_containing;
         // CSS 2 §10.3.7/§10.6.4: with `left`/`top` auto, the used inset is the
         // box's *static position* - where it would have been in normal flow.

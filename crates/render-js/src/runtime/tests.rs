@@ -2249,6 +2249,94 @@ fn get_rect_bounds_reports_installed_geometry() {
 }
 
 #[test]
+fn offset_geometry_uses_first_fragment_and_fresh_offset_parent_styles() {
+    use render_css::computed::{ComputationLimits, PropertyRegistry, compute_document_styles};
+    use render_css::selector::MatchContext;
+    use std::collections::BTreeMap;
+
+    #[derive(Debug)]
+    struct OffsetGeometry {
+        body: render_dom::NodeId,
+        parent: render_dom::NodeId,
+        child: render_dom::NodeId,
+    }
+    impl crate::GeometryHost for OffsetGeometry {
+        fn layout(
+            &mut self,
+            dom: &render_dom::Dom,
+            _viewport: ElementRect,
+            _device_pixel_ratio: f64,
+        ) -> crate::GeometrySnapshot {
+            let metrics_at = |x, y, left, top| crate::ElementMetrics {
+                border: ElementRect {
+                    x,
+                    y,
+                    width: 100.0,
+                    height: 30.0,
+                },
+                client_left: left,
+                client_top: top,
+                ..crate::ElementMetrics::default()
+            };
+            let mut child = metrics_at(45.0, 70.0, 0.0, 0.0);
+            // Border union starts at x=15, but CSSOM offsetLeft must use the
+            // first fragment's x=45. Its second line is deliberately leftward.
+            child.add_border_fragment(ElementRect {
+                x: 15.0,
+                y: 100.0,
+                width: 20.0,
+                height: 10.0,
+            });
+            crate::GeometrySnapshot {
+                metrics: BTreeMap::from([
+                    (self.body.as_u64(), metrics_at(8.0, 8.0, 0.0, 0.0)),
+                    (self.parent.as_u64(), metrics_at(20.0, 30.0, 5.0, 7.0)),
+                    (self.child.as_u64(), child),
+                ]),
+                styles: compute_document_styles(
+                    dom,
+                    &[],
+                    &PropertyRegistry::standard_baseline(),
+                    &ComputationLimits::default(),
+                    &MatchContext::default(),
+                ),
+            }
+        }
+    }
+    let mut parsed = parse_document(
+        "<!doctype html><div id=parent><span id=child>x</span></div><div id=hidden style='display:none'></div><svg id=svg></svg>",
+    );
+    let body =
+        crate::runtime::builtins::dom::find_body_node(&parsed.dom, parsed.dom.document()).unwrap();
+    let parent = parsed.dom.children(body).unwrap()[0];
+    let child = parsed.dom.children(parent).unwrap()[0];
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime.install_geometry_host(Box::new(OffsetGeometry {
+        body,
+        parent,
+        child,
+    }));
+    let outcome = runtime.execute(&mut parsed.dom, r"
+        var host=document.getElementById('parent'), c=document.getElementById('child'), hidden=document.getElementById('hidden'), svg=document.getElementById('svg');
+        var first=[c.offsetParent === document.body,c.offsetLeft,c.offsetTop];
+        host.style.position='relative';
+        var second=[c.offsetParent === host,c.offsetLeft,c.offsetTop];
+        c.style.position='fixed';
+        var viewport=[c.offsetParent === null,c.offsetLeft,c.offsetTop];
+        host.style.transform='translateX(10px)';
+        var fixed=[c.offsetParent === host,c.offsetLeft,c.offsetTop];
+        var rejected=false; try { Object.getOwnPropertyDescriptor(HTMLElement.prototype,'offsetLeft').get.call(svg); } catch(e) { rejected=e instanceof TypeError; }
+        [first,second,viewport,fixed,[document.body.offsetParent===null,document.body.offsetLeft,document.body.offsetTop,hidden.offsetParent===null,hidden.offsetLeft,hidden.offsetTop,typeof svg.offsetParent,rejected]].join('|');
+    ").unwrap().value;
+    assert_eq!(
+        outcome,
+        JsValue::String(
+            "true,37,62|true,20,33|true,45,70|true,20,33|true,0,0,true,0,0,undefined,true".into()
+        )
+    );
+}
+
+#[test]
 fn geometry_host_reads_once_per_dirty_dom_revision() {
     use std::{cell::Cell, rc::Rc};
 
@@ -2264,27 +2352,30 @@ fn geometry_host_reads_once_per_dirty_dom_revision() {
             _dom: &render_dom::Dom,
             _viewport: ElementRect,
             _device_pixel_ratio: f64,
-        ) -> BTreeMap<u64, crate::ElementMetrics> {
+        ) -> crate::GeometrySnapshot {
             let call = self.calls.get() + 1;
             self.calls.set(call);
             let width = (call * 100) as f32;
-            BTreeMap::from([(
-                self.node.as_u64(),
-                crate::ElementMetrics {
-                    border: ElementRect {
-                        width,
-                        height: 30.0,
-                        ..ElementRect::default()
+            crate::GeometrySnapshot {
+                metrics: BTreeMap::from([(
+                    self.node.as_u64(),
+                    crate::ElementMetrics {
+                        border: ElementRect {
+                            width,
+                            height: 30.0,
+                            ..ElementRect::default()
+                        },
+                        fragmented_borders: None,
+                        client_width: width - 8.0,
+                        client_height: 22.0,
+                        client_left: 4.0,
+                        client_top: 4.0,
+                        scroll_width: width + 40.0,
+                        scroll_height: 80.0,
                     },
-                    fragmented_borders: None,
-                    client_width: width - 8.0,
-                    client_height: 22.0,
-                    client_left: 4.0,
-                    client_top: 4.0,
-                    scroll_width: width + 40.0,
-                    scroll_height: 80.0,
-                },
-            )])
+                )]),
+                styles: BTreeMap::new(),
+            }
         }
     }
 

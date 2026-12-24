@@ -6,6 +6,7 @@ pub mod computed;
 pub mod container;
 pub mod cssom;
 pub mod length;
+pub mod positioning;
 pub mod properties;
 pub mod pseudo;
 pub mod registered;

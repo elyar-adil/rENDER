@@ -1242,6 +1242,9 @@ pub(crate) enum NativeFunction {
     RequestAnimationFrame,
     CancelAnimationFrame,
     GetBoundingClientRect,
+    OffsetParentGet,
+    OffsetLeftGet,
+    OffsetTopGet,
     GetClientRects,
     IntersectionObserve,
     IntersectionUnobserve,
@@ -5967,6 +5970,23 @@ impl Realm {
         // `on<type>` IDL attributes exist as `null` before assignment, which
         // framework input-support probes test with `'oninput' in element`.
         Self::install_event_handler_attributes(objects, html_element);
+        // CSSOM View §7 defines these as readonly HTMLElement accessors, not
+        // generic Node or SVG properties.
+        for (name, getter) in [
+            ("offsetParent", NativeFunction::OffsetParentGet),
+            ("offsetLeft", NativeFunction::OffsetLeftGet),
+            ("offsetTop", NativeFunction::OffsetTopGet),
+        ] {
+            Self::install_attribute(
+                objects,
+                function_prototype,
+                html_element,
+                name,
+                getter,
+                None,
+            );
+        }
+
         derive("SVGElement", "Element", ObjectHost::DomConstructor, objects);
         derive(
             "SVGSVGElement",

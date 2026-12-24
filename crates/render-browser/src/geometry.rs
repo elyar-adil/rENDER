@@ -4,7 +4,6 @@
 //! resolver keep separate mutable document font tables.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,7 +17,7 @@ use render_core::document::{
 use render_core::dom::Dom;
 use render_core::html::QuirksMode;
 use render_core::image::ImageResources;
-use render_core::js::{ElementMetrics, ElementRect, GeometryHost};
+use render_core::js::{ElementRect, GeometryHost, GeometrySnapshot};
 use render_core::layout::PhysicalSize;
 use render_net::Url;
 
@@ -86,7 +85,7 @@ impl GeometryHost for GeometryHandle {
         dom: &Dom,
         viewport: ElementRect,
         device_pixel_ratio: f64,
-    ) -> BTreeMap<u64, ElementMetrics> {
+    ) -> GeometrySnapshot {
         let timing = std::env::var_os("RENDER_GEOMETRY_TIMING")
             .is_some()
             .then(Instant::now);
@@ -127,7 +126,7 @@ impl GeometryHost for GeometryHandle {
             &context.interaction,
             &mut transitions,
         );
-        let metrics = element_metrics_from_layout(&layout.fragments);
+        let metrics = element_metrics_from_layout(&layout.layout.fragments);
         if let Some(started) = timing {
             eprintln!(
                 "geometry-sync revision={} boxes={} elapsed_us={}",
@@ -136,6 +135,9 @@ impl GeometryHost for GeometryHandle {
                 started.elapsed().as_micros()
             );
         }
-        metrics
+        GeometrySnapshot {
+            metrics,
+            styles: layout.styles,
+        }
     }
 }
