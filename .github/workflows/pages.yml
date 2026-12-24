@@ -6,29 +6,68 @@ on:
     paths:
       - 'site/**'
       - '.github/workflows/pages.yml'
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: github-pages
+  group: github-pages-${{ github.event_name == 'release' && 'release-dispatch' || 'deploy' }}
   cancel-in-progress: true
 
 jobs:
-  deploy:
+  # A release runs on a version tag. Dispatch the website build on master
+  # instead so the Pages environment does not need deployment access for tags.
+  refresh-for-release:
+    if: github.event_name == 'release' && github.event.release.prerelease == true && github.event.release.draft == false
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Refresh website from master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref master
+
+  build:
+    if: github.event_name != 'release' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@v5
+      - name: Read published previews
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/render-releases.json" || rm -f "$RUNNER_TEMP/render-releases.json"
+      - name: Test and build static pages
+        run: |
+          python3 -m unittest discover -s site -p 'test_*.py'
+          node site/test-language.cjs
+          python3 site/build.py --output _site --release-json "$RUNNER_TEMP/render-releases.json"
+      - name: Check mobile and desktop in Chromium
+        run: python3 site/check-responsive.py --site _site --browser "$(command -v google-chrome)"
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: site
       - name: Deploy website
         id: deployment
         uses: actions/deploy-pages@v4
