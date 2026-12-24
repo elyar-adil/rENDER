@@ -615,9 +615,22 @@ fn local_resource(root: &Path, page: &Path, href: &str) -> Result<PathBuf, Rende
     let root = root.canonicalize().map_err(|error| {
         RenderError::Infrastructure(format!("cannot canonicalize WPT root: {error}"))
     })?;
-    // Reject lexically external paths before filesystem access, then check
-    // canonical paths as well to prevent a symlink leaving the pinned tree.
-    if !path.starts_with(&root) {
+    // Compare like path representations before touching the candidate. On
+    // Windows canonicalize yields a verbatim disk prefix (`\\?\C:\...`),
+    // whereas Url::to_file_path emits an ordinary disk prefix (`C:\...`).
+    // Round-trip the *canonical root* through the same file-URL conversion
+    // used for the candidate, not through textual/case-insensitive matching.
+    let lexical_root = Url::from_directory_path(&root)
+        .and_then(|url| url.to_file_path())
+        .map_err(|()| RenderError::Infrastructure("cannot normalize WPT root URL".to_owned()))?;
+    // Reject lexically external paths (including decoded parent traversal)
+    // before filesystem access, then check canonical paths separately to
+    // prevent a symlink or junction leaving the pinned tree.
+    if !path.strip_prefix(&lexical_root).is_ok_and(|relative| {
+        relative
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+    }) {
         return Err(RenderError::Unsupported(
             "WPT resource escapes pinned checkout".to_owned(),
         ));
@@ -688,6 +701,7 @@ fn clean_detail(detail: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{Outcome, baseline_regressions, local_resource};
+    use super::{RenderError, Url};
     use std::collections::BTreeMap;
 
     fn pair(name: &str) -> (String, String) {
@@ -741,24 +755,75 @@ mod tests {
         let root = root.canonicalize().unwrap();
         let page = page.canonicalize().unwrap();
         let reference = reference.canonicalize().unwrap();
-        for href in ["/reference/ref.html", "../reference/ref.html"] {
-            assert_eq!(local_resource(&root, &page, href).unwrap(), reference);
+        let ordinary_root = Url::from_directory_path(&root)
+            .unwrap()
+            .to_file_path()
+            .unwrap();
+        let ordinary_page = Url::from_file_path(&page).unwrap().to_file_path().unwrap();
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            // Exercise the exact distinction that caused the Windows CI
+            // failure: both spellings identify the same local directory.
+            assert!(
+                matches!(root.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)))
+            );
+            assert!(
+                matches!(ordinary_root.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+            );
         }
+        for (root, page) in [(&root, &page), (&ordinary_root, &ordinary_page)] {
+            for href in ["/reference/ref.html", "../reference/ref.html"] {
+                assert_eq!(local_resource(root, page, href).unwrap(), reference);
+            }
+        }
+        // Use *existing* outside files so that a missing file cannot make a
+        // broken escape guard appear to pass; the outcome must be Unsupported.
+        let outside = temp.join("outside.html");
+        std::fs::write(&outside, "").unwrap();
+        let adjacent = temp.join("root-sibling").join("ref.html");
+        std::fs::create_dir_all(adjacent.parent().unwrap()).unwrap();
+        std::fs::write(&adjacent, "").unwrap();
         for href in [
             "../../outside.html",
             "/../outside.html",
+            "/%2e%2e/outside.html",
+            "../../root-sibling/ref.html",
+            "/../root-sibling/ref.html",
             "https://example.invalid/out.html",
             "//example.invalid/out.html",
             "/reference/ref.html?x=1",
         ] {
-            assert!(local_resource(&root, &page, href).is_err(), "{href}");
+            assert!(
+                matches!(
+                    local_resource(&root, &page, href),
+                    Err(RenderError::Unsupported(_))
+                ),
+                "{href}"
+            );
         }
         #[cfg(unix)]
         {
-            let outside = temp.join("outside.html");
-            std::fs::write(&outside, "").unwrap();
             std::os::unix::fs::symlink(&outside, root.join("escape.html")).unwrap();
-            assert!(local_resource(&root, &page, "/escape.html").is_err());
+            assert!(matches!(
+                local_resource(&root, &page, "/escape.html"),
+                Err(RenderError::Unsupported(_))
+            ));
+        }
+        #[cfg(windows)]
+        {
+            // Windows requires privilege or Developer Mode for a symlink.
+            // Where it is available, exercise the canonical escape check too.
+            match std::os::windows::fs::symlink_file(&outside, root.join("escape.html")) {
+                Ok(()) => assert!(matches!(
+                    local_resource(&root, &page, "/escape.html"),
+                    Err(RenderError::Unsupported(_))
+                )),
+                Err(error) if error.raw_os_error() == Some(1314) => {
+                    eprintln!("Windows symlink test unavailable: {error}")
+                }
+                Err(error) => panic!("cannot create WPT symlink fixture: {error}"),
+            }
         }
         std::fs::remove_dir_all(&temp).unwrap();
     }
