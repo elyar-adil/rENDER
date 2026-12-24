@@ -283,7 +283,7 @@ impl JsRuntime {
                 self.wrap_node(dom, node)
             }
             NativeFunction::SetAttributeNs => {
-                let node = self.require_node(receiver)?;
+                let node = self.require_element(dom, receiver)?;
                 let namespace = nullable_string_argument(arguments, 0);
                 let qualified = required_argument(arguments, 1, "setAttributeNS")?
                     .to_js_string()
@@ -307,7 +307,7 @@ impl JsRuntime {
                 Ok(JsValue::Undefined)
             }
             NativeFunction::GetAttributeNs => {
-                let node = self.require_node(receiver)?;
+                let node = self.require_element(dom, receiver)?;
                 let namespace = null_namespace_as_none(nullable_string_argument(arguments, 0));
                 let local = required_argument(arguments, 1, "getAttributeNS")?
                     .to_js_string()
@@ -319,7 +319,7 @@ impl JsRuntime {
                     }))
             }
             NativeFunction::HasAttributeNs => {
-                let node = self.require_node(receiver)?;
+                let node = self.require_element(dom, receiver)?;
                 let namespace = null_namespace_as_none(nullable_string_argument(arguments, 0));
                 let local = required_argument(arguments, 1, "hasAttributeNS")?
                     .to_js_string()
@@ -330,7 +330,7 @@ impl JsRuntime {
                 ))
             }
             NativeFunction::RemoveAttributeNs => {
-                let node = self.require_node(receiver)?;
+                let node = self.require_element(dom, receiver)?;
                 let namespace = null_namespace_as_none(nullable_string_argument(arguments, 0));
                 let local = required_argument(arguments, 1, "removeAttributeNS")?
                     .to_js_string()
@@ -556,7 +556,7 @@ impl JsRuntime {
                 self.wrap_node(dom, node)
             }
             NativeFunction::GetAttribute => {
-                let node = self.require_node(receiver)?;
+                let node = self.require_element(dom, receiver)?;
                 let name = required_argument(arguments, 0, "getAttribute")?.to_js_string();
                 Ok(dom
                     .attribute(node, &(name).to_lossy())?
@@ -564,8 +564,29 @@ impl JsRuntime {
                         JsValue::String((value.to_owned()).into())
                     }))
             }
+            NativeFunction::GetAttributeNames => {
+                let node = self.require_element(dom, receiver)?;
+                let Some(NodeKind::Element(element)) = dom.node(node).map(render_dom::Node::kind)
+                else {
+                    unreachable!("require_element validates the receiver");
+                };
+                // DOM: qualified names, in attribute-list insertion order.
+                // A namespaced attribute preserves its prefix and exact case.
+                let names = element
+                    .attributes
+                    .iter()
+                    .map(|attr| {
+                        let name = match &attr.prefix {
+                            Some(prefix) => format!("{prefix}:{}", attr.local_name),
+                            None => attr.local_name.clone(),
+                        };
+                        JsValue::String(name.into())
+                    })
+                    .collect::<Vec<_>>();
+                Ok(JsValue::Object(self.create_array_from_values(&names)?))
+            }
             NativeFunction::GetAttributeNode => {
-                let node = self.require_node(receiver)?;
+                let node = self.require_element(dom, receiver)?;
                 let name = required_argument(arguments, 0, "getAttributeNode")?.to_js_string();
                 let lookup = match dom.node(node).map(render_dom::Node::kind) {
                     Some(NodeKind::Element(element))
@@ -582,14 +603,14 @@ impl JsRuntime {
                 Ok(JsValue::Object(self.realm.attr_wrapper(node, lookup)))
             }
             NativeFunction::HasAttribute => {
-                let node = self.require_node(receiver)?;
+                let node = self.require_element(dom, receiver)?;
                 let name = required_argument(arguments, 0, "hasAttribute")?.to_js_string();
                 Ok(JsValue::Boolean(
                     dom.attribute(node, &(name).to_lossy())?.is_some(),
                 ))
             }
             NativeFunction::RemoveAttribute => {
-                let node = self.require_node(receiver)?;
+                let node = self.require_element(dom, receiver)?;
                 let name = required_argument(arguments, 0, "removeAttribute")?.to_js_string();
                 let name = name.to_lossy();
                 let had_load_attribute = name.eq_ignore_ascii_case("onload")
@@ -2037,6 +2058,19 @@ impl JsRuntime {
             // APIs such as `MutationObserver.prototype.observe`.
             Some(ObjectHost::Node(node) | ObjectHost::Document(node)) => Ok(node),
             _ => Err(JsError::type_error("incompatible Node method receiver")),
+        }
+    }
+
+    pub(in crate::runtime) fn require_element(
+        &self,
+        dom: &Dom,
+        object: ObjectId,
+    ) -> Result<NodeId, JsError> {
+        let node = self.require_node(object)?;
+        if is_element_node(dom, node) {
+            Ok(node)
+        } else {
+            Err(JsError::type_error("incompatible Element method receiver"))
         }
     }
 

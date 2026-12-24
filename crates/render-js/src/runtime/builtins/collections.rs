@@ -57,7 +57,7 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         match function {
             NativeFunction::SetAttribute => {
-                let node = self.require_node(receiver)?;
+                let node = self.require_element(dom, receiver)?;
                 let mut name = required_argument(arguments, 0, "setAttribute")?
                     .to_js_string()
                     .to_lossy();

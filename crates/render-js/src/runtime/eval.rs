@@ -6909,13 +6909,6 @@ impl JsRuntime {
             (Some(ObjectHost::Document(_) | ObjectHost::Node(_)), "dispatchEvent") => {
                 Some(NativeFunction::DispatchEvent)
             }
-            (Some(ObjectHost::Node(_)), "setAttribute") => Some(NativeFunction::SetAttribute),
-            (Some(ObjectHost::Node(_)), "getAttribute") => Some(NativeFunction::GetAttribute),
-            (Some(ObjectHost::Node(_)), "getAttributeNode") => {
-                Some(NativeFunction::GetAttributeNode)
-            }
-            (Some(ObjectHost::Node(_)), "hasAttribute") => Some(NativeFunction::HasAttribute),
-            (Some(ObjectHost::Node(_)), "removeAttribute") => Some(NativeFunction::RemoveAttribute),
             (Some(ObjectHost::Node(_)), "appendChild") => Some(NativeFunction::AppendChild),
             (Some(ObjectHost::Node(_)), "removeChild") => Some(NativeFunction::RemoveChild),
             (Some(ObjectHost::Node(_)), "insertBefore") => Some(NativeFunction::InsertBefore),

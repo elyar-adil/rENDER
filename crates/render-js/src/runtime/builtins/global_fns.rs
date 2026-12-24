@@ -1213,7 +1213,9 @@ impl JsRuntime {
             | NativeFunction::EventComposedPath => {
                 self.dispatch_events_native(dom, function, receiver, arguments)
             }
-            NativeFunction::GetAttribute | NativeFunction::GetAttributeNode => {
+            NativeFunction::GetAttribute
+            | NativeFunction::GetAttributeNode
+            | NativeFunction::GetAttributeNames => {
                 self.dispatch_dom_native(dom, function, receiver, arguments)
             }
             NativeFunction::GetComputedStyle => {

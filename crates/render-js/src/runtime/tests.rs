@@ -2774,6 +2774,39 @@ fn inner_html_preserves_svg_namespaces_and_case_sensitive_attributes() {
 }
 
 #[test]
+fn attribute_methods_are_element_only_and_return_qualified_names_in_order() {
+    let value = evaluate_script(
+        r"
+        var div = document.createElement('div');
+        var text = document.createTextNode('text');
+        var comment = document.createComment('comment');
+        var fragment = document.createDocumentFragment();
+        var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        var methods = ['getAttribute','setAttribute','getAttributeNode','getAttributeNames','hasAttribute','removeAttribute','getAttributeNS','setAttributeNS','hasAttributeNS','removeAttributeNS'];
+        var good = methods.every(function(name) {
+            return typeof div[name] === 'function' && typeof svg[name] === 'function' &&
+                Element.prototype.hasOwnProperty(name) && !Node.prototype.hasOwnProperty(name) &&
+                [document,text,comment,fragment].every(function(node) { return !(name in node) && typeof node[name] === 'undefined'; });
+        });
+        var rejected = methods.every(function(name) {
+            try { Element.prototype[name].call(text, 'id', 'x', 'y'); return false; }
+            catch (e) { return e instanceof TypeError; }
+        });
+        div.setAttribute('TITLE','a'); div.setAttribute('data-second','b'); div.setAttribute('title','c');
+        var first = div.getAttributeNames(); div.removeAttribute('title'); div.setAttribute('title','d');
+        svg.setAttribute('viewBox','0 0 4 4'); svg.setAttributeNS('http://www.w3.org/1999/xlink','xlink:href','#a');
+        [good,rejected,first.join(','),div.getAttributeNames().join(','),svg.getAttributeNames().join(','),svg.getAttribute('viewBox'),svg.getAttributeNS('http://www.w3.org/1999/xlink','href')].join('|');
+    ",
+    );
+    assert_eq!(
+        value,
+        JsValue::String(
+            "true|true|title,data-second|data-second,title|viewBox,xlink:href|0 0 4 4|#a".into()
+        )
+    );
+}
+
+#[test]
 fn setting_the_legacy_class_name_attribute_sets_the_class_attribute() {
     // Old virtual-DOM builds spell the IDL name in `setAttribute`; the
     // platform stores `classname`, but the intent is always the class.
