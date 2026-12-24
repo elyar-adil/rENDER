@@ -39,10 +39,13 @@ wrong, and the results file is the source.
 
 ## Two runners answer two different questions
 
-**The reftest runner is the Rust integration test `crates/render-core/tests/wpt_reftests.rs`.** It
+**The shared reftest runner has core and browser Rust integration-test entry points.** It
 discovers local official HTML tests declaring `link rel="match"` and runs each pair through
 render-core's deterministic `Document` pipeline, comparing rendered output against the reference.
-That is a **pixel** question.
+That is a **pixel** question. The core entry uses `NoGlyphMasks` for font-free reference tests;
+`crates/render-browser/tests/wpt_reftests.rs` uses the production `SystemFontBackend` for
+actual shaped text and glyph rasterization. The two profiles must not be compared as the same
+measurement.
 
 ```powershell
 cargo test -p render-core --test wpt_reftests -- --ignored --nocapture
@@ -58,9 +61,8 @@ Select a subset through the environment:
 
 **The conformance runner is `tools/wpt/`**, and it answers a different question: not "does the
 rendered output match" but "does the engine give the right answer to the test's assertions". It
-covers `dom/` and `html/`, and it **cannot cover `css/`**, because `testcss.js` is an iframe driver:
-nested browsing contexts now exist, but an iframe document is not painted and the CSS adapter hosts
-one document.
+covers `dom/` and `html/`. Its CSS testharness adapter is still incomplete: `testcss.js` is an
+iframe driver and the adapter hosts one document. Static CSS reftests run separately as below.
 
 So both statements are true and they are not in tension: **the reftest runner exists and answers a
 pixel question, and it is no longer the only runner.** An earlier version of this file said the
@@ -92,7 +94,7 @@ magnitude and averaging them would be a lie.
 | `dom/` | 559 | 297 | 32 | **10.8%** (32/297) |
 | `html/` | 5,403 | 2,520 | 165 | **6.5%** (165/2,520) |
 | **combined** | **5,962** | **2,817** | **197** | **7.0%** (197/2,817) |
-| `css/` | 26,614 | - | - | **cannot be run** - `testcss.js` is an iframe driver; nested contexts exist, but iframe documents are not painted |
+| `css/` testharness | 26,614 | - | - | not measured by this historical assertion runner |
 
 Also in that run: 31 errored, 8,060 skipped, **0 passes with zero assertions evaluated**, and 1,684
 tests with no assertion site at all - reported, never scored.
@@ -113,32 +115,55 @@ not retain a declaration's origin.
 | `RENDER_WPT_TEST` | run one test, with `RENDER_WPT_REFERENCE` naming its reference |
 | `RENDER_WPT_MANIFEST` | restrict discovery to a manifest of pairs |
 
-The runner emits one `WPT_RESULT` record per pair and a final summary:
+## Selected visual WPT gate (2026-12-24)
 
-```text
-WPT_SUMMARY  cases=...  pass=...  fail=...  unsupported=...  skip=...  infrastructure=...
+The Linux production-font runner is now mandatory in CI for the complete official
+`css/css-display` local `rel=match` pair set: 213 pairs among 390 HTML-like candidates
+at the pinned revision. The Git-tree discovery script fails on a missing checkout,
+missing pair, unsafe reference, or duplicate. A recorded baseline does not turn
+failures or unsupported cases into passes. Each case reports `WPT_RESULT` and the
+summary includes pass, fail, unsupported, skip, crash and infrastructure counts.
+
+Measured on master `2ee3157a` before and after the generic transparent generated-content
+layout correction, using the same runner/profile and official pairs:
+
+| Selected area | Total | Before pass / fail / unsupported / crash | After pass / fail / unsupported / crash |
+| --- | ---: | --- | --- |
+| CSS Display | 213 | 19 / 5 / 187 / 2 | 22 / 4 / 187 / 0 |
+| CSS Box | 67 | 2 / 15 / 50 / 0 | 2 / 15 / 50 / 0 |
+| CSS Position | 250 | 11 / 12 / 227 / 0 | 11 / 12 / 227 / 0 |
+
+No skip or infrastructure errors, no lost pass, and the same 530 exact pairs in
+both runs. This is **not whole WPT coverage**. CSS Box and Position numbers are
+local measured baselines, not yet CI gates. The prior font-free renderer could
+not provide these same text comparisons. CI uses the real browser fonts and
+checks the complete Display baseline at `crates/render-browser/tests/wpt-css-display-baseline.tsv`.
+All three official `display-contents-before-after-00{1,2,3}.html` pairs must also
+pass in strict mode (001 was a pixel mismatch; 002 and 003 panicked previously).
+The product headless CLI separately rendered 002 and its official reference
+at 800×600 with zero differing pixels; before the repair, that CLI panicked.
+
+To reproduce with the official Git checkout (marker plus actual HEAD):
+
+```bash
+python3 tools/wpt/discover-reftests.py --root "$WPT" --area css/css-display --output /tmp/display.tsv
+RENDER_WPT_ROOT="$WPT" RENDER_WPT_MANIFEST=/tmp/display.tsv \
+  RENDER_WPT_BASELINE="$PWD/crates/render-browser/tests/wpt-css-display-baseline.tsv" \
+  cargo test --release --locked -p render-browser --test wpt_reftests -- --ignored --exact official_wpt_reftests --nocapture
 ```
 
-Pixel mismatches and infrastructure errors make the command fail after all cases
-have been processed. `unsupported` and `skip` are reported separately and are never
-counted as passes.
-
-**Corrected.** This section previously read "**This suite has never actually been executed.**" That
-was true when written and **is no longer true**: `tools/wpt/` fetches a pinned checkout, runs the
-`dom/` and `html/` areas, and records its output, and the figures are in the *Recorded figures*
-section above. The reftest runner described here still exists, still answers the pixel question,
-and is still the runner `.github/workflows/rust.yml`'s `wpt-reftests` job invokes.
-
-What remains true and worth keeping: **an unobtainable checkout must never be reported as a
-pass**, which is why that job is `continue-on-error: true`, and why the conformance runner has no
-committed baseline and reports four categories rather than one number.
+Inspect `.github/workflows/rust.yml` for the exact checkout and Linux font setup.
+The gate rejects crashes, infrastructure failures, lost passes, fail-to-unsupported
+changes and any pair-set change. The default runner without a baseline still fails
+on pixel mismatches. `RENDER_WPT_REQUIRE_PASS=1` requires every selected pair to pass;
+it cannot be combined with a baseline. Omitting even one baseline pair fails the gate.
 
 ## Scope
 
 This adapter covers official static reftests. It does not claim full WPT
-conformance: testharness JavaScript, navigation, network resources, fonts,
+conformance: testharness JavaScript, navigation, network resources, downloadable fonts (including Ahem),
 interactive/manual tests, and other browser harness features are classified
-as unsupported or skipped by the render-core path. Those suites require a
+as unsupported or skipped by the static paths. Those suites require a
 browser-level WPT product adapter rather than a reduced fixture set.
 
 For debugging one pair without discovery:

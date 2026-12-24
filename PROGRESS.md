@@ -45,6 +45,28 @@ it against the crate's own previous count rather than taking the report at face 
 | `cargo clippy --workspace --all-targets -- -D warnings` | clean on Rust 1.99 after adapting 112 new-lint sites (mostly `assert_is_empty` in tests) |
 | site-neutrality gate | 0 blocking violations, 32 advisory findings, 325 Rust source files |
 
+## WPT-first roadmap and real-site acceptance (2026-12-24)
+
+- Prioritize actual WPT behavior and reusable browser primitives over site-specific
+  workarounds. The first mandatory selected visual gate is 213 CSS Display pairs:
+  22 pass, 4 fail, 187 unsupported, 0 crash or infrastructure failures, at the
+  pinned official revision. Three transparent generated-content pairs now pass.
+  CSS Box (67 pairs) and CSS Position (250 pairs) have measured local baselines;
+  expand the gated areas with comparable evidence and no lost coverage.
+- Next priorities: shared layout/cascade/painting, real web fonts and resource
+  loading, DOM events/forms, and the actual browsing-context/testharness adapter.
+  A green selected regression gate is not full WPT conformance. Keep unsupported
+  cases and actual failures visible; never shrink the denominator to raise a score.
+- Daily-site acceptance targets: YouTube, X, Bilibili, Zhihu (知乎), and ChatGPT.
+  Require real page startup, readable and correctly positioned UI, scrolling,
+  input and navigation, common media and required Web APIs, and measured loading,
+  interaction and resource performance against mainstream browsers. Use generic
+  fixtures and permitted recorded pages first, then live tests where access is
+  available. Cloud network restrictions prevent claiming live-site success from
+  offline fixtures alone. Record the test environment and evidence separately.
+
+See `docs/wpt.md` for exact revision, measurement profile, coverage and commands.
+
 ## Diagnostic tools
 
 Headless HTML-to-pixels and layout probes. All are `cargo run` targets.

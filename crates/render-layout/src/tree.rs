@@ -386,9 +386,9 @@ impl Builder<'_> {
             )
         });
         for child in children {
-            if independent_children {
-                *anonymous = None;
-            }
+            // A contiguous sequence of text in a flex/grid container is
+            // one anonymous item. A real child box resets the wrapper in
+            // append_dom_node; comments and display:contents must not.
             self.append_dom_node(
                 child,
                 format_parent,
@@ -568,7 +568,22 @@ impl Builder<'_> {
                 if display == Display::Box(DisplayBox::None) {
                     return;
                 }
+                let generated_allowed = Self::generated_content_allowed(node, self.table_parent);
                 if display == Display::Box(DisplayBox::Contents) {
+                    // CSS Display 3: the element's principal box disappears,
+                    // not its child boxes or its generated content. Both
+                    // pseudo-elements enter the same flat sequence and share
+                    // the enclosing anonymous inline/flex item as appropriate.
+                    if generated_allowed {
+                        self.append_generated_content(
+                            dom_node,
+                            format_parent,
+                            PseudoElement::Before,
+                            Some(dom_node),
+                            anonymous,
+                            depth,
+                        );
+                    }
                     let children = self.dom.flat_children(dom_node);
                     for child in children {
                         self.append_dom_node(
@@ -579,6 +594,16 @@ impl Builder<'_> {
                             independent_children,
                             anonymous,
                             depth.saturating_add(1),
+                        );
+                    }
+                    if generated_allowed {
+                        self.append_generated_content(
+                            dom_node,
+                            format_parent,
+                            PseudoElement::After,
+                            Some(dom_node),
+                            anonymous,
+                            depth,
                         );
                     }
                     return;
@@ -683,19 +708,6 @@ impl Builder<'_> {
                     self.append_child(format_parent, id);
                 }
                 let enclosing = self.table_parent;
-                let host_is_html_element = matches!(
-                    node.kind(),
-                    NodeKind::Element(element) if element.namespace == render_dom::Namespace::Html
-                );
-                let host_is_replaced = matches!(
-                    node.kind(),
-                    NodeKind::Element(element)
-                        if matches!(
-                            element.local_name.as_str(),
-                            "img" | "video" | "canvas" | "input" | "textarea" | "select" | "iframe"
-                                | "object" | "embed"
-                        )
-                );
                 // An iframe's children are its fallback content, which is never
                 // rendered while the frame itself is (HTML §4.8.5). The frame's
                 // content box belongs to the nested document, not to its DOM
@@ -704,12 +716,6 @@ impl Builder<'_> {
                     node.kind(),
                     NodeKind::Element(element) if element.local_name == "iframe"
                 );
-                let generated_allowed = host_is_html_element
-                    && !host_is_replaced
-                    && !matches!(
-                        enclosing,
-                        Some(TableLevel::Rows | TableLevel::Row | TableLevel::Column)
-                    );
                 self.table_parent = Some(table_parent);
                 let mut anonymous = None;
                 if generated_allowed {
@@ -787,6 +793,47 @@ impl Builder<'_> {
         }
     }
 
+    fn generated_content_allowed(node: &render_dom::Node, enclosing: Option<TableLevel>) -> bool {
+        matches!(
+            node.kind(),
+            NodeKind::Element(element)
+                if element.namespace == render_dom::Namespace::Html
+                    && !matches!(
+                        element.local_name.as_str(),
+                        "img" | "video" | "canvas" | "input" | "textarea" | "select" | "iframe"
+                            | "object" | "embed"
+                    )
+        ) && !matches!(
+            enclosing,
+            Some(TableLevel::Rows | TableLevel::Row | TableLevel::Column)
+        )
+    }
+
+    /// Allocate generated text with the pseudo's inherited/computed style.
+    /// An empty string still generates an ordinary pseudo box, but no text.
+    fn generated_text_node(
+        &mut self,
+        style_source: NodeId,
+        content: &str,
+    ) -> Option<FormattingNodeId> {
+        if content.is_empty() {
+            return None;
+        }
+        let transform = self.text_transform_of(Some(style_source));
+        let content =
+            transformed_text(content, transform, &mut self.capitalize_word_start).into_owned();
+        if self.text_bytes.saturating_add(content.len()) > self.limits.max_text_bytes {
+            self.diagnostics.push(FormattingDiagnostic {
+                node: None,
+                code: FormattingDiagnosticCode::TextLimit,
+                message: "formatting-tree generated text byte limit exceeded".to_owned(),
+            });
+            return None;
+        }
+        self.text_bytes += content.len();
+        self.allocate(None, Some(style_source), FormattingNodeKind::Text(content))
+    }
+
     /// Creates the box for one `::before`/`::after` pseudo-element of `host`.
     ///
     /// The generated box has no DOM node; its computed style lives in the same
@@ -816,6 +863,41 @@ impl Builder<'_> {
         if display == Display::Box(DisplayBox::None) {
             return;
         }
+        let parent_accepts_inline = self
+            .get(format_parent)
+            .is_some_and(|node| node.kind.accepts_inline_children());
+        let independent_children = self.get(format_parent).is_some_and(|node| {
+            matches!(
+                node.kind,
+                FormattingNodeKind::BlockContainer {
+                    context: FormattingContextKind::Flex | FormattingContextKind::Grid
+                } | FormattingNodeKind::AtomicInline {
+                    context: FormattingContextKind::Flex | FormattingContextKind::Grid
+                }
+            )
+        });
+        if display == Display::Box(DisplayBox::Contents) {
+            // The pseudo's *text* remains in the box tree but the pseudo
+            // creates no principal box: border, sizing, float and positioning
+            // of that nonexistent box cannot affect the layout.
+            if independent_children && content.chars().all(char::is_whitespace) {
+                return;
+            }
+            if let Some(text) = self.generated_text_node(style_source, &content) {
+                self.append_with_anonymous_if_needed(
+                    format_parent,
+                    text,
+                    if independent_children {
+                        None
+                    } else {
+                        text_style_source
+                    },
+                    parent_accepts_inline,
+                    anonymous,
+                );
+            }
+            return;
+        }
         let (mut kind, mut inline_level) = self.formatting_kind_for_display(None, &display);
         if matches!(
             crate::solver::resolve::position(Some(style)),
@@ -836,19 +918,6 @@ impl Builder<'_> {
         let Some(id) = self.allocate(None, Some(style_source), kind) else {
             return;
         };
-        let parent_accepts_inline = self
-            .get(format_parent)
-            .is_some_and(|node| node.kind.accepts_inline_children());
-        let independent_children = self.get(format_parent).is_some_and(|node| {
-            matches!(
-                node.kind,
-                FormattingNodeKind::BlockContainer {
-                    context: FormattingContextKind::Flex | FormattingContextKind::Grid
-                } | FormattingNodeKind::AtomicInline {
-                    context: FormattingContextKind::Flex | FormattingContextKind::Grid
-                }
-            )
-        });
         if independent_children {
             *anonymous = None;
             self.append_child(format_parent, id);
@@ -864,19 +933,8 @@ impl Builder<'_> {
             *anonymous = None;
             self.append_child(format_parent, id);
         }
-        if !content.is_empty() {
-            let transform = self.text_transform_of(Some(style_source));
-            let content =
-                transformed_text(&content, transform, &mut self.capitalize_word_start).into_owned();
-            if self.text_bytes.saturating_add(content.len()) > self.limits.max_text_bytes {
-                return;
-            }
-            self.text_bytes += content.len();
-            if let Some(text_id) =
-                self.allocate(None, Some(style_source), FormattingNodeKind::Text(content))
-            {
-                self.append_child(id, text_id);
-            }
+        if let Some(text) = self.generated_text_node(style_source, &content) {
+            self.append_child(id, text);
         }
     }
 
@@ -1591,6 +1649,83 @@ mod tests {
         assert!(!tree.iter().any(|node| node.source == Some(hidden)));
         assert!(!tree.iter().any(|node| node.source == Some(contents)));
         assert!(tree.iter().any(|node| node.source == Some(kept)));
+    }
+
+    #[test]
+    fn boxless_pseudo_and_host_generated_content_preserve_order() {
+        use render_css::pseudo::{self, PseudoElement};
+        let output = parse_document(
+            "<!doctype html><body><div id='outer'>P<span id='host'>S</span></div></body>",
+        );
+        let styles = styles(
+            &output.dom,
+            "html,body,div{display:block} head{display:none} #host{display:contents}
+             #host::before{content:'A';display:contents;border:20px solid red}
+             #host::after{content:'S';display:inline;color:green}",
+        );
+        let tree = build_formatting_tree(&output.dom, &styles, &FormattingLimits::default());
+        let host = find(&output.dom, "#host");
+        let before = pseudo::style_source(host, PseudoElement::Before);
+        let after = pseudo::style_source(host, PseudoElement::After);
+        assert!(!tree.iter().any(|node| node.source == Some(host)));
+        assert!(tree.iter().all(|node| node.style_source != Some(before)
+            || matches!(node.kind, FormattingNodeKind::Text(_))));
+        assert!(tree.iter().any(|node| node.style_source == Some(after)
+            && matches!(node.kind, FormattingNodeKind::Inline)));
+        let text: String = tree
+            .iter()
+            .filter_map(|node| match &node.kind {
+                FormattingNodeKind::Text(value) => Some(value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "PASS");
+    }
+
+    #[test]
+    fn transparent_generated_text_shares_one_anonymous_flex_item() {
+        use render_css::pseudo::{self, PseudoElement};
+        let output = parse_document(
+            "<!doctype html><body><div id='flex'></div><div id='other'>x<!-- split DOM only --><span>y</span><b>z</b>w</div>",
+        );
+        let styles = styles(
+            &output.dom,
+            "html,body{display:block}head{display:none}div{display:flex;flex-direction:column}
+             #flex::before{content:'A';display:contents}
+             #flex::after{content:'S';display:contents}
+             span{display:contents} b{display:block}",
+        );
+        let tree = build_formatting_tree(&output.dom, &styles, &FormattingLimits::default());
+        let host = find(&output.dom, "#flex");
+        let flex = tree.iter().find(|node| node.source == Some(host)).unwrap();
+        assert_eq!(flex.children.len(), 1, "one contiguous anonymous text item");
+        let item = tree.get(flex.children[0]).unwrap();
+        assert!(matches!(item.kind, FormattingNodeKind::AnonymousBlock));
+        assert_eq!(item.children.len(), 2);
+        for (index, pseudo_element, expected) in [
+            (0, PseudoElement::Before, "A"),
+            (1, PseudoElement::After, "S"),
+        ] {
+            let text = tree.get(item.children[index]).unwrap();
+            assert_eq!(
+                text.style_source,
+                Some(pseudo::style_source(host, pseudo_element))
+            );
+            assert!(matches!(&text.kind, FormattingNodeKind::Text(value) if value == expected));
+        }
+        let other = find(&output.dom, "#other");
+        let other = tree.iter().find(|node| node.source == Some(other)).unwrap();
+        assert_eq!(
+            other.children.len(),
+            3,
+            "a real box separates contiguous text items"
+        );
+        let first = tree.get(other.children[0]).unwrap();
+        assert_eq!(
+            first.children.len(),
+            2,
+            "boxless host and a comment do not separate text"
+        );
     }
 
     #[test]
