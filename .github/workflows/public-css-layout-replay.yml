@@ -1,0 +1,103 @@
+name: Public original CSS layout replay (isolated comparison)
+# Workflow-definition changes are the only automatic trigger. Source,
+# docs and unrelated changes never start public capture. Public GETs do
+# not use the browser; controlled sandbox fixture must pass first.
+on:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/public-css-layout-replay.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  layout:
+    if: github.ref == 'refs/heads/master' && github.repository == 'elyar-adil/rENDER'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: public-css-layout-replay
+      - name: Build actual static rENDER renderer, run policy tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 \
+            libxcb-shm0 libxcb-render0 libxcursor1 libxi6 libxrandr2 libxfixes3 \
+            libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 \
+            libegl1 libgl1 libvulkan1
+          cargo build --locked --release -p render-browser --example public_css_replay
+          mkdir -p "$RUNNER_TEMP/css-replay-ci" "$RUNNER_TEMP/css-replay-image" css-replay-evidence
+          git rev-parse HEAD > css-replay-evidence/source.txt
+          install -m 0755 target/release/examples/public_css_replay "$RUNNER_TEMP/css-replay-ci/public_css_replay"
+          cp tools/public_css_compare.py tools/public_css_prefetch.py tools/public_site_smoke.py \
+            tools/package_desktop.py tools/test_public_css_replay.py "$RUNNER_TEMP/css-replay-image/"
+      - name: Prepare sandboxed offline Chromium reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Official Playwright profile: normal Docker sandbox plus only the
+          # namespace syscalls Chromium needs for its own process sandbox.
+          curl -fLsS --max-time 60 https://raw.githubusercontent.com/microsoft/playwright/v1.66.0/utils/docker/seccomp_profile.json \
+            -o "$RUNNER_TEMP/css-replay-ci/seccomp.json"
+          echo "cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849  $RUNNER_TEMP/css-replay-ci/seccomp.json" | sha256sum -c -
+          cat > "$RUNNER_TEMP/css-replay-image/Dockerfile" <<'DOCKER'
+          FROM mcr.microsoft.com/playwright/python:v1.66.0-noble
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+            libdav1d7 fontconfig fonts-dejavu-core fonts-liberation fonts-noto-cjk \
+            && rm -rf /var/lib/apt/lists/*
+          RUN python -m pip install --no-cache-dir playwright==1.66.0 Pillow==13.0.0
+          COPY *.py /app/
+          WORKDIR /app
+          DOCKER
+          docker build --pull -t render-css-replay:ci "$RUNNER_TEMP/css-replay-image"
+          docker image inspect render-css-replay:ci --format '{{json .Id}}' > css-replay-evidence/container-image-id.txt
+          docker image inspect mcr.microsoft.com/playwright/python:v1.66.0-noble --format '{{json .RepoDigests}}' > css-replay-evidence/reference-image.json
+      - name: Require controlled two-engine fixture inside network-none sandbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/css-replay-fixture" "$PWD/css-replay-evidence/fixture"
+          docker run --rm --init --network none --read-only --user "$(id -u):$(id -g)" \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --security-opt "seccomp=$RUNNER_TEMP/css-replay-ci/seccomp.json" \
+            --tmpfs /tmp:rw,nosuid,nodev,size=512m --shm-size=256m --memory=3g --cpus=2 --pids-limit=512 \
+            -e HOME=/tmp -e XDG_CACHE_HOME=/tmp -e XDG_CONFIG_HOME=/tmp \
+            -v "$RUNNER_TEMP/css-replay-ci/public_css_replay:/app/public_css_replay:ro" \
+            -v "$RUNNER_TEMP/css-replay-fixture:/bundles:rw" \
+            -v "$PWD/css-replay-evidence/fixture:/evidence:rw" \
+            render-css-replay:ci bash -ec 'python test_public_css_replay.py; python public_css_compare.py \
+              --fixture-only --bundle-dir /bundles --output /evidence --binary /app/public_css_replay'
+      - name: Capture fixed public HTML and explicitly allowlisted CSS only
+        shell: bash
+        run: |
+          set -euo pipefail
+          # After sandbox/fixture verification, normal host runner network is
+          # used only by the guarded text prefetcher. No browser or account.
+          timeout 900s python3 tools/public_css_prefetch.py --bundle-dir "$RUNNER_TEMP/css-replay-public" \
+            --report css-replay-evidence/prefetch.json
+      - name: Compare exact bounded public documents in the offline sandbox
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/css-replay-evidence/public"
+          docker run --rm --init --network none --read-only --user "$(id -u):$(id -g)" \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --security-opt "seccomp=$RUNNER_TEMP/css-replay-ci/seccomp.json" \
+            --tmpfs /tmp:rw,nosuid,nodev,size=512m --shm-size=256m --memory=3g --cpus=2 --pids-limit=512 \
+            -e HOME=/tmp -e XDG_CACHE_HOME=/tmp -e XDG_CONFIG_HOME=/tmp \
+            -v "$RUNNER_TEMP/css-replay-ci/public_css_replay:/app/public_css_replay:ro" \
+            -v "$RUNNER_TEMP/css-replay-public:/bundles:ro" \
+            -v "$PWD/css-replay-evidence/public:/evidence:rw" \
+            render-css-replay:ci python public_css_compare.py --bundle-dir /bundles --output /evidence --binary /app/public_css_replay
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('css-replay-evidence/source.txt') != ''
+        with:
+          name: public-original-css-layout-replay
+          path: css-replay-evidence/
+          if-no-files-found: error
