@@ -291,7 +291,8 @@ jobs:
 
   wpt-reftests:
     # A real selected-suite regression gate, not a claim of complete WPT:
-    # every official CSS Display and Grid alignment match pair is measured with the browser's
+    # every official CSS Display, Grid alignment and Flexbox abspos match pair
+    # is measured with the browser's
     # production font backend. Existing fail/unsupported rows are visible;
     # a lost pass, missing pair, crash or infrastructure error fails the job.
     runs-on: ubuntu-24.04
@@ -323,7 +324,7 @@ jobs:
           git -C "$root" config remote.origin.partialclonefilter blob:none
           git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
           git -C "$root" sparse-checkout init --cone
-          git -C "$root" sparse-checkout set css/css-display css/css-grid/alignment css/css-grid/reference css/css-grid/support css/reference css/support common resources fonts
+          git -C "$root" sparse-checkout set css/css-display css/css-flexbox/abspos css/css-flexbox/reference css/css-flexbox/support css/css-grid/alignment css/css-grid/reference css/css-grid/support css/reference css/support common resources fonts
           git -C "$root" checkout --detach FETCH_HEAD
           test "$(git -C "$root" rev-parse HEAD)" = "$revision"
           printf '%s' "$revision" > "$root/.render-revision"
@@ -339,6 +340,12 @@ jobs:
         run: |
           python3 tools/wpt/discover-reftests.py --root "$RUNNER_TEMP/wpt" \
             --area css/css-grid/alignment --output "$RUNNER_TEMP/wpt-css-grid-alignment.tsv"
+
+      - name: Discover every official CSS Flexbox abspos match pair
+        id: wpt-flex-manifest
+        run: |
+          python3 tools/wpt/discover-reftests.py --root "$RUNNER_TEMP/wpt" \
+            --area css/css-flexbox/abspos --output "$RUNNER_TEMP/wpt-css-flexbox-abspos.tsv"
 
       - name: Compile the browser reftest runner and execute its self-tests
         id: wpt-build
@@ -396,6 +403,33 @@ jobs:
                 -- --ignored --exact official_wpt_reftests --nocapture
           done | tee "$RUNNER_TEMP/wpt-grid-content-distribution-results.log"
 
+      - name: Execute complete CSS Flexbox abspos selected regression gate
+        if: always() && steps.wpt-flex-manifest.outcome == 'success' && steps.wpt-build.outcome == 'success'
+        env:
+          RENDER_WPT_ROOT: ${{ runner.temp }}/wpt
+          RENDER_WPT_MANIFEST: ${{ runner.temp }}/wpt-css-flexbox-abspos.tsv
+          RENDER_WPT_BASELINE: ${{ github.workspace }}/crates/render-browser/tests/wpt-css-flexbox-abspos-baseline.tsv
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --release --locked -p render-browser --test wpt_reftests \
+            -- --ignored --exact official_wpt_reftests --nocapture | tee "$RUNNER_TEMP/wpt-css-flexbox-abspos-results.log"
+
+      - name: Require the official flex static-position reftests to pass
+        if: always() && steps.wpt-checkout.outcome == 'success' && steps.wpt-build.outcome == 'success'
+        env:
+          RENDER_WPT_ROOT: ${{ runner.temp }}/wpt
+          RENDER_WPT_REQUIRE_PASS: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          for case in flex-abspos-staticpos-justify-self-001 flex-abspos-staticpos-margin-001 flex-abspos-staticpos-margin-002 flex-abspos-staticpos-margin-003 position-absolute-containing-block-001 position-absolute-containing-block-002; do
+            RENDER_WPT_TEST="css/css-flexbox/abspos/$case.html" \
+              RENDER_WPT_REFERENCE="css/css-flexbox/abspos/$case-ref.html" \
+              cargo test --release --locked -p render-browser --test wpt_reftests \
+                -- --ignored --exact official_wpt_reftests --nocapture
+          done | tee "$RUNNER_TEMP/wpt-flex-static-position-results.log"
+
       - uses: actions/upload-artifact@v4
         if: always() && steps.wpt-manifest.outcome == 'success'
         with:
@@ -414,4 +448,14 @@ jobs:
             ${{ runner.temp }}/wpt-css-grid-alignment.tsv
             ${{ runner.temp }}/wpt-css-grid-alignment-results.log
             ${{ runner.temp }}/wpt-grid-content-distribution-results.log
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.wpt-flex-manifest.outcome == 'success'
+        with:
+          name: wpt-css-flexbox-abspos-results
+          path: |
+            ${{ runner.temp }}/wpt-css-flexbox-abspos.tsv
+            ${{ runner.temp }}/wpt-css-flexbox-abspos-results.log
+            ${{ runner.temp }}/wpt-flex-static-position-results.log
           if-no-files-found: error

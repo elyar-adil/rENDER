@@ -459,6 +459,7 @@ impl Solver<'_> {
                     // context; its margins do not collapse with its content.
                     false,
                     None,
+                    None,
                 ) else {
                     continue;
                 };
@@ -506,6 +507,7 @@ impl Solver<'_> {
                 0.0,
                 depth.saturating_add(1),
                 false,
+                None,
             ) else {
                 continue;
             };

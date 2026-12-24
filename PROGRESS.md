@@ -53,7 +53,9 @@ it against the crate's own previous count rather than taking the report at face 
   pinned official revision. Three transparent generated-content pairs now pass.
   The second mandatory selected area is 165 CSS Grid alignment pairs (18 pass,
   50 fail, 97 unsupported, 0 crash/infra), with two fixed-track block-axis
-  distribution cases now passing. CSS Box (67), CSS Position (250), and five
+  distribution cases now passing. The third is CSS Flexbox abspos (32 pairs,
+  11 pass, 0 fail, 21 unsupported, 0 crash/infra): six static-position alignment
+  cases now pass. CSS Box (67), CSS Position (250), and four additional
   Flexbox/Grid subareas have measured local baselines; expand gates with
   comparable evidence and no lost coverage.
 - Next priorities: shared layout/cascade/painting, real web fonts and resource

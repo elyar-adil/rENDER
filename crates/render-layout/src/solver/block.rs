@@ -12,6 +12,7 @@ use crate::solver::LayoutDiagnosticCode;
 use crate::solver::MarginStrut;
 use crate::solver::Solver;
 use crate::solver::columns::ColumnFlow;
+use crate::solver::flex::FlexStaticAlignment;
 use crate::solver::inline::InlineTextContextSource;
 use crate::solver::resolve::{is_rtl, position};
 use crate::tree::FormattingContextKind;
@@ -252,6 +253,7 @@ impl Solver<'_> {
         margin_box_y: f32,
         depth: usize,
         containing_height_definite: bool,
+        flex_static_alignment: Option<FlexStaticAlignment>,
     ) -> Option<BlockResult> {
         if depth > self.options.limits.max_depth {
             self.diagnostics.push(LayoutDiagnostic {
@@ -302,6 +304,7 @@ impl Solver<'_> {
                     containing_height_definite,
                     true,
                     None,
+                    flex_static_alignment,
                 )
             }
             FormattingNodeKind::AtomicInline { .. } => self.layout_block_with_containing_height(
@@ -316,6 +319,7 @@ impl Solver<'_> {
                 containing_height_definite,
                 true,
                 None,
+                flex_static_alignment,
             ),
             FormattingNodeKind::Root => None,
         }
@@ -353,6 +357,7 @@ impl Solver<'_> {
             false,
             true,
             None,
+            None,
         )
     }
 
@@ -385,6 +390,9 @@ impl Solver<'_> {
         // and percentage-height descendants resolve against the final size
         // instead of the zero tentative height of an auto-height parent.
         forced_content_height: Option<f32>,
+        // Direct out-of-flow children of a flex container use its content-box
+        // alignment for auto insets, not the ancestor positioning CB.
+        flex_static_alignment: Option<FlexStaticAlignment>,
     ) -> Option<BlockResult> {
         let node = self.formatting.get(node_id)?.clone();
         let style = node
@@ -419,6 +427,7 @@ impl Solver<'_> {
         // in-flow cursor already lives in the parent's coordinate space, so
         // keep it across the containing-block substitution below.
         let static_position_y = margin_box_y;
+        let static_position_rect = containing;
         let (containing, containing_rtl, containing_height_definite) = match position {
             // A fixed box resolves against the nearest transform/containment
             // ancestor's padding box, or the initial containing block. The
@@ -563,8 +572,12 @@ impl Solver<'_> {
             } else {
                 margin_right.value
             };
-        } else if specified_width.is_none() && out_of_flow {
-            // An auto width resolves auto side margins to zero; a fixed margin
+        } else if out_of_flow
+            && (specified_width.is_none()
+                || (flex_static_alignment.is_some() && (left.is_none() || right.is_none())))
+        {
+            // An auto width or a flex static-position axis resolves auto side
+            // margins to zero; a fixed margin
             // still places the box at its static position (§10.3.7).
             if margin_left.auto {
                 margin_left.value = 0.0;
@@ -993,6 +1006,7 @@ impl Solver<'_> {
                                 cursor_y,
                                 depth.saturating_add(1),
                                 child_containing_height_definite,
+                                None,
                             )
                         };
                         if let Some(result) = result {
@@ -1279,6 +1293,8 @@ impl Solver<'_> {
                 // final containing rects above are the post-layout padding
                 // box (or viewport), never a tentative content estimate.
                 true,
+                (context == FormattingContextKind::Flex)
+                    .then(|| self.flex_static_alignment(child, style)),
             ) {
                 children.push(result.fragment);
             }
@@ -1325,27 +1341,43 @@ impl Solver<'_> {
                 }
                 (Some(left), None) => containing.origin.x + left,
                 (None, Some(right)) => containing.right() - right - outer.size.width,
-                (None, None) => {
-                    if containing_rtl {
-                        containing.right() - outer.size.width
-                    } else {
-                        outer.origin.x
-                    }
-                }
+                (None, None) => flex_static_alignment.map_or_else(
+                    || {
+                        if containing_rtl {
+                            containing.right() - outer.size.width
+                        } else {
+                            outer.origin.x
+                        }
+                    },
+                    |alignment| alignment.target_x(static_position_rect, outer.size.width),
+                ),
             };
             let target_y = top.map_or_else(
                 || {
-                    bottom.map_or(outer.origin.y, |bottom| {
-                        containing.bottom() - bottom - outer.size.height
-                    })
+                    bottom.map_or_else(
+                        || {
+                            flex_static_alignment.map_or(outer.origin.y, |alignment| {
+                                alignment.target_y(static_position_rect, outer.size.height)
+                            })
+                        },
+                        |bottom| containing.bottom() - bottom - outer.size.height,
+                    )
                 },
                 |top| containing.origin.y + top,
             );
-            self.translate_fragment_subtree(
-                fragment,
-                target_x - outer.origin.x,
-                target_y - outer.origin.y,
-            );
+            if flex_static_alignment.is_some() {
+                self.translate_fragment_subtree_for_margin(
+                    fragment,
+                    target_x - outer.origin.x,
+                    target_y - outer.origin.y,
+                );
+            } else {
+                self.translate_fragment_subtree(
+                    fragment,
+                    target_x - outer.origin.x,
+                    target_y - outer.origin.y,
+                );
+            }
         }
         self.fixed_positioning_containing = saved_fixed_containing;
         let border_height = border.vertical() + padding.vertical() + content_height;
@@ -1440,6 +1472,7 @@ impl Solver<'_> {
                 None,
                 false,
                 false,
+                None,
                 None,
             );
         }
@@ -1598,6 +1631,7 @@ impl Solver<'_> {
                 // A float establishes its own block formatting context, so
                 // its margins never collapse with its children's.
                 false,
+                None,
                 None,
             )?;
             let outer = self.fragment_outer_rect(result.fragment)?;

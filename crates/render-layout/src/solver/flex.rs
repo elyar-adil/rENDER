@@ -26,7 +26,89 @@ use render_css::properties::Size;
 use render_css::properties::TypedPropertyValue;
 use render_dom::NodeId;
 
+/// Physical alignment of a flex container's static-position rectangle for an
+/// out-of-flow child's margin box. It is not a positioning containing block.
+#[derive(Clone, Copy)]
+pub(super) struct FlexStaticAlignment {
+    x: f32,
+    y: f32,
+}
+
+impl FlexStaticAlignment {
+    pub(super) fn target_x(self, rect: PhysicalRect, width: f32) -> f32 {
+        rect.origin.x + (rect.size.width - width) * self.x
+    }
+
+    pub(super) fn target_y(self, rect: PhysicalRect, height: f32) -> f32 {
+        rect.origin.y + (rect.size.height - height) * self.y
+    }
+}
+
+const fn physical_start(reverse: bool) -> f32 {
+    if reverse { 1.0 } else { 0.0 }
+}
+
 impl Solver<'_> {
+    /// Flexbox §4.1: an absolutely positioned child has its main-axis static
+    /// position as if it were the sole flex item, with auto margins zero;
+    /// cross-axis alignment uses the full container content box and align-self.
+    /// Start/end follow logical edges, flex-start/end follow the flex axes.
+    pub(super) fn flex_static_alignment(
+        &self,
+        child: FormattingNodeId,
+        style: Option<&ComputedStyle>,
+    ) -> FlexStaticAlignment {
+        let direction = match style.and_then(|style| style.typed("flex-direction")) {
+            Some(TypedPropertyValue::FlexDirection(value)) => *value,
+            _ => FlexDirection::Row,
+        };
+        let rtl = is_rtl(style);
+        let horizontal = matches!(direction, FlexDirection::Row | FlexDirection::RowReverse);
+        let main_reverse = matches!(
+            direction,
+            FlexDirection::RowReverse | FlexDirection::ColumnReverse
+        );
+        let wrap_reverse = matches!(
+            style.and_then(|style| style.typed("flex-wrap")),
+            Some(TypedPropertyValue::FlexWrap(FlexWrap::WrapReverse))
+        );
+        let logical_main = horizontal && rtl;
+        let logical_cross = !horizontal && rtl;
+        let main_start = physical_start(logical_main != main_reverse);
+        let cross_start = physical_start(logical_cross != wrap_reverse);
+        let justify = match style.and_then(|style| style.typed("justify-content")) {
+            Some(TypedPropertyValue::JustifyContent(value)) => *value,
+            _ => JustifyContent::Normal,
+        };
+        let main = match justify {
+            JustifyContent::Start => physical_start(logical_main),
+            JustifyContent::End => physical_start(!logical_main),
+            JustifyContent::FlexEnd => 1.0 - main_start,
+            JustifyContent::Center | JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => {
+                0.5
+            }
+            JustifyContent::Normal | JustifyContent::FlexStart | JustifyContent::SpaceBetween => {
+                main_start
+            }
+        };
+        let align_items = match style.and_then(|style| style.typed("align-items")) {
+            Some(TypedPropertyValue::AlignItems(value)) => *value,
+            _ => AlignItems::Stretch,
+        };
+        let cross = match self.flex_item_align(child, align_items) {
+            AlignItems::Start => physical_start(logical_cross),
+            AlignItems::End => physical_start(!logical_cross),
+            AlignItems::FlexEnd => 1.0 - cross_start,
+            AlignItems::Center => 0.5,
+            AlignItems::Normal | AlignItems::Stretch | AlignItems::FlexStart => cross_start,
+        };
+        if horizontal {
+            FlexStaticAlignment { x: main, y: cross }
+        } else {
+            FlexStaticAlignment { x: cross, y: main }
+        }
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn layout_flex_children(
         &mut self,
@@ -642,6 +724,7 @@ impl Solver<'_> {
                         specified_height.is_some(),
                         false,
                         None,
+                        None,
                     ),
                 _ => self.layout_anonymous_block(
                     item.node,
@@ -739,6 +822,7 @@ impl Solver<'_> {
                     true,
                     false,
                     Some(content_height),
+                    None,
                 ) {
                     // Keep the original fragment identity: the embedding's
                     // geometry index is keyed by the fragment the first pass

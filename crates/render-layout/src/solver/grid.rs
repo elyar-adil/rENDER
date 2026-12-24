@@ -345,6 +345,7 @@ impl<'a> Solver<'a> {
                         specified_height.is_some(),
                         false,
                         None,
+                        None,
                     ),
                 _ => self.layout_anonymous_block(
                     node,

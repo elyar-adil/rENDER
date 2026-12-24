@@ -128,7 +128,7 @@ impl Solver<'_> {
         }
     }
 
-    /// Move a subtree because a vertical margin collapsed.
+    /// Move a subtree during a layout correction (collapsed margin or static positioning).
     ///
     /// An absolutely or fixed positioned descendant whose containing block
     /// lies outside the moved subtree must keep its document position: its
@@ -188,13 +188,18 @@ impl Solver<'_> {
         let (Some(root), Some(source)) = (root, source) else {
             return true;
         };
+        let fixed = position(self.styles.get(&source)) == Position::Fixed;
         let mut current = self.dom.parent(source);
         while let Some(node) = current {
             let style = self.styles.get(&node);
-            let establishes = matches!(
-                position(style),
-                Position::Relative | Position::Absolute | Position::Fixed | Position::Sticky
-            ) || super::block::establishes_positioning_containing_block(style);
+            let establishes = if fixed {
+                super::block::establishes_fixed_positioning_containing_block(style)
+            } else {
+                matches!(
+                    position(style),
+                    Position::Relative | Position::Absolute | Position::Fixed | Position::Sticky
+                ) || super::block::establishes_positioning_containing_block(style)
+            };
             if establishes {
                 let mut ancestor = Some(node);
                 while let Some(candidate) = ancestor {

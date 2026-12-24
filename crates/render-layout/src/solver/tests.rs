@@ -3641,6 +3641,78 @@ fn absolute_flex_child_static_position_starts_at_the_content_edge() {
     assert_eq!(rect("#search").origin.y, 10.0);
 }
 
+#[test]
+fn flex_positioned_auto_insets_align_the_margin_box_inside_the_content_box() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='outer'><div id='before'></div><div id='flex'><div id='auto'><div id='fixed'></div><div id='nested'></div></div><div id='left'></div><div id='top'></div><div id='both'></div><div id='auto-margin'></div></div></div></body>",
+        "html,body,div { display:block; margin:0; padding:0 } #outer { position:relative; width:400px; height:350px } #before { height:30px } #flex { display:flex; margin-left:40px; width:180px; height:140px; border:5px solid black; padding:15px; justify-content:center; align-items:center } #flex > div { position:absolute; width:20px; height:20px } #flex > #auto { width:60px; height:40px; margin:2px 4px 6px 8px } #left { left:10px; align-self:flex-end } #top { top:15px } #both { left:10px; top:15px } #auto-margin { margin:auto } #fixed { position:fixed; left:3px; top:4px; width:5px; height:5px } #nested { position:absolute; left:6px; top:7px; width:5px; height:5px }",
+        400.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#flex"), PhysicalRect::new(40.0, 30.0, 220.0, 180.0));
+    assert_eq!(rect("#auto"), PhysicalRect::new(122.0, 98.0, 60.0, 40.0));
+    assert_eq!(rect("#left"), PhysicalRect::new(10.0, 170.0, 20.0, 20.0));
+    assert_eq!(rect("#top"), PhysicalRect::new(140.0, 15.0, 20.0, 20.0));
+    assert_eq!(rect("#both"), PhysicalRect::new(10.0, 15.0, 20.0, 20.0));
+    assert_eq!(
+        rect("#auto-margin"),
+        PhysicalRect::new(140.0, 110.0, 20.0, 20.0)
+    );
+    // A viewport-fixed descendant must not move with its aligned ancestor;
+    // an absolute descendant is positioned against that ancestor and moves.
+    assert_eq!(rect("#fixed"), PhysicalRect::new(3.0, 4.0, 5.0, 5.0));
+    assert_eq!(rect("#nested"), PhysicalRect::new(128.0, 105.0, 5.0, 5.0));
+}
+
+#[test]
+fn flex_positioned_auto_insets_follow_logical_and_reversed_flex_axes() {
+    for (declarations, x, y) in [
+        (
+            "direction:rtl; flex-direction:row-reverse; flex-wrap:wrap-reverse; justify-content:flex-start; align-items:flex-end",
+            0.0,
+            0.0,
+        ),
+        (
+            "direction:rtl; flex-direction:row-reverse; flex-wrap:wrap-reverse; justify-content:start; align-items:flex-start",
+            80.0,
+            60.0,
+        ),
+        (
+            "direction:rtl; flex-direction:column-reverse; justify-content:end; align-items:center",
+            40.0,
+            60.0,
+        ),
+        (
+            "justify-content:space-between; align-items:center",
+            0.0,
+            30.0,
+        ),
+        (
+            "justify-content:space-around; align-items:stretch",
+            40.0,
+            0.0,
+        ),
+        (
+            "justify-content:space-evenly; align-items:center",
+            40.0,
+            30.0,
+        ),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='flex'><div id='child'></div></div></body>",
+            &format!(
+                "html,body,div {{ display:block; margin:0 }} #flex {{ display:flex; position:relative; width:100px; height:80px; {declarations} }} #child {{ position:absolute; width:20px; height:20px }}"
+            ),
+            200.0,
+        );
+        assert_eq!(
+            fragment(&layout, find(&output.dom, "#child")).rect,
+            PhysicalRect::new(x, y, 20.0, 20.0),
+            "{declarations}"
+        );
+    }
+}
+
 /// A hot-search row is made of inline-flex links (text inside each atomic
 /// box) followed by an inline-block badge. There is no direct text run in the
 /// line, so the highest atomic baseline defines the row baseline; the badge

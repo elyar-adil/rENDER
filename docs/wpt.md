@@ -189,6 +189,28 @@ Reproduce using the same command above with area `css/css-grid/alignment` and
 that baseline. Neither the selected Grid gate nor the combined 378 selected
 pairs represent full Flexbox/Grid or WPT conformance.
 
+## Flexbox positioned-child static alignment extension (2026-12-24)
+
+All 32 official local `rel=match` pairs in `css/css-flexbox/abspos` (87 HTML-like
+candidates) now form the third selected mandatory visual gate. On master `fbeacf9`
+with the same pinned static production-font runner, the outcome was 5 pass,
+6 fail, 21 unsupported. With the generic static rectangle alignment correction:
+**11 pass, 0 fail, 21 unsupported**, no skip, crash or infrastructure failure.
+The previous 1,052 exact pairs across nine selected subareas were re-measured;
+only the six previously failing Flexbox abspos pairs changed, all to pass, and
+no coverage or prior pass was lost.
+
+The repaired behavior is independent auto-inset axis alignment of an out-of-flow
+child's margin box in a flex parent's content box, without using that box as its
+actual positioning containing block. It preserves explicit inset precedence,
+handles positioned ancestor padding vs flex content, fixed and auto margins,
+justify-content versus align-self, RTL/reversed axes, and viewport-fixed descendant
+anchoring. It does not implement all positioned sizing, overflow/safe alignment,
+vertical writing modes, or interactive WPT testharness cases. All six newly passing
+static reftests are required in strict mode, separately from the complete
+`crates/render-browser/tests/wpt-css-flexbox-abspos-baseline.tsv` gate.
+The combined selected gate covers 410 official pairs, not the whole WPT suite.
+
 ## Scope
 
 This adapter covers official static reftests. It does not claim full WPT

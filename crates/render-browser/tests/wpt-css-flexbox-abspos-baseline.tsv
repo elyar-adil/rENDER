@@ -1,0 +1,36 @@
+# revision c7fdee80f3f17b4e9813964916afdfd57ace863f
+# profile system-fonts
+# Complete css/css-flexbox/abspos local rel=match pair set; Linux production font backend.
+# Known unsupported are not passes. No baseline loss/coverage shrink allowed.
+unsupported	css/css-flexbox/abspos/abspos-autopos-htb-ltr.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/abspos-autopos-htb-rtl.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/abspos-autopos-vlr-ltr.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/abspos-autopos-vlr-rtl.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/abspos-autopos-vrl-ltr.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/abspos-autopos-vrl-rtl.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/dynamic-align-self-001.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/flex-abspos-align-self-safe-outer-cb-001.tentative.html	css/css-flexbox/abspos/flex-abspos-align-self-safe-outer-cb-001-ref.html
+unsupported	css/css-flexbox/abspos/flex-abspos-align-self-safe-outer-cb-002.tentative.html	css/css-flexbox/abspos/flex-abspos-align-self-safe-outer-cb-002-ref.html
+unsupported	css/css-flexbox/abspos/flex-abspos-align-self-safe-outer-cb-003.tentative.html	css/css-flexbox/abspos/flex-abspos-align-self-safe-outer-cb-003-ref.html
+unsupported	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-001.html	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-001-ref.html
+unsupported	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-002.html	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-002-ref.html
+unsupported	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-003.html	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-003-ref.html
+unsupported	css/css-flexbox/abspos/flex-abspos-staticpos-fallback-justify-content-001.html	css/css-flexbox/abspos/flex-abspos-staticpos-fallback-justify-content-001-ref.html
+pass	css/css-flexbox/abspos/flex-abspos-staticpos-justify-self-001.html	css/css-flexbox/abspos/flex-abspos-staticpos-justify-self-001-ref.html
+pass	css/css-flexbox/abspos/flex-abspos-staticpos-margin-001.html	css/css-flexbox/abspos/flex-abspos-staticpos-margin-001-ref.html
+pass	css/css-flexbox/abspos/flex-abspos-staticpos-margin-002.html	css/css-flexbox/abspos/flex-abspos-staticpos-margin-002-ref.html
+pass	css/css-flexbox/abspos/flex-abspos-staticpos-margin-003.html	css/css-flexbox/abspos/flex-abspos-staticpos-margin-003-ref.html
+pass	css/css-flexbox/abspos/flexbox-abspos-child-001a.html	css/css-flexbox/abspos/flexbox-abspos-child-001-ref.html
+pass	css/css-flexbox/abspos/flexbox-abspos-child-001b.html	css/css-flexbox/abspos/flexbox-abspos-child-001-ref.html
+pass	css/css-flexbox/abspos/flexbox-abspos-child-002.html	css/css-flexbox/abspos/flexbox-abspos-child-002-ref.html
+pass	css/css-flexbox/abspos/flexbox_absolute-atomic.html	css/css-flexbox/abspos/flexbox_absolute-atomic-ref.html
+pass	css/css-flexbox/abspos/flexbox_inline-abspos.html	css/reference/blank.html
+unsupported	css/css-flexbox/abspos/position-absolute-005.html	css/css-flexbox/abspos/position-absolute-005-ref.html
+unsupported	css/css-flexbox/abspos/position-absolute-006.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/position-absolute-007.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/position-absolute-008.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/position-absolute-009.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/position-absolute-010.html	css/reference/ref-filled-green-100px-square.xht
+unsupported	css/css-flexbox/abspos/position-absolute-011.html	css/reference/ref-filled-green-100px-square.xht
+pass	css/css-flexbox/abspos/position-absolute-containing-block-001.html	css/css-flexbox/abspos/position-absolute-containing-block-001-ref.html
+pass	css/css-flexbox/abspos/position-absolute-containing-block-002.html	css/css-flexbox/abspos/position-absolute-containing-block-002-ref.html
