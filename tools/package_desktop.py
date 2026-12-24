@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import zipfile
 import zlib
@@ -343,8 +344,8 @@ def verify_windows_icon(browser):
     return {"executable_shell_icon": True}
 
 
-def png_patch(path, size=None):
-    """Decode the renderer's non-interlaced 8-bit RGB(A) PNG to assert real paint."""
+def png_rows(path):
+    """Decode non-interlaced 8-bit RGB(A) PNG rows for screenshot checks."""
     data = path.read_bytes()
     require(data.startswith(b"\x89PNG\r\n\x1a\n"), f"not a PNG: {path}")
     pos = 8
@@ -364,38 +365,164 @@ def png_patch(path, size=None):
             break
         pos += length + 12
     require(width > 100 and height >= 100 and channels, f"invalid screenshot dimensions {width}×{height}")
-    if size:
-        require((width, height) == size, f"unexpected headless size {(width, height)}")
     raw = zlib.decompress(compressed)
     stride = width * channels
     require(len(raw) == height * (stride + 1), "truncated PNG image data")
-    previous = bytearray(stride)
-    count = 0
-    for y in range(height):
-        start = y * (stride + 1)
-        method = raw[start]
-        require(0 <= method <= 4, "invalid PNG filter")
-        row = bytearray(raw[start + 1:start + 1 + stride])
-        if method:
-            for i in range(stride):
-                a = row[i - channels] if i >= channels else 0
-                b = previous[i]
-                c = previous[i - channels] if i >= channels else 0
-                if method == 1:
-                    predictor = a
-                elif method == 2:
-                    predictor = b
-                elif method == 3:
-                    predictor = (a + b) // 2
-                else:
-                    p = a + b - c
-                    pa, pb, pc = abs(p-a), abs(p-b), abs(p-c)
-                    predictor = a if pa <= pb and pa <= pc else b if pb <= pc else c
-                row[i] = (row[i] + predictor) & 255
-        count += sum(row[i:i+3] == b"\x17\xa5\x6b" for i in range(0, stride, channels))
-        previous = row
+    def rows():
+        previous = bytearray(stride)
+        for y in range(height):
+            start = y * (stride + 1)
+            method = raw[start]
+            require(0 <= method <= 4, "invalid PNG filter")
+            row = bytearray(raw[start + 1:start + 1 + stride])
+            if method:
+                for i in range(stride):
+                    a = row[i - channels] if i >= channels else 0
+                    b = previous[i]
+                    c = previous[i - channels] if i >= channels else 0
+                    if method == 1:
+                        predictor = a
+                    elif method == 2:
+                        predictor = b
+                    elif method == 3:
+                        predictor = (a + b) // 2
+                    else:
+                        p = a + b - c
+                        pa, pb, pc = abs(p-a), abs(p-b), abs(p-c)
+                        predictor = a if pa <= pb and pa <= pc else b if pb <= pc else c
+                    row[i] = (row[i] + predictor) & 255
+            yield row
+            previous = row
+    return width, height, channels, rows()
+
+
+def png_patch(path, size=None):
+    """Assert the renderer's exact green fixture patch in an internal frame."""
+    width, height, channels, rows = png_rows(path)
+    if size:
+        require((width, height) == size, f"unexpected headless size {(width, height)}")
+    count = sum(sum(row[i:i+3] == b"\x17\xa5\x6b"
+                    for i in range(0, len(row), channels)) for row in rows)
     require(count >= 1000, f"page's green test patch is missing from {path} ({count} pixels)")
     return [width, height, count]
+
+
+def png_window_corners(path):
+    """Check the WindowServer's actual transparent corners, not our frame."""
+    width, height, channels, rows = png_rows(path)
+    if channels != 4:
+        # Some screenshot paths flatten the alpha channel. Such an image
+        # cannot prove the outer geometry, irrespective of its visible color.
+        return None
+    corners = []
+    middle = None
+    for y, row in enumerate(rows):
+        if y in (0, height - 1):
+            corners.extend((row[3], row[-1]))
+        elif y == height // 2:
+            middle = row[(width // 2) * 4 + 3]
+    require(middle is not None and middle >= 240,
+            f"captured window center is not opaque: {middle}")
+    require(all(alpha <= 16 for alpha in corners),
+            f"WindowServer window corners are not transparent: {corners}")
+    return {"width": width, "height": height, "corner_alpha": corners, "center_alpha": middle}
+
+
+MACOS_WINDOW_ID_SWIFT = """import Foundation
+import CoreGraphics
+import Darwin
+
+// This check never requests Screen Recording permission. CI may legitimately
+// lack a GUI capture session even while its hidden native-window smoke works.
+guard CGPreflightScreenCaptureAccess() else {
+    print("no-screen-recording")
+    exit(0)
+}
+guard CommandLine.arguments.count == 2, let pid = Int(CommandLine.arguments[1]) else {
+    print("capture-available")
+    exit(0)
+}
+for _ in 0..<40 {
+    if let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                kCGNullWindowID) as? [[String: Any]] {
+        for window in windows {
+            guard let owner = window[kCGWindowOwnerPID as String] as? NSNumber,
+                  owner.intValue == pid,
+                  let layer = window[kCGWindowLayer as String] as? NSNumber,
+                  layer.intValue == 0,
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let width = bounds["Width"] as? NSNumber,
+                  let height = bounds["Height"] as? NSNumber,
+                  width.doubleValue > 300, height.doubleValue > 200,
+                  let id = window[kCGWindowNumber as String] as? NSNumber else { continue }
+            print(id.uint32Value)
+            exit(0)
+        }
+    }
+    Thread.sleep(forTimeInterval: 0.25)
+}
+print("no-onscreen-fixture-window")
+"""
+
+
+def macos_outer_window_smoke(browser, work, fixture, env):
+    """Optionally verify actual macOS screen capture without taking a desktop-wide image."""
+    def skipped(reason):
+        print(f"macOS WindowServer corner capture skipped: {reason}")
+        return {"status": "skipped", "reason": reason}
+
+    if env.get("CI") != "true" and env.get("RENDER_MACOS_OUTER_SMOKE") != "1":
+        return skipped("outer-window capture only in CI or explicit opt-in")
+    if not shutil.which("swift") or not shutil.which("screencapture"):
+        return skipped("native capture helper unavailable")
+    helper = work / "find-fixture-window.swift"
+    helper.write_text(MACOS_WINDOW_ID_SWIFT, encoding="utf-8")
+    try:
+        probe = run("swift", helper, "--preflight", capture_output=True, text=True, timeout=45)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        return skipped(f"could not query WindowServer capture capability: {error}")
+    if probe.stdout.strip() != "capture-available":
+        return skipped("Screen Recording permission not available")
+    # Open a separate, visible instance of the extracted package with our
+    # isolated test profile and local fixture. Capture only its own PID's
+    # window ID; never capture a screen, other process or user's desktop.
+    capture = work / "outer-window.png"
+    with (work / "outer-window.log").open("wb") as log:
+        child = subprocess.Popen([str(browser), str(fixture)], env=env, stdout=log, stderr=log)
+        try:
+            try:
+                result = run("swift", helper, child.pid, capture_output=True, text=True, timeout=45)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                require(child.poll() is None, "visible fixture browser exited before WindowServer capture")
+                return skipped(f"window discovery unavailable: {error}")
+            window_id = result.stdout.strip()
+            require(child.poll() is None, "visible fixture browser exited before WindowServer capture")
+            if not window_id.isdecimal():
+                return skipped(f"could not obtain fixture window ID: {window_id}")
+            # The window can appear before its first paint settles.
+            time.sleep(1)
+            try:
+                run("screencapture", "-x", "-o", "-l", window_id, "-t", "png", capture,
+                    capture_output=True, timeout=30)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                capture.unlink(missing_ok=True)
+                return skipped(f"window-only capture unavailable: {error}")
+            if not capture.is_file():
+                return skipped("WindowServer did not produce a window image")
+            geometry = png_window_corners(capture)
+            if geometry is None:
+                capture.unlink()
+                return skipped("WindowServer capture did not preserve PNG alpha")
+            print("Verified actual WindowServer window corners:", json.dumps(geometry))
+            return {"status": "passed", **geometry}
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
 
 
 def smoke_environment(binaries, work, target, environ=None):
@@ -442,6 +569,8 @@ def smoke(binaries, work, native, target):
         prefix = ["xvfb-run", "-a"] if target.startswith("linux") else []
         run(*prefix, browser, "--screenshot", image, "--screenshot-delay", "7000", fixture, env=env, timeout=90)
         report["native"] = png_patch(image)
+        if target.startswith("darwin"):
+            report["macos_outer_window"] = macos_outer_window_smoke(browser, work, fixture, env)
     print("Verified screenshot dimensions and green page pixels:", json.dumps(report))
     return report
 
@@ -512,7 +641,7 @@ def package(args):
         work.mkdir()
         report = smoke(binaries, work, args.native_smoke, args.target)
         report["icon"] = icon_report
-        for screenshot in ("headless.png", "native.png"):
+        for screenshot in ("headless.png", "native.png", "outer-window.png"):
             if (work / screenshot).is_file():
                 shutil.copy2(work / screenshot, args.out / f"{prefix}-{screenshot}")
     checksum = args.out / "SHA256SUMS.txt"

@@ -180,6 +180,7 @@ use winit::keyboard::NamedKey;
 use winit::window::CursorIcon;
 use winit::window::Theme;
 use winit::window::Window;
+use winit::window::WindowAttributes;
 use winit::window::WindowId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -356,6 +357,93 @@ fn proxy_error_message(error: &ProxyConfigError) -> String {
     }
 }
 
+/// The operating system, not the rasterized browser frame, owns the native
+/// window envelope. On macOS that requires a titled `NSWindow` even when the
+/// compact tab strip fills the area behind its transparent titlebar.
+fn browser_window_attributes(screenshot: bool) -> WindowAttributes {
+    platform_window_chrome(
+        Window::default_attributes()
+            .with_title("rENDER")
+            .with_inner_size(LogicalSize::new(
+                f64::from(INITIAL_WIDTH),
+                f64::from(INITIAL_HEIGHT),
+            ))
+            .with_min_inner_size(LogicalSize::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT))
+            .with_resizable(true)
+            // Screenshot runs are measurements; don't steal focus or cover
+            // other work while the page settles.
+            .with_visible(!screenshot)
+            .with_active(!screenshot),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn platform_window_chrome(attributes: WindowAttributes) -> WindowAttributes {
+    use winit::platform::macos::WindowAttributesExtMacOS;
+
+    attributes
+        // A borderless NSWindow loses AppKit's rounded window outline and
+        // native close/zoom buttons. Keep it titled and resizable, without a
+        // second title row: AppKit composites the chrome over our tab strip.
+        .with_decorations(true)
+        .with_titlebar_hidden(false)
+        .with_title_hidden(true)
+        .with_titlebar_transparent(true)
+        .with_titlebar_buttons_hidden(false)
+        .with_fullsize_content_view(true)
+        .with_has_shadow(true)
+        // Only our explicit tab-strip drag target should start a drag,
+        // never address fields, tabs, or page content.
+        .with_movable_by_window_background(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_window_chrome(attributes: WindowAttributes) -> WindowAttributes {
+    // Preserve the existing Linux/Windows compact custom caption row.
+    attributes.with_decorations(false)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_window_chrome(window: &Window) -> io::Result<()> {
+    use winit::window::WindowButtons;
+
+    if window.is_decorated()
+        && window.is_resizable()
+        && window.enabled_buttons().contains(WindowButtons::all())
+    {
+        eprintln!(
+            "render-browser native window: AppKit titled, resizable, system close/minimize/zoom enabled"
+        );
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "expected AppKit titled/resizable window with native close/minimize/zoom controls",
+        ))
+    }
+}
+
+#[test]
+fn window_attributes_keep_platform_frame_and_interactive_controls() {
+    use winit::window::WindowButtons;
+
+    let visible = browser_window_attributes(false);
+    assert_eq!(visible.decorations, cfg!(target_os = "macos"));
+    assert!(visible.resizable);
+    assert!(visible.enabled_buttons.contains(WindowButtons::all()));
+    assert!(visible.visible);
+    assert!(visible.active);
+    assert!(
+        !visible.transparent,
+        "AppKit clips the opaque content; no fake alpha mask"
+    );
+    let screenshot = browser_window_attributes(true);
+    assert_eq!(screenshot.decorations, visible.decorations);
+    assert!(screenshot.resizable);
+    assert_eq!(screenshot.enabled_buttons, visible.enabled_buttons);
+    assert!(!screenshot.visible);
+    assert!(!screenshot.active);
+}
+
 impl BrowserApp {
     pub(super) fn new(
         initial: PageSource,
@@ -452,22 +540,7 @@ impl BrowserApp {
         &mut self,
         event_loop: &ActiveEventLoop,
     ) -> Result<(), Box<dyn Error>> {
-        let attributes = Window::default_attributes()
-            .with_title("rENDER")
-            // The browser shell owns a compact, cross-platform title row. It
-            // keeps tabs and window actions in one modern row on every OS,
-            // while winit still supplies the native surface and input model.
-            .with_decorations(false)
-            .with_inner_size(LogicalSize::new(
-                f64::from(INITIAL_WIDTH),
-                f64::from(INITIAL_HEIGHT),
-            ))
-            .with_min_inner_size(LogicalSize::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT))
-            // A screenshot run is a measurement, not an interactive session:
-            // keep the window off screen so it cannot steal focus or cover
-            // other work while the page settles.
-            .with_visible(self.screenshot.is_none())
-            .with_active(self.screenshot.is_none());
+        let attributes = browser_window_attributes(self.screenshot.is_some());
         // Wayland resolves the icon through its desktop entry; X11 and
         // Windows also receive the actual icon pixels at window creation.
         #[cfg(target_os = "linux")]
@@ -486,6 +559,16 @@ impl BrowserApp {
                 .with_taskbar_icon(Some(icon))
         };
         let window = Arc::new(event_loop.create_window(attributes)?);
+        #[cfg(target_os = "macos")]
+        if let Err(error) = verify_macos_window_chrome(&window) {
+            // The native smoke tests actually construct this NSWindow and
+            // must fail if it regresses into a borderless/custom-button shell.
+            // The internal PNG cannot measure the WindowServer's clipping.
+            if self.screenshot.is_some() {
+                return Err(error.into());
+            }
+            eprintln!("render-browser: {error}");
+        }
         self.theme = window.theme().map_or(ChromeTheme::Light, theme_from_winit);
         // Diagnostic/screenshot override for verifying both palettes without
         // changing the user's system appearance.

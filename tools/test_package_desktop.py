@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from package_desktop import (
-    APP_ID, ICON_DIR, ICON_SIZES, check_arch, icon_png_dimensions, png_patch,
+    APP_ID, ICON_DIR, ICON_SIZES, check_arch, icon_png_dimensions, png_patch, png_window_corners, macos_outer_window_smoke,
     smoke_environment, verify_linux_icons, verify_mac_icon, write_portable_zip,
 )
 
@@ -32,7 +32,48 @@ def png(path, color, filter_method):
                      chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
+def rgba_window_png(path, rounded):
+    width = height = 120
+    rows = []
+    for y in range(height):
+        row = bytearray()
+        for x in range(width):
+            corner = x in (0, width - 1) and y in (0, height - 1)
+            row.extend((23, 165, 107, 0 if rounded and corner else 255))
+        rows.append(b"\x00" + row)
+    header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
+                     chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+
+
 class PackagingChecks(unittest.TestCase):
+    def test_outer_window_corner_mask_checks_real_alpha(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "window.png"
+            rgba_window_png(path, True)
+            self.assertEqual(png_window_corners(path),
+                             {"width": 120, "height": 120, "corner_alpha": [0, 0, 0, 0],
+                              "center_alpha": 255})
+            rgba_window_png(path, False)
+            with self.assertRaisesRegex(RuntimeError, "corners are not transparent"):
+                png_window_corners(path)
+            # An RGB screenshot may look rounded but cannot establish clipping.
+            png(path, (23, 165, 107), 0)
+            self.assertIsNone(png_window_corners(path))
+
+    @patch("package_desktop.subprocess.Popen")
+    @patch("package_desktop.run")
+    @patch("package_desktop.shutil.which", return_value="/fake/tool")
+    def test_macos_capture_permission_skip_never_launches_desktop(self, which, run, launch):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            run.return_value.stdout = "no-screen-recording\n"
+            report = macos_outer_window_smoke(work / "browser", work, work / "fixture", {"CI": "true"})
+            self.assertEqual(report["status"], "skipped")
+            self.assertIn("permission", report["reason"])
+            launch.assert_not_called()
+            self.assertFalse((work / "outer-window.png").exists())
+
     def test_icon_assets_have_native_resolutions(self):
         for size in ICON_SIZES:
             self.assertEqual(icon_png_dimensions(ICON_DIR / f"render-{size}.png"), (size, size))

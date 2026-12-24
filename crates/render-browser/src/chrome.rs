@@ -14,6 +14,11 @@ use std::time::Duration;
 pub const MIN_WINDOW_WIDTH: f64 = 560.0;
 pub const MIN_WINDOW_HEIGHT: f64 = 360.0;
 
+/// Safe leading inset for the AppKit-owned traffic lights in the full-size
+/// content view (logical points; includes space beside the largest system
+/// titlebar buttons). The rasterizer must never draw or hit-test their area.
+const MACOS_NATIVE_CONTROLS_INSET: f32 = 104.0;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Point {
     pub x: f32,
@@ -92,15 +97,18 @@ pub enum WindowAction {
     Close,
 }
 
-/// How the native window's three window buttons are drawn.
+/// Ownership and placement of the window controls.
 ///
-/// The layout differs by platform in a way users read immediately: macOS puts
-/// coloured traffic lights at the leading edge of the title row, while
-/// Windows and Linux put monochrome caption buttons at the trailing edge.
+/// `AppKit` draws and handles macOS traffic lights itself. The browser keeps the
+/// leading strip clear for them. Windows/Linux continue to paint trailing
+/// caption buttons; the explicit traffic-light paint style is retained for
+/// deterministic comparison of the older custom chrome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowControlStyle {
-    /// macOS: close/minimise/zoom traffic lights, leading edge.
+    /// Legacy custom traffic lights, used explicitly by raster tests.
     TrafficLights,
+    /// macOS system titlebar buttons over a full-size content view.
+    NativeMacOs,
     /// Windows and Linux: minimise/maximise/close glyph buttons, trailing edge.
     CaptionButtons,
 }
@@ -109,14 +117,18 @@ impl WindowControlStyle {
     #[must_use]
     pub const fn native() -> Self {
         if cfg!(target_os = "macos") {
-            Self::TrafficLights
+            Self::NativeMacOs
         } else {
             Self::CaptionButtons
         }
     }
 
     const fn is_traffic_lights(self) -> bool {
-        matches!(self, Self::TrafficLights)
+        matches!(self, Self::TrafficLights | Self::NativeMacOs)
+    }
+
+    const fn is_native_macos(self) -> bool {
+        matches!(self, Self::NativeMacOs)
     }
 }
 
@@ -285,8 +297,8 @@ impl ChromeLayout {
         Self::new_with_control_style(width, height, scale, tabs, WindowControlStyle::native())
     }
 
-    /// Explicit control style for tests and for a future native-decorations
-    /// path. Production layouts call [`WindowControlStyle::native`].
+    /// Explicit control style for cross-platform layout tests.
+    /// Production layouts call [`WindowControlStyle::native`].
     #[must_use]
     #[allow(
         clippy::cast_possible_truncation,
@@ -313,14 +325,17 @@ impl ChromeLayout {
         let tab_gap = 4.0 * scale;
         let tab_height = if traffic_lights { 32.0 } else { 34.0 } * scale;
         let tab_radius = if traffic_lights { 8.0 } else { 9.0 } * scale;
-        // Traffic lights occupy a 60pt group at the leading edge; tabs begin
-        // after it so no tab can ever sit under a window button.
+        // Native macOS controls occupy the leading edge. Leave a larger
+        // inset for actual system-provided buttons than the legacy painted
+        // 60pt group; tabs and their drag slots begin after either group.
         let controls_x = if traffic_lights {
             12.0 * scale
         } else {
             (width_f - 46.0 * scale * 3.0).max(0.0)
         };
-        let left = if traffic_lights {
+        let left = if style.is_native_macos() {
+            MACOS_NATIVE_CONTROLS_INSET * scale
+        } else if traffic_lights {
             82.0 * scale
         } else {
             12.0 * scale
@@ -340,6 +355,9 @@ impl ChromeLayout {
         };
         let window_controls = control_kinds
             .into_iter()
+            // AppKit owns both paint and input for its native buttons. No
+            // synthetic controls or hit targets may sit behind them.
+            .filter(|_| !style.is_native_macos())
             .enumerate()
             .map(|(index, control)| {
                 #[allow(
@@ -1504,6 +1522,11 @@ fn paint_window_controls(
     maximized: bool,
     palette: Palette,
 ) {
+    if layout.control_style.is_native_macos() {
+        // The platform composites the real traffic lights after our opaque
+        // client frame. Never draw a duplicate or fake their outer corners.
+        return;
+    }
     if layout.control_style.is_traffic_lights() {
         let group_hot = matches!(hot, HitTarget::WindowControl(_));
         for geometry in &layout.window_controls {
@@ -3068,6 +3091,81 @@ mod tests {
         assert!(layout.title_bar.width > 0.0);
         assert_eq!(layout.chrome_height, 180);
         assert_eq!(layout.tab_strip_height, 80.0);
+    }
+
+    #[test]
+    fn native_macos_reserves_system_controls_without_painted_or_clickable_duplicates() {
+        let mut tabs = TabModel::new("One", "about:home");
+        tabs.apply(TabIntent::New);
+        let editor = AddressEditor::new("render://home");
+        for (scale, width, height) in [(1.0, 560, 360), (1.5, 840, 540), (2.0, 2_360, 1_560)] {
+            let layout = ChromeLayout::new_with_control_style(
+                width,
+                height,
+                scale,
+                tabs.tabs(),
+                WindowControlStyle::NativeMacOs,
+            );
+            let inset = super::MACOS_NATIVE_CONTROLS_INSET * scale;
+            assert_eq!(layout.window_controls, []);
+            assert_eq!(layout.tabs[0].bounds.x, inset);
+            assert_eq!(
+                layout.hit_test(Point {
+                    x: 36.0 * scale,
+                    y: 24.0 * scale
+                }),
+                HitTarget::Chrome
+            );
+            for tab in &layout.tabs {
+                assert!(tab.bounds.x >= inset);
+                assert_eq!(
+                    layout.hit_test(Point {
+                        x: tab.bounds.x + tab.bounds.width * 0.5,
+                        y: tab.bounds.y + tab.bounds.height * 0.5,
+                    }),
+                    HitTarget::Tab(tab.id)
+                );
+            }
+            assert_eq!(
+                layout.hit_test(Point {
+                    x: layout.address.x + layout.address.width * 0.5,
+                    y: layout.address.y + layout.address.height * 0.5,
+                }),
+                HitTarget::AddressBar
+            );
+            if layout.title_bar.width > 0.0 {
+                assert_eq!(
+                    layout.hit_test(Point {
+                        x: layout.title_bar.x + layout.title_bar.width * 0.5,
+                        y: layout.title_bar.height * 0.5,
+                    }),
+                    HitTarget::TitleBar
+                );
+            }
+            // Dragging a tab far left cannot intrude into the OS button area.
+            let dragged = layout.tabs[1].id;
+            let offsets = layout.drag_slot_offsets(dragged, -100.0);
+            for (tab, offset) in layout.tabs.iter().zip(offsets) {
+                assert!(tab.bounds.x + offset >= inset - 0.01);
+            }
+            let pixels = paint_test_frame(&layout, &tabs, &editor, HitTarget::Chrome, None);
+            let y = (24.0 * scale) as usize;
+            let row = &pixels[y * width as usize..(y + 1) * width as usize];
+            assert!(
+                row[..inset as usize]
+                    .iter()
+                    .all(|p| *p == super::Palette::new(ChromeTheme::Light).tab_strip),
+                "the AppKit button region must contain only the tab-strip background"
+            );
+        }
+        assert_eq!(
+            WindowControlStyle::native(),
+            if cfg!(target_os = "macos") {
+                WindowControlStyle::NativeMacOs
+            } else {
+                WindowControlStyle::CaptionButtons
+            },
+        );
     }
 
     #[test]

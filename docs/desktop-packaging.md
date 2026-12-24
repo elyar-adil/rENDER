@@ -69,8 +69,20 @@ signature), runs the extracted native executable with `--help`, then renders a
 local HTML fixture via the extracted headless executable. It checks the complete
 page state, PNG dimensions and exact colored content pixels; the
 `--native-smoke` path additionally opens the real native desktop shell and checks
-its composed screenshot. CI requests both smoke paths on each OS, using Xvfb on
-Linux. Every artifact carries the actual smoke PNGs, a JSON result and
+its composed screenshot. On macOS the real winit window must report a titled,
+resizable native window with enabled system close/minimize/zoom buttons; a
+borderless-window regression fails the screenshot run. The compact tab strip
+retains a transparent full-size AppKit titlebar, reserves the leading control
+area, and lets the OS own the rounded outline, shadow, window resizing and
+fullscreen button. The smoke PNG is the internal client raster, not a
+WindowServer capture: it validates page/chrome content, not the system's
+outer corner pixels or traffic-light artwork. For macOS CI (or explicit
+`RENDER_MACOS_OUTER_SMOKE=1`), a separate visible fixture instance is
+optionally captured by its own WindowServer window ID, without shadows or
+desktop pixels. If Screen Recording access and RGBA output are available,
+`outer-window.png` must have four transparent outer corners and an opaque
+center; otherwise the report records a skipped capture reason, not a pass.
+CI requests both mandatory smoke paths on each OS, using Xvfb on Linux. Every artifact carries the actual smoke PNGs, a JSON result and
 `SHA256SUMS.txt` for its downloadable package files. An incomplete or failed
 smoke test fails packaging rather than uploading apparently successful builds.
 
