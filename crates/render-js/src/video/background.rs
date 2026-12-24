@@ -3,7 +3,8 @@
 //! immutable decoded pictures cross this boundary. Never wait on the UI
 //! thread for a result, queue slot, cancellation, or thread join.
 
-use super::avc::{AvcDecoderConfig, avcc_sample_to_annex_b};
+use super::avc::{AvcDecoderConfig, MAX_ACCESS_UNIT_BYTES, avcc_sample_to_annex_b};
+use super::decoder::NativeDecodeBudget;
 use super::{DecodedPicture, SoftwareDecoder, VideoDecoder, VideoError, VideoSample};
 use std::sync::{
     Arc,
@@ -13,40 +14,80 @@ use std::sync::{
 use std::thread;
 
 const MAX_JOBS: usize = 4;
-const MAX_JOB_BYTES: usize = 8 * 1024 * 1024;
+const MAX_JOB_BYTES: usize = MAX_ACCESS_UNIT_BYTES;
 const MAX_INFLIGHT_BYTES: usize = 32 * 1024 * 1024;
-// One software-decoded picture per access unit; four result credits hold
-// at most ~32 MiB of 1920x1088 RGBA in addition to the input budget.
-const MAX_RESULT_BYTES: usize = 1920 * 1088 * 4;
-// Two active media loads per document already limit the common case. This
-// process-wide cap prevents many background tabs spawning unlimited decoders.
+// At most one access unit is actively converted and parsed per worker. Charge
+// the bounded Annex-B and RBSP scratch, the checked config clone and small NAL
+// metadata in addition to the input/result/decoder-picture reservations.
+const MAX_WORKER_SCRATCH_BYTES: usize = 18 * 1024 * 1024;
 const MAX_WORKERS: usize = 4;
-static WORKERS: AtomicUsize = AtomicUsize::new(0);
+const MAX_WORKER_BYTES: usize = 512 * 1024 * 1024;
+static WORKERS: WorkerPool = WorkerPool::new(MAX_WORKERS, MAX_WORKER_BYTES);
 
-struct WorkerPermit;
-impl WorkerPermit {
-    fn acquire() -> Result<Self, VideoError> {
-        let mut count = WORKERS.load(Ordering::Acquire);
-        loop {
-            if count >= MAX_WORKERS {
-                return Err(VideoError::Decode("native AVC worker limit reached".into()));
-            }
-            match WORKERS.compare_exchange_weak(
-                count,
-                count + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(Self),
-                Err(actual) => count = actual,
-            }
+/// Short, nonblocking atomic reservation. Every live worker owns both a slot
+/// and its charged byte tier until actual thread exit; cancellation never
+/// returns memory credit early while the decoder is still running.
+struct WorkerPool {
+    slots: AtomicUsize,
+    bytes: AtomicUsize,
+    max_slots: usize,
+    max_bytes: usize,
+}
+impl WorkerPool {
+    const fn new(max_slots: usize, max_bytes: usize) -> Self {
+        Self {
+            slots: AtomicUsize::new(0),
+            bytes: AtomicUsize::new(0),
+            max_slots,
+            max_bytes,
+        }
+    }
+    fn acquire(&self, bytes: usize) -> Result<WorkerPermit<'_>, VideoError> {
+        if !reserve_atomic(&self.slots, 1, self.max_slots) {
+            return Err(VideoError::Decode("native AVC worker limit reached".into()));
+        }
+        if !reserve_atomic(&self.bytes, bytes, self.max_bytes) {
+            self.slots.fetch_sub(1, Ordering::AcqRel);
+            return Err(VideoError::Decode(
+                "native AVC worker memory budget reached".into(),
+            ));
+        }
+        Ok(WorkerPermit { pool: self, bytes })
+    }
+}
+// Explicit compare-exchange loop preserves workspace Rust 1.88 MSRV while
+// avoiding the atomic fetch_update deprecation in Rust 1.101.
+fn reserve_atomic(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
+    let mut used = counter.load(Ordering::Acquire);
+    loop {
+        let Some(next) = used.checked_add(amount).filter(|next| *next <= limit) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(used, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => used = actual,
         }
     }
 }
-impl Drop for WorkerPermit {
+struct WorkerPermit<'a> {
+    pool: &'a WorkerPool,
+    bytes: usize,
+}
+impl Drop for WorkerPermit<'_> {
     fn drop(&mut self) {
-        WORKERS.fetch_sub(1, Ordering::AcqRel);
+        self.pool.bytes.fetch_sub(self.bytes, Ordering::AcqRel);
+        self.pool.slots.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+fn reservation(budget: NativeDecodeBudget) -> Result<usize, VideoError> {
+    budget
+        .result_bytes
+        .checked_mul(MAX_JOBS)
+        .and_then(|n| n.checked_add(budget.picture_bytes))
+        .and_then(|n| n.checked_add(MAX_INFLIGHT_BYTES))
+        .and_then(|n| n.checked_add(MAX_WORKER_SCRATCH_BYTES))
+        .ok_or_else(|| VideoError::Decode("native AVC worker reservation overflow".into()))
 }
 
 enum JobKind {
@@ -87,7 +128,8 @@ pub(super) struct DecodeWorker {
 
 impl DecodeWorker {
     pub(super) fn spawn(config: AvcDecoderConfig) -> Result<Self, VideoError> {
-        let permit = WorkerPermit::acquire()?;
+        let budget = NativeDecodeBudget::from_config(&config)?;
+        let permit = WORKERS.acquire(reservation(budget)?)?;
         let (tx, commands) = sync_channel::<Job>(MAX_JOBS);
         let (results, rx) = sync_channel::<Reply>(MAX_JOBS);
         let control = Arc::new(Control::default());
@@ -96,7 +138,7 @@ impl DecodeWorker {
             .name("render-avc-decode".into())
             .spawn(move || {
                 let _permit = permit;
-                work(&config, &commands, &results, &worker_control);
+                work(&config, budget, &commands, &results, &worker_control);
             })
             .map_err(|error| VideoError::Decode(format!("start AVC worker: {error}")))?;
         Ok(Self {
@@ -212,11 +254,12 @@ pub(super) enum WorkerPoll {
 
 fn work(
     config: &AvcDecoderConfig,
+    budget: NativeDecodeBudget,
     commands: &Receiver<Job>,
     results: &SyncSender<Reply>,
     control: &Control,
 ) {
-    let mut decoder = SoftwareDecoder::native_planar();
+    let mut decoder = SoftwareDecoder::native_planar(budget);
     let mut generation = None;
     let mut error: Option<VideoError> = None;
     let parameter_sets: Vec<&[u8]> = config
@@ -248,7 +291,8 @@ fn work(
                     }
                     JobKind::Flush => decoder.flush(),
                 };
-                let pictures = pictures.and_then(check_result_bound);
+                let pictures =
+                    pictures.and_then(|pictures| check_result_bound(pictures, budget.result_bytes));
                 if let Err(failure) = &pictures {
                     error = Some(failure.clone());
                 }
@@ -271,11 +315,14 @@ fn work(
     }
 }
 
-fn check_result_bound(pictures: Vec<DecodedPicture>) -> Result<Vec<DecodedPicture>, VideoError> {
+fn check_result_bound(
+    pictures: Vec<DecodedPicture>,
+    limit: usize,
+) -> Result<Vec<DecodedPicture>, VideoError> {
     if pictures.len() > 1
         || pictures
             .iter()
-            .any(|picture| picture.data.decoded_bytes() > MAX_RESULT_BYTES)
+            .any(|picture| picture.data.decoded_bytes() > limit)
     {
         return Err(VideoError::Decode(
             "native AVC result exceeds one-picture/byte bound".into(),
@@ -307,6 +354,7 @@ impl super::VideoPipeline {
                 "background AVC must start before first sample".into(),
             ));
         }
+        NativeDecodeBudget::from_config(&self.track.avc_config)?;
         self.background_enabled = true;
         Ok(())
     }
@@ -479,6 +527,105 @@ mod tests {
     // Tests contend on the actual process-wide worker budget. Keep these
     // specific worker lifecycle scenarios deterministic even in a parallel suite.
     static TEST_WORKERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn worker_pool_reserves_bytes_and_slots_atomically_with_rollback_and_release() {
+        let pool = WorkerPool::new(4, 100);
+        let first = pool.acquire(60).unwrap();
+        let second = pool.acquire(40).unwrap();
+        assert!(pool.acquire(1).is_err());
+        assert_eq!(pool.slots.load(Ordering::Acquire), 2);
+        assert_eq!(pool.bytes.load(Ordering::Acquire), 100);
+        drop(first);
+        let third = pool.acquire(60).unwrap();
+        assert_eq!(pool.bytes.load(Ordering::Acquire), 100);
+        drop(second);
+        drop(third);
+        assert_eq!(pool.slots.load(Ordering::Acquire), 0);
+        assert_eq!(pool.bytes.load(Ordering::Acquire), 0);
+        let slots = WorkerPool::new(1, 100);
+        let one = slots.acquire(1).unwrap();
+        assert!(slots.acquire(1).is_err());
+        drop(one);
+        assert_eq!(slots.bytes.load(Ordering::Acquire), 0);
+        let overflow = WorkerPool::new(4, usize::MAX);
+        let all = overflow.acquire(usize::MAX).unwrap();
+        assert!(overflow.acquire(1).is_err());
+        assert_eq!(overflow.slots.load(Ordering::Acquire), 1);
+        drop(all);
+    }
+
+    #[test]
+    fn reservation_is_held_until_worker_thread_exit_and_not_overcommitted_under_race() {
+        let pool = WorkerPool::new(4, 100);
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+            let pool_ref = &pool;
+            let thread = scope.spawn(move || {
+                let permit = pool_ref.acquire(60).unwrap();
+                started_tx.send(()).unwrap();
+                finish_rx.recv().unwrap();
+                drop(permit);
+            });
+            started_rx.recv().unwrap();
+            assert_eq!(pool.bytes.load(Ordering::Acquire), 60);
+            assert!(pool.acquire(50).is_err(), "live thread retains reservation");
+            assert_eq!(pool.slots.load(Ordering::Acquire), 1);
+            finish_tx.send(()).unwrap();
+            thread.join().unwrap();
+        });
+        assert_eq!(pool.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(pool.slots.load(Ordering::Acquire), 0);
+        let simultaneous = std::sync::Barrier::new(4);
+        let successes = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let permit = pool.acquire(40);
+                    if permit.is_ok() {
+                        successes.fetch_add(1, Ordering::AcqRel);
+                    }
+                    simultaneous.wait();
+                    // All attempts completed while successful permits remain live.
+                    assert_eq!(successes.load(Ordering::Acquire), 2);
+                    assert!(pool.bytes.load(Ordering::Acquire) <= 100);
+                    drop(permit);
+                });
+            }
+        });
+        assert_eq!(pool.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(pool.slots.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn low_planar_and_uhd_tiers_fit_the_global_budget_without_overcommit() {
+        let init = include_bytes!("../../tests/fixtures/fragmented-avc-uhd-init.mp4");
+        let mut parser = super::super::fragmented::FragmentedAvcParser::new();
+        parser.append(init).unwrap();
+        let high = NativeDecodeBudget::from_config(&parser.track().unwrap().avc_config).unwrap();
+        let empty = AvcDecoderConfig {
+            sequence_parameters: Vec::new(),
+            picture_parameters: Vec::new(),
+            ..parser.track().unwrap().avc_config.clone()
+        };
+        let low = NativeDecodeBudget::from_config(&empty).unwrap();
+        let pool = WorkerPool::new(MAX_WORKERS, MAX_WORKER_BYTES);
+        let mut low_permits = Vec::new();
+        for _ in 0..MAX_WORKERS {
+            low_permits.push(pool.acquire(reservation(low).unwrap()).unwrap());
+        }
+        assert!(pool.acquire(reservation(low).unwrap()).is_err());
+        drop(low_permits);
+        let a = pool.acquire(reservation(high).unwrap()).unwrap();
+        let b = pool.acquire(reservation(high).unwrap()).unwrap();
+        assert!(pool.acquire(reservation(high).unwrap()).is_err());
+        assert!(pool.acquire(reservation(low).unwrap()).is_err());
+        drop(a);
+        drop(b);
+        assert_eq!(pool.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(pool.slots.load(Ordering::Acquire), 0);
+    }
 
     fn initial_end(bytes: &[u8]) -> usize {
         let mut at = 0;

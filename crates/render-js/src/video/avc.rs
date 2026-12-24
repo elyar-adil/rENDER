@@ -38,6 +38,9 @@ pub const NAL_TYPE_SPS: u8 = 7;
 /// NAL unit type: picture parameter set.
 pub const NAL_TYPE_PPS: u8 = 8;
 
+pub(super) const MAX_ACCESS_UNIT_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_NALS_PER_SAMPLE: usize = 512;
+
 /// The four-byte Annex-B start code prefix (`00 00 00 01`).
 pub const ANNEX_B_START_CODE: [u8; 4] = [0x00, 0x00, 0x00, 0x01];
 
@@ -396,38 +399,72 @@ pub fn parse_seq_parameter_set(nal: &[u8]) -> Result<SeqParameterSet, VideoError
 ///
 /// # Errors
 ///
-/// [`VideoError::Bitstream`] when a NAL length prefix overruns the sample.
-pub fn avcc_sample_to_annex_b(
-    sample: &[u8],
+/// [`VideoError::Bitstream`] for malformed prefixes, empty NALs or exceeded
+/// input/output byte and NAL-count bounds; [`VideoError::Decode`] when the
+/// bounded converted buffer cannot be allocated.
+pub fn avcc_sample_to_annex_b<'a>(
+    sample: &'a [u8],
     nal_length_size: usize,
-    parameter_sets: &[&[u8]],
+    parameter_sets: &[&'a [u8]],
 ) -> Result<Vec<u8>, VideoError> {
-    let mut annex_b = Vec::with_capacity(sample.len() + 8 * parameter_sets.len());
+    if !(1..=4).contains(&nal_length_size) || sample.len() > MAX_ACCESS_UNIT_BYTES {
+        return Err(VideoError::Bitstream(
+            "AVCC length size or input byte budget exceeded".into(),
+        ));
+    }
+    // Validate all NAL lengths/count and exact converted size *before* any
+    // large output allocation. A one-byte-prefix stream of empty/tiny NALs
+    // or huge repeated parameter sets cannot inflate the worker's scratch.
+    let mut nals = Vec::new();
+    let mut output_len = 0usize;
+    let mut record = |nal: &'a [u8]| -> Result<(), VideoError> {
+        if nal.is_empty() || nals.len() >= MAX_NALS_PER_SAMPLE {
+            return Err(VideoError::Bitstream(
+                "AVCC NAL count or empty NAL exceeds bound".into(),
+            ));
+        }
+        output_len = output_len
+            .checked_add(ANNEX_B_START_CODE.len())
+            .and_then(|n| n.checked_add(nal.len()))
+            .filter(|n| *n <= MAX_ACCESS_UNIT_BYTES)
+            .ok_or_else(|| {
+                VideoError::Bitstream("AVCC converted access unit exceeds byte budget".into())
+            })?;
+        nals.push(nal);
+        Ok(())
+    };
     for parameter_set in parameter_sets {
-        annex_b.extend_from_slice(&ANNEX_B_START_CODE);
-        annex_b.extend_from_slice(parameter_set);
+        record(parameter_set)?;
     }
     let mut cursor = 0usize;
     while cursor < sample.len() {
-        if cursor + nal_length_size > sample.len() {
-            return Err(VideoError::Bitstream(
-                "AVCC sample ends inside a NAL length prefix".to_owned(),
-            ));
-        }
+        let prefix_end = cursor
+            .checked_add(nal_length_size)
+            .filter(|end| *end <= sample.len())
+            .ok_or_else(|| {
+                VideoError::Bitstream("AVCC sample ends inside a NAL length prefix".into())
+            })?;
         let mut length = 0usize;
-        for byte in &sample[cursor..cursor + nal_length_size] {
+        for byte in &sample[cursor..prefix_end] {
             length = (length << 8) | usize::from(*byte);
         }
-        cursor += nal_length_size;
+        cursor = prefix_end;
         let end = cursor
             .checked_add(length)
             .filter(|end| *end <= sample.len())
             .ok_or_else(|| {
-                VideoError::Bitstream("AVCC sample NAL unit overruns the sample".to_owned())
+                VideoError::Bitstream("AVCC sample NAL unit overruns the sample".into())
             })?;
-        annex_b.extend_from_slice(&ANNEX_B_START_CODE);
-        annex_b.extend_from_slice(&sample[cursor..end]);
+        record(&sample[cursor..end])?;
         cursor = end;
+    }
+    let mut annex_b = Vec::new();
+    annex_b
+        .try_reserve_exact(output_len)
+        .map_err(|_| VideoError::Decode("AVCC bounded access unit allocation failed".into()))?;
+    for nal in nals {
+        annex_b.extend_from_slice(&ANNEX_B_START_CODE);
+        annex_b.extend_from_slice(nal);
     }
     Ok(annex_b)
 }
@@ -740,6 +777,33 @@ mod tests {
         // A length prefix that overruns the sample is rejected.
         assert!(matches!(
             avcc_sample_to_annex_b(&[0, 0, 0, 40, 0x41], 4, &[]),
+            Err(VideoError::Bitstream(_))
+        ));
+    }
+
+    #[test]
+    fn avcc_preflights_length_nal_count_and_expanded_bytes_before_allocation() {
+        assert!(matches!(
+            avcc_sample_to_annex_b(&[1, 0x41], 0, &[]),
+            Err(VideoError::Bitstream(_))
+        ));
+        assert!(matches!(
+            avcc_sample_to_annex_b(&[0], 1, &[]),
+            Err(VideoError::Bitstream(_))
+        ));
+        let many = [1u8, 0x41].repeat(super::MAX_NALS_PER_SAMPLE + 1);
+        assert!(matches!(
+            avcc_sample_to_annex_b(&many, 1, &[]),
+            Err(VideoError::Bitstream(_))
+        ));
+        let bounded = [1u8, 0x41].repeat(super::MAX_NALS_PER_SAMPLE);
+        assert_eq!(
+            avcc_sample_to_annex_b(&bounded, 1, &[]).unwrap().len(),
+            super::MAX_NALS_PER_SAMPLE * 5
+        );
+        let huge = vec![0; super::MAX_ACCESS_UNIT_BYTES];
+        assert!(matches!(
+            avcc_sample_to_annex_b(&[1, 0x41], 1, &[&huge]),
             Err(VideoError::Bitstream(_))
         ));
     }

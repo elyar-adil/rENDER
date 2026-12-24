@@ -23,7 +23,10 @@
 use crate::video::FrameData;
 use crate::video::VideoError;
 use crate::video::VideoSample;
-use crate::video::avc::{AvcDecoderConfig, SeqParameterSet, parse_seq_parameter_set};
+use crate::video::avc::{
+    AvcDecoderConfig, MAX_ACCESS_UNIT_BYTES, MAX_NALS_PER_SAMPLE, SeqParameterSet,
+    parse_seq_parameter_set,
+};
 use ps_rust_h264::decoder::{Decoder, Frame};
 use ps_rust_h264::nal::{NalUnitType, parse_annex_b};
 use std::time::{Duration, Instant};
@@ -100,14 +103,130 @@ impl VideoDecoder for PlaceholderDecoder {
     }
 }
 
-/// Limits keep decoder allocation bounded before untrusted SPS and slice data
-/// are passed to the third-party pure-Rust backend. This first software path
-/// intentionally targets progressive 1080p or smaller, not every AVC profile.
-const MAX_CODED_PIXELS: u32 = 1920 * 1088;
-const MAX_ACCESS_UNIT_BYTES: usize = 8 * 1024 * 1024;
-const MAX_NALS_PER_SAMPLE: usize = 512;
+/// Checked coded limits before any backend allocation. Only the native
+/// background worker may opt into UHD after reserving its process-wide tier.
+/// Synchronous/headless decoding preserves the original 1080 limits.
+const LOW_CODED_PIXELS: u32 = 1920 * 1088;
+const UHD_CODED_PIXELS: u32 = 4096 * 2160;
 const MAX_REFERENCE_FRAMES: u32 = 8;
-const MAX_DECODER_PICTURE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DecodeLimits {
+    max_pixels: u32,
+    max_edge: u32,
+    picture_bytes: usize,
+}
+const LOW_LIMITS: DecodeLimits = DecodeLimits {
+    max_pixels: LOW_CODED_PIXELS,
+    max_edge: 2048,
+    picture_bytes: 64 * 1024 * 1024,
+};
+const UHD_LIMITS: DecodeLimits = DecodeLimits {
+    max_pixels: UHD_CODED_PIXELS,
+    max_edge: 4096,
+    picture_bytes: 128 * 1024 * 1024,
+};
+
+impl DecodeLimits {
+    fn coded_pixels(self, width: u32, height: u32) -> Option<u32> {
+        if width == 0 || height == 0 || width > self.max_edge || height > self.max_edge {
+            return None;
+        }
+        width
+            .checked_mul(height)
+            .filter(|pixels| *pixels <= self.max_pixels)
+    }
+}
+
+/// Per-native-worker immutable reservation contract, derived from all avcC
+/// SPS records before spawning. Unknown in-band configuration starts low and
+/// cannot grow beyond its reserved tier later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct NativeDecodeBudget {
+    limits: DecodeLimits,
+    planar_output: bool,
+    pub(super) picture_bytes: usize,
+    pub(super) result_bytes: usize,
+}
+
+impl NativeDecodeBudget {
+    pub(super) fn from_config(config: &AvcDecoderConfig) -> Result<Self, VideoError> {
+        // Diagnostic packed mode is reserved only for the existing low tier;
+        // never accidentally allocate a 4K full RGBA control frame.
+        Self::for_output(
+            config,
+            std::env::var_os("RENDER_VIDEO_PACKED_SOURCE").is_none(),
+        )
+    }
+
+    fn for_output(config: &AvcDecoderConfig, planar_output: bool) -> Result<Self, VideoError> {
+        if config
+            .sequence_parameters
+            .len()
+            .checked_add(config.picture_parameters.len())
+            .is_none_or(|count| count > MAX_NALS_PER_SAMPLE)
+            || config
+                .sequence_parameters
+                .iter()
+                .chain(&config.picture_parameters)
+                .any(Vec::is_empty)
+        {
+            return Err(VideoError::Bitstream(
+                "AVC native parameter set count or empty NAL exceeds bound".into(),
+            ));
+        }
+        let parameter_bytes = config
+            .sequence_parameters
+            .iter()
+            .chain(&config.picture_parameters)
+            .try_fold(0usize, |total, nal| {
+                total.checked_add(nal.len())?.checked_add(4)
+            });
+        if parameter_bytes.is_none_or(|bytes| bytes > 1024 * 1024) {
+            return Err(VideoError::Bitstream(
+                "AVC parameter sets exceed native configuration budget".into(),
+            ));
+        }
+        let mut limits = LOW_LIMITS;
+        for parameters in &config.sequence_parameters {
+            if parameters.len() > 65536 {
+                return Err(VideoError::Bitstream("AVC SPS exceeds size budget".into()));
+            }
+            let info = parse_seq_parameter_set(parameters)?;
+            let tier = if LOW_LIMITS
+                .coded_pixels(info.coded_width, info.coded_height)
+                .is_none()
+            {
+                UHD_LIMITS
+            } else {
+                LOW_LIMITS
+            };
+            SoftwareDecoder::check_sps(info, tier)?;
+            if tier == UHD_LIMITS {
+                limits = UHD_LIMITS;
+            }
+        }
+        if limits == UHD_LIMITS && !planar_output {
+            return Err(VideoError::UnsupportedCodec(
+                "UHD native video requires planar output".into(),
+            ));
+        }
+        let pixels = usize::try_from(limits.max_pixels)
+            .map_err(|_| VideoError::Decode("AVC result pixel budget overflow".into()))?;
+        let result_bytes = if planar_output {
+            pixels.checked_add(pixels / 2)
+        } else {
+            pixels.checked_mul(4)
+        }
+        .ok_or_else(|| VideoError::Decode("AVC result byte budget overflow".into()))?;
+        Ok(Self {
+            limits,
+            planar_output,
+            picture_bytes: limits.picture_bytes,
+            result_bytes,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ColorSpec {
@@ -181,12 +300,12 @@ impl PlanarVideoFrame {
         let height = frame.height as usize;
         let count = width
             .checked_mul(height)
-            .filter(|pixels| *pixels <= MAX_CODED_PIXELS as usize)
+            .filter(|pixels| *pixels <= UHD_CODED_PIXELS as usize)
             .ok_or_else(|| VideoError::Decode("AVC frame exceeds pixel budget".to_owned()))?;
         if width == 0
             || height == 0
-            || width > 2048
-            || height > 2048
+            || width > UHD_LIMITS.max_edge as usize
+            || height > UHD_LIMITS.max_edge as usize
             || !width.is_multiple_of(2)
             || !height.is_multiple_of(2)
             || frame.y.len() != count
@@ -357,19 +476,12 @@ pub struct SoftwareDecoder {
     building_sample: Option<VideoSample>,
     profile: Option<VideoDecodeProfile>,
     planar_output: bool,
+    limits: DecodeLimits,
 }
 
 impl Default for SoftwareDecoder {
     fn default() -> Self {
-        Self {
-            decoder: Decoder::with_picture_memory_limit(MAX_DECODER_PICTURE_BYTES),
-            parameters: None,
-            building_sample: None,
-            profile: std::env::var_os("RENDER_VIDEO_PROFILE")
-                .is_some()
-                .then(VideoDecodeProfile::default),
-            planar_output: false,
-        }
+        Self::with_limits(LOW_LIMITS, false)
     }
 }
 
@@ -379,15 +491,24 @@ impl SoftwareDecoder {
         Self::default()
     }
 
-    pub(super) fn native_planar() -> Self {
+    fn with_limits(limits: DecodeLimits, planar_output: bool) -> Self {
         Self {
-            // Same-binary diagnostic control for native packed-vs-planar A/B.
-            planar_output: std::env::var_os("RENDER_VIDEO_PACKED_SOURCE").is_none(),
-            ..Self::default()
+            decoder: Decoder::with_picture_memory_limit(limits.picture_bytes),
+            parameters: None,
+            building_sample: None,
+            profile: std::env::var_os("RENDER_VIDEO_PROFILE")
+                .is_some()
+                .then(VideoDecodeProfile::default),
+            planar_output,
+            limits,
         }
     }
 
-    fn check_sps(info: SeqParameterSet) -> Result<(), VideoError> {
+    pub(super) fn native_planar(budget: NativeDecodeBudget) -> Self {
+        Self::with_limits(budget.limits, budget.planar_output)
+    }
+
+    fn check_sps(info: SeqParameterSet, limits: DecodeLimits) -> Result<(), VideoError> {
         if !info.frame_mbs_only
             || info.chroma_format_idc != 1
             || info.bit_depth_luma != 8
@@ -398,17 +519,32 @@ impl SoftwareDecoder {
             || !info.height.is_multiple_of(2)
             || info.width > info.coded_width
             || info.height > info.coded_height
-            || info.coded_width > 2048
-            || info.coded_height > 2048
-            || info
-                .coded_width
-                .checked_mul(info.coded_height)
-                .is_none_or(|pixels| pixels > MAX_CODED_PIXELS)
+            || !info.coded_width.is_multiple_of(16)
+            || !info.coded_height.is_multiple_of(16)
+            || limits
+                .coded_pixels(info.coded_width, info.coded_height)
+                .is_none()
             || info.reference_frames > MAX_REFERENCE_FRAMES
             || !matches!(info.matrix, 1 | 2 | 5 | 6)
         {
             return Err(VideoError::UnsupportedCodec(
-                "AVC is outside bounded progressive 8-bit 4:2:0 software support".to_owned(),
+                "AVC is outside reserved bounded progressive 8-bit 4:2:0 software support"
+                    .to_owned(),
+            ));
+        }
+        // Minimum DPB+working/output plane reservation, checked before the
+        // decoder receives untrusted slices. Its own true peak accounting also
+        // includes macroblock state, reference metadata, crop and final copies.
+        // That dynamic limit remains authoritative; this only rejects an
+        // already-impossible reference-plane configuration up front.
+        let minimum_peak = limits
+            .coded_pixels(info.coded_width, info.coded_height)
+            .and_then(|pixels| usize::try_from(pixels).ok())
+            .and_then(|pixels| pixels.checked_add(pixels / 2))
+            .and_then(|bytes| bytes.checked_mul(info.reference_frames as usize + 2));
+        if minimum_peak.is_none_or(|bytes| bytes > limits.picture_bytes) {
+            return Err(VideoError::UnsupportedCodec(
+                "AVC reference planes exceed reserved decoder picture budget".into(),
             ));
         }
         Ok(())
@@ -470,7 +606,7 @@ impl SoftwareDecoder {
                     zeros = if byte == 0 { zeros + 1 } else { 0 };
                 }
                 let info = parse_seq_parameter_set(&sps)?;
-                Self::check_sps(info)?;
+                Self::check_sps(info, self.limits)?;
                 if self.parameters.is_some_and(|previous| {
                     (
                         previous.coded_width,
@@ -524,7 +660,13 @@ impl SoftwareDecoder {
                     VideoError::Decode("AVC picture has no validated SPS".to_owned())
                 })?;
                 let started = self.profile.as_ref().map(|_| Instant::now());
-                let picture = Self::picture(frame, timing, Self::color(info), self.planar_output)?;
+                let picture = Self::picture(
+                    frame,
+                    timing,
+                    Self::color(info),
+                    self.planar_output,
+                    self.limits,
+                )?;
                 if let (Some(profile), Some(started)) = (&mut self.profile, started) {
                     profile.conversion += started.elapsed();
                     profile.pictures += 1;
@@ -557,9 +699,15 @@ impl SoftwareDecoder {
         sample: VideoSample,
         color: ColorSpec,
         planar_output: bool,
+        limits: DecodeLimits,
     ) -> Result<DecodedPicture, VideoError> {
         let width = frame.width as usize;
         let count = PlanarVideoFrame::validate(&frame)?;
+        if limits.coded_pixels(frame.width, frame.height).is_none() {
+            return Err(VideoError::Decode(
+                "AVC output picture exceeds reserved tier".into(),
+            ));
+        }
         let data = if planar_output {
             FrameData::Planar420(std::sync::Arc::new(PlanarVideoFrame::from_validated(
                 frame, color,
@@ -631,11 +779,7 @@ impl SoftwareDecoder {
 
 impl VideoDecoder for SoftwareDecoder {
     fn configure(&mut self, config: &AvcDecoderConfig) -> Result<(), VideoError> {
-        let planar_output = self.planar_output;
-        *self = Self {
-            planar_output,
-            ..Self::new()
-        };
+        *self = Self::with_limits(self.limits, self.planar_output);
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // The access unit converter prepends the avcC parameter sets. Validate
             // configuration up-front as well, before reporting a loaded track.
@@ -646,7 +790,7 @@ impl VideoDecoder for SoftwareDecoder {
                     ));
                 }
                 let info = parse_seq_parameter_set(parameters)?;
-                Self::check_sps(info)?;
+                Self::check_sps(info, self.limits)?;
             }
             Ok(())
         }))
@@ -687,8 +831,13 @@ impl VideoDecoder for SoftwareDecoder {
             match (frame, self.building_sample.take()) {
                 (Some(frame), Some(sample)) => {
                     let started = self.profile.as_ref().map(|_| Instant::now());
-                    let picture =
-                        Self::picture(frame, sample, Self::color(info), self.planar_output)?;
+                    let picture = Self::picture(
+                        frame,
+                        sample,
+                        Self::color(info),
+                        self.planar_output,
+                        self.limits,
+                    )?;
                     if let (Some(profile), Some(started)) = (&mut self.profile, started) {
                         profile.conversion += started.elapsed();
                         profile.pictures += 1;
@@ -778,6 +927,72 @@ mod conversion_tests {
     }
 
     #[test]
+    fn native_uhd_sps_reserves_checked_tier_without_weakening_sync_or_unknown_config() {
+        // avcC extracted from independently generated silent UHD30 AVC fixture.
+        let config = crate::video::avc::parse_avc_decoder_config(&[
+            0x01, 0x64, 0x00, 0x33, 0xff, 0xe1, 0x00, 0x1e, 0x67, 0x64, 0x00, 0x33, 0xac, 0xd9,
+            0x40, 0x3c, 0x00, 0x43, 0xec, 0x05, 0xa8, 0x10, 0x10, 0x0a, 0x00, 0x00, 0x03, 0x00,
+            0x02, 0x00, 0x00, 0x03, 0x00, 0x78, 0x1e, 0x30, 0x63, 0x2c, 0x01, 0x00, 0x06, 0x68,
+            0xea, 0xe1, 0x12, 0xc8, 0xb0, 0xfd, 0xf8, 0xf8, 0x00,
+        ])
+        .unwrap();
+        let info = parse_seq_parameter_set(&config.sequence_parameters[0]).unwrap();
+        assert_eq!((info.width, info.height), (3840, 2160));
+        let budget = NativeDecodeBudget::for_output(&config, true).unwrap();
+        assert_eq!(budget.limits, UHD_LIMITS);
+        assert_eq!(budget.picture_bytes, 128 * 1024 * 1024);
+        assert_eq!(budget.result_bytes, 4096 * 2160 * 3 / 2);
+        assert!(NativeDecodeBudget::for_output(&config, false).is_err());
+        assert!(
+            SoftwareDecoder::new().configure(&config).is_err(),
+            "synchronous typed/headless path remains low tier"
+        );
+        let mut native = SoftwareDecoder::native_planar(budget);
+        native.configure(&config).unwrap();
+        assert_eq!(native.limits, UHD_LIMITS);
+        let empty = AvcDecoderConfig {
+            sequence_parameters: Vec::new(),
+            picture_parameters: Vec::new(),
+            ..config.clone()
+        };
+        let low = NativeDecodeBudget::for_output(&empty, true).unwrap();
+        assert_eq!(low.limits, LOW_LIMITS);
+        assert!(
+            SoftwareDecoder::check_sps(info, low.limits).is_err(),
+            "unknown first in-band SPS cannot grow reserved tier"
+        );
+        let bad = [
+            SeqParameterSet {
+                coded_width: 4096,
+                coded_height: 4096,
+                ..info
+            },
+            SeqParameterSet {
+                coded_width: u32::MAX,
+                coded_height: 2160,
+                ..info
+            },
+            SeqParameterSet { width: 0, ..info },
+            SeqParameterSet {
+                reference_frames: 9,
+                ..info
+            },
+            SeqParameterSet {
+                bit_depth_luma: 10,
+                ..info
+            },
+        ];
+        for info in bad {
+            assert!(SoftwareDecoder::check_sps(info, UHD_LIMITS).is_err());
+        }
+        let huge = AvcDecoderConfig {
+            picture_parameters: vec![vec![0; 1024 * 1024]],
+            ..config
+        };
+        assert!(NativeDecodeBudget::for_output(&huge, true).is_err());
+    }
+
+    #[test]
     fn native_planar_sampling_is_byte_exact_for_every_supported_color_matrix() {
         for full_range in [false, true] {
             for matrix in [1, 2, 5, 6] {
@@ -833,9 +1048,27 @@ mod conversion_tests {
             full_range: false,
             matrix: 1,
         };
+        let reference = scalar_reference(&frame, color);
         assert_eq!(
             SoftwareDecoder::rgba_from_planes(&frame, 3840, frame.y.len(), color),
-            scalar_reference(&frame, color),
+            reference
         );
+        let planar = PlanarVideoFrame::from_planes(
+            frame.width,
+            frame.height,
+            frame.y,
+            frame.u,
+            frame.v,
+            false,
+            1,
+        )
+        .unwrap();
+        assert_eq!(planar.dimensions(), (3840, 2160));
+        assert_eq!(planar.to_rgba(), reference);
+        assert_eq!(
+            planar.rgba_at(3839, 2159).unwrap(),
+            reference[reference.len() - 4..]
+        );
+        assert_eq!(planar.rgba_at(3840, 2159), None);
     }
 }

@@ -3557,6 +3557,52 @@ mod tests {
     }
 
     #[test]
+    fn native_mse_level_52_admission_matches_actual_bounded_uhd_initialization() {
+        const INIT: &[u8] =
+            include_bytes!("../../render-js/tests/fixtures/fragmented-avc-uhd60-init.mp4");
+        for native in [false, true] {
+            let mut page =
+                Page::new("<!doctype html><html><body><video id='v'></video></body></html>");
+            page.runtime_mut().set_native_background_mse(native);
+            page.queue_script(format!("var bytes = new Uint8Array({INIT:?});"))
+                .unwrap();
+            page.queue_script(r#"
+                var v=document.getElementById('v'), m=new MediaSource(), b;
+                var mime='video/mp4; codecs="avc1.640034"';
+                var higher='video/mp4; codecs="avc1.640035"';
+                var trace=[];
+                function log(s){trace.push(s);document.title=trace.join('|')}
+                log('mime:'+MediaSource.isTypeSupported(mime)+':'+MediaSource.isTypeSupported(higher));
+                m.addEventListener('sourceopen',function(){
+                    try{m.addSourceBuffer(higher);log('higherAccepted')}catch(e){log('higher:'+e.name)}
+                    try{
+                        b=m.addSourceBuffer(mime); log('accepted');
+                        b.addEventListener('updateend',function(){log('init:'+v.videoWidth+'x'+v.videoHeight)});
+                        b.appendBuffer(bytes);
+                    }catch(e){log('rejected:'+e.name)}
+                });
+                v.src=URL.createObjectURL(m);
+            "#).unwrap();
+            let outcome = page.pump_until_idle_without_render(Duration::ZERO).unwrap();
+            for (_, result) in outcome.task_results {
+                assert!(result.is_ok(), "{result:?}");
+            }
+            let trace = page.document_title().unwrap_or_default();
+            if native {
+                assert_eq!(
+                    trace,
+                    "mime:true:false|higher:NotSupportedError|accepted|init:3840x2160"
+                );
+            } else {
+                assert_eq!(
+                    trace,
+                    "mime:false:false|higher:NotSupportedError|rejected:NotSupportedError"
+                );
+            }
+        }
+    }
+
+    #[test]
     #[allow(
         clippy::too_many_lines,
         reason = "One deterministic end-to-end media clock and event regression"

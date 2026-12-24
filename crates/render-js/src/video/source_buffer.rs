@@ -34,6 +34,7 @@ pub struct AvcSourceBuffer {
     retained_bytes: usize,
     failed: bool,
     ended: bool,
+    native_background: bool,
 }
 
 impl Default for AvcSourceBuffer {
@@ -45,6 +46,7 @@ impl Default for AvcSourceBuffer {
             retained_bytes: 0,
             failed: false,
             ended: false,
+            native_background: false,
         }
     }
 }
@@ -53,6 +55,13 @@ impl AvcSourceBuffer {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn with_native_background(native_background: bool) -> Self {
+        Self {
+            native_background,
+            ..Self::default()
+        }
     }
 
     /// True until the queued append algorithm completes, even if no
@@ -137,7 +146,7 @@ impl AvcSourceBuffer {
                 VideoError::Container("missing initialized AVC stream".to_owned())
             })?;
             self.pipeline = Some(Rc::new(RefCell::new(
-                VideoPipeline::from_fragmented_parser(parser)?,
+                VideoPipeline::from_fragmented_parser_mode(parser, self.native_background)?,
             )));
         }
         Ok(AppendOutcome {
@@ -195,6 +204,38 @@ mod tests {
     use super::*;
 
     const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/fragmented-avc-silent.mp4");
+
+    #[test]
+    fn native_uhd_initialization_keeps_sync_bounded_and_worker_lazy() {
+        for init in [
+            include_bytes!("../../tests/fixtures/fragmented-avc-uhd-init.mp4").as_slice(),
+            include_bytes!("../../tests/fixtures/fragmented-avc-uhd60-init.mp4").as_slice(),
+        ] {
+            let mut sync = AvcSourceBuffer::new();
+            sync.queue_append(init.to_vec()).unwrap();
+            assert!(matches!(
+                sync.complete_append(),
+                Err(SourceBufferError::Decode(VideoError::UnsupportedCodec(_)))
+            ));
+            let mut native = AvcSourceBuffer::with_native_background(true);
+            native.queue_append(init.to_vec()).unwrap();
+            let result = native.complete_append().unwrap();
+            assert!(result.initialized_now);
+            assert_eq!(result.committed_samples, 0);
+            let pipeline = native.pipeline().unwrap();
+            let pipeline = pipeline.borrow();
+            assert_eq!(
+                (pipeline.track().info.width, pipeline.track().info.height),
+                (3840, 2160)
+            );
+            assert!(pipeline.background_enabled);
+            assert!(
+                pipeline.background.is_none(),
+                "init metadata must not allocate a worker before media"
+            );
+            assert!(native.buffered_range().is_none());
+        }
+    }
 
     #[test]
     fn append_controller_keeps_synchronous_queue_and_committed_ranges_separate() {

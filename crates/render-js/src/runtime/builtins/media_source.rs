@@ -25,7 +25,7 @@ pub(crate) enum MseOp {
     VideoBuffered,
 }
 
-fn supported_type(mime: &str) -> bool {
+fn supported_type(mime: &str, native_background: bool) -> bool {
     let mut parts = mime.split(';');
     if !parts
         .next()
@@ -68,7 +68,10 @@ fn supported_type(mime: &str) -> bool {
     // The actual backend validates SPS size, chroma, bit depth and reference
     // count after initialization. Do not advertise unsupported codecs or
     // profiles, multiplexed audio, encrypted or adaptive streams.
-    matches!(profile, 0x42 | 0x4d | 0x64) && (10..=51).contains(&level)
+    // Native bounded UHD decoding can accept level 5.2 (4K60 streams);
+    // synchronous/headless admission retains its existing level 5.1 cap.
+    let max_level = if native_background { 52 } else { 51 };
+    matches!(profile, 0x42 | 0x4d | 0x64) && (10..=max_level).contains(&level)
 }
 
 impl JsRuntime {
@@ -280,7 +283,7 @@ impl JsRuntime {
         if mime.trim().is_empty() {
             return Err(JsError::type_error("empty SourceBuffer type"));
         }
-        if !supported_type(&mime) {
+        if !supported_type(&mime, self.native_background_mse) {
             return Err(self.dom_exception(
                 DomExceptionName::NotSupported,
                 "only a single AVC MP4 video track is supported",
@@ -296,7 +299,7 @@ impl JsRuntime {
             .ok_or_else(|| JsError::resource("missing source buffer identity"))? =
             ObjectHost::SourceBuffer;
         self.media_source_registry
-            .add_buffer(receiver, buffer)
+            .add_buffer_with_native(receiver, buffer, self.native_background_mse)
             .map_err(|e| self.mse_registry_error(e))?;
         self.sync_mse_lists(receiver);
         Ok(JsValue::Object(buffer))
@@ -486,11 +489,9 @@ impl JsRuntime {
         args: &[JsValue],
     ) -> Result<JsValue, JsError> {
         match operation {
-            MseOp::IsTypeSupported => {
-                Ok(JsValue::Boolean(args.first().is_some_and(|v| {
-                    supported_type(&v.to_js_string().to_lossy())
-                })))
-            }
+            MseOp::IsTypeSupported => Ok(JsValue::Boolean(args.first().is_some_and(|v| {
+                supported_type(&v.to_js_string().to_lossy(), self.native_background_mse)
+            }))),
             MseOp::ReadyState => {
                 let state = self
                     .media_source_registry

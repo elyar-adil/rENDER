@@ -366,6 +366,13 @@ impl VideoPipeline {
     /// This is the ownership hand-off needed by an asynchronous source
     /// buffer whose initialization arrives across several append operations.
     pub(crate) fn from_fragmented_parser(parser: FragmentedAvcParser) -> Result<Self, VideoError> {
+        Self::from_fragmented_parser_mode(parser, false)
+    }
+
+    pub(super) fn from_fragmented_parser_mode(
+        parser: FragmentedAvcParser,
+        native_background: bool,
+    ) -> Result<Self, VideoError> {
         if parser.is_failed() || parser.is_ended() {
             return Err(VideoError::Container(
                 "cannot create a decoder from failed or ended fragmented input".to_owned(),
@@ -383,8 +390,15 @@ impl VideoPipeline {
             Some(parser),
             Box::new(SoftwareDecoder::new()),
         );
-        pipeline.decoder.configure(&pipeline.track.avc_config)?;
-        pipeline.decoder_ready = true;
+        if native_background {
+            // Validate the native SPS tier before metadata is reported. The
+            // actual decoder and process-wide slot/byte reservation are lazy,
+            // acquired by the background worker only when input is decoded.
+            pipeline.enable_background_decode()?;
+        } else {
+            pipeline.decoder.configure(&pipeline.track.avc_config)?;
+            pipeline.decoder_ready = true;
+        }
         Ok(pipeline)
     }
 

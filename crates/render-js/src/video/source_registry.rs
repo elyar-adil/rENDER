@@ -231,6 +231,15 @@ impl MediaSourceRegistry {
         source: ObjectId,
         buffer: ObjectId,
     ) -> Result<(), SourceRegistryError> {
+        self.add_buffer_with_native(source, buffer, false)
+    }
+
+    pub(crate) fn add_buffer_with_native(
+        &mut self,
+        source: ObjectId,
+        buffer: ObjectId,
+        native_background: bool,
+    ) -> Result<(), SourceRegistryError> {
         let entry = self
             .sources
             .get_mut(&source)
@@ -241,7 +250,10 @@ impl MediaSourceRegistry {
         if entry.buffer.is_some() || self.buffers.contains_key(&buffer) {
             return Err(SourceRegistryError::QuotaExceeded);
         }
-        entry.buffer = Some((buffer, AvcSourceBuffer::new()));
+        entry.buffer = Some((
+            buffer,
+            AvcSourceBuffer::with_native_background(native_background),
+        ));
         self.buffers.insert(buffer, source);
         Ok(())
     }
