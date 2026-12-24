@@ -158,6 +158,37 @@ changes and any pair-set change. The default runner without a baseline still fai
 on pixel mismatches. `RENDER_WPT_REQUIRE_PASS=1` requires every selected pair to pass;
 it cannot be combined with a baseline. Omitting even one baseline pair fails the gate.
 
+## Grid alignment extension (2026-12-24)
+
+The selected visual gate now also measures all 165 official local `rel=match`
+pairs in `css/css-grid/alignment` (489 HTML-like candidates). The same
+production-font profile and official pin apply. Before/after comparisons on
+master `aff87558` and its fixed-track block-axis content-distribution correction:
+
+| Selected area | Pairs | Before pass / fail / unsupported | After pass / fail / unsupported |
+| --- | ---: | --- | --- |
+| Flexbox alignment | 3 | 0 / 0 / 3 | 0 / 0 / 3 |
+| Flexbox flex-lines | 4 | 0 / 3 / 1 | 0 / 3 / 1 |
+| Flexbox abspos | 32 | 5 / 6 / 21 | 5 / 6 / 21 |
+| Grid alignment | 165 | 16 / 52 / 97 | 18 / 50 / 97 |
+| Grid items | 169 | 3 / 18 / 148 | 3 / 18 / 148 |
+| Grid abspos | 149 | 11 / 83 / 55 | 11 / 83 / 55 |
+
+All 522 pairs and the previous 530 Display/Box/Position pairs have identical
+before/after coverage, no lost pass, and no skip, crash or infrastructure failure.
+Only Grid alignment is newly gated; the other five subareas are measured local
+baselines. Fixed-track `align-content` now distributes definite block free space,
+including original gaps, spanning items and single-track fallbacks. Intrinsic
+track stretch, overflow alignment, vertical writing and other Grid gaps remain
+open. The two official `grid-align-content-{end,space-between}-001.html` cases
+now pass in strict mode and the product headless CLI shows zero pixel differences
+against their references (before: 5,000 and 2,550 differing pixels, respectively).
+
+The new complete baseline is `crates/render-browser/tests/wpt-css-grid-alignment-baseline.tsv`.
+Reproduce using the same command above with area `css/css-grid/alignment` and
+that baseline. Neither the selected Grid gate nor the combined 378 selected
+pairs represent full Flexbox/Grid or WPT conformance.
+
 ## Scope
 
 This adapter covers official static reftests. It does not claim full WPT

@@ -18,6 +18,7 @@ use crate::solver::resolve::length_depends_on_percentage;
 use crate::tree::FormattingNodeId;
 use crate::tree::FormattingNodeKind;
 use render_css::computed::ComputedStyle;
+use render_css::properties::AlignContent;
 use render_css::properties::GridAutoFlow;
 use render_css::properties::GridAutoRepeat;
 use render_css::properties::GridLine;
@@ -281,7 +282,7 @@ impl<'a> Solver<'a> {
         };
         let free_inline = (containing.size.width - column_axis.extent()).max(0.0);
         let (justify_offset, extra_column_gap) =
-            grid_justify_offsets(justify, free_inline, columns.len());
+            grid_content_offsets(justify, free_inline, columns.len());
         let column_width = |column: usize, span: usize| -> f32 {
             (column..column.saturating_add(span))
                 .map(|column| column_axis.size(column))
@@ -383,12 +384,34 @@ impl<'a> Solver<'a> {
         }
 
         let row_axis = size_axis(&rows, specified_height, row_gap, &row_contributions);
+        // CSS Grid §12.2: align-content distributes the block-axis free space
+        // after track sizing, just as justify-content does on the inline axis.
+        // An auto-height grid has no definite remaining space to distribute.
+        // Normal/stretch's auto-track growth is a distinct sizing operation;
+        // do not stretch fixed, min-content or fractional tracks here.
+        let align = match container_style.and_then(|style| style.typed("align-content")) {
+            Some(TypedPropertyValue::AlignContent(value)) => match value {
+                AlignContent::End | AlignContent::FlexEnd => JustifyContent::End,
+                AlignContent::Center => JustifyContent::Center,
+                AlignContent::SpaceBetween => JustifyContent::SpaceBetween,
+                AlignContent::SpaceAround => JustifyContent::SpaceAround,
+                AlignContent::SpaceEvenly => JustifyContent::SpaceEvenly,
+                AlignContent::Normal
+                | AlignContent::Stretch
+                | AlignContent::Start
+                | AlignContent::FlexStart => JustifyContent::Start,
+            },
+            _ => JustifyContent::Start,
+        };
+        let free_block =
+            specified_height.map_or(0.0, |height| (height - row_axis.extent()).max(0.0));
+        let (align_offset, extra_row_gap) = grid_content_offsets(align, free_block, rows.len());
         let mut fragments = Vec::with_capacity(items.len());
         for item in items {
             let row_height = (item.row..item.row.saturating_add(item.row_span))
                 .map(|row| row_axis.size(row))
                 .sum::<f32>()
-                + row_gap * count_as_f32(item.row_span.saturating_sub(1));
+                + (row_gap + extra_row_gap) * count_as_f32(item.row_span.saturating_sub(1));
             if item.stretch_height {
                 self.resize_fragment_outer_height(item.fragment, row_height);
             }
@@ -403,7 +426,11 @@ impl<'a> Solver<'a> {
             self.translate_fragment_subtree(
                 item.fragment,
                 column_origin(item.column, item.column_span) - outer.origin.x,
-                containing.origin.y + row_axis.offset(item.row) - outer.origin.y,
+                containing.origin.y
+                    + align_offset
+                    + row_axis.offset(item.row)
+                    + extra_row_gap * count_as_f32(item.row)
+                    - outer.origin.y,
             );
             fragments.push(item.fragment);
         }
@@ -799,10 +826,10 @@ fn occupy_grid_area(
     }
 }
 
-/// CSS Grid §12.2 / CSS Box Alignment §5: distribute the inline free space
-/// around the grid tracks. Returns the offset from the inline-start edge and
+/// CSS Grid §12.2 / CSS Box Alignment §5: distribute definite free space
+/// around the grid tracks. Returns the offset from the axis-start edge and
 /// any extra gap between tracks.
-fn grid_justify_offsets(justify: JustifyContent, free: f32, count: usize) -> (f32, f32) {
+fn grid_content_offsets(justify: JustifyContent, free: f32, count: usize) -> (f32, f32) {
     let slots = count_as_f32(count.saturating_sub(1));
     match justify {
         JustifyContent::End | JustifyContent::FlexEnd => (free, 0.0),

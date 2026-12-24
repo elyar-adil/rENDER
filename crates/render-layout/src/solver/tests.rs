@@ -1038,6 +1038,78 @@ fn explicit_grid_tracks_auto_place_items_with_gaps_and_box_model() {
 }
 
 #[test]
+fn grid_align_content_distributes_free_block_space_and_spanning_gaps() {
+    // Two fixed rows plus a 10px gap leave 50px of definite free space.
+    // A spanning item must cover the distributed extra gap, not just the
+    // authored row-gap. Subsequent normal-flow content stays below the grid.
+    for (align, first, second) in [
+        ("start", 0.0, 30.0),
+        ("end", 50.0, 80.0),
+        ("center", 25.0, 55.0),
+        ("space-between", 0.0, 80.0),
+        ("space-around", 12.5, 67.5),
+        ("space-evenly", 50.0 / 3.0, 30.0 + 100.0 / 3.0),
+        ("stretch", 0.0, 30.0),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div><div id='span'></div></div><div id='next'></div></body>",
+            &format!(
+                "html,body,div {{ display:block; margin:0; padding:0 }} #grid {{ display:grid; width:50px; height:100px; grid-template-columns:25px 25px; grid-template-rows:20px 20px; row-gap:10px; align-content:{align} }} #a {{ grid-row:1; grid-column:1 }} #b {{ grid-row:2; grid-column:1 }} #span {{ grid-row:1/3; grid-column:2 }} #next {{ height:5px }}"
+            ),
+            100.0,
+        );
+        let rect = |selector| {
+            layout
+                .fragments
+                .iter()
+                .find(|fragment| fragment.source == Some(find(&output.dom, selector)))
+                .unwrap()
+                .rect
+        };
+        let near = |actual: f32, expected: f32| {
+            assert!(
+                (actual - expected).abs() < 0.001,
+                "{align}: {actual} != {expected}"
+            );
+        };
+        near(rect("#a").origin.y, first);
+        near(rect("#b").origin.y, second);
+        near(rect("#span").origin.y, first);
+        near(rect("#span").size.height, second - first + 20.0);
+        near(rect("#a").size.height, 20.0);
+        near(rect("#next").origin.y, 100.0);
+    }
+}
+
+#[test]
+fn grid_align_content_single_track_and_indefinite_height_use_correct_fallbacks() {
+    for (height, align, y, next_y) in [
+        ("100px", "space-between", 0.0, 100.0),
+        ("100px", "space-around", 40.0, 100.0),
+        ("100px", "space-evenly", 40.0, 100.0),
+        ("auto", "end", 0.0, 20.0),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='grid'><div id='a'></div></div><div id='next'></div></body>",
+            &format!(
+                "html,body,div {{ display:block; margin:0 }} #grid {{ display:grid; width:40px; height:{height}; grid-template-columns:40px; grid-template-rows:20px; align-content:{align} }} #next {{ height:5px }}"
+            ),
+            100.0,
+        );
+        let rect = |selector| {
+            layout
+                .fragments
+                .iter()
+                .find(|fragment| fragment.source == Some(find(&output.dom, selector)))
+                .unwrap()
+                .rect
+        };
+        assert_eq!(rect("#a").origin.y, y, "{height} {align}");
+        assert_eq!(rect("#next").origin.y, next_y, "{height} {align}");
+    }
+}
+
+#[test]
 fn a_fixed_width_box_keeps_its_specified_margins_when_it_fits() {
     // §10.3.7 only solves the margin equation by adjusting a margin when the
     // values are over-constrained. A box narrower than its containing block

@@ -51,8 +51,11 @@ it against the crate's own previous count rather than taking the report at face 
   workarounds. The first mandatory selected visual gate is 213 CSS Display pairs:
   22 pass, 4 fail, 187 unsupported, 0 crash or infrastructure failures, at the
   pinned official revision. Three transparent generated-content pairs now pass.
-  CSS Box (67 pairs) and CSS Position (250 pairs) have measured local baselines;
-  expand the gated areas with comparable evidence and no lost coverage.
+  The second mandatory selected area is 165 CSS Grid alignment pairs (18 pass,
+  50 fail, 97 unsupported, 0 crash/infra), with two fixed-track block-axis
+  distribution cases now passing. CSS Box (67), CSS Position (250), and five
+  Flexbox/Grid subareas have measured local baselines; expand gates with
+  comparable evidence and no lost coverage.
 - Next priorities: shared layout/cascade/painting, real web fonts and resource
   loading, DOM events/forms, and the actual browsing-context/testharness adapter.
   A green selected regression gate is not full WPT conformance. Keep unsupported
