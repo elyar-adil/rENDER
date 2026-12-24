@@ -12,6 +12,9 @@ REPO = "https://github.com/elyar-adil/rENDER"
 TAG = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-preview\.([1-9][0-9]*)\Z")
 # A real, previously verified public prerelease, never the current Cargo version.
 FALLBACK_TAG = "v0.1.0-preview.1"
+# Verified against the bundled ARM64 libdav1d deployment target for this
+# released archive. Do not infer that an earlier or future package shares it.
+ARM_MINIMUM_MACOS = {"v0.1.0-preview.2": "26+"}
 PLATFORM_SUFFIXES = (
     "darwin-arm64.zip", "darwin-x64.zip", "win32-x64.zip",
     "linux-x64.deb", "linux-x64.tar.gz",
@@ -116,8 +119,8 @@ def render(source, selected):
         if source.count(old) != 1:
             raise ValueError(f"Expected exactly one fallback link in the source page: {old}")
     chinese = '<html lang="zh-CN">' in source
-    missing_arm = next(url for name, url in expected["assets"].items()
-                       if name.endswith("-darwin-arm64.zip")) not in available
+    arm_url = next(url for name, url in expected["assets"].items() if name.endswith("-darwin-arm64.zip"))
+    missing_arm = arm_url not in available
     incomplete = len(available) != len(replacements)
     # Replace unavailable buttons, never leave a fabricated or old direct link.
     for i, (old, new) in enumerate(zip(originals, replacements, strict=True)):
@@ -138,6 +141,17 @@ def render(source, selected):
     source = source.replace(FALLBACK_TAG, selected["tag"])
     for i, new in enumerate(replacements):
         source = source.replace(f"@@RELEASE_URL_{i}@@", new)
+    # A platform-specific deployment floor is release evidence, not an
+    # inference from a tag. Show it only on the exact released ARM archive.
+    arm_minimum = ARM_MINIMUM_MACOS.get(selected["tag"])
+    if not missing_arm and arm_minimum:
+        requirement = f"需要 macOS {arm_minimum}" if chinese else f"Requires macOS {arm_minimum}"
+        pattern = r'(<a href="' + re.escape(arm_url) + r'"><span>[^<]+)(</span>)'
+        source, count = re.subn(pattern, lambda match: match[1] +
+                               f'<small class="asset-requirement">{requirement}</small>' +
+                               match[2], source)
+        if count != 1:
+            raise ValueError("Missing released ARM64 link for its system requirement")
     if incomplete:
         old_badge = '<span class="release-tag">公开预览版</span>' if chinese else '<span class="release-tag">Public preview</span>'
         new_badge = ('<span class="release-tag">公开预览版 · 部分平台待提供</span>' if chinese else

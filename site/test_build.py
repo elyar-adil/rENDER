@@ -139,6 +139,20 @@ class BuildTests(unittest.TestCase):
                     else:
                         self.assertNotIn(expected_release(FALLBACK_TAG)["notes"], parser.links)
 
+    def test_arm_requirement_only_on_verified_preview_archive(self):
+        full = fixture("v0.1.0-preview.2")
+        partial = deepcopy(full)
+        partial["assets"].pop(0)
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "_site"
+            for entries, required in (([full], True), ([partial], False),
+                                      ([fixture(FALLBACK_TAG)], False),
+                                      ([fixture("v0.1.0-preview.3")], False)):
+                build(output, entries)
+                for relative, label in (("index.html", "Requires macOS 26+"),
+                                        ("zh/index.html", "需要 macOS 26+")):
+                    self.assertEqual(label in (output / relative).read_text(encoding="utf-8"), required)
+
     def test_build_both_languages_and_project_relative_assets(self):
         for tag in (FALLBACK_TAG, "v0.1.0-preview.2", "v0.2.3-preview.4"):
             with self.subTest(tag=tag), tempfile.TemporaryDirectory() as temp:
