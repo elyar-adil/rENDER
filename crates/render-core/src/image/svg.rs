@@ -26,7 +26,7 @@
 //! - `filter` references with `feGaussianBlur`, `feColorMatrix`, `feOffset`,
 //!   `feBlend`, `feComposite`, `feFlood`, `feMerge`, `feDropShadow`,
 //!   `feMorphology`, `feTurbulence`, `feDisplacementMap` and
-//!   `feComponentTransfer` (`feFuncR/G/B/A`), composited through
+//!   `feComponentTransfer` (`feFuncR/G/B/A`) and `feConvolveMatrix`, composited through
 //!   offscreen buffers, with
 //!   `filterUnits`, `primitiveUnits`, filter-region percentages/primitive
 //!   subregions, CSS blend modes, and Porter-Duff plus arithmetic
@@ -2150,7 +2150,7 @@ struct FilterRegion {
 /// Supported primitives are `feGaussianBlur`, `feColorMatrix`, `feOffset`,
 /// `feBlend`, `feComposite`, `feFlood`, `feMerge`, `feDropShadow`,
 /// `feMorphology`, `feTurbulence`, `feDisplacementMap` and
-/// `feComponentTransfer`; a chain is processed
+/// `feComponentTransfer` and `feConvolveMatrix`; a chain is processed
 /// in document order, with `result`
 /// names and `in`/`in2` references. `filterUnits`, `primitiveUnits` and
 /// percentage lengths are resolved against the object bounding box or the
@@ -2623,6 +2623,12 @@ fn paint_filtered_element(
                 }
                 component_transfer_pixels(&input, raster.width, raster.height, &functions)
             }
+            "feConvolveMatrix" => match parse_convolve_matrix(primitive, diagnostics) {
+                Some(matrix) => {
+                    convolve_matrix_pixels(&input, raster.width, raster.height, &matrix)
+                }
+                None => input,
+            },
             name => {
                 filter_diagnostic(
                     diagnostics,
@@ -3924,6 +3930,251 @@ fn component_transfer_pixels(
                 (value * 255.0).round() as u8
             };
             output.push(Color::rgba(mapped(0), mapped(1), mapped(2), mapped(3)));
+        }
+    }
+    output
+}
+
+/// Border extension rule for `feConvolveMatrix` (Filter Effects 1 §9.8).
+#[derive(Clone, Copy)]
+enum ConvolveEdge {
+    Duplicate,
+    Wrap,
+    None,
+}
+
+/// Parsed `feConvolveMatrix` parameters; `None` means the primitive is a
+/// pass-through because its `kernelMatrix` is invalid.
+struct ConvolveMatrix {
+    order_x: i32,
+    order_y: i32,
+    kernel: Vec<f32>,
+    divisor: f32,
+    bias: f32,
+    target_x: i32,
+    target_y: i32,
+    edge_mode: ConvolveEdge,
+    preserve_alpha: bool,
+}
+
+fn parse_kernel_matrix(
+    element: &XmlNode,
+    order_x: i32,
+    order_y: i32,
+    diagnostics: &mut Vec<SvgRenderDiagnostic>,
+) -> Option<Vec<f32>> {
+    let mut kernel = Vec::new();
+    let mut invalid = false;
+    for token in attribute(element, "kernelMatrix")
+        .unwrap_or("")
+        .split(|character: char| character == ',' || character.is_whitespace())
+    {
+        if token.is_empty() {
+            continue;
+        }
+        match token.parse::<f32>() {
+            Ok(value) => kernel.push(value),
+            Err(_) => invalid = true,
+        }
+    }
+    let expected_len = (order_x * order_y) as usize;
+    if invalid || kernel.len() != expected_len {
+        filter_diagnostic(
+            diagnostics,
+            element,
+            format!(
+                "kernelMatrix needs {expected_len} values for order {order_x}x{order_y}; primitive passed through"
+            ),
+        );
+        return None;
+    }
+    Some(kernel)
+}
+
+fn parse_convolve_matrix(
+    element: &XmlNode,
+    diagnostics: &mut Vec<SvgRenderDiagnostic>,
+) -> Option<ConvolveMatrix> {
+    let number = |name: &str, default: f32| -> f32 {
+        attribute(element, name)
+            .and_then(|raw| raw.trim().parse::<f32>().ok())
+            .unwrap_or(default)
+    };
+    let (raw_x, raw_y) = parse_number_pair(attribute(element, "order").unwrap_or("3"));
+    let mut order_x = (raw_x as i32).max(1);
+    let mut order_y = (raw_y as i32).max(1);
+    // Bound the kernel so a hostile document cannot turn convolution into
+    // unbounded work; 16x16 already exceeds any practical SVG filter kernel.
+    if order_x > 16 || order_y > 16 {
+        filter_diagnostic(
+            diagnostics,
+            element,
+            "convolution order exceeds 16; clamped to 16",
+        );
+        order_x = order_x.min(16);
+        order_y = order_y.min(16);
+    }
+    let kernel = parse_kernel_matrix(element, order_x, order_y, diagnostics)?;
+    if attribute(element, "kernelUnitLength").is_some() {
+        filter_diagnostic(
+            diagnostics,
+            element,
+            "kernelUnitLength is unsupported; used a one-pixel kernel grid",
+        );
+    }
+    let sum: f32 = kernel.iter().sum();
+    let default_divisor = if sum == 0.0 { 1.0 } else { sum };
+    let divisor = match attribute(element, "divisor").and_then(|raw| raw.trim().parse::<f32>().ok())
+    {
+        Some(value) if value != 0.0 => value,
+        _ => default_divisor,
+    };
+    let mut target = |name: &str, order: i32| -> i32 {
+        let raw = attribute(element, name)
+            .and_then(|raw| raw.trim().parse::<i32>().ok())
+            .unwrap_or(order / 2);
+        let clamped = raw.clamp(0, order - 1);
+        if clamped != raw {
+            filter_diagnostic(
+                diagnostics,
+                element,
+                format!("{name} out of range for order {order}; clamped to {clamped}"),
+            );
+        }
+        clamped
+    };
+    let target_x = target("targetX", order_x);
+    let target_y = target("targetY", order_y);
+    let edge_mode = match attribute(element, "edgeMode").unwrap_or("duplicate").trim() {
+        mode if mode.eq_ignore_ascii_case("duplicate") => ConvolveEdge::Duplicate,
+        mode if mode.eq_ignore_ascii_case("wrap") => ConvolveEdge::Wrap,
+        mode if mode.eq_ignore_ascii_case("none") => ConvolveEdge::None,
+        other => {
+            filter_diagnostic(
+                diagnostics,
+                element,
+                format!("unsupported edgeMode `{other}`; used `duplicate`"),
+            );
+            ConvolveEdge::Duplicate
+        }
+    };
+    let preserve_alpha = match attribute(element, "preserveAlpha")
+        .unwrap_or("false")
+        .trim()
+    {
+        value if value.eq_ignore_ascii_case("true") => true,
+        value if value.eq_ignore_ascii_case("false") => false,
+        other => {
+            filter_diagnostic(
+                diagnostics,
+                element,
+                format!("unsupported preserveAlpha `{other}`; used `false`"),
+            );
+            false
+        }
+    };
+    Some(ConvolveMatrix {
+        order_x,
+        order_y,
+        kernel,
+        divisor,
+        bias: number("bias", 0.0),
+        target_x,
+        target_y,
+        edge_mode,
+        preserve_alpha,
+    })
+}
+
+fn convolved_sample(
+    premultiplied: &[[f32; 4]],
+    width: u32,
+    height: u32,
+    x: i64,
+    y: i64,
+    edge: ConvolveEdge,
+) -> [f32; 4] {
+    let (x, y) = match edge {
+        ConvolveEdge::Duplicate => (
+            x.clamp(0, i64::from(width) - 1),
+            y.clamp(0, i64::from(height) - 1),
+        ),
+        ConvolveEdge::Wrap => (
+            x.rem_euclid(i64::from(width)),
+            y.rem_euclid(i64::from(height)),
+        ),
+        ConvolveEdge::None => {
+            if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
+                return [0.0; 4];
+            }
+            (x, y)
+        }
+    };
+    premultiplied[y as usize * width as usize + x as usize]
+}
+
+/// Apply Filter Effects 1 §9.8's 180-degree-rotated kernel on premultiplied
+/// samples, then return straight-alpha pixels for the rest of the chain.
+fn convolve_matrix_pixels(
+    source: &[Color],
+    width: u32,
+    height: u32,
+    matrix: &ConvolveMatrix,
+) -> Vec<Color> {
+    let width = width.max(1);
+    let height = height.max(1);
+    let premultiplied: Vec<[f32; 4]> = source
+        .iter()
+        .map(|pixel| {
+            let alpha = f32::from(pixel.alpha) / 255.0;
+            [
+                f32::from(pixel.red) / 255.0 * alpha,
+                f32::from(pixel.green) / 255.0 * alpha,
+                f32::from(pixel.blue) / 255.0 * alpha,
+                alpha,
+            ]
+        })
+        .collect();
+    let offset_x = i64::from(matrix.order_x - 1 - matrix.target_x);
+    let offset_y = i64::from(matrix.order_y - 1 - matrix.target_y);
+    let mut output = Vec::with_capacity(width as usize * height as usize);
+    for y in 0..i64::from(height) {
+        for x in 0..i64::from(width) {
+            let center = premultiplied[y as usize * width as usize + x as usize];
+            let bias_term = matrix.bias * center[3];
+            let mut sums = [0.0f32; 4];
+            for ky in 0..matrix.order_y {
+                for kx in 0..matrix.order_x {
+                    let weight = matrix.kernel[ky as usize * matrix.order_x as usize + kx as usize];
+                    let sample = convolved_sample(
+                        &premultiplied,
+                        width,
+                        height,
+                        x + offset_x - i64::from(kx),
+                        y + offset_y - i64::from(ky),
+                        matrix.edge_mode,
+                    );
+                    for channel in 0..4 {
+                        sums[channel] = weight.mul_add(sample[channel], sums[channel]);
+                    }
+                }
+            }
+            let alpha = if matrix.preserve_alpha {
+                center[3]
+            } else {
+                (sums[3] / matrix.divisor + bias_term).clamp(0.0, 1.0)
+            };
+            let mut unmultiplied = [0.0f32; 3];
+            for channel in 0..3 {
+                let value = (sums[channel] / matrix.divisor + bias_term).clamp(0.0, alpha);
+                unmultiplied[channel] = if alpha > 0.0 { value / alpha } else { 0.0 };
+            }
+            output.push(Color::rgba(
+                (unmultiplied[0] * 255.0).round() as u8,
+                (unmultiplied[1] * 255.0).round() as u8,
+                (unmultiplied[2] * 255.0).round() as u8,
+                (alpha * 255.0).round() as u8,
+            ));
         }
     }
     output
@@ -7179,5 +7430,120 @@ mod tests {
         assert_eq!(diagnostics, []);
         assert_eq!(image.pixel(5, 5), Some(Color::TRANSPARENT));
         assert_eq!(image.pixel(7, 5), Some(Color::rgb(255, 64, 32)));
+    }
+
+    #[test]
+    fn fe_convolve_matrix_matches_the_spec_rotation_example() {
+        // Filter Effects 1 §9.8 worked example: 5x5 input rotated 180 degrees
+        // against kernel 1..9, divisor 45, default centered target.
+        let rows = [
+            ["#000000", "#141414", "#282828", "#ebebeb", "#ebebeb"],
+            ["#646464", "#787878", "#8c8c8c", "#ebebeb", "#ebebeb"],
+            ["#c8c8c8", "#dcdcdc", "#f0f0f0", "#ebebeb", "#ebebeb"],
+            ["#ffffff", "#ffffff", "#ffffff", "#ffffff", "#ffffff"],
+            ["#ffffff", "#ffffff", "#ffffff", "#ffffff", "#ffffff"],
+        ];
+        let content: String = rows
+            .iter()
+            .enumerate()
+            .flat_map(|(y, row)| {
+                row.iter().enumerate().map(move |(x, color)| {
+                    format!(r#"<rect x="{x}" y="{y}" width="1" height="1" fill="{color}"/>"#)
+                })
+            })
+            .collect();
+        let svg = format!(
+            r#"<svg width="5" height="5"><defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="5" height="5">
+              <feConvolveMatrix kernelMatrix="1 2 3 4 5 6 7 8 9"/>
+            </filter></defs>
+            <g filter="url(#f)">{content}</g></svg>"#
+        );
+        let (image, diagnostics) =
+            decode_svg_with_diagnostics(svg.as_bytes(), ImageLimits::default()).expect("decodes");
+        assert_eq!(diagnostics, []);
+        // (9*0 + 8*20 + 7*40 + 6*100 + 5*120 + 4*140 + 3*200 + 2*220 + 240) / 45
+        assert_eq!(image.pixel(1, 1), Some(Color::rgb(77, 77, 77)));
+    }
+
+    #[test]
+    fn fe_convolve_matrix_honours_divisor_and_bias_on_premultiplied_samples() {
+        let (pixel, diagnostics) = filtered_rect_pixel(
+            r#"<feConvolveMatrix order="1" kernelMatrix="0" bias="0.5"/>"#,
+            "#000000",
+            "1",
+        );
+        assert_eq!(diagnostics, []);
+        // Zero kernel + bias 0.5 raises both premultiplied RGB and alpha to 0.5,
+        // which unpremultiplies to opaque-looking white at half alpha.
+        assert_eq!(pixel, Color::rgba(255, 255, 255, 128));
+
+        // Dividing both premultiplied colour and alpha by two preserves the
+        // straight RGB while halving the alpha.
+        let (pixel, _) = filtered_rect_pixel(
+            r#"<feConvolveMatrix order="1" kernelMatrix="1" divisor="2"/>"#,
+            "#804020",
+            "1",
+        );
+        assert_eq!(pixel, Color::rgba(128, 64, 32, 128));
+    }
+
+    #[test]
+    fn fe_convolve_matrix_edge_modes_extend_the_border() {
+        for (mode, left, right) in [("duplicate", 170, 0), ("wrap", 85, 85), ("none", 85, 0)] {
+            let svg = format!(
+                r#"<svg width="4" height="2"><defs>
+                <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="4" height="2">
+                  <feConvolveMatrix order="3 1" kernelMatrix="1 1 1" divisor="3"
+                    edgeMode="{mode}" targetX="1"/>
+                </filter></defs>
+                <g filter="url(#f)"><rect x="0" y="0" width="1" height="2" fill="red"/></g></svg>"#
+            );
+            let image = decode_svg(svg.as_bytes(), ImageLimits::default()).expect("decodes");
+            assert_eq!(
+                image.pixel(0, 0).map(|pixel| pixel.alpha),
+                Some(left),
+                "{mode} at left edge"
+            );
+            assert_eq!(
+                image.pixel(3, 0).map(|pixel| pixel.alpha),
+                Some(right),
+                "{mode} at right edge"
+            );
+        }
+    }
+
+    #[test]
+    fn fe_convolve_matrix_preserve_alpha_keeps_the_source_alpha() {
+        let (plain, diagnostics) = filtered_rect_pixel(
+            r#"<feConvolveMatrix order="1" kernelMatrix="0" bias="0.5"/>"#,
+            "#ff0000",
+            "0.5",
+        );
+        assert_eq!(diagnostics, []);
+        assert_eq!(plain, Color::rgba(255, 255, 255, 64));
+
+        let (preserved, diagnostics) = filtered_rect_pixel(
+            r#"<feConvolveMatrix order="1" kernelMatrix="0" bias="0.5"
+                 preserveAlpha="true"/>"#,
+            "#ff0000",
+            "0.5",
+        );
+        assert_eq!(diagnostics, []);
+        // Alpha stays at the source's 0.5; bias adds 0.25 to each premultiplied
+        // channel, which unpremultiplies to 0.5 grey.
+        assert_eq!(preserved, Color::rgba(128, 128, 128, 128));
+    }
+
+    #[test]
+    fn fe_convolve_matrix_invalid_kernel_passes_input_through() {
+        let (pixel, diagnostics) = filtered_rect_pixel(
+            r#"<feConvolveMatrix order="3" kernelMatrix="1 2 3"/>"#,
+            "#804020",
+            "1",
+        );
+        assert_eq!(pixel, Color::rgb(128, 64, 32));
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].element, "feConvolveMatrix");
     }
 }

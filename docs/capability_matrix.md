@@ -266,14 +266,16 @@ separable, SVG edge clamp), `feColorMatrix` (matrix/saturate/hueRotate/luminance
 `feFlood`, `feMerge`/`feMergeNode`, `feDropShadow`, `feMorphology`, `feTurbulence` (the normative
 Perlin turbulence algorithm with `baseFrequency`, `numOctaves`, `seed`, `stitchTiles` and
 `fractalNoise`/`turbulence`), `feDisplacementMap` (`in2`, `scale`, `xChannelSelector`,
-`yChannelSelector`) and `feComponentTransfer` (`feFuncR/G/B/A` with `identity`, `table`,
-`discrete`, `linear` and `gamma` on non-premultiplied channels). Pixel tests cover edge
-falloff, exact matrices, offset coverage, blend/composite math, merge/flood, region and
-subregion clipping, deterministic noise and stitched tile wrapping, channel-selected
-displacement, turbulence-driven warping and component transfer functions; unsupported
-primitives produce diagnostics and pass input through. `feImage`, `feConvolveMatrix`,
-`feTile`, lighting primitives, `linearRGB` filter interpolation and fractional offsets
-remain open.
+`yChannelSelector`), `feComponentTransfer` (`feFuncR/G/B/A` with `identity`, `table`,
+`discrete`, `linear` and `gamma` on non-premultiplied channels) and `feConvolveMatrix`
+(180-degree-rotated kernel on premultiplied samples with `order`, `divisor`, `bias`,
+`targetX`/`targetY`, `edgeMode` and `preserveAlpha`). Pixel tests cover edge falloff, exact
+matrices, offset coverage, blend/composite math, merge/flood, region and subregion
+clipping, deterministic noise and stitched tile wrapping, channel-selected displacement,
+turbulence-driven warping, component transfer functions and the spec's convolution
+example; unsupported primitives produce diagnostics and pass input through. `feImage`,
+`feTile`, lighting primitives, `kernelUnitLength`, `linearRGB` filter interpolation and
+fractional offsets remain open.
 
 **HTTP cache variants.** The private HTTP cache now implements RFC 9111 §4.1 `Vary`: field names
 are parsed case-insensitively, multiple variants per URL are stored side by side, lookup and

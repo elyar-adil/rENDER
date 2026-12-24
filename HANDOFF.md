@@ -1,3 +1,16 @@
+# 交接文档 (2026-12-24) — SVG `feConvolveMatrix`
+
+## 本轮推进
+
+- **SVG Filter Effects 1 §9.8**：`crates/render-core/src/image/svg.rs` 新增 `feConvolveMatrix`，按规范在预乘 RGBA 样本上应用 180° 旋转核；支持 `order`、`kernelMatrix`、`divisor`、`bias`、`targetX`/`targetY`、`edgeMode`（`duplicate`/`wrap`/`none`）与 `preserveAlpha`，核阶上限 16×16 防止恶意文档导致无界计算；`kernelMatrix` 长度不符或 `kernelUnitLength` 等不支持项给出诊断（前者按规范 pass-through）。
+- 新增 5 个像素测试：规范 §9.8 的 5×5 卷积示例（3480/45 = 77）、`divisor`/`bias` 的预乘语义、三种边界扩展、`preserveAlpha`、非法核回退；SVG 测试总数 89 → 94。
+
+## 验证
+
+```text
+cargo test -p render-core --lib image::svg::tests    94 passed, 0 failed
+```
+
 # 交接文档 (2026-12-24) — SVG `feComponentTransfer`
 
 ## 本轮推进
