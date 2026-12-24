@@ -1,0 +1,187 @@
+name: Preview 3 Apple Silicon recovery
+
+# Manual only: build the exact tested Preview 3 candidate, never newer master.
+# This workflow uploads verified artifacts; it never modifies tags/releases.
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: "Candidate preview tag (exactly v0.1.0-preview.3)"
+        required: true
+        type: string
+      source_sha:
+        description: "Full commit SHA of the tested Preview 3 candidate"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # Standard hosted ARM64/M1 runner, using a different macOS image from
+    # the default desktop workflow when its arm64 queue is unavailable.
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      SOURCE_TAG: ${{ inputs.source_tag }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      TARGET: darwin-arm64
+      RUST_TARGET: aarch64-apple-darwin
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: target
+      RENDER_MACOS_OUTER_SMOKE: "1"
+    steps:
+      - name: Verify exact candidate, optional tag and native runner before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/master
+          test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
+          test "$SOURCE_TAG" = v0.1.0-preview.3
+          test "$SOURCE_SHA" = 55cb3af9bbaa00b4fe6ea2420abffa280aef5087
+          test "$(uname -s)" = Darwin
+          test "$(uname -m)" = arm64
+          ref="refs/tags/$SOURCE_TAG"
+          refs="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}")"
+          tag_sha="$(printf '%s\n' "$refs" | awk -v ref="$ref" '$2 == ref {print $1}')"
+          peeled_sha="$(printf '%s\n' "$refs" | awk -v ref="$ref^{}" '$2 == ref {print $1}')"
+          if [ -n "$tag_sha" ]; then
+            test "${peeled_sha:-$tag_sha}" = "$SOURCE_SHA"
+            echo "CANDIDATE_TAG_STATUS=existing-matches-source" >> "$GITHUB_ENV"
+          else
+            test -z "$peeled_sha"
+            echo "CANDIDATE_TAG_STATUS=unpublished" >> "$GITHUB_ENV"
+          fi
+          printf 'Verified candidate %s is pinned to %s (tag not created by this workflow)\n' "$SOURCE_TAG" "$SOURCE_SHA"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out source pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-darwin-arm64-preview3-recovery-macos26
+
+      - name: Set up compatible macOS native AVIF dependency
+        shell: bash
+        run: bash tools/setup_macos_dav1d.sh
+
+      - name: Packaging script self-tests
+        run: python tools/test_package_desktop.py
+      - name: macOS dependency setup decision self-tests
+        run: python tools/test_setup_macos_dav1d.py
+
+      - name: Build release desktop and headless binaries
+        run: cargo build --locked --release -p render-browser --bin render-browser --bin render-headless
+      - name: Record target dependency metadata
+        shell: bash
+        run: cargo metadata --locked --format-version 1 --filter-platform "$RUST_TARGET" > desktop-metadata.json
+
+      - name: Package and launch extracted macOS bundle
+        shell: bash
+        run: |
+          python tools/package_desktop.py "$TARGET" --bin-dir target/release --cargo-metadata desktop-metadata.json \
+            --dav1d-library "$DAV1D_LIBRARY" --dav1d-license "$DAV1D_LICENSE" --native-smoke
+
+      - name: Verify digest, native smoke, and record source provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          (
+            cd release
+            shasum -a 256 -c SHA256SUMS.txt
+          )
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import tempfile
+          from tools.package_desktop import png_window_corners, png_window_content, window_content_ready
+
+          def checked(*args):
+              return subprocess.check_output(args, text=True).strip()
+
+          release = Path("release")
+          packages = sorted(release.glob("rENDER-*-darwin-arm64.zip"))
+          if len(packages) != 1:
+              raise RuntimeError(f"expected one Apple Silicon package: {packages}")
+          package = packages[0]
+          smoke = json.loads((release / "smoke.json").read_text())
+          if (smoke["headless"][:2] != [120, 100] or smoke["headless"][2] < 1000
+                  or not smoke["native"] or smoke["native"][2] < 1000
+                  or smoke["icon"] != {"bundle_icon": "render.icns"}):
+              raise RuntimeError(f"packaged application did not pass required smoke: {smoke}")
+          # For Preview 3 real WindowServer content is a release gate. The
+          # package's offscreen frame or a skipped capture is NOT sufficient.
+          outer = smoke.get("macos_outer_window", {})
+          capture = release / (package.stem + "-outer-window.png")
+          if outer.get("status") != "passed" or not capture.is_file():
+              raise RuntimeError(f"mandatory visible macOS WindowServer smoke unavailable: {outer}")
+          geometry = png_window_corners(capture)
+          visible = png_window_content(capture)
+          if geometry is None or not window_content_ready(visible) or outer != {"status": "passed", **geometry, **visible}:
+              raise RuntimeError(f"WindowServer screenshot did not prove visible chrome and fixture: {outer}")
+          with capture.open("rb") as stream:
+              outer_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+          with tempfile.TemporaryDirectory(prefix="render-arm-provenance-") as directory:
+              extracted = Path(directory)
+              subprocess.run(["ditto", "-x", "-k", package, extracted], check=True)
+              contents = extracted / "rENDER.app/Contents"
+              files = [contents / "MacOS/render-browser", contents / "MacOS/render-headless",
+                       *sorted((contents / "Frameworks").glob("libdav1d*.dylib"))]
+              if len(files) != 3:
+                  raise RuntimeError(f"unexpected bundled libraries: {files}")
+              build_info = {}
+              for binary in files:
+                  subprocess.run(["lipo", binary, "-verify_arch", "arm64"], check=True)
+                  build_info[str(binary.relative_to(contents))] = checked(
+                      "xcrun", "vtool", "-show-build", str(binary))
+          with package.open("rb") as stream:
+              digest = hashlib.file_digest(stream, "sha256").hexdigest()
+          manifest = {
+              "source_tag": os.environ["SOURCE_TAG"],
+              "source_sha": checked("git", "rev-parse", "HEAD"),
+              "candidate_tag_status": os.environ["CANDIDATE_TAG_STATUS"],
+              "workflow_sha": os.environ["GITHUB_WORKFLOW_SHA"],
+              "dispatch_sha": os.environ["GITHUB_SHA"],
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+              "workflow_run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "target": os.environ["RUST_TARGET"],
+              "runner_os_version": checked("sw_vers", "-productVersion"),
+              "runner_architecture": checked("uname", "-m"),
+              "rustc": checked("rustc", "-V"),
+              "dav1d_version": checked("pkg-config", "--modversion", "dav1d"),
+              "package": package.name,
+              "sha256": digest,
+              "outer_window_png": capture.name,
+              "outer_window_sha256": outer_sha256,
+              "macho_build_info": build_info,
+              "smoke": smoke,
+          }
+          (release / "source-manifest.json").write_text(
+              json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print(json.dumps(manifest, indent=2))
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rENDER-darwin-arm64-preview3-recovery
+          if-no-files-found: error
+          compression-level: 0
+          path: release/
