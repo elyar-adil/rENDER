@@ -915,6 +915,72 @@ fn inline_line_advances_when_opposing_floats_leave_no_space() {
 }
 
 #[test]
+fn sequential_percentage_floats_use_the_same_containing_width() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='parent'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>",
+        "html,body,div { display:block; margin:0 } #parent { width:800px } #parent > div { width:33.3333%; height:20px; float:left }",
+        800.0,
+    );
+    let width = 800.0 * 0.333_333;
+    for (selector, index) in [("#a", 0.0), ("#b", 1.0), ("#c", 2.0)] {
+        let rect = fragment(&layout, find(&output.dom, selector)).rect;
+        assert!(
+            (rect.size.width - width).abs() < 0.001,
+            "{selector} {rect:?}"
+        );
+        assert!(
+            (rect.origin.x - index * width).abs() < 0.001,
+            "{selector} {rect:?}"
+        );
+        assert_eq!(rect.origin.y, 0.0, "{selector}");
+    }
+}
+
+#[test]
+fn float_percentage_edges_and_min_max_widths_use_full_containing_block() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='wrap'><div id='first'></div><div id='pct'></div><div id='clear'></div><div id='wide'></div><div id='min'></div><div id='max-clear'></div><div id='wide2'></div><div id='max'></div></div></body>",
+        "html,body,div { display:block; margin:0; padding:0 } #wrap { width:300px } #first { float:left; width:120px; height:20px } #pct { float:left; width:50%; height:20px; box-sizing:border-box; margin:0 5%; padding:0 5%; border-left:2px solid; border-right:2px solid } #clear { clear:both; height:10px } #wide { float:left; width:160px; height:40px } #min { float:left; width:20%; min-width:50%; max-width:60%; height:20px } #max-clear { clear:both; height:10px } #wide2 { float:left; width:160px; height:40px } #max { float:right; width:90%; max-width:40%; height:20px }",
+        300.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#pct"), PhysicalRect::new(135.0, 0.0, 150.0, 20.0));
+    let FragmentKind::Box(geometry) = &fragment(&layout, find(&output.dom, "#pct")).kind else {
+        panic!("expected float box")
+    };
+    assert_eq!(geometry.content_rect.size.width, 116.0);
+    assert_eq!(geometry.padding.left, 15.0);
+    assert_eq!(geometry.margin.right, 15.0);
+    // A minimum that does not fit the remaining 140px band must move below
+    // the earlier float instead of incorrectly shrinking its %-basis.
+    assert_eq!(rect("#wide"), PhysicalRect::new(0.0, 30.0, 160.0, 40.0));
+    assert_eq!(rect("#min"), PhysicalRect::new(0.0, 70.0, 150.0, 20.0));
+    assert_eq!(rect("#wide2"), PhysicalRect::new(0.0, 100.0, 160.0, 40.0));
+    assert_eq!(rect("#max"), PhysicalRect::new(180.0, 100.0, 120.0, 20.0));
+}
+
+#[test]
+fn auto_width_float_shrinks_to_available_band_but_edges_keep_full_basis() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='parent'><div id='obstruction'></div><div id='auto'>aa aa aa aa aa aa aa aa aa aa</div></div></body>",
+        "html,body,div { display:block; margin:0; padding:0 } #parent { width:200px } #obstruction { float:left; width:110px; height:50px } #auto { float:left; width:auto; margin:0 5%; padding:0 5%; font-size:10px; line-height:10px }",
+        200.0,
+    );
+    let float = fragment(&layout, find(&output.dom, "#auto"));
+    let FragmentKind::Box(geometry) = &float.kind else {
+        panic!("expected float box")
+    };
+    // 90px remains in the band; 4 percentage edges remain 10px each.
+    // The shrink-to-fit content width is 50px, not 90px or a new %-basis.
+    assert_eq!(float.rect.origin.x, 120.0);
+    assert_eq!(float.rect.origin.y, 0.0);
+    assert_eq!(float.rect.size.width, 70.0);
+    assert_eq!(geometry.content_rect.size.width, 50.0);
+    assert_eq!(geometry.margin.left, 10.0);
+    assert_eq!(geometry.padding.left, 10.0);
+}
+
+#[test]
 fn clear_both_moves_below_floats_and_restores_the_full_containing_width() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id=left></div><div id=right></div><div id=clear></div></body>",

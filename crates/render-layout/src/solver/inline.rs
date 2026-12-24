@@ -2247,6 +2247,19 @@ impl<'a> Solver<'a> {
         node_id: FormattingNodeId,
         containing_width: f32,
     ) -> f32 {
+        self.atomic_content_width_with_float_band(node_id, containing_width, None)
+    }
+
+    /// A float can share a horizontal band with earlier floats. That band
+    /// limits its shrink-to-fit *available space*, not the CSS percentage
+    /// basis: width, min-/max-width, padding and margin still refer to the
+    /// full containing block (CSS 2.1 §10.3.5, §8.3/§8.4).
+    pub(super) fn atomic_content_width_with_float_band(
+        &mut self,
+        node_id: FormattingNodeId,
+        containing_width: f32,
+        float_band_width: Option<f32>,
+    ) -> f32 {
         let node = self.formatting.get(node_id).cloned();
         let source = node.as_ref().and_then(|node| node.source);
         let style = node
@@ -2282,7 +2295,22 @@ impl<'a> Solver<'a> {
             .replaced_size(source, css_width, css_height)
             .map(|size| size.width);
         let width = css_width.or(replaced_width).map_or_else(
-            || self.shrink_to_fit_width(node_id, containing_width),
+            || {
+                let available = float_band_width.map_or(containing_width, |band| {
+                    // Float auto margins are zero and the remaining space is
+                    // the content width, so deduct used box edges once.
+                    let margins =
+                        self.resolve_edge(style.as_ref(), "margin-left", containing_width, source)
+                            + self.resolve_edge(
+                                style.as_ref(),
+                                "margin-right",
+                                containing_width,
+                                source,
+                            );
+                    (band - margins - padding - border).max(0.0)
+                });
+                self.shrink_to_fit_width(node_id, available)
+            },
             |width| match (css_width.is_some(), box_sizing) {
                 (true, BoxSizing::BorderBox) => (width - padding - border).max(0.0),
                 _ => width,

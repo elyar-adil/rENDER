@@ -211,6 +211,30 @@ static reftests are required in strict mode, separately from the complete
 `crates/render-browser/tests/wpt-css-flexbox-abspos-baseline.tsv` gate.
 The combined selected gate covers 410 official pairs, not the whole WPT suite.
 
+## Float percentage-width correction (2026-12-24)
+
+A float's available horizontal band can shrink around earlier floats, but its
+percentage width, min/max constraints and percentage box edges must still
+resolve against the full containing block. The narrow sizing correction keeps
+that basis separate and limits only auto shrink-to-fit width by the available
+band. All three reduced geometry regressions passed along with 16 existing
+float tests. No WPT denominator or tolerance was changed.
+
+The complete official `css/css-flexbox/flex-lines` subarea has four local match
+pairs: **0 pass, 3 fail, 1 unsupported** both before and after this correction.
+The official column-reverse test/reference mismatch decreased from **75,178 to
+290 pixels** in the native 800×600 product entry point and the static visual
+runner. Reference float widths are now equal (266.666px each) rather than
+266.666 / 177.778 / 118.519px from repeated percentage reduction. The residual
+is one column of pixels at x790, caused by distinct tiny fractional right edges
+entering the current solid-rect raster floor/ceil coverage. Actual Chrome for
+Testing 159 headless on the same pinned local test/reference yields zero
+pixel differences. The strict rENDER pair **still fails**; device-pixel snapping
+and transformed/alpha/clip behavior need their own evidence before any paint
+change. The other two failed pairs have independent nested-float clearance
+problems. This change is a semantic layout improvement, not a promoted visual
+WPT pass.
+
 ## Scope
 
 This adapter covers official static reftests. It does not claim full WPT

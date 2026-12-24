@@ -1617,10 +1617,22 @@ impl Solver<'_> {
         loop {
             let (left, right) = float_band(floats, y, containing.origin.x, containing.right());
             let available = (right - left).max(0.0);
-            let forced_content_width = self.atomic_inline_content_width(node, available);
+            let forced_content_width = self.atomic_content_width_with_float_band(
+                node,
+                containing.size.width,
+                Some(available),
+            );
             let result = self.layout_block_with_containing_height(
                 node,
-                PhysicalRect::new(left, containing.origin.y, available, containing.size.height),
+                // The band determines the tentative x and whether the
+                // margin box fits. The true containing block still supplies
+                // the width basis for resolving percentage box edges/sizes.
+                PhysicalRect::new(
+                    left,
+                    containing.origin.y,
+                    containing.size.width,
+                    containing.size.height,
+                ),
                 containing_rtl,
                 positioning_containing,
                 positioning_containing_rtl,

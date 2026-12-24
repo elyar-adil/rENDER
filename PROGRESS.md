@@ -57,7 +57,10 @@ it against the crate's own previous count rather than taking the report at face 
   11 pass, 0 fail, 21 unsupported, 0 crash/infra): six static-position alignment
   cases now pass. CSS Box (67), CSS Position (250), and four additional
   Flexbox/Grid subareas have measured local baselines; expand gates with
-  comparable evidence and no lost coverage.
+  comparable evidence and no lost coverage. Float percentage sizing now keeps
+  the full containing-width basis despite narrower float bands; the official
+  column-reverse reference mismatch fell from 75,178 to 290 pixels, still
+  failing exact visual comparison (separate raster subpixel issue).
 - Next priorities: shared layout/cascade/painting, real web fonts and resource
   loading, DOM events/forms, and the actual browsing-context/testharness adapter.
   A green selected regression gate is not full WPT conformance. Keep unsupported
