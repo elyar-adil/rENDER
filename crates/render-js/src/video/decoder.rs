@@ -26,6 +26,7 @@ use crate::video::VideoSample;
 use crate::video::avc::{AvcDecoderConfig, SeqParameterSet, parse_seq_parameter_set};
 use ps_rust_h264::decoder::{Decoder, Frame};
 use ps_rust_h264::nal::{NalUnitType, parse_annex_b};
+use std::time::{Duration, Instant};
 
 /// One decoded picture with its exact original MP4 sample timing.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,10 +115,29 @@ struct ColorSpec {
     matrix: u8,
 }
 
+#[derive(Default)]
+struct VideoDecodeProfile {
+    codec: Duration,
+    conversion: Duration,
+    pictures: usize,
+}
+
+impl VideoDecodeProfile {
+    fn emit(&self) {
+        eprintln!(
+            "render-video-profile decode pictures={} codec_us={} conversion_us={}",
+            self.pictures,
+            self.codec.as_micros(),
+            self.conversion.as_micros()
+        );
+    }
+}
+
 pub struct SoftwareDecoder {
     decoder: Decoder,
     parameters: Option<SeqParameterSet>,
     building_sample: Option<VideoSample>,
+    profile: Option<VideoDecodeProfile>,
 }
 
 impl Default for SoftwareDecoder {
@@ -126,6 +146,9 @@ impl Default for SoftwareDecoder {
             decoder: Decoder::with_picture_memory_limit(MAX_DECODER_PICTURE_BYTES),
             parameters: None,
             building_sample: None,
+            profile: std::env::var_os("RENDER_VIDEO_PROFILE")
+                .is_some()
+                .then(VideoDecodeProfile::default),
         }
     }
 }
@@ -243,10 +266,13 @@ impl SoftwareDecoder {
                 ));
             }
             let dropped = self.decoder.dropped_incomplete_pictures();
-            let frame = self
-                .decoder
-                .decode_nal(nal)
-                .map_err(|error| VideoError::Decode(format!("AVC decode: {error:?}")))?;
+            let started = self.profile.as_ref().map(|_| Instant::now());
+            let decoded = self.decoder.decode_nal(nal);
+            if let (Some(profile), Some(started)) = (&mut self.profile, started) {
+                profile.codec += started.elapsed();
+            }
+            let frame =
+                decoded.map_err(|error| VideoError::Decode(format!("AVC decode: {error:?}")))?;
             if self.decoder.dropped_incomplete_pictures() != dropped {
                 return Err(VideoError::Decode(
                     "AVC dropped incomplete picture".to_owned(),
@@ -269,7 +295,16 @@ impl SoftwareDecoder {
                 let info = self.parameters.ok_or_else(|| {
                     VideoError::Decode("AVC picture has no validated SPS".to_owned())
                 })?;
-                pictures.push(Self::picture(&frame, timing, Self::color(info))?);
+                let started = self.profile.as_ref().map(|_| Instant::now());
+                let picture = Self::picture(&frame, timing, Self::color(info))?;
+                if let (Some(profile), Some(started)) = (&mut self.profile, started) {
+                    profile.conversion += started.elapsed();
+                    profile.pictures += 1;
+                    if profile.pictures.is_multiple_of(30) {
+                        profile.emit();
+                    }
+                }
+                pictures.push(picture);
             }
             if slice && !saw_slice {
                 if self.building_sample.is_some() {
@@ -339,7 +374,7 @@ impl SoftwareDecoder {
             data: FrameData::Rgba {
                 width: frame.width,
                 height: frame.height,
-                bytes,
+                bytes: std::sync::Arc::new(bytes),
             },
             sample,
         })
@@ -387,7 +422,11 @@ impl VideoDecoder for SoftwareDecoder {
         };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let dropped = self.decoder.dropped_incomplete_pictures();
+            let started = self.profile.as_ref().map(|_| Instant::now());
             let frame = self.decoder.flush();
+            if let (Some(profile), Some(started)) = (&mut self.profile, started) {
+                profile.codec += started.elapsed();
+            }
             if self.decoder.dropped_incomplete_pictures() != dropped {
                 return Err(VideoError::Decode(
                     "AVC dropped incomplete final picture".to_owned(),
@@ -395,7 +434,14 @@ impl VideoDecoder for SoftwareDecoder {
             }
             match (frame, self.building_sample.take()) {
                 (Some(frame), Some(sample)) => {
-                    Ok(vec![Self::picture(&frame, sample, Self::color(info))?])
+                    let started = self.profile.as_ref().map(|_| Instant::now());
+                    let picture = Self::picture(&frame, sample, Self::color(info))?;
+                    if let (Some(profile), Some(started)) = (&mut self.profile, started) {
+                        profile.conversion += started.elapsed();
+                        profile.pictures += 1;
+                        profile.emit();
+                    }
+                    Ok(vec![picture])
                 }
                 (None, None) => Ok(Vec::new()),
                 _ => Err(VideoError::Decode(

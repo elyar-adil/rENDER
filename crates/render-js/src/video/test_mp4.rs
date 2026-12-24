@@ -544,7 +544,7 @@ impl VideoDecoder for ColorTestDecoder {
             data: FrameData::Rgba {
                 width: self.width,
                 height: self.height,
-                bytes,
+                bytes: std::sync::Arc::new(bytes),
             },
         }])
     }

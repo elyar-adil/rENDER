@@ -1573,7 +1573,7 @@ impl Page {
         let next_media = self
             .runtime
             .has_playing_video()
-            .then(|| self.event_loop.now() + Duration::from_millis(33));
+            .then(|| self.event_loop.now() + self.runtime.media_wake_interval());
         self.event_loop
             .next_timer_deadline()
             .into_iter()
@@ -1885,11 +1885,18 @@ impl Page {
     /// Media event callbacks queued by the step join the next microtask
     /// checkpoint.
     fn advance_video_playback(&mut self) {
+        static VIDEO_PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let now = self.event_loop.now();
+        let profile =
+            *VIDEO_PROFILE.get_or_init(|| std::env::var_os("RENDER_VIDEO_PROFILE").is_some());
+        let started = profile.then(std::time::Instant::now);
         let publications = self
             .runtime
             .advance_video_playback(self.document.dom(), now);
+        let runtime_elapsed = started.map(|started| started.elapsed());
         let limits = ImageLimits::default();
+        let publication_started = profile.then(std::time::Instant::now);
+        let mut changed_frames = 0usize;
         let mut live: BTreeMap<NodeId, bool> = BTreeMap::new();
         for publication in publications {
             live.insert(publication.node, true);
@@ -1917,7 +1924,19 @@ impl Page {
             };
             if applied.is_some() {
                 self.video_frames_dirty = true;
+                changed_frames += 1;
             }
+        }
+        if changed_frames > 0
+            && let (Some(runtime_elapsed), Some(publication_started)) =
+                (runtime_elapsed, publication_started)
+        {
+            eprintln!(
+                "render-video-profile publication changed={} runtime_us={} image_us={}",
+                changed_frames,
+                runtime_elapsed.as_micros(),
+                publication_started.elapsed().as_micros()
+            );
         }
         for node in self.video_frames.video_frame_nodes() {
             if !live.contains_key(&node) {

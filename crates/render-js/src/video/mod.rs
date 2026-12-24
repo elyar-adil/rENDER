@@ -42,6 +42,7 @@
 //!   [`PlaceholderDecoder`] is retained only as an explicit negative test backend.
 
 pub mod avc;
+mod background;
 pub mod decoder;
 pub mod demuxer;
 pub mod fragmented;
@@ -121,7 +122,7 @@ pub enum FrameData {
         width: u32,
         height: u32,
         /// `width * height * 4` pixel bytes.
-        bytes: Vec<u8>,
+        bytes: std::sync::Arc<Vec<u8>>,
     },
     /// NV12: full-resolution luma plane followed by interleaved chroma.
     Nv12 {
@@ -232,6 +233,9 @@ pub struct VideoPipeline {
     flushed: bool,
     decoder: Box<dyn VideoDecoder>,
     decoder_ready: bool,
+    background_enabled: bool,
+    background: Option<background::DecodeWorker>,
+    background_samples_without_picture: usize,
     queue: FrameQueue,
     /// Exact container presentation permutation (including B-frame offsets).
     presentation_order: Vec<usize>,
@@ -317,6 +321,9 @@ impl VideoPipeline {
             flushed: false,
             decoder,
             decoder_ready: false,
+            background_enabled: false,
+            background: None,
+            background_samples_without_picture: 0,
             queue: FrameQueue::new(DEFAULT_FRAME_QUEUE_CAPACITY),
             presentation_order,
             next_presentation: 0,
@@ -380,6 +387,7 @@ impl VideoPipeline {
             Ok(samples) => samples,
             Err(error) => {
                 if parser.is_failed() {
+                    self.background = None;
                     self.presentation.mark_failed();
                 }
                 return Err(error);
@@ -460,6 +468,10 @@ impl VideoPipeline {
     }
 
     fn reset_decoder_to_sample(&mut self, index: usize) {
+        if let Some(worker) = &mut self.background {
+            worker.reset();
+        }
+        self.background_samples_without_picture = 0;
         self.next_sample = index;
         self.flushed = false;
         self.decoder_ready = false;
@@ -542,6 +554,11 @@ impl VideoPipeline {
     /// Propagates backend [`VideoError`]s; a sample whose byte range falls
     /// outside the buffered container raises [`VideoError::Container`].
     pub fn decode_next_frame(&mut self) -> Result<Option<VideoFrame>, VideoError> {
+        if self.background_enabled {
+            return Err(VideoError::Decode(
+                "native background pipeline must be polled".into(),
+            ));
+        }
         if self
             .fragmented
             .as_ref()
@@ -733,7 +750,7 @@ mod tests {
                 data: FrameData::Rgba {
                     width: 1,
                     height: 1,
-                    bytes: vec![0, 0, 0, 255],
+                    bytes: std::sync::Arc::new(vec![0, 0, 0, 255]),
                 },
             });
         }

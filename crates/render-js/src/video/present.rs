@@ -77,7 +77,7 @@ pub struct PresentedFrame {
     pub width: u32,
     pub height: u32,
     /// `width * height * 4` pixel bytes.
-    pub bytes: Vec<u8>,
+    pub bytes: std::sync::Arc<Vec<u8>>,
 }
 
 /// One video element's paint-phase publication after an advance step: the DOM
@@ -195,6 +195,7 @@ pub(crate) struct PresentationState {
     pending_seek: Option<f64>,
     waiting_for_fragment: bool,
     last_publication: Option<(NodeId, f64)>,
+    profile: Option<(usize, usize)>,
 }
 
 impl PresentationState {
@@ -215,6 +216,9 @@ impl PresentationState {
             pending_seek: None,
             waiting_for_fragment: false,
             last_publication: None,
+            profile: std::env::var_os("RENDER_VIDEO_PROFILE")
+                .is_some()
+                .then_some((0, 0)),
         }
     }
     pub(super) fn set_duration(&mut self, duration: Option<f64>) {
@@ -335,7 +339,7 @@ impl VideoPipeline {
             } => (
                 *width,
                 *height,
-                nv12_to_rgba(*width, *height, luma, chroma_uv),
+                std::sync::Arc::new(nv12_to_rgba(*width, *height, luma, chroma_uv)),
             ),
         };
         Some(PresentedFrame {
@@ -355,7 +359,17 @@ impl VideoPipeline {
             return (false, None);
         }
         self.presentation.last_publication = identity;
-        (true, self.current_frame_rgba())
+        let frame = self.current_frame_rgba();
+        if frame.is_some()
+            && let Some((decoded, published)) = &mut self.presentation.profile
+        {
+            *published += 1;
+            eprintln!(
+                "render-video-profile present pts={:?} decoded={} published={} ended={}",
+                self.presentation.current_pts, decoded, published, self.presentation.ended
+            );
+        }
+        (true, frame)
     }
 
     /// Reposition playback. A seek beyond the retained window can restart at
@@ -430,6 +444,11 @@ impl VideoPipeline {
             if self.decode_until_covering(position) {
                 self.complete_seek(position);
                 self.presentation.clock.rebase(now, position);
+                if self.background_enabled {
+                    // This completion already emits timeupdate; the first
+                    // normal playing tick must not immediately duplicate it.
+                    self.presentation.last_timeupdate = Some(now);
+                }
                 signals.push(PlaybackSignal::TimeUpdate);
             }
             if self.presentation.failed {
@@ -534,8 +553,11 @@ impl VideoPipeline {
             {
                 return true;
             }
-            match self.decode_next_frame() {
-                Ok(Some(frame)) => {
+            match self.poll_presentation_frame() {
+                Ok(super::background::FramePoll::Frame(frame)) => {
+                    if let Some((decoded, _)) = &mut self.presentation.profile {
+                        *decoded += 1;
+                    }
                     self.presentation.retained_bytes = self
                         .presentation
                         .retained_bytes
@@ -543,15 +565,17 @@ impl VideoPipeline {
                     self.presentation.frames.push_back(frame);
                     self.evict_oversized_history(position);
                 }
-                Ok(None) if self.is_fragmented_open() => {
+                Ok(super::background::FramePoll::Starved) => {
                     self.presentation.waiting_for_fragment = true;
                     return false;
                 }
-                Ok(None) => {
+                Ok(super::background::FramePoll::Pending) => return false,
+                Ok(super::background::FramePoll::Exhausted) => {
                     self.presentation.exhausted = true;
                     return true;
                 }
                 Err(_) => {
+                    self.background = None;
                     self.presentation.failed = true;
                     return false;
                 }

@@ -415,11 +415,13 @@ impl PageState {
         let history = SessionHistory::new(first_entry, NavigationLimits::default())
             .expect("browser-created page URLs fit the session-history limits");
         let html = page_html_with_probe(&source.html);
-        let page = Page::with_options_and_url_unrendered(
+        let mut page = Page::with_options_and_url_unrendered(
             &html,
             page_options(),
             &source.target.history_url(),
         );
+        page.runtime_mut()
+            .set_native_background_mse(std::env::var_os("RENDER_VIDEO_SYNC_DECODE").is_none());
         let interaction =
             interaction_state::initial_state(page.document().dom(), &source.target.history_url());
         Self {
@@ -564,6 +566,9 @@ impl PageState {
             page_options(),
             &source.target.history_url(),
         );
+        self.page
+            .runtime_mut()
+            .set_native_background_mse(std::env::var_os("RENDER_VIDEO_SYNC_DECODE").is_none());
         self.navigation.commit(source);
         // The new document gets a number of its own, and the entry being shown
         // now belongs to it. Entries made in the old document keep its number, so

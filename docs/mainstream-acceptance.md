@@ -200,10 +200,173 @@ MSE decoding/parsing remains on the bounded media task path; frame pacing and
 threading require continued work. No assertion about YouTube or Bilibili
 playback follows from this local synthetic milestone.
 
+## Native high-resolution media cadence baseline
+
+On exact optimized MSE master `048e568301e8aea963bfa4ae3bec687268edff3a`,
+native binary SHA-256
+`5b463cf5fdd680504ad6272a7b210670c96ffbe058768a919fe110ea91ba58ad`,
+a Linux X11 window presented local 30 fps, six-second silent synthetic AVC
+fragmented clips from actual loopback HTTP fetch + MSE. The cloud environment
+could not create its GPU surface and the browser used the real CPU
+softbuffer presenter. The visible frame identifiers were burned into the
+encoded pictures and independently verified by FFmpeg to be exactly 0–179
+for each source. All three browser runs resolved play, received trusted EOS at
+media time six, and accepted a trusted foreground click. The measurements
+are native-window observations, not inferred decoder completion counts.
+
+| Encoded resolution | Distinct visible IDs observed | Observed cadence | EOS wall time | Click to visible marker | Peak process RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 640×360 | 155 | 26.13/s | 6.03 s | 70 ms | 283.6 MiB |
+| 1280×720 | 117 | 20.11/s | 6.04 s | 84 ms | 293.8 MiB |
+| 1920×1080 | 18 | 2.26/s | 8.19 s | 3074 ms | 342.1 MiB |
+
+X11 sampling median was 16.79 ms, with 3/1/3 intervals longer than a 33.3 ms
+frame period respectively. Observed gaps can still reflect sampling or
+dropped presentation frames and are not an exact decoder-drop metric. The
+1080p result is unacceptable for interactive browsing: the UI's media tick
+synchronously pulled up to eight decoded frames, including AVC decoding and
+full-resolution color conversion, before returning to foreground events.
+The result does not measure macOS/Metal or hardware video decode.
+
+The native asynchronous MSE path separates those expensive media tasks from
+the UI: the page retains ownership of the parser, sample PTS permutation,
+clock and trusted event sequencing; a bounded background codec worker
+accepts up to four pending raw access units (8 MiB each) and at most one
+bounded RGBA picture per result (1920×1088×4 bytes). Four workers are allowed
+process-wide. Generation-stamped cancellation discards stale seek work;
+dropping or switching the page disconnects the worker without a UI-thread
+join. True byte starvation, queued decode and EOS are distinct. The
+deterministic typed/headless path remains synchronous. Immutable shared RGBA
+frames avoid an extra whole-picture copy when publishing an already decoded
+frame to the paint phase. Progressive MP4 still uses its synchronous first
+picture approval path; this stage is native MSE only, not all-media support.
+
+Reproduce the native measurements with a 1280×900 Linux X11 display, DPR 1,
+FFmpeg, X11/XTest, xwininfo, ImageMagick and Python; use a fresh browser
+profile and an optimized native browser for each run:
+
+```sh
+python3 tools/test_native_mse_cadence.py target/release/render-browser /tmp/render-720p 1280x720
+RENDER_BENCH_FIXTURE=/tmp/render-720p/benchmark-silent.mp4 \
+  python3 tools/test_native_mse_cadence.py target/release/render-browser /tmp/render-720p-repeat 1280x720
+```
+
+The optional fixture environment variable reuses the exact encoded bytes
+rather than re-encoding for a controlled comparison.
+
+For opt-in diagnostic runs, `RENDER_VIDEO_PROFILE=1` logs actual codec and
+color-conversion time, decoded/published picture counts and runtime/image
+publication time. `RENDER_STAGE_TIMING=1` logs the document render stages
+including CPU raster. `RENDER_VIDEO_SYNC_DECODE=1` selects the native
+synchronous control path. These switches are for diagnostic A/B only, not
+site-specific behavior or a hardware acceleration claim.
+
+### Actual native async A/B (optimized, diagnostics off)
+
+Exact optimized native candidate source `9a55e00d2251955fd2e5bb2ff13c8113b95a6bb1`,
+tree `22bb0b9e3d0095e43d2d93d5432f89ba6aa3be2d`, executable SHA-256
+`4d5d15c0bf6926073a41730b583e07e4c2d97c1e344f4e30af54cac93113fbba`.
+Both controls used the **same executable** and byte-identical source clips;
+each run used a fresh profile and actual X11 window with CPU softbuffer.
+The synchronous control set `RENDER_VIDEO_SYNC_DECODE=1`. Both modes
+completed all three six-second 30fps clips with real play, foreground
+click and trusted EOS. No decoder error was reported.
+
+| Source | Observed visible IDs, sync → async | Visible cadence, sync → async | Foreground click, sync → async | EOS wall time, sync → async | Peak RSS, sync → async |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 360p30 | 169 → 174 | 28.44 → 28.81/s | 50.4 → 49.4 ms | 6.04 → 6.09 s | 283.8 → 286.9 MiB |
+| 720p30 | 106 → 151 | 18.74 → 24.10/s | 117.8 → 33.9 ms | 6.15 → 6.39 s | 289.9 → 330.8 MiB |
+| 1080p30 | 20 → 176 | 2.99 → 25.43/s | 2622 → 33.7 ms | 6.75 → 7.09 s | 336.9 → 358.7 MiB |
+
+1080p achieved **8.51× observed visible cadence and 77.8× lower
+click-to-visible latency** versus the same-binary synchronous control,
+and 11.27× visible cadence versus the earlier 2.26/s master observation.
+It still did **not** play the six-second 1080p30 clip in six wall seconds:
+true 30fps and 4K acceptance remain open. This is one controlled pair per
+resolution, not a production percentile guarantee. 1080p active process
+CPU increased from 6.98 to 11.79 CPU seconds because the improved path
+actually presented many more pictures; memory remains explicitly bounded.
+The X11 sample median was 16.79 ms, but one async 1080p interval reached
+220 ms; the four observed ID gaps are therefore not asserted to be
+decoder or presenter drops.
+
+Separate diagnostic-enabled 1080p runs both decoded the complete **180
+pictures**, and the presentation stage published **22 sync vs 177 async**;
+the window sampled 17 vs 177 IDs. This distinguishes actual decoder output
+from presentation catch-up and sampling. Codec work was approximately 26.72
+ms/picture (sync) and 32.07 ms/picture (async with concurrent rendering and
+logging); full YUV→RGBA conversion was 13.14/13.15 ms/picture. Median
+runtime per changed publication fell from 262.81 ms to 0.138 ms; image
+store publication took 1.02/1.27 ms, CPU raster 7.89/9.56 ms. These
+diagnostic stage times are not the diagnostic-off A/B measurements and
+do not establish a GPU texture-upload timing. The remaining bottleneck is
+serial codec work plus full-resolution color conversion, not the old
+UI-thread decode batches.
+
+Actual optimized native semantics separately passed MSE stall at 1.5 s,
+visible freeze and resume, trusted append lifecycle and EOS at media time
+six. An independent 36-frame silent fixture in the actual native window
+verified pause pixels identical, exact 4.0 s seek ID 24, backward 0.5 s
+seek ID 3, final EOS ID 35 and source detach clearing the old video
+pixels without stale publication. Existing progressive pause/seek and
+trusted events passed unchanged. The final native-MSE-only wake cadence
+does not change the progressive 33 ms timer.
+
+## 4K video acceptance target
+
+The current portable AVC implementation intentionally rejects 3840×2160:
+the checked SPS dimensions/pixels, decoder picture memory and worker
+per-picture bounds are still 1920×1088. A 4K 8-bit YUV420 frame is about
+11.9 MiB; its packed RGBA equivalent is about 31.6 MiB. Merely raising
+the four-result queue's RGBA cap would retain over 126 MiB of pictures
+before decoder references, history, compressed input, raster surfaces or
+other tabs. Do not advertise 4K based on a MIME flag, upscaled image,
+reduced source resolution or a decoded single frame.
+
+The next milestones are:
+
+1. Retain checked immutable YUV planes or a real native surface rather than
+   unnecessarily allocating/copying a full RGBA frame on every decode.
+   Preserve exact BT.601/709/full/limited color and crop semantics; add
+   matrix/format coverage as independently tested. Use bounded dynamic
+   credits by actual coded dimensions, reference count and bytes across
+   worker results/history/media tabs. No blind memory-cap growth or unsafe
+   sharing across generations.
+2. Optimize the measured color-conversion and scalar decoder hot paths,
+   preserving exact reference state/PTS. Investigate independent IDR/GOP
+   parallelism only when dependency isolation is actually verified; cap
+   predecode bytes and preserve presentation order. The portable backend
+   remains available.
+3. Add optional capability-probed platform decoding (macOS VideoToolbox,
+   Windows MediaFoundation/D3D, Linux VA-API where supported) and native
+   YUV presentation. Require the actual backend to accept the codec/profile,
+   coded size and output surface; fall back explicitly when unavailable.
+   Cloud X11 software-only evidence cannot certify hardware acceleration.
+   Later verify common VP9/AV1 profiles and audio/A-V clock synchronization.
+4. Bounded streaming/fragment eviction and range requests must support
+   sustained 4K streams without accumulating compressed bytes; the current
+   16 MiB retained input is not sufficient for arbitrary long 4K media.
+5. Independently generate and verify actual 3840×2160 AVC 30fps then 60fps
+   silent test clips (actual coded dimensions, independently decoded ID
+   sequence), test both a real 4K display/surface and ordinary viewport
+   scaling, and verify color/pixel quality against the decoded source.
+   Native-window acceptance requires real play, pauses, seeks, EOS,
+   continuous observed frame cadence near the source rate, near-real-time
+   wall playback, foreground click latency below 100 ms under load, and
+   measured CPU/RSS/queue limits. Repeat the controlled comparison,
+   distinguish sampled/published/decoded frames, and report any platform
+   where hardware or real-time throughput is unverified.
+
+Only actual successful full-resolution native evidence may promote 4K
+support. No silent downgrade, public-site compatibility claim or hardware
+claim follows from the present 1080p worker milestone.
+
 ## Next gates
 
-1. Real AAC/Opus audio output and clock synchronization; multi-buffer
-   audio/video MSE and buffering, discontinuity and error recovery.
+1. Complete true real-time 1080p and actual 4K30/60 acceptance above,
+   including measured codec/color conversion, dynamic bytes and optional
+   native hardware surfaces. Continue real AAC/Opus audio output/clock
+   synchronization and multi-buffer audio/video MSE; no fake audio support.
 2. HTTP Range, cancellable streaming resource loading, off-UI-thread
    demux/decode and eviction; measure frame cadence and memory.
 3. Other common video codec paths (VP9/AV1 and WebM), adaptive track/codec

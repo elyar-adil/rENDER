@@ -249,6 +249,7 @@ pub struct JsRuntime {
     /// media pipeline with the standalone media host implementation.
     dom_video_states: BTreeMap<ObjectId, crate::value::VideoElementState>,
     legacy_video_constructed: bool,
+    native_background_mse: bool,
     media_source_registry: crate::video::source_registry::MediaSourceRegistry,
     media_source_observed_revision: Option<DomRevision>,
     media_source_constructed: bool,
@@ -551,6 +552,7 @@ impl JsRuntime {
             media_event_listeners: BTreeMap::new(),
             dom_video_states: BTreeMap::new(),
             legacy_video_constructed: false,
+            native_background_mse: false,
             media_source_registry: crate::video::source_registry::MediaSourceRegistry::default(),
             media_source_observed_revision: None,
             media_source_constructed: false,

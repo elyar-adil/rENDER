@@ -771,6 +771,26 @@ impl JsRuntime {
         self.with_video_state_mut(receiver, |state| state.mse_waiting = false);
     }
 
+    /// Native shell opts into background MSE decoding. Headless and typed
+    /// media retain deterministic synchronous virtual-clock behavior.
+    pub fn set_native_background_mse(&mut self, enabled: bool) {
+        self.native_background_mse = enabled;
+    }
+
+    /// Native media results may arrive between video frame deadlines.
+    #[must_use]
+    pub fn media_wake_interval(&self) -> Duration {
+        let active_background = self.native_background_mse
+            && self.media_source_registry.attached_media().any(|receiver| {
+                self.video_pipeline_handle(receiver)
+                    .is_some_and(|pipeline| {
+                        let pipeline = pipeline.borrow();
+                        pipeline.is_playing() || pipeline.is_seeking()
+                    })
+            });
+        Duration::from_millis(if active_background { 16 } else { 33 })
+    }
+
     /// Preserve the one decoder created by the append controller. Publish
     /// metadata only after initialization and a frame only after real decode.
     pub(in crate::runtime) fn mse_sync_video_after_append(
@@ -788,6 +808,13 @@ impl JsRuntime {
             return;
         }
         if initialized {
+            if self.native_background_mse {
+                let enabled = pipeline.borrow_mut().enable_background_decode();
+                if let Err(error) = enabled {
+                    self.fail_mse_video(receiver, &error.to_string());
+                    return;
+                }
+            }
             pipeline.borrow_mut().bind_to_node(node);
             self.with_video_state_mut(receiver, |state| {
                 state.media = Some(VideoMedia::from_pipeline(pipeline.clone()));
@@ -958,7 +985,9 @@ impl JsRuntime {
             self.queue_mse_event(source, "sourceended");
         }
         if let Some(pipeline) = self.video_pipeline_handle(receiver) {
-            pipeline.borrow_mut().pause_playback();
+            let mut pipeline = pipeline.borrow_mut();
+            pipeline.pause_playback();
+            pipeline.abort_background_decode();
         }
         self.realm
             .set_property(receiver, "paused".to_owned(), JsValue::Boolean(true));
@@ -2283,6 +2312,20 @@ mod tests {
         let request = harness.take_video_fetch();
         harness.settle_ok(request.id, TestMp4Builder::new().build());
         harness
+    }
+
+    #[test]
+    fn native_mse_wake_setting_does_not_change_progressive_clock_cadence() {
+        let mut harness = playing_harness(
+            "<!doctype html><p>video</p>",
+            "var v = new Video(); v.src='movie.mp4'; v.play();",
+        );
+        harness.runtime.set_native_background_mse(true);
+        assert!(harness.runtime.has_playing_video());
+        assert_eq!(
+            harness.runtime.media_wake_interval(),
+            Duration::from_millis(33)
+        );
     }
 
     #[test]
