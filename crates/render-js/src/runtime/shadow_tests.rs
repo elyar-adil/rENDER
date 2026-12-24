@@ -241,3 +241,53 @@ fn a_user_agent_click_is_composed_and_a_submit_is_not() {
         .to_lossy();
     assert_eq!(log, "click:host");
 }
+
+#[test]
+fn trusted_native_mouse_motion_is_typed_and_retargets_across_shadow() {
+    use render_dom::{ShadowRootMode, SlotAssignmentMode};
+    let mut dom = parse_document("<!doctype html><div id=host></div>").dom;
+    let host = dom
+        .nodes()
+        .find_map(|(node, _)| {
+            (dom.attribute(node, "id").ok().flatten() == Some("host")).then_some(node)
+        })
+        .unwrap();
+    let root = dom
+        .attach_shadow(host, ShadowRootMode::Open, false, SlotAssignmentMode::Named)
+        .unwrap();
+    let child = dom.create_element("button");
+    dom.set_attribute(child, "id", "inner").unwrap();
+    dom.append_child(root, child).unwrap();
+    let mut runtime = JsRuntime::new(&dom);
+    runtime.execute(&mut dom, r"
+        var log=[]; var host=document.getElementById('host');
+        function record(e) { log.push([e.type,e.target.id,e instanceof MouseEvent,e instanceof PointerEvent,e.isTrusted,e.view===window,e.clientX].join(':')); }
+        host.shadowRoot.addEventListener('pointermove',record);
+        host.shadowRoot.addEventListener('mousemove',record);
+        document.addEventListener('pointermove',record);
+        document.addEventListener('mousemove',record);
+    ").unwrap();
+    for name in ["pointermove", "mousemove"] {
+        runtime
+            .dispatch_dom_event(
+                &mut dom,
+                child,
+                name,
+                true,
+                true,
+                true,
+                &[("clientX", crate::JsValue::Number(24.0))],
+            )
+            .unwrap();
+    }
+    let actual = runtime
+        .execute(&mut dom, "log.join(',')")
+        .unwrap()
+        .value
+        .to_js_string()
+        .to_lossy();
+    assert_eq!(
+        actual,
+        "pointermove:inner:true:true:true:true:24,pointermove:host:true:true:true:true:24,mousemove:inner:true:false:true:true:24,mousemove:host:true:false:true:true:24"
+    );
+}

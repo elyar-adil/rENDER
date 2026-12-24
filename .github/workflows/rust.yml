@@ -160,13 +160,16 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
-    # Interleave the sorted canonical paths by index, keeping all variants of
-    # each file on the same runner. Two shards keep runtime below the recurring
-    # runner shutdown; the aggregate gate alone judges the full baseline.
+    # Interleave sorted canonical file paths, keeping every file's variants
+    # together. Four shorter shards reduce the work carried by each runner:
+    # even two shards have repeatedly been shut down before completion.
+    # Keep at most the prior two concurrent runners; only the aggregate
+    # judges the unchanged full baseline.
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
-        shard: [0, 1]
+        shard: [0, 1, 2, 3]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -215,8 +218,10 @@ jobs:
 
       - name: Execute assigned pinned test262 files
         env:
-          RENDER_TEST262_SHARD_COUNT: "2"
+          RENDER_TEST262_SHARD_COUNT: "4"
           RENDER_TEST262_SHARD_INDEX: ${{ matrix.shard }}
+          RENDER_TEST262_WORKERS: "2"
+          RENDER_TEST262_DIAGNOSTICS: "1"
           RENDER_TEST262_RUN_DIR: ${{ runner.temp }}/test262-shard
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
       - uses: actions/upload-artifact@v4
@@ -280,7 +285,7 @@ jobs:
           merge-multiple: false
       - name: Enforce original baseline over complete aggregated results
         env:
-          RENDER_TEST262_SHARD_COUNT: "2"
+          RENDER_TEST262_SHARD_COUNT: "4"
           RENDER_TEST262_AGGREGATE_DIR: ${{ runner.temp }}/test262-shards
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 

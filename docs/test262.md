@@ -28,6 +28,20 @@ runner 默认使用逻辑 CPU 一半、最多 8 个隔离 worker。协调器逐�
 - `RENDER_TEST262_MAX_FILES`：仅用于 runner 冒烟测试和吞吐基准，不可用于报告全量通过率。
 - `RENDER_TEST262_PATH_PREFIX`：仅运行指定测试目录，例如 `language`、`built-ins/Array`；与 `MAX_FILES` 组合时先过滤再截断。
 
+Linux CI 将同一个排序清单按文件索引取模分成 4 个互斥分片（同时最多 2 个 Linux
+分片 runner，每个 runner 固定 2 个 worker）。原来的 2 分片仍多次遇到外部 runner
+shutdown；此调整减少单 runner 工作量，并不证明已解决根因。所有 53,869 文件、
+103,199 个正常变体和 264 个 baseline 桶仍属于同一个全量门禁：每片完成并验证
+精确文件/变体清单，aggregate 校验 pin、源码 SHA、分片数量和索引，拒绝缺失、
+重复或不完整记录，再统一沿用原 baseline 阈值。Windows 仍独立全量运行；单文件
+30 秒和脚本 5,000 万步预算均不变，旧 timeout/crash 记录口径不变。
+
+`RENDER_TEST262_DIAGNOSTICS=1`（Linux CI 分片启用）在开始、每 15 秒及结束
+输出完成数量、最近正常完成的文件、各活跃 worker 的公开用例路径/耗时及 Linux
+RSS/HWM、可读时的 cgroup 内存/OOM 数值。资源计数不可读时显示缺失，诊断不
+改变测试结果；这些数据用于区分固定用例、长期内存增长和外部 runner 中断，不
+把外部中止误报为引擎 fail，也不把丢失分片当通过。
+
 runner 递归发现固定 revision 的 `third_party/test262/test/**/*.js`，当前共 53,869 个官方 JavaScript 文件。每个测试使用新的 `Dom` 和 `JsRuntime`，并将结果分为：
 
 - `pass`：测试按 test262 元数据完成；

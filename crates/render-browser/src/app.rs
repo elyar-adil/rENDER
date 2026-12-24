@@ -129,8 +129,8 @@ use render_core::interaction::hit_test::PointerDownMode;
 use render_core::navigation::HistoryEntry;
 
 use render_core::import_map::ImportMapMiss;
-use render_core::js::RuntimeLimits;
 use render_core::js::{DynamicModuleUnit, FetchOutcome, HistoryRequest, PendingFetch};
+use render_core::js::{JsValue, RuntimeLimits};
 use render_core::layout::PhysicalPoint;
 use render_core::module_graph::{ModuleGraph, module_key};
 use render_core::page::PageDomEvent;
@@ -373,6 +373,10 @@ pub(super) struct BrowserApp {
     pub(super) title_bar_clicks: TitleBarClickTracker,
     pub(super) address_clicks: AddressClickTracker,
     pub(super) left_pointer_down: bool,
+    /// Native primary press originated in web content, not browser chrome.
+    pub(super) primary_press_on_content: bool,
+    /// UI Events buttons mask for non-primary native mouse buttons.
+    pub(super) other_pointer_buttons: u16,
     pub(super) started_at: Instant,
 }
 
@@ -563,6 +567,8 @@ impl BrowserApp {
             title_bar_clicks: TitleBarClickTracker::default(),
             address_clicks: AddressClickTracker::default(),
             left_pointer_down: false,
+            primary_press_on_content: false,
+            other_pointer_buttons: 0,
             started_at: Instant::now(),
         };
         if let Some(page) = app.pages.get_mut(&active) {
@@ -4291,6 +4297,7 @@ impl BrowserApp {
     )]
     pub(super) fn handle_pointer_press(&mut self, event_loop: &ActiveEventLoop) {
         self.left_pointer_down = true;
+        self.primary_press_on_content = false;
         // A new press ends the previous active chain. Content presses install
         // their own chain in `handle_content_press`.
         self.set_content_active(None);
@@ -4432,6 +4439,7 @@ impl BrowserApp {
     }
 
     pub(super) fn handle_content_press(&mut self) {
+        self.primary_press_on_content = true;
         self.content_selecting = false;
         self.editor.set_focused(false);
         let id = self.tabs.active_id();
@@ -5360,7 +5368,237 @@ impl BrowserApp {
         }
     }
 
+    /// Do not send web events to native chrome, its popup menu, or a
+    /// chrome-originated drag which happens to cross the content area.
+    fn content_pointer_eligible(&self) -> bool {
+        self.hot == HitTarget::Content
+            && !self.scrollbar_hot
+            && self.scrollbar_drag.is_none()
+            && !self.address_selecting
+            && self.address_menu.is_none()
+            && self.drag.is_none()
+            && self.pressed.is_none()
+            && (!self.left_pointer_down || self.primary_press_on_content)
+    }
+
+    pub(super) fn update_other_pointer_button(&mut self, button: MouseButton, state: ElementState) {
+        let mask = match button {
+            MouseButton::Right => 2,
+            MouseButton::Middle => 4,
+            MouseButton::Back => 8,
+            MouseButton::Forward => 16,
+            _ => return,
+        };
+        if state == ElementState::Pressed {
+            self.other_pointer_buttons |= mask;
+        } else {
+            self.other_pointer_buttons &= !mask;
+        }
+    }
+
+    /// A mouse event targets an element, not a glyph text node. Use the same
+    /// committed paint/geometry hit as native hover; never turn the parent
+    /// iframe's painted image into an event dispatched in its outer document.
+    fn content_pointer_target(&self) -> Option<render_core::dom::NodeId> {
+        let page = self.pages.get(&self.tabs.active_id())?;
+        if page.frame.is_empty() && page.display_list.is_none() {
+            return None;
+        }
+        let dom = page.page.document().dom();
+        let mut target = self.content_hover_node_at_cursor().or_else(|| {
+            dom.children(dom.document())?.iter().copied().find(|node| {
+                matches!(
+                    dom.node(*node).map(render_core::dom::Node::kind),
+                    Some(render_core::dom::NodeKind::Element(_))
+                )
+            })
+        })?;
+        loop {
+            match dom.node(target)?.kind() {
+                render_core::dom::NodeKind::Element(element) => {
+                    if element.local_name.eq_ignore_ascii_case("iframe")
+                        || !dom.is_connected(target)
+                        || dom.root_node(target, true) != dom.document()
+                    {
+                        return None;
+                    }
+                    return Some(target);
+                }
+                _ => target = dom.parent(target)?,
+            }
+        }
+    }
+
+    /// Queue the primary mouse's actual movement in the DOM user-interaction
+    /// task source. CSSOM View coordinates are CSS pixels (the native chrome
+    /// is outside the page viewport); a stationary wheel scroll is not a
+    /// mouse movement. Pointer Events 3 §4.1.1 and §11 order the pointer event
+    /// before the compatibility mouse event.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "coordinate conversion and the paired event dictionary stay together"
+    )]
+    fn queue_content_pointer_move(&mut self, previous: Point, previously_over_content: bool) {
+        if !self.content_pointer_eligible()
+            || (previously_over_content
+                && previous.x.to_bits() == self.cursor.x.to_bits()
+                && previous.y.to_bits() == self.cursor.y.to_bits())
+        {
+            return;
+        }
+        let Some(target) = self.content_pointer_target() else {
+            return;
+        };
+        let Some(client) = self.content_cursor() else {
+            return;
+        };
+        let id = self.tabs.active_id();
+        let scale = self
+            .layout
+            .as_ref()
+            .map_or(1.0, |layout| layout.scale)
+            .max(f32::EPSILON);
+        let Some(page) = self.pages.get(&id) else {
+            return;
+        };
+        let page_point = Point {
+            x: client.x,
+            y: client.y + page.scroll.offset_y(),
+        };
+        // Wayland can intentionally withhold global window position. Use
+        // zero there rather than claiming the client origin is the screen.
+        let screen = self
+            .window
+            .as_ref()
+            .and_then(|window| window.inner_position().ok())
+            .map_or(Point::default(), |origin| Point {
+                x: (origin.x as f32 + self.cursor.x) / scale,
+                y: (origin.y as f32 + self.cursor.y) / scale,
+            });
+        let movement = if previously_over_content {
+            Point {
+                x: (self.cursor.x - previous.x) / scale,
+                y: (self.cursor.y - previous.y) / scale,
+            }
+        } else {
+            Point::default()
+        };
+        let buttons = self.other_pointer_buttons | u16::from(self.left_pointer_down);
+        let mouse_button = if buttons & 1 != 0 {
+            0.0
+        } else if buttons & 2 != 0 {
+            2.0
+        } else if buttons & 4 != 0 {
+            1.0
+        } else if buttons & 8 != 0 {
+            3.0
+        } else if buttons & 16 != 0 {
+            4.0
+        } else {
+            0.0
+        };
+        let number = |name: &str, value: f32| (name.to_owned(), JsValue::Number(f64::from(value)));
+        let boolean = |name: &str, value: bool| (name.to_owned(), JsValue::Boolean(value));
+        let mut common = vec![
+            number("clientX", client.x),
+            number("clientY", client.y),
+            number("x", client.x),
+            number("y", client.y),
+            number("pageX", page_point.x),
+            number("pageY", page_point.y),
+            number("screenX", screen.x),
+            number("screenY", screen.y),
+            number("movementX", movement.x),
+            number("movementY", movement.y),
+            number("detail", 0.0),
+            number("buttons", f32::from(buttons)),
+            boolean("ctrlKey", self.modifiers.control_key()),
+            boolean("shiftKey", self.modifiers.shift_key()),
+            boolean("altKey", self.modifiers.alt_key()),
+            boolean("metaKey", self.modifiers.super_key()),
+            ("relatedTarget".to_owned(), JsValue::Null),
+        ];
+        // Ordinary untransformed document-space boxes have a real padding
+        // edge in the committed layout. Do not fabricate local offsets for
+        // fixed/sticky/transform scopes whose hit-test geometry still lacks
+        // the required inverse transform.
+        let dom = page.page.document().dom();
+        let mut ancestor = Some(target);
+        let mut document_space = true;
+        while let Some(node) = ancestor {
+            if page.computed_styles.get(&node).is_some_and(|style| {
+                style
+                    .get("position")
+                    .is_some_and(|value| matches!(value.css_text(), "fixed" | "sticky"))
+                    || style
+                        .get("transform")
+                        .is_some_and(|value| value.css_text() != "none")
+            }) {
+                document_space = false;
+                break;
+            }
+            ancestor = dom.parent(node).or_else(|| dom.shadow_host(node));
+        }
+        if document_space
+            && let Some(rect) = page.fragments.as_ref().and_then(|fragments| {
+                fragments.iter().find_map(|fragment| {
+                    if fragment.source != Some(target) {
+                        return None;
+                    }
+                    match &fragment.kind {
+                        render_core::layout::FragmentKind::Box(geometry) => {
+                            Some(geometry.padding_rect())
+                        }
+                        render_core::layout::FragmentKind::Text(_) => None,
+                    }
+                })
+            })
+        {
+            common.push(number("offsetX", page_point.x - rect.origin.x));
+            common.push(number("offsetY", page_point.y - rect.origin.y));
+        }
+        let mut pointer = PageDomEvent::new(target, "pointermove")
+            .bubbles(true)
+            .cancelable(true)
+            .composed(true);
+        pointer.properties.clone_from(&common);
+        pointer.properties.extend([
+            number("button", -1.0),
+            number("pointerId", 1.0),
+            number("width", 1.0),
+            number("height", 1.0),
+            number("pressure", if buttons == 0 { 0.0 } else { 0.5 }),
+            number("tangentialPressure", 0.0),
+            number("tiltX", 0.0),
+            number("tiltY", 0.0),
+            number("twist", 0.0),
+            (
+                "altitudeAngle".to_owned(),
+                JsValue::Number(std::f64::consts::FRAC_PI_2),
+            ),
+            number("azimuthAngle", 0.0),
+            boolean("isPrimary", true),
+            ("pointerType".to_owned(), JsValue::String("mouse".into())),
+        ]);
+        let mut mouse = PageDomEvent::new(target, "mousemove")
+            .bubbles(true)
+            .cancelable(true)
+            .composed(true);
+        mouse.properties = common;
+        mouse.properties.push(number("button", mouse_button));
+        if let Some(page) = self.pages.get_mut(&id) {
+            let _ = page.page.queue_dom_event(pointer);
+            let _ = page.page.queue_dom_event(mouse);
+        }
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "preserve ordered native gesture, hover and event routing"
+    )]
     pub(super) fn handle_cursor_move(&mut self, position: PhysicalPosition<f64>) {
+        let previous_cursor = self.cursor;
+        let previously_over_content = self.content_pointer_eligible();
         self.cursor = Point {
             x: finite_f32(position.x),
             y: finite_f32(position.y),
@@ -5383,6 +5621,10 @@ impl BrowserApp {
             }
             self.cursor_icon = cursor_icon;
         }
+        self.queue_content_pointer_move(previous_cursor, previously_over_content);
+        let Some(layout) = &self.layout else {
+            return;
+        };
         if let Some(mut gesture) = self.page_gesture
             && self.left_pointer_down
         {
@@ -5461,8 +5703,16 @@ impl BrowserApp {
         self.schedule_content_hover();
     }
 
+    fn handle_cursor_left(&mut self) {
+        self.hot = HitTarget::Chrome;
+        self.scrollbar_hot = false;
+        self.clear_content_hover();
+        self.repaint_chrome();
+    }
+
     pub(super) fn handle_pointer_release(&mut self) {
         self.left_pointer_down = false;
+        self.primary_press_on_content = false;
         let had_pressed_chrome = self.pressed.take().is_some();
         // The active chain ends at the release, before the click's default
         // action, so a navigation cannot leave `:active` stuck on the document
@@ -6272,7 +6522,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 self.apply_chrome_theme(theme_from_winit(theme));
             }
             WindowEvent::CursorMoved { position, .. } => self.handle_cursor_move(position),
-            WindowEvent::CursorLeft { .. } => self.clear_content_hover(),
+            WindowEvent::CursorLeft { .. } => self.handle_cursor_left(),
             WindowEvent::MouseWheel { delta, .. } => self.handle_mouse_wheel(delta),
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
@@ -6284,11 +6534,12 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 button: MouseButton::Left,
                 ..
             } => self.handle_pointer_release(),
-            WindowEvent::MouseInput {
-                state: ElementState::Pressed,
-                button: MouseButton::Right,
-                ..
-            } => self.handle_context_menu_press(),
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.update_other_pointer_button(button, state);
+                if button == MouseButton::Right && state == ElementState::Pressed {
+                    self.handle_context_menu_press();
+                }
+            }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::Focused(true) => {
                 self.frame_damage.mark_full();
@@ -6301,6 +6552,8 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 self.address_menu = None;
                 self.close_content_editor();
                 self.left_pointer_down = false;
+                self.primary_press_on_content = false;
+                self.other_pointer_buttons = 0;
                 self.pressed = None;
                 self.set_content_active(None);
                 self.drag = None;

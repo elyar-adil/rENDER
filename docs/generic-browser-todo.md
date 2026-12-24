@@ -81,12 +81,21 @@ labelled as a deviation with its reason, not disguised as conformance.
 - Expand DOM mutation APIs used by hydration frameworks.
 - Implement missing query, traversal, and attribute reflection behavior.
 - Add event dispatch/bubbling/capture behavior closer to browsers.
-- Connect native pointer movement to trusted DOM `pointermove` and
-  `mousemove`, with correct target, coordinates, propagation and boundary
-  events. The current desktop updates native hover styling but these listeners
-  do not run; the native `scroll` listener does. Verify actual pointer motion
-  between distinct elements and a subsequent scroll mutate separate visible
-  markers without changing selection, click defaults or CSS hover.
+- The native desktop now queues a trusted typed primary-mouse `pointermove`
+  followed by its compatibility `mousemove` for actual content movement.
+  Targeting uses the existing paint/geometry hit test, with CSS-pixel
+  client/page coordinates, modifiers, button state, bubbling and composed
+  shadow retargeting; ordinary document-space boxes also get padding-edge
+  offsets. Browser chrome, scrollbars, chrome-originated drags and the
+  parent iframe image are excluded. Keep native movement and scroll-marker
+  fixtures as regressions.
+- Finish the remaining input model: pointer/mouse down/up and boundary
+  events, pointer capture and cancellation/default-action integration, chorded
+  button transitions, touch/pen, child-frame hit testing/realm routing, and
+  complete transformed/clipped/sticky and CSS pointer-events hit testing.
+  Do not confuse the current move pair with full Pointer Events conformance.
+  Official interactive WPT requires testdriver support, which the current
+  offline DOM harness does not provide.
 - Improve network-facing APIs needed by app bootstraps such as `fetch`-adjacent behavior if the engine chooses to support them.
 
 ## Priority 3: Custom Elements and Shadow DOM

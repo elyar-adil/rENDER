@@ -2936,6 +2936,8 @@ fn headless_app_with_render_worker(
         title_bar_clicks: render_browser::chrome::TitleBarClickTracker::default(),
         address_clicks: render_browser::chrome::AddressClickTracker::default(),
         left_pointer_down: false,
+        primary_press_on_content: false,
+        other_pointer_buttons: 0,
         screenshot: None,
         stylesheet_errors: 0,
         stylesheet_warnings: 0,
@@ -3168,6 +3170,118 @@ fn clicking_the_search_box_focuses_it_and_typing_renders_the_value() {
         "Enter must push a history entry for the form submission"
     );
     assert!(app.content_editor.is_none());
+}
+
+fn install_pointer_fixture(app: &mut BrowserApp, tab: TabId, scale: f32) {
+    let size = WindowSize::new(800, 600);
+    let layout = ChromeLayout::new(size.width, size.height, scale, app.tabs.tabs());
+    let viewport = css_content_viewport(size, layout.chrome_height, scale);
+    app.layout = Some(layout);
+    let page = app.pages.get_mut(&tab).unwrap();
+    let output = page
+        .page
+        .document()
+        .render_reference(DocumentRenderOptions {
+            layout: render_core::layout::LayoutOptions {
+                viewport: render_core::layout::PhysicalSize {
+                    width: viewport.width as f32,
+                    height: viewport.height as f32,
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    page.geometry = crate::frame::geometry_from_layout(&output.layout.fragments);
+    page.scroll.update_metrics(
+        output.layout.fragments.scrollable_content_size.height,
+        output.layout.fragments.viewport.height,
+    );
+    page.fragments = Some(Arc::new(output.layout.fragments));
+    page.display_list = Some(Arc::new(output.display.list));
+    page.computed_styles = output.styles;
+}
+
+fn pointer_log(app: &mut BrowserApp, tab: TabId, clear: bool) -> String {
+    let page = app.pages.get_mut(&tab).unwrap();
+    let _ = page.run_page_turns();
+    let dom = page.page.document().dom();
+    let root = find_id(dom, "log");
+    let value = dom
+        .attribute(root, "data-events")
+        .unwrap_or_default()
+        .unwrap_or("")
+        .to_owned();
+    if clear {
+        page.page
+            .queue_script(
+                "events=[]; document.getElementById('log').setAttribute('data-events','')",
+            )
+            .unwrap();
+        let _ = page.run_page_turns();
+    }
+    value
+}
+
+#[test]
+fn native_mouse_motion_queues_typed_pairs_with_scaled_and_scrolled_coordinates() {
+    let html = "<!doctype html><html id=log><style>html,body{margin:0;padding:0}#space{height:120px}#outer{width:200px;height:200px;background:#eee}#child{width:100px;height:100px;background:#abc}#tail{height:800px}</style><div id=space></div><div id=outer><div id=child></div></div><div id=tail></div>";
+    let (mut app, tab) = headless_app_with(html);
+    install_pointer_fixture(&mut app, tab, 2.0);
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script(r"
+        var events=[];
+        function record(e) {
+            events.push([e.type,e.target.id,e.currentTarget.id,e instanceof MouseEvent,e instanceof PointerEvent,e.isTrusted,e.bubbles,e.composed,e.cancelable,e.clientX,e.clientY,e.pageX,e.pageY,e.x,e.y,e.offsetX,e.offsetY,e.button,e.buttons,e.shiftKey,e.pointerType||'-',e.pressure===undefined?'-':e.pressure,e.view===window].join(':'));
+            document.getElementById('log').setAttribute('data-events',events.join('|'));
+        }
+        document.getElementById('outer').addEventListener('pointermove',record);
+        document.getElementById('outer').addEventListener('mousemove',record);
+    ").unwrap();
+    let _ = page.run_page_turns();
+    let chrome = app.layout.as_ref().unwrap().chrome_height;
+    app.modifiers = ModifiersState::SHIFT;
+    app.handle_cursor_move(PhysicalPosition::new(40.0, f64::from(chrome) + 280.0));
+    let events = pointer_log(&mut app, tab, true);
+    assert_eq!(
+        events,
+        "pointermove:child:outer:true:true:true:true:true:true:20:140:20:140:20:140:20:20:-1:0:true:mouse:0:true|mousemove:child:outer:true:false:true:true:true:true:20:140:20:140:20:140:20:20:0:0:true:-:-:true"
+    );
+
+    // The same document point after scrolling is a different client point.
+    // A real held secondary button is reflected in both events; PointerEvent
+    // move has button=-1 even while MouseEvent reports the right button.
+    let page = app.pages.get_mut(&tab).unwrap();
+    assert!(page.scroll.scroll_by(100.0));
+    app.update_other_pointer_button(winit::event::MouseButton::Right, ElementState::Pressed);
+    app.handle_cursor_move(PhysicalPosition::new(40.0, f64::from(chrome) + 80.0));
+    let events = pointer_log(&mut app, tab, true);
+    assert_eq!(
+        events,
+        "pointermove:child:outer:true:true:true:true:true:true:20:40:20:140:20:40:20:20:-1:2:true:mouse:0.5:true|mousemove:child:outer:true:false:true:true:true:true:20:40:20:140:20:40:20:20:2:2:true:-:-:true"
+    );
+    app.update_other_pointer_button(winit::event::MouseButton::Right, ElementState::Released);
+
+    // Browser chrome and a chrome-originated drag never leak mouse events to
+    // the page, even while crossing its visible rectangle.
+    app.handle_cursor_move(PhysicalPosition::new(5.0, 5.0));
+    assert_eq!(pointer_log(&mut app, tab, true), "");
+    app.left_pointer_down = true;
+    app.primary_press_on_content = false;
+    app.handle_cursor_move(PhysicalPosition::new(40.0, f64::from(chrome) + 80.0));
+    assert_eq!(pointer_log(&mut app, tab, false), "");
+}
+
+#[test]
+fn native_pointer_movement_does_not_target_an_outer_iframe_image() {
+    let html = "<!doctype html><html id=log><style>html,body{margin:0;padding:0}iframe{width:150px;height:100px;display:block;background:#abc}</style><iframe srcdoc='<p>inner</p>'></iframe>";
+    let (mut app, tab) = headless_app_with(html);
+    install_pointer_fixture(&mut app, tab, 1.0);
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script("var events=[]; document.addEventListener('pointermove',function(){document.getElementById('log').setAttribute('data-events','wrong')});document.addEventListener('mousemove',function(){document.getElementById('log').setAttribute('data-events','wrong')});").unwrap();
+    let _ = page.run_page_turns();
+    let chrome = app.layout.as_ref().unwrap().chrome_height;
+    app.handle_cursor_move(PhysicalPosition::new(30.0, f64::from(chrome) + 40.0));
+    assert_eq!(pointer_log(&mut app, tab, false), "");
 }
 
 #[test]

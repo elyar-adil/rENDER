@@ -518,6 +518,21 @@ fn run_parallel(paths: &[String], run_dir: &Path) -> io::Result<Summary> {
     }
 
     let started = Instant::now();
+    let diagnostics = env::var_os("RENDER_TEST262_DIAGNOSTICS").is_some_and(|value| value == "1");
+    let mut last_completed = None;
+    let mut previous_progress = summary.variants / 1_000;
+    let mut last_diagnostic = started;
+    if diagnostics {
+        eprintln!("test262 diagnostics enabled: workers={worker_count} case_timeout={timeout:?}");
+        log_worker_diagnostics(
+            &workers,
+            None,
+            completed.len(),
+            paths.len(),
+            summary.variants,
+            started.elapsed(),
+        );
+    }
     while !workers.is_empty() {
         match receiver.recv_timeout(Duration::from_millis(50)) {
             Ok(WorkerEvent::Line {
@@ -531,7 +546,7 @@ fn run_parallel(paths: &[String], run_dir: &Path) -> io::Result<Summary> {
                         // attributed to its successor's current path.
                         continue;
                     }
-                    handle_worker_line(
+                    if let Some(path) = handle_worker_line(
                         worker,
                         &line,
                         &mut pending,
@@ -539,7 +554,9 @@ fn run_parallel(paths: &[String], run_dir: &Path) -> io::Result<Summary> {
                         &mut completed,
                         &mut results,
                         &mut completed_file,
-                    )?;
+                    )? {
+                        last_completed = Some(path);
+                    }
                     if worker.current.is_none() {
                         assign_next(worker, &mut pending)?;
                     }
@@ -592,7 +609,12 @@ fn run_parallel(paths: &[String], run_dir: &Path) -> io::Result<Summary> {
             )?;
         }
         workers.retain(|_, worker| worker.current.is_some() || !pending.is_empty());
-        if summary.variants % 1_000 == 0 && summary.variants > 0 {
+        // Report once when crossing each checkpoint (even if a file's two
+        // variants jump over the exact multiple), rather than repeating a
+        // frozen percentage while waiting on a slow test.
+        let progress = summary.variants / 1_000;
+        if progress > previous_progress {
+            previous_progress = progress;
             eprintln!(
                 "test262 progress: completed_files={}/{} variants={} elapsed={:.1}s",
                 completed.len(),
@@ -601,9 +623,30 @@ fn run_parallel(paths: &[String], run_dir: &Path) -> io::Result<Summary> {
                 started.elapsed().as_secs_f64()
             );
         }
+        if diagnostics && last_diagnostic.elapsed() >= Duration::from_secs(15) {
+            log_worker_diagnostics(
+                &workers,
+                last_completed.as_deref(),
+                completed.len(),
+                paths.len(),
+                summary.variants,
+                started.elapsed(),
+            );
+            last_diagnostic = Instant::now();
+        }
         if pending.is_empty() && workers.values().all(|worker| worker.current.is_none()) {
             break;
         }
+    }
+    if diagnostics {
+        log_worker_diagnostics(
+            &workers,
+            last_completed.as_deref(),
+            completed.len(),
+            paths.len(),
+            summary.variants,
+            started.elapsed(),
+        );
     }
     for worker in workers.values_mut() {
         let _ = worker.child.kill();
@@ -612,6 +655,110 @@ fn run_parallel(paths: &[String], run_dir: &Path) -> io::Result<Summary> {
     results.flush()?;
     completed_file.flush()?;
     Ok(summary)
+}
+
+/// Only numeric kernel counters and public pinned test paths are logged;
+/// never dump process environments, command lines or test script contents.
+/// These diagnostics are best-effort, not an acceptance criterion.
+fn log_worker_diagnostics(
+    workers: &BTreeMap<usize, Worker>,
+    last_completed: Option<&str>,
+    completed: usize,
+    total: usize,
+    variants: usize,
+    elapsed: Duration,
+) {
+    let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let available = field_kib(&meminfo, "MemAvailable:");
+    let cgroup = linux_memory_cgroup();
+    eprintln!(
+        "test262 diagnostics: completed_files={completed}/{total} variants={variants} elapsed={:.1}s last_normal_completion={last_completed:?} host_available_kib={available:?} cgroup_current_bytes={:?} cgroup_limit_bytes={:?} cgroup_oom={:?} cgroup_oom_kill={:?}",
+        elapsed.as_secs_f64(),
+        cgroup.current,
+        cgroup.limit,
+        cgroup.oom,
+        cgroup.oom_kill
+    );
+    for (slot, worker) in workers {
+        if let Some((path, case_started)) = &worker.current {
+            let (rss, peak) = worker_memory(worker.child.id());
+            eprintln!(
+                "test262 active: slot={slot} pid={} generation={} case={path:?} case_elapsed={:.2}s rss_kib={rss:?} peak_rss_kib={peak:?}",
+                worker.child.id(),
+                worker.generation,
+                case_started.elapsed().as_secs_f64()
+            );
+        }
+    }
+}
+
+fn field_kib(text: &str, field: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next()? != field {
+            return None;
+        }
+        let value = fields.next()?.parse().ok()?;
+        (fields.next()? == "kB").then_some(value)
+    })
+}
+
+fn worker_memory(pid: u32) -> (Option<u64>, Option<u64>) {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    (field_kib(&status, "VmRSS:"), field_kib(&status, "VmHWM:"))
+}
+
+#[derive(Default)]
+struct MemoryCgroup {
+    current: Option<u64>,
+    limit: Option<u64>,
+    oom: Option<u64>,
+    oom_kill: Option<u64>,
+}
+
+fn numeric_field(text: &str, field: &str) -> Option<u64> {
+    text.lines().find_map(|line| {
+        let (name, value) = line.split_once(' ')?;
+        if name == field {
+            value.trim().parse().ok()
+        } else {
+            None
+        }
+    })
+}
+
+fn linux_memory_cgroup() -> MemoryCgroup {
+    let Ok(groups) = fs::read_to_string("/proc/self/cgroup") else {
+        return MemoryCgroup::default();
+    };
+    let Some(relative) = groups.lines().find_map(|line| line.strip_prefix("0::")) else {
+        // Older cgroup v1, or a non-Linux coordinator.
+        return MemoryCgroup::default();
+    };
+    // Read only the coordinator's own memory controls under the v2 mount.
+    // Namespaces may expose the group as the mount root or deny the files.
+    let relative = Path::new(relative.trim_start_matches('/'));
+    if relative
+        .components()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return MemoryCgroup::default();
+    }
+    let group = Path::new("/sys/fs/cgroup").join(relative);
+    let read_number = |name| {
+        fs::read_to_string(group.join(name))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    };
+    let events = fs::read_to_string(group.join("memory.events")).unwrap_or_default();
+    MemoryCgroup {
+        current: read_number("memory.current"),
+        limit: read_number("memory.max"),
+        oom: numeric_field(&events, "oom"),
+        oom_kill: numeric_field(&events, "oom_kill"),
+    }
 }
 
 fn env_usize(name: &str) -> Option<usize> {
@@ -687,29 +834,29 @@ fn handle_worker_line(
     completed: &mut BTreeSet<String>,
     results: &mut impl Write,
     completed_file: &mut impl Write,
-) -> io::Result<()> {
+) -> io::Result<Option<String>> {
     if let Some(payload) = line.strip_prefix("R\t") {
         if let Some(record) = parse_record(payload) {
             worker.records.push(record);
         }
-        return Ok(());
+        return Ok(None);
     }
     if let Some(payload) = line.strip_prefix("Q\t") {
         // Slice-process requeue: run these again before pulling new work.
         for path in payload.split('\t').rev() {
             pending.push_front(decode_field(path));
         }
-        return Ok(());
+        return Ok(None);
     }
     let Some(encoded_path) = line.strip_prefix("E\t") else {
-        return Ok(());
+        return Ok(None);
     };
     let path = decode_field(encoded_path);
     if worker.current.as_ref().map(|(current, _)| current) != Some(&path) {
         // A replaced worker's in-flight line can land after its successor
         // takes over the id; dropping the stale completion keeps the
         // coordinator alive (the replacement re-runs that test anyway).
-        return Ok(());
+        return Ok(None);
     }
     for record in worker.records.drain(..) {
         write_record(results, &record)?;
@@ -718,9 +865,9 @@ fn handle_worker_line(
     writeln!(completed_file, "{}", encode_field(&path))?;
     results.flush()?;
     completed_file.flush()?;
-    completed.insert(path);
+    completed.insert(path.clone());
     worker.current = None;
-    Ok(())
+    Ok(Some(path))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -739,6 +886,17 @@ fn replace_failed_worker(
     let Some(mut worker) = workers.remove(&id) else {
         return Ok(());
     };
+    if env::var_os("RENDER_TEST262_DIAGNOSTICS").is_some_and(|value| value == "1")
+        && let Some((path, case_started)) = &worker.current
+    {
+        let (rss, peak) = worker_memory(worker.child.id());
+        eprintln!(
+            "test262 worker replacement: slot={id} pid={} status={} case={path:?} case_elapsed={:.2}s rss_kib={rss:?} peak_rss_kib={peak:?}",
+            worker.child.id(),
+            status.label(),
+            case_started.elapsed().as_secs_f64()
+        );
+    }
     let _ = worker.child.kill();
     let _ = worker.child.wait();
     if let Some((path, _)) = worker.current.take() {
@@ -1899,6 +2057,19 @@ mod runner_tests {
     }
 
     #[test]
+    fn diagnostic_memory_fields_are_exact_numeric_counters() {
+        let status = "VmRSS: 12345 kB\nVmHWM: 67890 kB\nVmSize: 987654 kB\n";
+        assert_eq!(super::field_kib(status, "VmRSS:"), Some(12_345));
+        assert_eq!(super::field_kib(status, "VmHWM:"), Some(67_890));
+        assert_eq!(super::field_kib(status, "MemAvailable:"), None);
+        assert_eq!(super::field_kib("VmRSS: 9 MB", "VmRSS:"), None);
+        let events = "oom 2\noom_kill 1\noom_group_kill 0\n";
+        assert_eq!(super::numeric_field(events, "oom"), Some(2));
+        assert_eq!(super::numeric_field(events, "oom_kill"), Some(1));
+        assert_eq!(super::numeric_field(events, "oom_group"), None);
+    }
+
+    #[test]
     fn shard_partition_is_disjoint_and_complete() {
         let paths: Vec<_> = (0..11).map(|i| format!("case-{i:02}.js")).collect();
         let combined: Vec<_> = (0..3)
@@ -1948,11 +2119,11 @@ mod runner_tests {
     #[test]
     fn aggregate_rejects_missing_mismatched_and_corrupt_artifacts() {
         let output = TestOutput::new();
-        let paths = vec!["synthetic/a.js".to_owned(), "synthetic/b.js".to_owned()];
-        for index in 0..2 {
+        let paths = ["a", "b", "c", "d"].map(|name| format!("synthetic/{name}.js"));
+        for index in 0..4 {
             let directory = output.0.join(format!("test262-linux-shard-{index}"));
             std::fs::create_dir(&directory).unwrap();
-            let assigned = super::shard_paths(&paths, index, 2);
+            let assigned = super::shard_paths(&paths, index, 4);
             std::fs::write(
                 directory.join("completed.txt"),
                 format!("{}\n", assigned[0]),
@@ -1967,17 +2138,21 @@ mod runner_tests {
             std::fs::write(directory.join("results.tsv"), results).unwrap();
             std::fs::write(
                 directory.join("manifest.tsv"),
-                super::shard_manifest(index, 2, 1),
+                super::shard_manifest(index, 4, 1),
             )
             .unwrap();
         }
-        let aggregate = || super::aggregate_shards(&paths, 2, &output.0);
-        assert_eq!(aggregate().unwrap().counts, [0, 2, 0, 0, 0, 0]);
-        let second = output.0.join("test262-linux-shard-1");
+        let aggregate = || super::aggregate_shards(&paths, 4, &output.0);
+        assert_eq!(aggregate().unwrap().counts, [0, 4, 0, 0, 0, 0]);
+        let unexpected = output.0.join("test262-linux-shard-4");
+        std::fs::create_dir(&unexpected).unwrap();
+        assert!(aggregate().is_err());
+        std::fs::remove_dir(unexpected).unwrap();
+        let second = output.0.join("test262-linux-shard-3");
         let manifest = second.join("manifest.tsv");
         std::fs::write(&manifest, "wrong source/revision").unwrap();
         assert!(aggregate().is_err());
-        std::fs::write(&manifest, super::shard_manifest(1, 2, 1)).unwrap();
+        std::fs::write(&manifest, super::shard_manifest(3, 4, 1)).unwrap();
         std::fs::write(second.join("results.tsv"), "malformed row\n").unwrap();
         assert!(aggregate().is_err());
         std::fs::remove_dir_all(second).unwrap();
@@ -2003,9 +2178,54 @@ mod runner_tests {
         assert_eq!(super::baseline_regressions(&buckets, baseline).len(), 1);
     }
 
+    /// Verify normal canonical coverage before running any sample cases;
+    /// the actual gate still permits its original synthetic timeout/crash
+    /// variant labels, and keeps all per-file records strict.
+    fn verify_pinned_partition(paths: &[String], shard_count: usize) -> usize {
+        let partitions: Vec<_> = (0..shard_count)
+            .map(|index| super::shard_paths(paths, index, shard_count))
+            .collect();
+        assert_eq!(
+            partitions.iter().map(Vec::len).collect::<Vec<_>>(),
+            [13_468, 13_467, 13_467, 13_467]
+        );
+        assert_eq!(partitions.iter().map(Vec::len).sum::<usize>(), paths.len());
+        let union: BTreeSet<_> = partitions.iter().flatten().collect();
+        assert_eq!(union.len(), paths.len());
+        assert_eq!(union, paths.iter().collect());
+        let baseline = std::fs::read_to_string(super::BASELINE_PATH).unwrap();
+        let baseline_buckets: BTreeMap<_, _> = super::parse_baseline(&baseline)
+            .into_iter()
+            .map(|(bucket, _, total)| (bucket, total))
+            .collect();
+        let mut shard_buckets = BTreeMap::new();
+        let mut variant_counts = Vec::new();
+        for partition in &partitions {
+            let mut count = 0;
+            for path in partition {
+                let variants = super::completed_variants(path).len();
+                count += variants;
+                *shard_buckets
+                    .entry(super::baseline_bucket(path).to_owned())
+                    .or_default() += variants;
+            }
+            variant_counts.push(count);
+        }
+        let canonical_variants: usize = variant_counts.iter().sum();
+        assert_eq!(canonical_variants, 103_199);
+        assert_eq!(shard_buckets.len(), 264);
+        assert_eq!(shard_buckets, baseline_buckets);
+        println!(
+            "Pinned four shards: files={:?} normal_variants={variant_counts:?}",
+            partitions.iter().map(Vec::len).collect::<Vec<_>>()
+        );
+        canonical_variants
+    }
+
     #[test]
     #[ignore = "requires the real pinned corpus; run in conformance CI"]
     fn pinned_partition_and_real_shard_aggregation() {
+        const SHARDS: usize = 4;
         super::assert_pinned_revision();
         assert!(
             std::path::Path::new(super::TEST262_ROOT)
@@ -2014,30 +2234,9 @@ mod runner_tests {
         );
         let paths = super::discover_test_paths();
         assert_eq!(paths.len(), super::PINNED_FILES);
-        let left = super::shard_paths(&paths, 0, 2);
-        let right = super::shard_paths(&paths, 1, 2);
-        assert_eq!((left.len(), right.len()), (26_935, 26_934));
-        let union: BTreeSet<_> = left.iter().chain(&right).collect();
-        assert_eq!(union.len(), paths.len());
-        assert_eq!(union, paths.iter().collect());
-        let canonical_variants: usize = paths
-            .iter()
-            .map(|path| super::completed_variants(path).len())
-            .sum();
-        let shard_variants: usize = left
-            .iter()
-            .chain(&right)
-            .map(|path| super::completed_variants(path).len())
-            .sum();
-        assert_eq!(shard_variants, canonical_variants);
-        let baseline = std::fs::read_to_string(super::BASELINE_PATH).unwrap();
-        let baseline_variants: usize = super::parse_baseline(&baseline)
-            .iter()
-            .map(|(_, _, total)| total)
-            .sum();
-        assert_eq!(canonical_variants, baseline_variants);
+        let canonical_variants = verify_pinned_partition(&paths, SHARDS);
 
-        // Exercise real worker subprocesses, persisted records, both shard
+        // Exercise real worker subprocesses, persisted records, all four shard
         // validation paths and aggregate counts on representative official
         // files, including the normal special-case variant labels. This is a
         // targeted infrastructure test, not a full conformance gate.
@@ -2083,9 +2282,9 @@ mod runner_tests {
         sample.dedup();
         let output = TestOutput::new();
         let mut direct = Summary::default();
-        for index in 0..2 {
+        for index in 0..SHARDS {
             let directory = output.0.join(format!("test262-linux-shard-{index}"));
-            let assigned = super::shard_paths(&sample, index, 2);
+            let assigned = super::shard_paths(&sample, index, SHARDS);
             let measured = super::run_parallel(&assigned, &directory).unwrap();
             let records = super::validated_shard_records(&directory, &assigned).unwrap();
             assert_eq!(measured.variants, records.len());
@@ -2094,11 +2293,11 @@ mod runner_tests {
             }
             std::fs::write(
                 directory.join("manifest.tsv"),
-                super::shard_manifest(index, 2, assigned.len()),
+                super::shard_manifest(index, SHARDS, assigned.len()),
             )
             .unwrap();
         }
-        let aggregated = super::aggregate_shards(&sample, 2, &output.0).unwrap();
+        let aggregated = super::aggregate_shards(&sample, SHARDS, &output.0).unwrap();
         assert_eq!(aggregated.counts, direct.counts);
         assert_eq!(aggregated.buckets, direct.buckets);
         assert_eq!(aggregated.variants, direct.variants);

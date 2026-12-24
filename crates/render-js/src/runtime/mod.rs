@@ -1293,7 +1293,23 @@ impl JsRuntime {
         extra_properties: &[(&str, JsValue)],
     ) -> Result<bool, JsError> {
         self.ensure_prelude(dom);
-        let event = self.create_event_object(event_type, bubbles, cancelable, composed, true)?;
+        // Trusted mouse movement comes from the native embedding, not from
+        // script's generic Event constructor. Its interface and inherited
+        // prototype are observable.
+        let interface = match event_type {
+            "pointermove" => "PointerEvent",
+            "mousemove" => "MouseEvent",
+            _ => "Event",
+        };
+        let event = self
+            .create_event_object_of(interface, event_type, bubbles, cancelable, composed, true)?;
+        if interface != "Event" {
+            self.realm.set_property(
+                event,
+                "view".to_owned(),
+                JsValue::Object(self.realm.global_object()),
+            );
+        }
         for (name, value) in extra_properties {
             self.realm
                 .set_property(event, (*name).to_owned(), value.clone());
