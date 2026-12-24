@@ -263,12 +263,15 @@ fidelity and CSSOM `CSSStartingStyleRule` remain open.
 subregions and transformed regions. Implemented primitives: `feGaussianBlur` (premultiplied
 separable, SVG edge clamp), `feColorMatrix` (matrix/saturate/hueRotate/luminanceToAlpha),
 `feOffset`, `feBlend` (all W3C blend modes), `feComposite` (over/in/out/atop/xor/arithmetic),
-`feFlood`, `feMerge`/`feMergeNode`, `feDropShadow`, and existing `feMorphology`. Pixel tests cover
-edge falloff, exact matrices, offset coverage, blend/composite math, merge/flood, region and
-subregion clipping; unsupported primitives produce diagnostics and pass input through.
-`feTurbulence`, `feDisplacementMap`, `feImage`, `feComponentTransfer`, `feConvolveMatrix`,
-`feTile`, lighting primitives, `linearRGB` filter interpolation and fractional offsets remain
-open.
+`feFlood`, `feMerge`/`feMergeNode`, `feDropShadow`, `feMorphology`, `feTurbulence` (the normative
+Perlin turbulence algorithm with `baseFrequency`, `numOctaves`, `seed`, `stitchTiles` and
+`fractalNoise`/`turbulence`) and `feDisplacementMap` (`in2`, `scale`, `xChannelSelector`,
+`yChannelSelector`). Pixel tests cover edge falloff, exact matrices, offset coverage,
+blend/composite math, merge/flood, region and subregion clipping, deterministic noise and
+stitched tile wrapping, channel-selected displacement and turbulence-driven warping; unsupported
+primitives produce diagnostics and pass input through. `feImage`, `feComponentTransfer`,
+`feConvolveMatrix`, `feTile`, lighting primitives, `linearRGB` filter interpolation and
+fractional offsets remain open.
 
 **HTTP cache variants.** The private HTTP cache now implements RFC 9111 §4.1 `Vary`: field names
 are parsed case-insensitively, multiple variants per URL are stored side by side, lookup and

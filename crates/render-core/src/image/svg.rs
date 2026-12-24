@@ -24,8 +24,9 @@
 //! - `mask` references on shapes and groups, with offscreen alpha or
 //!   luminance compositing, `maskUnits` and `maskContentUnits`;
 //! - `filter` references with `feGaussianBlur`, `feColorMatrix`, `feOffset`,
-//!   `feBlend`, `feComposite`, `feFlood`, `feMerge`, `feDropShadow` and
-//!   `feMorphology`, composited through offscreen buffers, with
+//!   `feBlend`, `feComposite`, `feFlood`, `feMerge`, `feDropShadow`,
+//!   `feMorphology`, `feTurbulence` and `feDisplacementMap`, composited through
+//!   offscreen buffers, with
 //!   `filterUnits`, `primitiveUnits`, filter-region percentages/primitive
 //!   subregions, CSS blend modes, and Porter-Duff plus arithmetic
 //!   compositing. Unsupported primitives and units use a documented visible
@@ -2146,8 +2147,9 @@ struct FilterRegion {
 /// buffer, and the result is composited through the filter region.
 ///
 /// Supported primitives are `feGaussianBlur`, `feColorMatrix`, `feOffset`,
-/// `feBlend`, `feComposite`, `feFlood`, `feMerge`, `feDropShadow` and
-/// `feMorphology`; a chain is processed in document order, with `result`
+/// `feBlend`, `feComposite`, `feFlood`, `feMerge`, `feDropShadow`,
+/// `feMorphology`, `feTurbulence` and `feDisplacementMap`; a chain is processed
+/// in document order, with `result`
 /// names and `in`/`in2` references. `filterUnits`, `primitiveUnits` and
 /// percentage lengths are resolved against the object bounding box or the
 /// viewport; each primitive's `x`/`y`/`width`/`height` subregion clips its
@@ -2491,6 +2493,116 @@ fn paint_filtered_element(
                     radius_x * scale_x,
                     radius_y * scale_y,
                     operator.eq_ignore_ascii_case("dilate"),
+                )
+            }
+            "feTurbulence" => {
+                let (mut freq_x, mut freq_y) =
+                    parse_number_pair(attribute(primitive, "baseFrequency").unwrap_or("0"));
+                if freq_x < 0.0 || freq_y < 0.0 {
+                    filter_diagnostic(
+                        diagnostics,
+                        primitive,
+                        "negative baseFrequency is invalid; clamped to zero",
+                    );
+                }
+                freq_x = freq_x.max(0.0);
+                freq_y = freq_y.max(0.0);
+                if object_primitives {
+                    freq_x /= bounds.width.max(0.0001);
+                    freq_y /= bounds.height.max(0.0001);
+                }
+                let num_octaves = attribute(primitive, "numOctaves")
+                    .and_then(|raw| raw.trim().parse::<i32>().ok())
+                    .unwrap_or(1);
+                if num_octaves < 0 {
+                    filter_diagnostic(
+                        diagnostics,
+                        primitive,
+                        "negative numOctaves is invalid; clamped to zero",
+                    );
+                }
+                // Filter Effects 1 §9.21 permits clamping octaves for 8-bit
+                // channels; nine octaves already fall below 1/256 amplitude.
+                let num_octaves = num_octaves.clamp(0, 9) as usize;
+                let seed = attribute(primitive, "seed")
+                    .and_then(|raw| raw.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0) as i64;
+                let stitch = match attribute(primitive, "stitchTiles")
+                    .unwrap_or("noStitch")
+                    .trim()
+                {
+                    "stitch" => true,
+                    "noStitch" => false,
+                    other => {
+                        filter_diagnostic(
+                            diagnostics,
+                            primitive,
+                            format!("unsupported stitchTiles `{other}`; used `noStitch`"),
+                        );
+                        false
+                    }
+                };
+                let fractal_sum = match attribute(primitive, "type").unwrap_or("turbulence").trim()
+                {
+                    "turbulence" => false,
+                    "fractalNoise" => true,
+                    other => {
+                        filter_diagnostic(
+                            diagnostics,
+                            primitive,
+                            format!("unsupported turbulence type `{other}`; used `turbulence`"),
+                        );
+                        false
+                    }
+                };
+                turbulence_pixels(
+                    raster.width,
+                    raster.height,
+                    element_transform.inverse().unwrap_or(Affine::IDENTITY),
+                    region.local,
+                    (f64::from(freq_x), f64::from(freq_y)),
+                    num_octaves,
+                    seed,
+                    stitch,
+                    fractal_sum,
+                )
+            }
+            "feDisplacementMap" => {
+                let scale = attribute(primitive, "scale")
+                    .and_then(|raw| raw.trim().parse::<f32>().ok())
+                    .unwrap_or(0.0);
+                let (horizontal_scale, vertical_scale) = if object_primitives {
+                    (scale * bounds.width, scale * bounds.height)
+                } else {
+                    (scale, scale)
+                };
+                let mut selector = |name: &str| -> usize {
+                    match attribute(primitive, name).unwrap_or("A").trim() {
+                        "R" | "r" => 0,
+                        "G" | "g" => 1,
+                        "B" | "b" => 2,
+                        "A" | "a" => 3,
+                        other => {
+                            filter_diagnostic(
+                                diagnostics,
+                                primitive,
+                                format!("unsupported {name} `{other}`; used `A`"),
+                            );
+                            3
+                        }
+                    }
+                };
+                let x_channel = selector("xChannelSelector");
+                let y_channel = selector("yChannelSelector");
+                displacement_map_pixels(
+                    &input,
+                    &input2,
+                    raster.width,
+                    raster.height,
+                    horizontal_scale * scale_x,
+                    vertical_scale * scale_y,
+                    x_channel,
+                    y_channel,
                 )
             }
             name => {
@@ -3309,6 +3421,326 @@ fn blur_axis(
                 }
             }
             output[y as usize * width as usize + x as usize] = sum;
+        }
+    }
+    output
+}
+
+// --- feTurbulence / feDisplacementMap (Filter Effects 1 §9.21, §9.11) ---
+
+const RAND_M: i64 = 2_147_483_647;
+const RAND_A: i64 = 16_807;
+const RAND_Q: i64 = 127_773;
+const RAND_R: i64 = 2_836;
+const B_SIZE: usize = 0x100;
+const B_SIZE_I64: i64 = 0x100;
+const PERLIN_N: i32 = 0x1000;
+
+/// Park–Miller generator from the normative `feTurbulence` reference code.
+fn setup_seed(mut seed: i64) -> i64 {
+    if seed <= 0 {
+        seed = -(seed % (RAND_M - 1)) + 1;
+    }
+    seed.min(RAND_M - 1)
+}
+
+fn next_rand(seed: &mut i64) -> i64 {
+    let mut result = RAND_A * (*seed % RAND_Q) - RAND_R * (*seed / RAND_Q);
+    if result <= 0 {
+        result += RAND_M;
+    }
+    *seed = result;
+    result
+}
+
+#[derive(Clone, Copy)]
+struct StitchInfo {
+    width: i32,
+    height: i32,
+    wrap_x: i32,
+    wrap_y: i32,
+}
+
+/// The permutation and gradient tables of the Perlin turbulence algorithm.
+///
+/// All four channels share one lattice permutation, while each channel gets
+/// its own unit gradient vectors, generated in R, G, B, A order from the seed.
+struct TurbulenceTables {
+    selector: [usize; B_SIZE + B_SIZE + 2],
+    gradient: Box<[[(f64, f64); B_SIZE + B_SIZE + 2]]>,
+}
+
+impl TurbulenceTables {
+    fn new(seed: i64) -> Self {
+        let mut seed = setup_seed(seed);
+        let mut selector = [0usize; B_SIZE + B_SIZE + 2];
+        let mut gradient = vec![[(0.0, 0.0); B_SIZE + B_SIZE + 2]; 4].into_boxed_slice();
+        for channel_gradient in &mut *gradient {
+            for i in 0..B_SIZE {
+                selector[i] = i;
+                loop {
+                    let gx =
+                        f64::from(((next_rand(&mut seed) % (2 * B_SIZE_I64)) - B_SIZE_I64) as i32)
+                            / B_SIZE as f64;
+                    let gy =
+                        f64::from(((next_rand(&mut seed) % (2 * B_SIZE_I64)) - B_SIZE_I64) as i32)
+                            / B_SIZE as f64;
+                    if gx == 0.0 && gy == 0.0 {
+                        continue;
+                    }
+                    let length = gx.hypot(gy);
+                    // Reject vectors longer than a unit circle, as the
+                    // reference algorithm does.
+                    if length > 1.0 {
+                        continue;
+                    }
+                    channel_gradient[i] = (gx / length, gy / length);
+                    break;
+                }
+            }
+        }
+        let mut i = B_SIZE - 1;
+        while i > 0 {
+            let j = (next_rand(&mut seed) as usize) % B_SIZE;
+            selector.swap(i, j);
+            i -= 1;
+        }
+        for i in 0..B_SIZE + 2 {
+            selector[B_SIZE + i] = selector[i];
+            for channel_gradient in &mut *gradient {
+                channel_gradient[B_SIZE + i] = channel_gradient[i];
+            }
+        }
+        Self { selector, gradient }
+    }
+
+    #[allow(
+        clippy::many_single_char_names,
+        reason = "variable names follow the normative Perlin turbulence pseudocode"
+    )]
+    fn noise2(&self, channel: usize, vec: [f64; 2], stitch: Option<&StitchInfo>) -> f64 {
+        let t = vec[0] + f64::from(PERLIN_N);
+        let mut bx0 = t as i32;
+        let mut bx1 = bx0 + 1;
+        let rx0 = t - f64::from(bx0);
+        let rx1 = rx0 - 1.0;
+        let t = vec[1] + f64::from(PERLIN_N);
+        let mut by0 = t as i32;
+        let mut by1 = by0 + 1;
+        let ry0 = t - f64::from(by0);
+        let ry1 = ry0 - 1.0;
+        if let Some(info) = stitch {
+            if bx0 >= info.wrap_x {
+                bx0 -= info.width;
+            }
+            if bx1 >= info.wrap_x {
+                bx1 -= info.width;
+            }
+            if by0 >= info.wrap_y {
+                by0 -= info.height;
+            }
+            if by1 >= info.wrap_y {
+                by1 -= info.height;
+            }
+        }
+        let bx0 = (bx0 as usize) & 0xff;
+        let bx1 = (bx1 as usize) & 0xff;
+        let by0 = (by0 as usize) & 0xff;
+        let by1 = (by1 as usize) & 0xff;
+        let i = self.selector[bx0];
+        let j = self.selector[bx1];
+        let b00 = self.selector[i + by0];
+        let b10 = self.selector[j + by0];
+        let b01 = self.selector[i + by1];
+        let b11 = self.selector[j + by1];
+        let sx = s_curve(rx0);
+        let sy = s_curve(ry0);
+        let g = &self.gradient[channel];
+        let u = rx0.mul_add(g[b00].0, ry0 * g[b00].1);
+        let v = rx1.mul_add(g[b10].0, ry0 * g[b10].1);
+        let a = lerp(sx, u, v);
+        let u = rx0.mul_add(g[b01].0, ry1 * g[b01].1);
+        let v = rx1.mul_add(g[b11].0, ry1 * g[b11].1);
+        let b = lerp(sx, u, v);
+        lerp(sy, a, b)
+    }
+
+    fn turbulence(
+        &self,
+        channel: usize,
+        point: [f64; 2],
+        base_freq: (f64, f64),
+        num_octaves: usize,
+        fractal_sum: bool,
+        stitch: Option<&StitchInfo>,
+    ) -> f64 {
+        let mut vec = [point[0] * base_freq.0, point[1] * base_freq.1];
+        let mut ratio = 1.0;
+        let mut sum = 0.0;
+        let mut stitch = stitch.copied();
+        for _ in 0..num_octaves {
+            let noise = self.noise2(channel, vec, stitch.as_ref());
+            sum += if fractal_sum {
+                noise / ratio
+            } else {
+                noise.abs() / ratio
+            };
+            vec[0] *= 2.0;
+            vec[1] *= 2.0;
+            ratio *= 2.0;
+            if let Some(info) = &mut stitch {
+                info.width *= 2;
+                info.wrap_x = 2 * info.wrap_x - PERLIN_N;
+                info.height *= 2;
+                info.wrap_y = 2 * info.wrap_y - PERLIN_N;
+            }
+        }
+        sum
+    }
+}
+
+fn s_curve(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn lerp(t: f64, a: f64, b: f64) -> f64 {
+    a + t * (b - a)
+}
+
+/// Snap the base frequencies to an integral number of Perlin tiles across the
+/// filter subregion and return the matching stitch information.
+fn stitch_info(tile: Bounds, base_freq: (f64, f64)) -> Option<(StitchInfo, (f64, f64))> {
+    let width = f64::from(tile.width);
+    let height = f64::from(tile.height);
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let mut freq_x = base_freq.0;
+    let mut freq_y = base_freq.1;
+    if freq_x != 0.0 {
+        let low = (width * freq_x).floor() / width;
+        let high = (width * freq_x).ceil() / width;
+        freq_x = if low > 0.0 && freq_x / low < high / freq_x {
+            low
+        } else {
+            high
+        };
+    }
+    if freq_y != 0.0 {
+        let low = (height * freq_y).floor() / height;
+        let high = (height * freq_y).ceil() / height;
+        freq_y = if low > 0.0 && freq_y / low < high / freq_y {
+            low
+        } else {
+            high
+        };
+    }
+    let tile_w = (width * freq_x + 0.5) as i32;
+    let tile_h = (height * freq_y + 0.5) as i32;
+    Some((
+        StitchInfo {
+            width: tile_w,
+            height: tile_h,
+            wrap_x: (f64::from(tile.x) * freq_x + f64::from(PERLIN_N)) as i32 + tile_w,
+            wrap_y: (f64::from(tile.y) * freq_y + f64::from(PERLIN_N)) as i32 + tile_h,
+        },
+        (freq_x, freq_y),
+    ))
+}
+
+/// Synthesize Perlin turbulence over the whole filter primitive subregion.
+///
+/// Each device pixel is mapped back into the element's user space so that
+/// `baseFrequency` is expressed in the filter's coordinate system.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one call carries the normative feTurbulence parameters"
+)]
+fn turbulence_pixels(
+    width: u32,
+    height: u32,
+    inverse: Affine,
+    tile: Bounds,
+    base_freq: (f64, f64),
+    num_octaves: usize,
+    seed: i64,
+    stitch_tiles: bool,
+    fractal_sum: bool,
+) -> Vec<Color> {
+    let tables = TurbulenceTables::new(seed);
+    let (freq, stitch) = match stitch_tiles.then(|| stitch_info(tile, base_freq)).flatten() {
+        Some((info, adjusted)) => (adjusted, Some(info)),
+        None => (base_freq, None),
+    };
+    let mut output = vec![Color::TRANSPARENT; width as usize * height as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let (px, py) = inverse.apply(x as f32, y as f32);
+            let point = [f64::from(px), f64::from(py)];
+            let mut channels = [0u8; 4];
+            for (channel, slot) in channels.iter_mut().enumerate() {
+                let value = tables.turbulence(
+                    channel,
+                    point,
+                    freq,
+                    num_octaves,
+                    fractal_sum,
+                    stitch.as_ref(),
+                );
+                let mapped = if fractal_sum {
+                    f64::midpoint(value, 1.0)
+                } else {
+                    value
+                };
+                *slot = (mapped.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+            output[y as usize * width as usize + x as usize] =
+                Color::rgba(channels[0], channels[1], channels[2], channels[3]);
+        }
+    }
+    output
+}
+
+/// Spatially displace `source` by the non-premultiplied channel values of
+/// `map`: `P'(x,y) = P(x + scale_x * (XC - 0.5), y + scale_y * (YC - 0.5))`.
+///
+/// Filter Effects 1 leaves the interpolation method unspecified; nearest
+/// neighbour sampling keeps the mapping deterministic, and out-of-bounds
+/// samples become transparent black.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one call carries the two inputs and feDisplacementMap parameters"
+)]
+fn displacement_map_pixels(
+    source: &[Color],
+    map: &[Color],
+    width: u32,
+    height: u32,
+    scale_x: f32,
+    scale_y: f32,
+    x_channel: usize,
+    y_channel: usize,
+) -> Vec<Color> {
+    if source.len() != map.len() || width == 0 || height == 0 {
+        return source.to_vec();
+    }
+    let mut output = vec![Color::TRANSPARENT; source.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let index = y as usize * width as usize + x as usize;
+            let pixel = map[index];
+            let channels = [pixel.red, pixel.green, pixel.blue, pixel.alpha];
+            let dx = scale_x * (f32::from(channels[x_channel]) / 255.0 - 0.5);
+            let dy = scale_y * (f32::from(channels[y_channel]) / 255.0 - 0.5);
+            let sample_x = (f64::from(x) + f64::from(dx)).round() as i64;
+            let sample_y = (f64::from(y) + f64::from(dy)).round() as i64;
+            if sample_x >= 0
+                && sample_y >= 0
+                && sample_x < i64::from(width)
+                && sample_y < i64::from(height)
+            {
+                output[index] = source[sample_y as usize * width as usize + sample_x as usize];
+            }
         }
     }
     output
@@ -6244,14 +6676,14 @@ mod tests {
     fn unsupported_filter_primitives_keep_their_input_and_are_reported() {
         let svg = br#"<svg width="10" height="10"><defs>
             <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10">
-              <feTurbulence baseFrequency="0.5"/>
+              <feTile/>
             </filter></defs>
             <rect x="2" y="2" width="6" height="6" fill="red" filter="url(#f)"/></svg>"#;
         let (image, diagnostics) =
             decode_svg_with_diagnostics(svg, ImageLimits::default()).expect("decodes");
         assert_eq!(image.pixel(4, 4), Some(Color::rgb(255, 0, 0)));
         assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].element, "feTurbulence");
+        assert_eq!(diagnostics[0].element, "feTile");
     }
 
     #[test]
@@ -6327,5 +6759,104 @@ mod tests {
         assert_eq!(image.pixel(4, 5), Some(Color::rgb(255, 0, 0)));
         assert_eq!(image.pixel(9, 5), Some(Color::rgb(255, 0, 0)));
         assert_eq!(image.pixel(10, 5), Some(Color::TRANSPARENT));
+    }
+
+    #[test]
+    fn fe_turbulence_generates_deterministic_perlin_noise() {
+        let render = |seed: &str| -> Vec<Color> {
+            let svg = format!(
+                r#"<svg width="16" height="16"><defs>
+                    <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+                      <feTurbulence type="turbulence" baseFrequency="0.1" numOctaves="2" seed="{seed}"/>
+                    </filter></defs>
+                    <rect width="16" height="16" filter="url(#f)"/></svg>"#
+            );
+            let image = decode_svg(svg.as_bytes(), ImageLimits::default()).expect("decodes");
+            let mut pixels = Vec::new();
+            for y in 0..16 {
+                for x in 0..16 {
+                    pixels.push(image.pixel(x, y).unwrap());
+                }
+            }
+            pixels
+        };
+        let a = render("7");
+        let b = render("7");
+        let c = render("8");
+        assert_eq!(a, b, "the same seed must produce identical noise");
+        assert_ne!(a, c, "different seeds must produce different noise");
+        // Perlin noise is zero at integer lattice points, so a few samples
+        // legitimately have zero alpha; the field as a whole is non-empty.
+        assert!(a.iter().any(|pixel| pixel.alpha > 0));
+        let distinct: std::collections::BTreeSet<_> = a
+            .iter()
+            .map(|p| (p.red, p.green, p.blue, p.alpha))
+            .collect();
+        assert!(distinct.len() > 8, "noise should vary across pixels");
+    }
+
+    #[test]
+    fn fe_turbulence_stitch_tiles_wrap_at_the_tile_boundary() {
+        let tile = super::Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 16.0,
+            height: 16.0,
+        };
+        let (info, freq) = super::stitch_info(tile, (0.13, 0.13)).expect("stitch info");
+        assert!((freq.0 - 0.125).abs() < 1e-9, "frequency snaps to 2/16");
+        let tables = super::TurbulenceTables::new(3);
+        for channel in 0..4 {
+            let start = tables.turbulence(channel, [0.0, 8.0], freq, 2, true, Some(&info));
+            let end = tables.turbulence(channel, [16.0, 8.0], freq, 2, true, Some(&info));
+            assert!(
+                (start - end).abs() < 1e-9,
+                "channel {channel} wraps seamlessly"
+            );
+        }
+        let svg = br#"<svg width="16" height="16"><defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+              <feTurbulence type="fractalNoise" baseFrequency="0.13" numOctaves="2"
+                seed="3" stitchTiles="stitch"/>
+            </filter></defs>
+            <rect width="16" height="16" filter="url(#f)"/></svg>"#;
+        let (image, diagnostics) =
+            decode_svg_with_diagnostics(svg, ImageLimits::default()).expect("decodes");
+        assert_eq!(diagnostics, []);
+        assert!(image.pixel(4, 4).unwrap().alpha > 0);
+    }
+
+    #[test]
+    fn fe_displacement_map_shifts_source_by_the_selected_channel() {
+        let svg = br##"<svg width="16" height="16"><defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+              <feFlood flood-color="#ff0000" result="map"/>
+              <feDisplacementMap in="SourceGraphic" in2="map" scale="4"
+                xChannelSelector="R" yChannelSelector="R"/>
+            </filter></defs>
+            <rect x="4" y="4" width="4" height="4" fill="blue" filter="url(#f)"/></svg>"##;
+        let image = decode_svg(svg, ImageLimits::default()).expect("decodes");
+        // R=255 gives XC=YC=1, so P'(x,y) samples P(x+2, y+2): the blue
+        // square (4..8) appears at (2..6) in the output.
+        assert_eq!(image.pixel(1, 1), Some(Color::TRANSPARENT));
+        assert_eq!(image.pixel(3, 3), Some(Color::rgb(0, 0, 255)));
+        assert_eq!(image.pixel(5, 5), Some(Color::rgb(0, 0, 255)));
+        assert_eq!(image.pixel(6, 6), Some(Color::TRANSPARENT));
+    }
+
+    #[test]
+    fn fe_displacement_map_composes_with_turbulence() {
+        let svg = br#"<svg width="16" height="16"><defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+              <feTurbulence type="turbulence" baseFrequency="0.2" numOctaves="1"
+                seed="1" result="noise"/>
+              <feDisplacementMap in="SourceGraphic" in2="noise" scale="6"
+                xChannelSelector="R" yChannelSelector="G"/>
+            </filter></defs>
+            <rect x="4" y="4" width="8" height="8" fill="red" filter="url(#f)"/></svg>"#;
+        let (image, diagnostics) =
+            decode_svg_with_diagnostics(svg, ImageLimits::default()).expect("decodes");
+        assert_eq!(diagnostics, []);
+        assert_eq!(image.pixel(8, 8), Some(Color::rgb(255, 0, 0)));
     }
 }

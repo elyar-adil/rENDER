@@ -1,3 +1,19 @@
+# 交接文档 (2026-12-24) — SVG `feTurbulence` / `feDisplacementMap`
+
+## 本轮推进
+
+- **SVG Filter Effects 1 §9.21 / §9.11**：`crates/render-core/src/image/svg.rs` 新增 `feTurbulence` 与 `feDisplacementMap`，按 W3C 规范参考算法逐行移植 Park–Miller 伪随机序列、Perlin 梯度/置换表、`s_curve` 插值、`numOctaves` 分形求和、`stitchTiles` 频率吸附与晶格环绕、`fractalNoise`/`turbulence` 输出映射；设备像素经逆仿射变换回 user space，使 `baseFrequency` 在带平移/缩放的 SVG 中仍按用户坐标解释。`feDisplacementMap` 按 `P'(x,y) ← P(x + scale·(XC − 0.5), y + scale·(YC − 0.5))` 采样 `in`，从 `in2` 取非预乘通道值（默认 `A`），支持 `objectBoundingBox` primitiveUnits 与通道选择诊断。规范未固定插值方式，采用最近邻采样保证确定性。
+- 新增 4 个像素/算法测试：同 seed 噪声确定性、不同 seed 差异、stitched 边界无缝环绕、通道选择位移、与 `feTurbulence` 串联形变；原 `unsupported_filter_primitives_keep_their_input_and_are_reported` 改用 `feTile` 作为不支持原语样本。
+- 同步 `docs/capability_matrix.md` 与 `svg.rs` 模块/函数文档。
+
+## 验证
+
+```text
+cargo test -p render-core --lib image::svg::tests    84 passed, 0 failed
+cargo fmt --all --check                              clean
+cargo clippy --workspace --all-targets -- -D warnings clean (Rust 1.99)
+```
+
 # 交接文档 (2026-12-23) — 体检收口、`::part()`/`exportparts` 与 Rust 1.99 兼容
 
 ## 体检发现
