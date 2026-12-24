@@ -1052,6 +1052,7 @@ impl JsRuntime {
             source: None,
             source_name: self.script_filename.clone(),
             activation,
+            numeric_vm: std::cell::OnceCell::new(),
         }));
         // Spec: the `name` of an anonymous function in progress is the empty
         // string (anonymous arrows included); `length` counts parameters
@@ -8736,7 +8737,10 @@ impl JsRuntime {
                     None => result,
                 }
             }
-            Ok(()) => self.evaluate_statements(dom, &function.body),
+            Ok(()) => match self.try_numeric_bytecode(&function, arguments) {
+                Some(result) => result,
+                None => self.evaluate_statements(dom, &function.body),
+            },
             // An async function reports a failing parameter list through its
             // promise rather than by throwing (ECMA-262 §10.2.1.1).
             Err(error) if function.kind == FunctionKind::Async => {

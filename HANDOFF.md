@@ -6661,11 +6661,12 @@ CSS Syntax §5.4.2 / §5.4.4:一条不可解析的声明必须**单独丢弃**,�
 - set_property 目前不走原型链（value.rs:3006）——setter 语义放 set_value 里做。
 - define_property 校验 get/set 与 value/writable 互斥；getOwnPropertyDescriptor 如实报告；对象字面量 get/set（parser.rs:1791 现在丢弃 accessor 性质）；__defineGetter__ 家族；Object.freeze/seal/preventExtensions + JsObject.extensible；字符串键插入序。
 
-## 封存：性能线 P9（勿启动）
+## 性能线 P9（2026-12-24 用户批准分阶段启动）
 
-- **启动条件：P1–P8 全部落地、JS 语义完善之后**（用户明确：现在不考虑）。
-- 阶梯：树遍历解释器 → 字节码 VM（预期 3–10 倍，常量池/标识符预解析/密集 dispatch）→ 内联缓存（依赖 P2 属性模型定型，勿提前做）→ copy-and-patch 模板基线 JIT（无投机、无去优化；dynasm-rs 或 CPython 3.13 式模板拼接）。不做类型特化优化编译器（TurboFan 档）。
-- 配套：GC 需把 VM 帧纳入根集；每级挂 render-perf 基准回归门禁。
+- P9.1：普通纯标量函数的紧凑字节码、局部槽位与跳转；按实际 AST 语义步数计费，无法安全编译或遇到对象参数则原样解释执行。先以同机同输入的 release A/B（`RENDER_JS_NO_BYTECODE=1`）验证冷编译、热执行、校验值、步数与错误位置；统计 `RENDER_JS_BYTECODE_STATS=1` 的 eligible/executed/fallback。运行 `python tools/benchmark_js_bytecode.py target/release/render-headless --runs 5`，校验每个 workload 的独立 checksum 与 PNG 一致性。未观测到收益前不得宣称超越 Chrome。
+- P9.2：扩展作用域、对象和调用字节码，VM 活动帧纳入 GC 根集，建立稳定属性模型后才做 shape/内联缓存。
+- P9.3：只有 profiling 证明热解释仍为瓶颈后再评估低成本基线 JIT（避免大型投机优化器），权衡启动、内存和峰值吞吐。
+- 每级保留 AST 参考路径、官方 Test262 无回退、完整 workspace 检查，以及真实可见 DOM/页面加载测量；区分 headless 与桌面、冷启动与常驻热运行。
 
 
 # 交接文档 (2026-09-13)

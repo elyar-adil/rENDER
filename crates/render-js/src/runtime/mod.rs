@@ -80,6 +80,7 @@ mod gc;
 #[cfg(test)]
 mod language_tests;
 mod module;
+mod numeric_vm;
 #[cfg(test)]
 mod range_tests;
 pub use module::{DynamicModuleUnit, ModuleLoader, PendingModuleLoad};
@@ -235,6 +236,9 @@ pub struct JsRuntime {
     /// Byte offset of the statement being evaluated, for attributing a
     /// resource-limit error (which has no natural source node) to a position.
     last_statement_offset: usize,
+    numeric_vm_enabled: bool,
+    numeric_vm_stats_enabled: bool,
+    numeric_vm_stats: numeric_vm::Stats,
     event_listeners: BTreeMap<NodeId, BTreeMap<String, Vec<types::Listener>>>,
     /// `HTMLMediaElement` listener registrations. Media elements are
     /// `EventTarget`s but not nodes, so they neither capture, bubble nor join
@@ -523,6 +527,14 @@ impl JsRuntime {
             performance_entries: Vec::new(),
             external_microtask_roots: Vec::new(),
             last_statement_offset: 0,
+            numeric_vm_enabled: std::env::var_os("RENDER_JS_NO_BYTECODE").is_none()
+                && !Self::statement_trace_enabled()
+                && !Self::depth_trace_enabled()
+                && !Self::binding_trace_enabled()
+                && !Self::step_trace_enabled()
+                && !Self::frame_offsets_enabled(),
+            numeric_vm_stats_enabled: std::env::var_os("RENDER_JS_BYTECODE_STATS").is_some(),
+            numeric_vm_stats: numeric_vm::Stats::default(),
             event_listeners: BTreeMap::new(),
             media_event_listeners: BTreeMap::new(),
             event_flags: BTreeMap::new(),
@@ -1694,6 +1706,7 @@ impl JsRuntime {
         script: &super::CompiledScript,
     ) -> Result<ScriptOutcome, JsError> {
         self.ensure_prelude(dom);
+        self.numeric_vm_stats = numeric_vm::Stats::default();
         self.source_line_starts = build_line_starts(script.source());
         let from_revision = dom.revision();
         // Nothing from the previous script can still be held by an interpreter
@@ -1722,6 +1735,9 @@ impl JsRuntime {
         }
         self.script_filename = previous_filename;
         self.sync_nested_contexts(dom);
+        if self.numeric_vm_stats_enabled {
+            eprintln!("render-js bytecode: {:?}", self.numeric_vm_stats);
+        }
         outcome
     }
 
