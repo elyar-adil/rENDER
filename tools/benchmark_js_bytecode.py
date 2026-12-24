@@ -32,6 +32,16 @@ SOURCES = {
 }
 
 
+# Same independent checksums, but idiomatic modern lexical declarations.
+# The before/after binaries always receive exactly the same selected source.
+LEXICAL_SOURCES = {
+    "bundle": SOURCES["bundle"].replace("var t=", "const t="),
+    "arithmetic": "let x=seed|0; for(let j=0;j<50000;j++){const next=(x*1664525+1013904223)|0; x=next;} return x>>>0;",
+    "function_calls": "function mix(a,b){const value=a^b;return value+3;} let s=seed|0; for(let j=0;j<40000;j++){s=mix(s,j)|0;} return s>>>0;",
+    "object_churn": "let total=0; for(let j=0;j<20000;j++){const o={a:j+seed,b:j^seed};total=(total+o.a+o.b)&2147483647;} return total;",
+}
+
+
 def expected(name, seed):
     if name == "bundle":
         return sum((((seed + i) * 3) ^ (i * 17)) & 65535 for i in (0, 699, 1399))
@@ -46,13 +56,14 @@ def expected(name, seed):
     return sum(i + seed + (i ^ seed) for i in range(20000)) & 0x7FFFFFFF
 
 
-def make_fixture(path):
+def make_fixture(path, lexical=False):
+    sources = LEXICAL_SOURCES if lexical else SOURCES
     path.write_text(
         """<!doctype html><meta charset=utf-8><title>JavaScript benchmark</title>
 <style>body{background:#f0f3f8;color:#172b45;font:16px sans-serif;padding:40px}
 #metrics{display:none}#state{font-size:24px}#oracle{width:24px;height:24px;background:#af3030}</style>
 <h1>JavaScript benchmark</h1><p id="state">PENDING</p><div id="oracle"></div><pre id="metrics"></pre><script>
-var sources = """ + json.dumps(SOURCES) + """;
+var sources = """ + json.dumps(sources) + """;
 var names=Object.keys(sources), report={};
 for(var k=0;k<names.length;k++){
  var name=names[k], started=performance.now();
@@ -90,7 +101,7 @@ def dashboard_expected(batch):
     return total, result, statuses
 
 
-def make_dashboard_fixture(path):
+def make_dashboard_fixture(path, lexical=False):
     cards = "".join(
         f'<article class="row"><strong id="label{i}">Project {i:03d} · pending</strong>'
         f'<span id="status{i}">Queued</span></article>'
@@ -131,6 +142,31 @@ document.getElementById('metrics').textContent=JSON.stringify({{viewport:[innerW
 document.getElementById('state').textContent='READY: '+batch+' updates · 160 live rows';
 document.getElementById('oracle').style.backgroundColor='#269769';
 </script></body></html>'''
+    if lexical:
+        # Real event and DOM mutation path is unchanged; common modern
+        # lexical helpers now exercise the bytecode tier where safe.
+        replacements = {
+            "function diffuse(value,index) { return ((value*1664525+1013904223)^(index*17))&65535; }":
+                "function diffuse(value,index) { const product=value*1664525+1013904223; const mask=index*17; return (product^mask)&65535; }",
+            "function mix(value,index) { return ((value^index)*31+7)&65535; }":
+                "function mix(value,index) { const changed=(value^index)*31+7; return changed&65535; }",
+            "function level(value) { return value%100; }":
+                "function level(value) { const score=value%100; return score; }",
+            "var batch=0, checks=[], durations=[], final=[];": "let batch=0, checks=[], durations=[], final=[];",
+            "var button=document.getElementById": "const button=document.getElementById",
+            "var total=0, started=performance.now();": "let total=0; const started=performance.now();",
+            "for(var i=0;": "for(let i=0;",
+            "for(var j=0;": "for(let j=0;",
+            "var value=(i+batch*7919)&65535;": "let value=(i+batch*7919)&65535;",
+            "var score=level(value);": "const score=level(value);",
+            "var number=i<10": "const number=i<10",
+            "var label='Project '": "const label='Project '",
+            "for(var b=0;": "for(let b=0;",
+        }
+        for old, new in replacements.items():
+            if old not in source:
+                raise RuntimeError(f"Missing lexical dashboard source fragment: {old}")
+            source = source.replace(old, new)
     path.write_text(source, encoding="utf-8")
 
 
@@ -154,11 +190,13 @@ class Output(HTMLParser):
             self.data[self.field] += data
 
 
-def measure(binary, fixture, output, mode, dpr, workload):
+def measure(binary, fixture, output, mode, dpr, workload, diagnostics=True):
     screenshot, dom = output.with_suffix(".png"), output.with_suffix(".html")
     env = dict(os.environ)
     env.pop("RENDER_JS_NO_BYTECODE", None)
-    env["RENDER_JS_BYTECODE_STATS"] = "1"
+    env.pop("RENDER_JS_BYTECODE_STATS", None)
+    if diagnostics:
+        env["RENDER_JS_BYTECODE_STATS"] = "1"
     if mode == "ast":
         env["RENDER_JS_NO_BYTECODE"] = "1"
     started = time.perf_counter()
@@ -172,11 +210,11 @@ def measure(binary, fixture, output, mode, dpr, workload):
     health = json.loads(result.stdout)
     if health["timed_out"] or health["ready_state"] != "complete" or health["scripts_failed"] or health["scripts_threw"]:
         raise RuntimeError(f"Unsuccessful page: {health}")
-    tracked = [f"{kind}{i}" for kind in ("label", "status") for i in range(ROWS)] if workload == "dashboard" else []
+    tracked = [f"{kind}{i}" for kind in ("label", "status") for i in range(ROWS)] if workload.endswith("dashboard") else []
     parsed = Output(tracked)
     parsed.feed(dom.read_text(encoding="utf-8"))
     report = json.loads(parsed.data["metrics"])
-    if workload == "dashboard":
+    if workload.endswith("dashboard"):
         if parsed.data["state"] != f"READY: {BATCHES} updates · {ROWS} live rows":
             raise RuntimeError("Dashboard event handlers never completed")
         if report["viewport"] != [1180, 780, dpr] or len(report["durations"]) != BATCHES:
@@ -200,10 +238,10 @@ def measure(binary, fixture, output, mode, dpr, workload):
         raise RuntimeError("Unexpected PNG")
     stats = [line for line in result.stderr.splitlines() if line.startswith("render-js bytecode:")]
     executed = sum(int(match) for line in stats for match in re.findall(r"\bexecuted: (\d+)", line))
-    if mode != "baseline" and (not stats or (executed > 0) != (mode == "vm")):
+    if diagnostics and mode != "baseline" and (not stats or (executed > 0) != (mode == "vm")):
         raise RuntimeError(f"Expected actual bytecode {mode} execution counters, got: {stats}")
     return {
-        "mode": mode, "dpr": dpr, "workload": workload, "fresh_process_ms": elapsed, "workloads": report,
+        "mode": mode, "dpr": dpr, "workload": workload, "diagnostics": diagnostics, "fresh_process_ms": elapsed, "workloads": report,
         "png_sha256": hashlib.sha256(png).hexdigest(),
         "stats": stats,
     }
@@ -214,9 +252,11 @@ def main():
     parser.add_argument("binary", type=Path, help="release candidate render-headless")
     parser.add_argument("--baseline", type=Path, help="optional old render-headless executable")
     parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--workload", choices=("js", "dashboard"), default="js",
-                        help="dashboard covers real scripted event handlers plus 160 DOM row updates")
+    parser.add_argument("--workload", choices=("js", "dashboard", "lexical-js", "lexical-dashboard"), default="js",
+                        help="dashboard covers real events+160 DOM row updates; lexical-* uses modern let/const")
     parser.add_argument("--dpr", type=int, choices=(1, 2), nargs="+", default=[1, 2])
+    parser.add_argument("--diagnostics-off", action="store_true",
+                        help="production timing only, after a diagnostic tier/checksum smoke; disables counter assertion")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
@@ -227,7 +267,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="render-bytecode-") as folder:
         root = Path(folder)
         fixture = root / "page.html"
-        (make_dashboard_fixture if args.workload == "dashboard" else make_fixture)(fixture)
+        builder = make_dashboard_fixture if args.workload.endswith("dashboard") else make_fixture
+        builder(fixture, lexical=args.workload.startswith("lexical-"))
         for dpr in args.dpr:
             hashes = set()
             for rep in range(args.runs):
@@ -237,7 +278,8 @@ def main():
                 if rep % 2:
                     names.reverse()
                 for mode in names:
-                    row = measure(modes[mode], fixture, root / f"{dpr}-{rep}-{mode}", mode, dpr, args.workload)
+                    row = measure(modes[mode], fixture, root / f"{dpr}-{rep}-{mode}", mode, dpr, args.workload,
+                                  diagnostics=not args.diagnostics_off)
                     row["repeat"] = rep
                     hashes.add(row["png_sha256"])
                     rows.append(row)
@@ -248,7 +290,7 @@ def main():
         for mode in modes:
             series = [row for row in rows if row["dpr"] == dpr and row["mode"] == mode]
             print(f"DPR={dpr} {mode}: fresh process {statistics.median(row['fresh_process_ms'] for row in series):.2f} ms")
-            if args.workload == "dashboard":
+            if args.workload.endswith("dashboard"):
                 handlers = [row["workloads"]["durations"] for row in series]
                 print(f"  scripted handler: first {statistics.median(item[0] for item in handlers):.3f} ms, "
                       f"warm {statistics.median(t for item in handlers for t in item[1:]):.3f} ms")

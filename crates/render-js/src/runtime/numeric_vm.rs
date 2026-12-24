@@ -1,4 +1,7 @@
 //! A bounded bytecode tier for ordinary, side-effect-free scalar functions.
+//! Lexical slots are compiled only when every access is definitely initialized
+//! and every write is mutable. Ambiguous TDZ/const/control paths stay on AST;
+//! each block/loop declaration writes its own slot on every dynamic entry.
 //!
 //! Unsupported syntax or argument types stay on the AST evaluator. No operation
 //! in this tier invokes host code, allocates a JS object, or reads an outer
@@ -184,21 +187,30 @@ impl Program {
             return None;
         }
         let plan = function.activation.as_ref()?;
-        if !plan.lexical.is_empty() || !plan.functions.is_empty() {
+        if !plan.functions.is_empty() {
             return None;
         }
         let mut compiler = Compiler {
             code: Vec::new(),
-            slots: BTreeMap::new(),
+            scopes: vec![BTreeMap::new()],
+            locals: 0,
         };
         for parameter in &*function.parameters {
-            if compiler.slots.contains_key(parameter.as_ref()) {
+            if compiler.local(parameter).is_some() {
                 return None;
             }
-            compiler.add_slot(parameter)?;
+            compiler.declare(parameter, VariableKind::Var)?;
         }
         for name in &plan.vars {
-            compiler.add_slot(name)?;
+            compiler.declare(name, VariableKind::Var)?;
+        }
+        // Function lexical names are in TDZ from activation entry, even
+        // when an outer binding has the same spelling.
+        for (name, kind) in &plan.lexical {
+            if !matches!(kind, VariableKind::Let | VariableKind::Const) {
+                return None;
+            }
+            compiler.declare(name, *kind)?;
         }
         for statement in &function.body {
             compiler.statement(statement, 0)?;
@@ -207,7 +219,7 @@ impl Program {
         compiler.emit(Op::Return)?;
         Some(Self {
             code: compiler.code,
-            locals: compiler.slots.len(),
+            locals: compiler.locals,
             parameters: function.parameters.len(),
         })
     }
@@ -293,21 +305,100 @@ impl Program {
     }
 }
 
+/// A compile-time lexical fact, not a runtime binding or GC root.
+#[derive(Clone, Copy)]
+struct Local {
+    slot: u16,
+    kind: VariableKind,
+    initialized: bool,
+}
+
 struct Compiler<'a> {
     code: Vec<Op>,
-    slots: BTreeMap<&'a str, u16>,
+    // Distinct slot indices even for shadowed names. A scope is compiled
+    // once; its declaration bytecode initializes the slot at *each* entry.
+    scopes: Vec<BTreeMap<&'a str, Local>>,
+    locals: usize,
 }
 
 impl<'a> Compiler<'a> {
-    fn add_slot(&mut self, name: &'a str) -> Option<()> {
-        if !self.slots.contains_key(name) {
-            if self.slots.len() == MAX_LOCALS {
-                return None;
+    fn declare(&mut self, name: &'a str, kind: VariableKind) -> Option<()> {
+        if !matches!(
+            kind,
+            VariableKind::Var | VariableKind::Let | VariableKind::Const
+        ) {
+            return None;
+        }
+        let scope = self.scopes.last_mut()?;
+        if let Some(previous) = scope.get(name) {
+            // A hoisted var may share a parameter/var slot. Duplicate
+            // lexicals or lexical/var conflicts must reach AST validation.
+            return (kind == VariableKind::Var && previous.kind == VariableKind::Var).then_some(());
+        }
+        if self.locals == MAX_LOCALS {
+            return None;
+        }
+        let slot = u16::try_from(self.locals).ok()?;
+        self.locals += 1;
+        scope.insert(
+            name,
+            Local {
+                slot,
+                kind,
+                initialized: kind == VariableKind::Var,
+            },
+        );
+        Some(())
+    }
+
+    fn local(&self, name: &str) -> Option<Local> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .copied()
+    }
+
+    fn local_mut(&mut self, name: &str) -> Option<&mut Local> {
+        self.scopes
+            .iter_mut()
+            .rev()
+            .find_map(|scope| scope.get_mut(name))
+    }
+
+    /// Predeclare lexical names in the immediate statement list (or a
+    /// for-head). Forward references must not accidentally resolve outward.
+    fn declare_lexicals(&mut self, statement: &'a Statement) -> Option<()> {
+        match statement {
+            Statement::Variable { kind, name, .. } if *kind != VariableKind::Var => {
+                self.declare(name, *kind)?;
             }
-            let slot = u16::try_from(self.slots.len()).ok()?;
-            self.slots.insert(name, slot);
+            Statement::VariableList {
+                kind, declarations, ..
+            } if *kind != VariableKind::Var => {
+                for (target, _) in declarations {
+                    let BindingTarget::Name(name) = target else {
+                        return None;
+                    };
+                    self.declare(name, *kind)?;
+                }
+            }
+            _ => {}
         }
         Some(())
+    }
+
+    /// Lexical declarations only initialize in a statement list or for-head,
+    /// never conditionally in an unbraced branch. This explicit restriction
+    /// keeps definite initialization sound even for unusual parser ASTs.
+    fn controlled_statement(&mut self, statement: &'a Statement, depth: usize) -> Option<()> {
+        if matches!(statement,
+            Statement::Variable { kind, .. } | Statement::VariableList { kind, .. }
+                if *kind != VariableKind::Var)
+        {
+            return None;
+        }
+        self.statement(statement, depth)
     }
 
     fn emit(&mut self, op: Op) -> Option<usize> {
@@ -331,23 +422,63 @@ impl<'a> Compiler<'a> {
     }
 
     fn slot(&self, target: &Expr) -> Option<u16> {
-        match target {
-            Expr::Identifier(name) => self.slots.get(name.as_str()).copied(),
-            _ => None,
-        }
+        let Expr::Identifier(name) = target else {
+            return None;
+        };
+        let local = self.local(name)?;
+        local.initialized.then_some(local.slot)
     }
 
-    fn initializer(&mut self, name: &str, value: Option<&Expr>, depth: usize) -> Option<()> {
-        let slot = *self.slots.get(name)?;
+    fn writable_slot(&self, target: &Expr) -> Option<u16> {
+        let Expr::Identifier(name) = target else {
+            return None;
+        };
+        let local = self.local(name)?;
+        (local.initialized && local.kind != VariableKind::Const).then_some(local.slot)
+    }
+
+    fn initializer(
+        &mut self,
+        kind: VariableKind,
+        name: &str,
+        value: Option<&Expr>,
+        depth: usize,
+    ) -> Option<()> {
+        let local = self.local(name)?;
+        if local.kind != kind {
+            // For example, a var initializer resolving to a shadowing
+            // lexical is left to the complete AST declaration semantics.
+            return None;
+        }
+        if kind == VariableKind::Var {
+            if let Some(value) = value {
+                self.expression(value, depth)?;
+                self.emit(Op::Store(local.slot))?;
+                self.emit(Op::Pop)?;
+            }
+            return Some(());
+        }
+        if local.initialized {
+            return None;
+        }
+        // Compile RHS while the slot is still uninitialized. A self/forward
+        // reference rejects this program even in an unreachable branch.
         if let Some(value) = value {
             self.expression(value, depth)?;
-            self.emit(Op::Store(slot))?;
-            self.emit(Op::Pop)?;
+        } else if kind == VariableKind::Let {
+            // `let name;` resets on every block/loop entry; unlike bare var,
+            // it must not keep a value left by a previous iteration.
+            self.emit(Op::Constant(Scalar::Undefined))?;
+        } else {
+            return None;
         }
+        self.emit(Op::Store(local.slot))?;
+        self.emit(Op::Pop)?;
+        self.local_mut(name)?.initialized = true;
         Some(())
     }
 
-    fn statement(&mut self, statement: &Statement, depth: usize) -> Option<()> {
+    fn statement(&mut self, statement: &'a Statement, depth: usize) -> Option<()> {
         if depth >= MAX_DEPTH {
             return None;
         }
@@ -355,21 +486,26 @@ impl<'a> Compiler<'a> {
         self.emit(Op::Step(statement_offset(statement)))?;
         match statement {
             Statement::Variable {
-                kind: VariableKind::Var,
-                name,
-                value,
-                ..
-            } => self.initializer(name, value.as_ref(), depth)?,
+                kind, name, value, ..
+            } if matches!(
+                kind,
+                VariableKind::Var | VariableKind::Let | VariableKind::Const
+            ) =>
+            {
+                self.initializer(*kind, name, value.as_ref(), depth)?;
+            }
             Statement::VariableList {
-                kind: VariableKind::Var,
-                declarations,
-                ..
-            } => {
+                kind, declarations, ..
+            } if matches!(
+                kind,
+                VariableKind::Var | VariableKind::Let | VariableKind::Const
+            ) =>
+            {
                 for (target, value) in declarations {
                     let BindingTarget::Name(name) = target else {
                         return None;
                     };
-                    self.initializer(name, value.as_ref(), depth)?;
+                    self.initializer(*kind, name, value.as_ref(), depth)?;
                 }
             }
             Statement::Expression(expression) => {
@@ -385,9 +521,14 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::Return)?;
             }
             Statement::Block(body) => {
+                self.scopes.push(BTreeMap::new());
+                for statement in body {
+                    self.declare_lexicals(statement)?;
+                }
                 for statement in body {
                     self.statement(statement, depth)?;
                 }
+                self.scopes.pop();
             }
             Statement::If {
                 condition,
@@ -397,11 +538,11 @@ impl<'a> Compiler<'a> {
             } => {
                 self.expression(condition, depth)?;
                 let otherwise = self.emit(Op::JumpFalse(0))?;
-                self.statement(consequent, depth)?;
+                self.controlled_statement(consequent, depth)?;
                 if let Some(alternate) = alternate {
                     let end = self.emit(Op::Jump(0))?;
                     self.patch(otherwise);
-                    self.statement(alternate, depth)?;
+                    self.controlled_statement(alternate, depth)?;
                     self.patch(end);
                 } else {
                     self.patch(otherwise);
@@ -413,7 +554,7 @@ impl<'a> Compiler<'a> {
                 let start = self.emit(Op::Step(None))?;
                 self.expression(condition, depth)?;
                 let end = self.emit(Op::JumpFalse(0))?;
-                self.statement(body, depth)?;
+                self.controlled_statement(body, depth)?;
                 self.emit(Op::Jump(start))?;
                 self.patch(end);
             }
@@ -421,7 +562,7 @@ impl<'a> Compiler<'a> {
                 condition, body, ..
             } => {
                 let start = self.emit(Op::Step(None))?;
-                self.statement(body, depth)?;
+                self.controlled_statement(body, depth)?;
                 self.expression(condition, depth)?;
                 self.emit(Op::JumpTrue(start))?;
             }
@@ -432,7 +573,14 @@ impl<'a> Compiler<'a> {
                 body,
                 ..
             } => {
+                // The lexical for-head shadows the enclosing environment
+                // through condition, body and update. Per-iteration environment
+                // identity cannot escape a proved scalar-only program: values
+                // are carried forward in the same slot, and block-local lets
+                // are explicitly reinitialized on every entry.
+                self.scopes.push(BTreeMap::new());
                 if let Some(initializer) = initializer {
+                    self.declare_lexicals(initializer)?;
                     self.statement(initializer, depth)?;
                 }
                 let start = self.emit(Op::Step(None))?;
@@ -442,7 +590,7 @@ impl<'a> Compiler<'a> {
                 } else {
                     None
                 };
-                self.statement(body, depth)?;
+                self.controlled_statement(body, depth)?;
                 if let Some(update) = update {
                     self.expression(update, depth)?;
                     self.emit(Op::Pop)?;
@@ -451,6 +599,7 @@ impl<'a> Compiler<'a> {
                 if let Some(end) = end {
                     self.patch(end);
                 }
+                self.scopes.pop();
             }
             _ => return None,
         }
@@ -530,7 +679,7 @@ impl<'a> Compiler<'a> {
                 prefix,
                 ..
             } if matches!(operator, BinaryOp::Add | BinaryOp::Subtract) => {
-                self.emit(Op::Update(self.slot(target)?, *operator, *prefix))?;
+                self.emit(Op::Update(self.writable_slot(target)?, *operator, *prefix))?;
             }
             Expr::Assignment {
                 target,
@@ -538,7 +687,7 @@ impl<'a> Compiler<'a> {
                 parenthesized_target,
                 ..
             } => {
-                let slot = self.slot(target)?;
+                let slot = self.writable_slot(target)?;
                 // Match the evaluator's x = x + rhs fast path: the binary and
                 // left identifier aren't separately evaluated/charged.
                 if !parenthesized_target
@@ -564,7 +713,7 @@ impl<'a> Compiler<'a> {
                 value,
                 ..
             } if scalar_binary(*operator) => {
-                let slot = self.slot(target)?;
+                let slot = self.writable_slot(target)?;
                 self.emit(Op::Load(slot))?;
                 self.expression(value, depth)?;
                 self.emit(Op::Binary(*operator))?;
@@ -870,7 +1019,7 @@ mod tests {
     }
 
     #[test]
-    fn lexical_closures_arguments_and_effects_stay_on_ast() {
+    fn lexical_scalar_is_eligible_but_closures_arguments_and_effects_stay_on_ast() {
         let stats = parity(
             r"
             var captured = 2;
@@ -884,8 +1033,171 @@ mod tests {
         ",
             "5|4|4|7|8|5",
         );
+        assert_eq!(stats.executed, 1);
+        assert!(stats.fallback >= 6);
+    }
+
+    #[test]
+    fn lexical_for_shadowing_and_block_reentry_keep_values_and_steps() {
+        let stats = parity(
+            r"
+            function modern(n) {
+                let i = 40, total = 0;
+                for (let i = 0, j = n; i < n; i++, j--) {
+                    let fresh;
+                    const base = i + j;
+                    if (fresh == null) total += 1;
+                    fresh = base;
+                    { let i = base; const doubled = i * 2; total += doubled; }
+                    total += fresh;
+                }
+                return total + i;
+            }
+            modern(4);
+            ",
+            "92",
+        );
+        assert_eq!(stats.executed, 1);
+        assert!(stats.steps > 100);
+    }
+
+    #[test]
+    fn var_hoisting_and_lexical_shadowing_use_distinct_slots() {
+        let stats = parity(
+            r"
+            function scopes(n) {
+                var a=1;
+                let b=2;
+                { let a=3; a++; b += a; }
+                for (let b=0; b<n; b++) {
+                    var z=b;
+                    const c=b+1;
+                    a+=c;
+                }
+                return a*100+b*10+z;
+            }
+            scopes(3);
+            ",
+            "762",
+        );
+        assert_eq!(stats.executed, 1);
+    }
+
+    #[test]
+    fn while_do_and_const_for_head_reenter_lexical_scopes() {
+        let stats = parity(
+            r"
+            function repeat(n) {
+                let i=0, total=0;
+                while(i<n) {
+                    let local;
+                    if(local==null) total++;
+                    local=i++;
+                }
+                do {
+                    let local;
+                    if(local==null) total++;
+                    local=i++;
+                } while(i<n+2);
+                for(const amount=3; i<n+4; i++) {
+                    let local;
+                    if(local==null) total+=amount;
+                    local=i;
+                }
+                return total;
+            }
+            repeat(3);
+            ",
+            "11",
+        );
+        assert_eq!(stats.executed, 1);
+    }
+
+    #[test]
+    fn const_shadow_and_sequential_lexical_initializers_are_safe() {
+        let stats = parity(
+            r"
+            function values() {
+                const x=2, y=x+1;
+                let total=y;
+                { let x=3; total+=++x; }
+                let z=total, w=z+1;
+                return x*100+total*10+w;
+            }
+            values();
+            ",
+            "278",
+        );
+        assert_eq!(stats.executed, 1);
+    }
+
+    #[test]
+    fn temporal_dead_zone_and_const_writes_keep_original_ast_errors() {
+        for source in [
+            "var x=7; function f(){var a=0; {a=x; let x=1;} return a;} f();",
+            "function f(){let a=b,b=1; return a;} f();",
+            "function f(){let x=x; return x;} f();",
+            "function f(){x=2; let x=1;return x;} f();",
+            "function f(){const x=1; x=2;return x;} f();",
+            "function f(){const x=1; return x++;} f();",
+            "function f(){const x=1; x+=2;return x;} f();",
+            "function f(){let i=7; for(let i=i;i<9;i++){} return i;} f();",
+        ] {
+            let ast = run(source, false, None);
+            let vm = run(source, true, None);
+            let ast_error = ast.value.unwrap_err();
+            let vm_error = vm.value.unwrap_err();
+            assert_eq!(ast_error.to_string(), vm_error.to_string(), "{source}");
+            assert_eq!(ast_error.offset(), vm_error.offset(), "{source}");
+            assert_eq!(ast.steps, vm.steps, "{source}");
+            assert_eq!(ast.offset, vm.offset, "{source}");
+            assert_eq!(vm.stats.executed, 0, "{source}");
+            assert!(vm.stats.fallback >= 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn potential_tdz_const_paths_and_escaping_loop_closures_stay_on_ast() {
+        let stats = parity(
+            r"
+            var x=9;
+            function tdz(flag) {
+                if(flag){let x=x;return x;}
+                const answer=2;
+                return answer;
+            }
+            function immutable(flag) {
+                const answer=3; if(flag)answer=4; return answer;
+            }
+            function outside() {{let x=2;} return x;}
+            function capture() {
+                var a,b;
+                for(let i=0;i<2;i++){
+                    if(i===0)a=()=>i; else b=()=>i;
+                }
+                return a()*10+b();
+            }
+            [tdz(false),immutable(false),outside(),capture()].join('|');
+            ",
+            "2|3|9|1",
+        );
         assert_eq!(stats.executed, 0);
         assert!(stats.fallback >= 6);
+    }
+
+    #[test]
+    fn lexical_loop_resource_error_matches_ast_position_and_budget() {
+        let source = "function f(n){let i=0;while(i<n){const x=i;i=x+1;}return i;} f(200);";
+        let ast = run(source, false, Some(57));
+        let vm = run(source, true, Some(57));
+        let ast_error = ast.value.unwrap_err();
+        let vm_error = vm.value.unwrap_err();
+        assert_eq!(ast_error.to_string(), vm_error.to_string());
+        assert_eq!(ast_error.offset(), vm_error.offset());
+        assert_eq!(ast.steps, vm.steps);
+        assert_eq!(ast.offset, vm.offset);
+        assert_eq!(vm.stats.executed, 1);
+        assert_eq!(vm.stats.fallback, 0);
     }
 
     #[test]
