@@ -562,13 +562,30 @@ pub enum PromiseCapability {
 }
 
 impl JsMicrotask {
+    /// MSE append/event algorithms run on the media task source rather than
+    /// the current JavaScript microtask checkpoint.
+    #[must_use]
+    pub const fn is_media_source_task(&self) -> bool {
+        matches!(
+            self,
+            Self::MediaSourceEvent(_, _)
+                | Self::MediaSourceAppend(_)
+                | Self::MediaSourceVideoEvent(_, _, _)
+                | Self::MediaSourcePlaying(_, _)
+        )
+    }
+
     /// The objects this task keeps reachable while it is queued or running.
     /// A batch queued outside the runtime (the embedding's event loop) must be
     /// registered with [`JsRuntime::set_external_microtask_roots`], because the
     /// collector cannot see the embedding's container.
     pub(super) fn collect_object_roots(&self, roots: &mut Vec<ObjectId>) {
         match self {
-            Self::Callback(object)
+            Self::MediaSourceVideoEvent(object, _, _)
+            | Self::MediaSourcePlaying(object, _)
+            | Self::MediaSourceEvent(object, _)
+            | Self::MediaSourceAppend(object)
+            | Self::Callback(object)
             | Self::IntersectionObserver(object)
             | Self::ResizeObserver(object)
             | Self::MutationObserver(object)
@@ -621,6 +638,10 @@ pub enum JsMicrotask {
     DialogClosed(NodeId),
     /// Non-bubbling trusted DOM media lifecycle event.
     MediaElementEvent(NodeId, String),
+    MediaSourceEvent(ObjectId, String),
+    MediaSourceAppend(ObjectId),
+    MediaSourceVideoEvent(ObjectId, u64, String),
+    MediaSourcePlaying(ObjectId, u64),
     IntersectionObserver(ObjectId),
     ResizeObserver(ObjectId),
     MutationObserver(ObjectId),

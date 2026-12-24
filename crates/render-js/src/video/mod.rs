@@ -46,6 +46,8 @@ pub mod decoder;
 pub mod demuxer;
 pub mod fragmented;
 pub mod present;
+pub mod source_buffer;
+pub mod source_registry;
 
 #[cfg(test)]
 pub(crate) mod test_mp4;
@@ -332,6 +334,22 @@ impl VideoPipeline {
     pub fn open_fragmented(initialization: &[u8]) -> Result<Self, VideoError> {
         let mut parser = FragmentedAvcParser::new();
         parser.append(initialization)?;
+        Self::from_fragmented_parser(parser)
+    }
+
+    /// Transfer an incremental parser into the decoder once its complete
+    /// initialization segment is available. The parser may already contain
+    /// coded samples, and may retain a partially appended next box. Preserve
+    /// both without re-parsing or copying the underlying byte stream.
+    ///
+    /// This is the ownership hand-off needed by an asynchronous source
+    /// buffer whose initialization arrives across several append operations.
+    pub(crate) fn from_fragmented_parser(parser: FragmentedAvcParser) -> Result<Self, VideoError> {
+        if parser.is_failed() || parser.is_ended() {
+            return Err(VideoError::Container(
+                "cannot create a decoder from failed or ended fragmented input".to_owned(),
+            ));
+        }
         let track = parser
             .track()
             .ok_or_else(|| {
@@ -405,6 +423,13 @@ impl VideoPipeline {
         self.presentation
             .set_duration(self.track.info.duration_seconds);
         Ok(())
+    }
+
+    /// Whether this pipeline reads the fragmented byte stream format,
+    /// including streams that have reached EOS or failed.
+    #[must_use]
+    pub const fn is_fragmented(&self) -> bool {
+        self.fragmented.is_some()
     }
 
     /// Actual retained time range for the current fragmented subset; absent

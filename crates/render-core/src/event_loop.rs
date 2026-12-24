@@ -326,6 +326,11 @@ impl<T> EventLoop<T> {
         self.microtasks.len()
     }
 
+    /// Ready task payloads retained by this event loop, in FIFO order.
+    pub fn ready_task_payloads(&self) -> impl Iterator<Item = &T> {
+        self.ready_tasks.iter().map(|task| &task.payload)
+    }
+
     /// The payloads waiting for the next microtask checkpoint, in FIFO order.
     /// An embedder of a JavaScript runtime uses this to keep the tasks rooted
     /// in the runtime's collector while they sit in this queue.

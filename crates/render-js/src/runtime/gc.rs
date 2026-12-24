@@ -68,6 +68,14 @@ pub(super) fn mark_object(
         return;
     };
     mark_host(runtime, marked, work, marked_environments, &current.host);
+    if matches!(
+        current.host,
+        ObjectHost::MediaSource | ObjectHost::SourceBuffer
+    ) {
+        for reference in runtime.media_source_registry.references(object) {
+            mark_object(runtime, marked, work, marked_environments, reference);
+        }
+    }
     work.push(object);
 }
 
@@ -283,6 +291,10 @@ pub(super) fn mark_host(
         | ObjectHost::UrlConstructor
         | ObjectHost::UrlSearchParamsConstructor
         | ObjectHost::UrlInstance(_)
+        | ObjectHost::MediaSourceConstructor
+        | ObjectHost::MediaSource
+        | ObjectHost::SourceBuffer
+        | ObjectHost::MediaTimeRanges(_)
         | ObjectHost::VideoConstructor
         | ObjectHost::XmlHttpRequestConstructor
         | ObjectHost::XmlHttpRequest(_)
@@ -353,6 +365,9 @@ pub(super) fn mark_host(
             if let Some(handler) = handler {
                 mark_object(runtime, marked, work, marked_environments, *handler);
             }
+        }
+        ObjectHost::SourceBufferList { owner, .. } => {
+            mark_object(runtime, marked, work, marked_environments, *owner);
         }
         ObjectHost::VideoElement(state) => {
             // Pending `play()` promises stay reachable until the media load
@@ -720,6 +735,9 @@ impl JsRuntime {
                 *observer,
             );
         }
+        for root in self.media_source_registry.roots() {
+            mark_object(self, &mut marked, &mut work, &mut marked_environments, root);
+        }
         // Pending network transfers keep their promise or XHR object alive so
         // a late settle still reaches registered reactions and callbacks.
         for state in self.dom_video_states.values() {
@@ -787,7 +805,11 @@ impl JsRuntime {
                 // A queued close event names a node, which the DOM keeps
                 // alive; there is no object reference to mark.
                 JsMicrotask::DialogClosed(_) | JsMicrotask::MediaElementEvent(_, _) => {}
-                JsMicrotask::IntersectionObserver(observer)
+                JsMicrotask::MediaSourceVideoEvent(observer, _, _)
+                | JsMicrotask::MediaSourcePlaying(observer, _)
+                | JsMicrotask::MediaSourceEvent(observer, _)
+                | JsMicrotask::MediaSourceAppend(observer)
+                | JsMicrotask::IntersectionObserver(observer)
                 | JsMicrotask::ResizeObserver(observer)
                 | JsMicrotask::MutationObserver(observer)
                 | JsMicrotask::MediaQueryListChange(observer) => {
@@ -936,6 +958,8 @@ impl JsRuntime {
             .retain(|object, _| marked.get(object.0).copied().unwrap_or(false));
         self.worker_event_listeners
             .retain(|object, _| marked.get(object.0).copied().unwrap_or(false));
+        self.media_source_registry
+            .retain_marked(|object| marked.get(object.0).copied().unwrap_or(false));
         let before = self.realm.object_count();
         let reclaimed = self.realm.sweep_unmarked(&marked);
         if gc_trace_enabled() {

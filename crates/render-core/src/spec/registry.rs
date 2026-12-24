@@ -132,7 +132,17 @@ const NAVIGATION_TESTS: &[ConformanceTest] = &[
     ConformanceTest::new("rust", "navigation::tests"),
     ConformanceTest::new("wpt", "html/browsers/browsing-the-web/"),
 ];
-const VIDEO_TESTS: &[ConformanceTest] = &[ConformanceTest::new("rust", "js::video::tests")];
+const VIDEO_TESTS: &[ConformanceTest] = &[
+    ConformanceTest::new("rust", "js::video::tests"),
+    ConformanceTest::new("rust", "js::video::fragmented::tests"),
+    ConformanceTest::new("rust", "js::video::source_buffer::tests"),
+    ConformanceTest::new("rust", "js::video::source_registry::tests"),
+    ConformanceTest::new(
+        "rust",
+        "page::tests::real_mse_append_tasks_stall_resume_and_publish_actual_video_pixels",
+    ),
+    ConformanceTest::new("wpt", "media-source/mediasource-is-type-supported.html"),
+];
 
 /// Current implementation inventory.
 ///
@@ -866,7 +876,10 @@ pub static CURRENT_FEATURES: &[FeatureDefinition] = &[
                 8-bit 4:2:0 software decoding, presentation-order timestamps \
                 and DOM play/pause/seek. Typed incremental fragments preserve \
                 decode state and distinguish starvation from explicit EOS. \
-                Audio output, DOM MediaSource/SourceBuffer, HTTP range streaming, \
+                Limited single-video AVC DOM MediaSource/SourceBuffer supports \
+                document-scoped object URLs, actual asynchronous append tasks, \
+                buffered ranges, stall/resume, source switching and explicit EOS. \
+                Full MSE, multi-track/audio output, HTTP range streaming, eviction, \
                 adaptive switching and other codecs remain unsupported.",
         dependencies: &[JS],
         tests: VIDEO_TESTS,

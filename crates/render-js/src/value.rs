@@ -1725,6 +1725,7 @@ pub(crate) enum NativeFunction {
     SharedArrayBufferGrow,
     SharedArrayBufferSlice,
     GlobalStructuredClone,
+    MediaSource(crate::runtime::builtins::media_source::MseOp),
     VideoPlay,
     VideoPause,
     VideoLoad,
@@ -3039,6 +3040,14 @@ pub(crate) enum ObjectHost {
     Arguments(Option<ArgumentsMap>),
     /// The `Video` (`HTMLVideoElement`) constructor object.
     VideoConstructor,
+    MediaSourceConstructor,
+    MediaSource,
+    SourceBuffer,
+    SourceBufferList {
+        owner: ObjectId,
+        active: bool,
+    },
+    MediaTimeRanges(Option<(f64, f64)>),
     /// One `HTMLVideoElement` instance with its playback state. Script
     /// visible fields (`src`, `duration`, ...) are plain properties updated
     /// in place, mirroring the `XMLHttpRequest` pattern.
@@ -3081,6 +3090,7 @@ impl ObjectHost {
                 | Self::RangeConstructor
                 | Self::StaticRangeConstructor
                 | Self::ImageConstructor
+                | Self::MediaSourceConstructor
                 | Self::VideoConstructor
                 | Self::AudioConstructor
                 | Self::Canvas(crate::runtime::builtins::canvas::CanvasObject::Constructor(
@@ -3141,6 +3151,9 @@ pub(crate) struct VideoElementState {
     /// `play()` promises awaiting media readiness, resolved (or rejected)
     /// when the pending load settles. GC roots through `mark_host`.
     pub(super) pending_play_promises: Vec<VideoPlayPromise>,
+    pub(super) mse_initial_seek: bool,
+    pub(super) mse_waiting: bool,
+    pub(super) mse_playing_task_queued: bool,
 }
 
 /// One `play()` promise awaiting media readiness: the promise record index
@@ -3159,6 +3172,12 @@ pub(crate) struct VideoMedia(std::rc::Rc<std::cell::RefCell<crate::video::VideoP
 impl VideoMedia {
     pub(super) fn new(pipeline: crate::video::VideoPipeline) -> Self {
         Self(std::rc::Rc::new(std::cell::RefCell::new(pipeline)))
+    }
+
+    pub(super) fn from_pipeline(
+        pipeline: std::rc::Rc<std::cell::RefCell<crate::video::VideoPipeline>>,
+    ) -> Self {
+        Self(pipeline)
     }
 
     /// Access the underlying pipeline.
@@ -4315,6 +4334,7 @@ impl Realm {
                     | ObjectHost::RangeConstructor
                     | ObjectHost::StaticRangeConstructor
                     | ObjectHost::ImageConstructor
+                    | ObjectHost::MediaSourceConstructor
                     | ObjectHost::VideoConstructor
                     | ObjectHost::IntersectionObserverConstructor
                     | ObjectHost::MutationObserverConstructor
@@ -4758,6 +4778,7 @@ impl Realm {
         Self::install_encoding(objects, global, object_prototype, function_prototype);
         Self::install_fetch(objects, global, object_prototype, function_prototype);
         Self::install_video(objects, global, object_prototype, function_prototype);
+        Self::install_media_source(objects, global, object_prototype, function_prototype);
         crate::runtime::builtins::canvas::install_canvas(
             objects,
             global,
@@ -5965,6 +5986,13 @@ impl Realm {
                 ("load", NativeFunction::VideoLoad),
                 ("canPlayType", NativeFunction::VideoCanPlayType),
             ],
+        );
+        Self::mse_getter(
+            objects,
+            function_prototype,
+            media_element,
+            "buffered",
+            crate::runtime::builtins::media_source::MseOp::VideoBuffered,
         );
         for (interface, _) in HTML_ELEMENT_INTERFACES {
             if *interface == "HTMLMediaElement" {
@@ -11368,6 +11396,163 @@ impl Realm {
             "Reflect",
             PropertyDescriptor::builtin(JsValue::Object(reflect)),
         );
+    }
+
+    /// Install a read-only native getter for a `WebIDL` attribute.
+    fn mse_getter(
+        objects: &mut Vec<JsObject>,
+        function_prototype: ObjectId,
+        prototype: ObjectId,
+        name: &str,
+        operation: crate::runtime::builtins::media_source::MseOp,
+    ) {
+        let getter = ObjectId(objects.len());
+        objects.push(JsObject {
+            prototype: Some(function_prototype),
+            host: ObjectHost::NativeFunction(NativeFunction::MediaSource(operation)),
+            ..JsObject::default()
+        });
+        objects[prototype.0].properties.insert(
+            name.to_owned(),
+            PropertyDescriptor {
+                value: JsValue::Undefined,
+                writable: false,
+                getter: Some(getter),
+                setter: None,
+                enumerable: true,
+                configurable: true,
+            },
+        );
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Keep the narrow WebIDL interface table and installation together"
+    )]
+    fn install_media_source(
+        objects: &mut Vec<JsObject>,
+        global: ObjectId,
+        object_prototype: ObjectId,
+        function_prototype: ObjectId,
+    ) {
+        use crate::runtime::builtins::media_source::MseOp;
+        let event_target = objects[global.0]
+            .properties
+            .get("Node")
+            .and_then(|slot| match slot.value {
+                JsValue::Object(id) => Some(id),
+                _ => None,
+            })
+            .and_then(|id| objects[id.0].properties.get("prototype"))
+            .and_then(|slot| match slot.value {
+                JsValue::Object(id) => objects[id.0].prototype,
+                _ => None,
+            })
+            .unwrap_or(object_prototype);
+        for (name, host, methods, getters) in [
+            (
+                "MediaSource",
+                ObjectHost::MediaSourceConstructor,
+                &[
+                    ("addSourceBuffer", MseOp::AddSourceBuffer),
+                    ("endOfStream", MseOp::EndOfStream),
+                ][..],
+                &[
+                    ("readyState", MseOp::ReadyState),
+                    ("duration", MseOp::Duration),
+                ][..],
+            ),
+            (
+                "SourceBuffer",
+                ObjectHost::DomConstructor,
+                &[("appendBuffer", MseOp::AppendBuffer)][..],
+                &[("updating", MseOp::Updating), ("buffered", MseOp::Buffered)][..],
+            ),
+            (
+                "SourceBufferList",
+                ObjectHost::DomConstructor,
+                &[][..],
+                &[("length", MseOp::ListLength)][..],
+            ),
+            (
+                "TimeRanges",
+                ObjectHost::DomConstructor,
+                &[("start", MseOp::RangeStart), ("end", MseOp::RangeEnd)][..],
+                &[("length", MseOp::RangeLength)][..],
+            ),
+        ] {
+            let prototype = ObjectId(objects.len());
+            objects.push(JsObject {
+                prototype: Some(if name == "TimeRanges" {
+                    object_prototype
+                } else {
+                    event_target
+                }),
+                ..JsObject::default()
+            });
+            let constructor = ObjectId(objects.len());
+            objects.push(JsObject {
+                prototype: Some(function_prototype),
+                host,
+                ..JsObject::default()
+            });
+            objects[constructor.0].properties.insert(
+                "prototype",
+                PropertyDescriptor {
+                    getter: None,
+                    setter: None,
+                    value: JsValue::Object(prototype),
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            );
+            objects[prototype.0].properties.insert(
+                "constructor",
+                PropertyDescriptor::builtin(JsValue::Object(constructor)),
+            );
+            objects[global.0].properties.insert(
+                name,
+                PropertyDescriptor::builtin(JsValue::Object(constructor)),
+            );
+            for (method, operation) in methods {
+                Self::install_builtin_methods(
+                    objects,
+                    function_prototype,
+                    prototype,
+                    &[(*method, NativeFunction::MediaSource(*operation))],
+                );
+            }
+            for (property, operation) in getters {
+                Self::mse_getter(objects, function_prototype, prototype, property, *operation);
+            }
+            if name != "TimeRanges" {
+                Self::install_builtin_methods(
+                    objects,
+                    function_prototype,
+                    prototype,
+                    &[
+                        ("addEventListener", NativeFunction::VideoAddEventListener),
+                        (
+                            "removeEventListener",
+                            NativeFunction::VideoRemoveEventListener,
+                        ),
+                        ("dispatchEvent", NativeFunction::VideoDispatchEvent),
+                    ],
+                );
+            }
+            if name == "MediaSource" {
+                Self::install_builtin_methods(
+                    objects,
+                    function_prototype,
+                    constructor,
+                    &[(
+                        "isTypeSupported",
+                        NativeFunction::MediaSource(MseOp::IsTypeSupported),
+                    )],
+                );
+            }
+        }
     }
 
     /// Installs the `Video` (`HTMLVideoElement`) surface: a global

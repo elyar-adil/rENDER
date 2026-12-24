@@ -241,7 +241,10 @@ impl JsRuntime {
         self.dom_video_states
             .iter()
             .filter(|(id, state)| {
-                **id != receiver && (state.load_id.is_some() || state.media.is_some())
+                **id != receiver
+                    && (state.load_id.is_some()
+                        || state.media.is_some()
+                        || self.media_source_registry.attachment(**id).is_some())
             })
             .count()
             + if self.legacy_video_constructed {
@@ -310,10 +313,16 @@ impl JsRuntime {
         let previous = self
             .with_video_state(receiver, |state| state.resolved_src.clone())
             .flatten();
-        self.realm
-            .set_property(receiver, "src".to_owned(), JsValue::String(source.into()));
+        self.realm.set_property(
+            receiver,
+            "src".to_owned(),
+            JsValue::String(source.clone().into()),
+        );
         if previous.is_some() && previous != resolved {
             self.video_reset(receiver)?;
+        }
+        if source.starts_with("blob:") {
+            self.attach_mse_video(dom, receiver, node, &source)?;
         }
         Ok(true)
     }
@@ -374,6 +383,9 @@ impl JsRuntime {
                 "incompatible Video method receiver (entry point VideoPlay)",
             ));
         }
+        if self.media_source_registry.attachment(receiver).is_some() {
+            return self.mse_play(receiver);
+        }
         let (promise, value) = self.create_promise()?;
         if self.number_property(receiver, "readyState") >= 1.0 {
             // HAVE_METADATA or better: playback starts immediately.
@@ -405,6 +417,14 @@ impl JsRuntime {
             let reason = self.media_rejection(
                 DomExceptionName::NotSupported,
                 "HTMLVideoElement has no src set",
+            );
+            self.reject_promise(promise, &reason);
+            return Ok(value);
+        }
+        if src.starts_with("blob:") {
+            let reason = self.media_rejection(
+                DomExceptionName::NotSupported,
+                "unregistered or invalid media object URL",
             );
             self.reject_promise(promise, &reason);
             return Ok(value);
@@ -468,12 +488,20 @@ impl JsRuntime {
         }
         let was_playing = self
             .video_pipeline_handle(receiver)
-            .is_some_and(|pipeline| pipeline.borrow().is_playing());
+            .is_some_and(|pipeline| pipeline.borrow().is_playing())
+            || (self.media_source_registry.attachment(receiver).is_some()
+                && matches!(
+                    self.realm.get_property(receiver, "paused"),
+                    Some(JsValue::Boolean(false))
+                ));
         if let Some(pipeline) = self.video_pipeline_handle(receiver) {
             pipeline.borrow_mut().pause_playback();
         }
         self.realm
             .set_property(receiver, "paused".to_owned(), JsValue::Boolean(true));
+        if self.media_source_registry.attachment(receiver).is_some() {
+            self.abort_mse_play_waiters(receiver, "play was interrupted by pause");
+        }
         if was_playing {
             self.queue_video_event(receiver, "pause");
         }
@@ -482,7 +510,8 @@ impl JsRuntime {
 
     /// `video.load()`: drops loaded media and pending play waiters, then
     /// re-queues a media transfer when a source is set.
-    fn video_reset(&mut self, receiver: ObjectId) -> Result<(), JsError> {
+    pub(in crate::runtime) fn video_reset(&mut self, receiver: ObjectId) -> Result<(), JsError> {
+        self.close_mse_attachment(receiver);
         if self.with_video_state(receiver, |_| ()).is_none() {
             return Err(JsError::type_error(
                 "incompatible Video method receiver (entry point VideoLoad)",
@@ -494,6 +523,9 @@ impl JsRuntime {
                 state.load_id = None;
                 state.generation += 1;
                 state.media = None;
+                state.mse_initial_seek = false;
+                state.mse_waiting = false;
+                state.mse_playing_task_queued = false;
                 std::mem::take(&mut state.pending_play_promises)
             })
             .unwrap_or_default();
@@ -524,12 +556,437 @@ impl JsRuntime {
         self.video_reset(receiver)?;
         let src = self.string_property(receiver, "src");
         if !src.is_empty()
+            && !src.starts_with("blob:")
             && let Ok(resolved) = self.resolve_fetch_url(&src)
             && !self.queue_media_load(receiver, resolved)
         {
             self.queue_video_event(receiver, "error");
         }
         Ok(JsValue::Undefined)
+    }
+
+    /// Test a previously attached video against its exact selected blob URL.
+    pub(in crate::runtime) fn mse_attachment_is_current(
+        &self,
+        dom: &Dom,
+        receiver: ObjectId,
+    ) -> bool {
+        let Some((_, url)) = self.media_source_registry.attachment(receiver) else {
+            return false;
+        };
+        matches!(self.realm.host_ref(receiver), Some(ObjectHost::Node(node)) if dom.is_connected(*node) && Self::dom_video_source(dom, *node) == url)
+    }
+
+    fn attach_mse_video(
+        &mut self,
+        dom: &Dom,
+        receiver: ObjectId,
+        node: NodeId,
+        source: &str,
+    ) -> Result<(), JsError> {
+        if self.media_source_registry.attachment(receiver).is_some() {
+            return Ok(());
+        }
+        let realm = self.realm_of_node(dom, node);
+        if self
+            .media_source_registry
+            .resolve_url(realm, source)
+            .is_none()
+        {
+            return Ok(());
+        }
+        if self.active_video_count_except(receiver) >= Self::MAX_ACTIVE_VIDEO_LOADS
+            || (!self.dom_video_states.contains_key(&receiver)
+                && self.dom_video_states.len() >= Self::MAX_DOM_VIDEO_STATES)
+        {
+            return Err(self.dom_exception(
+                DomExceptionName::QuotaExceeded,
+                "active media decoder budget reached",
+            ));
+        }
+        if !dom.is_connected(node) {
+            return Ok(());
+        }
+        let parsed =
+            url::Url::parse(source).map_err(|_| JsError::type_error("invalid blob URL"))?;
+        // Selecting a new source first aborts any older network load.
+        self.dom_video_states.entry(receiver).or_default();
+        if self
+            .dom_video_states
+            .get(&receiver)
+            .is_some_and(|state| state.resolved_src.is_some())
+        {
+            self.video_reset(receiver)?;
+        }
+        let source_object = self
+            .media_source_registry
+            .attach(realm, source, receiver)
+            .map_err(|_| {
+                self.dom_exception(
+                    DomExceptionName::InvalidState,
+                    "media source is already attached",
+                )
+            })?;
+        self.with_video_state_mut(receiver, |state| state.resolved_src = Some(parsed));
+        self.realm
+            .set_property(receiver, "src".to_owned(), JsValue::String(source.into()));
+        self.realm.set_property(
+            receiver,
+            "currentSrc".to_owned(),
+            JsValue::String(source.into()),
+        );
+        self.queue_mse_event(source_object, "sourceopen");
+        Ok(())
+    }
+
+    /// Run resource selection on actual DOM revision changes, including a
+    /// source assigned by idle script without a subsequent `play()/load()`.
+    fn sync_mse_attachments(&mut self, dom: &Dom) {
+        if !self.media_source_registry.has_urls_or_attachments()
+            || self.media_source_observed_revision == Some(dom.revision())
+        {
+            return;
+        }
+        let active: Vec<_> = self.media_source_registry.attached_media().collect();
+        for receiver in active {
+            if !self.mse_attachment_is_current(dom, receiver) {
+                let _ = self.video_reset(receiver);
+                self.dom_video_states.remove(&receiver);
+            }
+        }
+        for (node, source) in Self::collect_video_src_nodes(dom) {
+            if !source.starts_with("blob:")
+                || self
+                    .media_source_registry
+                    .resolve_url(self.realm_of_node(dom, node), &source)
+                    .is_none()
+            {
+                continue;
+            }
+            if let Ok(JsValue::Object(receiver)) = self.wrap_node(dom, node) {
+                let _ = self.attach_mse_video(dom, receiver, node, &source);
+            }
+        }
+        self.media_source_observed_revision = Some(dom.revision());
+    }
+
+    pub(in crate::runtime) fn close_mse_attachment(&mut self, receiver: ObjectId) {
+        let Some((source, _)) = self.media_source_registry.attachment(receiver) else {
+            return;
+        };
+        let was_updating = self
+            .media_source_registry
+            .buffer(source)
+            .and_then(|buffer| self.media_source_registry.stream(buffer))
+            .is_some_and(crate::video::source_buffer::AvcSourceBuffer::updating);
+        if let Some((source, buffer)) = self.media_source_registry.detach(receiver) {
+            if was_updating && let Some(buffer) = buffer {
+                self.queue_mse_event(buffer, "abort");
+                self.queue_mse_event(buffer, "updateend");
+            }
+            self.sync_mse_lists(source);
+            self.queue_mse_event(source, "sourceclose");
+        }
+        self.media_source_observed_revision = None;
+    }
+
+    fn mse_play(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
+        let (promise, value) = self.create_promise()?;
+        if !matches!(
+            self.realm.get_property(receiver, "error"),
+            None | Some(JsValue::Null | JsValue::Undefined)
+        ) {
+            let reason = self.media_rejection(
+                DomExceptionName::NotSupported,
+                "media source has a decode error",
+            );
+            self.reject_promise(promise, &reason);
+            return Ok(value);
+        }
+        if self
+            .with_video_state(receiver, |state| state.pending_play_promises.len())
+            .unwrap_or(0)
+            >= 64
+        {
+            let reason = self.media_rejection(
+                DomExceptionName::QuotaExceeded,
+                "pending play promise budget reached",
+            );
+            self.reject_promise(promise, &reason);
+            return Ok(value);
+        }
+        if let JsValue::Object(object) = value {
+            self.with_video_state_mut(receiver, |state| {
+                state.pending_play_promises.push(VideoPlayPromise {
+                    record: promise,
+                    object,
+                });
+            });
+        }
+        let already_unpaused = matches!(
+            self.realm.get_property(receiver, "paused"),
+            Some(JsValue::Boolean(false))
+        );
+        self.realm
+            .set_property(receiver, "paused".to_owned(), JsValue::Boolean(false));
+        if !already_unpaused {
+            self.queue_video_event(receiver, "play");
+        }
+        if let Some(pipeline) = self.video_pipeline_handle(receiver) {
+            let mut pipeline = pipeline.borrow_mut();
+            if pipeline.playback_ended() {
+                pipeline.seek_to(0.0);
+                self.realm
+                    .set_property(receiver, "currentTime".to_owned(), JsValue::Number(0.0));
+                self.realm
+                    .set_property(receiver, "ended".to_owned(), JsValue::Boolean(false));
+            }
+            pipeline.start_playback();
+        }
+        if self.number_property(receiver, "readyState") < 2.0 {
+            let previous = self.with_video_state_mut(receiver, |state| {
+                std::mem::replace(&mut state.mse_waiting, true)
+            });
+            if previous == Some(false) {
+                self.queue_video_event(receiver, "waiting");
+            }
+        }
+        // Pending play resolves only when a real decoded picture is available
+        // and the playback clock has actually begun to advance.
+        Ok(value)
+    }
+
+    fn abort_mse_play_waiters(&mut self, receiver: ObjectId, message: &str) {
+        let pending = self
+            .with_video_state_mut(receiver, |state| {
+                std::mem::take(&mut state.pending_play_promises)
+            })
+            .unwrap_or_default();
+        if !pending.is_empty() {
+            let reason = self.media_rejection(DomExceptionName::Abort, message);
+            for promise in pending {
+                self.reject_promise(promise.record, &reason);
+            }
+        }
+        self.with_video_state_mut(receiver, |state| state.mse_waiting = false);
+    }
+
+    /// Preserve the one decoder created by the append controller. Publish
+    /// metadata only after initialization and a frame only after real decode.
+    pub(in crate::runtime) fn mse_sync_video_after_append(
+        &mut self,
+        dom: &Dom,
+        receiver: ObjectId,
+        pipeline: &Rc<RefCell<VideoPipeline>>,
+        initialized: bool,
+        committed_samples: usize,
+    ) {
+        let Some(ObjectHost::Node(node)) = self.realm.host(receiver) else {
+            return;
+        };
+        if !self.mse_attachment_is_current(dom, receiver) {
+            return;
+        }
+        if initialized {
+            pipeline.borrow_mut().bind_to_node(node);
+            self.with_video_state_mut(receiver, |state| {
+                state.media = Some(VideoMedia::from_pipeline(pipeline.clone()));
+            });
+            let (width, height, duration) = {
+                let pipeline = pipeline.borrow();
+                let info = &pipeline.track().info;
+                (
+                    info.width,
+                    info.height,
+                    info.duration_seconds.unwrap_or(f64::INFINITY),
+                )
+            };
+            for (name, value) in [
+                ("readyState", JsValue::Number(1.0)),
+                ("duration", JsValue::Number(duration)),
+                ("videoWidth", JsValue::Number(f64::from(width))),
+                ("videoHeight", JsValue::Number(f64::from(height))),
+                ("currentTime", JsValue::Number(0.0)),
+                ("ended", JsValue::Boolean(false)),
+                ("error", JsValue::Null),
+            ] {
+                self.realm.set_property(receiver, name.to_owned(), value);
+            }
+            self.queue_video_event(receiver, "durationchange");
+            self.queue_video_event(receiver, "loadedmetadata");
+            if matches!(
+                self.realm.get_property(receiver, "paused"),
+                Some(JsValue::Boolean(false))
+            ) {
+                pipeline.borrow_mut().start_playback();
+            }
+        }
+        if committed_samples > 0
+            && pipeline.borrow().current_frame_timestamp().is_none()
+            && !pipeline.borrow().is_seeking()
+        {
+            pipeline.borrow_mut().seek_to(0.0);
+            self.with_video_state_mut(receiver, |state| {
+                state.mse_initial_seek = pipeline.borrow().is_seeking();
+            });
+        }
+        if pipeline.borrow().presentation_failed() {
+            self.fail_mse_video(receiver, "AVC failed to decode the appended media");
+        }
+    }
+
+    fn update_mse_play_readiness(
+        &mut self,
+        receiver: ObjectId,
+        pipeline: &Rc<RefCell<VideoPipeline>>,
+    ) {
+        let (playing, frame, waiting, failed) = {
+            let p = pipeline.borrow();
+            (
+                p.is_playing(),
+                p.current_frame_timestamp().is_some(),
+                p.waiting_for_fragment(),
+                p.presentation_failed(),
+            )
+        };
+        if failed || !playing {
+            return;
+        }
+        let starved = !frame || waiting;
+        let previous = self
+            .with_video_state_mut(receiver, |state| {
+                std::mem::replace(&mut state.mse_waiting, starved)
+            })
+            .unwrap_or(false);
+        if starved {
+            if frame {
+                self.realm
+                    .set_property(receiver, "readyState".to_owned(), JsValue::Number(2.0));
+            }
+            if !previous {
+                self.queue_video_event(receiver, "waiting");
+            }
+            return;
+        }
+        self.realm
+            .set_property(receiver, "readyState".to_owned(), JsValue::Number(3.0));
+        let notify = self
+            .with_video_state_mut(receiver, |state| {
+                if state.mse_playing_task_queued
+                    || (!previous && state.pending_play_promises.is_empty())
+                {
+                    return None;
+                }
+                state.mse_playing_task_queued = true;
+                Some(state.generation)
+            })
+            .flatten();
+        if let Some(generation) = notify {
+            self.pending_microtasks
+                .push(JsMicrotask::MediaSourcePlaying(receiver, generation));
+        }
+    }
+
+    pub(in crate::runtime) fn dispatch_mse_video_event(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        generation: u64,
+        event_type: &str,
+    ) -> Result<(), JsError> {
+        if !self.mse_attachment_is_current(dom, receiver)
+            || self.with_video_state(receiver, |state| state.generation) != Some(generation)
+        {
+            return Ok(());
+        }
+        if let Some(ObjectHost::Node(node)) = self.realm.host(receiver) {
+            self.dispatch_dom_event(dom, node, event_type, false, false, false, &[])?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn notify_mse_playing(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        generation: u64,
+    ) -> Result<(), JsError> {
+        if self.with_video_state(receiver, |state| state.generation) != Some(generation) {
+            return Ok(());
+        }
+        self.with_video_state_mut(receiver, |state| state.mse_playing_task_queued = false);
+        if !self.mse_attachment_is_current(dom, receiver)
+            || !self
+                .video_pipeline_handle(receiver)
+                .is_some_and(|pipeline| {
+                    let pipeline = pipeline.borrow();
+                    pipeline.is_playing()
+                        && pipeline.current_frame_timestamp().is_some()
+                        && !pipeline.waiting_for_fragment()
+                        && !pipeline.presentation_failed()
+                })
+        {
+            return Ok(());
+        }
+        self.dispatch_mse_video_event(dom, receiver, generation, "playing")?;
+        if self.with_video_state(receiver, |state| state.generation) == Some(generation) {
+            let pending = self
+                .with_video_state_mut(receiver, |state| {
+                    std::mem::take(&mut state.pending_play_promises)
+                })
+                .unwrap_or_default();
+            for promise in pending {
+                self.resolve_promise(promise.record, &JsValue::Undefined);
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::runtime) fn fail_mse_video(&mut self, receiver: ObjectId, message: &str) {
+        if let Some((source, _)) = self.media_source_registry.attachment(receiver)
+            && self.media_source_registry.source_state(source)
+                == Some(crate::video::source_registry::SourceReadyState::Open)
+            && let Some(buffer) = self.media_source_registry.buffer(source)
+            && let Some(stream) = self.media_source_registry.stream_mut(buffer)
+        {
+            let updating = stream.updating();
+            stream.mark_decode_failed();
+            if updating {
+                self.queue_mse_event(buffer, "error");
+                self.queue_mse_event(buffer, "updateend");
+            }
+            self.queue_mse_event(source, "sourceended");
+        }
+        if let Some(pipeline) = self.video_pipeline_handle(receiver) {
+            pipeline.borrow_mut().pause_playback();
+        }
+        self.realm
+            .set_property(receiver, "paused".to_owned(), JsValue::Boolean(true));
+        if !matches!(
+            self.realm.get_property(receiver, "error"),
+            None | Some(JsValue::Null | JsValue::Undefined)
+        ) {
+            return;
+        }
+        if self.ensure_heap_capacity(1).is_ok() {
+            let error = self.realm.create_ordinary_object();
+            self.realm
+                .set_property(error, "code".to_owned(), JsValue::Number(3.0));
+            self.realm
+                .set_property(error, "message".to_owned(), JsValue::String(message.into()));
+            self.realm
+                .set_property(receiver, "error".to_owned(), JsValue::Object(error));
+        }
+        let pending = self
+            .with_video_state_mut(receiver, |state| {
+                std::mem::take(&mut state.pending_play_promises)
+            })
+            .unwrap_or_default();
+        let reason = self.media_rejection(DomExceptionName::NotSupported, message);
+        for promise in pending {
+            self.reject_promise(promise.record, &reason);
+        }
+        self.queue_video_event(receiver, "error");
     }
 
     /// Conservative capability response for progressive AVC MP4. A profile
@@ -779,6 +1236,7 @@ impl JsRuntime {
     /// publications are keyed to the real DOM node when present; legacy
     /// standalone objects retain the URL-based fallback.
     pub fn advance_video_playback(&mut self, dom: &Dom, now: Duration) -> Vec<FramePublication> {
+        self.sync_mse_attachments(dom);
         if !self.legacy_video_constructed && self.dom_video_states.is_empty() {
             return Vec::new();
         }
@@ -894,6 +1352,7 @@ impl JsRuntime {
             let published = pipeline.borrow().published_position();
             let mut completed_seek_immediately = false;
             if requested.is_finite() && requested != published {
+                self.with_video_state_mut(element, |state| state.mse_initial_seek = false);
                 self.queue_video_event(element, "seeking");
                 pipeline.borrow_mut().seek_to(requested);
                 if !pipeline.borrow().is_seeking() && !pipeline.borrow().presentation_failed() {
@@ -919,6 +1378,12 @@ impl JsRuntime {
             let was_seeking = pipeline.borrow().is_seeking();
             let signals = pipeline.borrow_mut().advance_playback(now, looping);
             let seek_finished = was_seeking && !pipeline.borrow().is_seeking();
+            let initial_mse_seek = self
+                .with_video_state(element, |state| state.mse_initial_seek)
+                .unwrap_or(false);
+            if seek_finished {
+                self.with_video_state_mut(element, |state| state.mse_initial_seek = false);
+            }
             if seek_finished {
                 self.realm
                     .set_property(element, "seeking".to_owned(), JsValue::Boolean(false));
@@ -930,6 +1395,9 @@ impl JsRuntime {
                     .set_property(element, "readyState".to_owned(), JsValue::Number(2.0));
                 self.queue_video_event(element, "loadeddata");
                 self.queue_video_event(element, "canplay");
+            }
+            if self.media_source_registry.attachment(element).is_some() {
+                self.update_mse_play_readiness(element, &pipeline);
             }
             let position = pipeline.borrow().published_position();
             if position != self.number_property(element, "currentTime") {
@@ -960,6 +1428,10 @@ impl JsRuntime {
                     PlaybackSignal::TimeUpdate => {}
                     PlaybackSignal::Ended => self.queue_video_event(element, "ended"),
                     PlaybackSignal::DecodeFailed => {
+                        if self.media_source_registry.attachment(element).is_some() {
+                            self.fail_mse_video(element, "AVC decode failed during playback");
+                            continue;
+                        }
                         self.realm.set_property(
                             element,
                             "paused".to_owned(),
@@ -972,7 +1444,7 @@ impl JsRuntime {
             // For a bounded multi-turn seek, the decode-completion
             // timeupdate signal precedes seeked; a decoder error cannot
             // report successful completion.
-            if seek_finished && !pipeline.borrow().presentation_failed() {
+            if seek_finished && !initial_mse_seek && !pipeline.borrow().presentation_failed() {
                 self.queue_video_event(element, "seeked");
             }
             if let (Some(node), Some(media_url)) = (bound, resolved_src) {
@@ -1122,7 +1594,7 @@ impl JsRuntime {
     /// `HTMLMediaElement.dispatchEvent`: synchronous delivery at the element,
     /// with no capture or bubble phase (a media element has no parent in the
     /// DOM tree).
-    fn media_dispatch_event(
+    pub(in crate::runtime) fn media_dispatch_event(
         &mut self,
         dom: &mut Dom,
         receiver: ObjectId,
@@ -1221,7 +1693,15 @@ impl JsRuntime {
     }
 
     fn require_media_target(&self, receiver: ObjectId, method: &str) -> Result<(), JsError> {
-        if matches!(self.realm.host(receiver), Some(ObjectHost::VideoElement(_))) {
+        if matches!(
+            self.realm.host(receiver),
+            Some(
+                ObjectHost::VideoElement(_)
+                    | ObjectHost::MediaSource
+                    | ObjectHost::SourceBuffer
+                    | ObjectHost::SourceBufferList { .. }
+            )
+        ) {
             return Ok(());
         }
         Err(JsError::type_error(format!(
@@ -1232,10 +1712,22 @@ impl JsRuntime {
     /// Queue the `on<type>` property callback and every `addEventListener`
     /// registration of a media element as microtasks with a minimal event
     /// object, mirroring XHR completion.
-    fn queue_video_event(&mut self, receiver: ObjectId, event_type: &str) {
+    pub(in crate::runtime) fn queue_video_event(&mut self, receiver: ObjectId, event_type: &str) {
         if let Some(ObjectHost::Node(node)) = self.realm.host(receiver) {
-            self.pending_microtasks
-                .push(JsMicrotask::MediaElementEvent(node, event_type.to_owned()));
+            if self.media_source_registry.attachment(receiver).is_some() {
+                if let Some(generation) = self.with_video_state(receiver, |state| state.generation)
+                {
+                    self.pending_microtasks
+                        .push(JsMicrotask::MediaSourceVideoEvent(
+                            receiver,
+                            generation,
+                            event_type.to_owned(),
+                        ));
+                }
+            } else {
+                self.pending_microtasks
+                    .push(JsMicrotask::MediaElementEvent(node, event_type.to_owned()));
+            }
             return;
         }
         let handler = match self

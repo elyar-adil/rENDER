@@ -193,6 +193,7 @@ pub(crate) struct PresentationState {
     /// DOM `<video>` element whose box presents this pipeline's frames.
     bound_node: Option<NodeId>,
     pending_seek: Option<f64>,
+    waiting_for_fragment: bool,
     last_publication: Option<(NodeId, f64)>,
 }
 
@@ -212,6 +213,7 @@ impl PresentationState {
             last_timeupdate: None,
             bound_node: None,
             pending_seek: None,
+            waiting_for_fragment: false,
             last_publication: None,
         }
     }
@@ -511,7 +513,14 @@ impl VideoPipeline {
     /// Decode forward until a retained frame's timestamp passes `position`
     /// (or the stream ends). One frame beyond the target is retained for the
     /// next advance.
+    /// Actual temporary starvation, not a decode-budget yield or EOS.
+    #[must_use]
+    pub const fn waiting_for_fragment(&self) -> bool {
+        self.presentation.waiting_for_fragment
+    }
+
     fn decode_until_covering(&mut self, position: f64) -> bool {
+        self.presentation.waiting_for_fragment = false;
         if self.presentation.failed {
             return false;
         }
@@ -534,7 +543,10 @@ impl VideoPipeline {
                     self.presentation.frames.push_back(frame);
                     self.evict_oversized_history(position);
                 }
-                Ok(None) if self.is_fragmented_open() => return false,
+                Ok(None) if self.is_fragmented_open() => {
+                    self.presentation.waiting_for_fragment = true;
+                    return false;
+                }
                 Ok(None) => {
                     self.presentation.exhausted = true;
                     return true;

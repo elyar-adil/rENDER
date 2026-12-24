@@ -41,6 +41,7 @@ pub(crate) mod intl;
 pub(super) mod iterator;
 pub(super) mod json;
 pub(super) mod math;
+pub(crate) mod media_source;
 pub(super) mod object;
 pub(super) mod observers;
 pub(super) mod promise;

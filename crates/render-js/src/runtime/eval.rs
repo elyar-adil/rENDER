@@ -7370,6 +7370,7 @@ impl JsRuntime {
                 | ObjectHost::DomConstructor
                 | ObjectHost::CssStyleSheetConstructor
                 | ObjectHost::ImageConstructor
+                | ObjectHost::MediaSourceConstructor
                 | ObjectHost::VideoConstructor
                 | ObjectHost::AudioConstructor
                 | ObjectHost::Canvas(crate::runtime::builtins::canvas::CanvasObject::Constructor(_))
@@ -7616,6 +7617,7 @@ impl JsRuntime {
                 self.construct_style_sheet(dom, constructor)
             }
             Some(ObjectHost::ImageConstructor) => self.image_constructor(dom, arguments),
+            Some(ObjectHost::MediaSourceConstructor) => self.media_source_constructor(constructor),
             Some(ObjectHost::VideoConstructor) => {
                 self.video_constructor(dom, constructor, arguments)
             }
@@ -8017,6 +8019,9 @@ impl JsRuntime {
                     ))
                 }
                 Some(ObjectHost::ImageConstructor) => self.image_constructor(dom, arguments),
+                Some(ObjectHost::MediaSourceConstructor) => Err(JsError::type_error(
+                    "MediaSource constructor requires 'new'",
+                )),
                 // Legacy web compatibility: `Video()`/`Audio()` without `new`
                 // construct, exactly like `Image()`.
                 Some(ObjectHost::VideoConstructor) => {

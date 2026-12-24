@@ -754,6 +754,43 @@ mod tests {
     }
 
     #[test]
+    fn decoder_handoff_preserves_committed_samples_and_partial_pending_segment() {
+        let (_, first_end) = ranges();
+        let mut parser = FragmentedAvcParser::new();
+        // Real append calls may split the init, complete the first segment
+        // and leave the next moof header one byte short.
+        for chunk in FIXTURE[..first_end + 7].chunks(31) {
+            parser.append(chunk).unwrap();
+        }
+        assert_eq!(parser.track().unwrap().samples.len(), 12);
+        let mut pipeline = VideoPipeline::from_fragmented_parser(parser).unwrap();
+        assert_eq!(pipeline.fragmented_buffered_range(), Some((0.0, 2.0)));
+        assert_eq!(
+            pipeline
+                .append_fragmented(&FIXTURE[first_end + 7..])
+                .unwrap(),
+            12
+        );
+        assert_eq!(pipeline.fragmented_buffered_range(), Some((0.0, 4.0)));
+        pipeline.finish_fragmented().unwrap();
+        let mut complete = VideoPipeline::open(FIXTURE).unwrap();
+        assert_eq!(pipeline.track(), complete.track());
+
+        let mut count = 0;
+        loop {
+            let handoff = pipeline.decode_next_frame().unwrap();
+            let expected = complete.decode_next_frame().unwrap();
+            assert_eq!(handoff, expected);
+            if handoff.is_none() {
+                break;
+            }
+            count += 1;
+        }
+        assert_eq!(count, 24);
+        assert!(VideoPipeline::from_fragmented_parser(FragmentedAvcParser::new()).is_err());
+    }
+
+    #[test]
     fn incomplete_and_malformed_fragment_data_never_publishes_samples() {
         let (init_end, first_end) = ranges();
         let mut stream = FragmentedAvcParser::new();

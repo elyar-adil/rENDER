@@ -98,6 +98,7 @@ pub(in crate::runtime) enum DomExceptionName {
     /// `attachShadow` on one host (DOM §2.8.1, reported by `render-dom` as
     /// `InvalidState`).
     InvalidState,
+    QuotaExceeded,
     /// A qualified name whose prefix, namespace and local name disagree (DOM §4.9.1).
     Namespace,
 }
@@ -118,6 +119,7 @@ impl DomExceptionName {
             Self::NotFound => "NotFoundError",
             Self::InvalidNodeType => "InvalidNodeTypeError",
             Self::InvalidState => "InvalidStateError",
+            Self::QuotaExceeded => "QuotaExceededError",
             Self::IndexSize => "IndexSizeError",
             Self::WrongDocument => "WrongDocumentError",
             Self::Namespace => "NamespaceError",

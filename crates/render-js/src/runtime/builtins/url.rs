@@ -37,7 +37,12 @@ impl JsRuntime {
             NativeFunction::UrlParse => self.url_parse(dom, arguments),
             NativeFunction::UrlCanParse => self.url_can_parse(dom, arguments),
             NativeFunction::UrlCreateObjectUrl => self.url_create_object_url(arguments),
-            NativeFunction::UrlRevokeObjectUrl => Ok(JsValue::Undefined),
+            NativeFunction::UrlRevokeObjectUrl => {
+                if let Some(value) = arguments.first() {
+                    self.revoke_media_source_url(&value.to_js_string().to_lossy());
+                }
+                Ok(JsValue::Undefined)
+            }
             NativeFunction::UrlSearchParamsGet
             | NativeFunction::UrlSearchParamsGetAll
             | NativeFunction::UrlSearchParamsHas
@@ -67,6 +72,9 @@ impl JsRuntime {
             Some(JsValue::Object(object)) => *object,
             _ => return Err(JsError::type_error("createObjectURL requires a Blob")),
         };
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::MediaSource)) {
+            return self.create_media_source_url(object);
+        }
         let (bytes, content_type) = match self.realm.host(object) {
             Some(ObjectHost::Blob {
                 bytes,

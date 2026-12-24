@@ -272,6 +272,9 @@ impl JsRuntime {
             NativeFunction::UrlCreateObjectUrl | NativeFunction::UrlRevokeObjectUrl => {
                 self.dispatch_url_native(dom, function, receiver, arguments)
             }
+            NativeFunction::MediaSource(operation) => {
+                self.dispatch_mse_native(dom, operation, receiver, arguments)
+            }
             // Video-domain functions are intercepted right after the DOM
             // dispatch in `video.rs`; route to it for the same reason.
             NativeFunction::VideoPlay

@@ -788,21 +788,48 @@ impl Page {
         true
     }
 
+    fn refresh_runtime_job_roots(&mut self) {
+        if !self.runtime.uses_media_source_tasks() {
+            return;
+        }
+        self.runtime.set_external_microtask_roots(
+            self.event_loop
+                .microtask_payloads()
+                .chain(self.event_loop.ready_task_payloads())
+                .filter_map(|payload| {
+                    if let PageTask::JsMicrotask(job) = payload {
+                        Some(job)
+                    } else {
+                        None
+                    }
+                }),
+        );
+    }
+
     /// Transfer platform callbacks produced outside a script task (for
     /// example, intersection changes after layout or scrolling) into the
     /// page event loop's next microtask checkpoint.
     pub fn queue_pending_runtime_microtasks(&mut self) -> usize {
-        let microtasks = self.runtime.take_pending_microtasks();
+        let mut jobs = self.runtime.take_pending_microtasks().into_iter();
         let mut queued = 0;
-        for microtask in microtasks {
-            if self
-                .queue_microtask(PageTask::JsMicrotask(microtask))
-                .is_err()
-            {
+        while let Some(job) = jobs.next() {
+            if job.is_media_source_task() {
+                if self
+                    .queue_task(TaskSource::MediaElement, PageTask::JsMicrotask(job.clone()))
+                    .is_err()
+                {
+                    self.runtime
+                        .restore_pending_jobs(std::iter::once(job).chain(jobs).collect());
+                    break;
+                }
+            } else if self.queue_microtask(PageTask::JsMicrotask(job)).is_err() {
+                self.runtime
+                    .restore_pending_jobs(jobs.filter(JsMicrotask::is_media_source_task).collect());
                 break;
             }
             queued += 1;
         }
+        self.refresh_runtime_job_roots();
         queued
     }
 
@@ -1391,6 +1418,7 @@ impl Page {
         self.event_loop.pending_task_count() > 0
             || self.event_loop.pending_timer_count() > 0
             || self.event_loop.pending_microtask_count() > 0
+            || self.runtime.has_pending_media_jobs()
     }
 
     /// Run the runtime's queued microtasks now, outside a page task.
@@ -1405,7 +1433,9 @@ impl Page {
     /// Whether a task or microtask is ready to run immediately.
     #[must_use]
     pub fn has_pending_immediate_work(&self) -> bool {
-        self.event_loop.ready_task_count() > 0 || self.event_loop.pending_microtask_count() > 0
+        self.event_loop.ready_task_count() > 0
+            || self.event_loop.pending_microtask_count() > 0
+            || self.runtime.has_pending_media_jobs()
     }
 
     /// Drain network transfers queued by `fetch()`/`XMLHttpRequest` since the
@@ -1672,8 +1702,9 @@ impl Page {
             event_loop.run_one_turn(document.dom_mut(), |runnable, scheduler, dom| {
                 // Callbacks of microtasks queued behind this runnable live
                 // only in the event loop; register them as collector roots.
+                let media_task_limit = if runtime.uses_media_source_tasks() { usize::MAX } else { 0 };
                 runtime.set_external_microtask_roots(
-                    scheduler.microtask_payloads().filter_map(|payload| match payload {
+                    scheduler.microtask_payloads().chain(scheduler.ready_task_payloads().take(media_task_limit)).filter_map(|payload| match payload {
                         PageTask::JsMicrotask(microtask) => Some(microtask),
                         _ => None,
                     }),
@@ -1745,22 +1776,35 @@ impl Page {
                         }
                     }
                 }
-                for microtask in runtime.take_pending_microtasks() {
-                    match scheduler.queue_microtask(PageTask::JsMicrotask(microtask)) {
-                        Ok(id) => {
-                            microtask_source_bytes.insert(id, 0);
-                        }
-                        Err(error) => {
-                            if let Some(execution) = executions.last_mut()
-                                && execution.result.is_ok()
-                            {
-                                execution.result = Err(JsError::resource(format!(
-                                    "could not schedule JavaScript microtask: {error}"
-                                )));
-                            }
+                let mut jobs = runtime.take_pending_microtasks().into_iter();
+                while let Some(job) = jobs.next() {
+                    if job.is_media_source_task() {
+                        if let Ok(id) = scheduler.queue_task(TaskSource::MediaElement, PageTask::JsMicrotask(job.clone())) {
+                            task_source_bytes.insert(id, 0);
+                        } else {
+                            runtime.restore_pending_jobs(std::iter::once(job).chain(jobs).collect());
                             break;
                         }
+                    } else {
+                        match scheduler.queue_microtask(PageTask::JsMicrotask(job)) {
+                            Ok(id) => { microtask_source_bytes.insert(id, 0); }
+                            Err(error) => {
+                                if let Some(execution) = executions.last_mut()
+                                    && execution.result.is_ok()
+                                {
+                                    execution.result = Err(JsError::resource(format!("could not schedule JavaScript microtask: {error}")));
+                                }
+                                runtime.restore_pending_jobs(jobs.filter(JsMicrotask::is_media_source_task).collect());
+                                break;
+                            }
+                        }
                     }
+                }
+                if runtime.uses_media_source_tasks() {
+                runtime.set_external_microtask_roots(
+                    scheduler.microtask_payloads().chain(scheduler.ready_task_payloads())
+                        .filter_map(|payload| if let PageTask::JsMicrotask(job) = payload { Some(job) } else { None })
+                );
                 }
             })
         else {
@@ -1781,8 +1825,12 @@ impl Page {
 
         // The checkpoint drained (or discarded) every microtask; the external
         // root set is stale from here on.
-        self.runtime
-            .set_external_microtask_roots(std::iter::empty());
+        if self.runtime.uses_media_source_tasks() {
+            self.refresh_runtime_job_roots();
+        } else {
+            self.runtime
+                .set_external_microtask_roots(std::iter::empty());
+        }
         self.sync_script_title();
         self.dispatch_slot_changes(&mut executions);
         self.sync_script_title();
@@ -1861,20 +1909,36 @@ impl Page {
         // these events in a checkpoint that needs an unrelated ready task
         // would strand seeking/seeked and batch timeupdate until a later click.
         // Preserve the original checkpoint route for unrelated runtime jobs.
-        for microtask in self.runtime.take_pending_microtasks() {
-            let queued = match microtask {
-                JsMicrotask::MediaElementEvent(node, event_type) => self
-                    .queue_task(
-                        TaskSource::MediaElement,
-                        PageTask::DispatchEvent(PageDomEvent::new(node, &event_type)),
-                    )
-                    .is_ok(),
-                other => self.queue_microtask(PageTask::JsMicrotask(other)).is_ok(),
-            };
-            if !queued {
-                break;
+        let mut jobs = self.runtime.take_pending_microtasks().into_iter();
+        while let Some(job) = jobs.next() {
+            if job.is_media_source_task() {
+                if self
+                    .queue_task(TaskSource::MediaElement, PageTask::JsMicrotask(job.clone()))
+                    .is_err()
+                {
+                    self.runtime
+                        .restore_pending_jobs(std::iter::once(job).chain(jobs).collect());
+                    break;
+                }
+            } else {
+                let queued = match job {
+                    JsMicrotask::MediaElementEvent(node, event_type) => self
+                        .queue_task(
+                            TaskSource::MediaElement,
+                            PageTask::DispatchEvent(PageDomEvent::new(node, &event_type)),
+                        )
+                        .is_ok(),
+                    other => self.queue_microtask(PageTask::JsMicrotask(other)).is_ok(),
+                };
+                if !queued {
+                    self.runtime.restore_pending_jobs(
+                        jobs.filter(JsMicrotask::is_media_source_task).collect(),
+                    );
+                    break;
+                }
             }
         }
+        self.refresh_runtime_job_roots();
     }
 
     /// Invoke the runtime's still-pending microtasks directly (media event
@@ -1884,6 +1948,21 @@ impl Page {
     /// abort the pump that is advancing playback.
     fn drain_runtime_microtasks(&mut self) {
         while let Some(microtask) = self.runtime.take_next_microtask() {
+            if microtask.is_media_source_task() {
+                if self
+                    .queue_task(
+                        TaskSource::MediaElement,
+                        PageTask::JsMicrotask(microtask.clone()),
+                    )
+                    .is_err()
+                {
+                    let mut jobs = vec![microtask];
+                    jobs.extend(self.runtime.take_pending_microtasks());
+                    self.runtime.restore_pending_jobs(jobs);
+                    break;
+                }
+                continue;
+            }
             if let Err(error) = self
                 .runtime
                 .invoke_microtask(self.document.dom_mut(), microtask)
@@ -1891,6 +1970,7 @@ impl Page {
                 eprintln!("render-core microtask failed: {error}");
             }
         }
+        self.refresh_runtime_job_roots();
     }
 
     fn check_source_capacity(&self, task: &PageTask) -> Result<usize, PageQueueError> {
@@ -3443,6 +3523,259 @@ mod tests {
         assert_eq!(
             page.document_title(),
             Some("detached:width:0.25".to_owned())
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "One deterministic end-to-end media clock and event regression"
+    )]
+    fn real_mse_append_tasks_stall_resume_and_publish_actual_video_pixels() {
+        const BYTES: &[u8] =
+            include_bytes!("../../render-js/tests/fixtures/fragmented-avc-silent.mp4");
+        let mut page = Page::new("<!doctype html><html><body><video id='v'></video></body></html>");
+        let fixture = format!("var bytes = new Uint8Array({BYTES:?});");
+        page.queue_script(fixture).unwrap();
+        page.queue_script(r#"
+            var v = document.getElementById('v'), m = new MediaSource(), b;
+            var trace = [], played = false, ended = false, stalled = false, resumed = false;
+            function log(text) { trace.push(text); document.title = trace.join('|'); }
+            v.addEventListener('waiting', function(e) { if(e.isTrusted && e.target === v) stalled = true; log('waiting'); });
+            v.addEventListener('playing', function(e) { if(e.isTrusted && e.target === v) resumed = true; log('playing'); });
+            v.addEventListener('ended', function(e) { ended = e.isTrusted && e.target === v; log('ended'); });
+            var url = URL.createObjectURL(m);
+            m.addEventListener('sourceopen', function(e) {
+                log('open:' + e.isTrusted + ':' + (e.target===m));
+                b = m.addSourceBuffer('video/mp4; codecs="avc1.64001f"');
+                log('list:' + m.sourceBuffers.length + ':' + (m.sourceBuffers[0]===b) + ':' + m.activeSourceBuffers.length);
+                b.addEventListener('updatestart', function(e) { log('start:' + b.updating+':'+e.isTrusted+':'+(e.target===b)); });
+                b.addEventListener('update', function(e) { log('update:' + b.updating+':'+e.isTrusted); });
+                b.addEventListener('updateend', function(e) { log('end:' + b.updating+':'+e.isTrusted); });
+                m.addEventListener('sourceended', function(e) { log('sourceended:' + e.isTrusted); });
+                URL.revokeObjectURL(url);
+                v.play().then(function() { played = true; log('fulfilled'); });
+                b.appendBuffer(bytes.subarray(0,777));
+                log('queued:' + b.updating + ':' + b.buffered.length + ':' + played);
+                try { b.appendBuffer(bytes.subarray(0,1)); } catch(e) { log('duplicate:'+e.name); }
+                Promise.resolve().then(function() { log('micro:' + b.updating); });
+            });
+            v.src = url;
+            log('initial:'+m.readyState+':'+MediaSource.isTypeSupported('video/mp4; codecs="avc1.64001f"')+':'+MediaSource.isTypeSupported('audio/mp4'));
+        "#).unwrap();
+        let pump = |page: &mut Page, millis: u64| {
+            let outcome = page
+                .pump_until_idle_without_render(Duration::from_millis(millis))
+                .unwrap();
+            for (_, result) in outcome.task_results {
+                assert!(result.is_ok(), "{result:?}");
+            }
+        };
+        pump(&mut page, 0);
+        let trace = page.document_title().unwrap_or_default();
+        assert!(
+            trace.contains("initial:closed:true:false|open:true:true|list:1:true:0"),
+            "{trace}"
+        );
+        assert!(
+            trace.contains("queued:true:0:false|duplicate:InvalidStateError|micro:true"),
+            "{trace}"
+        );
+        assert!(
+            trace.contains("start:true:true:true|update:false:true|end:false:true"),
+            "{trace}"
+        );
+        assert!(!trace.contains("fulfilled"), "{trace}");
+        assert_eq!(
+            page.take_pending_fetch_requests(),
+            [] as [render_js::PendingFetch; 0]
+        );
+        assert_eq!(
+            page.video_frames.video_frame_nodes(),
+            [] as [render_dom::NodeId; 0]
+        );
+        // GC with only the page's URL/attachment and pending media tasks owning
+        // the source must preserve the actual source and original video.
+        page.runtime_mut().collect_garbage();
+        page.queue_script(
+            r"
+            var fragment = bytes.slice(777,9682);
+            b.appendBuffer(fragment);
+            fragment[0] = 255;
+            log('firstQueued:' + b.updating + ':' + b.buffered.length);
+        ",
+        )
+        .unwrap();
+        pump(&mut page, 50);
+        pump(&mut page, 100);
+        page.queue_script("log('range:' + b.buffered.start(0) + ':' + b.buffered.end(0) + ':' + v.buffered.end(0)+':' + m.activeSourceBuffers.length + ':' + played);").unwrap();
+        pump(&mut page, 150);
+        let trace = page.document_title().unwrap_or_default();
+        assert!(trace.contains("firstQueued:true:0"), "{trace}");
+        assert!(trace.contains("range:0:2:2:1:true"), "{trace}");
+        assert!(
+            trace.find("playing").unwrap() < trace.find("fulfilled").unwrap(),
+            "{trace}"
+        );
+        let node = element_with_id(page.document().dom(), "v");
+        let first = page
+            .video_frames
+            .get_for_node(node)
+            .expect("actual decoded frame is published")
+            .id;
+        for millis in (250..=3500).step_by(250) {
+            pump(&mut page, millis);
+        }
+        page.queue_script("var stoppedAt = v.currentTime; log('stalled:' + (stoppedAt>0 && stoppedAt<2) + ':' + (!v.ended));").unwrap();
+        pump(&mut page, 3600);
+        page.queue_script("log('still:' + (v.currentTime===stoppedAt));")
+            .unwrap();
+        pump(&mut page, 4200);
+        let trace = page.document_title().unwrap_or_default();
+        assert!(trace.contains("stalled:true:true|still:true"), "{trace}");
+        assert_ne!(page.video_frames.get_for_node(node).unwrap().id, first);
+        page.queue_script("b.appendBuffer(bytes.subarray(9682)); log('secondQueued:'+b.updating+':'+b.buffered.end(0));").unwrap();
+        pump(&mut page, 4300);
+        page.queue_script("log('finalRange:'+b.buffered.end(0)+':'+m.readyState); m.endOfStream(); log('eos:'+m.readyState+':'+m.duration);").unwrap();
+        pump(&mut page, 4400);
+        for millis in (4500..=9000).step_by(250) {
+            pump(&mut page, millis);
+        }
+        page.queue_script("log('final:'+ended+':'+v.currentTime+':'+stalled+':'+resumed);")
+            .unwrap();
+        pump(&mut page, 9100);
+        let trace = page.document_title().unwrap_or_default();
+        assert!(trace.contains("secondQueued:true:2"), "{trace}");
+        assert!(trace.contains("finalRange:4:open|eos:ended:4"), "{trace}");
+        assert!(trace.contains("sourceended:true"), "{trace}");
+        assert!(trace.contains("final:true:4:true:true"), "{trace}");
+        assert_eq!(
+            page.take_pending_fetch_requests(),
+            [] as [render_js::PendingFetch; 0]
+        );
+        page.queue_script("v.src='';").unwrap();
+        pump(&mut page, 9200);
+        assert_eq!(
+            page.video_frames.video_frame_nodes(),
+            [] as [render_dom::NodeId; 0]
+        );
+        page.queue_script("log('closed:'+m.readyState+':'+m.sourceBuffers.length);")
+            .unwrap();
+        pump(&mut page, 9300);
+        assert!(
+            page.document_title()
+                .unwrap_or_default()
+                .contains("closed:closed:0")
+        );
+    }
+
+    #[test]
+    fn mse_append_error_and_source_switch_do_not_publish_stale_data() {
+        let mut page = Page::new("<!doctype html><html><body><video id='v'></video></body></html>");
+        page.queue_script(r"
+            var v=document.getElementById('v'), m=new MediaSource(), trace=[], b;
+            function log(s) { trace.push(s);document.title=trace.join('|'); }
+            m.addEventListener('sourceopen', function(e) {
+                b=m.addSourceBuffer('video/mp4; codecs=avc1.64001f');
+                b.addEventListener('error',function(e){log('error:'+e.isTrusted+':'+b.updating);});
+                b.addEventListener('updateend',function(e){log('end:'+e.isTrusted+':'+b.updating);});
+                m.addEventListener('sourceended',function(e){log('sourceended:'+e.isTrusted);});
+                v.play().then(function(){log('wrong-fulfilled');}, function(){log('rejected');});
+                b.appendBuffer(new Uint8Array([255,255,255,255,255,255,255,255]));
+                log('queued:'+b.updating);
+            });
+            v.src=URL.createObjectURL(m);
+        ").unwrap();
+        page.pump_until_idle_without_render(Duration::ZERO).unwrap();
+        let trace = page.document_title().unwrap_or_default();
+        assert!(trace.contains("queued:true"), "{trace}");
+        assert!(
+            trace.contains("error:true:false|end:true:false|sourceended:true"),
+            "{trace}"
+        );
+        assert!(
+            trace.contains("rejected") && !trace.contains("wrong-fulfilled"),
+            "{trace}"
+        );
+        assert_eq!(
+            page.video_frames.video_frame_nodes(),
+            [] as [render_dom::NodeId; 0]
+        );
+        page.queue_script(r"
+            var old = b, next = new MediaSource();
+            m.addEventListener('sourceclose',function(){log('closed:'+m.readyState+':'+m.sourceBuffers.length);});
+            next.addEventListener('sourceopen',function(){
+                var buf=next.addSourceBuffer('video/mp4; codecs=avc1.64001f');
+                buf.addEventListener('abort',function(e){log('abort:'+e.isTrusted);});
+                buf.addEventListener('error',function(){log('stale-error');});
+                buf.addEventListener('updatestart',function(){v.src='';});
+                buf.addEventListener('updateend',function(e){log('abortedend:'+e.isTrusted);});
+                buf.appendBuffer(new Uint8Array([255,255,255,255,255,255,255,255]));
+            });
+            v.src=URL.createObjectURL(next);
+        ").unwrap();
+        page.pump_until_idle_without_render(Duration::from_millis(100))
+            .unwrap();
+        page.queue_script("try { old.appendBuffer(new Uint8Array(0)); } catch(e){log('old:'+e.name);} log('next:'+next.readyState);").unwrap();
+        page.pump_until_idle_without_render(Duration::from_millis(200))
+            .unwrap();
+        let trace = page.document_title().unwrap_or_default();
+        assert!(trace.contains("closed:closed:0"), "{trace}");
+        assert!(
+            trace.contains("abort:true") && trace.contains("abortedend:true"),
+            "{trace}"
+        );
+        assert!(
+            trace.contains("old:InvalidStateError") && trace.contains("next:closed"),
+            "{trace}"
+        );
+        assert!(!trace.contains("stale-error"), "{trace}");
+        assert_eq!(
+            page.take_pending_fetch_requests(),
+            [] as [render_js::PendingFetch; 0]
+        );
+    }
+
+    #[test]
+    fn mse_task_targets_survive_gc_between_every_native_page_turn() {
+        let mut page = Page::new("<!doctype html><html><body><video id='v'></video></body></html>");
+        page.queue_script(r"
+            var v=document.getElementById('v'), trace=[];
+            function log(text) {trace.push(text);document.title=trace.join('|');}
+            (function(){
+                var source=new MediaSource(), url=URL.createObjectURL(source);
+                source.addEventListener('sourceopen',function(e){
+                    URL.revokeObjectURL(url);
+                    var buf=source.addSourceBuffer('video/mp4; codecs=avc1.64001f');
+                    log('class:'+(source instanceof EventTarget)+':'+(buf instanceof EventTarget)+':'+(buf instanceof SourceBuffer));
+                    buf.addEventListener('updatestart',function(){v.src='';});
+                    buf.addEventListener('abort',function(e){ log('abort:'+e.isTrusted+':'+(e.target===buf)); });
+                    buf.addEventListener('updateend',function(e){ log('updateend:'+e.isTrusted+':'+(e.target===buf)); });
+                    buf.appendBuffer(new Uint8Array([255,255,255,255,255,255,255,255]));
+                });
+                source.addEventListener('sourceclose',function(e){ log('close:'+e.isTrusted+':'+(e.target===source)); });
+                v.src=url;
+            })();
+        ").unwrap();
+        for _ in 0..32 {
+            let had_turn = page.run_one_turn_reference().unwrap().is_some();
+            page.runtime_mut().collect_garbage();
+            if !had_turn {
+                break;
+            }
+        }
+        let trace = page.document_title().unwrap_or_default();
+        for expected in [
+            "class:true:true:true",
+            "abort:true:true",
+            "updateend:true:true",
+            "close:true:true",
+        ] {
+            assert!(trace.contains(expected), "{trace}");
+        }
+        assert_eq!(
+            page.take_pending_fetch_requests(),
+            [] as [render_js::PendingFetch; 0]
         );
     }
 

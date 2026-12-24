@@ -248,6 +248,9 @@ pub struct JsRuntime {
     /// media pipeline with the standalone media host implementation.
     dom_video_states: BTreeMap<ObjectId, crate::value::VideoElementState>,
     legacy_video_constructed: bool,
+    media_source_registry: crate::video::source_registry::MediaSourceRegistry,
+    media_source_observed_revision: Option<DomRevision>,
+    media_source_constructed: bool,
     /// Per-event dispatch state, present only while the event is dispatched.
     event_flags: BTreeMap<ObjectId, types::EventFlags>,
     event_handlers: BTreeMap<NodeId, BTreeMap<String, ObjectId>>,
@@ -543,6 +546,9 @@ impl JsRuntime {
             media_event_listeners: BTreeMap::new(),
             dom_video_states: BTreeMap::new(),
             legacy_video_constructed: false,
+            media_source_registry: crate::video::source_registry::MediaSourceRegistry::default(),
+            media_source_observed_revision: None,
+            media_source_constructed: false,
             event_flags: BTreeMap::new(),
             event_handlers: BTreeMap::new(),
             reflection_base_cache: None,
@@ -835,6 +841,28 @@ impl JsRuntime {
             self.microtask_cursor = 0;
         }
         std::mem::take(&mut self.pending_microtasks)
+    }
+
+    /// Only a document that has actually constructed a media source needs
+    /// to trace MSE jobs in its ready task queue (including after detach).
+    #[must_use]
+    pub const fn uses_media_source_tasks(&self) -> bool {
+        self.media_source_constructed
+    }
+
+    /// A pending MSE job requires a media task wake, even on an idle page.
+    #[must_use]
+    pub fn has_pending_media_jobs(&self) -> bool {
+        self.pending_microtasks[self.microtask_cursor..]
+            .iter()
+            .any(JsMicrotask::is_media_source_task)
+    }
+
+    /// Return unqueued runtime jobs after the embedding reaches its bounded
+    /// task queue capacity, preserving FIFO order and collector reachability.
+    pub fn restore_pending_jobs(&mut self, mut jobs: Vec<JsMicrotask>) {
+        jobs.extend(self.take_pending_microtasks());
+        self.pending_microtasks = jobs;
     }
 
     /// Remove the next queued microtask. The remaining ones stay in the
@@ -1380,6 +1408,18 @@ impl JsRuntime {
             JsMicrotask::MediaElementEvent(node, event_type) => self
                 .dispatch_dom_event(dom, node, &event_type, false, false, false, &[])
                 .map(|_| JsValue::Undefined),
+            JsMicrotask::MediaSourceEvent(target, event_type) => self
+                .dispatch_mse_event(dom, target, &event_type)
+                .map(|()| JsValue::Undefined),
+            JsMicrotask::MediaSourceVideoEvent(receiver, generation, event_type) => self
+                .dispatch_mse_video_event(dom, receiver, generation, &event_type)
+                .map(|()| JsValue::Undefined),
+            JsMicrotask::MediaSourcePlaying(receiver, generation) => self
+                .notify_mse_playing(dom, receiver, generation)
+                .map(|()| JsValue::Undefined),
+            JsMicrotask::MediaSourceAppend(buffer) => self
+                .complete_mse_append(dom, buffer)
+                .map(|()| JsValue::Undefined),
             JsMicrotask::MediaQueryListChange(list) => self.notify_media_query_list(dom, list),
             JsMicrotask::PromiseReaction {
                 handler,

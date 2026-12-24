@@ -139,20 +139,75 @@ preceded a pause; seeking, timeupdate at 0.5 and seeked each targeted the
 original element in order. This native check covers fully buffered fragmented
 playback, while the incremental typed API is covered by the real decode tests.
 
-This is a restricted
-subset, not yet the DOM Media Source Extensions API: multiple tracks,
-discontinuities, adaptive codec changes, encryption, arbitrary removal,
-audio and network streaming still need implementation.
+## DOM Media Source milestone (single AVC video track)
+
+The typed incremental parser/decoder is now connected to an actual limited
+`MediaSource` / `SourceBuffer` DOM surface. A document-scoped unpredictable
+object URL attaches to a connected video and queues a trusted `sourceopen`
+even when the page is otherwise idle. Revocation removes the lookup, not an
+existing attachment; changing source closes it, invalidates the old buffer
+and prevents queued old append work from publishing frames. URL and attached
+source roots, live buffer lists and queued media event/append targets are
+traced by the collector.
+
+One contiguous single-video AVC `SourceBuffer` supports bounded asynchronous
+`appendBuffer(BufferSource)` with an immutable input snapshot, synchronous
+`updating`, actual media task-source `updatestart/update/updateend` and error
+handling, real retained `TimeRanges`, and explicit `endOfStream()`.
+The initialized buffer shares the same decoder with the DOM video;
+pending `play()` resolves only once a real frame exists and the playing
+task runs. On missing media the clock stalls, then resumes when another
+complete fragment arrives. Actual Page tests use the checked-in silent AVC
+fixture to verify [0,2]→[0,4] buffered times, decoded frame publication and
+no advancement during starvation, end at 4 s after explicit EOS, original
+trusted event targets, byte snapshot semantics, revocation, malformed input,
+queued source switching, and collector lifetimes.
+
+An actual native Linux X11 window was exercised with a self-generated silent
+6-second AVC file (three moof/mdat fragments) and real button clicks, using the
+workspace-linked browser SHA-256
+`15c4032ab57df00b403dc3ef383509618fc81c98c28d4004a7c72dda4c97e070`.
+The video crop changed 91,875 pixels from black and 77,694 between playing
+captures. It stopped at the actual 1.500-second picture with no EOS
+(`readyState=open`); two captures during starvation differed by zero pixels.
+Appending the remaining bytes changed actual buffered end 2→6 seconds and
+resumed the playback clock at 1.5 seconds, changing 81,351 then 67,915 video
+pixels in successive captures. Trusted sourceopen, append lifecycle and
+playing/waiting events reached their original targets, and explicit EOS
+produced a trusted sourceended and a final ended event at 6 seconds.
+The evidence can be reproduced on a 1280×900 Linux X11 display with
+FFmpeg, ImageMagick, Python/Pillow, X11/XTest and a built native browser:
+
+```sh
+python3 tools/test_native_mse.py target/debug/render-browser /tmp/render-mse-smoke
+```
+
+The official WPT `media-source/mediasource-is-type-supported.html` at
+revision `c7fdee80f3f17b4e9813964916afdfd57ace863f` executed with its unmodified
+testharness.js in the actual headless browser: **35 passes / 20 failures**,
+harness status OK, all 55 subtests completed. Both AVC Main and Baseline
+positives and all invalid/mismatched type negatives passed; remaining failures
+are WebM/audio/combined-codec positives that this implementation truthfully
+does not advertise. No external media recordings were needed.
+
+This is **not full MSE or public-site playback support**. Only a single
+contiguous, independent-sync-started MP4/AVC video buffer is supported,
+limited to the existing 16 MiB retained media budget. No long-stream eviction,
+arbitrary removal, mode/timestamp offset edits, re-opening ended streams,
+audio/multiplexed tracks, adaptive codec changes, discontinuities, encrypted
+media, cross-document object URL transfer, HTTP Range, or worker MSE yet.
+MSE decoding/parsing remains on the bounded media task path; frame pacing and
+threading require continued work. No assertion about YouTube or Bilibili
+playback follows from this local synthetic milestone.
 
 ## Next gates
 
-1. HTTP Range, cancellable streaming resource loading and incremental
-   demux/decode off the UI thread; measure frame cadence and memory on
-   increasingly long/large silent test clips.
-2. Media Source Extensions (segmented MP4/WebM), supported codec discovery
-   and real VP9/AV1 decoding.
-3. Real AAC/Opus audio output and clock synchronization, buffering,
-   discontinuities, and errors; no synthetic promise-only playback.
+1. Real AAC/Opus audio output and clock synchronization; multi-buffer
+   audio/video MSE and buffering, discontinuity and error recovery.
+2. HTTP Range, cancellable streaming resource loading, off-UI-thread
+   demux/decode and eviction; measure frame cadence and memory.
+3. Other common video codec paths (VP9/AV1 and WebM), adaptive track/codec
+   switching, more MSE API semantics and public-site end-to-end verification.
 4. Continue JS/DOM/CSS standards and actual route verification, including
    scrolling/input and latency; report each site's public workflow separately.
    Do not mark authenticated flows passed until directly authorized and tested.
