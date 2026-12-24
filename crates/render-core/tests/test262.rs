@@ -24,6 +24,7 @@ use url::Url;
 
 const TEST262_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/test262");
 const REVISION: &str = "5ef1e5723be95296f36afb0386676fed0205869c";
+const PINNED_FILES: usize = 53_869;
 const BASELINE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/test262-baseline.tsv");
 
 static DEFAULT_HARNESS: OnceLock<Result<Vec<CompiledScript>, String>> = OnceLock::new();
@@ -105,6 +106,12 @@ struct ResultRecord {
 fn pinned_test262_manifest_reports_a_real_baseline() {
     assert_pinned_revision();
     if !Path::new(TEST262_ROOT).join("test").is_dir() {
+        assert!(
+            env::var_os("RENDER_TEST262_SHARD_COUNT").is_none()
+                && env::var_os("RENDER_TEST262_SHARD_INDEX").is_none()
+                && env::var_os("RENDER_TEST262_AGGREGATE_DIR").is_none(),
+            "sharded gate requires the pinned checkout"
+        );
         return;
     }
     let mut paths = discover_test_paths();
@@ -143,8 +150,9 @@ fn pinned_test262_manifest_reports_a_real_baseline() {
         return;
     }
 
-    let summary =
-        run_parallel(&paths).expect("test262 coordinator infrastructure must be reliable");
+    let Some(summary) = measure_test262(&paths) else {
+        return;
+    };
     assert!(summary.variants > 0, "test262 tree produced no variants");
     println!(
         "test262 revision {REVISION}: files={} variants={} pass={} fail={} skip={} unsupported={} timeout={} crash={}",
@@ -187,6 +195,82 @@ fn pinned_test262_manifest_reports_a_real_baseline() {
             summary.buckets.len()
         );
     }
+}
+
+fn measure_test262(paths: &[String]) -> Option<Summary> {
+    let shard_count = env::var("RENDER_TEST262_SHARD_COUNT").ok();
+    let shard_index = env::var("RENDER_TEST262_SHARD_INDEX").ok();
+    let aggregate_dir = env::var_os("RENDER_TEST262_AGGREGATE_DIR");
+    let sharded = shard_count.is_some() || shard_index.is_some() || aggregate_dir.is_some();
+    Some(if sharded {
+        assert!(
+            env::var_os("RENDER_TEST262_PATH_PREFIX").is_none()
+                && env::var_os("RENDER_TEST262_MAX_FILES").is_none()
+                && env::var_os("RENDER_TEST262_UPDATE_BASELINE").is_none(),
+            "shard and aggregate modes require the full pinned corpus"
+        );
+        assert_eq!(
+            fs::read_to_string(Path::new(TEST262_ROOT).join(".render-revision"))
+                .expect("sharded gate requires readable pinned revision marker")
+                .trim(),
+            REVISION,
+            "sharded gate requires the compiled-in pinned revision"
+        );
+        assert_eq!(
+            paths.len(),
+            PINNED_FILES,
+            "incomplete pinned test262 corpus"
+        );
+        let count = shard_count
+            .expect("shard count required")
+            .parse::<usize>()
+            .expect("numeric shard count");
+        assert!((2..=paths.len()).contains(&count), "invalid shard count");
+        if let Some(directory) = aggregate_dir {
+            assert!(
+                shard_index.is_none(),
+                "aggregate and shard modes are exclusive"
+            );
+            aggregate_shards(paths, count, &workspace_path(PathBuf::from(directory)))
+                .expect("every shard must be complete, pinned and disjoint")
+        } else {
+            let index = shard_index
+                .expect("shard index required")
+                .parse::<usize>()
+                .expect("numeric shard index");
+            assert!(index < count, "invalid shard index");
+            assert!(
+                env::var_os("RENDER_TEST262_RUN_DIR").is_some(),
+                "shard requires explicit output directory"
+            );
+            let run_dir = test262_run_dir();
+            assert!(
+                !run_dir.join("results.tsv").exists()
+                    && !run_dir.join("completed.txt").exists()
+                    && !run_dir.join("manifest.tsv").exists(),
+                "shard output must be fresh, not resumed"
+            );
+            let assigned = shard_paths(paths, index, count);
+            run_parallel(&assigned, &run_dir)
+                .expect("test262 shard coordinator infrastructure must be reliable");
+            let records = validated_shard_records(&run_dir, &assigned)
+                .expect("shard must contain exactly all assigned files and variants");
+            fs::write(
+                run_dir.join("manifest.tsv"),
+                shard_manifest(index, count, assigned.len()),
+            )
+            .expect("write successful shard manifest");
+            println!(
+                "test262 shard {index}/{count}: files={} variants={} (baseline enforced only after aggregation)",
+                assigned.len(),
+                records.len()
+            );
+            return None;
+        }
+    } else {
+        run_parallel(paths, &test262_run_dir())
+            .expect("test262 coordinator infrastructure must be reliable")
+    })
 }
 
 /// First two path segments ("built-ins/Array", "language/statements", ...):
@@ -256,6 +340,15 @@ fn enforce_baseline(buckets: &BTreeMap<String, [usize; 6]>) {
              RENDER_TEST262_UPDATE_BASELINE=1): {error}"
         )
     });
+    let regressions = baseline_regressions(buckets, &text);
+    assert!(
+        regressions.is_empty(),
+        "test262 conformance regressed against the baseline:\n{}",
+        regressions.join("\n")
+    );
+}
+
+fn baseline_regressions(buckets: &BTreeMap<String, [usize; 6]>, text: &str) -> Vec<String> {
     let index_of = |status: Status| {
         Status::ALL
             .iter()
@@ -263,7 +356,7 @@ fn enforce_baseline(buckets: &BTreeMap<String, [usize; 6]>) {
             .expect("known")
     };
     let mut regressions = Vec::new();
-    for (bucket, pass, total) in parse_baseline(&text) {
+    for (bucket, pass, total) in parse_baseline(text) {
         let Some(counts) = buckets.get(&bucket) else {
             regressions.push(format!(
                 "{bucket}: missing from this run (baseline total {total})"
@@ -287,11 +380,7 @@ fn enforce_baseline(buckets: &BTreeMap<String, [usize; 6]>) {
             ));
         }
     }
-    assert!(
-        regressions.is_empty(),
-        "test262 conformance regressed against the baseline:\n{}",
-        regressions.join("\n")
-    );
+    regressions
 }
 
 #[derive(Debug, Default)]
@@ -360,17 +449,20 @@ enum WorkerEvent {
 /// Monotonic worker identity shared by every slot.
 static WORKER_GENERATIONS: AtomicU64 = AtomicU64::new(1);
 
-#[allow(clippy::too_many_lines)]
-fn run_parallel(paths: &[String]) -> io::Result<Summary> {
-    let worker_count = env_usize("RENDER_TEST262_WORKERS").unwrap_or_else(|| {
-        thread::available_parallelism().map_or(1, |count| count.get().saturating_div(2).clamp(1, 8))
-    });
-    let timeout =
-        Duration::from_secs(env_usize("RENDER_TEST262_TIMEOUT_SECS").unwrap_or(30) as u64);
-    let run_dir = env::var_os("RENDER_TEST262_RUN_DIR").map_or_else(
+fn workspace_path(path: PathBuf) -> PathBuf {
+    // Cargo executes the integration test from the crate directory.
+    if path.is_absolute() {
+        path
+    } else {
+        Path::new(TEST262_ROOT).join("../..").join(path)
+    }
+}
+
+fn test262_run_dir() -> PathBuf {
+    env::var_os("RENDER_TEST262_RUN_DIR").map_or_else(
         || {
-            // Millisecond-unique: a recycled pid must never resurrect a
-            // stale resume cache and double-count this run's results.
+            // Millisecond-unique: a recycled pid must never resurrect a stale
+            // resume cache and double-count this run's results.
             let unique = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |elapsed| elapsed.as_millis());
@@ -378,20 +470,18 @@ fn run_parallel(paths: &[String]) -> io::Result<Summary> {
                 .join("../../target/test262-runs")
                 .join(format!("run-{unique}"))
         },
-        |dir| {
-            // Cargo runs integration tests with the crate directory as the
-            // working directory. Resolve a relative override against the
-            // workspace root so "target/test262-runs/..." means what a reader
-            // typing the command at the repository root expects.
-            let path = PathBuf::from(dir);
-            if path.is_absolute() {
-                path
-            } else {
-                Path::new(TEST262_ROOT).join("../..").join(path)
-            }
-        },
-    );
-    fs::create_dir_all(&run_dir)?;
+        |dir| workspace_path(PathBuf::from(dir)),
+    )
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_parallel(paths: &[String], run_dir: &Path) -> io::Result<Summary> {
+    let worker_count = env_usize("RENDER_TEST262_WORKERS").unwrap_or_else(|| {
+        thread::available_parallelism().map_or(1, |count| count.get().saturating_div(2).clamp(1, 8))
+    });
+    let timeout =
+        Duration::from_secs(env_usize("RENDER_TEST262_TIMEOUT_SECS").unwrap_or(30) as u64);
+    fs::create_dir_all(run_dir)?;
     let results_path = run_dir.join("results.tsv");
     let completed_path = run_dir.join("completed.txt");
     let mut summary = Summary::default();
@@ -784,6 +874,144 @@ fn expected_variants(path: &str) -> Vec<String> {
     }
 }
 
+fn shard_paths(paths: &[String], index: usize, count: usize) -> Vec<String> {
+    paths.iter().skip(index).step_by(count).cloned().collect()
+}
+
+fn shard_manifest(index: usize, count: usize, files: usize) -> String {
+    let source = env::var("GITHUB_SHA").unwrap_or_else(|_| "local".to_owned());
+    format!("{REVISION}\t{source}\t{index}\t{count}\t{files}\n")
+}
+
+/// Unlike the legacy synthetic crash/timeout labels, a completed async test
+/// runs script variants and a blocking-agent test is unsupported. Preserve
+/// the historical synthetic accounting and the full runner's judgment, but
+/// validate complete records against the appropriate exact variant set.
+fn completed_variants(path: &str) -> Vec<String> {
+    let source_path = Path::new(TEST262_ROOT).join("test").join(path);
+    let Ok(source) = fs::read_to_string(source_path) else {
+        return vec!["manifest".to_owned()];
+    };
+    let Ok(metadata) = parse_metadata(&source) else {
+        return vec!["metadata".to_owned()];
+    };
+    if path.contains("_FIXTURE") {
+        vec!["fixture".to_owned()]
+    } else if metadata.flags.iter().any(|flag| flag == "CanBlockIsTrue") {
+        vec!["unsupported".to_owned()]
+    } else if metadata.flags.iter().any(|flag| flag == "module") {
+        vec!["module".to_owned()]
+    } else {
+        script_variants(&metadata)
+            .into_iter()
+            .map(|(variant, _)| variant.to_owned())
+            .collect()
+    }
+}
+
+fn validate_shard_records(
+    paths: &[String],
+    completed: &[String],
+    records: Vec<ResultRecord>,
+    normal_variants: impl Fn(&str) -> Vec<String>,
+    synthetic_variants: impl Fn(&str) -> Vec<String>,
+) -> io::Result<Vec<ResultRecord>> {
+    let expected: BTreeSet<_> = paths.iter().map(String::as_str).collect();
+    let finished: BTreeSet<_> = completed.iter().map(String::as_str).collect();
+    if expected.len() != paths.len() || finished.len() != completed.len() || expected != finished {
+        return Err(io::Error::other(
+            "missing, duplicate or unexpected completed file",
+        ));
+    }
+    let mut by_path: BTreeMap<&str, Vec<&ResultRecord>> = BTreeMap::new();
+    for record in &records {
+        if !expected.contains(record.path.as_str()) {
+            return Err(io::Error::other(format!(
+                "unexpected result file {}",
+                record.path
+            )));
+        }
+        by_path.entry(&record.path).or_default().push(record);
+    }
+    for path in paths {
+        let file = by_path
+            .get(path.as_str())
+            .ok_or_else(|| io::Error::other(format!("missing results for {path}")))?;
+        let variants: BTreeSet<_> = file.iter().map(|record| record.variant.as_str()).collect();
+        let synthetic = matches!(file[0].status, Status::Timeout | Status::Crash);
+        if file.iter().any(|record| {
+            if synthetic {
+                record.status != file[0].status
+            } else {
+                matches!(record.status, Status::Timeout | Status::Crash)
+            }
+        }) {
+            return Err(io::Error::other(format!(
+                "mixed synthetic and executed variants for {path}"
+            )));
+        }
+        let wanted = if synthetic {
+            synthetic_variants(path)
+        } else {
+            normal_variants(path)
+        };
+        let wanted: BTreeSet<_> = wanted.iter().map(String::as_str).collect();
+        if variants.len() != file.len() || variants != wanted {
+            return Err(io::Error::other(format!(
+                "missing, duplicate or unexpected variant for {path}: {variants:?}, expected {wanted:?}"
+            )));
+        }
+    }
+    Ok(records)
+}
+
+fn validated_shard_records(run_dir: &Path, paths: &[String]) -> io::Result<Vec<ResultRecord>> {
+    // The regular resume path is intentionally tolerant; CI aggregation must
+    // never silently discard a malformed line, duplicate, or partial result.
+    let completed = fs::read_to_string(run_dir.join("completed.txt"))?
+        .lines()
+        .map(decode_field)
+        .collect::<Vec<_>>();
+    let records = fs::read_to_string(run_dir.join("results.tsv"))?
+        .lines()
+        .map(|line| parse_record(line).ok_or_else(|| io::Error::other("malformed result record")))
+        .collect::<io::Result<Vec<_>>>()?;
+    validate_shard_records(
+        paths,
+        &completed,
+        records,
+        completed_variants,
+        expected_variants,
+    )
+}
+
+fn aggregate_shards(paths: &[String], count: usize, directory: &Path) -> io::Result<Summary> {
+    let actual = fs::read_dir(directory)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<BTreeSet<_>>>()?;
+    let expected = (0..count)
+        .map(|index| std::ffi::OsString::from(format!("test262-linux-shard-{index}")))
+        .collect::<BTreeSet<_>>();
+    if actual != expected {
+        return Err(io::Error::other("missing or unexpected shard artifact"));
+    }
+    let mut summary = Summary::default();
+    for index in 0..count {
+        let assigned = shard_paths(paths, index, count);
+        let run_dir = directory.join(format!("test262-linux-shard-{index}"));
+        let manifest = fs::read_to_string(run_dir.join("manifest.tsv"))?;
+        if manifest != shard_manifest(index, count, assigned.len()) {
+            return Err(io::Error::other(format!(
+                "shard {index} manifest/pin/source mismatch"
+            )));
+        }
+        for record in validated_shard_records(&run_dir, &assigned)? {
+            summary.add(record);
+        }
+    }
+    Ok(summary)
+}
+
 fn category_for_path(path: &str) -> &str {
     if path.starts_with("language/") {
         "language"
@@ -906,7 +1134,14 @@ fn run_source_case(relative_path: &str, source: &str) -> Vec<ResultRecord> {
         return run_module_test(relative_path, source, &metadata);
     }
 
-    let variants = if metadata.flags.iter().any(|flag| flag == "raw") {
+    script_variants(&metadata)
+        .into_iter()
+        .map(|(variant, strict)| run_variant(relative_path, source, &metadata, variant, strict))
+        .collect()
+}
+
+fn script_variants(metadata: &Metadata) -> Vec<(&'static str, bool)> {
+    if metadata.flags.iter().any(|flag| flag == "raw") {
         vec![("raw", false)]
     } else if metadata.flags.iter().any(|flag| flag == "onlyStrict") {
         vec![("strict", true)]
@@ -914,12 +1149,7 @@ fn run_source_case(relative_path: &str, source: &str) -> Vec<ResultRecord> {
         vec![("sloppy", false)]
     } else {
         vec![("sloppy", false), ("strict", true)]
-    };
-
-    variants
-        .into_iter()
-        .map(|(variant, strict)| run_variant(relative_path, source, &metadata, variant, strict))
-        .collect()
+    }
 }
 
 fn run_variant(
@@ -1633,6 +1863,253 @@ fn parse_list(value: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod runner_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+
+    use super::{ResultRecord, Summary};
+
+    fn record(path: &str, variant: &str, status: Status) -> ResultRecord {
+        ResultRecord {
+            path: path.to_owned(),
+            variant: variant.to_owned(),
+            status,
+            detail: "fixture".to_owned(),
+        }
+    }
+
+    struct TestOutput(PathBuf);
+
+    impl TestOutput {
+        fn new() -> Self {
+            let sequence =
+                super::WORKER_GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let directory = std::env::temp_dir().join(format!(
+                "render-test262-shard-test-{}-{sequence}",
+                std::process::id()
+            ));
+            std::fs::create_dir(&directory).expect("fixture directory");
+            Self(directory)
+        }
+    }
+
+    impl Drop for TestOutput {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn shard_partition_is_disjoint_and_complete() {
+        let paths: Vec<_> = (0..11).map(|i| format!("case-{i:02}.js")).collect();
+        let combined: Vec<_> = (0..3)
+            .flat_map(|index| super::shard_paths(&paths, index, 3))
+            .collect();
+        assert_eq!(combined.len(), paths.len());
+        assert_eq!(
+            combined.into_iter().collect::<BTreeSet<_>>(),
+            paths.into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn shard_validation_rejects_missing_duplicate_and_extraneous_records() {
+        let paths = vec!["a.js".to_owned(), "b.js".to_owned()];
+        let normal = |_: &str| vec!["sloppy".to_owned(), "strict".to_owned()];
+        let synthetic = |_: &str| vec!["unsupported".to_owned()];
+        let records = vec![
+            record("a.js", "sloppy", Status::Pass),
+            record("a.js", "strict", Status::Fail),
+            record("b.js", "unsupported", Status::Timeout),
+        ];
+        let validate = |completed: &[String], records: Vec<ResultRecord>| {
+            super::validate_shard_records(&paths, completed, records, normal, synthetic)
+        };
+        let valid = validate(&paths, records.clone()).expect("full valid shard");
+        let mut summary = Summary::default();
+        for result in valid {
+            summary.add(result);
+        }
+        assert_eq!(summary.counts, [1, 1, 0, 0, 1, 0]);
+        assert!(validate(&paths[..1], records.clone()).is_err());
+        assert!(validate(&[paths[0].clone(), paths[0].clone()], records.clone()).is_err());
+        assert!(validate(&paths, records[..2].to_vec()).is_err());
+        assert!(validate(&paths, vec![records[0].clone(), records[2].clone()]).is_err());
+        let mut duplicate = records.clone();
+        duplicate.push(records[0].clone());
+        assert!(validate(&paths, duplicate).is_err());
+        let mut extra = records.clone();
+        extra.push(record("unexpected.js", "strict", Status::Pass));
+        assert!(validate(&paths, extra).is_err());
+        let mut mixed = records;
+        mixed[1].status = Status::Crash;
+        assert!(validate(&paths, mixed).is_err());
+    }
+
+    #[test]
+    fn aggregate_rejects_missing_mismatched_and_corrupt_artifacts() {
+        let output = TestOutput::new();
+        let paths = vec!["synthetic/a.js".to_owned(), "synthetic/b.js".to_owned()];
+        for index in 0..2 {
+            let directory = output.0.join(format!("test262-linux-shard-{index}"));
+            std::fs::create_dir(&directory).unwrap();
+            let assigned = super::shard_paths(&paths, index, 2);
+            std::fs::write(
+                directory.join("completed.txt"),
+                format!("{}\n", assigned[0]),
+            )
+            .unwrap();
+            let mut results = Vec::new();
+            super::write_record(
+                &mut results,
+                &record(&assigned[0], "manifest", Status::Fail),
+            )
+            .unwrap();
+            std::fs::write(directory.join("results.tsv"), results).unwrap();
+            std::fs::write(
+                directory.join("manifest.tsv"),
+                super::shard_manifest(index, 2, 1),
+            )
+            .unwrap();
+        }
+        let aggregate = || super::aggregate_shards(&paths, 2, &output.0);
+        assert_eq!(aggregate().unwrap().counts, [0, 2, 0, 0, 0, 0]);
+        let second = output.0.join("test262-linux-shard-1");
+        let manifest = second.join("manifest.tsv");
+        std::fs::write(&manifest, "wrong source/revision").unwrap();
+        assert!(aggregate().is_err());
+        std::fs::write(&manifest, super::shard_manifest(1, 2, 1)).unwrap();
+        std::fs::write(second.join("results.tsv"), "malformed row\n").unwrap();
+        assert!(aggregate().is_err());
+        std::fs::remove_dir_all(second).unwrap();
+        assert!(aggregate().is_err());
+    }
+
+    #[test]
+    fn aggregate_preserves_original_baseline_threshold() {
+        let baseline = "built-ins/Array\t1000\t0\t0\t0\t1000\n";
+        let mut buckets = BTreeMap::from([("built-ins/Array".to_owned(), [950, 50, 0, 0, 0, 0])]);
+        assert_eq!(
+            super::baseline_regressions(&buckets, baseline),
+            Vec::<String>::new()
+        );
+        buckets.insert("built-ins/Array".to_owned(), [949, 51, 0, 0, 0, 0]);
+        assert_eq!(super::baseline_regressions(&buckets, baseline).len(), 1);
+        buckets.insert("built-ins/Array".to_owned(), [950, 0, 20, 10, 10, 10]);
+        assert_eq!(
+            super::baseline_regressions(&buckets, baseline),
+            Vec::<String>::new()
+        );
+        buckets.clear();
+        assert_eq!(super::baseline_regressions(&buckets, baseline).len(), 1);
+    }
+
+    #[test]
+    #[ignore = "requires the real pinned corpus; run in conformance CI"]
+    fn pinned_partition_and_real_shard_aggregation() {
+        super::assert_pinned_revision();
+        assert!(
+            std::path::Path::new(super::TEST262_ROOT)
+                .join(".render-revision")
+                .is_file()
+        );
+        let paths = super::discover_test_paths();
+        assert_eq!(paths.len(), super::PINNED_FILES);
+        let left = super::shard_paths(&paths, 0, 2);
+        let right = super::shard_paths(&paths, 1, 2);
+        assert_eq!((left.len(), right.len()), (26_935, 26_934));
+        let union: BTreeSet<_> = left.iter().chain(&right).collect();
+        assert_eq!(union.len(), paths.len());
+        assert_eq!(union, paths.iter().collect());
+        let canonical_variants: usize = paths
+            .iter()
+            .map(|path| super::completed_variants(path).len())
+            .sum();
+        let shard_variants: usize = left
+            .iter()
+            .chain(&right)
+            .map(|path| super::completed_variants(path).len())
+            .sum();
+        assert_eq!(shard_variants, canonical_variants);
+        let baseline = std::fs::read_to_string(super::BASELINE_PATH).unwrap();
+        let baseline_variants: usize = super::parse_baseline(&baseline)
+            .iter()
+            .map(|(_, _, total)| total)
+            .sum();
+        assert_eq!(canonical_variants, baseline_variants);
+
+        // Exercise real worker subprocesses, persisted records, both shard
+        // validation paths and aggregate counts on representative official
+        // files, including the normal special-case variant labels. This is a
+        // targeted infrastructure test, not a full conformance gate.
+        let mut sample = paths[..8].to_vec();
+        let mut labels = BTreeSet::new();
+        let mut async_case = false;
+        for path in &paths {
+            let file = std::path::Path::new(super::TEST262_ROOT)
+                .join("test")
+                .join(path);
+            if std::fs::metadata(&file).unwrap().len() > 1_500 {
+                continue;
+            }
+            let variants = super::completed_variants(path);
+            if variants.len() == 1
+                && matches!(
+                    variants[0].as_str(),
+                    "module" | "unsupported" | "raw" | "fixture" | "strict" | "sloppy"
+                )
+                && labels.insert(variants[0].clone())
+            {
+                sample.push(path.clone());
+            }
+            if !async_case {
+                let source = std::fs::read_to_string(&file).unwrap();
+                if super::parse_metadata(&source)
+                    .is_ok_and(|metadata| metadata.flags.iter().any(|flag| flag == "async"))
+                    && variants
+                        .iter()
+                        .any(|variant| variant == "sloppy" || variant == "strict")
+                {
+                    sample.push(path.clone());
+                    async_case = true;
+                }
+            }
+            if labels.len() == 6 && async_case {
+                break;
+            }
+        }
+        assert_eq!(labels.len(), 6);
+        assert!(async_case);
+        sample.sort();
+        sample.dedup();
+        let output = TestOutput::new();
+        let mut direct = Summary::default();
+        for index in 0..2 {
+            let directory = output.0.join(format!("test262-linux-shard-{index}"));
+            let assigned = super::shard_paths(&sample, index, 2);
+            let measured = super::run_parallel(&assigned, &directory).unwrap();
+            let records = super::validated_shard_records(&directory, &assigned).unwrap();
+            assert_eq!(measured.variants, records.len());
+            for result in records {
+                direct.add(result);
+            }
+            std::fs::write(
+                directory.join("manifest.tsv"),
+                super::shard_manifest(index, 2, assigned.len()),
+            )
+            .unwrap();
+        }
+        let aggregated = super::aggregate_shards(&sample, 2, &output.0).unwrap();
+        assert_eq!(aggregated.counts, direct.counts);
+        assert_eq!(aggregated.buckets, direct.buckets);
+        assert_eq!(aggregated.variants, direct.variants);
+        println!(
+            "Pinned corpus: {} disjoint files, {canonical_variants} normal variants; targeted aggregate: {} official files, {} real variants",
+            paths.len(),
+            sample.len(),
+            aggregated.variants
+        );
+    }
+
     #[test]
     fn baseline_parser_reads_bucket_pass_and_total_columns() {
         let text = "# comment

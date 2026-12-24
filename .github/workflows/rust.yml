@@ -93,25 +93,16 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
-    # Keep the full release-only conformance gate on each platform, but on a
-    # separate runner from workspace checks. A runner shutdown during this
-    # long measurement can then be retried without repeating a green workspace.
+    # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
-
-      - name: Install native AVIF dependency (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y pkg-config libdav1d-dev
-          pkg-config --atleast-version=1.3.0 dav1d
 
       - name: Install native AVIF dependency (Windows)
         if: runner.os == 'Windows'
@@ -166,6 +157,131 @@ jobs:
       # the debug profile times out its generated RegExp property-escape files.
       # Measure it in release, which is what the checked-in baseline records.
       - name: test262 conformance gate
+        run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
+
+  test262-linux-shard:
+    # Interleave the sorted canonical paths by index, keeping all variants of
+    # each file on the same runner. Two shards keep runtime below the recurring
+    # runner shutdown; the aggregate gate alone judges the full baseline.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native AVIF dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev
+          pkg-config --atleast-version=1.3.0 dav1d
+
+      # Restore the pinned suite before attempting the network fetch; the
+      # runner itself also checks the revision against the compiled-in pin.
+      - name: Cache pinned test262 checkout
+        id: test262-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/test262
+          key: test262-${{ runner.os }}-${{ hashFiles('tools/fetch-test262.sh') }}
+
+      - name: Fetch pinned test262
+        if: steps.test262-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: tools/fetch-test262.sh
+
+      - name: Require pinned conformance inputs
+        shell: bash
+        run: |
+          test -s third_party/test262/.render-revision
+          test -d third_party/test262/test
+          test -s third_party/test262/harness/assert.js
+          test -s third_party/test262/harness/sta.js
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test262-release-linux
+          workspaces: |
+            . -> target
+
+      # Workspace self-tests run without the optional corpus; explicitly run
+      # the official harness compilation here against the required checkout.
+      - name: Official test262 harness self-test
+        run: cargo test --release --locked -p render-core --test test262 runner_tests::official_default_harness_compiles_when_checkout_is_present -- --exact --nocapture
+
+      - name: Verify pinned partition and real shard aggregation
+        run: cargo test --release --locked -p render-core --test test262 runner_tests::pinned_partition_and_real_shard_aggregation -- --ignored --exact --nocapture
+
+      - name: Execute assigned pinned test262 files
+        env:
+          RENDER_TEST262_SHARD_COUNT: "2"
+          RENDER_TEST262_SHARD_INDEX: ${{ matrix.shard }}
+          RENDER_TEST262_RUN_DIR: ${{ runner.temp }}/test262-shard
+        run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test262-linux-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test262-shard/
+          overwrite: true
+          if-no-files-found: error
+
+  test262-linux-aggregate:
+    # A failed, cancelled or missing shard must fail the gate, not silently
+    # disappear. No threshold is applied to an individual partial run.
+    needs: test262-linux-shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every shard job to succeed
+        env:
+          SHARD_RESULT: ${{ needs.test262-linux-shard.result }}
+        run: test "$SHARD_RESULT" = success
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native AVIF dependency
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev
+          pkg-config --atleast-version=1.3.0 dav1d
+
+      # Restore the pinned suite before attempting the network fetch; the
+      # runner itself also checks the revision against the compiled-in pin.
+      - name: Cache pinned test262 checkout
+        id: test262-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/test262
+          key: test262-${{ runner.os }}-${{ hashFiles('tools/fetch-test262.sh') }}
+
+      - name: Fetch pinned test262
+        if: steps.test262-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: tools/fetch-test262.sh
+
+      - name: Require pinned conformance inputs
+        shell: bash
+        run: |
+          test -s third_party/test262/.render-revision
+          test -d third_party/test262/test
+          test -s third_party/test262/harness/assert.js
+          test -s third_party/test262/harness/sta.js
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test262-release-linux
+          workspaces: |
+            . -> target
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: test262-linux-shard-*
+          path: ${{ runner.temp }}/test262-shards
+          merge-multiple: false
+      - name: Enforce original baseline over complete aggregated results
+        env:
+          RENDER_TEST262_SHARD_COUNT: "2"
+          RENDER_TEST262_AGGREGATE_DIR: ${{ runner.temp }}/test262-shards
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:

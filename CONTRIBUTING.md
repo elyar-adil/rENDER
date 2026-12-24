@@ -32,7 +32,10 @@ locally.
 `cargo test --workspace` includes the test262 runner self-tests, not the full
 pinned measurement. CI runs the complete release-mode conformance gate in
 separate Linux and Windows jobs so a runner interruption does not require
-repeating the workspace checks. For the same local gate, fetch inputs with
+repeating the workspace checks. On Linux, two independent shards interleave the
+sorted canonical paths (all variants of each file stay together), and the
+aggregate job verifies both pinned result artifacts before applying the original
+full baseline. A shard passing is not itself a successful conformance gate. For the same local gate, fetch inputs with
 `tools/fetch-test262.sh` and run:
 
 ```sh
