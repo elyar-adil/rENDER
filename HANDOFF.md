@@ -1,3 +1,9 @@
+# 交接文档 (2026-12-24) — CI 原生 AVIF 依赖
+
+- master 原提交 `56deca7` 的 GitHub Actions Rust Core #191（Ubuntu/Windows lint 与 WPT）和 Renderer Performance #189 均在 `dav1d-sys` 构建脚本失败：Linux 缺少 pkg-config 可见的 dav1d，Windows 缺少原生库配置。
+- 在 Rust Core、WPT 与两个性能作业安装 dav1d 开发库（Linux 要求 >=1.3.0），Windows 通过 vcpkg x64-windows 安装并设置 system-deps 查找路径和运行时 DLL PATH；不跳过任何现有测试。
+- 两个 workflow YAML 已解析并检查所有作业有依赖安装步骤；Linux 本地 dav1d 1.5.1 + Rust 1.100.1 的 workspace 和 Clippy 均通过，本地 debug generated-fixture 性能 smoke 产出有效 JSON。远端 hosted runner 与 Windows vcpkg 尚待 Actions 实测。
+
 # 交接文档 (2026-12-24) — SVG `feTile` 及滤镜子区域
 
 ## 本轮推进
