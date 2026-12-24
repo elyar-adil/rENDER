@@ -347,29 +347,7 @@ impl SoftwareDecoder {
                 "AVC decoder returned invalid YUV planes".to_owned(),
             ));
         }
-        let mut bytes = Vec::with_capacity(count * 4);
-        let (y_offset, y_scale, red, green_u, green_v, blue) =
-            match (color.full_range, color.matrix) {
-                (false, 1) => (16, 298, 459, -55, -136, 541),
-                (true, 1) => (0, 256, 403, -48, -120, 475),
-                (false, _) => (16, 298, 409, -100, -208, 516),
-                (true, _) => (0, 256, 359, -88, -183, 454),
-            };
-        let byte = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
-        for row in 0..height {
-            for column in 0..width {
-                let luma = (i32::from(frame.y[row * width + column]) - y_offset) * y_scale;
-                let uv_index = (row / 2) * (width / 2) + column / 2;
-                let chroma_u = i32::from(frame.u[uv_index]) - 128;
-                let chroma_v = i32::from(frame.v[uv_index]) - 128;
-                bytes.extend_from_slice(&[
-                    byte(luma + red * chroma_v),
-                    byte(luma + green_u * chroma_u + green_v * chroma_v),
-                    byte(luma + blue * chroma_u),
-                    255,
-                ]);
-            }
-        }
+        let bytes = Self::rgba_from_planes(frame, width, count, color);
         Ok(DecodedPicture {
             data: FrameData::Rgba {
                 width: frame.width,
@@ -378,6 +356,65 @@ impl SoftwareDecoder {
             },
             sample,
         })
+    }
+
+    /// Convert validated planar 4:2:0 YUV in 2×2 groups, sharing the three
+    /// chroma contributions across each group's four luma samples. Keep the
+    /// original integer coefficients, signed rounding and straight alpha;
+    /// only the loop organization and output allocation differ.
+    fn rgba_from_planes(frame: &Frame, width: usize, count: usize, color: ColorSpec) -> Vec<u8> {
+        let mut bytes = vec![0; count * 4];
+        let (y_offset, y_scale, red, green_u, green_v, blue) =
+            match (color.full_range, color.matrix) {
+                (false, 1) => (16, 298, 459, -55, -136, 541),
+                (true, 1) => (0, 256, 403, -48, -120, 475),
+                (false, _) => (16, 298, 409, -100, -208, 516),
+                (true, _) => (0, 256, 359, -88, -183, 454),
+            };
+        let byte = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
+        let stride = width * 4;
+        let chroma_rows = frame
+            .u
+            .chunks_exact(width / 2)
+            .zip(frame.v.chunks_exact(width / 2));
+        for ((output, luma), (u_row, v_row)) in bytes
+            .chunks_exact_mut(stride * 2)
+            .zip(frame.y.chunks_exact(width * 2))
+            .zip(chroma_rows)
+        {
+            let (output_top, output_bottom) = output.split_at_mut(stride);
+            let (luma_top, luma_bottom) = luma.split_at(width);
+            let top = output_top
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(luma_top.as_chunks::<2>().0);
+            let bottom = output_bottom
+                .as_chunks_mut::<8>()
+                .0
+                .iter_mut()
+                .zip(luma_bottom.as_chunks::<2>().0);
+            for ((top_pair, bottom_pair), (&u, &v)) in top.zip(bottom).zip(u_row.iter().zip(v_row))
+            {
+                let chroma_u = i32::from(u) - 128;
+                let chroma_v = i32::from(v) - 128;
+                let red_add = red * chroma_v;
+                let green_add = green_u * chroma_u + green_v * chroma_v;
+                let blue_add = blue * chroma_u;
+                for (output, luma) in [top_pair, bottom_pair] {
+                    for (pixel, &y) in output.as_chunks_mut::<4>().0.iter_mut().zip(luma) {
+                        let luma = (i32::from(y) - y_offset) * y_scale;
+                        *pixel = [
+                            byte(luma + red_add),
+                            byte(luma + green_add),
+                            byte(luma + blue_add),
+                            255,
+                        ];
+                    }
+                }
+            }
+        }
+        bytes
     }
 }
 
@@ -450,5 +487,90 @@ impl VideoDecoder for SoftwareDecoder {
             }
         }))
         .map_err(|_| VideoError::Decode("AVC decoder panicked while flushing".to_owned()))?
+    }
+}
+
+#[cfg(test)]
+mod conversion_tests {
+    use super::*;
+
+    // Independent copy of the original per-pixel conversion formula, not a
+    // call into the optimized implementation or its chroma calculations.
+    fn scalar_reference(frame: &Frame, color: ColorSpec) -> Vec<u8> {
+        let width = frame.width as usize;
+        let height = frame.height as usize;
+        let (y_offset, y_scale, red, green_u, green_v, blue) =
+            match (color.full_range, color.matrix) {
+                (false, 1) => (16, 298, 459, -55, -136, 541),
+                (true, 1) => (0, 256, 403, -48, -120, 475),
+                (false, _) => (16, 298, 409, -100, -208, 516),
+                (true, _) => (0, 256, 359, -88, -183, 454),
+            };
+        let byte = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
+        let mut output = Vec::with_capacity(width * height * 4);
+        for row in 0..height {
+            for column in 0..width {
+                let luma = (i32::from(frame.y[row * width + column]) - y_offset) * y_scale;
+                let uv_index = (row / 2) * (width / 2) + column / 2;
+                let u = i32::from(frame.u[uv_index]) - 128;
+                let v = i32::from(frame.v[uv_index]) - 128;
+                output.extend_from_slice(&[
+                    byte(luma + red * v),
+                    byte(luma + green_u * u + green_v * v),
+                    byte(luma + blue * u),
+                    255,
+                ]);
+            }
+        }
+        output
+    }
+
+    fn patterned_frame(width: u32, height: u32) -> Frame {
+        let count = width as usize * height as usize;
+        Frame {
+            width,
+            height,
+            y: (0..count)
+                .map(|i| (i.wrapping_mul(37).wrapping_add(i / 103) % 256) as u8)
+                .collect(),
+            u: (0..count / 4)
+                .map(|i| (i.wrapping_mul(13).wrapping_add(1) % 256) as u8)
+                .collect(),
+            v: (0..count / 4)
+                .map(|i| (i.wrapping_mul(71).wrapping_add(255) % 256) as u8)
+                .collect(),
+            pic_order_cnt: 0,
+        }
+    }
+
+    #[test]
+    fn grouped_yuv420_conversion_matches_all_supported_color_matrix_bytes() {
+        for (width, height) in [(2, 2), (6, 4), (128, 72), (1920, 1080)] {
+            let frame = patterned_frame(width, height);
+            let count = frame.y.len();
+            for full_range in [false, true] {
+                for matrix in [1, 2, 5, 6] {
+                    let color = ColorSpec { full_range, matrix };
+                    assert_eq!(
+                        SoftwareDecoder::rgba_from_planes(&frame, width as usize, count, color),
+                        scalar_reference(&frame, color),
+                        "{width}x{height}, {color:?}",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_conversion_accepts_4k_plane_shapes_without_claiming_4k_decode() {
+        let frame = patterned_frame(3840, 2160);
+        let color = ColorSpec {
+            full_range: false,
+            matrix: 1,
+        };
+        assert_eq!(
+            SoftwareDecoder::rgba_from_planes(&frame, 3840, frame.y.len(), color),
+            scalar_reference(&frame, color),
+        );
     }
 }
