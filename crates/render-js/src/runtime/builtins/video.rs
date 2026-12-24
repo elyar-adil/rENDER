@@ -1990,6 +1990,42 @@ mod tests {
     }
 
     #[test]
+    fn real_dom_fragmented_mp4_loads_and_presents_frames() {
+        let mut harness = Harness::with_html(
+            "<!doctype html><video id=player src='own-fragmented-silent.mp4'></video>",
+        );
+        harness.execute("var v=document.getElementById('player'),loaded=false; v.addEventListener('loadedmetadata',e=>{loaded=e.isTrusted && e.target===v}); var playable=false; v.play().then(()=>{playable=true});");
+        let request = harness.take_video_fetch();
+        harness.settle_ok(
+            request.id,
+            include_bytes!("../../../tests/fixtures/fragmented-avc-silent.mp4").to_vec(),
+        );
+        assert_eq!(
+            harness.scalar("playable+':'+loaded+':'+v.duration+':'+v.videoWidth+':'+v.videoHeight"),
+            "true:true:4:96:64"
+        );
+        let node = harness.video_node();
+        let first = harness.advance_ms(0);
+        assert_eq!(first[0].node, node);
+        let first = first[0].frame.as_ref().unwrap().bytes.clone();
+        let later = harness.advance_ms(1200);
+        assert_ne!(later[0].frame.as_ref().unwrap().bytes, first);
+        harness.execute("v.pause(); v.currentTime=0.5;");
+        harness.advance_ms(1210);
+        assert_eq!(harness.scalar("v.currentTime+':'+v.paused"), "0.5:true");
+        assert!(
+            (harness
+                .pipeline("v")
+                .borrow()
+                .current_frame_timestamp()
+                .unwrap()
+                - 0.5)
+                .abs()
+                < 1e-9
+        );
+    }
+
+    #[test]
     fn placeholder_decoder_fires_error_once_and_freezes() {
         let mut harness = Harness::new();
         harness.execute(

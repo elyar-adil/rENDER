@@ -416,8 +416,11 @@ WebGL/WebGL2、WebGPU 全部不做。`DisplayCommand::Canvas` 变体存在
 ### 5.3 媒体
 
 **部分实现**：DOM `<video>` 可通过 MP4 解复用和有界纯 Rust AVC 解码器
-播放 8-bit 4:2:0 渐进式 H.264 视频，按实际 PTS 呈现并支持播放、暂停和定位。
-音频解码/输出、A/V 同步、HTTP Range、分段媒体、MSE、完整自动播放策略仍未完成。
+播放 8-bit 4:2:0 渐进式 H.264 与有界连续单轨 fragmented MP4 视频，
+按实际 PTS 呈现并支持播放、暂停和定位。引擎的增量分段接口支持实际
+片段追加、缓冲不足时暂停推进以及显式流结束，但尚未开放 DOM MediaSource /
+SourceBuffer。音频解码/输出、A/V 同步、HTTP Range、动态码率/轨道切换、
+完整自动播放策略仍未完成。
 详见 [主流站点验收与媒体范围](mainstream-acceptance.md)。
 
 ---

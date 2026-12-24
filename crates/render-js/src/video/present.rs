@@ -215,6 +215,15 @@ impl PresentationState {
             last_publication: None,
         }
     }
+    pub(super) fn set_duration(&mut self, duration: Option<f64>) {
+        self.duration = duration;
+    }
+
+    pub(super) fn mark_failed(&mut self) {
+        self.failed = true;
+        self.clock.pause();
+        self.pending_seek = None;
+    }
 }
 
 fn frame_data_bytes(data: &FrameData) -> usize {
@@ -525,6 +534,7 @@ impl VideoPipeline {
                     self.presentation.frames.push_back(frame);
                     self.evict_oversized_history(position);
                 }
+                Ok(None) if self.is_fragmented_open() => return false,
                 Ok(None) => {
                     self.presentation.exhausted = true;
                     return true;

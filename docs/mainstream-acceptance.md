@@ -101,6 +101,49 @@ The final original-harness WPT capability probe reported 21 pass,
 `probably` assertions and one container/codec consistency assertion).
 No full media conformance or public-site playback is inferred.
 
+## Fragmented MP4 milestone (engine-level)
+
+The incremental ISO BMFF parser accepts a complete initial `ftyp/moov` and
+independent, contiguous AVC `moof/mdat` pairs. It verifies track/default
+identity, movie-fragment-relative run offsets, signed composition offsets,
+sample ranges inside mdat, and input, sample and box limits. Partial appends
+are held until a complete segment arrives; malformed input poisons the stream.
+The typed video pipeline appends verified sample tables without replacing or
+prematurely flushing the decoder, reports a real contiguous retained range,
+stalls if no next picture is available, and ends only after explicit finish.
+
+A second self-generated silent fixture contains 24 High-profile B-frame
+pictures across two fragments, no audio:
+
+```sh
+ffmpeg -nostdin -hide_banner -loglevel error -f lavfi \
+  -i 'testsrc2=size=96x64:rate=6:duration=4' -an -c:v libx264 \
+  -pix_fmt yuv420p -profile:v high -g 12 -bf 2 -x264-params b-adapt=0 \
+  -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -movflags +empty_moov+default_base_moof+frag_keyframe+negative_cts_offsets \
+  -use_editlist 0 -y crates/render-js/tests/fixtures/fragmented-avc-silent.mp4
+```
+
+Checked-in SHA-256 `1da08f57932597341b1fff0836c27ce1091a1ab8be9fa1050a470799fa040bed`.
+Packet offsets and relative PTS are independently checked with ffprobe; its
+one-frame signed-CTS normalization is explicitly separated from the raw
+`tfdt + trun CTS` media timeline. Independent FFmpeg RGB pixels and complete
+incremental vs whole-file decoded pictures are compared. An independent 6-second, three-fragment version was tested through an actual
+native X11 window using the initial candidate (debug browser SHA-256
+`0634ad367ce36a3ea73a1ce564e0f0d793bf62a2b5220fbcc3111fbf3b1316c1`).
+The visible video crop changed 91,875 pixels from black, 86,809 between
+playing captures, zero while paused for 0.5 seconds, and 82,694 after seeking
+to the actual burned-in 0.500s frame. The DOM reported duration 6 and
+96×64 video dimensions. Twelve distinct trusted timeupdate callbacks
+preceded a pause; seeking, timeupdate at 0.5 and seeked each targeted the
+original element in order. This native check covers fully buffered fragmented
+playback, while the incremental typed API is covered by the real decode tests.
+
+This is a restricted
+subset, not yet the DOM Media Source Extensions API: multiple tracks,
+discontinuities, adaptive codec changes, encryption, arbitrary removal,
+audio and network streaming still need implementation.
+
 ## Next gates
 
 1. HTTP Range, cancellable streaming resource loading and incremental

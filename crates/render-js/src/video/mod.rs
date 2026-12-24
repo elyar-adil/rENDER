@@ -44,6 +44,7 @@
 pub mod avc;
 pub mod decoder;
 pub mod demuxer;
+pub mod fragmented;
 pub mod present;
 
 #[cfg(test)]
@@ -61,6 +62,7 @@ pub use demuxer::VideoCodec;
 pub use demuxer::VideoSample;
 pub use demuxer::VideoTrackInfo;
 pub use demuxer::demux_h264_track;
+pub use fragmented::FragmentedAvcParser;
 pub use present::FramePublication;
 pub use present::PlaybackSignal;
 use present::PresentationState;
@@ -221,6 +223,9 @@ impl FrameQueue {
 pub struct VideoPipeline {
     track: DemuxedTrack,
     container: Vec<u8>,
+    /// A fragmented stream owns its retained bytes inside the incremental
+    /// parser. Progressive MP4 retains the original container instead.
+    fragmented: Option<FragmentedAvcParser>,
     next_sample: usize,
     flushed: bool,
     decoder: Box<dyn VideoDecoder>,
@@ -234,7 +239,7 @@ pub struct VideoPipeline {
 }
 
 impl VideoPipeline {
-    /// Open a pipeline over a fully buffered progressive MP4 with the
+    /// Open a pipeline over a fully buffered progressive or fragmented MP4 with the
     /// portable, bounded pure-Rust software decoder.
     ///
     /// # Errors
@@ -242,9 +247,9 @@ impl VideoPipeline {
     /// [`VideoError::Container`] when no H.264 video track can be demuxed,
     /// plus whatever [`Self::with_decoder`] propagates.
     pub fn open(container: &[u8]) -> Result<Self, VideoError> {
-        if container.len() > 16 * 1024 * 1024 {
+        if container.len() > fragmented::MAX_MEDIA_BYTES {
             return Err(VideoError::Container(
-                "progressive media exceeds 16 MiB buffer budget".to_owned(),
+                "media exceeds 16 MiB buffer budget".to_owned(),
             ));
         }
         let mut pipeline = Self::with_decoder(container, Box::new(SoftwareDecoder::new()))?;
@@ -275,12 +280,37 @@ impl VideoPipeline {
         container: &[u8],
         decoder: Box<dyn VideoDecoder>,
     ) -> Result<Self, VideoError> {
-        let track = demux_h264_track(container)?;
+        // Dispatch on actual top-level fragments first. A hybrid file with
+        // both an ordinary sample table and fragments is not our supported
+        // stream subset; silently choosing its ordinary samples would drop
+        // later media while incorrectly reporting successful playback.
+        if fragmented::contains_fragment(container) {
+            let mut parser = FragmentedAvcParser::new();
+            parser.append(container)?;
+            parser.finish()?;
+            let track = parser
+                .track()
+                .ok_or_else(|| VideoError::Container("missing fragmented AVC track".to_owned()))?
+                .clone();
+            Ok(Self::from_track(track, Vec::new(), Some(parser), decoder))
+        } else {
+            let track = demux_h264_track(container)?;
+            Ok(Self::from_track(track, container.to_vec(), None, decoder))
+        }
+    }
+
+    fn from_track(
+        track: DemuxedTrack,
+        container: Vec<u8>,
+        fragmented: Option<FragmentedAvcParser>,
+        decoder: Box<dyn VideoDecoder>,
+    ) -> Self {
         let duration = track.info.duration_seconds;
         let presentation_order = Self::ordered_samples(&track.samples, 0);
-        Ok(Self {
+        Self {
             track,
-            container: container.to_vec(),
+            container,
+            fragmented,
             next_sample: 0,
             flushed: false,
             decoder,
@@ -290,7 +320,107 @@ impl VideoPipeline {
             next_presentation: 0,
             pending_pictures: BTreeMap::new(),
             presentation: PresentationState::new(duration),
-        })
+        }
+    }
+
+    /// Open an *unended* fragmented AVC stream from a complete initialization
+    /// segment. The first fragment may arrive later. This typed engine API
+    /// does not advertise a DOM `MediaSource` implementation.
+    ///
+    /// # Errors
+    /// Invalid/unsupported initialization and AVC decoder configuration.
+    pub fn open_fragmented(initialization: &[u8]) -> Result<Self, VideoError> {
+        let mut parser = FragmentedAvcParser::new();
+        parser.append(initialization)?;
+        let track = parser
+            .track()
+            .ok_or_else(|| {
+                VideoError::Container("fragmented stream needs complete initialization".to_owned())
+            })?
+            .clone();
+        let mut pipeline = Self::from_track(
+            track,
+            Vec::new(),
+            Some(parser),
+            Box::new(SoftwareDecoder::new()),
+        );
+        pipeline.decoder.configure(&pipeline.track.avc_config)?;
+        pipeline.decoder_ready = true;
+        Ok(pipeline)
+    }
+
+    /// Append bytes to the unended stream; only newly complete fragments
+    /// extend the decode/presentation tables. Starvation is not EOS.
+    ///
+    /// # Errors
+    /// A progressive pipeline, ended stream, format violation or budget limit.
+    pub fn append_fragmented(&mut self, bytes: &[u8]) -> Result<usize, VideoError> {
+        let parser = self.fragmented.as_mut().ok_or_else(|| {
+            VideoError::Container("append requires a fragmented video pipeline".to_owned())
+        })?;
+        let committed = match parser.append(bytes) {
+            Ok(samples) => samples,
+            Err(error) => {
+                if parser.is_failed() {
+                    self.presentation.mark_failed();
+                }
+                return Err(error);
+            }
+        };
+        let start = self.track.samples.len();
+        let samples = &parser
+            .track()
+            .ok_or_else(|| VideoError::Container("missing fragmented initialization".to_owned()))?
+            .samples;
+        let appended = samples
+            .get(start..)
+            .filter(|samples| samples.len() == committed)
+            .ok_or_else(|| {
+                VideoError::Container("fragmented sample table changed unexpectedly".to_owned())
+            })?;
+        self.track.samples.extend_from_slice(appended);
+        self.track.info.sample_count = self.track.samples.len();
+        // The parser rejects overlapping presentation ranges across
+        // independent fragments, so no previously published index is moved.
+        self.presentation_order
+            .extend(Self::ordered_samples(&self.track.samples, start));
+        Ok(committed)
+    }
+
+    /// Complete the fragmented stream. Only now may decoder drain/flush be
+    /// treated as the natural end of media.
+    ///
+    /// # Errors
+    /// A progressive pipeline or incomplete/invalid fragmented stream.
+    pub fn finish_fragmented(&mut self) -> Result<(), VideoError> {
+        let parser = self.fragmented.as_mut().ok_or_else(|| {
+            VideoError::Container("finish requires a fragmented video pipeline".to_owned())
+        })?;
+        parser.finish()?;
+        self.track.info.duration_seconds = parser
+            .track()
+            .ok_or_else(|| VideoError::Container("missing ended fragmented track".to_owned()))?
+            .info
+            .duration_seconds;
+        self.presentation
+            .set_duration(self.track.info.duration_seconds);
+        Ok(())
+    }
+
+    /// Actual retained time range for the current fragmented subset; absent
+    /// for a progressive pipeline or before a complete media segment.
+    #[must_use]
+    pub fn fragmented_buffered_range(&self) -> Option<(f64, f64)> {
+        self.fragmented.as_ref()?.buffered_range()
+    }
+
+    /// Whether temporary absence of a decoded picture means the source is
+    /// awaiting more data rather than being a complete, exhausted media file.
+    #[must_use]
+    pub fn is_fragmented_open(&self) -> bool {
+        self.fragmented
+            .as_ref()
+            .is_some_and(|parser| !parser.is_ended() && !parser.is_failed())
     }
 
     fn ordered_samples(samples: &[VideoSample], start: usize) -> Vec<usize> {
@@ -374,7 +504,9 @@ impl VideoPipeline {
     }
 
     /// Decode forward until one frame is available; `None` means the stream
-    /// is exhausted (and flushed).
+    /// is exhausted (and flushed) or an unended fragmented stream is
+    /// temporarily waiting for bytes. Inspect [`Self::is_fragmented_open`]
+    /// before interpreting an absent picture as end of media.
     ///
     /// Decoders carry each picture's original sample timing through delayed
     /// output/reorder, so the presentation timestamp never inherits the
@@ -385,6 +517,15 @@ impl VideoPipeline {
     /// Propagates backend [`VideoError`]s; a sample whose byte range falls
     /// outside the buffered container raises [`VideoError::Container`].
     pub fn decode_next_frame(&mut self) -> Result<Option<VideoFrame>, VideoError> {
+        if self
+            .fragmented
+            .as_ref()
+            .is_some_and(FragmentedAvcParser::is_failed)
+        {
+            return Err(VideoError::Container(
+                "fragmented media parser is failed".to_owned(),
+            ));
+        }
         if let Some(frame) = self.queue.pop() {
             return Ok(Some(frame));
         }
@@ -403,6 +544,9 @@ impl VideoPipeline {
                 return Ok(Some(frame));
             }
             if self.next_sample >= self.track.samples.len() {
+                if self.is_fragmented_open() {
+                    return Ok(None);
+                }
                 if self.flushed {
                     return Err(VideoError::Decode(
                         "decoder did not produce every AVC sample".to_owned(),
@@ -424,16 +568,20 @@ impl VideoPipeline {
             let start = usize::try_from(sample.offset).map_err(|_| {
                 VideoError::Container("sample offset exceeds addressable bytes".to_owned())
             })?;
+            let container = self
+                .fragmented
+                .as_ref()
+                .map_or(self.container.as_slice(), FragmentedAvcParser::bytes);
             let end = start
                 .checked_add(usize::try_from(sample.size).unwrap_or(usize::MAX))
-                .filter(|end| *end <= self.container.len())
+                .filter(|end| *end <= container.len())
                 .ok_or_else(|| {
                     VideoError::Container(format!(
                         "sample {index} range {start}..+{} overruns the container",
                         sample.size
                     ))
                 })?;
-            let payload = self.container[start..end].to_vec();
+            let payload = container[start..end].to_vec();
             if !self.decoder_ready {
                 self.decoder.configure(&self.track.avc_config)?;
                 self.decoder_ready = true;

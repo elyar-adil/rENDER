@@ -102,6 +102,31 @@ pub fn demux_h264_track(bytes: &[u8]) -> Result<DemuxedTrack, VideoError> {
         .find(|track| track.track_type == mp4parse::TrackType::Video)
         .ok_or_else(|| VideoError::Container("MP4 contains no video track".to_owned()))?;
 
+    let (mut info, avc_config, shift) = avc_track_metadata(&context, track)?;
+    let mut samples = build_sample_table(track, info.timescale)?;
+    if samples.is_empty() {
+        return Err(VideoError::Container(
+            "video track sample table lists no samples".to_owned(),
+        ));
+    }
+    for sample in &mut samples {
+        sample.decode_timestamp += shift;
+        sample.composition_timestamp += shift;
+    }
+    info.sample_count = samples.len();
+    Ok(DemuxedTrack {
+        info,
+        avc_config,
+        samples,
+    })
+}
+
+/// Shared initialization metadata for progressive and fragmented MP4.
+/// Fragmented media supplies the actual sample table in later moof boxes.
+pub(super) fn avc_track_metadata(
+    context: &mp4parse::MediaContext,
+    track: &mp4parse::Track,
+) -> Result<(VideoTrackInfo, AvcDecoderConfig, f64), VideoError> {
     let sample_description = track.stsd.as_ref().ok_or_else(|| {
         VideoError::Container("video track has no sample description box".to_owned())
     })?;
@@ -131,13 +156,6 @@ pub fn demux_h264_track(bytes: &[u8]) -> Result<DemuxedTrack, VideoError> {
             "video track has no media timescale".to_owned(),
         ));
     }
-    let mut samples = build_sample_table(track, timescale)?;
-    if samples.is_empty() {
-        return Err(VideoError::Container(
-            "video track sample table lists no samples".to_owned(),
-        ));
-    }
-
     // Coded dimensions come from the sample description first, then the
     // track header (fixed-point 16.16), then the sequence parameter set.
     let sps = avc_config
@@ -162,10 +180,6 @@ pub fn demux_h264_track(bytes: &[u8]) -> Result<DemuxedTrack, VideoError> {
         - track
             .media_time
             .map_or(0.0, |value| value.0 as f64 / timescale as f64);
-    for sample in &mut samples {
-        sample.decode_timestamp += shift;
-        sample.composition_timestamp += shift;
-    }
     let duration_seconds = track
         .edited_duration
         .filter(|_| movie_scale > 0)
@@ -181,13 +195,9 @@ pub fn demux_h264_track(bytes: &[u8]) -> Result<DemuxedTrack, VideoError> {
         duration_seconds,
         width,
         height,
-        sample_count: samples.len(),
+        sample_count: 0,
     };
-    Ok(DemuxedTrack {
-        info,
-        avc_config,
-        samples,
-    })
+    Ok((info, avc_config, shift))
 }
 
 fn pick_dimension(sample_description: u32, track_header: u32, sps: u32) -> u32 {

@@ -713,15 +713,17 @@ inert is recorded in the entry below.
 served without a doctype - which is most of the older web - is laid out with
 standards-mode box model rules and therefore wrong.
 
-## S8 - Partial: real progressive AVC video, streaming/audio still missing
+## S8 - Partial: real progressive and contiguous fragmented AVC, DOM streaming/audio still missing
 
 The container, AVC bitstream, software pixel decoder and presentation-clock path
 now produce real frames in a connected DOM video element. The bounded progressive
 MP4 path supports 8-bit 4:2:0 video, PTS reorder, playback, pause and seek.
 A synthetic silent B-frame fixture verifies actual output pixels and timestamps.
 
-This is not a streaming media implementation. Audio output, adaptive segments,
-MSE, range requests and other video codecs remain open. The public video sites
+A bounded fragmented AVC engine path parses independent contiguous fragments and
+can append bytes incrementally; fully buffered fragmented files use the same DOM
+video pipeline. DOM MSE/SourceBuffer, audio output, adaptive switching, range
+requests and other video codecs remain open. The public video sites
 must be validated end to end, not inferred from this local milestone. See
 [mainstream acceptance](mainstream-acceptance.md).
 

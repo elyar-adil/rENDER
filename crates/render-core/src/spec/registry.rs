@@ -862,11 +862,12 @@ pub static CURRENT_FEATURES: &[FeatureDefinition] = &[
         specification: "ISO/IEC 14496-12 and ISO/IEC 14496-10",
         section: "Container sample descriptions, avcC and the H.264 bitstream",
         status: SupportStatus::Partial,
-        notes: "Progressive MP4/AVC 8-bit 4:2:0 software decoding with bounded \
-                resource/picture queues, presentation-order timestamps and DOM \
-                play/pause/seek. Real silent fixture verifies pixel output. \
-                Audio output, adaptive/fragmented media, MSE, range streaming \
-                and other video codecs remain unsupported.",
+        notes: "Progressive and bounded contiguous single-track fragmented MP4/AVC \
+                8-bit 4:2:0 software decoding, presentation-order timestamps \
+                and DOM play/pause/seek. Typed incremental fragments preserve \
+                decode state and distinguish starvation from explicit EOS. \
+                Audio output, DOM MediaSource/SourceBuffer, HTTP range streaming, \
+                adaptive switching and other codecs remain unsupported.",
         dependencies: &[JS],
         tests: VIDEO_TESTS,
     },
