@@ -1,3 +1,9 @@
+# 交接文档 (2026-12-24) — Desktop #2 Windows smoke 环境修复
+
+- Desktop #2（51522091884）：Linux x64 再次完整成功，artifact 17742580338；Windows release 编译及 ZIP 已通过上轮修复，解包 smoke 时 Python 的 Windows `os.environ` 键大写，复制成普通 dict 后 `env["SystemRoot"]` 引发 KeyError（job 159228072631）。ARM64 排队、Intel 仍在 Homebrew 安装依赖。
+- 将 Windows 子进程环境键统一大写，接受 SYSTEMROOT 或 WINDIR 的绝对路径，保留 CreateProcess 所需 SYSTEMROOT；PATH 仅含解包目录、System32 和 Windows 根目录，避免从 vcpkg/build PATH 隐藏缺失 DLL。Linux/macOS 原有区分大小写逻辑不变，保留真实 native screenshot 验收。
+- 打包验证脚本 8/8 通过（新增大写/混合大小写/WINDIR、缺失 root、环境和 PATH 隔离、Unix 大小写保留测试）；重新解包本地真实 Linux tar.gz，native --help 和 headless 120×100 PNG 的 2,000 像素验收通过。修复后的 Windows native 实测待新 CI，不创建 Release。
+
 # 交接文档 (2026-12-24) — Desktop #1 跨平台打包修复
 
 - Desktop builds #1（51520465483）：Linux x64 已通过打包、真实 native screenshot 与 headless 验收，artifact 17741546328 可下载。Windows 2025 x64 release 编译通过但打 zip 时 vcpkg 文件 mtime 早于 1980，Python `ZipFile.write` 抛错；macOS ARM64 release 编译通过但 Apple lipo 的架构检查命令参数顺序不符，输入路径被当成架构名。Intel job 尚未结束。

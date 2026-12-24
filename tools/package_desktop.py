@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import ntpath
 import os
 import platform
 import plistlib
@@ -318,18 +319,35 @@ def png_patch(path, size=None):
     return [width, height, count]
 
 
+def smoke_environment(binaries, work, target, environ=None):
+    env = dict(os.environ if environ is None else environ)
+    windows = target.startswith("win")
+    if windows:
+        # Windows' environment is case-insensitive, while dict copies of
+        # os.environ aren't. Python normally exposes uppercase keys, notably
+        # SYSTEMROOT. Canonicalize the child environment before restricting PATH.
+        env = {key.upper(): value for key, value in env.items()}
+    # Never open a user's existing profile or accidentally pick up build libraries.
+    env["RENDER_PROFILE_DIR"] = str(work / "profile")
+    for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"):
+        env.pop(key, None)
+    if windows:
+        root = env.get("SYSTEMROOT") or env.get("WINDIR")
+        require(root and ntpath.isabs(root), "Windows smoke requires an absolute SYSTEMROOT or WINDIR")
+        # CreateProcess needs SystemRoot even if the input only exposed WINDIR.
+        # The extracted folder and OS runtime directories are sufficient for
+        # the smoke; inherited vcpkg/build directories must not mask missing DLLs.
+        env["SYSTEMROOT"] = root
+        env["PATH"] = ";".join((str(binaries), ntpath.join(root, "System32"), root))
+    return env
+
+
 def smoke(binaries, work, native, target):
     ext = ".exe" if target.startswith("win") else ""
     browser, headless = (binaries / (name + ext) for name in ("render-browser", "render-headless"))
     for binary in (browser, headless):
         check_arch(binary, target)
-    env = os.environ.copy()
-    # Never open a user's existing profile or accidentally pick up build libraries.
-    env["RENDER_PROFILE_DIR"] = str(work / "profile")
-    for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"):
-        env.pop(key, None)
-    if target.startswith("win"):
-        env["PATH"] = os.pathsep.join([str(binaries), str(Path(env["SystemRoot"]) / "System32"), env["SystemRoot"]])
+    env = smoke_environment(binaries, work, target)
     run(browser, "--help", env=env, timeout=60)
     fixture = work / "fixture.html"
     fixture.write_text(FIXTURE, encoding="utf-8")

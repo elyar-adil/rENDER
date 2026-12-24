@@ -9,7 +9,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from package_desktop import check_arch, png_patch, write_portable_zip
+from package_desktop import check_arch, png_patch, smoke_environment, write_portable_zip
 
 
 def chunk(kind, data):
@@ -57,6 +57,34 @@ class PackagingChecks(unittest.TestCase):
             binary.write_bytes(header)
             with self.assertRaises(RuntimeError):
                 check_arch(binary, "linux-x64")
+
+    def test_windows_smoke_uses_case_insensitive_system_root_without_build_path(self):
+        from pathlib import PureWindowsPath
+        extracted = PureWindowsPath(r"D:\extract\rENDER")
+        work = PureWindowsPath(r"D:\smoke")
+        for key in ("SYSTEMROOT", "SystemRoot", "sYsTeMrOoT", "windir"):
+            env = smoke_environment(
+                extracted, work, "win32-x64",
+                {key: r"C:\Windows", "Path": r"C:\vcpkg\installed\x64-windows\bin",
+                 "ComSpec": r"C:\Windows\System32\cmd.exe", "Dyld_Library_Path": "bad"},
+            )
+            self.assertEqual(env["SYSTEMROOT"], r"C:\Windows")
+            self.assertEqual(env["PATH"], r"D:\extract\rENDER;C:\Windows\System32;C:\Windows")
+            self.assertEqual(env["COMSPEC"], r"C:\Windows\System32\cmd.exe")
+            self.assertEqual(env["RENDER_PROFILE_DIR"], r"D:\smoke\profile")
+            self.assertNotIn("DYLD_LIBRARY_PATH", env)
+            self.assertNotIn("Path", env)
+        with self.assertRaisesRegex(RuntimeError, "SYSTEMROOT or WINDIR"):
+            smoke_environment(extracted, work, "win32-x64", {"PATH": "not a root"})
+
+    def test_unix_smoke_preserves_case_sensitive_environment(self):
+        from pathlib import PurePosixPath
+        env = smoke_environment(PurePosixPath("/extract"), PurePosixPath("/smoke"), "linux-x64",
+                                {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/build", "Mixed": "case"})
+        self.assertEqual(env["PATH"], "/usr/bin")
+        self.assertEqual(env["Mixed"], "case")
+        self.assertEqual(env["RENDER_PROFILE_DIR"], "/smoke/profile")
+        self.assertNotIn("LD_LIBRARY_PATH", env)
 
     def test_archive_preserves_epoch_timestamped_vendored_file(self):
         with tempfile.TemporaryDirectory() as folder:
