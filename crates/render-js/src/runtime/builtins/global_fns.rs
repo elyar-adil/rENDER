@@ -666,10 +666,11 @@ impl JsRuntime {
                         !(c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
                     })
                     .unwrap_or(trimmed.len());
-                trimmed[..end].parse::<f64>().map_or_else(
-                    |_| Ok(JsValue::Number(f64::NAN)),
-                    |value| Ok(JsValue::Number(value)),
-                )
+                trimmed[..end]
+                    .parse::<f64>()
+                    .map_or(Ok(JsValue::Number(f64::NAN)), |value| {
+                        Ok(JsValue::Number(value))
+                    })
             }
             NativeFunction::GlobalIsNaN => Ok(JsValue::Boolean(
                 self.to_number_value(dom, required_argument(arguments, 0, "isNaN")?)?
