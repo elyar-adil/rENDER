@@ -1,0 +1,69 @@
+# Native desktop packaging
+
+The [Desktop builds workflow](../.github/workflows/desktop.yml) builds rENDER's
+own Rust desktop and headless binaries (no Electron or system WebView). Run it
+manually from Actions, or push a version tag; a master change to packaging files
+also runs it. It only uploads Actions artifacts and has read-only repository
+permission. It does not create tags, draft/published releases, installers with
+a paid signing identity, or Apple notarization.
+
+A successful run contains the following platform artifacts. Extract the outer
+Actions download ZIP first.
+
+| Artifact | Package(s) | Install / launch |
+| --- | --- | --- |
+| `rENDER-linux-x64` | `.deb` and portable `.tar.gz` | Install the .deb with `sudo apt install ./rENDER-<version>-linux-x64.deb` on Ubuntu 24.04+ (or compatible distro); launch from applications or `render-browser`. Or extract tarball and run `./rENDER/render-browser` when system dependencies are available. |
+| `rENDER-win32-x64` | portable `.zip` | Extract entire folder; launch `rENDER/render-browser.exe`. The bundled `dav1d.dll` must stay beside both executables. |
+| `rENDER-darwin-arm64` | `.app.zip` | Unzip and open or move `rENDER.app` to Applications on Apple Silicon. |
+| `rENDER-darwin-x64` | `.app.zip` | Unzip and open or move `rENDER.app` to Applications on Intel macOS. |
+
+The packages contain `render-headless` for scripted PNG rendering, the project
+license and the target Cargo dependency license metadata/available notice files.
+Linux packages use the system's libdav1d ABI 7; `.deb` declares the required
+runtime packages and fonts. The portable tarball requires them separately. The
+native macOS and Windows packages bundle the appropriate dav1d library and its
+license. Linux uses the desktop theme's standard browser icon; there is no
+project-specific app icon in the source tree yet.
+
+These are preview builds, not signed distribution releases. Mac app bundles
+are ad-hoc signed with their relocated dylib, but **not** Apple Developer ID
+signed or notarized. Windows executables are unsigned. OS warning dialogs may
+therefore occur; this workflow does not disable OS security features.
+
+## Reproduce locally
+
+On the target OS, install Rust stable and the platform's native AVIF
+prerequisites (see repository README). No cross-compilation is performed.
+
+On Linux, for example:
+
+```sh
+sudo apt install pkg-config libdav1d-dev xvfb xauth fonts-dejavu-core fonts-liberation fonts-noto-cjk
+cargo build --locked --release -p render-browser --bin render-browser --bin render-headless
+cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > desktop-metadata.json
+python3 tools/test_package_desktop.py
+python3 tools/package_desktop.py linux-x64 --bin-dir target/release --cargo-metadata desktop-metadata.json --native-smoke
+```
+
+The renderer's Linux desktop surface also needs the X11 or Wayland runtime
+libraries and a working display. On a machine without a display server or
+Xvfb, omit `--native-smoke` to perform the headless package test only; do not
+claim the real window launch passed. Windows/macOS require explicit
+`--dav1d-library` and `--dav1d-license`; the workflow shows native setup.
+
+## Verification contract
+
+The packager rejects a mislabeled native binary architecture, verifies archive
+extraction (including .deb executable parity, ZIP integrity, and macOS bundle
+signature), runs the extracted native executable with `--help`, then renders a
+local HTML fixture via the extracted headless executable. It checks the complete
+page state, PNG dimensions and exact colored content pixels; the
+`--native-smoke` path additionally opens the real native desktop shell and checks
+its composed screenshot. CI requests both smoke paths on each OS, using Xvfb on
+Linux. Every artifact carries the actual smoke PNGs, a JSON result and
+`SHA256SUMS.txt` for its downloadable package files. An incomplete or failed
+smoke test fails packaging rather than uploading apparently successful builds.
+
+The workflow does not run the full WPT/test262 conformance corpora; those remain
+separate gates in the Rust Core workflow. A successful desktop smoke is not a
+claim of full browser compatibility.

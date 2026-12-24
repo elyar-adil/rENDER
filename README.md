@@ -27,6 +27,14 @@ capabilities that are parsed but never consumed, or computed and then dropped.
 | Browser shell and interaction | 58% | Native window, tabs, address editing, history, scrolling, links, forms, DPI-aware painting, GPU-presented compositing, progressive frame commits, and an iframe screenshot path work; accessibility, selection caret painting and broader input remain. |
 | **Overall minimum usable browser** | **50%** | Enough infrastructure exists for iterative real-site compatibility work; recent measured fixes target commit starvation, JS call throughput, box-shadow raster and HTTP/2 multiplexing, but this is not a claim of general web compatibility. |
 
+## Desktop downloads
+
+The [Desktop builds Action](https://github.com/elyar-adil/rENDER/actions/workflows/desktop.yml)
+produces native preview artifacts for Windows x64, Linux x64, macOS Apple Silicon
+and macOS Intel, without publishing a GitHub Release. Open a successful run and
+download the artifact matching your OS/CPU. See [desktop packaging](docs/desktop-packaging.md)
+for formats, installation prerequisites, and signing/verification details.
+
 ## Quick Start
 
 The native browser opens a window and presents the CPU surface produced by

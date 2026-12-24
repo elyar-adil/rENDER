@@ -1,0 +1,434 @@
+#!/usr/bin/env python3
+"""Package and verify the native rENDER desktop binaries (no release API calls)."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import zipfile
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGETS = {
+    "linux-x64": ("Linux", "x86_64"),
+    "win32-x64": ("Windows", "x86_64"),
+    "darwin-arm64": ("Darwin", "aarch64"),
+    "darwin-x64": ("Darwin", "x86_64"),
+}
+FIXTURE = """<!doctype html><style>
+html,body{display:block;margin:0;background:white}
+#patch{width:50px;height:40px;background:#17a56b}
+</style><div id="patch"></div>"""
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def run(*args, **kwargs):
+    return subprocess.run([str(arg) for arg in args], check=True, **kwargs)
+
+
+def output(*args):
+    return run(*args, capture_output=True, text=True).stdout
+
+
+def machine():
+    return {"amd64": "x86_64", "arm64": "aarch64"}.get(
+        platform.machine().lower(), platform.machine().lower()
+    )
+
+
+def check_arch(path, target):
+    """Reject mislabeled architectures before archiving."""
+    with path.open("rb") as stream:
+        header = stream.read(64)
+        if target.startswith("linux"):
+            require(header[:6] == b"\x7fELF\x02\x01", f"not a little-endian ELF64: {path}")
+            require(struct.unpack_from("<H", header, 18)[0] == 62, f"not x86_64: {path}")
+        elif target.startswith("win"):
+            require(header[:2] == b"MZ", f"not a PE binary: {path}")
+            stream.seek(struct.unpack_from("<I", header, 60)[0])
+            pe = stream.read(6)
+            require(pe[:4] == b"PE\0\0" and pe[4:] == b"\x64\x86", f"not x64 PE: {path}")
+        else:
+            arch = "arm64" if target.endswith("arm64") else "x86_64"
+            run("lipo", "-verify_arch", arch, path)
+
+
+def collect_notices(destination, metadata):
+    """Carry the Cargo-declared licenses and available upstream notice files."""
+    shutil.copy2(ROOT / "LICENSE", destination / "LICENSE")
+    notices = destination / "third-party-notices"
+    notices.mkdir()
+    data = json.loads(metadata.read_text(encoding="utf-8"))
+    by_id = {pkg["id"]: pkg for pkg in data["packages"]}
+    # Only packages reachable from the browser target's normal dependency graph.
+    nodes = {item["id"]: item for item in data["resolve"]["nodes"]}
+    browser = next(pkg for pkg in data["packages"] if pkg["name"] == "render-browser"
+                   and pkg["id"] in data["workspace_members"])
+    pending = [browser["id"]]
+    seen = set()
+    rows = []
+    while pending:
+        pkg_id = pending.pop()
+        if pkg_id in seen:
+            continue
+        seen.add(pkg_id)
+        pkg = by_id[pkg_id]
+        for dep in nodes[pkg_id]["deps"]:
+            if any(kind["kind"] in (None, "build") for kind in dep["dep_kinds"]):
+                pending.append(dep["pkg"])
+        if pkg_id in data["workspace_members"]:
+            continue
+        root = Path(pkg["manifest_path"]).parent
+        dest = notices / f'{pkg["name"]}-{pkg["version"]}'
+        dest.mkdir()
+        files = set()
+        if pkg["license_file"]:
+            files.add(root / pkg["license_file"])
+        for pattern in ("LICENSE*", "COPYING*", "NOTICE*", "COPYRIGHT*", "UNLICENSE*", "license*"):
+            files.update(file for file in root.glob(pattern) if file.is_file())
+        supplement = ROOT / "tools/desktop-notices" / dest.name
+        files.update(file for file in supplement.glob("*") if file.is_file())
+        license_files = any(file.name.upper().startswith(("LICENSE", "COPYING", "UNLICENSE")) for file in files)
+        if not license_files:
+            # Some authors publish a Cargo license declaration but omit the
+            # license file. Retain their own manifest/README; never fabricate a
+            # copyright notice or claim this is a full legal review.
+            files.update(file for file in root.glob("README*") if file.is_file())
+            for manifest in (root / "Cargo.toml.orig", root / "Cargo.toml"):
+                if manifest.is_file():
+                    files.add(manifest)
+        for file in sorted(files):
+            if file.is_file():
+                shutil.copy2(file, dest / file.name)
+        rows.append({
+            "name": pkg["name"], "version": pkg["version"], "license": pkg["license"],
+            "repository": pkg["repository"], "license_text_present": license_files,
+            "notice_files": sorted(file.name for file in dest.iterdir()),
+        })
+    (notices / "packages.json").write_text(
+        json.dumps(sorted(rows, key=lambda pkg: (pkg["name"], pkg["version"])), indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+
+def package_readme(target, version):
+    common = (
+        f"rENDER {version} ({target}) — developer desktop preview\n"
+        "This archive is not a signed/notarized public release. The included LICENSE applies.\n"
+        "No profile or user data is packaged.\n"
+    )
+    if target.startswith("linux"):
+        return common + (
+            "Run ./render-browser or install the matching .deb with apt.\n"
+            "The portable archive requires compatible glibc, libdav1d7, the X11/Wayland libraries, "
+            "and installed Latin/CJK fonts. See repository README.\n"
+        )
+    if target.startswith("win"):
+        return common + "Extract the entire folder, then run render-browser.exe. Keep dav1d.dll next to the executables.\n"
+    return common + "Extract and open rENDER.app. It is ad-hoc signed only, not notarized by Apple.\n"
+
+
+def stage_flat(args, staging, version):
+    directory = staging / "rENDER"
+    directory.mkdir()
+    ext = ".exe" if args.target.startswith("win") else ""
+    for name in ("render-browser", "render-headless"):
+        source = args.bin_dir / (name + ext)
+        check_arch(source, args.target)
+        shutil.copy2(source, directory / source.name)
+        if args.target.startswith("linux"):
+            links = output("ldd", source)
+            require("not found" not in links and "libdav1d.so.7" in links,
+                    f"missing or incompatible Linux runtime dependencies: {links}")
+    if ext:
+        require(args.dav1d_library and args.dav1d_license, "Windows requires dav1d DLL and license")
+        check_arch(args.dav1d_library, args.target)
+        shutil.copy2(args.dav1d_library, directory / "dav1d.dll")
+        shutil.copy2(args.dav1d_license, directory / "dav1d-LICENSE.txt")
+    collect_notices(directory, args.cargo_metadata)
+    (directory / "START-HERE.txt").write_text(package_readme(args.target, version), encoding="utf-8")
+    return directory
+
+
+def linux_deb(directory, out, version):
+    """System package: use the distro's dav1d runtime rather than bundling it."""
+    deb = directory.parent / "deb"
+    bin_dir = deb / "usr/bin"
+    docs = deb / "usr/share/doc/render-browser"
+    applications = deb / "usr/share/applications"
+    controls = deb / "DEBIAN"
+    for path in (bin_dir, docs, applications, controls):
+        path.mkdir(parents=True)
+    for name in ("render-browser", "render-headless"):
+        shutil.copy2(directory / name, bin_dir / name)
+    shutil.copy2(directory / "LICENSE", docs / "copyright")
+    shutil.copy2(directory / "START-HERE.txt", docs / "START-HERE.txt")
+    shutil.copytree(directory / "third-party-notices", docs / "third-party-notices")
+    (applications / "render-browser.desktop").write_text(
+        "[Desktop Entry]\nType=Application\nName=rENDER\nComment=Native experimental browser\n"
+        "Exec=render-browser %u\nIcon=web-browser\nTerminal=false\nCategories=Network;WebBrowser;\n",
+        encoding="utf-8",
+    )
+    glibc = os.confstr("CS_GNU_LIBC_VERSION").split()[-1]
+    require(re.fullmatch(r"\d+\.\d+", glibc), f"unrecognized glibc version {glibc}")
+    dependencies = [
+        f"libc6 (>= {glibc})", "libgcc-s1", "libdav1d7 (>= 1.3.0)",
+        "libx11-6", "libx11-xcb1", "libxcb1", "libxcb-shm0", "libxcb-render0",
+        "libxext6", "libxcursor1", "libxi6", "libxrandr2", "libxinerama1", "libxfixes3",
+        "libxrender1", "libxkbcommon0", "libxkbcommon-x11-0",
+        "libwayland-client0", "libwayland-cursor0", "libwayland-egl1", "libegl1", "libgl1",
+        "libvulkan1", "fonts-dejavu-core", "fonts-liberation", "fonts-noto-cjk",
+    ]
+    control = (
+        f"Package: render-browser\nVersion: {version}\nArchitecture: amd64\n"
+        "Maintainer: rENDER project <noreply@github.com>\n"
+        "Section: web\nPriority: optional\n"
+        f"Depends: {', '.join(dependencies)}\n"
+        "Description: Native experimental Rust browser\n"
+        " A self-contained browser engine with native window and headless tools.\n"
+    )
+    (controls / "control").write_text(control, encoding="utf-8")
+    run("dpkg-deb", "--root-owner-group", "--build", deb, out)
+    require(output("dpkg-deb", "--field", out, "Architecture").strip() == "amd64", "bad deb arch")
+    require(output("dpkg-deb", "--field", out, "Version").strip() == version, "bad deb version")
+
+
+def mac_dependencies(binary):
+    lines = output("otool", "-L", binary).splitlines()[1:]
+    return [line.strip().split(" (compatibility version", 1)[0] for line in lines if line.strip()]
+
+
+def mac_bundle(args, staging, version):
+    require(args.dav1d_library and args.dav1d_license, "macOS requires dav1d dylib and license")
+    app = staging / "rENDER.app"
+    contents = app / "Contents"
+    binaries = contents / "MacOS"
+    frameworks = contents / "Frameworks"
+    resources = contents / "Resources"
+    for directory in (binaries, frameworks, resources):
+        directory.mkdir(parents=True)
+    refs = set()
+    for name in ("render-browser", "render-headless"):
+        source = args.bin_dir / name
+        check_arch(source, args.target)
+        shutil.copy2(source, binaries / name)
+        candidates = [ref for ref in mac_dependencies(source) if "libdav1d" in ref]
+        require(len(candidates) == 1, f"expected one dav1d dependency in {source}: {candidates}")
+        refs.add(candidates[0])
+    require(len(refs) == 1, f"inconsistent dav1d linkage: {refs}")
+    old_ref = refs.pop()
+    library_name = Path(old_ref).name
+    require(re.fullmatch(r"libdav1d(?:\.\d+)*\.dylib", library_name),
+            f"unexpected dav1d library name: {library_name}")
+    dylib = frameworks / library_name
+    shutil.copy2(args.dav1d_library, dylib)
+    check_arch(dylib, args.target)
+    run("install_name_tool", "-id", f"@rpath/{library_name}", dylib)
+    for name in ("render-browser", "render-headless"):
+        run("install_name_tool", "-change", old_ref, f"@loader_path/../Frameworks/{library_name}", binaries / name)
+    for binary in (dylib, binaries / "render-browser", binaries / "render-headless"):
+        for dependency in mac_dependencies(binary):
+            require(dependency.startswith(("/usr/lib/", "/System/Library/"))
+                    or dependency in (f"@rpath/{library_name}", f"@loader_path/../Frameworks/{library_name}"),
+                    f"unbundled macOS library {dependency} in {binary}")
+    collect_notices(resources, args.cargo_metadata)
+    shutil.copy2(args.dav1d_license, resources / "dav1d-LICENSE.txt")
+    (resources / "START-HERE.txt").write_text(package_readme(args.target, version), encoding="utf-8")
+    with (contents / "Info.plist").open("wb") as stream:
+        plistlib.dump({
+            "CFBundleName": "rENDER", "CFBundleDisplayName": "rENDER",
+            "CFBundleIdentifier": "org.elyar-adil.render",
+            "CFBundlePackageType": "APPL", "CFBundleExecutable": "render-browser",
+            "CFBundleShortVersionString": version, "CFBundleVersion": version,
+            "NSHighResolutionCapable": True,
+        }, stream)
+    for item in (dylib, binaries / "render-headless", binaries / "render-browser", app):
+        run("codesign", "--force", "--sign", "-", "--timestamp=none", item)
+    run("codesign", "--verify", "--deep", "--strict", app)
+    return app
+
+
+def png_patch(path, size=None):
+    """Decode the renderer's non-interlaced 8-bit RGB(A) PNG to assert real paint."""
+    data = path.read_bytes()
+    require(data.startswith(b"\x89PNG\r\n\x1a\n"), f"not a PNG: {path}")
+    pos = 8
+    compressed = bytearray()
+    width = height = channels = 0
+    while pos + 12 <= len(data):
+        length, kind = struct.unpack_from(">I4s", data, pos)
+        chunk = data[pos + 8:pos + 8 + length]
+        if kind == b"IHDR":
+            width, height, bits, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", chunk)
+            require(bits == 8 and color in (2, 6) and (compression, filtering, interlace) == (0, 0, 0),
+                    f"unsupported screenshot PNG encoding: {path}")
+            channels = 3 if color == 2 else 4
+        elif kind == b"IDAT":
+            compressed.extend(chunk)
+        elif kind == b"IEND":
+            break
+        pos += length + 12
+    require(width > 100 and height >= 100 and channels, f"invalid screenshot dimensions {width}×{height}")
+    if size:
+        require((width, height) == size, f"unexpected headless size {(width, height)}")
+    raw = zlib.decompress(compressed)
+    stride = width * channels
+    require(len(raw) == height * (stride + 1), "truncated PNG image data")
+    previous = bytearray(stride)
+    count = 0
+    for y in range(height):
+        start = y * (stride + 1)
+        method = raw[start]
+        require(0 <= method <= 4, "invalid PNG filter")
+        row = bytearray(raw[start + 1:start + 1 + stride])
+        if method:
+            for i in range(stride):
+                a = row[i - channels] if i >= channels else 0
+                b = previous[i]
+                c = previous[i - channels] if i >= channels else 0
+                if method == 1:
+                    predictor = a
+                elif method == 2:
+                    predictor = b
+                elif method == 3:
+                    predictor = (a + b) // 2
+                else:
+                    p = a + b - c
+                    pa, pb, pc = abs(p-a), abs(p-b), abs(p-c)
+                    predictor = a if pa <= pb and pa <= pc else b if pb <= pc else c
+                row[i] = (row[i] + predictor) & 255
+        count += sum(row[i:i+3] == b"\x17\xa5\x6b" for i in range(0, stride, channels))
+        previous = row
+    require(count >= 1000, f"page's green test patch is missing from {path} ({count} pixels)")
+    return [width, height, count]
+
+
+def smoke(binaries, work, native, target):
+    ext = ".exe" if target.startswith("win") else ""
+    browser, headless = (binaries / (name + ext) for name in ("render-browser", "render-headless"))
+    for binary in (browser, headless):
+        check_arch(binary, target)
+    env = os.environ.copy()
+    # Never open a user's existing profile or accidentally pick up build libraries.
+    env["RENDER_PROFILE_DIR"] = str(work / "profile")
+    for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"):
+        env.pop(key, None)
+    if target.startswith("win"):
+        env["PATH"] = os.pathsep.join([str(binaries), str(Path(env["SystemRoot"]) / "System32"), env["SystemRoot"]])
+    run(browser, "--help", env=env, timeout=60)
+    fixture = work / "fixture.html"
+    fixture.write_text(FIXTURE, encoding="utf-8")
+    image = work / "headless.png"
+    result = run(headless, "--url", fixture.as_uri(), "--out", image, "--width", "120",
+                 "--height", "100", "--wait-ms", "30000", "--print-health", env=env,
+                 timeout=90, capture_output=True, text=True)
+    health = json.loads(result.stdout.strip().splitlines()[-1])
+    require(health["ready_state"] == "complete" and not health["timed_out"], f"headless page not ready: {health}")
+    report = {"headless": png_patch(image, (120, 100)), "native": None}
+    if native:
+        image = work / "native.png"
+        prefix = ["xvfb-run", "-a"] if target.startswith("linux") else []
+        run(*prefix, browser, "--screenshot", image, "--screenshot-delay", "7000", fixture, env=env, timeout=90)
+        report["native"] = png_patch(image)
+    print("Verified screenshot dimensions and green page pixels:", json.dumps(report))
+    return report
+
+
+def package(args):
+    require((platform.system(), machine()) == TARGETS[args.target],
+            f"{args.target} must be built on its native OS/architecture (got {platform.system()} {machine()})")
+    version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    require(re.fullmatch(r"\d+\.\d+\.\d+", version), f"invalid release version: {version}")
+    args.out.mkdir(parents=True, exist_ok=True)
+    prefix = f"rENDER-{version}-{args.target}"
+    result_files = []
+    with tempfile.TemporaryDirectory(prefix="render-desktop-") as temporary:
+        staging = Path(temporary)
+        if args.target.startswith("darwin"):
+            app = mac_bundle(args, staging, version)
+            archive = args.out / (prefix + ".zip")
+            run("ditto", "-c", "-k", "--keepParent", app, archive)
+            extracted = staging / "extracted"
+            run("ditto", "-x", "-k", archive, extracted)
+            installed_app = extracted / app.name
+            run("codesign", "--verify", "--deep", "--strict", installed_app)
+            binaries = installed_app / "Contents/MacOS"
+        else:
+            directory = stage_flat(args, staging, version)
+            extracted = staging / "extracted"
+            extracted.mkdir()
+            if args.target.startswith("linux"):
+                archive = args.out / (prefix + ".tar.gz")
+                with tarfile.open(archive, "w:gz") as bundle:
+                    bundle.add(directory, arcname=directory.name)
+                with tarfile.open(archive, "r:gz") as bundle:
+                    bundle.extractall(extracted, filter="data")
+                deb = args.out / (prefix + ".deb")
+                linux_deb(directory, deb, version)
+                installed = staging / "installed-deb"
+                run("dpkg-deb", "-x", deb, installed)
+                for name in ("render-browser", "render-headless"):
+                    require((installed / "usr/bin" / name).read_bytes() == (extracted / directory.name / name).read_bytes(),
+                            f"deb executable differs from portable archive: {name}")
+                result_files.append(deb)
+            else:
+                archive = args.out / (prefix + ".zip")
+                with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+                    for file in sorted(directory.rglob("*")):
+                        if file.is_file():
+                            bundle.write(file, file.relative_to(staging))
+                with zipfile.ZipFile(archive) as bundle:
+                    require(bundle.testzip() is None, "corrupt zip")
+                    bundle.extractall(extracted)
+            binaries = extracted / directory.name
+        result_files.append(archive)
+        work = staging / "smoke"
+        work.mkdir()
+        report = smoke(binaries, work, args.native_smoke, args.target)
+        for screenshot in ("headless.png", "native.png"):
+            if (work / screenshot).is_file():
+                shutil.copy2(work / screenshot, args.out / f"{prefix}-{screenshot}")
+    checksum = args.out / "SHA256SUMS.txt"
+    lines = []
+    for file in sorted(result_files):
+        with file.open("rb") as stream:
+            lines.append(f"{hashlib.file_digest(stream, 'sha256').hexdigest()}  {file.name}\n")
+    checksum.write_text("".join(lines), encoding="utf-8")
+    (args.out / "smoke.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print("Packaged:", ", ".join(str(file) for file in result_files))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("target", choices=TARGETS)
+    parser.add_argument("--bin-dir", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=ROOT / "release")
+    parser.add_argument("--cargo-metadata", type=Path, required=True)
+    parser.add_argument("--dav1d-library", type=Path)
+    parser.add_argument("--dav1d-license", type=Path)
+    parser.add_argument("--native-smoke", action="store_true", help="also launch real native browser and verify PNG")
+    args = parser.parse_args()
+    for name in ("bin_dir", "out", "cargo_metadata", "dav1d_library", "dav1d_license"):
+        path = getattr(args, name)
+        if path:
+            setattr(args, name, path.resolve())
+    package(args)
+
+
+if __name__ == "__main__":
+    main()

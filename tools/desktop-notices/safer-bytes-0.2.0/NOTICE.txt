@@ -1,0 +1,5 @@
+safer-bytes 0.2.0 declares MIT in its published Cargo manifest.
+The crate archive and its source tree at 6da3eef4503b882975246be8fd7819ec8d125533
+contain no separate license/copyright file. The packaged upstream README and
+Cargo manifest are retained; no copyright attribution was invented.
+Source: https://github.com/danieleades/safer-bytes/tree/6da3eef4503b882975246be8fd7819ec8d125533

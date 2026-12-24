@@ -1,3 +1,10 @@
+# 交接文档 (2026-12-24) — 原生桌面打包 Action
+
+- 新增 `.github/workflows/desktop.yml`：Linux x64、Windows x64、macOS arm64/Intel 原生 Rust release 二进制，在打包文件修改推送 master、版本 tag 或手动执行时构建。只上传 Actions artifacts，contents:read，不自动创建或发布 Release，不使用用户签名凭据。
+- `tools/package_desktop.py`：Linux .deb + tar.gz（desktop entry / runtime deps）、Windows zip + dav1d.dll、macOS app.zip（bundled dav1d dylib、相对 install_name、ad-hoc codesign）；附带 project license、依赖 notice/metadata、SHA256SUMS。验证架构、解包、实际 native `--help`、headless PNG 和可选 native screenshot；托管流水线要求后两项均跑。补齐三个缺少 license 文件的 crate 的 exact upstream license，并标记 safer-bytes 声明 MIT 但上游无单独 license text 的缺口，未宣称完成正式 release 法务审核。
+- Linux 本地实际构建 `cargo build --locked --release -p render-browser --bin render-browser --bin render-headless` 完成；.deb ~12 MiB、tar.gz ~17 MiB，已解包验证两者 executable parity、SHA256 与 native `--help`；headless ready complete，120×100 PNG 的绿色测试块 2,000 像素全对。脚本 4 自测、workflow YAML/Bash 语法通过。当前云环境 Xvfb 无法建立 Unix sockets，未声称完成本地 native 窗口截图；CI 已配置 Xvfb 实测。Windows/macOS native build/screenshot、adhoc signing 均待 Actions 执行。
+- 上一提交 `76dbc53` 的 Linux CI 已越过 CJK font regression；另在既有 HTTP/2 TLS multiplexing test 失败，Windows workspace/WPT/perf smoke 通过；网络缺陷留下一轮独立定位，不混入打包改动。
+
 # 交接文档 (2026-12-24) — Linux CI 字体依赖及 CJK 字型修复
 
 - `f7f2885` 的 Rust Core #192 在 Ubuntu 26.04 的 browser 测试中只剩 `normal_line_height_follows_the_selected_face` 失败（job 159198377741）。Windows workspace、WPT、性能 smoke 已通过。Linux job 缺少明确的 CJK/Latin 测试字体安装步骤。

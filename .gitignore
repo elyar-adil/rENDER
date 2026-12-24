@@ -174,3 +174,7 @@ crates/render-css/examples/*_AFTER.txt
 
 # Local agent worktrees (per-session checkouts, not project files)
 .claude/worktrees/
+
+# Local native desktop packages and dependency-manifest output
+/release/
+/desktop-metadata.json
