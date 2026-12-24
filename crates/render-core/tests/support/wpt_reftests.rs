@@ -820,7 +820,7 @@ mod tests {
                     Err(RenderError::Unsupported(_))
                 )),
                 Err(error) if error.raw_os_error() == Some(1314) => {
-                    eprintln!("Windows symlink test unavailable: {error}")
+                    eprintln!("Windows symlink test unavailable: {error}");
                 }
                 Err(error) => panic!("cannot create WPT symlink fixture: {error}"),
             }

@@ -8577,6 +8577,13 @@ impl JsRuntime {
                 primitive => JsValue::Object(self.to_object(&primitive)?),
             }
         };
+        // A proved pure scalar function cannot observe the call record, its
+        // captured scope chain, class context, this binding or arguments object.
+        // Receiver conversion above still runs even for this tier; unsupported
+        // functions/arguments enter the complete, unmodified AST activation.
+        if let Some(result) = self.try_numeric_bytecode_call(&function, index, arguments) {
+            return result;
+        }
         // The parameter record is built before the scope swap, so a failed
         // allocation of the arguments object leaves the caller's frame untouched.
         let call_environment = if let Some(environment) = self.call_environment_pool.pop() {
@@ -8737,10 +8744,7 @@ impl JsRuntime {
                     None => result,
                 }
             }
-            Ok(()) => match self.try_numeric_bytecode(&function, arguments) {
-                Some(result) => result,
-                None => self.evaluate_statements(dom, &function.body),
-            },
+            Ok(()) => self.evaluate_statements(dom, &function.body),
             // An async function reports a failing parameter list through its
             // promise rather than by throwing (ECMA-262 §10.2.1.1).
             Err(error) if function.kind == FunctionKind::Async => {

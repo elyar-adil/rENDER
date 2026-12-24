@@ -6664,7 +6664,8 @@ CSS Syntax §5.4.2 / §5.4.4:一条不可解析的声明必须**单独丢弃**,�
 ## 性能线 P9（2026-12-24 用户批准分阶段启动）
 
 - P9.1：普通纯标量函数的紧凑字节码、局部槽位与跳转；按实际 AST 语义步数计费，无法安全编译或遇到对象参数则原样解释执行。先以同机同输入的 release A/B（`RENDER_JS_NO_BYTECODE=1`）验证冷编译、热执行、校验值、步数与错误位置；统计 `RENDER_JS_BYTECODE_STATS=1` 的 eligible/executed/fallback。运行 `python tools/benchmark_js_bytecode.py target/release/render-headless --runs 5`，校验每个 workload 的独立 checksum 与 PNG 一致性。未观测到收益前不得宣称超越 Chrome。
-- P9.2：扩展作用域、对象和调用字节码，VM 活动帧纳入 GC 根集，建立稳定属性模型后才做 shape/内联缓存。
+- P9.2a：已证明纯标量函数在正常 receiver 转换、realm/调用深度检查后直接进入 VM，保留调用栈和步数/错误位置，不创建不可观察的 AST 调用记录。保留对象、字符串、闭包、默认参数、类构造器等 AST 路径。除 P9.1 热循环外，用 `python tools/benchmark_js_bytecode.py target/release/render-headless --baseline <P9.1-binary> --workload dashboard --runs 5` 验证真实页面的事件处理、160 行 DOM 更新、独立 checksum 和像素一致性；这不是原生输入延迟。
+- P9.2b：扩展词法作用域、对象和调用字节码，VM 活动帧纳入 GC 根集，建立稳定属性模型后才做 shape/内联缓存。
 - P9.3：只有 profiling 证明热解释仍为瓶颈后再评估低成本基线 JIT（避免大型投机优化器），权衡启动、内存和峰值吞吐。
 - 每级保留 AST 参考路径、官方 Test262 无回退、完整 workspace 检查，以及真实可见 DOM/页面加载测量；区分 headless 与桌面、冷启动与常驻热运行。
 

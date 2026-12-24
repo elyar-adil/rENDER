@@ -7,8 +7,8 @@
 //! the same source-positioned resource error without replaying the loop.
 use super::JsRuntime;
 use super::convert::uint32_of_number;
-use super::eval::{Completion, statement_offset};
-use super::types::UserFunction;
+use super::eval::statement_offset;
+use super::types::{CallFrame, UserFunction};
 use crate::parser::{
     BinaryOp, BindingTarget, Expr, FunctionKind, Statement, UnaryOp, VariableKind,
 };
@@ -170,7 +170,6 @@ struct Execution {
 
 enum RunResult {
     Complete(Execution),
-    UnsupportedArguments,
     Exhausted(usize),
 }
 
@@ -213,17 +212,20 @@ impl Program {
         })
     }
 
-    fn run(&self, arguments: &[JsValue], mut remaining: usize, mut offset: usize) -> RunResult {
-        // One allocation holds both dense local slots and the operand stack.
+    fn frame(&self, arguments: &[JsValue]) -> Option<Vec<Scalar>> {
+        // Check and bind all formal values before entering the VM. No object
+        // can reach a scalar frame; an unsupported call stays entirely on AST.
         let mut values = Vec::with_capacity(self.locals + 16);
         for index in 0..self.parameters {
-            let Some(value) = Scalar::from_js(arguments.get(index).unwrap_or(&JsValue::Undefined))
-            else {
-                return RunResult::UnsupportedArguments;
-            };
-            values.push(value);
+            values.push(Scalar::from_js(
+                arguments.get(index).unwrap_or(&JsValue::Undefined),
+            )?);
         }
         values.resize(self.locals, Scalar::Undefined);
+        Some(values)
+    }
+
+    fn run(&self, mut values: Vec<Scalar>, mut remaining: usize, mut offset: usize) -> RunResult {
         let mut pc = 0;
         loop {
             let op = self.code[pc];
@@ -616,11 +618,17 @@ pub(super) struct Stats {
 }
 
 impl JsRuntime {
-    pub(super) fn try_numeric_bytecode(
+    /// Execute an already proved scalar call before building an AST scope.
+    /// Caller has performed the ordinary receiver conversion (including any
+    /// sloppy primitive-this boxing) and entered the normal call-depth/realm
+    /// path. The compiler accepts no expression that can observe a language
+    /// environment, class context, arguments object, or captured scope.
+    pub(super) fn try_numeric_bytecode_call(
         &mut self,
         function: &UserFunction,
+        index: usize,
         arguments: &[JsValue],
-    ) -> Option<Result<Completion, JsError>> {
+    ) -> Option<Result<JsValue, JsError>> {
         if !self.numeric_vm_enabled || !self.pending_loop_labels.is_empty() {
             return None;
         }
@@ -636,14 +644,24 @@ impl JsRuntime {
         if self.numeric_vm_stats_enabled {
             self.numeric_vm_stats.eligible += 1;
         }
-        let result = match program.run(arguments, self.steps_remaining, self.last_statement_offset)
-        {
-            RunResult::Complete(result) => result,
-            RunResult::UnsupportedArguments => {
+        let Some(frame) = program.frame(arguments) else {
+            if self.numeric_vm_stats_enabled {
+                self.numeric_vm_stats.fallback += 1;
+            }
+            return None;
+        };
+        // Preserve the ordinary symbolic frame and exact budget/offset; no GC,
+        // callback, or JS allocation can run while the scalar frame is active.
+        self.call_stack.push(CallFrame::Function(index));
+        let output = match program.run(frame, self.steps_remaining, self.last_statement_offset) {
+            RunResult::Complete(result) => {
                 if self.numeric_vm_stats_enabled {
-                    self.numeric_vm_stats.fallback += 1;
+                    self.numeric_vm_stats.executed += 1;
+                    self.numeric_vm_stats.steps += self.steps_remaining - result.remaining;
                 }
-                return None;
+                self.steps_remaining = result.remaining;
+                self.last_statement_offset = result.offset;
+                Ok(result.value)
             }
             RunResult::Exhausted(offset) => {
                 if self.numeric_vm_stats_enabled {
@@ -652,19 +670,11 @@ impl JsRuntime {
                 }
                 self.steps_remaining = 0;
                 self.last_statement_offset = offset;
-                return Some(
-                    self.consume_step()
-                        .map(|()| Completion::Return(JsValue::Undefined)),
-                );
+                self.consume_step().map(|()| JsValue::Undefined)
             }
         };
-        if self.numeric_vm_stats_enabled {
-            self.numeric_vm_stats.executed += 1;
-            self.numeric_vm_stats.steps += self.steps_remaining - result.remaining;
-        }
-        self.steps_remaining = result.remaining;
-        self.last_statement_offset = result.offset;
-        Some(Ok(Completion::Return(result.value)))
+        self.call_stack.pop();
+        Some(output)
     }
 }
 
@@ -679,6 +689,11 @@ mod tests {
         steps: usize,
         offset: usize,
         stats: Stats,
+        heap_objects: usize,
+        call_scopes: usize,
+        scope_chains: usize,
+        active_calls: usize,
+        stack_frames: usize,
     }
 
     fn run(source: &str, enabled: bool, budget: Option<usize>) -> ResultRecord {
@@ -691,6 +706,10 @@ mod tests {
                 runtime.numeric_vm_enabled = enabled;
                 runtime.numeric_vm_stats_enabled = true;
                 runtime.execute(&mut dom, "0;").expect("prelude");
+                // Isolate the AST call-record allocation signal from prelude
+                // reuse; clearing empty pools changes no JavaScript behavior.
+                runtime.call_environment_pool.clear();
+                runtime.environment_pool.clear();
                 if let Some(budget) = budget {
                     runtime.limits = RuntimeLimits {
                         max_execution_steps: budget,
@@ -705,6 +724,11 @@ mod tests {
                     steps: runtime.steps_consumed(),
                     offset: runtime.last_statement_offset,
                     stats: runtime.numeric_vm_stats,
+                    heap_objects: runtime.realm.object_count(),
+                    call_scopes: runtime.call_environment_pool.len(),
+                    scope_chains: runtime.environment_pool.len(),
+                    active_calls: runtime.calls_active,
+                    stack_frames: runtime.call_stack.len(),
                 }
             })
             .unwrap()
@@ -719,7 +743,68 @@ mod tests {
         assert_eq!(vm.value.unwrap(), expected, "VM fixture: {source}");
         assert_eq!(vm.steps, ast.steps, "step parity: {source}");
         assert_eq!(vm.offset, ast.offset, "statement offset parity: {source}");
+        assert_eq!(vm.active_calls, ast.active_calls, "call depth parity");
+        assert_eq!(vm.stack_frames, ast.stack_frames, "call stack parity");
         vm.stats
+    }
+
+    #[test]
+    fn proved_scalar_call_skips_ast_call_record_and_scope_chain() {
+        let source = "function pure(a){var x=a+1;return x;} pure(3);";
+        let ast = run(source, false, None);
+        let vm = run(source, true, None);
+        assert_eq!(ast.value.unwrap(), "4");
+        assert_eq!(vm.value.unwrap(), "4");
+        assert_eq!(ast.steps, vm.steps);
+        assert_eq!(ast.heap_objects, vm.heap_objects);
+        assert_eq!(vm.stats.executed, 1);
+        assert_eq!((ast.call_scopes, ast.scope_chains), (1, 1));
+        assert_eq!((vm.call_scopes, vm.scope_chains), (0, 0));
+        assert_eq!((vm.active_calls, vm.stack_frames), (0, 0));
+    }
+
+    #[test]
+    fn receiver_conversion_bound_arrow_and_constructor_calls_match_ast() {
+        let source = r"
+            function add(a) { var n = a + 1; return n; }
+            var strict = (function () {
+                'use strict';
+                return function (a) { return a * 2; };
+            })();
+            var arrow = (a) => a - 1;
+            var bound = add.bind(7, 4);
+            var obj = new add(8);
+            [add.call(7, 1), add.apply(false, [2]), strict.call('x', 3),
+                arrow.call(9, 5), bound(), obj instanceof add,
+                add(1, {extra: 'value'})].join('|');
+        ";
+        let ast = run(source, false, None);
+        let vm = run(source, true, None);
+        assert_eq!(ast.value.unwrap(), "2|3|6|4|5|true|2");
+        assert_eq!(vm.value.unwrap(), "2|3|6|4|5|true|2");
+        assert_eq!(ast.steps, vm.steps);
+        assert_eq!(ast.offset, vm.offset);
+        // Sloppy primitive receiver boxing, constructors and extra object
+        // arguments must still follow the normal allocation/rooting path.
+        assert_eq!(ast.heap_objects, vm.heap_objects);
+        assert!(vm.stats.executed >= 7);
+        assert_eq!((vm.active_calls, vm.stack_frames), (0, 0));
+    }
+
+    #[test]
+    fn resource_error_in_nested_scalar_call_unwinds_like_ast() {
+        let source = "function inner(n){var i=0;while(i<n){i++;}return i;} function outer(){return inner(200);} outer();";
+        let ast = run(source, false, Some(57));
+        let vm = run(source, true, Some(57));
+        let ast_error = ast.value.unwrap_err();
+        let vm_error = vm.value.unwrap_err();
+        assert_eq!(ast_error.to_string(), vm_error.to_string());
+        assert_eq!(ast_error.offset(), vm_error.offset());
+        assert_eq!(ast.steps, vm.steps);
+        assert_eq!(ast.offset, vm.offset);
+        assert_eq!((ast.active_calls, ast.stack_frames), (0, 0));
+        assert_eq!((vm.active_calls, vm.stack_frames), (0, 0));
+        assert_eq!(vm.stats.executed, 1);
     }
 
     #[test]
