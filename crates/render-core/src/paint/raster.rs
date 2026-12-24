@@ -5100,7 +5100,11 @@ fn integer_clip_bounds(
     (left, top, right, bottom)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "the generic warp and its fast-path dispatch share one clipped target range"
+)]
 fn warp_surface(
     destination: &mut Surface,
     source: &Surface,
@@ -5169,6 +5173,26 @@ fn warp_surface(
     let top = floor_to_u32(visible.origin.y);
     let right = ceil_to_u32(visible.right().min(u32_to_f32(destination.width)));
     let bottom = ceil_to_u32(visible.bottom().min(u32_to_f32(destination.height)));
+    // Trackpad scrolling normally changes only the vertical translation, and
+    // its physical-pixel offset is often fractional on HiDPI screens. Every
+    // column then samples the same two rows with identical weights. Avoid
+    // running the four-tap affine sampler and bounds checks for every pixel.
+    if source_clip.is_none()
+        && source_offset == PhysicalPoint::default()
+        && inverse.is_translation()
+        && inverse.translate_x.fract() == 0.0
+        && inverse.translate_x.abs() < 4_194_304.0
+        && right < 4_194_304
+    {
+        return warp_vertical_translation(
+            destination,
+            source,
+            (left, top, right, bottom),
+            inverse,
+            opacity,
+            control,
+        );
+    }
     // The reference clip is stored in reference-surface coordinates; the
     // source surface's own pixels are offset from them by `source_offset`.
     let local_source_clip = source_clip.map(|clip| {
@@ -5227,6 +5251,89 @@ fn warp_surface(
 /// samples combine in premultiplied form so transparent edges do not darken
 /// the interpolated color. Integer coordinates shortcut to the exact pixel,
 /// which keeps identity and whole-pixel warps lossless.
+/// The vertical translation case of `warp_surface`. The horizontal range is
+/// intersected once, and the fractional source row and weights once per row.
+/// Fall back to the generic warp for rotated, scaled or reference-clipped
+/// sources. The caller bounds integer translations so advancing the reference
+/// x coordinate and indexing directly describe precisely the same pixels.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the caller bounds integer translation; all slice ranges are clipped to both surfaces"
+)]
+fn warp_vertical_translation(
+    destination: &mut Surface,
+    source: &Surface,
+    visible: (u32, u32, u32, u32),
+    inverse: Transform2D,
+    opacity: f32,
+    control: Option<&dyn RasterControl>,
+) -> bool {
+    let (left, top, right, bottom) = visible;
+    let offset_x = inverse.translate_x as i64;
+    let left = i64::from(left).max(-offset_x);
+    let right = i64::from(right).min(i64::from(source.width()) - offset_x);
+    if left >= right {
+        return true;
+    }
+    let source_width = source.width() as usize;
+    let destination_width = destination.width() as usize;
+    let source_column = (left + offset_x) as usize;
+    let destination_column = left as usize;
+    let count = (right - left) as usize;
+    for y in top..bottom {
+        if control.is_some_and(RasterControl::is_cancelled) {
+            return false;
+        }
+        let reference_y = u32_to_f32(y) + inverse.translate_y;
+        if !reference_y.is_finite()
+            || reference_y < 0.0
+            || reference_y >= u32_to_f32(source.height())
+        {
+            continue;
+        }
+        let source_y = floor_to_u32(reference_y);
+        let fraction_y = reference_y - u32_to_f32(source_y);
+        let start = source_y as usize * source_width + source_column;
+        let source_row = &source.pixels()[start..start + count];
+        let next_row = if source_y + 1 < source.height() {
+            Some(&source.pixels()[start + source_width..start + source_width + count])
+        } else {
+            None
+        };
+        let start = y as usize * destination_width + destination_column;
+        let destination_row = &mut destination.pixels_mut()[start..start + count];
+        for (column, (destination, &above)) in
+            destination_row.iter_mut().zip(source_row).enumerate()
+        {
+            let below = next_row.map_or(Color::TRANSPARENT, |row| row[column]);
+            // Equal neighbouring pixels (notably page backgrounds) need no
+            // interpolation. Otherwise retain the reference's premultiplied
+            // alpha and arithmetic order, with the two zero-weight x taps
+            // omitted.
+            let color = if fraction_y == 0.0 || above == below {
+                above
+            } else {
+                let above = premultiplied(above);
+                let below = premultiplied(below);
+                let top_weight = 1.0 - fraction_y;
+                unpremultiplied(PremultipliedColor {
+                    red: above.red * top_weight + below.red * fraction_y,
+                    green: above.green * top_weight + below.green * fraction_y,
+                    blue: above.blue * top_weight + below.blue * fraction_y,
+                    alpha: above.alpha * top_weight + below.alpha * fraction_y,
+                })
+            };
+            match color.alpha {
+                0 => {}
+                u8::MAX if opacity >= 1.0 => *destination = color,
+                _ => *destination = blend(*destination, color, opacity),
+            }
+        }
+    }
+    true
+}
+
 #[allow(clippy::float_cmp)] // integer coordinates are an exact bit-pattern test
 fn sample_bilinear(
     surface: &Surface,
@@ -7265,6 +7372,88 @@ mod tests {
         assert_eq!(
             sample_image_bilinear(&image, 0.75, 0.75, crop),
             Some(Color::BLACK)
+        );
+    }
+
+    #[test]
+    fn fractional_vertical_blit_matches_general_warp() {
+        let mut source = Surface::new(7, 9, Color::TRANSPARENT);
+        for (index, pixel) in source.pixels_mut().iter_mut().enumerate() {
+            let index = u8::try_from(index).unwrap();
+            *pixel = Color::rgba(
+                index.wrapping_mul(37),
+                index.wrapping_mul(59),
+                index.wrapping_mul(71),
+                match index % 4 {
+                    0 => 0,
+                    1 => 255,
+                    _ => index.wrapping_mul(19),
+                },
+            );
+        }
+        // Equal neighbors take the no-interpolation path, including the
+        // translucent and opaque regions typical of flat page backgrounds.
+        for index in 0..7 {
+            source.pixels_mut()[7 + index] = source.pixels()[index];
+        }
+        for x_offset in [-3.0, 0.0, 2.0] {
+            for y_offset in [-6.75, -1.5, -0.0625, 0.25, 3.875] {
+                for opacity in [0.25, 1.0] {
+                    for clip in [None, Some(PhysicalRect::new(0.25, 1.75, 6.5, 7.0))] {
+                        let transform = Transform2D {
+                            translate_x: x_offset,
+                            translate_y: y_offset,
+                            ..Transform2D::default()
+                        };
+                        let mut actual = Surface::new(9, 11, Color::rgb(24, 102, 211));
+                        let mut reference = actual.clone();
+                        assert!(super::composite_surface(
+                            &mut actual,
+                            &source,
+                            transform,
+                            opacity,
+                            clip,
+                            None
+                        ));
+                        // The explicit source clip disables the optimized
+                        // vertical path, while retaining the same pixels.
+                        assert!(super::warp_surface(
+                            &mut reference,
+                            &source,
+                            (0, 0, 7, 9),
+                            transform,
+                            opacity,
+                            clip,
+                            Some(PhysicalRect::new(0.0, 0.0, 7.0, 9.0)),
+                            PhysicalPoint::default(),
+                            None,
+                        ));
+                        assert_eq!(
+                            actual.pixels(),
+                            reference.pixels(),
+                            "{transform:?}, {clip:?}, opacity={opacity}"
+                        );
+                    }
+                }
+            }
+        }
+        let mut destination = Surface::new(7, 9, Color::WHITE);
+        assert!(!super::composite_surface(
+            &mut destination,
+            &source,
+            Transform2D {
+                translate_y: 0.5,
+                ..Transform2D::default()
+            },
+            1.0,
+            None,
+            Some(&Cancelled),
+        ));
+        assert!(
+            destination
+                .pixels()
+                .iter()
+                .all(|pixel| *pixel == Color::WHITE)
         );
     }
 
