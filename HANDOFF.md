@@ -1,3 +1,9 @@
+# 交接文档 (2026-12-24) — Desktop #1 跨平台打包修复
+
+- Desktop builds #1（51520465483）：Linux x64 已通过打包、真实 native screenshot 与 headless 验收，artifact 17741546328 可下载。Windows 2025 x64 release 编译通过但打 zip 时 vcpkg 文件 mtime 早于 1980，Python `ZipFile.write` 抛错；macOS ARM64 release 编译通过但 Apple lipo 的架构检查命令参数顺序不符，输入路径被当成架构名。Intel job 尚未结束。
+- Windows portable ZIP 使用 `strict_timestamps=False` 把不可表示的历史时间戳夹到 ZIP 范围内，文件内容和校验不变；Apple lipo 使用 `lipo <input_file> -verify_arch <arch>`。均保留完整架构、解包、签名及桌面/无头验收要求。
+- 本地打包脚本自测 6/6，包括 epoch mtime 的 DLL ZIP 内容逐字节一致、1980 时间戳，以及 arm64/x86_64 实际 lipo 参数顺序。真实 Windows/macOS 修复后的打包及 native screenshot 待新一轮托管 CI 验收。不创建 Release。
+
 # 交接文档 (2026-12-24) — 原生桌面打包 Action
 
 - 新增 `.github/workflows/desktop.yml`：Linux x64、Windows x64、macOS arm64/Intel 原生 Rust release 二进制，在打包文件修改推送 master、版本 tag 或手动执行时构建。只上传 Actions artifacts，contents:read，不自动创建或发布 Release，不使用用户签名凭据。

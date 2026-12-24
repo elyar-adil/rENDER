@@ -65,7 +65,7 @@ def check_arch(path, target):
             require(pe[:4] == b"PE\0\0" and pe[4:] == b"\x64\x86", f"not x64 PE: {path}")
         else:
             arch = "arm64" if target.endswith("arm64") else "x86_64"
-            run("lipo", "-verify_arch", arch, path)
+            run("lipo", path, "-verify_arch", arch)
 
 
 def collect_notices(destination, metadata):
@@ -349,6 +349,19 @@ def smoke(binaries, work, native, target):
     return report
 
 
+def write_portable_zip(directory, archive):
+    """Accept vendored files whose reproducible-build mtime predates DOS ZIP."""
+    # vcpkg and Cargo cache artifacts can intentionally have an epoch mtime.
+    # Clamp out-of-range ZIP timestamps rather than dropping the DLL/notices or
+    # changing their contents; archive integrity and native smoke still apply.
+    with zipfile.ZipFile(
+        archive, "w", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False
+    ) as bundle:
+        for file in sorted(directory.rglob("*")):
+            if file.is_file():
+                bundle.write(file, file.relative_to(directory.parent))
+
+
 def package(args):
     require((platform.system(), machine()) == TARGETS[args.target],
             f"{args.target} must be built on its native OS/architecture (got {platform.system()} {machine()})")
@@ -388,10 +401,7 @@ def package(args):
                 result_files.append(deb)
             else:
                 archive = args.out / (prefix + ".zip")
-                with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
-                    for file in sorted(directory.rglob("*")):
-                        if file.is_file():
-                            bundle.write(file, file.relative_to(staging))
+                write_portable_zip(directory, archive)
                 with zipfile.ZipFile(archive) as bundle:
                     require(bundle.testzip() is None, "corrupt zip")
                     bundle.extractall(extracted)

@@ -1,12 +1,15 @@
 """Reduced, platform-independent tests for desktop artifact verification."""
 
+import os
 import struct
 import tempfile
 import unittest
 import zlib
+import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
-from package_desktop import check_arch, png_patch
+from package_desktop import check_arch, png_patch, write_portable_zip
 
 
 def chunk(kind, data):
@@ -54,6 +57,33 @@ class PackagingChecks(unittest.TestCase):
             binary.write_bytes(header)
             with self.assertRaises(RuntimeError):
                 check_arch(binary, "linux-x64")
+
+    def test_archive_preserves_epoch_timestamped_vendored_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            directory = root / "rENDER"
+            directory.mkdir()
+            dll = directory / "dav1d.dll"
+            dll.write_bytes(b"vendor dll bytes")
+            # Windows vcpkg artifacts may carry this reproducible timestamp.
+            os.utime(dll, (0, 0))
+            archive = root / "rENDER.zip"
+            write_portable_zip(directory, archive)
+            with zipfile.ZipFile(archive) as bundle:
+                self.assertIsNone(bundle.testzip())
+                self.assertEqual(bundle.read("rENDER/dav1d.dll"), b"vendor dll bytes")
+                self.assertEqual(bundle.getinfo("rENDER/dav1d.dll").date_time[:3], (1980, 1, 1))
+
+    @patch("package_desktop.run")
+    def test_apple_lipo_requires_input_before_verify_arch(self, run):
+        with tempfile.TemporaryDirectory() as folder:
+            binary = Path(folder) / "rENDER"
+            binary.write_bytes(b"native binary")
+            check_arch(binary, "darwin-arm64")
+            run.assert_called_once_with("lipo", binary, "-verify_arch", "arm64")
+            run.reset_mock()
+            check_arch(binary, "darwin-x64")
+            run.assert_called_once_with("lipo", binary, "-verify_arch", "x86_64")
 
     def test_rejects_wrong_windows_architecture(self):
         with tempfile.TemporaryDirectory() as folder:
