@@ -46,8 +46,16 @@ jobs:
           curl -fLsS --max-time 60 https://raw.githubusercontent.com/microsoft/playwright/v1.66.0/utils/docker/seccomp_profile.json \
             -o "$RUNNER_TEMP/css-replay-ci/seccomp.json"
           echo "cc3e61cabda6bbc1e53e54d27ba4d55a9d3be829b6dd1a596f4a7b31b1cc7849  $RUNNER_TEMP/css-replay-ci/seccomp.json" | sha256sum -c -
+          # This exact digest was resolved by BuildKit in the first CI run.
+          # Explicitly pull it into the daemon, verify its provenance before
+          # building, then use the immutable digest (not a mutable tag).
+          reference='mcr.microsoft.com/playwright/python@sha256:3bf4f79ee1a783259b966e0b6f5ec2275c50090afdcb08b12bb4cc03d53396d0'
+          docker pull --platform linux/amd64 "$reference"
+          test "$(docker image inspect "$reference" --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+          docker image inspect "$reference" --format '{{json .RepoDigests}}' > css-replay-evidence/reference-image.json
+          python3 -c 'import json,sys; assert sys.argv[1] in json.load(open(sys.argv[2])), "official reference digest mismatch"' "$reference" css-replay-evidence/reference-image.json
           cat > "$RUNNER_TEMP/css-replay-image/Dockerfile" <<'DOCKER'
-          FROM mcr.microsoft.com/playwright/python:v1.66.0-noble
+          FROM mcr.microsoft.com/playwright/python@sha256:3bf4f79ee1a783259b966e0b6f5ec2275c50090afdcb08b12bb4cc03d53396d0
           RUN apt-get update && apt-get install -y --no-install-recommends \
             libdav1d7 fontconfig fonts-dejavu-core fonts-liberation fonts-noto-cjk \
             && rm -rf /var/lib/apt/lists/*
@@ -57,7 +65,6 @@ jobs:
           DOCKER
           docker build --pull -t render-css-replay:ci "$RUNNER_TEMP/css-replay-image"
           docker image inspect render-css-replay:ci --format '{{json .Id}}' > css-replay-evidence/container-image-id.txt
-          docker image inspect mcr.microsoft.com/playwright/python:v1.66.0-noble --format '{{json .RepoDigests}}' > css-replay-evidence/reference-image.json
       - name: Require controlled two-engine fixture inside network-none sandbox
         shell: bash
         run: |
