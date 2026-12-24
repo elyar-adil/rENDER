@@ -105,3 +105,7 @@ html[lang="zh-CN"] h2{letter-spacing:-.045em}
 html[lang="zh-CN"] .lead{line-height:1.8}
 html[lang="zh-CN"] .trace,html[lang="zh-CN"] .index,html[lang="zh-CN"] .eyebrow,html[lang="zh-CN"] .step,html[lang="zh-CN"] .tag{font-family:var(--sans);letter-spacing:1px}
 @media(max-width:760px){nav{flex-wrap:wrap;gap:11px}nav .language{padding:5px 2px}html[lang="zh-CN"] h1{font-size:clamp(43px,8.6vw,66px)}}
+.asset-unavailable{display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px dashed #d5deed;border-radius:7px;background:#f7f9fc;color:#63728a;padding:10px 12px;font-size:13px;font-weight:650;line-height:1.4;min-height:42px}
+.asset-unavailable .asset-format{font-family:var(--sans);font-size:11px;color:#71809a;white-space:normal;text-align:right}
+.availability-note{margin:14px 0 0;color:#53647e;font-size:13px}
+.availability-note a{color:#315bd9;font-weight:700;text-decoration:underline;text-underline-offset:3px}

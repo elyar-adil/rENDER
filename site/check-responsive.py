@@ -41,7 +41,11 @@ async function test(locale, width) {
   check([...doc.images].every(img => img.complete && img.naturalWidth > 0), label + ': image missing');
   const tag = doc.querySelector('.release-bar strong').textContent.trim();
   const assets = [...doc.querySelectorAll('a[href*="/releases/download/"]')];
-  check(assets.length === 6 && assets.every(a => a.href.startsWith('https://github.com/elyar-adil/rENDER/releases/download/' + tag + '/')), label + ': invalid preview links');
+  const unavailable = [...doc.querySelectorAll('.asset-unavailable')];
+  check(assets.length >= 2 && assets.length <= 6 && assets.every(a => a.href.startsWith('https://github.com/elyar-adil/rENDER/releases/download/' + tag + '/')), label + ': invalid preview links');
+  check(assets.some(a => a.href.endsWith('/SHA256SUMS.txt')), label + ': missing checksum link');
+  check(assets.length + unavailable.length === 6 && unavailable.every(a => a.getAttribute('aria-disabled') === 'true' && !a.querySelector('a')), label + ': unavailable assets must not link');
+  check((unavailable.length === 0) === !doc.querySelector('.availability-note'), label + ': partial availability note mismatch');
   doc.querySelector('.buttons .primary').click();
   check(win.location.hash === '#download', label + ': download CTA failed');
   const switched = new Promise((resolve, reject) => { frame.onload = resolve; frame.onerror = reject; });

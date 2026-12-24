@@ -60,13 +60,30 @@ class BuildTests(unittest.TestCase):
     def test_no_downgrade(self):
         self.assertEqual(select_release([fixture("v0.0.9-preview.9")])["tag"], FALLBACK_TAG)
 
-    def test_ignore_missing_each_of_six_assets(self):
+    def test_latest_partial_platforms(self):
         whole = fixture("v0.1.0-preview.9")
-        for i in range(6):
+        for i in range(5):
             with self.subTest(asset=i):
-                wrong = deepcopy(whole)
-                wrong["assets"].pop(i)
-                self.assertEqual(select_release([wrong, fixture("v0.1.0-preview.2")])["tag"], "v0.1.0-preview.2")
+                partial = deepcopy(whole)
+                absent = partial["assets"].pop(i)["name"]
+                picked = select_release([partial, fixture("v0.1.0-preview.2")])
+                self.assertEqual(picked["tag"], "v0.1.0-preview.9")
+                self.assertEqual(len(picked["assets"]), 5)
+                self.assertNotIn(absent, picked["assets"])
+
+    def test_checksum_required_and_at_least_one_package(self):
+        whole = fixture("v0.1.0-preview.9")
+        for entries in (whole["assets"][:-1], whole["assets"][-1:], []):
+            wrong = dict(whole, assets=entries)
+            self.assertEqual(select_release([wrong])["tag"], FALLBACK_TAG)
+
+    def test_complete_preferred_for_same_tag_regardless_of_order(self):
+        full = fixture("v0.1.0-preview.9")
+        partial = deepcopy(full)
+        partial["assets"].pop(0)
+        for entries in ([partial, full], [full, partial]):
+            picked = select_release(entries)
+            self.assertEqual(len(picked["assets"]), 6)
 
     def test_ignore_non_public_or_not_preview(self):
         for field, value in (
@@ -80,16 +97,47 @@ class BuildTests(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 self.assertEqual(select_release([wrong])["tag"], FALLBACK_TAG)
 
-    def test_reject_bad_asset_metadata(self):
-        for field, value in (
-            ("state", "new"), ("size", 0), ("size", True), ("size", "100"),
-            ("browser_download_url", "https://evil.invalid/file"),
-            ("name", "wrong.zip"),
-        ):
+    def test_unuploaded_or_empty_asset_is_not_linked(self):
+        for field, value in (("state", "new"), ("size", 0), ("size", True), ("size", "100")):
+            partial = fixture("v0.1.0-preview.9")
+            bad = partial["assets"][0]["name"]
+            partial["assets"][0][field] = value
+            with self.subTest(field=field, value=value):
+                picked = select_release([partial])
+                self.assertEqual(picked["tag"], "v0.1.0-preview.9")
+                self.assertNotIn(bad, picked["assets"])
+
+    def test_reject_spoofed_asset_metadata(self):
+        for field, value in (("browser_download_url", "https://evil.invalid/file"), ("name", "wrong.zip")):
             wrong = fixture("v0.1.0-preview.9")
             wrong["assets"][0][field] = value
             with self.subTest(field=field, value=value):
                 self.assertEqual(select_release([wrong])["tag"], FALLBACK_TAG)
+
+    def test_partial_build_then_add_same_tag_arm(self):
+        full = fixture("v0.1.0-preview.2")
+        partial = deepcopy(full)
+        absent = partial["assets"].pop(0)["browser_download_url"]
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "_site"
+            for entries, missing in (([partial], True), ([full], False)):
+                selected = build(output, entries)
+                self.assertEqual(selected["tag"], "v0.1.0-preview.2")
+                for relative, unavailable in (("index.html", "Not in this preview"), ("zh/index.html", "该版本暂未提供")):
+                    text = (output / relative).read_text(encoding="utf-8")
+                    parser = Page()
+                    parser.feed(text)
+                    self.assertEqual({link for link in parser.links if "/releases/download/" in link},
+                                     set(selected["assets"].values()))
+                    self.assertEqual(absent not in parser.links, missing)
+                    self.assertEqual(unavailable in text, missing)
+                    self.assertEqual('class="asset-unavailable"' in text, missing)
+                    self.assertEqual('class="availability-note"' in text, missing)
+                    self.assertNotIn("/releases/download/" + FALLBACK_TAG + "/", text)
+                    if missing:
+                        self.assertIn(expected_release(FALLBACK_TAG)["notes"], parser.links)
+                    else:
+                        self.assertNotIn(expected_release(FALLBACK_TAG)["notes"], parser.links)
 
     def test_build_both_languages_and_project_relative_assets(self):
         for tag in (FALLBACK_TAG, "v0.1.0-preview.2", "v0.2.3-preview.4"):

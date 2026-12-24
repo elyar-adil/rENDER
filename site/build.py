@@ -52,9 +52,9 @@ def published(release):
 
 
 def select_release(releases):
-    """Accept only published preview tags containing all six exact uploaded assets."""
+    """Select the newest real preview with uploaded checksum and at least one package."""
     selected = expected_release(FALLBACK_TAG)
-    best = version_key(FALLBACK_TAG)
+    best = (version_key(FALLBACK_TAG), len(selected["assets"]))
     if not isinstance(releases, list):
         return selected
     for release in releases:
@@ -62,7 +62,7 @@ def select_release(releases):
             continue
         tag = release.get("tag_name")
         key = version_key(tag)
-        if key is None or key < best:
+        if key is None or key < best[0]:
             continue
         candidate = expected_release(tag)
         if release.get("html_url") != candidate["notes"]:
@@ -71,40 +71,93 @@ def select_release(releases):
         if not isinstance(entries, list):
             continue
         actual = {}
+        suspicious = False
         for asset in entries:
             if not isinstance(asset, dict):
                 continue
             name = asset.get("name")
             url = asset.get("browser_download_url")
             size = asset.get("size")
-            if (isinstance(name, str) and candidate["assets"].get(name) == url
-                    and isinstance(url, str) and asset.get("state") == "uploaded"
-                    and type(size) is int and size > 0):
+            if not isinstance(name, str):
+                continue
+            wanted = candidate["assets"].get(name)
+            if wanted is None:
+                # Ignore unrelated extra assets, but not a known URL under a
+                # different filename (which would be ambiguous metadata).
+                if url in candidate["assets"].values():
+                    suspicious = True
+                continue
+            if url != wanted:
+                suspicious = True
+                continue
+            if asset.get("state") == "uploaded" and type(size) is int and size > 0:
                 actual[name] = url
-        if actual != candidate["assets"]:
+        # Never show an empty release or packages lacking the checksum asset.
+        if suspicious or "SHA256SUMS.txt" not in actual or len(actual) < 2:
             continue
-        selected, best = candidate, key
+        # A newer partial preview is intentional, not an excuse to silently
+        # download an older archive. Prefer complete metadata for equal tags.
+        ranking = (key, len(actual))
+        if ranking < best:
+            continue
+        selected = {**candidate, "assets": actual}
+        best = ranking
     return selected
 
 
 def render(source, selected):
-    # Both source pages are themselves valid fallback pages without JS/network.
-    # Replace the verified fallback links by suffix, then the two visible tags.
+    # The source pages remain direct, functional fallback pages without JS.
     fallback = expected_release(FALLBACK_TAG)
+    expected = expected_release(selected["tag"])
     originals = [fallback["notes"], *fallback["assets"].values()]
-    replacements = [selected["notes"], *selected["assets"].values()]
+    replacements = [selected["notes"], *expected["assets"].values()]
+    available = set(selected["assets"].values()) | {selected["notes"]}
     for old in originals:
         if source.count(old) != 1:
             raise ValueError(f"Expected exactly one fallback link in the source page: {old}")
-    # Separate the links from badge text before replacing the latter: otherwise
-    # an updated tag with the same package version could corrupt asset names.
-    for i, old in enumerate(originals):
-        source = source.replace(old, f"@@RELEASE_URL_{i}@@")
+    chinese = '<html lang="zh-CN">' in source
+    missing_arm = next(url for name, url in expected["assets"].items()
+                       if name.endswith("-darwin-arm64.zip")) not in available
+    incomplete = len(available) != len(replacements)
+    # Replace unavailable buttons, never leave a fabricated or old direct link.
+    for i, (old, new) in enumerate(zip(originals, replacements, strict=True)):
+        if new in available:
+            source = source.replace(old, f"@@RELEASE_URL_{i}@@")
+            continue
+        pattern = (r'<a href="' + re.escape(old) +
+                   r'">(<span>[^<]+</span>)<span class="asset-format">[^<]+</span></a>')
+        label = "该版本暂未提供" if chinese else "Not in this preview"
+        updated, count = re.subn(pattern, lambda match:
+            '<span class="asset-unavailable" aria-disabled="true">' + match[1] +
+            f'<span class="asset-format">{label}</span></span>', source)
+        if count != 1:
+            raise ValueError(f"Missing expected platform link element: {old}")
+        source = updated
     if source.count(FALLBACK_TAG) != 2:
         raise ValueError("Expected the fallback tag exactly twice: hero and release badge")
     source = source.replace(FALLBACK_TAG, selected["tag"])
     for i, new in enumerate(replacements):
         source = source.replace(f"@@RELEASE_URL_{i}@@", new)
+    if incomplete:
+        old_badge = '<span class="release-tag">公开预览版</span>' if chinese else '<span class="release-tag">Public preview</span>'
+        new_badge = ('<span class="release-tag">公开预览版 · 部分平台待提供</span>' if chinese else
+                     '<span class="release-tag">Public preview · Partial availability</span>')
+        if source.count(old_badge) != 1:
+            raise ValueError("Missing public preview badge")
+        source = source.replace(old_badge, new_badge)
+        all_releases = f'<a href="{REPO}/releases">{"所有版本" if chinese else "All Releases"}</a>'
+        if chinese:
+            message = '本版本未发布的安装包已明确标注。可前往' + all_releases + '查看旧版。'
+            if missing_arm:
+                message += f' Apple 芯片用户也可选择 <a href="{fallback["notes"]}">{FALLBACK_TAG}（旧版图标）</a>。'
+        else:
+            message = 'Unavailable packages are marked above. See ' + all_releases + ' for older versions.'
+            if missing_arm:
+                message += f' Apple Silicon users can alternatively choose <a href="{fallback["notes"]}">{FALLBACK_TAG} (previous icon)</a>.'
+        marker = '      <div class="download-actions">'
+        if source.count(marker) != 1:
+            raise ValueError("Missing download actions")
+        source = source.replace(marker, f'      <p class="availability-note">{message}</p>\n' + marker)
     return source
 
 
