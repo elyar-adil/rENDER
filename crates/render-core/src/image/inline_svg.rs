@@ -697,7 +697,7 @@ mod tests {
     fn an_unsupported_inline_svg_filter_is_reported_not_silently_faked() {
         let dom = parse(
             "<!doctype html><body><svg width=8 height=8 viewBox='0 0 8 8'>\
-             <defs><filter id='f'><feTile/></filter></defs>\
+             <defs><filter id='f'><feImage/></filter></defs>\
              <rect width='8' height='8' fill='#00ff00' filter='url(#f)'/></svg>",
         );
         let discovery = discover_inline_svgs(&dom, ImageLimits::default());

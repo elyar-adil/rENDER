@@ -410,3 +410,23 @@ fn absolutely_positioned_img_fills_its_padding_top_placeholder() {
         Some(Color::rgb(255, 0, 0))
     );
 }
+
+#[test]
+fn inline_svg_fe_tile_repeats_inside_the_document_raster() {
+    let document = Document::parse(
+        r#"<!doctype html><style>html,body{display:block;margin:0;background:white}svg{display:block}</style>
+        <svg width="12" height="8">
+          <defs><filter id="repeat" filterUnits="userSpaceOnUse" x="0" y="0" width="12" height="8">
+            <feOffset dx="0" x="1" y="1" width="4" height="4"/>
+            <feTile/>
+          </filter></defs>
+          <rect x="2" y="2" width="2" height="2" fill="red" filter="url(#repeat)"/>
+        </svg>"#,
+    );
+    let render = document.render_reference(DocumentRenderOptions::default());
+    let surface = &render.raster.surface;
+    assert_eq!(surface.pixel(2, 2), Some(Color::rgb(255, 0, 0)));
+    assert_eq!(surface.pixel(6, 6), Some(Color::rgb(255, 0, 0)));
+    assert_eq!(surface.pixel(10, 6), Some(Color::rgb(255, 0, 0)));
+    assert_eq!(surface.pixel(5, 6), Some(Color::rgb(255, 255, 255)));
+}

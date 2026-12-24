@@ -715,3 +715,45 @@ fn headless_bin_and_session_have_no_native_window_dependency() {
         }
     }
 }
+
+#[test]
+fn headless_paints_inline_svg_filter_tiles_in_the_delivered_png() {
+    const TILE_PAGE: &str = r#"<!doctype html>
+        <style>html,body{display:block;margin:0;background:white}svg{display:block}</style>
+        <svg width="12" height="8">
+          <defs><filter id="repeat" filterUnits="userSpaceOnUse" x="0" y="0" width="12" height="8">
+            <feOffset dx="0" x="1" y="1" width="4" height="4"/>
+            <feTile/>
+          </filter></defs>
+          <rect x="2" y="2" width="2" height="2" fill="red" filter="url(#repeat)"/>
+        </svg>"#;
+    let run = run_fixture(
+        "svg-filter-tile",
+        HashMap::from([(
+            "/",
+            Response::ok("text/html; charset=utf-8", TILE_PAGE.as_bytes()),
+        )]),
+        "/",
+        5_000,
+    );
+    assert!(
+        run.stdout.contains("\"ready_state\":\"complete\""),
+        "{}",
+        run.stdout
+    );
+    assert!(run.stdout.contains("\"timed_out\":false"), "{}", run.stdout);
+    let image = image_codec::load_from_memory_with_format(&run.png, image_codec::ImageFormat::Png)
+        .expect("output decodes as PNG")
+        .to_rgba8();
+    for y in 0..16 {
+        for x in 0..24 {
+            let expected = if x < 12 && y < 8 && x % 4 >= 2 && y % 4 >= 2 {
+                [255, 0, 0, 255]
+            } else {
+                [255, 255, 255, 255]
+            };
+            assert_eq!(image.get_pixel(x, y).0, expected, "at {x},{y}");
+        }
+    }
+    run.finish();
+}

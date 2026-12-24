@@ -1,3 +1,28 @@
+# 交接文档 (2026-12-24) — SVG `feTile` 及滤镜子区域
+
+## 本轮推进
+
+- **Filter Effects 1 §9.4 / §9.20**：实现 `feTile`，以被引用 primitive 的子区域而非非透明像素边界为重复单元。保留透明 texel、按输入原点确定相位、支持命名结果与隐式前一结果、objectBoundingBox / userSpaceOnUse 及仿射变换。tile 输出默认铺满 filter region，显式输出子区域和 filter region 分别裁剪；空区域输出透明。上游 primitive 的默认子区域按 input region 传播，双输入/merge 取并集，标准输入或无输入默认 filter region。
+- 修复 nonzero winding 计数未检查横向射线的 y 范围，曾导致矩形裁剪的上下方像素漏出。新增独立几何回归测试。
+- 现有 viewport-sized 滤镜栅格使用最近邻采样；viewport 外的源 texel 仍透明。尚未实现 `feImage`、lighting primitives、`kernelUnitLength` / linearRGB；不声称完整 SVG/WPT 兼容。
+- 新增 6 个 tile 像素测试、1 个 winding 测试、1 个 HTML → document raster 集成测试及 1 个真实 `render-headless` 子进程 PNG 回归。同步 capability matrix / visual fidelity gap。
+
+## 验证
+
+```text
+cargo test --locked --workspace                      3,546 passed, 0 failed, 4 ignored
+cargo test --locked --workspace --test headless_runner headless_paints_inline_svg_filter_tiles
+                                                      1 additional passed
+SVG unit tests                                        101 passed (94 → 101)
+cargo fmt --all --check                               clean
+cargo clippy --locked --workspace --all-targets -- -D warnings  clean (Rust 1.100.1)
+python3 tools/check_site_neutrality_test.py            60 passed
+python3 tools/check_site_neutrality.py                 0 blocking, 32 advisory
+render-headless local HTML screenshot                 complete; 384/384 exact pixels
+```
+
+未重跑 release test262 全量 gate 和外部完整 WPT checkout；实际验证为 Linux/headless，不声称 Windows/macOS 原生窗口验收。
+
 # 交接文档 (2026-12-24) — SVG `feConvolveMatrix`
 
 ## 本轮推进

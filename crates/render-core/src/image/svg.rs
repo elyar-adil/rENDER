@@ -26,7 +26,7 @@
 //! - `filter` references with `feGaussianBlur`, `feColorMatrix`, `feOffset`,
 //!   `feBlend`, `feComposite`, `feFlood`, `feMerge`, `feDropShadow`,
 //!   `feMorphology`, `feTurbulence`, `feDisplacementMap` and
-//!   `feComponentTransfer` (`feFuncR/G/B/A`) and `feConvolveMatrix`, composited through
+//!   `feComponentTransfer` (`feFuncR/G/B/A`), `feConvolveMatrix` and `feTile`, composited through
 //!   offscreen buffers, with
 //!   `filterUnits`, `primitiveUnits`, filter-region percentages/primitive
 //!   subregions, CSS blend modes, and Porter-Duff plus arithmetic
@@ -377,9 +377,11 @@ fn point_in_contours(
                 }
             }
             let orientation = (x2 - x1) * (y - y1) - (x - x1) * (y2 - y1);
-            if y2 > y1 && orientation > 0.0 {
+            // Count crossings of the ray at this y, not every edge with
+            // the matching orientation (which leaked above/below rectangles).
+            if y1 <= y && y2 > y && orientation > 0.0 {
                 winding += 1;
-            } else if y2 < y1 && orientation < 0.0 {
+            } else if y2 <= y && y1 > y && orientation < 0.0 {
                 winding -= 1;
             }
         }
@@ -2150,7 +2152,7 @@ struct FilterRegion {
 /// Supported primitives are `feGaussianBlur`, `feColorMatrix`, `feOffset`,
 /// `feBlend`, `feComposite`, `feFlood`, `feMerge`, `feDropShadow`,
 /// `feMorphology`, `feTurbulence`, `feDisplacementMap` and
-/// `feComponentTransfer` and `feConvolveMatrix`; a chain is processed
+/// `feComponentTransfer`, `feConvolveMatrix` and `feTile`; a chain is processed
 /// in document order, with `result`
 /// names and `in`/`in2` references. `filterUnits`, `primitiveUnits` and
 /// percentage lengths are resolved against the object bounding box or the
@@ -2247,12 +2249,15 @@ fn paint_filtered_element(
     ) else {
         return true;
     };
-    let source = content.pixels;
+    let mut source = content.pixels;
+    clip_to_polygon(&mut source, &region.polygon, raster.width, raster.height);
     let source_alpha: Vec<Color> = source
         .iter()
         .map(|pixel| Color::rgba(0, 0, 0, pixel.alpha))
         .collect();
     let mut results: BTreeMap<String, Vec<Color>> = BTreeMap::new();
+    let mut result_bounds = BTreeMap::new();
+    let mut previous_bounds = region.local;
     let mut pixels = source.clone();
     let object_primitives = filter_units(filter, "primitiveUnits", false, diagnostics);
     let scale_x = element_transform.a.hypot(element_transform.b).max(0.0001);
@@ -2277,6 +2282,66 @@ fn paint_filtered_element(
             &source_alpha,
             &results,
             &pixels,
+            diagnostics,
+        );
+        let in_bounds = filter_input_bounds(
+            primitive,
+            "in",
+            region.local,
+            &result_bounds,
+            previous_bounds,
+        );
+        // Filter Effects 1 §9.4: no-input primitives, standard inputs and
+        // feTile default to the entire filter region. Other defaults inherit
+        // the union of referenced primitive regions, not their opaque pixels.
+        let is_standard = |node: &XmlNode, name: &str| {
+            matches!(
+                attribute(node, name).map(str::trim),
+                Some("SourceGraphic" | "SourceAlpha")
+            )
+        };
+        let default_bounds = match primitive.name.as_str() {
+            "feFlood" | "feImage" | "feTurbulence" | "feTile" => region.local,
+            "feBlend" | "feComposite" | "feDisplacementMap"
+                if is_standard(primitive, "in") || is_standard(primitive, "in2") =>
+            {
+                region.local
+            }
+            "feBlend" | "feComposite" | "feDisplacementMap" => union_bounds(
+                in_bounds,
+                filter_input_bounds(
+                    primitive,
+                    "in2",
+                    region.local,
+                    &result_bounds,
+                    previous_bounds,
+                ),
+            ),
+            "feMerge"
+                if primitive
+                    .children
+                    .iter()
+                    .any(|node| node.name == "feMergeNode" && is_standard(node, "in")) =>
+            {
+                region.local
+            }
+            "feMerge" => primitive
+                .children
+                .iter()
+                .filter(|child| child.name == "feMergeNode")
+                .map(|child| {
+                    filter_input_bounds(child, "in", region.local, &result_bounds, previous_bounds)
+                })
+                .reduce(union_bounds)
+                .unwrap_or(region.local),
+            _ => in_bounds,
+        };
+        let subregion = primitive_region(
+            primitive,
+            default_bounds,
+            bounds,
+            raster.viewport,
+            object_primitives,
             diagnostics,
         );
         let mut output = match primitive.name.as_str() {
@@ -2561,7 +2626,11 @@ fn paint_filtered_element(
                     raster.width,
                     raster.height,
                     element_transform.inverse().unwrap_or(Affine::IDENTITY),
-                    region.local,
+                    if valid_bounds(subregion) {
+                        subregion
+                    } else {
+                        region.local
+                    },
                     (f64::from(freq_x), f64::from(freq_y)),
                     num_octaves,
                     seed,
@@ -2629,6 +2698,13 @@ fn paint_filtered_element(
                 }
                 None => input,
             },
+            "feTile" => tile_pixels(
+                &input,
+                raster.width,
+                raster.height,
+                in_bounds,
+                element_transform,
+            ),
             name => {
                 filter_diagnostic(
                     diagnostics,
@@ -2638,21 +2714,22 @@ fn paint_filtered_element(
                 input
             }
         };
-        let subregion = primitive_region(
-            primitive,
-            &region,
-            bounds,
-            raster.viewport,
-            object_primitives,
-            element_transform,
-            diagnostics,
+        let clipped = if valid_bounds(subregion) {
+            intersect_bounds(subregion, region.local)
+        } else {
+            subregion
+        };
+        clip_to_polygon(
+            &mut output,
+            &bounds_polygon(clipped, element_transform),
+            raster.width,
+            raster.height,
         );
-        if let Some(subregion) = subregion {
-            clip_to_polygon(&mut output, &subregion, raster.width, raster.height);
-        }
         if let Some(result) = attribute(primitive, "result") {
             results.insert(result.trim().to_owned(), output.clone());
+            result_bounds.insert(result.trim().to_owned(), subregion);
         }
+        previous_bounds = subregion;
         pixels = output;
     }
 
@@ -2836,43 +2913,39 @@ fn filter_region(
             height,
         }
     };
-    let polygon = [
-        (local.x, local.y),
-        (local.x + local.width, local.y),
-        (local.x + local.width, local.y + local.height),
-        (local.x, local.y + local.height),
-    ]
-    .map(|(x, y)| transform.apply(x, y))
-    .to_vec();
+    if !valid_bounds(local) {
+        return None;
+    }
+    let polygon = bounds_polygon(local, transform);
     Some(FilterRegion { local, polygon })
 }
 
 /// Resolve a primitive's `x`/`y`/`width`/`height` subregion. Missing values
-/// inherit the filter region, and an empty subregion produces transparent
+/// use the caller-resolved input region. An empty subregion produces transparent
 /// output, as the specification requires.
 fn primitive_region(
     primitive: &XmlNode,
-    filter_region: &FilterRegion,
+    default_bounds: Bounds,
     bounds: Bounds,
     viewport: (f32, f32),
     object_units: bool,
-    transform: Affine,
     diagnostics: &mut Vec<SvgRenderDiagnostic>,
-) -> Option<Vec<(f32, f32)>> {
-    let has_subregion = ["x", "y", "width", "height"]
+) -> Bounds {
+    // Preserve the exact default bounds when no coordinate is overridden.
+    if ["x", "y", "width", "height"]
         .iter()
-        .any(|name| attribute(primitive, name).is_some());
-    if !has_subregion {
-        return None;
+        .all(|name| attribute(primitive, name).is_none())
+    {
+        return default_bounds;
     }
     let (x, y, width, height) = if object_units {
         // In objectBoundingBox units every component is a fraction of the
         // element's box, including defaults inherited from a filter region
         // that may itself be expressed in userSpaceOnUse units.
-        let default_x = (filter_region.local.x - bounds.x) / bounds.width;
-        let default_y = (filter_region.local.y - bounds.y) / bounds.height;
-        let default_width = filter_region.local.width / bounds.width;
-        let default_height = filter_region.local.height / bounds.height;
+        let default_x = (default_bounds.x - bounds.x) / bounds.width;
+        let default_y = (default_bounds.y - bounds.y) / bounds.height;
+        let default_width = default_bounds.width / bounds.width;
+        let default_height = default_bounds.height / bounds.height;
         (
             fraction_attribute(primitive, "x", default_x, diagnostics),
             fraction_attribute(primitive, "y", default_y, diagnostics),
@@ -2881,37 +2954,25 @@ fn primitive_region(
         )
     } else {
         (
-            length_attribute(
-                primitive,
-                "x",
-                viewport.0,
-                filter_region.local.x,
-                diagnostics,
-            ),
-            length_attribute(
-                primitive,
-                "y",
-                viewport.1,
-                filter_region.local.y,
-                diagnostics,
-            ),
+            length_attribute(primitive, "x", viewport.0, default_bounds.x, diagnostics),
+            length_attribute(primitive, "y", viewport.1, default_bounds.y, diagnostics),
             length_attribute(
                 primitive,
                 "width",
                 viewport.0,
-                filter_region.local.width,
+                default_bounds.width,
                 diagnostics,
             ),
             length_attribute(
                 primitive,
                 "height",
                 viewport.1,
-                filter_region.local.height,
+                default_bounds.height,
                 diagnostics,
             ),
         )
     };
-    let local = if object_units {
+    if object_units {
         Bounds {
             x: x.mul_add(bounds.width, bounds.x),
             y: y.mul_add(bounds.height, bounds.y),
@@ -2925,20 +2986,111 @@ fn primitive_region(
             width,
             height,
         }
-    };
-    if local.width <= 0.0 || local.height <= 0.0 {
-        return Some(Vec::new());
     }
-    Some(
-        [
-            (local.x, local.y),
-            (local.x + local.width, local.y),
-            (local.x + local.width, local.y + local.height),
-            (local.x, local.y + local.height),
-        ]
-        .map(|(x, y)| transform.apply(x, y))
-        .to_vec(),
-    )
+}
+
+fn valid_bounds(bounds: Bounds) -> bool {
+    bounds.x.is_finite()
+        && bounds.y.is_finite()
+        && bounds.width.is_finite()
+        && bounds.height.is_finite()
+        && bounds.width > 0.0
+        && bounds.height > 0.0
+}
+
+fn bounds_polygon(bounds: Bounds, transform: Affine) -> Vec<(f32, f32)> {
+    if !valid_bounds(bounds) {
+        return Vec::new();
+    }
+    [
+        (bounds.x, bounds.y),
+        (bounds.x + bounds.width, bounds.y),
+        (bounds.x + bounds.width, bounds.y + bounds.height),
+        (bounds.x, bounds.y + bounds.height),
+    ]
+    .map(|(x, y)| transform.apply(x, y))
+    .to_vec()
+}
+
+fn union_bounds(a: Bounds, b: Bounds) -> Bounds {
+    if !valid_bounds(a) {
+        return b;
+    }
+    if !valid_bounds(b) {
+        return a;
+    }
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    Bounds {
+        x,
+        y,
+        width: (a.x + a.width).max(b.x + b.width) - x,
+        height: (a.y + a.height).max(b.y + b.height) - y,
+    }
+}
+
+fn intersect_bounds(a: Bounds, b: Bounds) -> Bounds {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    Bounds {
+        x,
+        y,
+        width: (a.x + a.width).min(b.x + b.width) - x,
+        height: (a.y + a.height).min(b.y + b.height) - y,
+    }
+}
+
+/// Region metadata follows exactly the same lookup and fallback as `filter_input`.
+fn filter_input_bounds(
+    primitive: &XmlNode,
+    name: &str,
+    filter: Bounds,
+    results: &BTreeMap<String, Bounds>,
+    previous: Bounds,
+) -> Bounds {
+    match attribute(primitive, name).map(str::trim) {
+        Some("SourceGraphic" | "SourceAlpha") => filter,
+        Some(reference) => results.get(reference).copied().unwrap_or(previous),
+        None => previous,
+    }
+}
+
+/// Filter Effects 1 §9.20: repeat the input primitive's subregion in user
+/// space. Transparent texels are part of the tile, and its phase stays
+/// anchored to the input origin even if the output is clipped independently.
+fn tile_pixels(
+    input: &[Color],
+    width: u32,
+    height: u32,
+    tile: Bounds,
+    transform: Affine,
+) -> Vec<Color> {
+    let mut output = vec![Color::TRANSPARENT; input.len()];
+    if !valid_bounds(tile) {
+        return output;
+    }
+    let Some(inverse) = transform.inverse() else {
+        return output;
+    };
+    for y in 0..height {
+        for x in 0..width {
+            let (local_x, local_y) = inverse.apply(x as f32 + 0.5, y as f32 + 0.5);
+            let tile_x = tile.x + (local_x - tile.x).rem_euclid(tile.width);
+            let tile_y = tile.y + (local_y - tile.y).rem_euclid(tile.height);
+            let (source_x, source_y) = transform.apply(tile_x, tile_y);
+            // With the existing full-raster filter representation, texels
+            // outside the viewport are transparent; use nearest sampling.
+            if source_x >= 0.0
+                && source_y >= 0.0
+                && source_x < width as f32
+                && source_y < height as f32
+            {
+                let source = source_y as usize * width as usize + source_x as usize;
+                output[y as usize * width as usize + x as usize] = input[source];
+            }
+        }
+    }
+    output
 }
 
 fn clip_to_polygon(pixels: &mut [Color], polygon: &[(f32, f32)], width: u32, height: u32) {
@@ -6038,8 +6190,8 @@ fn flush_number(number: &mut String, tokens: &mut Vec<PathToken>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Color, ImageLimits, SvgRenderDiagnosticCode, decode_svg, decode_svg_viewport,
-        decode_svg_with_diagnostics, parse_path,
+        ClipFillRule, Color, ImageLimits, SvgRenderDiagnosticCode, decode_svg, decode_svg_viewport,
+        decode_svg_with_diagnostics, parse_path, point_in_contours,
     };
     use std::fmt::Write as _;
 
@@ -7107,17 +7259,151 @@ mod tests {
     }
 
     #[test]
+    fn nonzero_clip_rejects_pixels_above_and_below_the_polygon() {
+        let contour = [vec![(2.0, 2.0), (6.0, 2.0), (6.0, 6.0), (2.0, 6.0)]];
+        assert!(point_in_contours(&contour, ClipFillRule::NonZero, 3.5, 3.5));
+        assert!(!point_in_contours(
+            &contour,
+            ClipFillRule::NonZero,
+            3.5,
+            1.5
+        ));
+        assert!(!point_in_contours(
+            &contour,
+            ClipFillRule::NonZero,
+            3.5,
+            6.5
+        ));
+    }
+
+    #[test]
+    fn fe_tile_repeats_a_subregion_to_fill_the_filter_region() {
+        let svg = br#"<svg width="12" height="12"><defs>
+            <filter id="f" x="0" y="0" width="100%" height="100%"
+                    primitiveUnits="objectBoundingBox">
+              <feFlood x="25%" y="25%" width="50%" height="50%" flood-color="red"/>
+              <feTile/>
+            </filter></defs>
+            <rect x="2" y="2" width="8" height="8" filter="url(#f)"/></svg>"#;
+        let (image, diagnostics) =
+            decode_svg_with_diagnostics(svg, ImageLimits::default()).expect("decodes");
+        assert_eq!(diagnostics, []);
+        for y in 0..12 {
+            for x in 0..12 {
+                let expected = if (2..10).contains(&x) && (2..10).contains(&y) {
+                    Color::rgb(255, 0, 0)
+                } else {
+                    Color::TRANSPARENT
+                };
+                assert_eq!(image.pixel(x, y), Some(expected), "at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn fe_tile_keeps_transparent_texels_and_uses_named_input_phase() {
+        let svg = br#"<svg width="12" height="8"><defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="12" height="8">
+              <feOffset dx="0" x="2" y="1" width="4" height="3" result="tile"/>
+              <feFlood flood-color="blue"/>
+              <feTile in="tile" x="1" y="0" width="10" height="7"/>
+            </filter></defs>
+            <rect x="3" y="2" width="2" height="1" fill="red" filter="url(#f)"/></svg>"#;
+        let image = decode_svg(svg, ImageLimits::default()).expect("decodes");
+        for y in 0..8 {
+            for x in 0..12 {
+                let expected =
+                    if (1..11).contains(&x) && y < 7 && matches!(x % 4, 0 | 3) && y % 3 == 2 {
+                        Color::rgb(255, 0, 0)
+                    } else {
+                        Color::TRANSPARENT
+                    };
+                assert_eq!(image.pixel(x, y), Some(expected), "at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn fe_tile_inherits_subregions_through_intermediate_filters() {
+        let svg = br#"<svg width="8" height="8"><defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">
+              <feOffset dx="0" x="1" y="1" width="4" height="4"/>
+              <feColorMatrix type="matrix"
+                values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 0 0 1 0"/>
+              <feTile/>
+            </filter></defs>
+            <rect x="2" y="2" width="2" height="2" fill="red" filter="url(#f)"/></svg>"#;
+        let image = decode_svg(svg, ImageLimits::default()).expect("decodes");
+        assert_eq!(image.pixel(2, 2), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(image.pixel(6, 6), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(image.pixel(5, 6), Some(Color::TRANSPARENT));
+        assert_eq!(image.pixel(6, 5), Some(Color::TRANSPARENT));
+    }
+
+    #[test]
+    fn fe_tile_maps_object_units_through_a_transformed_element() {
+        let svg = br#"<svg width="14" height="12"><defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="6" height="6"
+                    primitiveUnits="objectBoundingBox">
+              <feOffset dx="0" x="-0.25" y="-0.25" width="0.5" height="0.5"/>
+              <feTile/>
+            </filter></defs>
+            <rect x="1" y="1" width="4" height="4" fill="red"
+                  transform="translate(2 0) scale(2)" filter="url(#f)"/></svg>"#;
+        let image = decode_svg(svg, ImageLimits::default()).expect("decodes");
+        for y in 0..12 {
+            for x in 0..14 {
+                let expected = if x >= 2 && (x - 2) % 4 >= 2 && y % 4 >= 2 {
+                    Color::rgb(255, 0, 0)
+                } else {
+                    Color::TRANSPARENT
+                };
+                assert_eq!(image.pixel(x, y), Some(expected), "at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn fe_tile_of_an_empty_subregion_is_transparent() {
+        let svg = br#"<svg width="8" height="8"><defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">
+              <feFlood width="0" flood-color="red"/>
+              <feTile/>
+            </filter></defs>
+            <rect width="8" height="8" filter="url(#f)"/></svg>"#;
+        let image = decode_svg(svg, ImageLimits::default()).expect("decodes");
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(image.pixel(x, y), Some(Color::TRANSPARENT));
+            }
+        }
+    }
+
+    #[test]
+    fn fe_tile_of_source_graphic_uses_the_filter_region_not_the_shape() {
+        let svg = br#"<svg width="8" height="8"><defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="8" height="8">
+              <feTile in="SourceGraphic"/>
+            </filter></defs>
+            <rect x="2" y="2" width="2" height="2" fill="red" filter="url(#f)"/></svg>"#;
+        let image = decode_svg(svg, ImageLimits::default()).expect("decodes");
+        assert_eq!(image.pixel(2, 2), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(image.pixel(4, 4), Some(Color::TRANSPARENT));
+        assert_eq!(image.pixel(0, 0), Some(Color::TRANSPARENT));
+    }
+
+    #[test]
     fn unsupported_filter_primitives_keep_their_input_and_are_reported() {
         let svg = br#"<svg width="10" height="10"><defs>
             <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10">
-              <feTile/>
+              <feImage/>
             </filter></defs>
             <rect x="2" y="2" width="6" height="6" fill="red" filter="url(#f)"/></svg>"#;
         let (image, diagnostics) =
             decode_svg_with_diagnostics(svg, ImageLimits::default()).expect("decodes");
         assert_eq!(image.pixel(4, 4), Some(Color::rgb(255, 0, 0)));
         assert_eq!(diagnostics.len(), 1);
-        assert_eq!(diagnostics[0].element, "feTile");
+        assert_eq!(diagnostics[0].element, "feImage");
     }
 
     #[test]
