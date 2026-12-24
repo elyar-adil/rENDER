@@ -465,3 +465,20 @@ fn a_node_made_by_a_frame_constructor_belongs_to_the_frame_document() {
         "true"
     );
 }
+
+#[test]
+fn a_srcdoc_body_onload_runs_in_its_own_window_and_parser_order() {
+    let (mut dom, mut runtime) = page("<body></body>", BTreeMap::new());
+    run(
+        &mut dom,
+        &mut runtime,
+        r#"var f=document.createElement('iframe');
+        f.setAttribute('srcdoc', '<!doctype html><head><script>var trace=[];window.addEventListener("load",function(){trace.push("head")})</script></head><body onload="trace.push(this===window ? \'body\' : \'wrong\')"><script>window.addEventListener("load",function(){trace.push("after")})</script></body>');
+        document.body.appendChild(f);"#,
+    );
+    settle(&mut dom, &mut runtime);
+    assert_eq!(
+        run(&mut dom, &mut runtime, "f.contentWindow.trace.join(',')"),
+        "head,body,after"
+    );
+}

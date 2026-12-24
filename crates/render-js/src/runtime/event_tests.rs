@@ -508,3 +508,263 @@ fn an_inline_script_reports_the_document_as_filename_and_the_name_does_not_linge
     let (names, href) = log.split_once('#').expect("log separator");
     assert_eq!(names, format!("http://x.test/n.js;{href}"));
 }
+
+fn script_owner(dom: &render_dom::Dom, id: &str) -> render_dom::NodeId {
+    dom.nodes()
+        .find_map(|(node, _)| {
+            (dom.attribute(node, "id").ok().flatten() == Some(id)).then_some(node)
+        })
+        .expect("fixture script")
+}
+
+fn script_result(runtime: &mut JsRuntime, dom: &mut render_dom::Dom, source: &str) -> String {
+    runtime
+        .execute(dom, source)
+        .expect("fixture script")
+        .value
+        .to_js_string()
+        .to_lossy()
+}
+
+#[test]
+fn parser_body_onload_is_the_window_handler_in_registration_order() {
+    let mut dom = parse_document(r#"<!doctype html><head><script id="before"></script></head>
+        <body onload="log.push('content:'+(this===window)+':'+(event.currentTarget===window)+':'+(event.target===document)+':'+event.eventPhase+':'+event.type)">
+        <script id="after"></script></body>"#).dom;
+    let before = script_owner(&dom, "before");
+    let after = script_owner(&dom, "after");
+    let mut runtime = JsRuntime::new(&dom);
+    runtime
+        .execute_parser_script(
+            &mut dom,
+            "var log=[]; window.addEventListener('load',function(){log.push('head')});document.addEventListener('load',function(){log.push('unexpected document listener')})",
+            None,
+            before,
+        )
+        .unwrap();
+    runtime.execute_parser_script(&mut dom,
+        "log.push(typeof window.onload + ':' + (document.body.onload === window.onload)); window.addEventListener('load',function(){log.push('after')})",
+        None, after).unwrap();
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(
+        script_result(&mut runtime, &mut dom, "log.join(',')"),
+        "function:true,head,content:true:true:true:2:load,after"
+    );
+}
+
+#[test]
+fn body_onload_slot_replacement_removal_and_distinct_add_listener() {
+    let mut dom = parse_document("<!doctype html><body onload=\"log.push('old')\"></body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    let result = script_result(
+        &mut runtime,
+        &mut dom,
+        "var log=[]; var f=function(){log.push('f')}; document.body.onload=f; \
+        window.addEventListener('load',f); window.removeEventListener('load',f); \
+        window.addEventListener('load',function(){log.push('later')}); \
+        window.onload===f",
+    );
+    assert_eq!(result, "true");
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(
+        script_result(&mut runtime, &mut dom, "log.join(',')"),
+        "f,later"
+    );
+    script_result(
+        &mut runtime,
+        &mut dom,
+        "log=[]; onload=null; window.addEventListener('load',f); onload=f",
+    );
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(
+        script_result(&mut runtime, &mut dom, "log.join(',')"),
+        "later,f,f"
+    );
+}
+
+#[test]
+fn body_load_content_attributes_recompile_and_remove_without_escaping_function() {
+    let mut dom = parse_document("<!doctype html><body></body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    script_result(
+        &mut runtime,
+        &mut dom,
+        "var log=[]; var b=document.body; window.addEventListener('load',function(){log.push('one')}); \
+         b.setAttribute('onload','}); window.escaped=true; (function(){'); \
+         window.addEventListener('load',function(){log.push('three')}); \
+         b.setAttribute('onload',\"log.push('two')\");",
+    );
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(
+        script_result(
+            &mut runtime,
+            &mut dom,
+            "log.join(',')+':'+String(window.escaped)"
+        ),
+        "one,two,three:undefined"
+    );
+    script_result(
+        &mut runtime,
+        &mut dom,
+        "log=[]; b.removeAttribute('onload')",
+    );
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(
+        script_result(&mut runtime, &mut dom, "log.join(',')"),
+        "one,three"
+    );
+}
+
+#[test]
+fn native_load_on_script_free_page_and_document_open_clear_old_handler() {
+    let mut dom = parse_document(
+        "<!doctype html><body onload=\"document.body.setAttribute('data-loaded','yes')\"></body>",
+    )
+    .dom;
+    let mut runtime = JsRuntime::new(&dom);
+    let document = dom.document();
+    runtime
+        .dispatch_dom_event(&mut dom, document, "load", false, false, false, &[])
+        .unwrap();
+    assert_eq!(
+        script_result(
+            &mut runtime,
+            &mut dom,
+            "document.body.getAttribute('data-loaded')"
+        ),
+        "yes"
+    );
+    script_result(
+        &mut runtime,
+        &mut dom,
+        "document.open(); document.write('<!doctype html><body id=newbody>new</body>'); document.close()",
+    );
+    assert_eq!(
+        script_result(
+            &mut runtime,
+            &mut dom,
+            "document.body.id + ':' + String(document.body.getAttribute('data-loaded')) + ':' + String(window.onload==null)"
+        ),
+        "newbody:null:true"
+    );
+}
+
+#[test]
+fn body_onload_is_ready_for_dom_content_loaded_and_open_does_not_reenter_old_markup() {
+    let mut dom = parse_document(r#"<!doctype html><head><script id="head"></script></head>
+        <body onload="document.open();document.write('<!doctype html><body id=new>new</body>');document.close();window.count=(window.count||0)+1"></body>"#).dom;
+    let owner = script_owner(&dom, "head");
+    let mut runtime = JsRuntime::new(&dom);
+    runtime.execute_parser_script(&mut dom, "var seen=[];document.addEventListener('DOMContentLoaded',function(){seen.push(typeof window.onload)})", None, owner).unwrap();
+    let document = dom.document();
+    runtime
+        .dispatch_dom_event(
+            &mut dom,
+            document,
+            "DOMContentLoaded",
+            true,
+            false,
+            false,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        script_result(&mut runtime, &mut dom, "seen.join()"),
+        "function"
+    );
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(
+        script_result(
+            &mut runtime,
+            &mut dom,
+            "document.body.id+':'+window.count+':'+String(window.onload==null)"
+        ),
+        "new:1:true"
+    );
+}
+
+#[test]
+fn body_load_only_uses_null_namespace_attributes_and_active_window() {
+    let mut dom = parse_document("<!doctype html><body></body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    script_result(
+        &mut runtime,
+        &mut dom,
+        "var log=[]; window.onload=function(){log.push('window')}; \
+         document.body.setAttributeNS('urn:custom', 'onload', \"log.push('wrong')\"); \
+         document.body.setAttributeNS(null, 'ONLOAD', \"log.push('wrong')\");",
+    );
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(
+        script_result(&mut runtime, &mut dom, "log.join()"),
+        "window"
+    );
+    script_result(
+        &mut runtime,
+        &mut dom,
+        "log=[]; var b=document.createElement('body'); b.setAttributeNS(null, 'onload', \"log.push('alternate')\");",
+    );
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(
+        script_result(&mut runtime, &mut dom, "log.join()"),
+        "alternate"
+    );
+    script_result(
+        &mut runtime,
+        &mut dom,
+        "log=[]; b.removeAttributeNS(null, 'onload');",
+    );
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(script_result(&mut runtime, &mut dom, "log.join()"), "");
+}
+
+#[test]
+fn global_var_onload_initialization_registers_before_subsequent_listener() {
+    let mut dom = parse_document("<!doctype html><body></body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    script_result(
+        &mut runtime,
+        &mut dom,
+        "var log=[]; window.addEventListener('load', function(){log.push('one')}); \
+        var onload=function(){log.push('two')}; window.addEventListener('load',function(){log.push('three')});",
+    );
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(
+        script_result(&mut runtime, &mut dom, "log.join()"),
+        "one,two,three"
+    );
+}
+
+#[test]
+fn defer_in_head_sees_and_replaces_the_parsed_body_onload() {
+    let mut dom = parse_document("<!doctype html><head><script id=d src='deferred.js' defer></script></head><body onload=\"log.push('old')\"></body>").dom;
+    let owner = script_owner(&dom, "d");
+    let mut runtime = JsRuntime::new(&dom);
+    runtime.execute_parser_script(&mut dom,
+        "var log=[typeof window.onload];window.onload=function(){log.push('replacement')};window.addEventListener('load',function(){log.push('after')});",
+        Some("https://fixture.invalid/deferred.js"), owner).unwrap();
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(
+        script_result(&mut runtime, &mut dom, "log.join()"),
+        "function,replacement,after"
+    );
+}
+
+#[test]
+fn module_entry_sees_and_replaces_the_parsed_body_onload() {
+    let mut dom = parse_document("<!doctype html><body onload=\"window.trace='old'\"></body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    let compiled=crate::CompiledScript::compile_module(
+        "window.trace=typeof window.onload;window.onload=function(){window.trace+=',replacement'};window.addEventListener('load',function(){window.trace+=',after'})",
+        &crate::RuntimeLimits::default()
+    ).unwrap();
+    runtime
+        .declare_module("fixture", &compiled, std::collections::BTreeMap::new())
+        .unwrap();
+    runtime.evaluate_module(&mut dom, "fixture").unwrap();
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    assert_eq!(
+        script_result(&mut runtime, &mut dom, "window.trace"),
+        "function,replacement,after"
+    );
+}

@@ -406,6 +406,7 @@ impl JsRuntime {
         self.event_handlers.remove(&document);
         for realm in 0..self.window_event_handlers.len() {
             self.window_event_handlers[realm].clear();
+            self.body_load_content[realm] = None;
         }
         // The on-properties of the window and the document are ordinary
         // properties holding the handlers; clearing them ends them too.

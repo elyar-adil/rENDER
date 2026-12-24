@@ -866,16 +866,18 @@ tables, an IANA media-types table, a government statistics page, a NASA page, tw
 bundles**: real client-side templates, Sketch-exported SVG icons, `foreignObject` feature
 detectors, Handlebars templates.
 
-### Every diagnostic in the corpus is the site's own markup, not ours
+### Historical corpus diagnostics (with an ambiguous-ampersand correction)
 
 | kind | count (all 3,718) | classification |
 | --- | --- | --- |
-| `unknown-named-character-reference` | 5,574 | site's own - unencoded `&` in query strings. Specification-mandated; every browser reports it |
+| `unknown-named-character-reference` | 5,574 | historical count: raw query separators without a terminating semicolon were false positives |
 | `missing-whitespace-between-attributes` | 837 | site's own - verified **byte level**: `rel="noreferrer"class="..."`, `content="..."href="..."`. A minifier dropped the separator |
 | `duplicate-attribute` | 98 | site's own - `<a class="icon" class="/article/1">` |
 | `unexpected-token` | 110 | site's own - `</a></a>`, `<body>` after `</head>`, a doubled `</script>` |
 | `unexpected-character-in-unquoted-attribute-value` | 60 | site's own - JavaScript array literals parsed as markup |
 | the remaining five kinds | 13 | site's own, each traced to its source |
+
+**Correction:** WHATWG's ambiguous ampersand state reports an unknown named reference only for an unmatched ASCII-alphanumeric run followed by a semicolon. The historical count above must not be interpreted as 5,574 specification-mandated errors. The text and attribute values were already preserved.
 
 **The important part: the positions were verified, not just the kinds.** That is the S25 class of
 defect - a diagnostic that fires on correct markup - and `missing-whitespace-between-attributes`

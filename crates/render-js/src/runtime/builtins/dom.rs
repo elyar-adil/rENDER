@@ -300,6 +300,9 @@ impl JsRuntime {
                     local.clone(),
                     value,
                 )?;
+                if namespace.is_none() && local == "onload" {
+                    self.body_load_attribute_changed(dom, node, &local)?;
+                }
                 self.canvas_dimension_attribute_set(dom, node, &local);
                 Ok(JsValue::Undefined)
             }
@@ -332,7 +335,13 @@ impl JsRuntime {
                 let local = required_argument(arguments, 1, "removeAttributeNS")?
                     .to_js_string()
                     .to_lossy();
+                let had_load = namespace.is_none()
+                    && local == "onload"
+                    && dom.attribute_ns(node, None, "onload")?.is_some();
                 dom.remove_attribute_ns(node, namespace.as_deref(), &local)?;
+                if had_load {
+                    self.body_load_attribute_changed(dom, node, &local)?;
+                }
                 Ok(JsValue::Undefined)
             }
             NativeFunction::GetElementsByTagNameNs => {
@@ -582,7 +591,13 @@ impl JsRuntime {
             NativeFunction::RemoveAttribute => {
                 let node = self.require_node(receiver)?;
                 let name = required_argument(arguments, 0, "removeAttribute")?.to_js_string();
-                dom.remove_attribute(node, &(name).to_lossy())?;
+                let name = name.to_lossy();
+                let had_load_attribute = name.eq_ignore_ascii_case("onload")
+                    && dom.attribute_ns(node, None, "onload")?.is_some();
+                dom.remove_attribute(node, &name)?;
+                if had_load_attribute && dom.attribute_ns(node, None, "onload")?.is_none() {
+                    self.body_load_attribute_changed(dom, node, &name)?;
+                }
                 Ok(JsValue::Undefined)
             }
             NativeFunction::AppendChild => {

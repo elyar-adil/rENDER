@@ -18,7 +18,7 @@ use crate::JsValue;
 use crate::ObjectId;
 use crate::runtime::JsRuntime;
 use crate::runtime::convert::required_argument;
-use crate::runtime::types::{EventFlags, Listener, PathEntry, Stop};
+use crate::runtime::types::{EventFlags, Listener, ListenerKind, PathEntry, Stop};
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
 use render_dom::Dom;
@@ -378,13 +378,16 @@ impl JsRuntime {
             capture,
             once,
             passive,
+            kind: ListenerKind::Regular,
         }))
     }
 
     /// Insert unless an identical (callback, capture) registration exists.
     pub(in crate::runtime) fn insert_listener(listeners: &mut Vec<Listener>, listener: Listener) {
         if !listeners.iter().any(|existing| {
-            existing.callback == listener.callback && existing.capture == listener.capture
+            existing.callback == listener.callback
+                && existing.capture == listener.capture
+                && existing.kind == listener.kind
         }) {
             listeners.push(listener);
         }
@@ -433,7 +436,9 @@ impl JsRuntime {
             .and_then(|listeners| listeners.get_mut(&event_type.to_key()))
         {
             listeners.retain(|candidate| {
-                !(candidate.callback == listener.callback && candidate.capture == listener.capture)
+                !(candidate.callback == listener.callback
+                    && candidate.capture == listener.capture
+                    && candidate.kind == listener.kind)
             });
         }
         Ok(JsValue::Undefined)
@@ -505,7 +510,9 @@ impl JsRuntime {
         };
         if let Some(listeners) = self.window_event_handlers[realm.0].get_mut(&event_type.to_key()) {
             listeners.retain(|candidate| {
-                !(candidate.callback == listener.callback && candidate.capture == listener.capture)
+                !(candidate.callback == listener.callback
+                    && candidate.capture == listener.capture
+                    && candidate.kind == listener.kind)
             });
         }
         Ok(JsValue::Undefined)
@@ -544,7 +551,9 @@ impl JsRuntime {
         self.stop_listeners(stop, event_type)
             .iter()
             .any(|candidate| {
-                candidate.callback == listener.callback && candidate.capture == listener.capture
+                candidate.callback == listener.callback
+                    && candidate.capture == listener.capture
+                    && candidate.kind == listener.kind
             })
     }
 
@@ -558,7 +567,9 @@ impl JsRuntime {
         };
         if let Some(listeners) = listeners {
             listeners.retain(|candidate| {
-                !(candidate.callback == listener.callback && candidate.capture == listener.capture)
+                !(candidate.callback == listener.callback
+                    && candidate.capture == listener.capture
+                    && candidate.kind == listener.kind)
             });
         }
     }
@@ -616,7 +627,15 @@ impl JsRuntime {
             if listener.once {
                 self.remove_listener_record(stop, event_type, &listener);
             }
-            self.call_listener(dom, &listener, event, current, event_type)?;
+            if listener.kind == ListenerKind::WindowLoadHandler {
+                if let Some(JsValue::Object(callback)) = self.realm.get_property(current, "onload")
+                    && Self::is_callable_object(callback, &self.realm)
+                {
+                    self.call_window_load_handler(dom, callback, event, current)?;
+                }
+            } else {
+                self.call_listener(dom, &listener, event, current, event_type)?;
+            }
         }
         // The `on…` content/IDL attribute handler runs with the non-capturing
         // listeners.
@@ -637,11 +656,14 @@ impl JsRuntime {
                 capture: false,
                 once: false,
                 passive: false,
+                kind: ListenerKind::Regular,
             };
             self.call_listener(dom, &listener, event, current, event_type)?;
         }
-        // The `on…` IDL attributes of the Window and the Document are event
-        // handlers too. Each runs with the non-capturing listeners, after the ones
+        // Remaining Window and Document IDL attributes still use the
+        // legacy fallback after addEventListener registrations. Window load
+        // has its own ordered slot above; never call it twice.
+        // Each fallback runs with the non-capturing listeners, after the ones
         // registered with addEventListener, as a node's handler does above. Those
         // two objects keep the attribute as an ordinary `on<type>` property that a
         // script assigns directly, so `window.onload = f` and `onload = f` both
@@ -666,7 +688,12 @@ impl JsRuntime {
         // The owner is the object `stop_wrapper` names for this stop, which is
         // already the right realm's window or document.
         let owner = match stop {
-            Stop::Window(_) if event_type != "error" => Some(current),
+            Stop::Window(realm)
+                if event_type != "error"
+                    && !(event_type == "load" && self.has_window_load_slot(realm)) =>
+            {
+                Some(current)
+            }
             Stop::Node(node) if node == dom.document() => Some(current),
             _ => None,
         };
@@ -685,10 +712,39 @@ impl JsRuntime {
                 capture: false,
                 once: false,
                 passive: false,
+                kind: ListenerKind::Regular,
             };
             self.call_listener(dom, &listener, event, current, event_type)?;
         }
         Ok(())
+    }
+
+    /// HTML event handler processing (ordinary, non-error callback). A false
+    /// return cancels a cancelable event, unlike an addEventListener callback.
+    fn call_window_load_handler(
+        &mut self,
+        dom: &mut Dom,
+        callback: ObjectId,
+        event: ObjectId,
+        current: ObjectId,
+    ) -> Result<(), JsError> {
+        match self.call_with_this(
+            dom,
+            callback,
+            &[JsValue::Object(event)],
+            JsValue::Object(current),
+        ) {
+            Ok(JsValue::Boolean(false)) => {
+                self.event_prevent_default(event);
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == crate::JsErrorKind::ResourceLimit => Err(error),
+            Err(error) => {
+                self.report_uncaught_error(dom, &error);
+                Ok(())
+            }
+        }
     }
 
     /// Call `window.onerror` with the five arguments an `ErrorEvent` carries. A
@@ -784,6 +840,30 @@ impl JsRuntime {
         event_type: &str,
         bubbles: bool,
     ) -> Result<bool, JsError> {
+        self.dispatch_event_inner(dom, target, event, event_type, bubbles, None)
+    }
+
+    /// HTML "the end": Window is the sole invocation target of a page load,
+    /// with the legacy override setting event.target to the Document.
+    pub(in crate::runtime) fn dispatch_prepared_page_load(
+        &mut self,
+        dom: &mut Dom,
+        document: NodeId,
+        event: ObjectId,
+        realm: crate::RealmId,
+    ) -> Result<bool, JsError> {
+        self.dispatch_event_inner(dom, document, event, "load", false, Some(realm))
+    }
+
+    fn dispatch_event_inner(
+        &mut self,
+        dom: &mut Dom,
+        target: NodeId,
+        event: ObjectId,
+        event_type: &str,
+        bubbles: bool,
+        page_load: Option<crate::RealmId>,
+    ) -> Result<bool, JsError> {
         // An uncaught error's event is an `ErrorEvent`. The flag is taken here, so
         // a later dispatch of the same object is not mistaken for it.
         let error_event = self
@@ -808,7 +888,11 @@ impl JsRuntime {
             .get_property(event, "composed")
             .is_some_and(|value| value.is_truthy());
         let related = self.event_related_node(event);
-        let steps = dom.event_path(target, related, composed);
+        let steps = if page_load.is_some() {
+            Vec::new()
+        } else {
+            dom.event_path(target, related, composed)
+        };
         let mut path: Vec<PathEntry> = Vec::with_capacity(steps.len() + 1);
         for step in &steps {
             let object = self.stop_wrapper(dom, Stop::Node(step.invocation_target))?;
@@ -832,7 +916,16 @@ impl JsRuntime {
         let window = steps
             .last()
             .and_then(|step| self.realm_of_document(step.invocation_target));
-        if let (Some(realm), Some(last)) = (window, path.last().copied()) {
+        if let Some(realm) = page_load {
+            path.push(PathEntry {
+                stop: Stop::Window(realm),
+                object: self.stop_wrapper(dom, Stop::Window(realm))?,
+                target: target_wrapper,
+                related: None,
+                at_target: true,
+                root_of_closed_tree: false,
+            });
+        } else if let (Some(realm), Some(last)) = (window, path.last().copied()) {
             let object = self.stop_wrapper(dom, Stop::Window(realm))?;
             let related_object = match related {
                 Some(node) => {

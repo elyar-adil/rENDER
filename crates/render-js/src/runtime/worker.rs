@@ -28,7 +28,7 @@ use url::Url;
 use super::builtins::dom_exception::DomExceptionName;
 use super::builtins::structured_clone::TransferMap;
 use super::nested::{BrowsingContextRecord, InternalTask};
-use super::types::{EventFlags, Listener};
+use super::types::{EventFlags, Listener, ListenerKind};
 use super::{INTRINSICS_PRELUDE_SOURCE, JsRuntime};
 use crate::CompiledScript;
 use crate::runtime::build_line_starts;
@@ -700,6 +700,7 @@ impl JsRuntime {
             capture: false,
             once: false,
             passive: false,
+            kind: ListenerKind::Regular,
         };
         self.call_listener(dom, &listener, event, target, event_type)
     }

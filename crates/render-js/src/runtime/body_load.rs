@@ -1,0 +1,247 @@
+//! The HTML body's `onload` content handler reflects the Window's load event
+//! handler. A page is parsed ahead of script execution in this engine, so the
+//! parser-blocking script owner is our activation boundary: a head script
+//! precedes the body and a script inside the body follows its start tag.
+//!
+//! This handles the Window/body load content and IDL handler, whose scope is
+//! the Window's global environment (HTML 8.1.8.1). Other inline content
+//! handlers, lazy compilation and their element/form scopes are separate gaps.
+
+use render_dom::{Dom, Namespace, NodeId, NodeKind};
+
+use crate::parser::{Expr, Statement};
+use crate::runtime::types::{Listener, ListenerKind, MAX_BUFFERED_CONSOLE_MESSAGES};
+use crate::{CompiledScript, JsError, JsErrorKind, JsRuntime, JsValue, RealmId};
+
+/// Only the actual body child of an HTML document element, not nested markup,
+/// a detached alternative body, or an HTML element inside SVG.
+fn document_body(dom: &Dom, document: NodeId) -> Option<NodeId> {
+    dom.children(document)?
+        .iter()
+        .filter(|node| is_html_element(dom, **node, "html"))
+        .flat_map(|node| dom.children(*node).unwrap_or_default())
+        .copied()
+        .find(|node| is_html_element(dom, *node, "body"))
+}
+
+fn is_html_element(dom: &Dom, node: NodeId, name: &str) -> bool {
+    matches!(
+        dom.node(node).map(render_dom::Node::kind),
+        Some(NodeKind::Element(element))
+            if element.namespace == Namespace::Html && element.local_name == name
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BodyLoadContent {
+    node: NodeId,
+    source: Option<String>,
+}
+
+impl JsRuntime {
+    pub(super) fn has_window_load_slot(&self, realm: RealmId) -> bool {
+        self.window_event_handlers[realm.0]
+            .get("load")
+            .is_some_and(|list| {
+                list.iter()
+                    .any(|listener| listener.kind == ListenerKind::WindowLoadHandler)
+            })
+    }
+
+    /// HTML's event handler activation appends one listener independently of
+    /// ordinary addEventListener registrations, even when the callable is the
+    /// same object. A replacement keeps the existing registration position.
+    fn activate_window_load_slot(&mut self, realm: RealmId) -> Result<(), JsError> {
+        if self.has_window_load_slot(realm) {
+            return Ok(());
+        }
+        self.ensure_heap_capacity(1)?;
+        // The unique object is the registration identity, not the callable.
+        // Clear/re-add during dispatch cannot revive the old snapshot entry.
+        let registration = self.realm.create_object(None);
+        self.window_event_handlers[realm.0]
+            .entry("load".to_owned())
+            .or_default()
+            .push(Listener {
+                callback: registration,
+                capture: false,
+                once: false,
+                passive: false,
+                kind: ListenerKind::WindowLoadHandler,
+            });
+        Ok(())
+    }
+
+    /// Synchronise an explicit IDL assignment with the registration list.
+    /// The Window retains its existing property representation.
+    pub(super) fn window_load_idl_changed(&mut self, realm: RealmId) -> Result<(), JsError> {
+        if self.contexts[realm.0].document.is_none() {
+            return Ok(());
+        }
+        let window = self.realm.global_of(realm);
+        if matches!(self.realm.get_property(window, "onload"),
+            Some(JsValue::Object(callback)) if Self::is_callable_object(callback, &self.realm))
+        {
+            self.activate_window_load_slot(realm)?;
+        } else if let Some(list) = self.window_event_handlers[realm.0].get_mut("load") {
+            list.retain(|listener| listener.kind != ListenerKind::WindowLoadHandler);
+        }
+        Ok(())
+    }
+
+    /// Compile a `FunctionBody` without executing it. A raw attribute is not a
+    /// script; a closing brace must not escape the wrapper and run top-level
+    /// code during installation.
+    fn compile_body_load(&mut self, body: &str) -> Result<JsValue, JsError> {
+        let wrapper = format!("(function onload(event) {{\n{body}\n}})");
+        let script = CompiledScript::compile(&wrapper, &self.limits)?;
+        let [
+            Statement::Expression(Expr::Function {
+                name,
+                parameters,
+                body,
+                kind,
+                strict,
+                source,
+                ..
+            }),
+        ] = script.statements.as_slice()
+        else {
+            return Err(JsError::syntax("invalid body onload function", 0));
+        };
+        if source.start != 1 || source.end != wrapper.len() - 1 {
+            return Err(JsError::syntax("invalid body onload function boundary", 0));
+        }
+        // The handler belongs to its Window realm, not to a script function
+        // that happens to call setAttribute.
+        let suspended = self.suspend_scopes();
+        let environment = std::mem::take(&mut self.environment);
+        let prior_filename = self.script_filename.take();
+        let result = self.create_function(name.as_deref(), parameters, body, *kind, *strict);
+        self.script_filename = prior_filename;
+        self.environment = environment;
+        self.resume_scopes(suspended);
+        if let Ok(ref value) = result {
+            self.attach_function_source(value, source);
+        }
+        result
+    }
+
+    fn apply_body_load_content(
+        &mut self,
+        realm: RealmId,
+        source: Option<&str>,
+    ) -> Result<(), JsError> {
+        let window = self.realm.global_of(realm);
+        let Some(source) = source else {
+            self.realm.set_property_str(window, "onload", JsValue::Null);
+            return self.window_load_idl_changed(realm);
+        };
+        self.activate_window_load_slot(realm)?;
+        let handler = match self.with_realm(realm, |runtime| runtime.compile_body_load(source)) {
+            Ok(handler) => handler,
+            Err(error) if error.kind() == JsErrorKind::ResourceLimit => return Err(error),
+            Err(error) => {
+                // Invalid content becomes a null callback, but its order slot
+                // persists so a later valid replacement runs in the same place.
+                // The runtime does not yet model lazy content-handler compilation.
+                if self.console_messages.len() >= MAX_BUFFERED_CONSOLE_MESSAGES {
+                    self.console_messages.remove(0);
+                }
+                self.console_messages
+                    .push(crate::runtime::types::ConsoleMessage {
+                        level: crate::runtime::types::ConsoleLevel::Error,
+                        text: format!("Invalid body onload: {}", error.message()),
+                    });
+                JsValue::Null
+            }
+        };
+        self.realm.set_property_str(window, "onload", handler);
+        Ok(())
+    }
+
+    /// Notice a parser-created body at the script position or before the
+    /// native load event. Unchanged markup never overwrites a later IDL write.
+    pub(super) fn sync_body_load_content(
+        &mut self,
+        dom: &Dom,
+        realm: RealmId,
+        parser_boundary: bool,
+    ) -> Result<(), JsError> {
+        let Some(document) = self.contexts[realm.0].document else {
+            return Ok(());
+        };
+        let Some(node) = document_body(dom, document) else {
+            return Ok(());
+        };
+        if parser_boundary
+            && self.body_load_content[realm.0].is_none()
+            && let Some(owner) = self.parser_script_owners.last().copied()
+        {
+            // External non-async defer scripts run after parsing, even if
+            // the script element is in the head. A parser-blocking head script
+            // still precedes the body's start tag.
+            let deferred = is_html_element(dom, owner, "script")
+                && dom
+                    .attribute_ns(owner, None, "src")?
+                    .is_some_and(|src| !src.trim().is_empty())
+                && dom.attribute_ns(owner, None, "defer")?.is_some()
+                && dom.attribute_ns(owner, None, "async")?.is_none();
+            if !deferred {
+                let mut ancestor = Some(owner);
+                while let Some(parent) = ancestor {
+                    if parent == node {
+                        break;
+                    }
+                    ancestor = dom.parent(parent);
+                }
+                if ancestor.is_none() {
+                    return Ok(());
+                }
+            }
+        }
+        let source = dom.attribute_ns(node, None, "onload")?;
+        let previous = self.body_load_content[realm.0].as_ref();
+        if previous.is_some_and(|old| old.node == node && old.source.as_deref() == source) {
+            return Ok(());
+        }
+        // Removing the attribute on the same body clears its reflected handler.
+        // Merely replacing a body with one that has no onload does not clear a
+        // Window handler assigned by script.
+        let apply = source.is_some()
+            || previous.is_some_and(|old| old.node == node && old.source.is_some());
+        if apply {
+            self.apply_body_load_content(realm, source)?;
+        }
+        self.body_load_content[realm.0] = Some(BodyLoadContent {
+            node,
+            source: source.map(str::to_owned),
+        });
+        Ok(())
+    }
+
+    /// The content-attribute write applies even on an alternative body owned
+    /// by this browsing context. A windowless document has no Window handler.
+    pub(in crate::runtime) fn body_load_attribute_changed(
+        &mut self,
+        dom: &Dom,
+        node: NodeId,
+        attribute: &str,
+    ) -> Result<(), JsError> {
+        if !attribute.eq_ignore_ascii_case("onload") || !is_html_element(dom, node, "body") {
+            return Ok(());
+        }
+        let Some(document) = dom.node_document(node) else {
+            return Ok(());
+        };
+        let Some(realm) = self.realm_of_document(document) else {
+            return Ok(());
+        };
+        let source = dom.attribute_ns(node, None, "onload")?.map(str::to_owned);
+        self.apply_body_load_content(realm, source.as_deref())?;
+        if document_body(dom, document) == Some(node) {
+            self.body_load_content[realm.0] = Some(BodyLoadContent { node, source });
+        }
+        Ok(())
+    }
+}

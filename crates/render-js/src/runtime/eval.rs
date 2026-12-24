@@ -5305,6 +5305,9 @@ impl JsRuntime {
             }
             binding.initialized = true;
             if self.realm.set_global(name, value) {
+                if kind == VariableKind::Var && name == "onload" {
+                    self.window_load_idl_changed(self.current_realm())?;
+                }
                 return Ok(());
             }
             if kind == VariableKind::Var {
@@ -5713,7 +5716,17 @@ impl JsRuntime {
             return Err(JsError::reference(format!("{name} is not defined")));
         }
         // A failed [[Set]] throws only in strict code (PutValue, ECMA-262 6.2.5.6).
-        if self.realm.set_global(name, value) || !self.code_is_strict() {
+        let set = self.realm.set_global(name, value);
+        if set
+            && name == "onload"
+            && self
+                .global_bindings()
+                .get(name)
+                .is_none_or(|binding| binding.kind == VariableKind::Var)
+        {
+            self.window_load_idl_changed(self.current_realm())?;
+        }
+        if set || !self.code_is_strict() {
             Ok(())
         } else {
             Err(JsError::type_error(format!(
@@ -6367,7 +6380,17 @@ impl JsRuntime {
                 }
                 property if window_reflecting_body_handler(dom, node, property) => {
                     // A body's forwarded handler is the Window's own handler.
-                    let window = self.realm.global_object();
+                    let window = if property == "onload" {
+                        let Some(realm) = dom
+                            .node_document(node)
+                            .and_then(|document| self.realm_of_document(document))
+                        else {
+                            return Ok(JsValue::Null);
+                        };
+                        self.realm.global_of(realm)
+                    } else {
+                        self.realm.global_object()
+                    };
                     return Ok(self
                         .realm
                         .get_property(window, property)
@@ -7266,8 +7289,19 @@ impl JsRuntime {
                             JsValue::Object(Self::require_callable_object(&value, &self.realm)?)
                         }
                     };
-                    let window = self.realm.global_object();
-                    self.realm.set_property_str(window, property, handler);
+                    if property == "onload" {
+                        if let Some(realm) = dom
+                            .node_document(node)
+                            .and_then(|document| self.realm_of_document(document))
+                        {
+                            let window = self.realm.global_of(realm);
+                            self.realm.set_property_str(window, property, handler);
+                            self.window_load_idl_changed(realm)?;
+                        }
+                    } else {
+                        let window = self.realm.global_object();
+                        self.realm.set_property_str(window, property, handler);
+                    }
                     return Ok(());
                 }
                 if property.starts_with("on") && property.len() > 2 {
@@ -7346,7 +7380,13 @@ impl JsRuntime {
             }
             _ => {}
         }
-        self.set_value(dom, object, property, value)
+        self.set_value(dom, object, property, value)?;
+        if property == "onload"
+            && let Some(realm) = self.realm_of_global(object)
+        {
+            self.window_load_idl_changed(realm)?;
+        }
+        Ok(())
     }
 
     /// `IsConstructor` (§7.2.5): mirrors the constructor arms of

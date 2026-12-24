@@ -80,6 +80,11 @@ impl JsRuntime {
                     name.push_str("class");
                 }
                 dom.set_attribute(node, name.clone(), value.to_lossy())?;
+                if name.eq_ignore_ascii_case("onload")
+                    && dom.attribute_ns(node, None, "onload")?.is_some()
+                {
+                    self.body_load_attribute_changed(dom, node, &name)?;
+                }
                 self.canvas_dimension_attribute_set(dom, node, &name);
                 Ok(JsValue::Undefined)
             }

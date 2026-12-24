@@ -350,6 +350,9 @@ impl JsRuntime {
         self.steps_remaining = self.limits.max_execution_steps;
         self.calls_active = 0;
         self.dom_nodes_created = 0;
+        // Document module entries are scheduled after parsing. Its body
+        // content handler must already be active before a module replaces it.
+        self.sync_body_load_content(dom, self.current_realm(), false)?;
         self.active_script_kinds.push(true);
         let suspended = self.suspend_scopes();
         let saved = std::mem::take(&mut self.environment);

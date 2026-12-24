@@ -1875,13 +1875,24 @@ impl<'a> Tokenizer<'a> {
         }
 
         let after_ampersand = self.offset;
-        let map = named_entities();
         let remaining = self.remaining();
-        let max_len = remaining.len().min(max_named_entity_len());
+        let limit = max_named_entity_len();
+        // All named references are ASCII alphanumeric names with an optional
+        // terminal semicolon. Do not hash prefixes containing text, quotes,
+        // punctuation or a partial UTF-8 scalar following the name.
+        let prefix_len = remaining
+            .bytes()
+            .take(limit)
+            .take_while(u8::is_ascii_alphanumeric)
+            .count();
+        if prefix_len == 0 {
+            return None;
+        }
+        let has_terminator = remaining.as_bytes().get(prefix_len) == Some(&b';');
+        let max_len = (prefix_len + usize::from(has_terminator)).min(limit);
+        let map = named_entities();
         for length in (1..=max_len).rev() {
-            let Some(candidate) = remaining.get(..length) else {
-                continue;
-            };
+            let candidate = &remaining[..length];
             let Some(value) = map.get(candidate) else {
                 continue;
             };
@@ -1907,9 +1918,16 @@ impl<'a> Tokenizer<'a> {
             return Some((*value).to_owned());
         }
 
-        if self
-            .peek_char()
-            .is_some_and(|character| character.is_ascii_alphanumeric())
+        // No named reference matched. The ambiguous ampersand state emits
+        // the ASCII-alphanumeric run literally and raises an unknown-named-
+        // character-reference error *only* at a following semicolon. A raw
+        // query separator such as &foo=1 is not that error. Continue scanning
+        // beyond the bounded lookup prefix for an arbitrarily long name.
+        // https://html.spec.whatwg.org/multipage/parsing.html#ambiguous-ampersand-state
+        if remaining[prefix_len..]
+            .bytes()
+            .find(|byte| !byte.is_ascii_alphanumeric())
+            == Some(b';')
         {
             self.error_at(
                 ampersand_offset,
@@ -2176,6 +2194,154 @@ mod tests {
         // about the document.
         let (_, terminated) = tokenize("FOO&gt;BAR");
         assert!(terminated.is_empty(), "a terminated reference is silent");
+    }
+
+    // WHATWG HTML, character reference / named character reference /
+    // ambiguous ampersand states. Keep literal ampersands in query strings,
+    // and report unknown names only if the entire ASCII-alphanumeric run ends
+    // in ';'. These values exercise the parser, not only the entity table.
+    fn reference_text(input: &str) -> (String, Vec<HtmlParseErrorCode>) {
+        let (tokens, errors) = tokenize(input);
+        let text = tokens
+            .into_iter()
+            .filter_map(|token| match token {
+                Token::Character(data) => Some(data),
+                _ => None,
+            })
+            .collect();
+        (text, errors)
+    }
+
+    fn reference_attribute(input: &str) -> (String, Vec<HtmlParseErrorCode>) {
+        let (tokens, errors) = tokenize(input);
+        let Token::StartTag(tag) = &tokens[0] else {
+            panic!("expected tag");
+        };
+        (tag.attributes[0].value.clone(), errors)
+    }
+
+    #[test]
+    fn ambiguous_ampersand_only_reports_a_terminated_unknown_name() {
+        use HtmlParseErrorCode::UnknownNamedCharacterReference as Unknown;
+        for value in [
+            "?a=b&foo=1&bar=2",
+            "a&unknown",
+            "&unknown-é;",
+            "&;",
+            "&é;",
+            "&abc-;",
+        ] {
+            assert_eq!(reference_text(value), (value.to_owned(), vec![]), "{value}");
+            assert_eq!(
+                reference_attribute(&format!("<a href='{value}'>")),
+                (value.to_owned(), vec![]),
+                "{value}"
+            );
+        }
+        for value in ["&unknown;", "&abc123;", "&0;", "literal &unknown; &foo=bar"] {
+            assert_eq!(
+                reference_text(value),
+                (value.to_owned(), vec![Unknown]),
+                "{value}"
+            );
+            assert_eq!(
+                reference_attribute(&format!("<a href='{value}'>")),
+                (value.to_owned(), vec![Unknown]),
+                "{value}"
+            );
+        }
+        // A semicolon well beyond the longest named reference still matters.
+        let long = format!("&{};", "xyz".repeat(80));
+        assert_eq!(reference_text(&long), (long, vec![Unknown]));
+    }
+
+    #[test]
+    fn named_reference_longest_match_and_legacy_attribute_ambiguity() {
+        use HtmlParseErrorCode::MissingSemicolonAfterCharacterReference as Missing;
+        assert_eq!(reference_text("&notin;"), ("∉".to_owned(), vec![]));
+        assert_eq!(
+            reference_text("&notit;"),
+            ("¬it;".to_owned(), vec![Missing])
+        );
+        assert_eq!(reference_text("&copy=1"), ("©=1".to_owned(), vec![Missing]));
+        for input in ["<a x='&notit;'>", "<a x=\"&notit;\">", "<a x=&notit;>"] {
+            assert_eq!(reference_attribute(input), ("&notit;".to_owned(), vec![]));
+        }
+        assert_eq!(
+            reference_attribute("<a x='&copy=1'>"),
+            ("&copy=1".to_owned(), vec![])
+        );
+        assert_eq!(
+            reference_attribute("<a x='&notin;'>"),
+            ("∉".to_owned(), vec![])
+        );
+        assert_eq!(
+            reference_attribute("<a x='&copy!'>"),
+            ("©!".to_owned(), vec![Missing])
+        );
+        assert_eq!(
+            reference_text("&CounterClockwiseContourIntegral;"),
+            ("∳".to_owned(), vec![])
+        );
+        assert_eq!(
+            reference_text("&NotEqualTilde;"),
+            ("≂\u{0338}".to_owned(), vec![])
+        );
+        assert_eq!(reference_text("&fjlig;"), ("fj".to_owned(), vec![]));
+        assert_eq!(reference_text("&Afr;"), ("𝔄".to_owned(), vec![]));
+        assert_eq!(reference_text("&Tab;"), ("\t".to_owned(), vec![]));
+        assert_eq!(reference_text("&amp;copy;"), ("&copy;".to_owned(), vec![]));
+    }
+
+    #[test]
+    fn numeric_reference_sanitization_and_error_codes() {
+        use HtmlParseErrorCode as E;
+        for (source, expected, error) in [
+            ("&#0;", "\u{fffd}", E::NullCharacterReference),
+            ("&#xD800;", "\u{fffd}", E::SurrogateCharacterReference),
+            (
+                "&#x110000;",
+                "\u{fffd}",
+                E::CharacterReferenceOutsideUnicodeRange,
+            ),
+            (
+                "&#9999999999999999999999;",
+                "\u{fffd}",
+                E::CharacterReferenceOutsideUnicodeRange,
+            ),
+            ("&#xFDD0;", "\u{fdd0}", E::NoncharacterCharacterReference),
+            (
+                "&#x10FFFF;",
+                "\u{10ffff}",
+                E::NoncharacterCharacterReference,
+            ),
+            ("&#x80;", "€", E::ControlCharacterReference),
+            ("&#x81;", "\u{81}", E::ControlCharacterReference),
+            ("&#x9F;", "Ÿ", E::ControlCharacterReference),
+            ("&#13;", "\r", E::ControlCharacterReference),
+            ("&#65", "A", E::MissingSemicolonAfterCharacterReference),
+            (
+                "&#x;",
+                "&#x;",
+                E::AbsenceOfDigitsInNumericCharacterReference,
+            ),
+            ("&#;", "&#;", E::AbsenceOfDigitsInNumericCharacterReference),
+        ] {
+            assert_eq!(
+                reference_text(source),
+                (expected.to_owned(), vec![error]),
+                "{source}"
+            );
+            assert_eq!(
+                reference_attribute(&format!("<a x='{source}'>")),
+                (expected.to_owned(), vec![error]),
+                "{source}"
+            );
+        }
+        assert_eq!(
+            reference_text("&#9;&#10;&#12;&#x1F600;"),
+            ("\t\n\u{c}😀".to_owned(), vec![])
+        );
     }
 
     #[test]

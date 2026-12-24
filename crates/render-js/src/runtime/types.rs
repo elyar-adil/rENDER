@@ -274,7 +274,15 @@ impl std::fmt::Debug for ArgumentsMap {
 /// when script logs past it so a chatty page cannot exhaust memory.
 pub(super) const MAX_BUFFERED_CONSOLE_MESSAGES: usize = 4096;
 
-/// One registration made with `addEventListener` (DOM Standard §2.7).
+/// The distinct registration algorithms: addEventListener stores a callback,
+/// while a Window load event handler has stable order and a replaceable value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListenerKind {
+    Regular,
+    WindowLoadHandler,
+}
+
+/// One registration in the event listener list (DOM Standard §2.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Listener {
     /// A function, or an object whose `handleEvent` method is called.
@@ -282,6 +290,9 @@ pub(super) struct Listener {
     pub(super) capture: bool,
     pub(super) once: bool,
     pub(super) passive: bool,
+    /// The distinct Window.onload event-handler registration. Its callback
+    /// field is a unique identity, while the current Window property is called.
+    pub(super) kind: ListenerKind,
 }
 
 /// One stop on an event's path.

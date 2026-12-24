@@ -422,7 +422,7 @@ impl JsRuntime {
                 _ => Some(text_content(dom, script)),
             };
             if let Some(source) = source {
-                let _ = self.execute(dom, &source);
+                let _ = self.execute_parser_script(dom, &source, None, script);
             }
         }
     }
@@ -453,15 +453,17 @@ impl JsRuntime {
     }
 
     /// Fires `load` at the window of `realm`, after its document's scripts ran.
-    /// The event is aimed at the document, which is how every window event here
-    /// reaches the window.
+    /// The legacy target override exposes the document, not a second invocation
+    /// at the document.
     fn dispatch_window_load(&mut self, dom: &mut Dom, realm: RealmId) -> Result<(), JsError> {
         let Some(document) = self.contexts[realm.0].document else {
             return Ok(());
         };
         self.with_realm(realm, |runtime| {
+            runtime.ensure_prelude(dom);
+            runtime.sync_body_load_content(dom, realm, false)?;
             let event = runtime.create_event_object("load", false, false, false, true)?;
-            runtime.dispatch_prepared_event(dom, document, event, "load", false)
+            runtime.dispatch_prepared_page_load(dom, document, event, realm)
         })?;
         Ok(())
     }

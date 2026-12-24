@@ -154,3 +154,32 @@ and both were bugs before they were features:
   and the opening delimiter is consumed first. Without that, the empty value
   `""` reads as an unterminated node and a value containing its own closing
   character ends early.
+
+### Named character references
+
+The standalone data check covers the same 2,231 keys as WPT's
+`html/syntax/parsing/named-character-references.html` using the HTML fragment
+parser directly. It checks the locked `entities = 1.0.2-rc.1` table in both
+directions and actual fragment text content, including 106 legacy names without
+a semicolon and 93 multi-codepoint names. It does not exercise the JS harness
+itself. Use the repository's existing pinned WPT revision
+`c7fdee80f3f17b4e9813964916afdfd57ace863f`:
+
+```sh
+rev=c7fdee80f3f17b4e9813964916afdfd57ace863f
+curl -fL "https://raw.githubusercontent.com/web-platform-tests/wpt/$rev/html/syntax/parsing/named-character-references-data.js" -o named-character-references-data.js
+# Expected SHA-256:
+# a7321490fad2b7b8001e2285ed1006b7d2284db63272789f6f88505206ff843f
+cargo run --locked -p render-html --example named_references_wpt -- named-character-references-data.js
+```
+
+The official `resources/entities01.dat` and `entities02.dat` in the existing
+tree-construction runner cover actual DOM trees and parse-error counts.
+At the above revision they contributed 202 (test, scripting-mode) pairs.
+The tokenizer's regression tests additionally cover valid raw query separators,
+unknown semicolon-terminated references, longest match, legacy attribute
+ambiguity, multi-codepoint entities, numeric overflow/surrogates/noncharacters,
+and Windows-1252 control references. As specified by the WHATWG
+[ambiguous ampersand state](https://html.spec.whatwg.org/multipage/parsing.html#ambiguous-ampersand-state),
+an unmatched alphanumeric sequence produces an unknown-reference error only if
+it terminates with a semicolon; ordinary unencoded query separators do not.

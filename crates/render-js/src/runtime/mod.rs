@@ -49,6 +49,7 @@ use self::nested::{BrowsingContextRecord, FrameState, InternalTask};
 mod async_iteration;
 #[cfg(test)]
 mod bigint_tests;
+mod body_load;
 pub(crate) mod builtins;
 #[cfg(test)]
 mod call_path_tests;
@@ -307,6 +308,7 @@ pub struct JsRuntime {
     /// Window listeners by event type, one map per realm, indexed by
     /// [`RealmId`]: a browsing context's `window` is not the page's.
     window_event_handlers: Vec<BTreeMap<String, Vec<types::Listener>>>,
+    body_load_content: Vec<Option<body_load::BodyLoadContent>>,
     /// The browsing context each realm is, indexed by [`RealmId`].
     contexts: Vec<BrowsingContextRecord>,
     /// The state of each connected iframe. See [`FrameState`].
@@ -585,6 +587,7 @@ impl JsRuntime {
             regex_cache: std::collections::HashMap::new(),
             console_messages: Vec::new(),
             window_event_handlers: vec![BTreeMap::new()],
+            body_load_content: vec![None],
             contexts: vec![BrowsingContextRecord::own(
                 Some(dom.document()),
                 document_url.clone(),
@@ -682,6 +685,7 @@ impl JsRuntime {
             .push(types::GlobalBindingMap::default());
         self.modules.push(BTreeMap::new());
         self.window_event_handlers.push(BTreeMap::new());
+        self.body_load_content.push(None);
         self.contexts.push(context);
     }
 
@@ -1407,6 +1411,12 @@ impl JsRuntime {
         extra_properties: &[(&str, JsValue)],
     ) -> Result<bool, JsError> {
         self.ensure_prelude(dom);
+        if (matches!(event_type, "load" | "DOMContentLoaded")
+            || event_type == "readystatechange" && self.ready_state != DocumentReadyState::Loading)
+            && let Some(realm) = self.realm_of_document(target)
+        {
+            self.sync_body_load_content(dom, realm, false)?;
+        }
         // Native input uses the appropriate interface and inherited
         // prototype, unlike a script's generic Event constructor.
         let interface = match event_type {
@@ -1438,8 +1448,13 @@ impl JsRuntime {
         self.calls_active = 0;
         self.dom_nodes_created = 0;
         self.environment.clear();
-        let default_enabled =
-            self.dispatch_prepared_event(dom, target, event, event_type, bubbles)?;
+        let default_enabled = if event_type == "load"
+            && let Some(realm) = self.realm_of_document(target)
+        {
+            self.dispatch_prepared_page_load(dom, target, event, realm)?
+        } else {
+            self.dispatch_prepared_event(dom, target, event, event_type, bubbles)?
+        };
         self.queue_mutation_deliveries(dom);
         Ok(default_enabled)
     }
@@ -1837,6 +1852,7 @@ impl JsRuntime {
         self.calls_active = 0;
         self.dom_nodes_created = 0;
         self.environment.clear();
+        self.sync_body_load_content(dom, self.current_realm(), true)?;
         // A script that knows its URL reports it in uncaught-error events and
         // in the frames of the errors it creates. A script without one keeps
         // the filename the caller established (and an inline script keeps the
