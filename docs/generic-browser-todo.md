@@ -68,12 +68,25 @@ labelled as a deviation with its reason, not disguised as conformance.
 - Implement `Promise`, async continuation scheduling, and timer semantics correctly enough for modern app bootstraps.
 - Expand language coverage for modern syntax used by current frameworks.
 - Improve module-script support, including dependency loading and execution order.
+- Finish weak collection GC semantics. The object-identity index only removes
+  lookup and cloning costs; the collector still marks weak collection entries
+  strongly. Implement the ephemeron reachability fixed point, reclaim dead
+  entries and synchronize the derived identity index. Provide a genuine
+  test262 `$262.gc` host hook only after it exercises the real collector;
+  do not stub it or special-case the deep WeakMap regression. See
+  [test262.md](test262.md) for the measured remaining failures.
 
 ## Priority 2: DOM and Web APIs
 
 - Expand DOM mutation APIs used by hydration frameworks.
 - Implement missing query, traversal, and attribute reflection behavior.
 - Add event dispatch/bubbling/capture behavior closer to browsers.
+- Connect native pointer movement to trusted DOM `pointermove` and
+  `mousemove`, with correct target, coordinates, propagation and boundary
+  events. The current desktop updates native hover styling but these listeners
+  do not run; the native `scroll` listener does. Verify actual pointer motion
+  between distinct elements and a subsequent scroll mutate separate visible
+  markers without changing selection, click defaults or CSS hover.
 - Improve network-facing APIs needed by app bootstraps such as `fetch`-adjacent behavior if the engine chooses to support them.
 
 ## Priority 3: Custom Elements and Shadow DOM
@@ -88,18 +101,43 @@ labelled as a deviation with its reason, not disguised as conformance.
 - Make stylesheet, script, image, and module loading order more browser-accurate.
 - Model blocking vs deferred script behavior more precisely.
 - Add caching and retry behavior without changing render semantics per site.
+- Define a security-conscious local-file origin/resource policy and load local
+  linked stylesheets and images from a local HTML document. Native `file://`
+  HTML opens today, but those resource loaders reject the file scheme. Test
+  relative CSS, imports, images and fragment links; a remote web page must
+  never gain access to local private files.
 
 ## Priority 5: Layout and Painting Gaps
 
 - Continue improving flex, grid, replaced elements, transforms, sticky positioning, and pseudo-elements through generic tests.
 - Add more interoperable handling for intrinsic sizing and shrink-to-fit behavior.
 - Improve SVG-as-image support and other replaced content behavior.
+- Expand retained compositor coverage of nested sticky/stacking/transform and
+  clip scopes without disabling the correctness fallback. Actual offline
+  page replays refused nested scopes; use a generic fixture and compare
+  full-raster output at multiple scroll offsets/DPRs before accepting a fast
+  path. Verify full render changing a scene from compositable to
+  non-compositable cannot retain a stale layer tree. Retain direct, ancestor,
+  descendant and complex hover correctness, and avoid unnecessary full
+  cascade/layout on an unrelated pointer-state change.
+- Improve grid/sidebar/navigation geometry through generic reduced cases:
+  offline real-page replays showed a table of contents occupying the initial
+  viewport and overlapping navigation/breadcrumb rows. Validate fully loaded
+  pages before attributing every difference to layout.
 
 ## Priority 6: Compatibility Test Strategy
 
 - Convert every real-page failure into a generic reduced test when possible.
 - Keep fixture regressions, but map each fix back to an engine capability rather than a site name.
 - Use WebKit-style and reduced fixtures to prove behavior, not host checks.
+- Extend release-quality acceptance beyond composed/headless PNGs: actual
+  native window pixels must show visible chrome and a known page patch;
+  measure cold/warm URL navigation, refresh, scroll, click and tabs on both
+  deterministic offline fixtures and representative public domains over a
+  permitted normal network. Separate transport latency from cascade, layout,
+  paint and present latency (p50/p95); do not call partial static replay a
+  fully loaded live site, or packaging success alone browser readiness.
+  Treat 16.7ms as a measurable frame-budget target, not a current claim.
 
 ## Current Examples of Valid Generic Work
 

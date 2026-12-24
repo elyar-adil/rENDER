@@ -779,7 +779,10 @@ impl JsRuntime {
     ) -> Result<Option<JsValue>, JsError> {
         let mut current = self.realm.object(object).and_then(JsObject::prototype);
         while let Some(candidate) = current {
-            if matches!(self.realm.host(candidate), Some(ObjectHost::Proxy { .. })) {
+            if matches!(
+                self.realm.host_ref(candidate),
+                Some(ObjectHost::Proxy { .. })
+            ) {
                 let key = PropertyName::String(property.to_owned());
                 return self
                     .proxy_get_property(dom, candidate, &key, JsValue::Object(object))

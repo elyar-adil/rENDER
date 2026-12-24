@@ -2255,6 +2255,15 @@ pub(crate) enum CollectionKind {
     WeakSet,
 }
 
+/// Derived lookup index for object keys in a weak collection. The collection's
+/// entry vector remains authoritative (including for GC tracing); object IDs
+/// are stable arena identities, never moved or reused by the collector.
+/// Symbol keys still use the existing `SameValueZero` path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WeakObjectIndex {
+    pub(crate) positions: HashMap<ObjectId, usize>,
+}
+
 impl CollectionKind {
     pub(crate) const fn is_map(self) -> bool {
         matches!(self, Self::Map | Self::WeakMap)
@@ -2904,6 +2913,7 @@ pub(crate) enum ObjectHost {
     Collection {
         kind: CollectionKind,
         entries: Vec<(JsValue, JsValue)>,
+        weak_objects: Option<Box<WeakObjectIndex>>,
     },
     /// A live `Array` or `TypedArray` iterator (ECMA-262 23.1.5
     /// `CreateArrayIterator`). Each step reads the target's length, so a write or
@@ -14593,6 +14603,7 @@ impl Realm {
             host: ObjectHost::Collection {
                 kind,
                 entries: Vec::new(),
+                weak_objects: kind.is_weak().then(Box::default),
             },
             ..JsObject::default()
         })

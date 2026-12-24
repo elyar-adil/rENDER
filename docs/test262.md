@@ -82,6 +82,22 @@ staging:   pass=2427  fail=350   skip=8   unsupported=0 timeout=6 crash=0
 
 全量扫描不应因普通 `fail` 或 `unsupported` 中断，而是输出真实总量、分类计数、失败簇和有限样本，作为适配优先级依据；但引擎 panic、资源失控或 runner 基础设施错误必须使扫描失败。严格回归门禁仍需从全量结果中维护已支持集合，确保已经适配的语义不会退化。不得把支持集合的通过率描述为完整 test262 通过率。
 
+## WeakMap / WeakSet 局部性能与剩余语义缺口
+
+固定 revision 的 WeakMap 281 个变体、WeakSet 170 个变体在对象标识索引优化前后
+保持完全相同的分类结果（分别 279 pass / 2 fail、168 pass / 2 fail；失败均为
+构造器跨 Realm 原型身份不一致）。这 451 个变体不是全量 test262 结果。
+
+官方 `staging/sm/regress/regress-1507322-deep-weakmap.js` 的旧实现两个变体均
+timeout。对象索引和避免复制 entry vector 后，在相同 release profile 及 30 秒
+单文件硬超时下，两变体完成为真实 fail（`callee.gc` 不存在或不可调用），
+无 timeout、crash；通过数不变。不能把这个性能修复报告为 WeakMap GC 语义通过。
+
+下一步：实现真实 `$262.gc` host hook 和弱集合 ephemeron reachability fixed-point，
+使死键/值正确回收并同步派生索引；当前 collector 仍强标记 weak collection
+entry vector。禁止用空 hook、按测试路径特判或删除用例改变判定。继续单独追踪
+跨 Realm 构造器原型语义；本轮不修改全量 baseline。
+
 ## 更新固定版本
 
 不要直接跟随 `main` 修改基线。更新版本时：

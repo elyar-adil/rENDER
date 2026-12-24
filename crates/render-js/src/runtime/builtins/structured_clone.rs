@@ -107,7 +107,7 @@ impl JsRuntime {
                 let flags = compiled.compiled.flags().describe().clone();
                 self.clone_regexp(&source, &flags)
             }
-            Some(ObjectHost::Collection { kind, entries }) => {
+            Some(ObjectHost::Collection { kind, entries, .. }) => {
                 // A weak collection is not in the algorithm's serializable set,
                 // and its entries are not observable, so it throws rather than
                 // cloning as an empty strong collection.
@@ -247,6 +247,7 @@ impl JsRuntime {
             *host = ObjectHost::Collection {
                 kind,
                 entries: cloned,
+                weak_objects: None,
             };
         }
         Ok(JsValue::Object(object))

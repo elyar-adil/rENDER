@@ -108,6 +108,126 @@ impl SelectorList {
     }
 }
 
+/// A conservative summary of which element hover states can affect selector
+/// matching in one rendered document. A direct `:hover` can only change a
+/// selector if its compound's required static key also matches the changed
+/// element. Functional/relational/shadow/scope selectors remain conservative.
+#[derive(Clone, Debug, Default)]
+pub struct HoverDependencies {
+    any: bool,
+    keys: HashSet<HoverKey>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum HoverKey {
+    Id(String),
+    Class(String),
+    Type(String),
+    Attribute(String),
+}
+
+impl HoverDependencies {
+    /// Unknown or complex dependencies require a style pass on any change.
+    #[must_use]
+    pub fn conservative() -> Self {
+        Self {
+            any: true,
+            keys: HashSet::new(),
+        }
+    }
+
+    /// Adds all selectors in a rule or scoping boundary. In a shadow tree or
+    /// scope boundary, matching can involve a different node, so only absence
+    /// of hover is optimized.
+    pub fn include(&mut self, selectors: &SelectorList, conservative: bool) {
+        if self.any {
+            return;
+        }
+        for selector in selectors.selectors() {
+            if !selector.contains_hover() {
+                continue;
+            }
+            if conservative
+                || selector
+                    .compounds
+                    .iter()
+                    .any(CompoundSelector::complex_hover)
+            {
+                self.any = true;
+                return;
+            }
+            for compound in &selector.compounds {
+                if !compound
+                    .simple
+                    .iter()
+                    .any(|simple| matches!(simple, SimpleSelector::Pseudo(PseudoClass::Hover)))
+                {
+                    continue;
+                }
+                // One required key is enough to reject a changed node safely;
+                // more keys may save additional work but cannot be necessary
+                // for correctness. Prefer an id/class over a tag name.
+                let key = compound
+                    .simple
+                    .iter()
+                    .find_map(|simple| match simple {
+                        SimpleSelector::Id(id) => Some(HoverKey::Id(id.to_ascii_lowercase())),
+                        SimpleSelector::Class(class) => {
+                            Some(HoverKey::Class(class.to_ascii_lowercase()))
+                        }
+                        SimpleSelector::Attribute(attr) => {
+                            Some(HoverKey::Attribute(attr.name.to_ascii_lowercase()))
+                        }
+                        SimpleSelector::Pseudo(_) => None,
+                    })
+                    .or_else(|| {
+                        compound
+                            .type_selector
+                            .as_ref()?
+                            .name
+                            .as_ref()
+                            .map(|name| HoverKey::Type(name.to_ascii_lowercase()))
+                    });
+                let Some(key) = key else {
+                    self.any = true;
+                    return;
+                };
+                self.keys.insert(key);
+            }
+        }
+    }
+
+    /// Whether a changed member of the hovered ancestor set could change any
+    /// selector. Case-insensitive checks are deliberately broader than actual
+    /// selector matching (including quirks mode and foreign namespaces).
+    #[must_use]
+    pub fn may_affect(&self, dom: &Dom, changed: impl IntoIterator<Item = NodeId>) -> bool {
+        changed.into_iter().any(|node| {
+            if self.any {
+                return true;
+            }
+            let Some(data) = element_data(dom, node) else {
+                return false;
+            };
+            self.keys.iter().any(|key| match key {
+                HoverKey::Id(id) => {
+                    attribute_value(data, "id").is_some_and(|value| value.eq_ignore_ascii_case(id))
+                }
+                HoverKey::Class(class) => attribute_value(data, "class").is_some_and(|value| {
+                    value
+                        .split_ascii_whitespace()
+                        .any(|token| token.eq_ignore_ascii_case(class))
+                }),
+                HoverKey::Type(name) => data.local_name.eq_ignore_ascii_case(name),
+                HoverKey::Attribute(name) => data
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.local_name.eq_ignore_ascii_case(name)),
+            })
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ComplexSelector {
     compounds: Vec<CompoundSelector>,
@@ -115,6 +235,10 @@ pub struct ComplexSelector {
 }
 
 impl ComplexSelector {
+    fn contains_hover(&self) -> bool {
+        self.compounds.iter().any(CompoundSelector::contains_hover)
+    }
+
     /// Whether any compound in this selector names `pseudo` as a
     /// non-functional pseudo-element. Used to skip generated-content work on
     /// documents whose stylesheets never mention `::before`/`::after`.
@@ -357,6 +481,29 @@ struct PseudoElementSelector {
 }
 
 impl CompoundSelector {
+    fn contains_hover(&self) -> bool {
+        self.simple.iter().any(|simple| match simple {
+            SimpleSelector::Pseudo(pseudo) => pseudo.contains_hover(),
+            _ => false,
+        }) || self
+            .pseudo_element
+            .as_ref()
+            .and_then(|pseudo| pseudo.slotted.as_ref())
+            .is_some_and(|list| list.selectors().iter().any(ComplexSelector::contains_hover))
+    }
+
+    fn complex_hover(&self) -> bool {
+        self.simple.iter().any(|simple| match simple {
+            SimpleSelector::Pseudo(PseudoClass::Hover) => false,
+            SimpleSelector::Pseudo(PseudoClass::Host(_) | PseudoClass::HostContext(_)) => true,
+            SimpleSelector::Pseudo(pseudo) => pseudo.contains_hover(),
+            _ => false,
+        }) || self
+            .pseudo_element
+            .as_ref()
+            .is_some_and(|pseudo| pseudo.slotted.is_some() || pseudo.part.is_some())
+    }
+
     fn has_any_pseudo_element(&self) -> bool {
         self.pseudo_element.is_some()
             || self.simple.iter().any(|simple| match simple {
@@ -490,6 +637,25 @@ enum PseudoClass {
 }
 
 impl PseudoClass {
+    fn contains_hover(&self) -> bool {
+        fn list_contains(list: &SelectorList) -> bool {
+            list.selectors().iter().any(ComplexSelector::contains_hover)
+        }
+        match self {
+            Self::Hover => true,
+            Self::Is(list) | Self::Where(list) | Self::Not(list) | Self::HostContext(list) => {
+                list_contains(list)
+            }
+            Self::Has(relative) => relative.iter().any(|item| item.selector.contains_hover()),
+            Self::Host(list) => list.as_ref().is_some_and(list_contains),
+            Self::NthChild(expression)
+            | Self::NthLastChild(expression)
+            | Self::NthOfType(expression)
+            | Self::NthLastOfType(expression) => expression.of.as_ref().is_some_and(list_contains),
+            _ => false,
+        }
+    }
+
     fn has_any_pseudo_element(&self) -> bool {
         match self {
             Self::Is(list) | Self::Where(list) | Self::Not(list) => list.has_any_pseudo_element(),
@@ -2957,6 +3123,66 @@ mod tests {
                 .expect("valid")
                 .css,
             ":is(.foo) [data-q='&']"
+        );
+    }
+
+    #[test]
+    fn hover_invalidation_checks_static_keys_and_conservatively_handles_relational_selectors() {
+        let parsed = parse_document(
+            "<!doctype html><div id=container><a id=link class=action data-foo=yes><span id=child></span></a><p id=other></p></div>",
+        );
+        let dom = &parsed.dom;
+        let node = |id| {
+            select_all(
+                dom,
+                dom.document(),
+                &parse_selector_list(id).unwrap(),
+                &MatchContext::default(),
+            )[0]
+        };
+        let link = node("#link");
+        let child = node("#child");
+        let other = node("#other");
+        let container = node("#container");
+        for selector in [
+            "a:hover",
+            "#link:hover span",
+            "div .action:hover + p",
+            "[data-foo]:hover",
+            "a:hover::before",
+        ] {
+            let mut dependencies = super::HoverDependencies::default();
+            dependencies.include(&parse_selector_list(selector).unwrap(), false);
+            assert!(dependencies.may_affect(dom, [link]), "{selector}");
+            assert!(
+                !dependencies.may_affect(dom, [other, child, container]),
+                "{selector}"
+            );
+        }
+        for selector in [
+            ":hover",
+            "div:has(a:hover)",
+            "p:not(:hover)",
+            ":is(a:hover, p)",
+            ":where(a:hover)",
+            "p:nth-child(1 of :hover)",
+            ":host(:hover)",
+            "::slotted(a:hover)",
+        ] {
+            let mut dependencies = super::HoverDependencies::default();
+            dependencies.include(&parse_selector_list(selector).unwrap(), false);
+            assert!(dependencies.may_affect(dom, [other]), "{selector}");
+        }
+        let mut dependencies = super::HoverDependencies::default();
+        dependencies.include(
+            &parse_selector_list("p:has(span), a:not(.action), [title=':hover']").unwrap(),
+            false,
+        );
+        assert!(!dependencies.may_affect(dom, [link, child, other, container]));
+        dependencies.include(&parse_selector_list("a:hover").unwrap(), true);
+        assert!(
+            dependencies.may_affect(dom, [other]),
+            "scope/shadow must be conservative"
         );
     }
 

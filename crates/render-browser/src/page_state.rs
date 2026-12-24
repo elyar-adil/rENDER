@@ -17,7 +17,7 @@ use render_browser::scripts::ScriptFetchPlan;
 use render_browser::scripts::ScriptResourceSeverity;
 use render_browser::worker::RenderIdentity;
 use render_core::css::computed::ComputedStyle;
-use render_core::css::selector::InteractionState;
+use render_core::css::selector::{HoverDependencies, InteractionState};
 use render_core::css::transition::TransitionState;
 use render_core::document::DocumentRenderOptions;
 use render_core::document::ExternalStyleSheetKey;
@@ -187,6 +187,8 @@ pub(super) struct PageState {
     /// may be older than the newest submitted generation, but it must never
     /// replace a newer presented frame.
     pub(super) committed_render: Option<RenderIdentity>,
+    /// Rule summary owned by the full rendered snapshot, never a later raster.
+    pub(super) hover_dependencies: Option<(RenderIdentity, HoverDependencies)>,
     pub(super) display_list: Option<Arc<DisplayList>>,
     /// The fragment tree of the last committed full render. Page hit testing
     /// and selection geometry are bound to exactly this snapshot.
@@ -452,6 +454,7 @@ impl PageState {
             surface_size: WindowSize::new(0, 0),
             requested_viewport: WindowSize::new(0, 0),
             committed_render: None,
+            hover_dependencies: None,
             display_list: None,
             fragments: None,
             page_selection: PageSelection::default(),
@@ -589,6 +592,7 @@ impl PageState {
         self.surface_size = WindowSize::new(0, 0);
         self.requested_viewport = WindowSize::new(0, 0);
         self.committed_render = None;
+        self.hover_dependencies = None;
         self.display_list = None;
         self.fragments = None;
         // The replaced document cannot keep offsets into the old DOM.
@@ -775,14 +779,46 @@ impl PageState {
         dom.selection_to_string(dom.document()).unwrap_or_default()
     }
 
-    /// Replaces the hover chain and reports whether selector matching changed.
+    /// Replaces the actual hover chain, while only requesting a style pass
+    /// when the changed members may affect the current parsed rules. Never
+    /// suppress the state or scroll events, even when no selector observes it.
     pub(super) fn set_hovered(&mut self, node: Option<render_core::dom::NodeId>) -> bool {
-        let hovered = interaction_state::ancestor_set(self.page.document().dom(), node);
+        let dom = self.page.document().dom();
+        let hovered = interaction_state::ancestor_set(dom, node);
         if self.interaction.hovered == hovered {
             return false;
         }
+        let could_affect_style =
+            self.hover_dependencies
+                .as_ref()
+                .is_none_or(|(identity, dependencies)| {
+                    // A pending DOM/style update or a different viewport might
+                    // introduce new rules. Fall back until a matching full frame lands.
+                    let fresh = identity.document_serial == self.document_serial
+                        && identity.dom_revision == dom.revision().as_u64()
+                        && identity.external_styles_generation == self.external_styles_generation
+                        && identity.viewport.width == self.requested_viewport.width
+                        && identity.viewport.height == self.requested_viewport.height
+                        && self.expected_render.is_none()
+                        && !self.render_dirty
+                        && self.style_batch.is_none()
+                        && self.pending_style_sheets.is_none()
+                        && self.committed_render.is_some_and(|committed| {
+                            committed.dark_mode == identity.dark_mode
+                                && committed.device_scale.to_bits()
+                                    == identity.device_scale.to_bits()
+                        });
+                    !fresh
+                        || dependencies.may_affect(
+                            dom,
+                            self.interaction
+                                .hovered
+                                .symmetric_difference(&hovered)
+                                .copied(),
+                        )
+                });
         self.interaction.hovered = hovered;
-        true
+        could_affect_style
     }
 
     /// Replaces the active chain and reports whether selector matching changed.

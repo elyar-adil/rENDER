@@ -22,7 +22,7 @@ use crate::css::computed::{
 use crate::css::container::{ContainerContext, container_geometry_for_style};
 use crate::css::length::{LengthContext, resolve_length_expr};
 use crate::css::properties::TypedPropertyValue;
-use crate::css::selector::{ColorScheme, InteractionState, MatchContext};
+use crate::css::selector::{ColorScheme, HoverDependencies, InteractionState, MatchContext};
 use crate::css::stylesheet::{Declaration, StyleSheet, StyleSheetDiagnostic, parse_stylesheet};
 use crate::css::transition::{
     TransitionEvent, TransitionState, sample_transitions_in_rendered_document,
@@ -1714,6 +1714,9 @@ pub struct DocumentRenderOutput {
     pub diagnostics: DocumentRenderDiagnostics,
     /// Wall-clock split of the stages that produced this output.
     pub stage_timings: RenderStageTimings,
+    /// Conservative invalidation summary derived from the exact parsed rules
+    /// that participated in the cascade, including the UA stylesheet.
+    pub hover_dependencies: HoverDependencies,
     /// `transitionend` events observed while this frame sampled the timeline.
     pub transition_events: Vec<TransitionEvent>,
     /// The nested documents displayed by direct-child `<iframe>` elements of
@@ -2117,6 +2120,19 @@ fn render_dom(
         origin: CascadeOrigin::Author,
     }));
 
+    let mut hover_dependencies = HoverDependencies::default();
+    for input in &cascade_inputs {
+        let shadow = input.sheet.tree_root.is_some_and(|tree| tree != root);
+        for rule in &input.sheet.rules {
+            hover_dependencies.include(&rule.selectors, shadow || !rule.scopes.is_empty());
+            for scope in &rule.scopes {
+                for selectors in scope.start.iter().chain(scope.end.iter()) {
+                    hover_dependencies.include(selectors, true);
+                }
+            }
+        }
+    }
+
     // CSS Transitions 2 §3.3: only elements that did not have a before-change
     // style need a starting style, and computing one is a second cascade. The
     // candidates are the elements the previous style change event did not
@@ -2446,6 +2462,13 @@ fn render_dom(
         raster,
         diagnostics,
         stage_timings: stages,
+        // Child documents have separate viewports and can be styled through
+        // interactions that this top-level summary cannot prove irrelevant.
+        hover_dependencies: if frames.is_empty() {
+            hover_dependencies
+        } else {
+            HoverDependencies::conservative()
+        },
         transition_events,
         frames,
     }

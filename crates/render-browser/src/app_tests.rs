@@ -121,6 +121,7 @@ fn empty_render_frame(viewport: WindowSize<u32>, pixel: u32, revision: u64) -> P
         font_plan: None,
         installed_fonts: Vec::new(),
         computed_styles: None,
+        hover_dependencies: None,
         geometry: None,
         document_revision: revision,
         transition_state: None,
@@ -1383,6 +1384,7 @@ fn script_inserted_stylesheet_is_discovered_after_initial_styles_resolve() {
             font_plan: None,
             installed_fonts: Vec::new(),
             computed_styles: None,
+            hover_dependencies: None,
             geometry: None,
             document_revision: revision,
             transition_state: None,
@@ -1443,6 +1445,7 @@ fn first_paint_waits_for_blocking_stylesheets() {
             font_plan: None,
             installed_fonts: Vec::new(),
             computed_styles: None,
+            hover_dependencies: None,
             geometry: None,
             document_revision: revision,
             transition_state: None,
@@ -1886,6 +1889,7 @@ fn gated_render_worker() -> (
                     font_plan: None,
                     installed_fonts: Vec::new(),
                     computed_styles: None,
+                    hover_dependencies: None,
                     geometry: None,
                     document_revision: job.identity.dom_revision,
                     transition_state: None,
@@ -2145,6 +2149,54 @@ fn a_scroll_frame_composites_while_the_render_worker_is_blocked() {
     // Let the held full frame finish so its worker thread is clean.
     release_first_render(&gate);
     commit_until_logged(&mut app, &log, 1);
+}
+
+/// An in-flight style frame observes the previous offset. A later wheel
+/// event can leave hover state unchanged while still making its old raster
+/// uncommittable. Preserve that semantic repaint behind the compositor.
+#[test]
+fn newer_compositor_offset_does_not_lose_an_inflight_style_frame() {
+    let (worker, started, log, gate) = gated_render_worker();
+    let fonts = Arc::new(SystemFontBackend::load().expect("system fonts load"));
+    let (mut app, tab) = headless_app_with_render_worker(
+        "<main style='height:2000px'>scroll</main>",
+        worker,
+        Arc::clone(&fonts),
+    );
+    app.compositor_worker = Some(
+        render_browser::compositor::start_compositor_worker(
+            fonts,
+            render_browser::compositor::shared_presenter(),
+            || {},
+        )
+        .unwrap(),
+    );
+    let viewport = RENDER_TEST_VIEWPORT;
+    {
+        let page = app.pages.get_mut(&tab).unwrap();
+        page.viewport = viewport;
+        page.frame = vec![0x00ff_ffff; viewport.width as usize * viewport.height as usize];
+        page.compositor = Some(simple_compositor());
+        page.scroll.update_metrics(2_000.0, viewport.height as f32);
+    }
+    app.schedule_page_render(tab, viewport, false);
+    wait_for_renders(&started, 1);
+    let page = app.pages.get_mut(&tab).unwrap();
+    assert!(page.scroll.scroll_by(100.0));
+    app.schedule_page_render(tab, viewport, true);
+    assert!(app.pages[&tab].render_dirty);
+    assert_eq!(app.pages[&tab].render_dirty_viewport, Some(viewport));
+    assert!(app.pages[&tab].expected_compositor.is_some());
+
+    release_first_render(&gate);
+    commit_until_logged(&mut app, &log, 2);
+    assert_eq!(started.load(Ordering::SeqCst), 2);
+    let renders = submitted_renders(&log);
+    assert!(
+        renders[1].interaction.is_some(),
+        "a full semantic render must be resubmitted"
+    );
+    assert!(!app.pages[&tab].render_dirty);
 }
 
 fn simple_compositor() -> Arc<CompositorCache> {
@@ -3230,6 +3282,61 @@ fn a_push_state_fragment_updates_the_target_pseudo_class() {
     let _ = page.run_page_turns();
     app.drain_history_requests(tab);
     assert_eq!(app.pages.get(&tab).expect("page").interaction.target, None);
+}
+
+#[test]
+fn hover_invalidation_keeps_actual_state_and_rejects_stale_rule_summary() {
+    let (mut app, tab) = headless_app_with(
+        "<!doctype html><style>a:hover span { color: green }</style><p id=other>text</p><a id=link><span id=one>one</span><span id=two>two</span></a>",
+    );
+    let page = app.pages.get_mut(&tab).unwrap();
+    let dom = page.page.document().dom();
+    let (other, link, one, two) = (
+        find_id(dom, "other"),
+        find_id(dom, "link"),
+        find_id(dom, "one"),
+        find_id(dom, "two"),
+    );
+    let viewport = WindowSize::new(800, 600);
+    let mut identity = test_render_identity(tab, page.document_serial, 1, viewport, 0.0);
+    identity.dom_revision = dom.revision().as_u64();
+    identity.external_styles_generation = page.external_styles_generation;
+    page.requested_viewport = viewport;
+    page.committed_render = Some(identity);
+    let output = page
+        .page
+        .document()
+        .render_reference(DocumentRenderOptions::default());
+    page.hover_dependencies = Some((identity, output.hover_dependencies));
+
+    // Hovering an unrelated element does not need a cascade, but the actual
+    // state is still updated. Entering/leaving the link does. Switching two
+    // children under the same hovered link cannot alter a:hover.
+    assert!(!page.set_hovered(Some(other)));
+    assert!(page.interaction.hovered.contains(&other));
+    assert!(page.set_hovered(Some(one)));
+    assert!(page.interaction.hovered.contains(&link));
+    assert!(!page.set_hovered(Some(two)));
+    assert!(page.interaction.hovered.contains(&two));
+    assert!(page.set_hovered(Some(other)));
+
+    // An external resource change is conservatively dirty until a full frame.
+    page.external_styles_generation += 1;
+    assert!(page.set_hovered(None));
+    page.external_styles_generation = identity.external_styles_generation;
+    // A CSSOM edit changes the DOM revision. Old rule metadata must not
+    // suppress the newly introduced hover selector's invalidation.
+    page.page
+        .queue_script(
+            "document.querySelector('style').sheet.insertRule('p:hover { color: red }', 0)",
+        )
+        .unwrap();
+    let _ = page.run_page_turns();
+    assert_ne!(
+        page.page.document().dom().revision().as_u64(),
+        identity.dom_revision
+    );
+    assert!(page.set_hovered(Some(other)));
 }
 
 #[test]

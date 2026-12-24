@@ -781,6 +781,20 @@ impl BrowserApp {
             // alone, so selecting text while scrolling must fall back to the
             // retained-raster path until the selection is cleared.
             && !page.has_page_selection();
+        // Compositing an updated scroll offset must not lose a semantic
+        // frame (hover, DOM, stylesheet, etc.) already building on the full
+        // worker. Its pixels will be rejected if the old offset completes
+        // after the new one. Retain the repaint request even when the latest
+        // wheel event did not change any selector itself.
+        if can_composite
+            && page.expected_render.is_some_and(|expected| {
+                expected.document_serial == page.document_serial
+                    && expected.scroll_offset.y.to_bits() != page.scroll.offset_y().to_bits()
+            })
+        {
+            page.render_dirty = true;
+            page.render_dirty_viewport = Some(viewport);
+        }
         // A compositor frame for this tab is still in flight. Keep at most one
         // scroll composite outstanding: a wheel that arrives meanwhile only
         // records that the newest offset still needs a frame. Submitting every
@@ -1180,6 +1194,11 @@ impl BrowserApp {
                 page.geometry = geometry;
             }
             page.raster_background = frame.raster_background;
+            if let Some(dependencies) = frame.hover_dependencies {
+                page.hover_dependencies = (completed.identity.dom_revision
+                    == frame.document_revision)
+                    .then_some((completed.identity, dependencies));
+            }
             if let Some(styles) = frame.computed_styles {
                 let _published = page
                     .page

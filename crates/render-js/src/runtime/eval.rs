@@ -5843,7 +5843,7 @@ impl JsRuntime {
                 "cannot access {local} before initialization"
             )));
         }
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_get(dom, object, property);
         }
         // ECMA-262 10.4.5.4 [[Get]]: a canonical numeric key of a typed array is
@@ -5881,6 +5881,24 @@ impl JsRuntime {
         let inherited = self
             .realm
             .get_property_descriptor_with_origin(object, property);
+        // Weak collections synthesize no host members before a real
+        // interface-prototype property. Own data/accessors and inherited
+        // proxies have already answered above, so return the same inherited
+        // descriptor that the slow path would otherwise return below. Avoid
+        // deep-cloning a growing entry vector on every m.get/m.set. A missing
+        // property or Object.prototype fallback keeps the full slow path,
+        // including named access on unusual prototype chains.
+        if matches!(
+            self.realm.host_ref(object),
+            Some(ObjectHost::Collection { kind, .. }) if kind.is_weak()
+        ) && let Some((descriptor, holder)) = &inherited
+            && *holder != self.realm.object_prototype_id()
+        {
+            if descriptor.is_accessor() {
+                return self.get_value(dom, object, property);
+            }
+            return Ok(descriptor.value.clone());
+        }
         if object == self.realm.global_object() {
             let value = match property {
                 "innerWidth" | "outerWidth" => Some(f64::from(self.viewport.width)),

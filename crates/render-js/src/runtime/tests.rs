@@ -9235,6 +9235,132 @@ fn weak_collections_hold_unregistered_symbols_but_not_registered_ones() {
 }
 
 #[test]
+fn weak_object_index_preserves_identity_updates_deletion_symbols_and_gc() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        globalThis.wm = new WeakMap();
+        globalThis.ws = new WeakSet();
+        globalThis.keys = [];
+        globalThis.middle = Symbol('middle');
+        globalThis.sameDescription = Symbol('middle');
+        for (var i = 0; i < 1024; i++) {
+            var key = { same: 1 };
+            keys.push(key);
+            wm.set(key, { value: i });
+            ws.add(key);
+            if (i === 511) {
+                wm.set(middle, { value: 8192 });
+                ws.add(middle);
+            }
+        }
+        wm.set(keys[700], { value: 7777 });
+    ",
+        )
+        .expect("populate weak collections");
+    // This engine's current collector conservatively traces collection entries
+    // (including weak entries). The accelerator must not change its roots or
+    // invalidate object identities when the arena is swept.
+    runtime.collect_garbage();
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        var foundBefore = wm.get(keys[0]).value === 0 &&
+            wm.get(keys[700]).value === 7777 &&
+            wm.get(keys[1023]).value === 1023 && ws.has(keys[1023]) &&
+            wm.get(middle).value === 8192 && !wm.has(sameDescription) &&
+            !ws.has({ same: 1 });
+        var removed = wm.delete(keys[0]) && ws.delete(keys[0]) &&
+            wm.delete(middle) && ws.delete(middle) &&
+            wm.delete(keys[700]) && ws.delete(keys[700]) &&
+            !wm.delete(keys[700]) && !ws.delete(middle);
+        var shifted = wm.get(keys[512]).value === 512 &&
+            wm.get(keys[1023]).value === 1023 && ws.has(keys[1023]);
+        wm.set(keys[0], { value: 8000 });
+        ws.add(keys[0]);
+        wm.set(middle, { value: 9000 });
+        ws.add(middle);
+        foundBefore && removed && shifted &&
+            wm.get(keys[0]).value === 8000 && ws.has(keys[0]) &&
+            wm.get(middle).value === 9000 && ws.has(middle) &&
+            !wm.has(keys[700]) && !ws.has(keys[700])
+    ",
+        )
+        .expect("indexed lookup and deletion remain correct");
+    assert_eq!(outcome.value, JsValue::Boolean(true));
+    runtime.collect_garbage();
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        var different = { same: 1 };
+        var value = wm.getOrInsert(different, { value: 5 });
+        var called = 0;
+        var result = wm.getOrInsertComputed(keys[0], function () { called++; return {}; });
+        var newKey = {};
+        var computed = wm.getOrInsertComputed(newKey, function (key) {
+            wm.set(key, { value: -1 });
+            return { value: 6 };
+        });
+        wm.get(different) === value && value.value === 5 &&
+            result.value === 8000 && called === 0 &&
+            wm.get(newKey) === computed && computed.value === 6 &&
+            wm.get(middle).value === 9000 && ws.has(keys[1023])
+    ",
+        )
+        .expect("reentrant insertion after garbage collection");
+    assert_eq!(outcome.value, JsValue::Boolean(true));
+}
+
+#[test]
+fn weak_collection_property_reads_preserve_ordinary_prototype_and_proxy_behavior() {
+    assert_eq!(
+        evaluate_script(
+            r"
+            var key = {};
+            var weak = new WeakMap([[key, 42]]);
+            var realGet = WeakMap.prototype.get;
+            var ownCalls = 0;
+            Object.defineProperty(weak, 'get', {
+                configurable: true,
+                get: function () { ownCalls++; return realGet; }
+            });
+            var own = weak.get(key) === 42 && ownCalls === 1;
+            delete weak.get;
+            var prototype = Object.create(WeakMap.prototype);
+            var inheritedCalls = 0;
+            Object.defineProperty(prototype, 'get', {
+                get: function () { inheritedCalls++; return realGet; }
+            });
+            Object.setPrototypeOf(weak, prototype);
+            var inherited = weak.get(key) === 42 && inheritedCalls === 1;
+            var proxyCalls = 0;
+            var intercepted = new Proxy(prototype, {
+                get: function (target, property, receiver) {
+                    if (property === 'get') {
+                        proxyCalls++;
+                        return function (k) { return realGet.call(this, k) + 1; };
+                    }
+                }
+            });
+            Object.setPrototypeOf(weak, intercepted);
+            var proxyRead = weak.get(key) === 43 && proxyCalls === 1;
+            var registered = false, wrongBrand = false, proxyReceiver = false;
+            try { WeakMap.prototype.set.call(weak, Symbol.for('registered'), 1); } catch (error) { registered = error instanceof TypeError; }
+            try { Map.prototype.get.call(weak, key); } catch (error) { wrongBrand = error instanceof TypeError; }
+            try { realGet.call(new Proxy(weak, {}), key); } catch (error) { proxyReceiver = error instanceof TypeError; }
+            own && inherited && proxyRead && registered && wrongBrand && proxyReceiver
+        "
+        ),
+        JsValue::Boolean(true)
+    );
+}
+
+#[test]
 fn map_constructor_calls_the_overridden_set_and_closes_on_an_abrupt_entry() {
     // 24.1.1.2 AddEntriesFromIterable: the adder is read once and called per entry, and
     // an entry that is not an object closes the iterator.

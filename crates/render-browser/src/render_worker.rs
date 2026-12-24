@@ -21,8 +21,8 @@ use render_browser::worker::RenderWorkerOptions;
 use render_core::css::cascade::media_query_list_matches;
 use render_core::css::computed::ComputedStyle;
 use render_core::css::computed::ComputedValue;
-use render_core::css::selector::InteractionState;
 use render_core::css::selector::MatchContext;
+use render_core::css::selector::{HoverDependencies, InteractionState};
 use render_core::css::stylesheet::StyleSheet;
 use render_core::css::transition::{TransitionEvent, TransitionState};
 use render_core::document::Document;
@@ -124,6 +124,7 @@ pub(super) struct PageRenderFrame {
     /// Font URLs whose bodies this render decoded and installed.
     pub(super) installed_fonts: Vec<Url>,
     pub(super) computed_styles: Option<BTreeMap<render_core::dom::NodeId, ComputedStyle>>,
+    pub(super) hover_dependencies: Option<HoverDependencies>,
     pub(super) geometry: Option<BTreeMap<u64, ElementRect>>,
     pub(super) document_revision: u64,
     /// Updated transition state, returned on a full render.
@@ -465,6 +466,7 @@ pub(super) fn process_page_render(
                 font_plan,
                 installed_fonts,
                 computed_styles: Some(output.styles),
+                hover_dependencies: Some(output.hover_dependencies),
                 geometry: Some(geometry),
                 document_revision: output.revision.as_u64(),
                 transition_state: Some(transition_state),
@@ -511,6 +513,7 @@ pub(super) fn process_page_render(
                 font_plan: None,
                 installed_fonts: Vec::new(),
                 computed_styles: None,
+                hover_dependencies: None,
                 geometry: None,
                 document_revision: job.identity.dom_revision,
                 transition_state: None,
