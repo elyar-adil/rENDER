@@ -1,0 +1,229 @@
+name: Exact ad1c956 Mac artifact AVIF verification (manual)
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: darwin-arm64
+            arch: arm64
+            minimum: '15.0'
+            artifact: '17767922165'
+            outer: 86e8d51f1c07dd2290f9551bbd675c8b4c615abe4b6af5a37a7c37f73fb9dd62
+            inner: 5b621ddf1dc091ff9c736e264ea3737d5da3d068504c77b0988f8f9b3d8ab7f2
+          - runner: macos-15-intel
+            target: darwin-x64
+            arch: x86_64
+            minimum: '14.0'
+            artifact: '17767453480'
+            outer: 7589951785a0bda7d90d482224ab6e00538d0c896511620ad495ec6d089887fb
+            inner: 74d25dcfb6e96483cc24fb3fa43766ee904be7b9f3ac57e6ef07d5a8f4fe4153
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      SOURCE_SHA: ad1c95612483b595dc1bae0d157e085e159eb6df
+      SOURCE_RUN: '51585308952'
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+      MINIMUM_OS: ${{ matrix.minimum }}
+      ARTIFACT_ID: ${{ matrix.artifact }}
+      OUTER_SHA: ${{ matrix.outer }}
+      INNER_SHA: ${{ matrix.inner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ad1c95612483b595dc1bae0d157e085e159eb6df
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Read exact immutable build artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test "$(uname -m)" = "$ARCH"
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 15
+          mkdir -p evidence
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID" > evidence/artifact.json
+          jq -e --arg sha "$SOURCE_SHA" --arg id "$ARTIFACT_ID" --arg run "$SOURCE_RUN" --arg target "$TARGET" --arg digest "sha256:$OUTER_SHA" '
+            (.id|tostring)==$id and .digest==$digest and .expired==false and
+            .name==("rENDER-"+$target) and (.workflow_run.id|tostring)==$run and
+            .workflow_run.head_sha==$sha
+          ' evidence/artifact.json
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/pinned-artifact.zip"
+          echo "$OUTER_SHA  $RUNNER_TEMP/pinned-artifact.zip" | shasum -a 256 -c -
+      - name: Verify exact signed bundle, native launch and AVIF decoded pixels
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import shutil
+          import subprocess
+          import tempfile
+          import zipfile
+
+          from tools.package_desktop import (
+              mac_dependencies, png_rows, png_window_corners,
+              png_window_content, smoke, smoke_environment, window_content_ready,
+          )
+
+          def sha(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          def checked(*args):
+              return subprocess.check_output(args, text=True).strip()
+
+          def version(value):
+              parts = tuple(map(int, value.split(".")))
+              return parts + (0,) * (3 - len(parts))
+
+          evidence = Path("evidence").resolve()
+          target = os.environ["TARGET"]
+          arch = os.environ["ARCH"]
+          host = checked("sw_vers", "-productVersion")
+          for key in tuple(os.environ):
+              if key.startswith(("DYLD_", "LD_", "GH_")) or key == "GITHUB_TOKEN":
+                  del os.environ[key]
+          expected_name = f"rENDER-0.1.0-{target}.zip"
+          artifact = Path(os.environ["RUNNER_TEMP"]) / "pinned-artifact.zip"
+          if sha(artifact) != os.environ["OUTER_SHA"]:
+              raise RuntimeError("outer ZIP digest changed")
+          with tempfile.TemporaryDirectory(prefix="render-pinned-artifact-") as folder:
+              work = Path(folder).resolve()
+              with zipfile.ZipFile(artifact) as outer:
+                  expected_members = {"SHA256SUMS.txt", "smoke.json", expected_name,
+                                      *(expected_name[:-4] + "-" + kind + ".png"
+                                        for kind in ("headless", "native", "outer-window"))}
+                  if len(outer.namelist()) != len(expected_members) or set(outer.namelist()) != expected_members:
+                      raise RuntimeError("unexpected original artifact member list")
+                  declared = outer.read("SHA256SUMS.txt").decode().split()
+                  if declared != [os.environ["INNER_SHA"], expected_name]:
+                      raise RuntimeError("original checksum file disagrees")
+                  package = work / expected_name
+                  package.write_bytes(outer.read(expected_name))
+                  original_capture = evidence / "original-outer-window.png"
+                  original_capture.write_bytes(outer.read(expected_name[:-4] + "-outer-window.png"))
+                  original = json.loads(outer.read("smoke.json"))
+              if sha(package) != os.environ["INNER_SHA"]:
+                  raise RuntimeError("inner package ZIP digest mismatch")
+              geometry = png_window_corners(original_capture)
+              visible = png_window_content(original_capture)
+              if geometry is None or not window_content_ready(visible) or original["macos_outer_window"] != {
+                  "status": "passed", **geometry, **visible
+              }:
+                  raise RuntimeError("original WindowServer screenshot proof invalid")
+              subprocess.run(["ditto", "-x", "-k", package, work], check=True)
+              contents = work / "rENDER.app/Contents"
+              subprocess.run(["codesign", "--verify", "--deep", "--strict", str(contents.parent)], check=True)
+              signature = subprocess.run(["codesign", "-dv", "--verbose=4", str(contents.parent)],
+                                         capture_output=True, text=True, check=True)
+              (evidence / "codesign.txt").write_text(signature.stdout + signature.stderr)
+              binaries = [contents / "MacOS/render-browser", contents / "MacOS/render-headless",
+                          contents / "Frameworks/libdav1d.7.dylib"]
+              macho = set()
+              for path in contents.rglob("*"):
+                  if not path.is_file():
+                      continue
+                  with path.open("rb") as stream:
+                      if stream.read(4) in (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe',
+                                            b'\xfe\xed\xfa\xcf', b'\xfe\xed\xfa\xce',
+                                            b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'):
+                          macho.add(path)
+              if macho != set(binaries):
+                  raise RuntimeError(f"unexpected bundle Mach-O files: {macho}")
+              manifest = {}
+              minimums = []
+              for binary in binaries:
+                  if checked("lipo", "-archs", str(binary)) != arch:
+                      raise RuntimeError(f"wrong Mach-O architecture: {binary}")
+                  subprocess.run(["codesign", "--verify", "--strict", str(binary)], check=True)
+                  deps = mac_dependencies(binary)
+                  allowed = ("@rpath/libdav1d.7.dylib", "@loader_path/../Frameworks/libdav1d.7.dylib")
+                  if any(not (d.startswith(("/usr/lib/", "/System/Library/")) or d in allowed) for d in deps):
+                      raise RuntimeError(f"forbidden dependency: {binary} {deps}")
+                  if binary.name == "libdav1d.7.dylib":
+                      if checked("otool", "-D", str(binary)).splitlines()[-1].strip() != allowed[0]:
+                          raise RuntimeError("wrong dylib install name")
+                  elif [d for d in deps if "libdav1d" in d] != [allowed[1]]:
+                      raise RuntimeError("wrong bundled dav1d reference")
+                  commands = checked("otool", "-l", str(binary))
+                  build = re.findall(r"^\s*cmd LC_BUILD_VERSION\s*\n\s*cmdsize \d+\s*\n\s*platform (\S+)\s*\n\s*minos (\S+)", commands, re.M)
+                  legacy = re.findall(r"^\s*cmd LC_VERSION_MIN_MACOSX\s*\n\s*cmdsize \d+\s*\n\s*version (\S+)", commands, re.M)
+                  if len(build) == 1 and not legacy and build[0][0].lower() in ("1", "macos"):
+                      minimum = build[0][1]
+                  elif len(legacy) == 1 and not build and arch == "x86_64":
+                      minimum = legacy[0]
+                  else:
+                      raise RuntimeError(f"unrecognized deployment platform/load commands: {binary}")
+                  minimums.append(version(minimum))
+                  name = str(binary.relative_to(contents))
+                  manifest[name] = {"sha256": sha(binary), "arch": arch,
+                                    "minimum_macos": minimum, "dependencies": deps}
+              if max(minimums) != version(os.environ["MINIMUM_OS"]) or max(minimums) > version(host):
+                  raise RuntimeError(f"unexpected minimum OS: {minimums}, host={host}")
+              # Re-run the exact source's ordinary native WindowServer gate, with no recompilation.
+              native_work = work / "native"
+              native_work.mkdir()
+              native = smoke(contents/"MacOS", native_work, True, target)
+              if native.get("macos_outer_window", {}).get("status") != "passed":
+                  raise RuntimeError(f"mandatory actual native capture did not pass: {native}")
+              for screenshot in native_work.glob("*.png"):
+                  shutil.copyfile(screenshot, evidence / ("native-" + screenshot.name))
+              # Then exercise exact package's native AVIF loader using source's synthetic 16x16 fixture.
+              fixture_src = Path("crates/render-core/src/image.rs").read_text()
+              fixtures = re.findall(r'const AVIF_PROBE: &str = "([A-Za-z0-9+/=]+)";', fixture_src)
+              if len(fixtures) != 1:
+                  raise RuntimeError("missing exact AVIF fixture")
+              avif_work = work / "avif"
+              avif_work.mkdir()
+              fixture = avif_work / "avif.html"
+              fixture.write_text('<!doctype html><style>html,body{margin:0;background:white}'
+                                 'img{display:block;width:16px;height:16px}</style>'
+                                 '<img src="data:image/avif;base64,' + fixtures[0] + '">')
+              env = smoke_environment(contents/"MacOS", avif_work, target,
+                                      {k:v for k,v in os.environ.items() if not k.startswith(("DYLD_", "LD_", "GH_", "GITHUB_TOKEN"))})
+              out = evidence / "avif.png"
+              run = subprocess.run([contents/"MacOS/render-headless", "--url", fixture.as_uri(),
+                                    "--out", out, "--width", "120", "--height", "100",
+                                    "--wait-ms", "30000", "--print-health"], env=env,
+                                   capture_output=True, text=True, check=True, timeout=90)
+              (evidence / "avif-stdout.txt").write_text(run.stdout)
+              (evidence / "avif-stderr.txt").write_text(run.stderr)
+              health = json.loads(run.stdout.strip().splitlines()[-1])
+              width, height, channels, rows = png_rows(out)
+              red = sum(sum(row[i]>=250 and row[i+1]<5 and row[i+2]<5
+                            for i in range(0,16*channels,channels))
+                        for y,row in enumerate(rows) if y<16)
+              if (width,height)!=(120,100) or red<240 or health["ready_state"]!="complete" or health["timed_out"] or health["images_loaded"]<1 or health["images_failed"]!=0:
+                  raise RuntimeError(f"real packaged AVIF decode failed: {red=} {health}")
+              report = {"source": os.environ["SOURCE_SHA"], "source_run": os.environ["SOURCE_RUN"],
+                        "artifact_id": os.environ["ARTIFACT_ID"], "outer_sha256": sha(artifact),
+                        "package_sha256": sha(package), "host": host, "arch": arch,
+                        "signature_verified": True, "macho": manifest, "native_smoke": native,
+                        "original_window_sha": sha(original_capture), "avif_sha": sha(out),
+                        "avif_red_pixels": red, "avif_health": health}
+              (evidence/"report.json").write_text(json.dumps(report,indent=2)+"\n")
+              print(json.dumps(report,indent=2))
+          PY
+      - name: Upload all diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exact-ad1c956-verification-${{ matrix.target }}
+          path: evidence/
+          if-no-files-found: error
