@@ -1214,10 +1214,41 @@ impl JsRuntime {
         JsValue::Object(object)
     }
 
+    /// HTML fragment parsing uses the receiving element's namespace, local
+    /// name, and attributes, not an implicit HTML document. This preserves
+    /// leading whitespace, table insertion modes, RCDATA and raw-text contexts,
+    /// and foreign content integration points. A `ShadowRoot` uses its host;
+    /// a non-element parent (such as an `outerHTML` `DocumentFragment` parent)
+    /// falls back to the standard synthetic body. The runtime currently exposes
+    /// standards mode for all documents, matching the default context mode.
+    fn markup_fragment_context(dom: &Dom, node: NodeId) -> render_html::FragmentContext {
+        let context = match dom.node(node).map(render_dom::Node::kind) {
+            Some(NodeKind::ShadowRoot(root)) => root.host,
+            _ => node,
+        };
+        let Some(NodeKind::Element(element)) = dom.node(context).map(render_dom::Node::kind) else {
+            return render_html::FragmentContext::html("body");
+        };
+        render_html::FragmentContext {
+            namespace: element.namespace.clone(),
+            local_name: element.local_name.clone(),
+            attributes: element
+                .attributes
+                .iter()
+                .filter(|attr| attr.namespace.is_none())
+                .map(|attr| render_html::AttributeToken {
+                    name: attr.local_name.clone(),
+                    value: attr.value.clone(),
+                })
+                .collect(),
+            quirks_mode: render_html::QuirksMode::NoQuirks,
+        }
+    }
+
     /// Parse an `innerHTML` fragment and replace `target`'s children with it.
     ///
-    /// The source is parsed through the ordinary HTML parser (body context is
-    /// approximated), then imported node by node into a detached scratch
+    /// The source is parsed in the actual element fragment context, then
+    /// imported node by node into a detached scratch
     /// parent so limits apply. Only once every node copied cleanly are the
     /// target's original children replaced; a failed import leaves the DOM
     /// untouched.
@@ -1232,12 +1263,17 @@ impl JsRuntime {
         target: NodeId,
         source: &str,
     ) -> Result<(), JsError> {
-        let scratch = render_html::parse_document(source);
-        let body = find_body_node(&scratch.dom, scratch.dom.document())
-            .ok_or_else(|| JsError::dom("fragment parsing produced no body"))?;
+        let context = Self::markup_fragment_context(dom, target);
+        let scratch = render_html::parse_html_fragment_with_scripting(source, &context, true);
+        let target = dom.template_contents(target).unwrap_or(target);
 
         let staging = dom.create_element("fragment");
-        for child in scratch.dom.children(body).unwrap_or_default().to_vec() {
+        for child in scratch
+            .dom
+            .children(scratch.fragment)
+            .unwrap_or_default()
+            .to_vec()
+        {
             self.import_dom_subtree(dom, &scratch.dom, child, staging, true)?;
         }
 
@@ -1253,8 +1289,8 @@ impl JsRuntime {
 
     /// Parse an `outerHTML` fragment and replace `target` itself with it.
     ///
-    /// Replacing a parentless node (or the document element) is rejected the
-    /// way the platform rejects it, before any mutation happens.
+    /// Detached elements are unchanged; replacing a Document child is
+    /// rejected before any mutation happens.
     pub(in crate::runtime) fn set_outer_html(
         &mut self,
         dom: &mut Dom,
@@ -1267,18 +1303,38 @@ impl JsRuntime {
                 "outerHTML cannot replace the document node",
             ));
         }
+        // HTML fragment-replacement rules: a detached element is a no-op,
+        // a Document parent cannot be replaced, and a DocumentFragment
+        // (including a shadow root) uses a synthetic HTML body context.
         let Some(parent) = dom.parent(target) else {
+            return Ok(());
+        };
+        if matches!(
+            dom.node(parent).map(render_dom::Node::kind),
+            Some(NodeKind::Document)
+        ) {
             return Err(self.dom_exception(
                 DomExceptionName::NoModificationAllowed,
-                "outerHTML requires a parent to splice into",
+                "outerHTML cannot replace a child of Document",
             ));
+        }
+        let context = if matches!(
+            dom.node(parent).map(render_dom::Node::kind),
+            Some(NodeKind::DocumentFragment | NodeKind::ShadowRoot(_))
+        ) {
+            render_html::FragmentContext::html("body")
+        } else {
+            Self::markup_fragment_context(dom, parent)
         };
-        let scratch = render_html::parse_document(source);
-        let body = find_body_node(&scratch.dom, scratch.dom.document())
-            .ok_or_else(|| JsError::dom("fragment parsing produced no body"))?;
+        let scratch = render_html::parse_html_fragment_with_scripting(source, &context, true);
 
         let staging = dom.create_element("fragment");
-        for child in scratch.dom.children(body).unwrap_or_default().to_vec() {
+        for child in scratch
+            .dom
+            .children(scratch.fragment)
+            .unwrap_or_default()
+            .to_vec()
+        {
             self.import_dom_subtree(dom, &scratch.dom, child, staging, true)?;
         }
 
@@ -1471,8 +1527,12 @@ impl JsRuntime {
         };
         target.append_child(parent, imported)?;
         if deep {
-            for child in source.children(node).unwrap_or_default().to_vec() {
-                self.import_dom_subtree(target, source, child, imported, true)?;
+            // Template contents are separate inert fragments, not ordinary
+            // element children. Copy them into the corresponding new fragment.
+            let source_parent = source.template_contents(node).unwrap_or(node);
+            let target_parent = target.template_contents(imported).unwrap_or(imported);
+            for child in source.children(source_parent).unwrap_or_default().to_vec() {
+                self.import_dom_subtree(target, source, child, target_parent, true)?;
             }
         }
         Ok(())

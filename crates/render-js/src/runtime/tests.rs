@@ -2086,6 +2086,68 @@ fn inner_html_round_trips_and_setter_replaces_children() {
 }
 
 #[test]
+fn markup_fragment_respects_whitespace_table_and_text_contexts() {
+    let value = evaluate_script(
+        r"
+        var div = document.createElement('div');
+        div.innerHTML = '&NewLine;&Tab;  ';
+        var table = document.createElement('table');
+        table.innerHTML = '<tr><td>cell</td></tr>';
+        var td = table.querySelector('td');
+        td.outerHTML = '<td>replaced</td><td>next</td>';
+        var select = document.createElement('select');
+        select.innerHTML = '<option>a</option><option>b';
+        var textarea = document.createElement('textarea');
+        textarea.innerHTML = '<b>&amp;</b>';
+        var script = document.createElement('script');
+        script.innerHTML = '<b>&amp;</b>';
+        [div.textContent === '\n\t  ', table.innerHTML,
+         select.innerHTML, textarea.textContent, script.textContent].join('|');
+    ",
+    );
+    assert_eq!(value, JsValue::String("true|<tbody><tr><td>replaced</td><td>next</td></tr></tbody>|<option>a</option><option>b</option>|<b>&</b>|<b>&amp;</b>".into()));
+}
+
+#[test]
+fn outer_html_parent_fragment_and_detached_semantics() {
+    let value = evaluate_script(
+        r"
+        var detached = document.createElement('p');
+        detached.textContent = 'kept';
+        detached.outerHTML = '<span>ignored</span>';
+        var frag = document.createDocumentFragment();
+        var child = document.createElement('i');
+        frag.appendChild(child);
+        child.outerHTML = '&Tab;<b>replaced</b>';
+        var rootRejected = false;
+        try { document.documentElement.outerHTML = '<html></html>'; } catch (e) { rootRejected = e.name === 'NoModificationAllowedError'; }
+        [detached.textContent, frag.textContent === '\treplaced', frag.childNodes.length, rootRejected].join('|');
+    ",
+    );
+    assert_eq!(value, JsValue::String("kept|true|2|true".into()));
+}
+
+#[test]
+fn markup_fragment_preserves_foreign_context_and_template_contents() {
+    let value = evaluate_script(
+        r#"
+        var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+        svg.innerHTML = '<circle cx="5"/><foreignObject><div>x</div></foreignObject>';
+        var annotation = document.createElementNS('http://www.w3.org/1998/Math/MathML', 'annotation-xml');
+        annotation.setAttribute('encoding', 'text/html');
+        annotation.innerHTML = '<div>html integration</div>';
+        var template = document.createElement('template');
+        template.innerHTML = '<b>a</b><template><i>b</i></template>';
+        [svg.firstElementChild.namespaceURI, svg.firstElementChild.localName,
+         svg.lastElementChild.firstElementChild.namespaceURI,
+         annotation.firstElementChild.namespaceURI,
+         template.innerHTML, template.childNodes.length].join('|');
+    "#,
+    );
+    assert_eq!(value, JsValue::String("http://www.w3.org/2000/svg|circle|http://www.w3.org/1999/xhtml|http://www.w3.org/1999/xhtml|<b>a</b><template><i>b</i></template>|0".into()));
+}
+
+#[test]
 fn inner_html_import_respects_node_creation_limits() {
     let mut parsed = parse_document("<!doctype html><div id='host'></div>");
     let limits = crate::RuntimeLimits {
