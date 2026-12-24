@@ -1,0 +1,103 @@
+name: Public original CSS layout (Rust-only diagnostic)
+# The first definition change starts this limited diagnostic. Unrelated
+# source changes never trigger public capture. No Chromium is executed.
+on:
+  push:
+    branches: [master]
+    paths: ['.github/workflows/public-css-static-diagnostic.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  static-layout:
+    if: github.ref == 'refs/heads/master' && github.repository == 'elyar-adil/rENDER'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: public-css-layout-replay
+      - name: Build exact native static renderer
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 \
+            libxcb-shm0 libxcb-render0 libxcursor1 libxi6 libxrandr2 libxfixes3 \
+            libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 \
+            libegl1 libgl1 libvulkan1
+          cargo build --locked --release -p render-browser --example public_css_replay
+          mkdir -p "$RUNNER_TEMP/css-static-ci" "$RUNNER_TEMP/css-static-image" css-static-evidence
+          git rev-parse HEAD > css-static-evidence/source.txt
+          install -m 0755 target/release/examples/public_css_replay "$RUNNER_TEMP/css-static-ci/public_css_replay"
+          cp tools/public_css_static_diagnostic.py tools/public_css_prefetch.py tools/public_site_smoke.py \
+            tools/package_desktop.py tools/test_public_css_replay.py tools/test_public_css_static_diagnostic.py \
+            "$RUNNER_TEMP/css-static-image/"
+      - name: Prepare minimal native renderer container (no browser dependency)
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull --platform linux/amd64 ubuntu:24.04
+          test "$(docker image inspect ubuntu:24.04 --format '{{.Os}}/{{.Architecture}}')" = linux/amd64
+          docker image inspect ubuntu:24.04 --format '{{json .RepoDigests}}' > css-static-evidence/base-image.json
+          reference="$(python3 -c 'import json,re,sys; ds=json.load(open(sys.argv[1])); found=[x for x in ds if re.fullmatch(r"(?:docker.io/library/)?ubuntu@sha256:[0-9a-f]{64}",x)]; assert len(found)==1, "official ubuntu digest unavailable"; print(found[0])' css-static-evidence/base-image.json)"
+          printf 'FROM %s\n' "$reference" > "$RUNNER_TEMP/css-static-image/Dockerfile"
+          cat >> "$RUNNER_TEMP/css-static-image/Dockerfile" <<'DOCKER'
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+            python3 libdav1d7 fontconfig fonts-dejavu-core fonts-liberation fonts-noto-cjk \
+            && rm -rf /var/lib/apt/lists/*
+          COPY *.py /app/
+          WORKDIR /app
+          DOCKER
+          docker build --pull -t render-css-static:ci "$RUNNER_TEMP/css-static-image"
+          docker image inspect render-css-static:ci --format '{{json .Id}}' > css-static-evidence/container-image-id.txt
+      - name: Require isolated Rust-only controlled fixture and text policy tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/css-static-fixture" "$PWD/css-static-evidence/fixture"
+          # Default Docker seccomp profile, no extra capabilities or relaxed
+          # sandbox. Network-none and read-only are verified in the process.
+          docker run --rm --init --network none --read-only --user "$(id -u):$(id -g)" \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,size=512m --memory=3g --cpus=2 --pids-limit=256 \
+            -e HOME=/tmp -e XDG_CACHE_HOME=/tmp -e XDG_CONFIG_HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$RUNNER_TEMP/css-static-ci/public_css_replay:/app/public_css_replay:ro" \
+            -v "$RUNNER_TEMP/css-static-fixture:/bundles:rw" \
+            -v "$PWD/css-static-evidence/fixture:/evidence:rw" \
+            render-css-static:ci bash -ec 'python3 -m unittest test_public_css_replay.PolicyTests test_public_css_static_diagnostic; python3 public_css_static_diagnostic.py \
+              --fixture-only --bundle-dir /bundles --output /evidence --binary /app/public_css_replay --source "$1"' \
+            fixture "$GITHUB_SHA"
+      - name: Capture fixed public HTML and already-vetted CSS only
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Same guarded text prefetcher as the existing CSS replay. No
+          # browser, account, JS resource, external media or extra route.
+          timeout 900s python3 tools/public_css_prefetch.py --bundle-dir "$RUNNER_TEMP/css-static-public" \
+            --report css-static-evidence/prefetch.json
+      - name: Collect offline Rust-only parser and layout evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$PWD/css-static-evidence/public"
+          docker run --rm --init --network none --read-only --user "$(id -u):$(id -g)" \
+            --cap-drop ALL --security-opt no-new-privileges \
+            --tmpfs /tmp:rw,nosuid,nodev,size=512m --memory=3g --cpus=2 --pids-limit=256 \
+            -e HOME=/tmp -e XDG_CACHE_HOME=/tmp -e XDG_CONFIG_HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \
+            -v "$RUNNER_TEMP/css-static-ci/public_css_replay:/app/public_css_replay:ro" \
+            -v "$RUNNER_TEMP/css-static-public:/bundles:ro" \
+            -v "$PWD/css-static-evidence/prefetch.json:/prefetch.json:ro" \
+            -v "$PWD/css-static-evidence/public:/evidence:rw" \
+            render-css-static:ci python3 public_css_static_diagnostic.py --bundle-dir /bundles \
+            --output /evidence --binary /app/public_css_replay --prefetch-report /prefetch.json --source "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('css-static-evidence/source.txt') != ''
+        with:
+          name: rust-only-public-static-layout-diagnostic
+          path: css-static-evidence/
+          if-no-files-found: error

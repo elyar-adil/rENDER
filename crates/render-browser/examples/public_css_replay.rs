@@ -61,6 +61,72 @@ fn tag_hash(name: &str) -> u32 {
     })
 }
 
+// Emit only closed diagnostic categories, never source strings, selectors,
+// arbitrary properties, URL text or parser messages from public documents.
+fn increment(counts: &mut BTreeMap<String, usize>, key: impl Into<String>) {
+    *counts.entry(key.into()).or_default() += 1;
+}
+
+fn message_bucket(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("unsupported")
+        || lower.contains("not implemented")
+        || lower.contains("not supported")
+    {
+        "unsupported"
+    } else if lower.contains("limit") || lower.contains("too many") || lower.contains("too deep") {
+        "limit"
+    } else if lower.contains("unresolved") || lower.contains("missing") {
+        "unresolved"
+    } else if lower.contains("invalid")
+        || lower.contains("expected")
+        || lower.contains("unexpected")
+    {
+        "syntax_or_invalid_value"
+    } else {
+        "other"
+    }
+}
+
+fn property_bucket(property: Option<&str>) -> &'static str {
+    match property.unwrap_or_default() {
+        "display" | "visibility" | "content-visibility" => "display",
+        "position" | "top" | "right" | "bottom" | "left" | "inset" | "z-index" => "position",
+        "width" | "height" | "min-width" | "max-width" | "min-height" | "max-height"
+        | "aspect-ratio" | "box-sizing" => "sizing",
+        "overflow" | "overflow-x" | "overflow-y" | "clip-path" => "overflow_and_clip",
+        p if p.starts_with("grid") => "grid",
+        p if p.starts_with("flex")
+            || p.starts_with("align-")
+            || p.starts_with("justify-")
+            || p == "gap"
+            || p.ends_with("-gap") =>
+        {
+            "flex_alignment_gap"
+        }
+        p if p.starts_with("font")
+            || p.starts_with("text-")
+            || p == "line-height"
+            || p == "white-space"
+            || p == "word-break"
+            || p == "writing-mode" =>
+        {
+            "typography"
+        }
+        p if p.starts_with("padding") || p.starts_with("margin") || p.starts_with("border") => {
+            "spacing_border"
+        }
+        p if p.starts_with("transform")
+            || p.starts_with("animation")
+            || p.starts_with("transition") =>
+        {
+            "transform_animation"
+        }
+        p if p.starts_with("--") => "custom",
+        _ => "other",
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Rect {
     left: f32,
@@ -275,6 +341,47 @@ fn run() -> Result<(), String> {
                 .or_insert(candidate);
         }
     }
+    let mut issue_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for error in document.html_errors() {
+        increment(&mut issue_counts, format!("html.{:?}", error.code));
+    }
+    for issue in &applied.diagnostics {
+        increment(&mut issue_counts, format!("external_css.{:?}", issue.code));
+    }
+    for issue in &rendered.diagnostics.document {
+        increment(&mut issue_counts, format!("document.{:?}", issue.code));
+    }
+    for issue in &rendered.diagnostics.style_sheets {
+        increment(
+            &mut issue_counts,
+            format!("css.{}", message_bucket(&issue.diagnostic.message)),
+        );
+    }
+    for issue in &rendered.diagnostics.computed_styles {
+        increment(
+            &mut issue_counts,
+            format!(
+                "computed.{}.{}",
+                property_bucket(issue.diagnostic.property.as_deref()),
+                message_bucket(&issue.diagnostic.message)
+            ),
+        );
+    }
+    for issue in &rendered.diagnostics.formatting {
+        increment(&mut issue_counts, format!("formatting.{:?}", issue.code));
+    }
+    for issue in &rendered.diagnostics.layout {
+        increment(&mut issue_counts, format!("layout.{:?}", issue.code));
+    }
+    for issue in &rendered.diagnostics.display_list {
+        increment(&mut issue_counts, format!("display.{:?}", issue.code));
+    }
+    for issue in &rendered.diagnostics.raster {
+        increment(&mut issue_counts, format!("raster.{:?}", issue.code));
+    }
+    for issue in &rendered.diagnostics.inline_svg {
+        increment(&mut issue_counts, format!("svg.{:?}", issue.code));
+    }
     let max_scroll = rendered.layout.fragments.max_scroll_offset();
     let mut json = format!(
         "{{\"elements\":{},\"html_errors\":{},\"css_slots\":{},\"css_loaded\":{},\"css_failed\":{},\"style_diagnostics\":{},\"formatting_diagnostics\":{},\"layout_diagnostics\":{},\"display_diagnostics\":{},\"raster_diagnostics\":{},\"text_fragments\":{},\"scroll_max\":[{:.3},{:.3}],\"scroll_actual\":{:.3},\"geometry\":{{",
@@ -315,6 +422,14 @@ fn run() -> Result<(), String> {
             json.push(',');
         }
         let _ = write!(json, "\"{path}\":{count}");
+    }
+    json.push_str("},\"issue_counts\":{");
+    for (i, (code, count)) in issue_counts.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        // Every key is a fixed enum label or a fixed sanitized category.
+        let _ = write!(json, "\"{code}\":{count}");
     }
     json.push_str("}}");
     println!("{json}");

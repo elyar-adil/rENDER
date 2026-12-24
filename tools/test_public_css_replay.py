@@ -8,8 +8,6 @@ import unittest
 
 from public_css_prefetch import (Stop, collect, request_text, resolve_document,
                                  screen_document, style_allowed, document_allowed, validate_proxies, MAX_CSS)
-from public_css_compare import geometry_delta, pixel_delta
-from PIL import Image
 
 
 class Response:
@@ -170,6 +168,7 @@ class PolicyTests(unittest.TestCase):
 
 class ComparisonTests(unittest.TestCase):
     def test_exact_geometry_and_known_deltas(self):
+        from public_css_compare import geometry_delta
         a={"geometry":{"/0":[0,0,100,100,1,100],"/0/0":[5,5,20,10,1,101]},"scroll_max":[0,300],"scroll_actual":100}
         b={"geometry":{"/0":[0,0,100,100,1,100],"/0/0":[12,5,20,10,2,101],"/0/1":[0,0,2,2,1,102]},
            "scroll_max":[0,290],"scroll_actual":90}
@@ -182,6 +181,8 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(x["largest_geometry_deltas"][0]["max_delta"],7)
 
     def test_pixel_counts_use_real_pngs(self):
+        from public_css_compare import pixel_delta
+        from PIL import Image
         with tempfile.TemporaryDirectory() as directory:
             a=Path(directory)/"a.png"; b=Path(directory)/"b.png"
             im=Image.new("RGB",(2,2),"white"); im.save(a)
