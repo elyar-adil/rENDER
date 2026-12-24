@@ -238,7 +238,7 @@ WPT pass.
 ## Selected CSSOM View script geometry gate
 
 The static reftest gate above remains unchanged. A separate product-level
-probe runs three files from the **same** pinned official WPT checkout through
+probe runs the selected complete files from the **same** pinned official WPT checkout through
 the actual `render-headless` binary, the original `testharness.js` and
 `testharnessreport.js`. Only a completion callback is registered before the
 original test scripts, and actual harness results are read from the serialized
@@ -287,19 +287,78 @@ are separate work. The final-tree geometry index also excludes abandoned
 flex/grid sizing-pass fragments: the actual painted card descendants in a
 nested feed are at successively different positions, not all at their stale
 tentative y87; legitimate split boxes retain their real rectangles and union.
-An additional genuine scrollport extent gap is tracked separately: a container
-query fixture with a 219px border box and a 350px overflowing child reports
-211px scrollWidth in rENDER versus 366px in Chrome (which includes trailing
-padding); its used negative end margin obscures the child's border edge in the
-current scrollport solver. A simpler empty 350px wide child inside a 200px
-border-box scroller reports 196px instead of 350px; the presence of an inline
-text descendant can incidentally expose the missing width. This remains an
-explicit expected current failure:
-`cargo test -p render-browser --test headless_runner headless_cssom_empty_overwide_child_contributes_its_border_extent -- --ignored --exact`.
-The ordinary external-CSS sync geometry test uses the independently verified
-nonempty scroller scenario. The new geometry path reports actual existing
-layout extents, not invented spec-conformant values. No claim is made that arbitrary geometry APIs or all
-real sites are fully correct.
+The original CSSOM geometry milestone also exposed a genuine scrollport extent
+gap: an empty 350px wide child inside a 200px border-box scroller reported a
+196px width, and a padded container-query fixture reported 211px instead of
+Chrome's 366px. The ordinary block receives a negative used end margin when
+over-constrained; the scrollport solver considered only the margin area, which
+could obscure the actual painted border edge.
+
+### Reachable border-box overflow, expanded official gate
+
+CSS Overflow 3 §3.3 includes reachable nonempty border boxes as well as the
+applicable margin areas. The solver now considers both edges independently,
+keeping the existing nested clipping and zero-area margin handling. All three
+new reduced layout regressions failed before and passed after, and the actual
+empty-child headless regression is now a normal required test (previously
+explicitly tracked as an expected current failure). The same empty fixture in
+actual Chrome for Testing 159 measures **350×160**; rENDER now measures
+**350×160** instead of 196×160. The container-query fixture's scrollWidth
+improved 211→358; Chrome is 366 because trailing padding is still missing.
+Its scrollHeight is 138 vs Chrome 146 and clientWidth 211 vs Chrome 196
+because classic scrollbar reservation is also unimplemented. No claim is made
+that nested visual scrolling or all CSSOM geometry is solved.
+
+The product gate now includes both complete official overflow files, preserving
+the original 11/17 baseline:
+
+| Complete official additional file | Before border-edge correction | After |
+|---|---:|---:|
+| `scrollWidthHeight-negative-margin-001.html` | 0/4 | 3/4 |
+| `scrollWidthHeight-child-border-within-padding.tentative.html` | 0/5 | 0/5 |
+| **Expanded selected total (including original 17)** | **11/26** | **14/26** |
+
+The three newly required passes are the hidden, auto and clip overflow cases.
+The visible-overflow case still reports height80 instead of90, and all five
+trailing-padding assertions still report320 instead of324; these remain
+explicit, complete measured failures alongside the six earlier CSSOM gaps.
+The strict gate rejects missing/duplicated cases, failed harness completion
+and lost promoted passes. None of these changes reduce the static WPT gate
+or claim full CSSOM View coverage.
+
+
+
+### Explicit Flexbox minimum sizing boxes
+
+Explicit flex-item main-axis minima now use the same content-box conversion as
+flex bases: border-box minimums already include borders and padding, while
+margins are added independently. The correction applies to wrapped horizontal
+and vertical lines, including vertical percentage padding resolved against the
+inline containing width. Conflicting definite minimum and maximum widths now
+honor CSS Sizing's minimum-wins rule, like height constraints already did.
+Four reduced regression tests cover both sizing boxes, conflicting constraints,
+padding floors, percentage padding, and row/column wrapping.
+
+A real 800×600, DPR1, DejaVu Sans nested feed fixture compared to Chrome for
+Testing 159.0.8154.112 had all five card heights correct after the change:
+158→128 CSS px, matching Chrome's 128. Card y positions 120, 290, 460, 630,
+800 became 120, 260, 400, 540, 680, matching the Chrome layout. The exact RGB
+pixel difference count fell 87,749→38,949 of 480,000 pixels (55.6% fewer).
+This is not general visual parity: classic scrollbar reservation remains missing
+(the feed card width is 420 vs Chrome 405), as do other text/pixel differences.
+
+On the pinned official CSS Flexbox files, a read-only diagnostic observed the
+original `data-expected-*` values after actual document load (without altering
+their expected geometry): `box-sizing-min-max-sizes-001.html` improved from
+3/4 to 4/4 exact dimension checks; `multiline-min-max.html` improved from
+33/56 to 35/56 exact width checks; no previously correct dimension regressed.
+The complete official testharness still timed out with zero subtests on both
+files at this milestone because HTML body content-attribute load handling was
+missing. These diagnostic numbers are **not** official WPT passes. Also,
+`offsetLeft`/`offsetTop` remain missing, and the separate static reference
+`flex-item-transferred-sizes-padding-border-sizing.html` remains a pixel mismatch
+(5,050 differing pixels both before and after, 800×600). All prior mandatory
+WPT gates stay unmodified.
 
 ## Scope
 

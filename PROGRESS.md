@@ -54,6 +54,12 @@ it against the crate's own previous count rather than taking the report at face 
   improves from 1/17 to 11/17, with all six remaining failures reported.
   Nested visual scrolling, offset coordinates, transforms and root/fragment
   special cases are still open; see `docs/wpt.md`.
+- Scrollable overflow: reachable nonempty border edges no longer disappear
+  behind a negative used end margin. Actual empty-child geometry matches
+  Chrome 350×160 (previously 196×160), nested clipping retained. The pinned
+  complete negative-margin file improves 0/4→3/4; expanded selected script
+  gate 14/26, with unresolved visible overflow, trailing padding and earlier
+  CSSOM failures all reported. Actual nested scroll displacement remains open.
 - Prioritize actual WPT behavior and reusable browser primitives over site-specific
   workarounds. The first mandatory selected visual gate is 213 CSS Display pairs:
   22 pass, 4 fail, 187 unsupported, 0 crash or infrastructure failures, at the

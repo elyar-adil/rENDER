@@ -474,7 +474,9 @@ impl Solver<'_> {
             }
             _ => None,
         };
-        max.map_or(width.max(min), |max| width.max(min).min(max))
+        // CSS Sizing: a conflicting minimum wins over the maximum. This
+        // mirrors the height clamp below and applies in both sizing boxes.
+        max.map_or(width.max(min), |max| width.min(max).max(min))
     }
 
     #[allow(clippy::too_many_arguments)]

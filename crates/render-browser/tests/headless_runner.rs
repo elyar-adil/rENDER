@@ -671,11 +671,9 @@ html, body { margin: 0; }
     run.finish();
 }
 
-/// Tracked genuine layout limitation, not a CSSOM snapshot regression:
-/// an empty overwide block's negative used end margin currently hides its
-/// border edge from the scrollport. Run explicitly when repairing overflow.
+/// Reachable border-box overflow cannot vanish merely because the
+/// ordinary block's used end margin is negative.
 #[test]
-#[ignore = "known scrollable-overflow solver gap: empty child's negative used end margin obscures its border box"]
 fn headless_cssom_empty_overwide_child_contributes_its_border_extent() {
     const PAGE: &str = r#"<!doctype html><style>
 body { margin: 0; } #scroller { width:200px; height:80px; border:2px solid black;

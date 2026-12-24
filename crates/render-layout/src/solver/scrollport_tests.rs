@@ -53,6 +53,71 @@ fn a_fixed_height_box_that_overflows_reports_a_scrollable_range() {
 }
 
 #[test]
+fn empty_overwide_block_border_edge_is_not_erased_by_its_used_end_margin() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='scroller'><div id='child'></div></div></body>",
+        &format!(
+            "{RESET} #scroller {{ box-sizing:border-box; width:200px; height:80px; border:2px solid black; overflow:auto }} #child {{ width:350px; height:160px }}"
+        ),
+        800.0,
+    );
+    let dom = &output.dom;
+    let child = fragment(&layout, find(dom, "#child"));
+    let crate::fragment::FragmentKind::Box(geometry) = &child.kind else {
+        panic!("child box")
+    };
+    assert!(near(geometry.border_rect().size.width, 350.0));
+    assert!(
+        geometry.margin_rect().right() < geometry.border_rect().right(),
+        "the normal block's used negative end margin must be represented"
+    );
+    let scroller = scrollport(&layout, find(dom, "#scroller"));
+    assert!(near(scroller.clip.size.width, 196.0), "{scroller:?}");
+    // CSS Overflow 3 §3.3 includes border boxes independently of margin
+    // areas. This empty box contributes even without a line/text fragment.
+    assert!(near(scroller.scrollable.width, 350.0), "{scroller:?}");
+    assert!(near(scroller.scrollable.height, 160.0), "{scroller:?}");
+    assert_eq!(
+        scroller.max_scroll_offset(),
+        PhysicalPoint { x: 154.0, y: 84.0 }
+    );
+}
+
+#[test]
+fn negative_block_end_margin_cannot_shrink_reachable_border_overflow() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='scroller'><div id='child'></div></div></body>",
+        &format!(
+            "{RESET} #scroller {{ width:200px; height:80px; overflow:auto }} #child {{ width:40px; height:160px; margin-bottom:-100px }}"
+        ),
+        800.0,
+    );
+    let scroller = scrollport(&layout, find(&output.dom, "#scroller"));
+    assert!(near(scroller.scrollable.height, 160.0), "{scroller:?}");
+    assert_eq!(
+        scroller.max_scroll_offset(),
+        PhysicalPoint { x: 0.0, y: 80.0 }
+    );
+}
+
+#[test]
+fn inner_overwide_border_does_not_escape_its_scrollport_into_outer_extent() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='outer'><div id='inner'><div id='child'></div></div></div></body>",
+        &format!(
+            "{RESET} #outer {{ width:200px; height:100px; overflow:auto }} #inner {{ width:100px; height:50px; overflow:auto }} #child {{ width:350px; height:20px }}"
+        ),
+        800.0,
+    );
+    let dom = &output.dom;
+    let inner = scrollport(&layout, find(dom, "#inner"));
+    let outer = scrollport(&layout, find(dom, "#outer"));
+    assert!(near(inner.scrollable.width, 350.0), "{inner:?}");
+    assert!(near(outer.scrollable.width, 200.0), "{outer:?}");
+    assert_eq!(outer.max_scroll_offset(), PhysicalPoint::default());
+}
+
+#[test]
 fn a_clip_is_not_a_scrollport() {
     // §3.1: `hidden` and `auto` look the same to layout - both clip - and
     // differ in whether there is anything to scroll. A clip has no range at all,

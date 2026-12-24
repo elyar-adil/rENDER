@@ -1185,19 +1185,39 @@ impl Solver<'_> {
             let Some(fragment) = self.fragments.get(id.as_u32() as usize) else {
                 continue;
             };
-            let margin_rect = match &fragment.kind {
-                FragmentKind::Box(geometry) => geometry.margin_rect(),
-                FragmentKind::Text(_) => fragment.rect,
-            };
             let own = modes.contains_key(&id);
             // Only on the way in: a box is not its own scrollable overflow, and
             // it opens its scrollport exactly once however many children it has.
             if next == 0 {
+                // CSS Overflow 3 §3.3: reachable, nonempty border boxes and
+                // the applicable margin areas contribute independently.
+                // The used end margin of an over-constrained block can be
+                // negative even when the author did not specify one. Taking
+                // the margin rect alone would erase part of its border-box
+                // overflow (an empty 350px block in a 196px scrollport then
+                // falsely had no horizontal scrolling range).
+                let (right, bottom) = match &fragment.kind {
+                    FragmentKind::Box(geometry) => {
+                        let margin = geometry.margin_rect();
+                        let border = geometry.border_rect();
+                        if border.size.width > 0.0 && border.size.height > 0.0 {
+                            (
+                                margin.right().max(border.right()),
+                                margin.bottom().max(border.bottom()),
+                            )
+                        } else {
+                            // A zero-area border box does not extend scrollable
+                            // overflow; keep the existing margin-area handling.
+                            (margin.right(), margin.bottom())
+                        }
+                    }
+                    FragmentKind::Text(_) => (fragment.rect.right(), fragment.rect.bottom()),
+                };
                 // Past the nearest enclosing scrollport this content is
                 // unreachable from further out: an inner scrollport clips it.
                 for entry in open.iter_mut().skip(reachable) {
-                    entry.2.width = entry.2.width.max(margin_rect.right() - entry.1.origin.x);
-                    entry.2.height = entry.2.height.max(margin_rect.bottom() - entry.1.origin.y);
+                    entry.2.width = entry.2.width.max(right - entry.1.origin.x);
+                    entry.2.height = entry.2.height.max(bottom - entry.1.origin.y);
                 }
                 if let Some(mode) = modes.get(&id).copied() {
                     let clip = match &fragment.kind {

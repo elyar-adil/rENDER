@@ -26,11 +26,21 @@ EXPECTED = {
         *(f"clientHeight, offsetHeight and scrollHeight round {value} to {rounded}" for value, rounded in (("5.1", 5), ("5.5", 6), ("5.9", 6))),
         *(f"clientLeft and clientTop round {value}" for value in ("5.1", "5.5", "5.9")),
     },
+    "scrollWidthHeight-negative-margin-001.html": {
+        *(f"scrollWidth/Height with negative margins: overflow: {mode};" for mode in ("hidden", "auto", "clip")),
+    },
+    "scrollWidthHeight-child-border-within-padding.tentative.html": set(),
 }
 KNOWN_FAILURES = {
     "subpixel-sizes-and-offsets.tentative.html": {
         *(f"offsetLeft and offsetTop round {value} to {rounded}" for value, rounded in (("5.1", 5), ("5.5", 6), ("5.9", 6))),
         *(f"clientLeft and clientTop don't round {value}" for value in ("44.9", "44.5", "44.1")),
+    },
+    "scrollWidthHeight-negative-margin-001.html": {
+        "scrollWidth/Height with negative margins: overflow: visible;",
+    },
+    "scrollWidthHeight-child-border-within-padding.tentative.html": {
+        *(f"Container with overflow:{mode} — child border crossing content edge extends scrollable area by inline/block padding" for mode in ("x-only", "y-only", "both", "clip-y", "clip-x")),
     },
 }
 
@@ -152,6 +162,8 @@ def assess(reports, diagnostic):
         errors.append("official file population missing or unexpected")
     passes = failures = 0
     for case, report in reports.items():
+        if case not in EXPECTED:
+            continue
         result = report["results"]
         if report["exit"] or not result or result["status"] != 0:
             errors.append(f"{case}: missing or failed official harness completion")
@@ -171,7 +183,8 @@ def assess(reports, diagnostic):
                 errors.append(f"{case}: {name} has non-result status {status}")
             if not diagnostic and name in EXPECTED[case] and status != 0:
                 errors.append(f"{case}: lost required pass: {name}")
-    print(f"Selected CSSOM View: {passes} passed, {failures} failed of 17 official subtests; not the full suite.")
+    total = sum(len(names | KNOWN_FAILURES.get(case, set())) for case, names in EXPECTED.items())
+    print(f"Selected CSSOM View: {passes} passed, {failures} failed of {total} official subtests; not the full suite.")
     for error in errors:
         print("ERROR:", error)
     return 1 if errors else 0

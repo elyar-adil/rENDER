@@ -229,9 +229,23 @@ impl Solver<'_> {
                 Some(TypedPropertyValue::Size(Size::Auto)) | None => {
                     self.intrinsic_flex_size(node, true, containing.size.width, 0)
                 }
-                _ => self
-                    .resolve_size_against(style, "min-width", Some(containing.size.width), source)
-                    .unwrap_or(0.0),
+                _ => {
+                    let specified = self
+                        .resolve_size_against(
+                            style,
+                            "min-width",
+                            Some(containing.size.width),
+                            source,
+                        )
+                        .unwrap_or(0.0);
+                    self.flex_basis_content_box(
+                        style,
+                        specified,
+                        true,
+                        containing.size.width,
+                        source,
+                    )
+                }
             };
             let outer = (basis.max(minimum) + extras).max(0.0);
             let next_width = if lines.last().is_some_and(Vec::is_empty) {
@@ -373,9 +387,18 @@ impl Solver<'_> {
                 Some(TypedPropertyValue::Size(Size::Auto)) | None => {
                     self.intrinsic_flex_size(node, false, specified_height, 0)
                 }
-                _ => self
-                    .resolve_size_against(style, "min-height", Some(specified_height), source)
-                    .unwrap_or(0.0),
+                _ => {
+                    let specified = self
+                        .resolve_size_against(style, "min-height", Some(specified_height), source)
+                        .unwrap_or(0.0);
+                    self.flex_basis_content_box(
+                        style,
+                        specified,
+                        false,
+                        containing.size.width,
+                        source,
+                    )
+                }
             };
             let outer_height = (basis.max(minimum) + vertical_extras).max(0.0);
             let next_height = if columns.last().is_some_and(Vec::is_empty) {
@@ -632,9 +655,22 @@ impl Solver<'_> {
                 // `auto` case, so an item with `min-height: 688px` could still
                 // shrink to whatever freed space the container needed and let
                 // later siblings overlap it.
-                let minimum = self
+                let specified = self
                     .resolve_size_against(style.as_ref(), property, Some(main_size), source)
                     .unwrap_or(0.0);
+                // The flex basis, used minimum and extras must all be in
+                // compatible boxes. Under border-box the specified minimum
+                // already includes padding and border, not margins. Convert
+                // it to content size before adding the outer extras once.
+                // Percentage padding on either axis uses the inline basis,
+                // not a column flex container's block-axis main size.
+                let minimum = self.flex_basis_content_box(
+                    style.as_ref(),
+                    specified,
+                    horizontal,
+                    containing.size.width,
+                    source,
+                );
                 item.min_outer = (minimum
                     + self.flex_outer_extras(
                         style.as_ref(),

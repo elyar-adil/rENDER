@@ -1631,6 +1631,112 @@ fn border_box_width_is_the_outer_width_of_a_flex_item() {
 }
 
 #[test]
+fn conflicting_width_constraints_use_the_minimum_in_both_sizing_boxes() {
+    for (sizing, border_width) in [("border-box", 60.0), ("content-box", 84.0)] {
+        let css = format!(
+            "html, body, div {{ display:block; margin:0 }} #box {{ width:20px; min-width:60px; max-width:40px; box-sizing:{sizing}; padding:10px; border:2px solid }}"
+        );
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='box'></div></body>",
+            &css,
+            200.0,
+        );
+        assert_eq!(
+            fragment(&layout, find(&output.dom, "#box")).rect.size.width,
+            border_width
+        );
+    }
+}
+
+#[test]
+fn flex_row_definite_minimum_respects_border_box_and_margin_box_floor() {
+    let html =
+        "<!doctype html><body><div id='row'><div id='a'></div><div id='b'></div></div></body>";
+    for (box_sizing, minimum, expected) in [
+        ("border-box", 30, 30.0),
+        ("content-box", 30, 50.0),
+        // A border box cannot become smaller than its actual edges.
+        ("border-box", 10, 20.0),
+    ] {
+        let css = format!(
+            "html, body, div {{ display:block; margin:0 }} #row {{ display:flex; width:200px }} \
+             #a {{ flex:0 0 10px; min-width:{minimum}px; max-width:20px; box-sizing:{box_sizing}; padding-left:5px; padding-right:5px; border-left:5px solid; border-right:5px solid; height:20px }} \
+             #b {{ flex:0 0 10px; height:20px }}"
+        );
+        let (output, _, layout) = pipeline(html, &css, 200.0);
+        let rect = |selector| {
+            let source = find(&output.dom, selector);
+            layout
+                .fragments
+                .reachable_fragments()
+                .find(|f| f.source == Some(source))
+                .unwrap()
+                .rect
+        };
+        assert_eq!(
+            rect("#a").size.width,
+            expected,
+            "{box_sizing} min={minimum}"
+        );
+        assert_eq!(
+            rect("#b").origin.x,
+            expected,
+            "next item cannot advance twice for border/padding ({box_sizing} min={minimum})"
+        );
+    }
+}
+
+#[test]
+fn flex_column_border_box_minimum_uses_inline_basis_for_vertical_percentage_padding() {
+    let html =
+        "<!doctype html><body><div id='col'><div id='a'></div><div id='b'></div></div></body>";
+    let css = "html, body, div { display:block; margin:0 } #col { display:flex; flex-direction:column; width:100px; height:200px }         #a { flex:0 0 auto; height:10px; min-height:50px; box-sizing:border-box; padding-top:10%; padding-bottom:10%; border:2px solid }         #b { flex:0 0 10px; width:10px }";
+    let (output, _, layout) = pipeline(html, css, 100.0);
+    let rect = |selector| {
+        let source = find(&output.dom, selector);
+        layout
+            .fragments
+            .reachable_fragments()
+            .find(|f| f.source == Some(source))
+            .unwrap()
+            .rect
+    };
+    assert_eq!(rect("#a").size.height, 50.0);
+    assert_eq!(rect("#b").origin.y, 50.0);
+}
+
+#[test]
+fn flex_wrapping_uses_border_box_minimum_without_double_counting_edges() {
+    let html = "<!doctype html><body><div id='container'><div id='a'></div><div id='b'></div></div></body>";
+    for column in [false, true] {
+        let css = if column {
+            "html,body,div {display:block;margin:0} #container {display:flex; flex-flow:column wrap; width:100px;height:60px;align-content:flex-start} #a,#b {flex:0 0 10px; min-height:30px; box-sizing:border-box; padding-top:5px; padding-bottom:5px; border-top:5px solid; border-bottom:5px solid; width:10px}"
+        } else {
+            "html,body,div {display:block;margin:0} #container {display:flex; flex-flow:row wrap; width:60px;align-content:flex-start} #a,#b {flex:0 0 10px; min-width:30px; box-sizing:border-box; padding-left:5px; padding-right:5px; border-left:5px solid; border-right:5px solid; height:10px}"
+        };
+        let (output, _, layout) = pipeline(html, css, 100.0);
+        let rect = |selector| {
+            let source = find(&output.dom, selector);
+            layout
+                .fragments
+                .reachable_fragments()
+                .find(|f| f.source == Some(source))
+                .unwrap()
+                .rect
+        };
+        let a = rect("#a");
+        let b = rect("#b");
+        if column {
+            assert_eq!((a.size.height, b.size.height), (30.0, 30.0));
+            assert_eq!((b.origin.x, b.origin.y), (a.origin.x, a.origin.y + 30.0));
+        } else {
+            assert_eq!((a.size.width, b.size.width), (30.0, 30.0));
+            assert_eq!((b.origin.x, b.origin.y), (a.origin.x + 30.0, a.origin.y));
+        }
+    }
+}
+
+#[test]
 fn definite_height_wrapped_columns_place_items_across_cross_axis() {
     let html = "<!doctype html><body><div id='menu'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>";
     let css = "html, body, #a, #b, #c { display:block; margin:0 } #menu { display:flex; flex-direction:column; flex-wrap:wrap; width:100px; height:100px; row-gap:10px; column-gap:10px } #a, #b, #c { flex:0 0 40px; width:30px }";
