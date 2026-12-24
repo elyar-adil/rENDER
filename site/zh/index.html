@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="rENDER 是用 Rust 编写的独立浏览器引擎。探索引擎架构、桌面预览版与 Web 标准兼容开发进展。">
+  <meta name="theme-color" content="#f4f7fc">
+  <title>rENDER — 独立浏览器引擎</title>
+  <link rel="icon" href="../mark.webp" type="image/webp">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="alternate" hreflang="en" href="../?lang=en">
+  <link rel="alternate" hreflang="zh" href="./">
+  <script src="../lang.js"></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳至正文</a>
+  <header class="nav wrap">
+    <a class="wordmark" href="./?lang=zh" aria-label="rENDER 首页"><img src="../mark.webp" alt="" width="42" height="42"><span>rENDER<span class="dot">.</span></span></a>
+    <nav aria-label="主导航">
+      <a href="#engine">引擎</a>
+      <a href="#progress">进展</a>
+      <a href="#download">下载</a>
+      <a class="language" href="../?lang=en" hreflang="en" lang="en" aria-label="Switch to English">EN</a>
+      <a class="github" href="https://github.com/elyar-adil/rENDER">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero wrap">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="signal"></span> 独立浏览器项目 · 预览版</p>
+        <h1>探索一种不同的<br><em>浏览体验。</em></h1>
+        <p class="lead">从引擎开始构建浏览器。rENDER 使用 Rust 编写，自主实现 HTML、CSS、JavaScript、布局与渲染管线。不依赖 Chromium，也不使用系统 WebView。</p>
+        <div class="buttons">
+          <a class="button primary" href="#download">下载预览版 <span aria-hidden="true">↓</span></a>
+          <a class="button secondary" href="https://github.com/elyar-adil/rENDER">查看源码 <span aria-hidden="true">↗</span></a>
+        </div>
+        <p class="caption">v0.1.0-preview.1 已发布 · Windows、Linux 和 macOS</p>
+      </div>
+      <div class="hero-visual" role="img" aria-label="rENDER 标志：两道蓝色曲面构成字母 R、飞鸟和负空间箭头">
+        <div class="orbit orbit-outer"></div><div class="orbit orbit-inner"></div>
+        <div class="cross cross-top">+</div><div class="cross cross-bottom">+</div>
+        <span class="trace trace-top">R / 001</span><span class="trace trace-bottom">为独立而生</span>
+        <img class="hero-mark" src="../mark.webp" width="640" height="640" fetchpriority="high" alt="">
+        <div class="visual-line"></div>
+      </div>
+    </section>
+    <div class="system-bar wrap" aria-label="项目基石">
+      <span><b>01</b> Rust 原生</span><span><b>02</b> 独立引擎</span><span><b>03</b> 遵循 Web 标准</span><span><b>04</b> 源码公开</span>
+    </div>
+
+    <section class="section wrap" id="engine">
+      <div class="section-heading">
+        <div><p class="index">01 / 引擎</p><h2>从标记到像素。<br><span>每一层，自主实现。</span></h2></div>
+        <p>网页经过真正的浏览器处理管线。各阶段由可阅读的 Rust crate 实现，而非封装既有浏览器引擎。</p>
+      </div>
+      <div class="pipeline" aria-label="简化渲染管线">
+        <article><span class="step">01 · 输入</span><div class="glyph" aria-hidden="true">&lt;/&gt;</div><h3>解析</h3><p>HTML 分词、树构建与文档结构。</p><code>render-html · render-dom</code></article>
+        <article><span class="step">02 · 规则</span><div class="glyph brackets" aria-hidden="true">{ }</div><h3>样式与执行</h3><p>CSS 选择器与层叠、JavaScript 运行时及 DOM 绑定。</p><code>render-css · render-js</code></article>
+        <article><span class="step">03 · 几何</span><div class="glyph boxes" aria-hidden="true"><i></i><i></i><i></i><i></i></div><h3>布局</h3><p>块级盒、行内文本、Flex、Grid、表格及定位盒。</p><code>render-layout</code></article>
+        <article><span class="step">04 · 输出</span><div class="glyph layers" aria-hidden="true"><i></i><i></i><i></i></div><h3>绘制</h3><p>显示列表、光栅化、滚动合成与原生画面呈现。</p><code>render-core · render-browser</code></article>
+      </div>
+      <aside class="network"><span class="network-badge" aria-hidden="true">↔</span><div><strong>网络与资源</strong><p>HTTP(S)、TLS、资源加载、压缩与缓存连接浏览器和网络。</p></div><code>render-net</code></aside>
+    </section>
+
+    <section class="deep" id="progress">
+      <div class="wrap section">
+        <div class="section-heading">
+          <div><p class="index">02 / 开发进展</p><h2>用测试推进兼容性。<br><span>每一步，都有证据。</span></h2></div>
+          <p>rENDER 正在持续开发。标准一致性与真实网站行为的测试独立于桌面打包验证。</p>
+        </div>
+        <div class="progress-grid">
+          <article>
+            <div class="meta"><span class="status-pill">已实现的基础</span><span class="tag">现阶段</span></div>
+            <h3>真实浏览器基础能力</h3>
+            <p>原生窗口与标签页、文档渲染、图像加载、滚动和早期网页交互均已在仓库中实现。</p>
+            <a href="https://github.com/elyar-adil/rENDER/blob/master/PROGRESS.md">工程进展 ↗</a>
+          </article>
+          <article>
+            <div class="meta"><span class="status-pill">标准一致性</span><span class="tag">持续推进</span></div>
+            <h3>遵循标准，而非捷径</h3>
+            <p>test262 检验 JavaScript 语义，Web Platform Tests 检验浏览器行为。网站中立性检查防止针对单个网站硬编码。</p>
+            <div class="inline-links"><a href="https://github.com/elyar-adil/rENDER/blob/master/docs/test262.md">test262 ↗</a><a href="https://github.com/elyar-adil/rENDER/blob/master/docs/wpt.md">WPT ↗</a></div>
+          </article>
+          <article>
+            <div class="meta"><span class="status-pill">路线图</span><span class="tag">下一阶段</span></div>
+            <h3>长路仍在前方</h3>
+            <p>更广泛的 Web API、无障碍、进阶布局与绘制、真实网站兼容性仍待完善。现阶段不宣称完全兼容 Web。</p>
+            <a href="https://github.com/elyar-adil/rENDER/blob/master/docs/visual_fidelity_gaps.md">证据与已知差距 ↗</a>
+          </article>
+        </div>
+        <div class="build-tools">
+          <div><p class="index">面向开发者</p><h3>无需窗口，即可渲染。</h3><p>通过无头渲染程序，使用同样的文档、布局与渲染管线将网页保存为 PNG。</p></div>
+          <div class="terminal"><div class="terminal-bar"><span></span><span></span><span></span><b>终端 / Rust</b></div><pre><code><span>$</span> cargo run --release -p render-browser \
+  --bin render-headless -- \
+  --url https://example.com/ \
+  --out page.png</code></pre></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section wrap" id="download">
+      <div class="section-heading">
+        <div><p class="index">03 / 桌面版</p><h2>即刻启程。<br><span>桌面预览版。</span></h2></div>
+        <p>首个公开预览版现已发布。请选择对应系统与架构的安装包，亦可在 GitHub 查看后续版本。</p>
+      </div>
+      <div class="release-bar">
+        <div><span class="release-indicator"></span><strong>v0.1.0-preview.1</strong><span class="release-tag">首个公开预览版</span></div>
+        <a href="https://github.com/elyar-adil/rENDER/releases/tag/v0.1.0-preview.1">发布说明 ↗</a>
+      </div>
+      <div class="download-grid">
+        <article>
+          <span class="os-symbol" aria-hidden="true">⌘</span><h3>macOS</h3><p>Apple 芯片与 Intel</p>
+          <div class="asset-links">
+            <a href="https://github.com/elyar-adil/rENDER/releases/download/v0.1.0-preview.1/rENDER-0.1.0-darwin-arm64.zip"><span>Apple 芯片</span><span class="asset-format">ZIP ↓</span></a>
+            <a href="https://github.com/elyar-adil/rENDER/releases/download/v0.1.0-preview.1/rENDER-0.1.0-darwin-x64.zip"><span>Intel</span><span class="asset-format">ZIP ↓</span></a>
+          </div>
+        </article>
+        <article>
+          <span class="os-symbol windows" aria-hidden="true"><i></i><i></i><i></i><i></i></span><h3>Windows</h3><p>x86-64 便携版</p>
+          <div class="asset-links">
+            <a href="https://github.com/elyar-adil/rENDER/releases/download/v0.1.0-preview.1/rENDER-0.1.0-win32-x64.zip"><span>Windows x64</span><span class="asset-format">ZIP ↓</span></a>
+          </div>
+        </article>
+        <article>
+          <span class="os-symbol" aria-hidden="true">$_</span><h3>Linux</h3><p>x86-64 · Ubuntu 24.04+</p>
+          <div class="asset-links">
+            <a href="https://github.com/elyar-adil/rENDER/releases/download/v0.1.0-preview.1/rENDER-0.1.0-linux-x64.deb"><span>Debian 安装包</span><span class="asset-format">DEB ↓</span></a>
+            <a href="https://github.com/elyar-adil/rENDER/releases/download/v0.1.0-preview.1/rENDER-0.1.0-linux-x64.tar.gz"><span>便携压缩包</span><span class="asset-format">TAR.GZ ↓</span></a>
+          </div>
+        </article>
+      </div>
+      <div class="download-actions">
+        <a class="button primary" href="https://github.com/elyar-adil/rENDER/releases">所有版本 <span aria-hidden="true">↗</span></a>
+        <a class="button secondary" href="https://github.com/elyar-adil/rENDER/releases/download/v0.1.0-preview.1/SHA256SUMS.txt">SHA256 校验和 <span aria-hidden="true">↓</span></a>
+        <a class="text-link" href="https://github.com/elyar-adil/rENDER/blob/master/docs/desktop-packaging.md">安装与验证 ↗</a>
+        <a class="text-link" href="https://github.com/elyar-adil/rENDER/actions/workflows/desktop.yml">CI 构建产物 ↗</a>
+      </div>
+      <aside class="notice"><span class="notice-symbol" aria-hidden="true">i</span><p><strong>预览版，非生产版本。</strong> macOS 应用使用临时签名，未通过 Developer ID 签名或公证；Windows 程序未签名。请使用发布的校验和及安装说明，并预期部分网站尚不兼容。</p></aside>
+    </section>
+
+    <section class="closing wrap">
+      <div>
+        <p class="index">开放开发</p>
+        <h2>小小起点。<br>独立，是一种选择。</h2>
+        <p>探索源码、关注实现过程，共同推进一种不同的浏览器引擎。</p>
+      </div>
+      <a class="button primary" href="https://github.com/elyar-adil/rENDER">探索代码仓库 ↗</a>
+    </section>
+  </main>
+  <footer class="wrap footer">
+    <a class="wordmark" href="./?lang=zh"><img src="../mark.webp" width="32" height="32" alt=""><span>rENDER<span class="dot">.</span></span></a>
+    <p>作者 Elyar Adil · <a href="https://github.com/elyar-adil/rENDER/blob/master/LICENSE">rENDER 非商业许可 1.0</a></p>
+    <div><a href="https://github.com/elyar-adil/rENDER/issues">问题反馈 ↗</a><a href="https://github.com/elyar-adil/rENDER/blob/master/CONTRIBUTING.md">参与开发 ↗</a></div>
+  </footer>
+</body>
+</html>
