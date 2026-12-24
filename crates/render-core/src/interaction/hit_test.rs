@@ -787,16 +787,14 @@ impl PointerSelection {
         // to a shift-click). Only a real drag needs to move the focus again;
         // extending on an un-dragged release would collapse a double-click
         // word selection back to the release offset.
-        let selection_changed = if self.pointer_down && self.dragged {
-            if let Some(caret) = scene.caret_at(point)? {
+        let selection_changed = self.pointer_down
+            && self.dragged
+            && if let Some(caret) = scene.caret_at(point)? {
                 self.selection.extend(scene.dom, caret)?;
                 true
             } else {
                 false
-            }
-        } else {
-            false
-        };
+            };
         let release_link = match hit {
             Some(hit) => nearest_link(scene, hit.node)?,
             None => None,

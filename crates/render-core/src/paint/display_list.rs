@@ -3944,8 +3944,8 @@ fn parse_radial_gradient(
 
     let stops = parse_gradient_stops(&arguments[first_stop..], palette, current_color, false)?;
 
-    let center = position_text.map_or_else(
-        || PhysicalPoint {
+    let center = position_text.map_or(
+        PhysicalPoint {
             x: rect.origin.x + rect.size.width / 2.0,
             y: rect.origin.y + rect.size.height / 2.0,
         },
