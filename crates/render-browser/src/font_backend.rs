@@ -701,7 +701,10 @@ const PLATFORM_FACES: &[FaceSource] = &[
         family: "Liberation Sans",
         aliases: &["liberation sans", "arial", "helvetica"],
         generics: &[GenericFamily::SansSerif],
-        files: &["/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"],
+        files: &[
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ],
         collection_index: 0,
         weight: 400,
         style: FontStyle::Normal,
@@ -711,7 +714,10 @@ const PLATFORM_FACES: &[FaceSource] = &[
         family: "Liberation Sans",
         aliases: &["liberation sans", "arial", "helvetica"],
         generics: &[GenericFamily::SansSerif],
-        files: &["/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"],
+        files: &[
+            "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        ],
         collection_index: 0,
         weight: 700,
         style: FontStyle::Normal,
@@ -721,7 +727,10 @@ const PLATFORM_FACES: &[FaceSource] = &[
         family: "Liberation Serif",
         aliases: &["liberation serif", "times new roman", "times"],
         generics: &[GenericFamily::Serif],
-        files: &["/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf"],
+        files: &[
+            "/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+        ],
         collection_index: 0,
         weight: 400,
         style: FontStyle::Normal,
@@ -731,7 +740,10 @@ const PLATFORM_FACES: &[FaceSource] = &[
         family: "Liberation Mono",
         aliases: &["liberation mono", "courier new", "courier"],
         generics: &[GenericFamily::Monospace],
-        files: &["/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf"],
+        files: &[
+            "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        ],
         collection_index: 0,
         weight: 400,
         style: FontStyle::Normal,
@@ -763,7 +775,9 @@ const PLATFORM_FACES: &[FaceSource] = &[
         ],
         generics: &[],
         files: &["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"],
-        collection_index: 0,
+        // Noto's collection orders JP, KR, SC, TC, HK. SC is index 2;
+        // selecting index 0 under the SC family name paints Japanese glyphs.
+        collection_index: 2,
         weight: 400,
         style: FontStyle::Normal,
         local_names: &[],
@@ -785,7 +799,7 @@ const PLATFORM_FACES: &[FaceSource] = &[
         ],
         generics: &[],
         files: &["/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"],
-        collection_index: 0,
+        collection_index: 2,
         weight: 700,
         style: FontStyle::Normal,
         local_names: &[],
@@ -2223,6 +2237,50 @@ mod tests {
         let backend = SystemFontBackend::load().expect("system fonts load");
         let arial = FontRequest::of_family("Arial");
         let pingfang = FontRequest::of_family("PingFang SC");
+        // Linux hosts must provide the declared faces, not merely any system
+        // fallback. Otherwise a missing Noto package gives both requests the
+        // same Latin face and hides the alias/ascender regression.
+        #[cfg(target_os = "linux")]
+        {
+            let (latin, _) = selected_pair(&backend, &arial, ' ', false)
+                .expect("Arial's Linux substitute requires fonts-liberation");
+            let (cjk, cjk_face) = selected_pair(&backend, &pingfang, ' ', false)
+                .expect("PingFang's Linux substitute requires fonts-noto-cjk");
+            assert_eq!(
+                backend.installed.families[latin].name, "Liberation Sans",
+                "install fonts-liberation (liberation or liberation2)"
+            );
+            assert_eq!(
+                backend.installed.families[cjk].name, "Noto Sans CJK SC",
+                "install fonts-noto-cjk; PingFang must not fall back to a Latin face"
+            );
+            let regular = backend.installed.loaded[cjk][cjk_face]
+                .font()
+                .expect("decode the SC face");
+            assert!(
+                regular
+                    .name()
+                    .is_some_and(|name| name.contains("Noto Sans CJK SC")),
+                "font table names SC; actual TTC full name is {:?}",
+                regular.name()
+            );
+            let bold_request = FontRequest {
+                weight: 700,
+                ..pingfang
+            };
+            let (bold_family, bold_face) =
+                selected_pair(&backend, &bold_request, ' ', false).expect("match Noto SC bold");
+            assert_eq!(bold_family, cjk);
+            let bold = backend.installed.loaded[bold_family][bold_face]
+                .font()
+                .expect("decode the SC bold face");
+            assert!(
+                bold.name()
+                    .is_some_and(|name| name.contains("Noto Sans CJK SC") && name.contains("Bold")),
+                "expected SC bold TTC member, got {:?}",
+                bold.name()
+            );
+        }
         let arial_height = backend.normal_line_height(16.0, &arial);
         let pingfang_height = backend.normal_line_height(16.0, &pingfang);
         assert!(
@@ -2235,7 +2293,7 @@ mod tests {
         );
         assert!(
             pingfang_height > arial_height,
-            "a CJK face's larger ascent/descent must not collapse to the Arial line box"
+            "a CJK face's larger ascent/descent ({pingfang_height}) must not collapse to the Arial line box ({arial_height})"
         );
     }
 

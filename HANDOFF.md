@@ -1,3 +1,11 @@
+# 交接文档 (2026-12-24) — Linux CI 字体依赖及 CJK 字型修复
+
+- `f7f2885` 的 Rust Core #192 在 Ubuntu 26.04 的 browser 测试中只剩 `normal_line_height_follows_the_selected_face` 失败（job 159198377741）。Windows workspace、WPT、性能 smoke 已通过。Linux job 缺少明确的 CJK/Latin 测试字体安装步骤。
+- Linux Rust Core CI 安装并预检 `fonts-noto-cjk`、`fonts-liberation`、`fonts-dejavu-core`，不跳过真实字体测试。Ubuntu 26.04 [Liberation 包文件列表](https://packages.ubuntu.com/en/resolute/all/fonts-liberation/filelist) 使用 `/usr/share/fonts/truetype/liberation`，与 Debian 等系统的 `liberation2` 不同；字体表两者均搜索。[Noto CJK 包文件列表](https://packages.ubuntu.com/resolute/all/fonts-noto-cjk/filelist) 与字体表路径一致。
+- 本机 `fc-scan` 验证 Noto TTC regular/bold 的 index 0 是 JP、index 2 是 SC，修正声明的 SC 字型实际加载成员。加强 Linux 行高测试：要求 Arial 选 Liberation Sans、PingFang SC 选 Noto Sans CJK SC，并验证 regular/bold 的实际 decoded full name，再断言 CJK ascent/descent 未坍缩到 Latin。
+- 本地 Linux：`cargo test --locked --workspace` **3,547 passed, 0 failed, 4 ignored**；Cargo fmt、Clippy --workspace --all-targets -D warnings、site-neutrality（60 个自测通过/0 blocking）及 CI YAML 解析均通过。真实 `render-headless` HTML/Png 验收：ready complete、Arial 16px normal 行高 18.398px、PingFang SC 23.168px。
+- Hosted Ubuntu/Windows 的新 commit 验收、release test262 全量 gate 和 WPT 全量结果仍待 CI；本地未重跑全外部 conformance suite。
+
 # 交接文档 (2026-12-24) — CI 原生 AVIF 依赖
 
 - master 原提交 `56deca7` 的 GitHub Actions Rust Core #191（Ubuntu/Windows lint 与 WPT）和 Renderer Performance #189 均在 `dav1d-sys` 构建脚本失败：Linux 缺少 pkg-config 可见的 dav1d，Windows 缺少原生库配置。

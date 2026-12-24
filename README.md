@@ -122,6 +122,12 @@ staged integration boundary while the renderer continues to evolve.
 
 ## Development
 
+On Linux, the platform font integration tests require real installed Latin and CJK
+faces, not only a generic fallback. On Debian/Ubuntu install
+`fonts-dejavu-core fonts-liberation fonts-noto-cjk` (in addition to the native AVIF
+prerequisite above). The engine recognizes both the `liberation` and
+`liberation2` font directories. CI installs these packages before the tests.
+
 Run the required checks before finishing any change:
 
 ```bash
