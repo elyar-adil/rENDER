@@ -89,11 +89,35 @@ labelled as a deviation with its reason, not disguised as conformance.
   offsets. Browser chrome, scrollbars, chrome-originated drags and the
   parent iframe image are excluded. Keep native movement and scroll-marker
   fixtures as regressions.
-- Finish the remaining input model: pointer/mouse down/up and boundary
-  events, pointer capture and cancellation/default-action integration, chorded
-  button transitions, touch/pen, child-frame hit testing/realm routing, and
-  complete transformed/clipped/sticky and CSS pointer-events hit testing.
-  Do not confuse the current move pair with full Pointer Events conformance.
+- Native top-document mouse presses/releases use the same hit test and
+  coordinate dictionary. The first held button dispatches `pointerdown`,
+  the final release `pointerup`, and chord changes `pointermove` with the
+  changed button; compatibility `mousedown`/`mouseup` track each button.
+  Canceling `pointerdown` suppresses compatibility mouse events until all
+  buttons are released, not `click`; canceling `mousedown` suppresses
+  the native focus/selection action. Primary same-target clicks now dispatch
+  after release and are cancelable before form/navigation defaults. Native
+  window controls and scrollbars remain outside the DOM input stream.
+  The native host keeps one tracked page event at a time. If the bounded
+  FIFO pump yields, its actual result is retained across passes; a mouse
+  compatibility event, focus/selection, click or submit default is never
+  inferred from a missing result. Document/interaction identity and captured
+  CSS coordinates guard the continuation, including scroll changes and
+  navigation. Following ordinary keystrokes wait for a queued pointer focus;
+  the 128-record host queue coalesces only consecutive pending motion,
+  preserving button transitions and defaults. Host continuations also yield
+  between work records at the existing 24 ms budget, and duplicate native
+  device/window releases cannot rerun a logical gesture.
+  See [Pointer Events §4.1.1 and §11](https://www.w3.org/TR/pointerevents3/)
+  and [UI Events mouse event types](https://www.w3.org/TR/uievents/#event-type-mousedown).
+- Finish the remaining input model: boundary events, pointer capture and
+  pointercancel, release outside the content viewport, nearest-common-ancestor
+  cross-target click routing, click counts/double-click and auxclick/contextmenu,
+  touch/pen, child-frame hit testing/realm routing, and complete
+  transformed/clipped/sticky and CSS pointer-events hit testing. Existing
+  native selection and privileged settings gestures retain their behavior.
+  Cross-control IME composition ordering remains a separate input task.
+  Do not confuse this bounded mouse path with full Pointer Events conformance.
   Official interactive WPT requires testdriver support, which the current
   offline DOM harness does not provide.
 - Improve network-facing APIs needed by app bootstraps such as `fetch`-adjacent behavior if the engine chooses to support them.

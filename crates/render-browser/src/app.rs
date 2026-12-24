@@ -149,6 +149,8 @@ use render_net::ProxyConfigErrorKind;
 use render_net::Url;
 use softbuffer::Context;
 use std::collections::HashMap;
+pub(super) mod native_input;
+use native_input::{Completion, NativeInput, Origin, Phase, Press, Work};
 use std::env;
 use std::error::Error;
 use std::fmt;
@@ -377,6 +379,16 @@ pub(super) struct BrowserApp {
     pub(super) primary_press_on_content: bool,
     /// UI Events buttons mask for non-primary native mouse buttons.
     pub(super) other_pointer_buttons: u16,
+    /// Compatibility mouse events are suppressed for a canceled pointerdown
+    /// until the last physical mouse button is released.
+    pub(super) suppress_compat_mouse: bool,
+    /// The document in which the current physical button stream began, if
+    /// the first button was pressed on content rather than native chrome.
+    pub(super) native_mouse_document: Option<Origin>,
+    /// Native primary press document and target; never activate a different
+    /// document after a script navigates during the gesture.
+    pub(super) native_primary_press: Option<Press>,
+    pub(super) native_input: NativeInput,
     pub(super) started_at: Instant,
 }
 
@@ -569,6 +581,10 @@ impl BrowserApp {
             left_pointer_down: false,
             primary_press_on_content: false,
             other_pointer_buttons: 0,
+            suppress_compat_mouse: false,
+            native_mouse_document: None,
+            native_primary_press: None,
+            native_input: NativeInput::default(),
             started_at: Instant::now(),
         };
         if let Some(page) = app.pages.get_mut(&active) {
@@ -2223,6 +2239,12 @@ impl BrowserApp {
     }
 
     pub(super) fn handle_tab_intent(&mut self, intent: TabIntent) {
+        if matches!(intent, TabIntent::New)
+            || matches!(intent, TabIntent::Activate(id) if id != self.tabs.active_id())
+            || matches!(intent, TabIntent::Close(id) if id == self.tabs.active_id())
+        {
+            self.invalidate_native_input();
+        }
         if matches!(intent, TabIntent::Close(_)) {
             self.drag = None;
             self.tab_drag_paint = None;
@@ -2447,6 +2469,9 @@ impl BrowserApp {
         target: NavigationTarget,
         mode: HistoryMode,
     ) {
+        if id == self.tabs.active_id() {
+            self.invalidate_native_input();
+        }
         if self
             .content_editor
             .as_ref()
@@ -2793,6 +2818,9 @@ impl BrowserApp {
     }
 
     pub(super) fn install_source(&mut self, id: TabId, source: PageSource, loading: bool) {
+        if id == self.tabs.active_id() {
+            self.invalidate_native_input();
+        }
         // A committed navigation supersedes every frame still being computed
         // for the document it replaces. `set_source` clears the expected
         // render identity, so without this the old job would finish, fail the
@@ -4296,12 +4324,18 @@ impl BrowserApp {
         reason = "the pointer policy reads as one dispatch over every hit target"
     )]
     pub(super) fn handle_pointer_press(&mut self, event_loop: &ActiveEventLoop) {
+        if self.left_pointer_down {
+            return;
+        }
+        let before = self.native_buttons();
         self.left_pointer_down = true;
         self.primary_press_on_content = false;
+        self.native_primary_press = None;
         // A new press ends the previous active chain. Content presses install
         // their own chain in `handle_content_press`.
         self.set_content_active(None);
         if let Some(menu) = self.address_menu.take() {
+            self.invalidate_native_input();
             if let Some(item) = menu.item_at(self.cursor)
                 && item.enabled
             {
@@ -4325,6 +4359,7 @@ impl BrowserApp {
             self.address_selecting = false;
         }
         if target != HitTarget::Content {
+            self.invalidate_native_input();
             self.content_clicks.reset();
             // Clicking chrome or the title bar clears a page selection, the
             // same way clicking outside a document does.
@@ -4336,6 +4371,7 @@ impl BrowserApp {
             && let Some(geometry) = self.active_scrollbar_geometry()
             && geometry.track.contains(self.cursor)
         {
+            self.invalidate_native_input();
             self.begin_scrollbar_interaction(&geometry);
             return;
         }
@@ -4413,7 +4449,7 @@ impl BrowserApp {
                 }
                 self.repaint_chrome();
             }
-            HitTarget::Content => self.handle_content_press(),
+            HitTarget::Content => self.begin_native_content_press(before),
             HitTarget::Chrome => {
                 self.close_content_editor();
                 self.editor.set_focused(false);
@@ -4438,12 +4474,42 @@ impl BrowserApp {
         }
     }
 
+    pub(super) fn begin_native_content_press(&mut self, before: u16) {
+        self.primary_press_on_content = true;
+        let (Some(origin), Some(target), Some(point)) = (
+            self.native_origin(),
+            self.content_pointer_target(),
+            self.native_document_point(),
+        ) else {
+            return;
+        };
+        let press = Press {
+            origin,
+            target,
+            hit: self.content_node_at_cursor(),
+            point,
+            physical: self.cursor,
+            modifiers: self.modifiers,
+            pressed_at: Instant::now().duration_since(self.started_at),
+            scale: self.layout.as_ref().map_or(1.0, |layout| layout.scale),
+            dragged: false,
+        };
+        self.native_primary_press = Some(press);
+        if !self.queue_native_button_transition(0, before, Completion::Press(press)) {
+            self.native_primary_press = None;
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn handle_content_press(&mut self) {
+        self.handle_content_press_for_hit(self.content_node_at_cursor());
+    }
+
+    fn handle_content_press_for_hit(&mut self, hit_node: Option<render_core::dom::NodeId>) {
         self.primary_press_on_content = true;
         self.content_selecting = false;
         self.editor.set_focused(false);
         let id = self.tabs.active_id();
-        let hit_node = self.content_node_at_cursor();
         // `:active` is the element the primary button went down on, plus its
         // ancestors, and lasts until the release.
         self.set_content_active(hit_node);
@@ -4504,7 +4570,9 @@ impl BrowserApp {
             return;
         }
         self.clear_page_selection_for(id);
-        self.perform_content_click(id, hit_node);
+        if self.native_primary_press.is_none() {
+            self.perform_content_click(id, hit_node);
+        }
         self.repaint_chrome();
     }
 
@@ -4515,12 +4583,18 @@ impl BrowserApp {
         let point = self.content_cursor()?;
         let scale = self.layout.as_ref().map_or(1.0, |layout| layout.scale);
         let shift = self.modifiers.shift_key();
-        let double_click = !shift
-            && self.content_clicks.register(
+        let (pressed_at, pressed_cursor, pressed_scale) = self.native_primary_press.map_or(
+            (
                 Instant::now().duration_since(self.started_at),
                 self.cursor,
                 scale,
-            );
+            ),
+            |press| (press.pressed_at, press.physical, press.scale),
+        );
+        let double_click = !shift
+            && self
+                .content_clicks
+                .register(pressed_at, pressed_cursor, pressed_scale);
         let mode = if double_click {
             PointerDownMode::SelectWord
         } else if shift {
@@ -4597,7 +4671,7 @@ impl BrowserApp {
                 &base_url,
             );
         }
-        if !dragged && gesture.activate_on_release {
+        if !dragged && gesture.activate_on_release && self.native_primary_press.is_none() {
             self.perform_content_click(gesture.tab, gesture.target);
         }
         self.repaint_page_selection();
@@ -4606,13 +4680,11 @@ impl BrowserApp {
     /// Dispatches the trusted `click` for `hit_node` and then runs the submit
     /// and navigation default actions it left enabled.
     fn perform_content_click(&mut self, id: TabId, hit_node: Option<render_core::dom::NodeId>) {
-        // Give page scripts a chance to observe or cancel the click before
-        // any default action (navigation) runs.
+        // Non-native embedding/test gesture path retains its existing behavior.
+        // Native clicks use the watched-event continuation instead.
         let mut default_allowed = true;
-        let click_task = hit_node.and_then(|node| {
-            let page = self.pages.get_mut(&id)?;
-            page.page.queue_click(node).ok()
-        });
+        let click_task =
+            hit_node.and_then(|node| self.pages.get_mut(&id)?.page.queue_click(node).ok());
         if let Some(task) = click_task
             && let Some(page) = self.pages.get_mut(&id)
         {
@@ -4643,6 +4715,15 @@ impl BrowserApp {
         } else {
             false
         };
+        self.perform_content_click_defaults(id, hit_node, submit_allowed);
+    }
+
+    fn perform_content_click_defaults(
+        &mut self,
+        id: TabId,
+        hit_node: Option<render_core::dom::NodeId>,
+        submit_allowed: bool,
+    ) {
         // Recompute the target after click/submit listeners ran: handlers are
         // allowed to update the live input value or form action. A submit
         // intent with no associated form falls back to the page's unique
@@ -5373,12 +5454,33 @@ impl BrowserApp {
     fn content_pointer_eligible(&self) -> bool {
         self.hot == HitTarget::Content
             && !self.scrollbar_hot
+            && !self
+                .active_scrollbar_geometry()
+                .is_some_and(|g| g.track.contains(self.cursor))
             && self.scrollbar_drag.is_none()
             && !self.address_selecting
             && self.address_menu.is_none()
             && self.drag.is_none()
             && self.pressed.is_none()
             && (!self.left_pointer_down || self.primary_press_on_content)
+    }
+
+    pub(super) fn handle_other_pointer_button(&mut self, button: MouseButton, state: ElementState) {
+        let before = self.native_buttons();
+        self.update_other_pointer_button(button, state);
+        let button_number = match button {
+            MouseButton::Right => Some(2),
+            MouseButton::Middle => Some(1),
+            MouseButton::Back => Some(3),
+            MouseButton::Forward => Some(4),
+            _ => None,
+        };
+        if let Some(button) = button_number {
+            self.dispatch_native_button_transition(button, before);
+        }
+        if button == MouseButton::Right && state == ElementState::Pressed {
+            self.handle_context_menu_press();
+        }
     }
 
     pub(super) fn update_other_pointer_button(&mut self, button: MouseButton, state: ElementState) {
@@ -5440,6 +5542,7 @@ impl BrowserApp {
     )]
     fn queue_content_pointer_move(&mut self, previous: Point, previously_over_content: bool) {
         if !self.content_pointer_eligible()
+            || (self.native_buttons() != 0 && self.native_mouse_document != self.native_origin())
             || (previously_over_content
                 && previous.x.to_bits() == self.cursor.x.to_bits()
                 && previous.y.to_bits() == self.cursor.y.to_bits())
@@ -5449,18 +5552,118 @@ impl BrowserApp {
         let Some(target) = self.content_pointer_target() else {
             return;
         };
-        let Some(client) = self.content_cursor() else {
-            return;
-        };
         let id = self.tabs.active_id();
         let scale = self
             .layout
             .as_ref()
             .map_or(1.0, |layout| layout.scale)
             .max(f32::EPSILON);
-        let Some(page) = self.pages.get(&id) else {
+        let movement = if previously_over_content {
+            Point {
+                x: (self.cursor.x - previous.x) / scale,
+                y: (self.cursor.y - previous.y) / scale,
+            }
+        } else {
+            Point::default()
+        };
+        let buttons = self.native_buttons();
+        let mouse_button = if buttons & 1 != 0 {
+            0.0
+        } else if buttons & 2 != 0 {
+            2.0
+        } else if buttons & 4 != 0 {
+            1.0
+        } else if buttons & 8 != 0 {
+            3.0
+        } else if buttons & 16 != 0 {
+            4.0
+        } else {
+            0.0
+        };
+        // Compute hit-fragment offsets and native window position once for
+        // the hot motion pair, not separately for each compatibility event.
+        let Some(common) = self.native_mouse_properties(target, movement, 0.0) else {
             return;
         };
+        let pending = self.native_input.pending();
+        let mouse = (pending || !self.suppress_compat_mouse).then(|| {
+            Self::native_mouse_event_from_properties(
+                target,
+                "mousemove",
+                mouse_button,
+                false,
+                buttons,
+                common.clone(),
+            )
+        });
+        let pointer = Self::native_mouse_event_from_properties(
+            target,
+            "pointermove",
+            -1.0,
+            true,
+            buttons,
+            common,
+        );
+        if pending {
+            if let Some(origin) = self.native_origin() {
+                self.enqueue_native_work(
+                    Work {
+                        origin,
+                        phase: Phase::Motion,
+                        event: Some(pointer),
+                        mouse,
+                        completion: Completion::None,
+                    },
+                    0,
+                );
+            }
+            return;
+        }
+        if let Some(page) = self.pages.get_mut(&id) {
+            let _ = page.page.queue_dom_event(pointer);
+            if let Some(mouse) = mouse {
+                let _ = page.page.queue_dom_event(mouse);
+            }
+        }
+    }
+
+    pub(super) fn native_buttons(&self) -> u16 {
+        self.other_pointer_buttons | u16::from(self.left_pointer_down)
+    }
+
+    fn native_mouse_event(
+        &self,
+        target: render_core::dom::NodeId,
+        event_type: &str,
+        button: f32,
+        movement: Point,
+        detail: f32,
+        pointer: bool,
+    ) -> Option<PageDomEvent> {
+        Some(Self::native_mouse_event_from_properties(
+            target,
+            event_type,
+            button,
+            pointer,
+            self.native_buttons(),
+            self.native_mouse_properties(target, movement, detail)?,
+        ))
+    }
+
+    fn native_mouse_properties(
+        &self,
+        target: render_core::dom::NodeId,
+        movement: Point,
+        detail: f32,
+    ) -> Option<Vec<(String, JsValue)>> {
+        let client = self.content_cursor()?;
+        let id = self.tabs.active_id();
+        let scale = self
+            .layout
+            .as_ref()
+            .map_or(1.0, |layout| layout.scale)
+            .max(f32::EPSILON);
+        let page = self.pages.get(&id)?;
         let page_point = Point {
             x: client.x,
             y: client.y + page.scroll.offset_y(),
@@ -5475,28 +5678,7 @@ impl BrowserApp {
                 x: (origin.x as f32 + self.cursor.x) / scale,
                 y: (origin.y as f32 + self.cursor.y) / scale,
             });
-        let movement = if previously_over_content {
-            Point {
-                x: (self.cursor.x - previous.x) / scale,
-                y: (self.cursor.y - previous.y) / scale,
-            }
-        } else {
-            Point::default()
-        };
-        let buttons = self.other_pointer_buttons | u16::from(self.left_pointer_down);
-        let mouse_button = if buttons & 1 != 0 {
-            0.0
-        } else if buttons & 2 != 0 {
-            2.0
-        } else if buttons & 4 != 0 {
-            1.0
-        } else if buttons & 8 != 0 {
-            3.0
-        } else if buttons & 16 != 0 {
-            4.0
-        } else {
-            0.0
-        };
+        let buttons = self.native_buttons();
         let number = |name: &str, value: f32| (name.to_owned(), JsValue::Number(f64::from(value)));
         let boolean = |name: &str, value: bool| (name.to_owned(), JsValue::Boolean(value));
         let mut common = vec![
@@ -5510,7 +5692,7 @@ impl BrowserApp {
             number("screenY", screen.y),
             number("movementX", movement.x),
             number("movementY", movement.y),
-            number("detail", 0.0),
+            number("detail", detail),
             number("buttons", f32::from(buttons)),
             boolean("ctrlKey", self.modifiers.control_key()),
             boolean("shiftKey", self.modifiers.shift_key()),
@@ -5557,13 +5739,35 @@ impl BrowserApp {
             common.push(number("offsetX", page_point.x - rect.origin.x));
             common.push(number("offsetY", page_point.y - rect.origin.y));
         }
-        let mut pointer = PageDomEvent::new(target, "pointermove")
+        Some(common)
+    }
+
+    fn native_mouse_event_from_properties(
+        target: render_core::dom::NodeId,
+        event_type: &str,
+        button: f32,
+        pointer: bool,
+        buttons: u16,
+        common: Vec<(String, JsValue)>,
+    ) -> PageDomEvent {
+        let number = |name: &str, value: f32| (name.to_owned(), JsValue::Number(f64::from(value)));
+        let boolean = |name: &str, value: bool| (name.to_owned(), JsValue::Boolean(value));
+        if !pointer {
+            let mut mouse = PageDomEvent::new(target, event_type)
+                .bubbles(true)
+                .cancelable(true)
+                .composed(true);
+            mouse.properties = common;
+            mouse.properties.push(number("button", button));
+            return mouse;
+        }
+        let mut pointer = PageDomEvent::new(target, event_type)
             .bubbles(true)
             .cancelable(true)
             .composed(true);
-        pointer.properties.clone_from(&common);
+        pointer.properties = common;
         pointer.properties.extend([
-            number("button", -1.0),
+            number("button", button),
             number("pointerId", 1.0),
             number("width", 1.0),
             number("height", 1.0),
@@ -5580,16 +5784,102 @@ impl BrowserApp {
             boolean("isPrimary", true),
             ("pointerType".to_owned(), JsValue::String("mouse".into())),
         ]);
-        let mut mouse = PageDomEvent::new(target, "mousemove")
-            .bubbles(true)
-            .cancelable(true)
-            .composed(true);
-        mouse.properties = common;
-        mouse.properties.push(number("button", mouse_button));
-        if let Some(page) = self.pages.get_mut(&id) {
-            let _ = page.page.queue_dom_event(pointer);
-            let _ = page.page.queue_dom_event(mouse);
+        pointer
+    }
+
+    pub(super) fn dispatch_native_button_transition(&mut self, button: u8, before: u16) -> bool {
+        self.queue_native_button_transition(button, before, Completion::None)
+    }
+
+    /// Snapshot a real transition; process pointer then compatibility event
+    /// and the resulting default action in the host's ordered continuation.
+    fn queue_native_button_transition(
+        &mut self,
+        button: u8,
+        before: u16,
+        completion: Completion,
+    ) -> bool {
+        let after = self.native_buttons();
+        if before == after {
+            return false;
         }
+        let previous_origin = self.native_mouse_document;
+        if before == 0 || after == 0 {
+            self.native_mouse_document = None;
+        }
+        let phase = if before == 0 {
+            Phase::First
+        } else if after == 0 {
+            Phase::Last
+        } else {
+            Phase::Other
+        };
+        let Some(origin) = self.native_origin() else {
+            return false;
+        };
+        let target = self
+            .content_pointer_eligible()
+            .then(|| self.content_pointer_target())
+            .flatten();
+        let valid = target.is_some() && (before == 0 || previous_origin == Some(origin));
+        if !valid {
+            if previous_origin == Some(origin)
+                && (phase == Phase::Last || matches!(completion, Completion::Release { .. }))
+            {
+                self.enqueue_native_work(
+                    Work {
+                        origin,
+                        phase,
+                        event: None,
+                        mouse: None,
+                        completion,
+                    },
+                    2,
+                );
+            }
+            return false;
+        }
+        let target = target.expect("validated native hit");
+        if before == 0 {
+            self.native_mouse_document = Some(origin);
+        }
+        let pointer_type = match phase {
+            Phase::First => "pointerdown",
+            Phase::Last => "pointerup",
+            _ => "pointermove",
+        };
+        let mouse_type = if after.count_ones() > before.count_ones() {
+            "mousedown"
+        } else {
+            "mouseup"
+        };
+        let pointer = self.native_mouse_event(
+            target,
+            pointer_type,
+            f32::from(button),
+            Point::default(),
+            0.0,
+            true,
+        );
+        let mouse = self.native_mouse_event(
+            target,
+            mouse_type,
+            f32::from(button),
+            Point::default(),
+            1.0,
+            false,
+        );
+        self.enqueue_native_work(
+            Work {
+                origin,
+                phase,
+                event: pointer,
+                mouse,
+                completion,
+            },
+            2,
+        );
+        true
     }
 
     #[allow(
@@ -5621,7 +5911,18 @@ impl BrowserApp {
             }
             self.cursor_icon = cursor_icon;
         }
+        let pending_native = self.native_input.pending();
+        if let Some(press) = &mut self.native_primary_press {
+            let limit = PAGE_DRAG_THRESHOLD_CSS_PX * press.scale.max(f32::EPSILON);
+            let dx = self.cursor.x - press.physical.x;
+            let dy = self.cursor.y - press.physical.y;
+            press.dragged |= dx.mul_add(dx, dy * dy) > limit * limit;
+        }
         self.queue_content_pointer_move(previous_cursor, previously_over_content);
+        if pending_native && self.primary_press_on_content {
+            self.schedule_content_hover();
+            return;
+        }
         let Some(layout) = &self.layout else {
             return;
         };
@@ -5711,7 +6012,40 @@ impl BrowserApp {
     }
 
     pub(super) fn handle_pointer_release(&mut self) {
+        let before = self.native_buttons();
+        // macOS may report the same release through both the device and
+        // window streams. A deferred logical page release still owns its
+        // selection/click; the duplicate must never run the legacy handler.
+        if before & 1 == 0 && !self.primary_press_on_content {
+            return;
+        }
         self.left_pointer_down = false;
+        if let Some(press) = self.native_primary_press.take() {
+            let point = self.native_document_point();
+            let click = (before & 1 != 0
+                && self.native_target_live(press.origin, press.target)
+                && self.content_pointer_eligible()
+                && self.content_pointer_target() == Some(press.target))
+            .then(|| {
+                self.native_mouse_event(press.target, "click", 0.0, Point::default(), 1.0, true)
+            })
+            .flatten();
+            let completion = Completion::Release {
+                press,
+                point,
+                click,
+            };
+            self.queue_native_button_transition(0, before, completion);
+            self.primary_press_on_content = false;
+            self.schedule_content_hover();
+            return;
+        }
+        if before & 1 != 0 && self.primary_press_on_content {
+            self.dispatch_native_button_transition(0, before);
+        }
+        if self.native_buttons() == 0 {
+            self.native_mouse_document = None;
+        }
         self.primary_press_on_content = false;
         let had_pressed_chrome = self.pressed.take().is_some();
         // The active chain ends at the release, before the click's default
@@ -5954,6 +6288,40 @@ impl BrowserApp {
     }
 
     pub(super) fn handle_keyboard(&mut self, key: &RawKeyInput) {
+        if key.state != ElementState::Pressed {
+            return;
+        }
+        // A real content press may still be waiting for permission to focus
+        // an input. Keep following keystrokes ordered after that continuation.
+        // Explicit browser chrome shortcuts still take effect immediately.
+        let chrome_shortcut = primary_modifier_active(self.modifiers)
+            && ["l", "t", "w"]
+                .iter()
+                .any(|name| key_character_is(&key.logical_key, name));
+        if chrome_shortcut {
+            self.invalidate_native_input();
+        } else if self.native_input.pending()
+            && let Some(origin) = self.native_origin()
+        {
+            self.enqueue_native_work(
+                Work {
+                    origin,
+                    phase: Phase::Direct,
+                    event: None,
+                    mouse: None,
+                    completion: Completion::Keyboard {
+                        key: key.clone(),
+                        modifiers: self.modifiers,
+                    },
+                },
+                0,
+            );
+            return;
+        }
+        self.handle_keyboard_now(key);
+    }
+
+    fn handle_keyboard_now(&mut self, key: &RawKeyInput) {
         if key.state != ElementState::Pressed {
             return;
         }
@@ -6506,7 +6874,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 // A native window drag runs its own event loop and consumes the
                 // button release, so a move while a press is recorded means that
                 // press has ended.
-                if self.left_pointer_down => {
+                if self.left_pointer_down && !self.primary_press_on_content => {
                     self.handle_pointer_release();
                 }
             WindowEvent::Occluded(occluded) => {
@@ -6535,10 +6903,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 ..
             } => self.handle_pointer_release(),
             WindowEvent::MouseInput { state, button, .. } => {
-                self.update_other_pointer_button(button, state);
-                if button == MouseButton::Right && state == ElementState::Pressed {
-                    self.handle_context_menu_press();
-                }
+                self.handle_other_pointer_button(button, state);
             }
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::Focused(true) => {
@@ -6551,9 +6916,12 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 self.address_selecting = false;
                 self.address_menu = None;
                 self.close_content_editor();
+                self.content_selecting = false;
                 self.left_pointer_down = false;
                 self.primary_press_on_content = false;
                 self.other_pointer_buttons = 0;
+                self.invalidate_native_input();
+                self.page_gesture = None;
                 self.pressed = None;
                 self.set_content_active(None);
                 self.drag = None;
@@ -6625,10 +6993,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
             } else {
                 BACKGROUND_PAGE_TURN_BUDGET
             };
-            match page
-                .page
-                .pump_at_most_without_render(page.created_at.elapsed(), turn_budget)
-            {
+            match page.pump_native_aware(page.created_at.elapsed(), turn_budget, None) {
                 Ok(_) => {
                     let revision_after = page.page.document().dom().revision().as_u64();
                     page.dom_revision = revision_after;
@@ -6690,6 +7055,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
             self.start_classic_scripts(id);
         }
         self.drain_all_script_navigations();
+        self.pump_native_input(0);
         if self.take_due_screenshot() {
             event_loop.exit();
             return;
@@ -6708,6 +7074,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         }
         let pending_work = self.has_pending_network()
             || self.has_pending_script_work()
+            || self.native_input.pending()
             || self.has_unresolved_render_request()
             || self
                 .pages

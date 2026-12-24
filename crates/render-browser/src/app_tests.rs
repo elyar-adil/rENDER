@@ -2938,6 +2938,10 @@ fn headless_app_with_render_worker(
         left_pointer_down: false,
         primary_press_on_content: false,
         other_pointer_buttons: 0,
+        suppress_compat_mouse: false,
+        native_mouse_document: None,
+        native_primary_press: None,
+        native_input: crate::app::native_input::NativeInput::default(),
         screenshot: None,
         stylesheet_errors: 0,
         stylesheet_warnings: 0,
@@ -3201,7 +3205,21 @@ fn install_pointer_fixture(app: &mut BrowserApp, tab: TabId, scale: f32) {
     page.computed_styles = output.styles;
 }
 
+fn drain_native_test(app: &mut BrowserApp) {
+    for _ in 0..128 {
+        if !app.native_input.pending() {
+            return;
+        }
+        app.pump_native_input(2);
+    }
+    assert!(
+        !app.native_input.pending(),
+        "native task continuation did not settle"
+    );
+}
+
 fn pointer_log(app: &mut BrowserApp, tab: TabId, clear: bool) -> String {
+    drain_native_test(app);
     let page = app.pages.get_mut(&tab).unwrap();
     let _ = page.run_page_turns();
     let dom = page.page.document().dom();
@@ -3253,6 +3271,7 @@ fn native_mouse_motion_queues_typed_pairs_with_scaled_and_scrolled_coordinates()
     let page = app.pages.get_mut(&tab).unwrap();
     assert!(page.scroll.scroll_by(100.0));
     app.update_other_pointer_button(winit::event::MouseButton::Right, ElementState::Pressed);
+    app.dispatch_native_button_transition(2, 0);
     app.handle_cursor_move(PhysicalPosition::new(40.0, f64::from(chrome) + 80.0));
     let events = pointer_log(&mut app, tab, true);
     assert_eq!(
@@ -3260,6 +3279,7 @@ fn native_mouse_motion_queues_typed_pairs_with_scaled_and_scrolled_coordinates()
         "pointermove:child:outer:true:true:true:true:true:true:20:40:20:140:20:40:20:20:-1:2:true:mouse:0.5:true|mousemove:child:outer:true:false:true:true:true:true:20:40:20:140:20:40:20:20:2:2:true:-:-:true"
     );
     app.update_other_pointer_button(winit::event::MouseButton::Right, ElementState::Released);
+    app.dispatch_native_button_transition(2, 2);
 
     // Browser chrome and a chrome-originated drag never leak mouse events to
     // the page, even while crossing its visible rectangle.
@@ -3269,6 +3289,411 @@ fn native_mouse_motion_queues_typed_pairs_with_scaled_and_scrolled_coordinates()
     app.primary_press_on_content = false;
     app.handle_cursor_move(PhysicalPosition::new(40.0, f64::from(chrome) + 80.0));
     assert_eq!(pointer_log(&mut app, tab, false), "");
+}
+
+fn native_button_fixture() -> (BrowserApp, TabId) {
+    let html = "<!doctype html><html id=log><style>html,body{margin:0;padding:0}#space{height:120px}#outer{width:200px;height:200px;background:#eee}#child{display:block;width:100px;height:100px;background:#abc}#tail{height:800px}</style><div id=space></div><div id=outer><button id=child></button></div><div id=tail></div>";
+    let (mut app, tab) = headless_app_with(html);
+    install_pointer_fixture(&mut app, tab, 2.0);
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script(r"
+        var events=[], cancelPointer=false, cancelMouse=false, cancelClick=false;
+        function record(e) {
+            events.push([e.type,e.target.id,e.currentTarget.id,e instanceof MouseEvent,e instanceof PointerEvent,e.isTrusted,e.bubbles,e.composed,e.cancelable,e.clientX,e.clientY,e.pageX,e.pageY,e.button,e.buttons,e.shiftKey,e.pointerType||'-',e.pressure===undefined?'-':e.pressure,e.view===window].join(':'));
+            document.getElementById('log').setAttribute('data-events',events.join('|'));
+            if ((e.type==='pointerdown'&&cancelPointer)||(e.type==='mousedown'&&cancelMouse)||(e.type==='click'&&cancelClick)) e.preventDefault();
+        }
+        var types=['pointerdown','mousedown','pointermove','mousemove','pointerup','mouseup','click'];
+        for(var i=0;i<types.length;i++) document.getElementById('outer').addEventListener(types[i],record);
+    ").unwrap();
+    let _ = page.run_page_turns();
+    let chrome = app.layout.as_ref().unwrap().chrome_height;
+    app.modifiers = ModifiersState::SHIFT;
+    app.pages.get_mut(&tab).unwrap().scroll.scroll_by(100.0);
+    app.handle_cursor_move(PhysicalPosition::new(40.0, f64::from(chrome) + 80.0));
+    pointer_log(&mut app, tab, true);
+    (app, tab)
+}
+
+fn native_primary_press(app: &mut BrowserApp) {
+    let before = app.native_buttons();
+    app.left_pointer_down = true;
+    app.begin_native_content_press(before);
+}
+
+#[test]
+fn native_mouse_button_press_releases_before_typed_click() {
+    let (mut app, tab) = native_button_fixture();
+    native_primary_press(&mut app);
+    let down = pointer_log(&mut app, tab, true);
+    assert_eq!(
+        down,
+        "pointerdown:child:outer:true:true:true:true:true:true:20:40:20:140:0:1:true:mouse:0.5:true|mousedown:child:outer:true:false:true:true:true:true:20:40:20:140:0:1:true:-:-:true"
+    );
+    app.handle_pointer_release();
+    let up = pointer_log(&mut app, tab, false);
+    assert_eq!(
+        up,
+        "pointerup:child:outer:true:true:true:true:true:true:20:40:20:140:0:0:true:mouse:0:true|mouseup:child:outer:true:false:true:true:true:true:20:40:20:140:0:0:true:-:-:true|click:child:outer:true:true:true:true:true:true:20:40:20:140:0:0:true:mouse:0:true"
+    );
+}
+
+#[test]
+fn native_canceled_pointerdown_suppresses_compatibility_mouse_but_not_click() {
+    let (mut app, tab) = native_button_fixture();
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script("cancelPointer=true").unwrap();
+    let _ = page.run_page_turns();
+    native_primary_press(&mut app);
+    assert!(app.suppress_compat_mouse);
+    assert!(app.pages.get(&tab).unwrap().interaction.focused.is_none());
+    app.handle_cursor_move(PhysicalPosition::new(
+        42.0,
+        f64::from(app.layout.as_ref().unwrap().chrome_height) + 80.0,
+    ));
+    app.handle_pointer_release();
+    assert!(!app.suppress_compat_mouse);
+    let log = pointer_log(&mut app, tab, true);
+    let names: Vec<_> = log
+        .split('|')
+        .map(|e| e.split(':').next().unwrap())
+        .collect();
+    assert_eq!(names, ["pointerdown", "pointermove", "pointerup", "click"]);
+    // Canceling mousedown prevents the native focus action, but does not
+    // suppress subsequent mouseup/click and does not alter pointer state.
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page
+        .queue_script("cancelPointer=false;cancelMouse=true")
+        .unwrap();
+    let _ = page.run_page_turns();
+    native_primary_press(&mut app);
+    assert!(!app.suppress_compat_mouse);
+    assert!(app.pages.get(&tab).unwrap().interaction.focused.is_none());
+    app.handle_pointer_release();
+    let log = pointer_log(&mut app, tab, false);
+    let names: Vec<_> = log
+        .split('|')
+        .map(|e| e.split(':').next().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]
+    );
+}
+
+#[test]
+fn native_chord_changes_are_pointer_moves_and_mouse_button_transitions() {
+    let (mut app, tab) = native_button_fixture();
+    native_primary_press(&mut app);
+    app.update_other_pointer_button(winit::event::MouseButton::Right, ElementState::Pressed);
+    app.dispatch_native_button_transition(2, 1);
+    app.update_other_pointer_button(winit::event::MouseButton::Right, ElementState::Released);
+    app.dispatch_native_button_transition(2, 3);
+    app.handle_pointer_release();
+    let log = pointer_log(&mut app, tab, false);
+    let states: Vec<_> = log
+        .split('|')
+        .map(|e| {
+            let parts: Vec<_> = e.split(':').collect();
+            (parts[0], parts[13], parts[14])
+        })
+        .collect();
+    assert_eq!(
+        states,
+        [
+            ("pointerdown", "0", "1"),
+            ("mousedown", "0", "1"),
+            ("pointermove", "2", "3"),
+            ("mousedown", "2", "3"),
+            ("pointermove", "2", "1"),
+            ("mouseup", "2", "1"),
+            ("pointerup", "0", "0"),
+            ("mouseup", "0", "0"),
+            ("click", "0", "0")
+        ]
+    );
+}
+
+#[test]
+fn native_click_cancellation_prevents_link_navigation_and_release_outside_does_not_click() {
+    let html = "<!doctype html><html id=log><style>html,body{margin:0;padding:0}a{display:block;width:100px;height:100px;background:#abc}</style><a id=link href='/next'>Next</a>";
+    let (mut app, tab) = headless_app_with(html);
+    install_pointer_fixture(&mut app, tab, 1.0);
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script("var events=[]; document.getElementById('link').addEventListener('click', function(e){events.push('click'); document.getElementById('log').setAttribute('data-events',events.join('|'));e.preventDefault()});").unwrap();
+    let _ = page.run_page_turns();
+    let chrome = app.layout.as_ref().unwrap().chrome_height;
+    app.handle_cursor_move(PhysicalPosition::new(20.0, f64::from(chrome) + 60.0));
+    for _ in 0..40 {
+        app.pages
+            .get_mut(&tab)
+            .unwrap()
+            .page
+            .queue_script("0")
+            .unwrap();
+    }
+    native_primary_press(&mut app);
+    assert!(app.native_input.pending());
+    app.handle_pointer_release();
+    assert_eq!(pointer_log(&mut app, tab, true), "click");
+    assert_eq!(app.pages.get(&tab).unwrap().history.len(), 1);
+    native_primary_press(&mut app);
+    app.handle_cursor_move(PhysicalPosition::new(5.0, 5.0));
+    app.handle_pointer_release();
+    assert_eq!(pointer_log(&mut app, tab, false), "");
+    assert_eq!(app.pages.get(&tab).unwrap().history.len(), 1);
+    // An auxiliary button originating in native chrome never delivers a
+    // chord move or unmatched pointerup into the page.
+    app.update_other_pointer_button(winit::event::MouseButton::Right, ElementState::Pressed);
+    app.dispatch_native_button_transition(2, 0);
+    app.handle_cursor_move(PhysicalPosition::new(20.0, f64::from(chrome) + 60.0));
+    app.update_other_pointer_button(winit::event::MouseButton::Right, ElementState::Released);
+    assert!(!app.dispatch_native_button_transition(2, 2));
+}
+
+#[test]
+fn native_form_submit_follows_click_and_can_be_canceled() {
+    let html = "<!doctype html><html id=log><style>html,body{margin:0;padding:0}button{display:block;width:100px;height:100px;background:#abc}</style><form id=form action='/next'><button id=button type=submit></button></form>";
+    let (mut app, tab) = headless_app_with(html);
+    install_pointer_fixture(&mut app, tab, 1.0);
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script("var events=[]; function record(e){events.push(e.type);document.getElementById('log').setAttribute('data-events',events.join('|'));if(e.type==='submit')e.preventDefault()}; document.getElementById('button').addEventListener('click',record);document.getElementById('form').addEventListener('submit',record);").unwrap();
+    let _ = page.run_page_turns();
+    let chrome = app.layout.as_ref().unwrap().chrome_height;
+    app.handle_cursor_move(PhysicalPosition::new(20.0, f64::from(chrome) + 60.0));
+    for _ in 0..40 {
+        app.pages
+            .get_mut(&tab)
+            .unwrap()
+            .page
+            .queue_script("0")
+            .unwrap();
+    }
+    native_primary_press(&mut app);
+    assert!(app.native_input.pending());
+    app.handle_pointer_release();
+    assert_eq!(pointer_log(&mut app, tab, false), "click|submit");
+    assert_eq!(app.pages.get(&tab).unwrap().history.len(), 1);
+}
+
+#[test]
+fn native_text_link_activates_on_release_but_drag_still_selects() {
+    let html = "<!doctype html><html id=log><style>html,body{margin:0;padding:0}</style><p><a id=link href='data:text/html,%3Ctitle%3ENext%3C/title%3E'>alpha beta gamma</a></p>";
+    let (mut app, tab) = headless_app_with(html);
+    install_pointer_fixture(&mut app, tab, 1.0);
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script("var events=[]; document.getElementById('link').addEventListener('click',function(){events.push('click');document.getElementById('log').setAttribute('data-events',events.join('|'))});").unwrap();
+    let _ = page.run_page_turns();
+    let rect = text_fragment_rect(&app, tab, "link");
+    let y = rect.origin.y + rect.size.height / 2.0;
+    move_page_to(&mut app, rect.origin.x + 2.0, y);
+    for _ in 0..40 {
+        app.pages
+            .get_mut(&tab)
+            .unwrap()
+            .page
+            .queue_script("0")
+            .unwrap();
+    }
+    native_primary_press(&mut app);
+    assert_eq!(app.pages.get(&tab).unwrap().history.len(), 1);
+    move_page_to(&mut app, rect.right() - 2.0, y);
+    app.handle_pointer_release();
+    drain_native_test(&mut app);
+    assert!(app.pages.get(&tab).unwrap().has_page_selection());
+    assert_eq!(pointer_log(&mut app, tab, false), "");
+    assert_eq!(app.pages.get(&tab).unwrap().history.len(), 1);
+    app.content_clicks.reset();
+    move_page_to(&mut app, rect.origin.x + 4.0, y);
+    for _ in 0..40 {
+        app.pages
+            .get_mut(&tab)
+            .unwrap()
+            .page
+            .queue_script("0")
+            .unwrap();
+    }
+    native_primary_press(&mut app);
+    assert_eq!(app.pages.get(&tab).unwrap().history.len(), 1);
+    app.handle_pointer_release();
+    drain_native_test(&mut app);
+    assert_eq!(app.pages.get(&tab).unwrap().history.len(), 2);
+    assert!(
+        app.pages
+            .get(&tab)
+            .unwrap()
+            .history
+            .current()
+            .url
+            .as_str()
+            .starts_with("data:text/html,")
+    );
+}
+
+#[test]
+fn native_busy_fifo_retains_press_focus_and_release_click_in_order() {
+    let (mut app, tab) = native_button_fixture();
+    let page = app.pages.get_mut(&tab).unwrap();
+    for _ in 0..40 {
+        page.page.queue_script("0").unwrap();
+    }
+    native_primary_press(&mut app);
+    assert!(app.native_input.pending());
+    assert!(app.pages.get(&tab).unwrap().interaction.focused.is_none());
+    app.handle_pointer_release();
+    assert!(app.native_input.pending());
+    drain_native_test(&mut app);
+    let log = pointer_log(&mut app, tab, false);
+    let names: Vec<_> = log
+        .split('|')
+        .map(|s| s.split(':').next().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]
+    );
+    let page = app.pages.get(&tab).unwrap();
+    assert_eq!(
+        page.interaction.focused,
+        Some(find_id(page.page.document().dom(), "child"))
+    );
+}
+
+#[test]
+fn native_busy_fifo_obeys_actual_pointer_cancellation_after_release() {
+    let (mut app, tab) = native_button_fixture();
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script("cancelPointer=true").unwrap();
+    let _ = page.run_page_turns();
+    for _ in 0..40 {
+        page.page.queue_script("0").unwrap();
+    }
+    native_primary_press(&mut app);
+    assert!(app.native_input.pending());
+    let chrome = app.layout.as_ref().unwrap().chrome_height;
+    app.handle_cursor_move(PhysicalPosition::new(42.0, f64::from(chrome) + 80.0));
+    app.handle_pointer_release();
+    drain_native_test(&mut app);
+    let log = pointer_log(&mut app, tab, false);
+    let names: Vec<_> = log
+        .split('|')
+        .map(|s| s.split(':').next().unwrap())
+        .collect();
+    assert_eq!(names, ["pointerdown", "pointermove", "pointerup", "click"]);
+    assert!(!app.suppress_compat_mouse);
+    assert!(app.pages.get(&tab).unwrap().interaction.focused.is_none());
+}
+
+#[test]
+fn native_busy_click_and_following_key_preserve_input_focus_and_typing() {
+    let html = "<!doctype html><html id=log><style>html,body{margin:0;padding:0}input{display:block;width:180px;height:80px}</style><input id=field value=''>";
+    let (mut app, tab) = headless_app_with(html);
+    install_pointer_fixture(&mut app, tab, 1.0);
+    let field = find_id(app.pages.get(&tab).unwrap().page.document().dom(), "field");
+    let chrome = app.layout.as_ref().unwrap().chrome_height;
+    app.handle_cursor_move(PhysicalPosition::new(30.0, f64::from(chrome) + 30.0));
+    for _ in 0..40 {
+        app.pages
+            .get_mut(&tab)
+            .unwrap()
+            .page
+            .queue_script("0")
+            .unwrap();
+    }
+    native_primary_press(&mut app);
+    app.handle_pointer_release();
+    app.handle_keyboard(&pressed_character("x"));
+    assert_eq!(committed_value(&app, tab, field), "");
+    drain_native_test(&mut app);
+    assert_eq!(committed_value(&app, tab, field), "x");
+    assert_eq!(
+        app.pages.get(&tab).unwrap().interaction.focused,
+        Some(field)
+    );
+}
+
+#[test]
+fn native_stale_queued_default_cannot_activate_in_replaced_document() {
+    let (mut app, tab) = native_button_fixture();
+    for _ in 0..40 {
+        app.pages
+            .get_mut(&tab)
+            .unwrap()
+            .page
+            .queue_script("0")
+            .unwrap();
+    }
+    native_primary_press(&mut app);
+    app.handle_pointer_release();
+    assert!(app.native_input.pending());
+    let old = app.pages.get(&tab).unwrap().document_serial;
+    app.navigate_target(tab, NavigationTarget::Home, crate::app::HistoryMode::Push);
+    drain_native_test(&mut app);
+    let page = app.pages.get(&tab).unwrap();
+    assert_ne!(page.document_serial, old);
+    assert!(page.native_input_task.is_none());
+    assert_eq!(page.navigation.committed().target, NavigationTarget::Home);
+    assert_eq!(page.history.len(), 2);
+    assert!(page.interaction.focused.is_none());
+}
+
+#[test]
+fn native_deferred_default_keeps_press_target_and_current_scroll() {
+    let (mut app, tab) = native_button_fixture();
+    for _ in 0..40 {
+        app.pages
+            .get_mut(&tab)
+            .unwrap()
+            .page
+            .queue_script("0")
+            .unwrap();
+    }
+    native_primary_press(&mut app);
+    assert!(app.native_input.pending());
+    app.pages.get_mut(&tab).unwrap().scroll.scroll_by(100.0);
+    app.handle_pointer_release();
+    drain_native_test(&mut app);
+    let log = pointer_log(&mut app, tab, false);
+    assert!(log.starts_with("pointerdown:child:outer:"));
+    assert!(!log.contains("|click:"));
+    let page = app.pages.get(&tab).unwrap();
+    assert_eq!(page.scroll.offset_y(), 200.0);
+    assert_eq!(
+        page.interaction.focused,
+        Some(find_id(page.page.document().dom(), "child"))
+    );
+}
+
+#[test]
+fn native_duplicate_release_does_not_run_deferred_text_link_legacy_path() {
+    let html = "<!doctype html><style>html,body{margin:0;padding:0}</style><a id=link href='data:text/html,%3Ctitle%3ENext%3C/title%3E'>alpha beta gamma</a>";
+    let (mut app, tab) = headless_app_with(html);
+    install_pointer_fixture(&mut app, tab, 1.0);
+    let rect = text_fragment_rect(&app, tab, "link");
+    move_page_to(
+        &mut app,
+        rect.origin.x + 2.0,
+        rect.origin.y + rect.size.height / 2.0,
+    );
+    native_primary_press(&mut app);
+    drain_native_test(&mut app);
+    assert!(app.page_gesture.is_some());
+    for _ in 0..40 {
+        app.pages
+            .get_mut(&tab)
+            .unwrap()
+            .page
+            .queue_script("0")
+            .unwrap();
+    }
+    app.handle_pointer_release();
+    assert!(app.native_input.pending());
+    app.handle_pointer_release(); // same physical release on the second native stream
+    assert_eq!(app.pages.get(&tab).unwrap().history.len(), 1);
+    drain_native_test(&mut app);
+    assert_eq!(app.pages.get(&tab).unwrap().history.len(), 2);
+    drain_native_test(&mut app);
+    assert_eq!(app.pages.get(&tab).unwrap().history.len(), 2);
 }
 
 #[test]

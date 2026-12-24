@@ -1330,6 +1330,23 @@ impl Page {
         turn_budget: usize,
         deadline: Option<Instant>,
     ) -> Result<PagePumpOutcome, PageError> {
+        self.pump_at_most_without_render_until_task(now, turn_budget, deadline, None)
+    }
+
+    /// Pump without rendering, optionally returning immediately after the
+    /// specified task has completed its microtask checkpoint. The embedding
+    /// can then perform the event's native default action before subsequent
+    /// user-interaction tasks. The ordinary turn/time limits remain in force.
+    ///
+    /// # Errors
+    /// Returns the same errors as the ordinary bounded pump.
+    pub fn pump_at_most_without_render_until_task(
+        &mut self,
+        now: Duration,
+        turn_budget: usize,
+        deadline: Option<Instant>,
+        stop_after: Option<TaskId>,
+    ) -> Result<PagePumpOutcome, PageError> {
         self.event_loop.advance_time_to(now)?;
         // Presentation clocks advance even without a raster; the frame store
         // marks itself dirty for the next rendering pass.
@@ -1349,10 +1366,15 @@ impl Page {
             };
             executed_turns += 1;
             rendered_turns += usize::from(outcome.render.is_some());
+            let mut reached_task = false;
             for execution in outcome.executions {
                 if let PageJob::Task { id, .. } = execution.job {
+                    reached_task |= stop_after == Some(id);
                     task_results.push((id, execution.result));
                 }
+            }
+            if reached_task {
+                break;
             }
         }
         self.drain_runtime_microtasks();
@@ -2325,6 +2347,25 @@ mod tests {
             page.document().dom().node(text).map(crate::dom::Node::kind),
             Some(NodeKind::Text(value)) if value == "after"
         ));
+    }
+
+    #[test]
+    fn bounded_pump_stops_at_watched_task_without_reordering_or_losing_work() {
+        let mut page = Page::new("<!doctype html><p id=message>before</p>");
+        let first = page.queue_script("1").unwrap();
+        let watched = page.queue_script("2").unwrap();
+        let last = page.queue_script("3").unwrap();
+        let limited = page
+            .pump_at_most_without_render_until_task(Duration::ZERO, 1, None, Some(watched))
+            .unwrap();
+        assert_eq!(limited.task_results[0].0, first);
+        let stopped = page
+            .pump_at_most_without_render_until_task(Duration::ZERO, 8, None, Some(watched))
+            .unwrap();
+        assert_eq!(stopped.executed_turns, 1);
+        assert_eq!(stopped.task_results[0].0, watched);
+        let remaining = page.pump_at_most_without_render(Duration::ZERO, 8).unwrap();
+        assert_eq!(remaining.task_results[0].0, last);
     }
 
     #[test]

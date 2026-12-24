@@ -22,6 +22,7 @@ use render_core::css::transition::TransitionState;
 use render_core::document::DocumentRenderOptions;
 use render_core::document::ExternalStyleSheetKey;
 use render_core::document::ExternalStyleSheets;
+use render_core::event_loop::TaskId;
 use render_core::image::ImageResourceKey;
 use render_core::image::ImageResources;
 use render_core::import_map::ImportMap;
@@ -42,8 +43,10 @@ use render_core::navigation::NavigationLimits;
 use render_core::navigation::SessionHistory;
 use render_core::page::Page;
 use render_core::page::PageDomEvent;
+use render_core::page::PageError;
 use render_core::page::PageJob;
 use render_core::page::PageOptions;
+use render_core::page::PagePumpOutcome;
 use render_core::paint::Color;
 use render_core::paint::CompositorCache;
 use render_core::paint::DisplayList;
@@ -221,6 +224,9 @@ pub(super) struct PageState {
     pub(super) compositor_dirty: bool,
     /// Wall-clock anchor for the page's virtual event-loop clock.
     pub(super) created_at: Instant,
+    /// One host input event waiting for its actual DOM result. A completed
+    /// result is retained until the host runs the ordered default action.
+    pub(super) native_input_task: Option<(TaskId, Option<bool>)>,
 }
 
 pub(super) struct PageNavigation<H> {
@@ -473,6 +479,7 @@ impl PageState {
             expected_compositor: None,
             compositor_dirty: false,
             created_at: Instant::now(),
+            native_input_task: None,
         }
     }
 
@@ -607,6 +614,7 @@ impl PageState {
         self.expected_compositor = None;
         self.compositor_dirty = false;
         self.created_at = Instant::now();
+        self.native_input_task = None;
     }
 
     /// Start a page selection at `point` when it lands on rendered text.
@@ -1300,6 +1308,74 @@ impl PageState {
         Some(changed)
     }
 
+    pub(super) fn queue_native_input(&mut self, event: PageDomEvent) -> Option<TaskId> {
+        if self.native_input_task.is_some() {
+            return None;
+        }
+        let task = self.page.queue_dom_event(event).ok()?;
+        self.native_input_task = Some((task, None));
+        Some(task)
+    }
+
+    pub(super) fn take_native_input_result(&mut self, task: TaskId) -> Option<bool> {
+        let (tracked, result) = self.native_input_task?;
+        if tracked != task {
+            return None;
+        }
+        let result = result?;
+        self.native_input_task = None;
+        Some(result)
+    }
+
+    pub(super) fn pump_native_aware(
+        &mut self,
+        now: Duration,
+        turn_budget: usize,
+        deadline: Option<Instant>,
+    ) -> Result<PagePumpOutcome, PageError> {
+        if self
+            .native_input_task
+            .is_some_and(|(_, result)| result.is_some())
+        {
+            // Do not run subsequent event tasks ahead of an already resolved
+            // default action; the app consumes this result before continuing.
+            return Ok(PagePumpOutcome {
+                executed_turns: 0,
+                rendered_turns: 0,
+                task_results: Vec::new(),
+            });
+        }
+        let stop_after = self.native_input_task.map(|(task, _)| task);
+        let outcome = match self.page.pump_at_most_without_render_until_task(
+            now,
+            turn_budget,
+            deadline,
+            stop_after,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                // A real pump error is different from a bounded yield. Mark
+                // the watched event failed so the host cannot wait forever.
+                if let Some((_, slot)) = &mut self.native_input_task {
+                    *slot = Some(false);
+                }
+                return Err(error);
+            }
+        };
+        if let Some((tracked, slot)) = &mut self.native_input_task
+            && let Some((_, result)) = outcome.task_results.iter().find(|(id, _)| id == tracked)
+        {
+            *slot = Some(match result {
+                Ok(script) => matches!(script.value, JsValue::Boolean(true)),
+                Err(error) => {
+                    eprintln!("render-browser native input dispatch failed: {error}");
+                    false
+                }
+            });
+        }
+        Ok(outcome)
+    }
+
     pub(super) fn run_page_turns(
         &mut self,
     ) -> (bool, HashMap<render_core::event_loop::TaskId, bool>) {
@@ -1328,10 +1404,7 @@ impl PageState {
         let revision_before = self.page.document().dom().revision().as_u64();
         let mut defaults = HashMap::new();
         let deadline = Instant::now() + PAGE_TURN_TIME_BUDGET;
-        match self
-            .page
-            .pump_at_most_without_render_until(now, turn_budget, Some(deadline))
-        {
+        match self.pump_native_aware(now, turn_budget, Some(deadline)) {
             Ok(outcome) => {
                 for (id, result) in outcome.task_results {
                     let default_allowed = match &result {

@@ -1293,12 +1293,18 @@ impl JsRuntime {
         extra_properties: &[(&str, JsValue)],
     ) -> Result<bool, JsError> {
         self.ensure_prelude(dom);
-        // Trusted mouse movement comes from the native embedding, not from
-        // script's generic Event constructor. Its interface and inherited
-        // prototype are observable.
+        // Native input uses the appropriate interface and inherited
+        // prototype, unlike a script's generic Event constructor.
         let interface = match event_type {
-            "pointermove" => "PointerEvent",
-            "mousemove" => "MouseEvent",
+            "pointermove" | "pointerdown" | "pointerup" => "PointerEvent",
+            "click"
+                if extra_properties
+                    .iter()
+                    .any(|(name, _)| *name == "pointerId") =>
+            {
+                "PointerEvent"
+            }
+            "mousemove" | "mousedown" | "mouseup" => "MouseEvent",
             _ => "Event",
         };
         let event = self
