@@ -468,6 +468,23 @@ impl BrowserApp {
             // other work while the page settles.
             .with_visible(self.screenshot.is_none())
             .with_active(self.screenshot.is_none());
+        // Wayland resolves the icon through its desktop entry; X11 and
+        // Windows also receive the actual icon pixels at window creation.
+        #[cfg(target_os = "linux")]
+        let attributes = winit::platform::wayland::WindowAttributesExtWayland::with_name(
+            attributes,
+            "org.elyar-adil.render",
+            "rENDER",
+        )
+        .with_window_icon(Some(application_icon()?));
+        #[cfg(target_os = "windows")]
+        let attributes = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            let icon = application_icon()?;
+            attributes
+                .with_window_icon(Some(icon.clone()))
+                .with_taskbar_icon(Some(icon))
+        };
         let window = Arc::new(event_loop.create_window(attributes)?);
         self.theme = window.theme().map_or(ChromeTheme::Light, theme_from_winit);
         // Diagnostic/screenshot override for verifying both palettes without
@@ -6543,4 +6560,25 @@ pub(super) const fn theme_from_winit(theme: Theme) -> ChromeTheme {
         Theme::Light => ChromeTheme::Light,
         Theme::Dark => ChromeTheme::Dark,
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn application_icon() -> Result<winit::window::Icon, Box<dyn Error>> {
+    let image = image_codec::load_from_memory_with_format(
+        include_bytes!("../assets/render-256.png"),
+        image_codec::ImageFormat::Png,
+    )?
+    .into_rgba8();
+    let (width, height) = image.dimensions();
+    Ok(winit::window::Icon::from_rgba(
+        image.into_raw(),
+        width,
+        height,
+    )?)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+#[test]
+fn embedded_application_icon_decodes() {
+    assert!(application_icon().is_ok());
 }

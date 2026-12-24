@@ -21,6 +21,9 @@ import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+ICON_DIR = ROOT / "crates/render-browser/assets"
+APP_ID = "org.elyar-adil.render"
+ICON_SIZES = (16, 32, 48, 64, 128, 256, 512)
 TARGETS = {
     "linux-x64": ("Linux", "x86_64"),
     "win32-x64": ("Windows", "x86_64"),
@@ -156,6 +159,8 @@ def stage_flat(args, staging, version):
             links = output("ldd", source)
             require("not found" not in links and "libdav1d.so.7" in links,
                     f"missing or incompatible Linux runtime dependencies: {links}")
+    if args.target.startswith("linux"):
+        shutil.copy2(ICON_DIR / "render-256.png", directory / "render.png")
     if ext:
         require(args.dav1d_library and args.dav1d_license, "Windows requires dav1d DLL and license")
         check_arch(args.dav1d_library, args.target)
@@ -180,9 +185,14 @@ def linux_deb(directory, out, version):
     shutil.copy2(directory / "LICENSE", docs / "copyright")
     shutil.copy2(directory / "START-HERE.txt", docs / "START-HERE.txt")
     shutil.copytree(directory / "third-party-notices", docs / "third-party-notices")
-    (applications / "render-browser.desktop").write_text(
+    for size in ICON_SIZES:
+        icons = deb / "usr/share/icons/hicolor" / f"{size}x{size}" / "apps"
+        icons.mkdir(parents=True)
+        shutil.copy2(ICON_DIR / f"render-{size}.png", icons / f"{APP_ID}.png")
+    (applications / f"{APP_ID}.desktop").write_text(
         "[Desktop Entry]\nType=Application\nName=rENDER\nComment=Native experimental browser\n"
-        "Exec=render-browser %u\nIcon=web-browser\nTerminal=false\nCategories=Network;WebBrowser;\n",
+        f"Exec=render-browser %u\nIcon={APP_ID}\nStartupWMClass={APP_ID}\n"
+        "Terminal=false\nCategories=Network;WebBrowser;\n",
         encoding="utf-8",
     )
     glibc = os.confstr("CS_GNU_LIBC_VERSION").split()[-1]
@@ -250,10 +260,12 @@ def mac_bundle(args, staging, version):
     collect_notices(resources, args.cargo_metadata)
     shutil.copy2(args.dav1d_license, resources / "dav1d-LICENSE.txt")
     (resources / "START-HERE.txt").write_text(package_readme(args.target, version), encoding="utf-8")
+    shutil.copy2(ICON_DIR / "render.icns", resources / "render.icns")
     with (contents / "Info.plist").open("wb") as stream:
         plistlib.dump({
             "CFBundleName": "rENDER", "CFBundleDisplayName": "rENDER",
-            "CFBundleIdentifier": "org.elyar-adil.render",
+            "CFBundleIdentifier": APP_ID,
+            "CFBundleIconFile": "render.icns",
             "CFBundlePackageType": "APPL", "CFBundleExecutable": "render-browser",
             "CFBundleShortVersionString": version, "CFBundleVersion": version,
             "NSHighResolutionCapable": True,
@@ -262,6 +274,73 @@ def mac_bundle(args, staging, version):
         run("codesign", "--force", "--sign", "-", "--timestamp=none", item)
     run("codesign", "--verify", "--deep", "--strict", app)
     return app
+
+
+def icon_png_dimensions(path):
+    data = path.read_bytes()
+    require(data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR",
+            f"not a PNG icon: {path}")
+    return struct.unpack_from(">II", data, 16)
+
+
+def verify_linux_icons(portable, installed):
+    require((portable / "render.png").read_bytes() == (ICON_DIR / "render-256.png").read_bytes(),
+            "portable archive missing the approved icon")
+    desktop = installed / "usr/share/applications" / f"{APP_ID}.desktop"
+    entries = desktop.read_text(encoding="utf-8").splitlines()
+    require(f"Icon={APP_ID}" in entries and f"StartupWMClass={APP_ID}" in entries
+            and "Exec=render-browser %u" in entries, "Linux desktop launcher icon/identity mismatch")
+    for size in ICON_SIZES:
+        path = installed / "usr/share/icons/hicolor" / f"{size}x{size}" / "apps" / f"{APP_ID}.png"
+        require(icon_png_dimensions(path) == (size, size), f"incorrect icon size: {path}")
+        require(path.read_bytes() == (ICON_DIR / f"render-{size}.png").read_bytes(),
+                f"incorrect icon artwork: {path}")
+    return {"hicolor_sizes": list(ICON_SIZES), "desktop_id": APP_ID}
+
+
+def verify_mac_icon(app):
+    contents = app / "Contents"
+    with (contents / "Info.plist").open("rb") as stream:
+        metadata = plistlib.load(stream)
+    require(metadata.get("CFBundleIdentifier") == APP_ID
+            and metadata.get("CFBundleIconFile") == "render.icns", "macOS icon metadata missing")
+    path = contents / "Resources/render.icns"
+    data = path.read_bytes()
+    require(data == (ICON_DIR / "render.icns").read_bytes()
+            and data[:4] == b"icns" and struct.unpack_from(">I", data, 4)[0] == len(data),
+            "macOS bundle icon missing or invalid")
+    # The native image service must be able to decode the actual installed icon.
+    dimensions = output("sips", "-g", "pixelWidth", "-g", "pixelHeight", path)
+    require(re.search(r"pixelWidth: [1-9]\d*", dimensions)
+            and re.search(r"pixelHeight: [1-9]\d*", dimensions),
+            f"macOS cannot decode bundle icon: {dimensions}")
+    return {"bundle_icon": "render.icns"}
+
+
+def verify_windows_icon(browser):
+    # Test the extracted executable through the shell's actual icon extraction
+    # API, not an adjacent .ico that Explorer would never use for this exe.
+    import ctypes
+    from ctypes import wintypes
+    shell = ctypes.windll.shell32.ExtractIconExW
+    shell.argtypes = (wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.HICON),
+                      ctypes.POINTER(wintypes.HICON), wintypes.UINT)
+    shell.restype = wintypes.UINT
+    destroy = ctypes.windll.user32.DestroyIcon
+    destroy.argtypes = (wintypes.HICON,)
+    destroy.restype = wintypes.BOOL
+    count = shell(str(browser), -1, None, None, 0)
+    require(0 < count < 0xFFFFFFFF, "Windows executable has no icon group")
+    large, small = wintypes.HICON(), wintypes.HICON()
+    try:
+        count = shell(str(browser), 0, ctypes.byref(large), ctypes.byref(small), 1)
+        require(0 < count < 0xFFFFFFFF and large and small,
+                "Windows shell cannot extract the application icon")
+    finally:
+        for icon in (large, small):
+            if icon:
+                destroy(icon)
+    return {"executable_shell_icon": True}
 
 
 def png_patch(path, size=None):
@@ -398,6 +477,7 @@ def package(args):
             run("ditto", "-x", "-k", archive, extracted)
             installed_app = extracted / app.name
             run("codesign", "--verify", "--deep", "--strict", installed_app)
+            icon_report = verify_mac_icon(installed_app)
             binaries = installed_app / "Contents/MacOS"
         else:
             directory = stage_flat(args, staging, version)
@@ -416,6 +496,7 @@ def package(args):
                 for name in ("render-browser", "render-headless"):
                     require((installed / "usr/bin" / name).read_bytes() == (extracted / directory.name / name).read_bytes(),
                             f"deb executable differs from portable archive: {name}")
+                icon_report = verify_linux_icons(extracted / directory.name, installed)
                 result_files.append(deb)
             else:
                 archive = args.out / (prefix + ".zip")
@@ -424,10 +505,13 @@ def package(args):
                     require(bundle.testzip() is None, "corrupt zip")
                     bundle.extractall(extracted)
             binaries = extracted / directory.name
+            if args.target.startswith("win"):
+                icon_report = verify_windows_icon(binaries / "render-browser.exe")
         result_files.append(archive)
         work = staging / "smoke"
         work.mkdir()
         report = smoke(binaries, work, args.native_smoke, args.target)
+        report["icon"] = icon_report
         for screenshot in ("headless.png", "native.png"):
             if (work / screenshot).is_file():
                 shutil.copy2(work / screenshot, args.out / f"{prefix}-{screenshot}")

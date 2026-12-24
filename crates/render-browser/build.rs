@@ -1,4 +1,16 @@
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/render.ico");
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        winresource::WindowsResource::new()
+            .set_icon("assets/render.ico")
+            .set("ProductName", "rENDER")
+            .set("FileDescription", "rENDER browser")
+            .compile_for("render-browser")
+            .expect("embed rENDER executable icon");
+    }
+
     // The interpreter's frames are large. On macOS the browser owns the main
     // thread (winit/AppKit requires it), whose default stack is 8 MiB, and a
     // deep but ordinary page recursion can exhaust it before the interpreter's

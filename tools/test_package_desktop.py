@@ -1,6 +1,8 @@
 """Reduced, platform-independent tests for desktop artifact verification."""
 
 import os
+import plistlib
+import shutil
 import struct
 import tempfile
 import unittest
@@ -9,7 +11,10 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-from package_desktop import check_arch, png_patch, smoke_environment, write_portable_zip
+from package_desktop import (
+    APP_ID, ICON_DIR, ICON_SIZES, check_arch, icon_png_dimensions, png_patch,
+    smoke_environment, verify_linux_icons, verify_mac_icon, write_portable_zip,
+)
 
 
 def chunk(kind, data):
@@ -28,6 +33,69 @@ def png(path, color, filter_method):
 
 
 class PackagingChecks(unittest.TestCase):
+    def test_icon_assets_have_native_resolutions(self):
+        for size in ICON_SIZES:
+            self.assertEqual(icon_png_dimensions(ICON_DIR / f"render-{size}.png"), (size, size))
+        ico = (ICON_DIR / "render.ico").read_bytes()
+        reserved, kind, count = struct.unpack_from("<HHH", ico)
+        self.assertEqual((reserved, kind), (0, 1))
+        sizes = set()
+        for index in range(count):
+            width, height = ico[6 + index * 16:8 + index * 16]
+            sizes.add((width or 256, height or 256))
+            length, offset = struct.unpack_from("<II", ico, 14 + index * 16)
+            self.assertLessEqual(offset + length, len(ico))
+            self.assertGreater(length, 0)
+        self.assertTrue({(n, n) for n in (16, 32, 48, 256)} <= sizes)
+        icns = (ICON_DIR / "render.icns").read_bytes()
+        self.assertEqual(icns[:4], b"icns")
+        self.assertEqual(struct.unpack_from(">I", icns, 4)[0], len(icns))
+        pos, kinds = 8, set()
+        while pos < len(icns):
+            kind, length = struct.unpack_from(">4sI", icns, pos)
+            self.assertGreaterEqual(length, 8)
+            kinds.add(kind)
+            pos += length
+        self.assertEqual(pos, len(icns))
+        self.assertTrue({b"ic07", b"ic08", b"ic09", b"ic10"} <= kinds)
+
+    def test_linux_extracted_icon_matches_desktop_entry(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            portable, installed = root / "rENDER", root / "installed"
+            portable.mkdir()
+            shutil.copy2(ICON_DIR / "render-256.png", portable / "render.png")
+            desktop = installed / "usr/share/applications" / f"{APP_ID}.desktop"
+            desktop.parent.mkdir(parents=True)
+            desktop.write_text(f"[Desktop Entry]\nIcon={APP_ID}\nStartupWMClass={APP_ID}\n"
+                               "Exec=render-browser %u\n", encoding="utf-8")
+            for size in ICON_SIZES:
+                icon = installed / "usr/share/icons/hicolor" / f"{size}x{size}" / "apps" / f"{APP_ID}.png"
+                icon.parent.mkdir(parents=True)
+                shutil.copy2(ICON_DIR / f"render-{size}.png", icon)
+            self.assertEqual(verify_linux_icons(portable, installed)["hicolor_sizes"], list(ICON_SIZES))
+            desktop.write_text("Icon=web-browser\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "launcher icon/identity mismatch"):
+                verify_linux_icons(portable, installed)
+
+    @patch("package_desktop.output", return_value="pixelWidth: 512\npixelHeight: 512\n")
+    def test_mac_bundle_icon_metadata_and_asset(self, native_decode):
+        with tempfile.TemporaryDirectory() as folder:
+            app = Path(folder) / "rENDER.app"
+            resources = app / "Contents/Resources"
+            resources.mkdir(parents=True)
+            icon = resources / "render.icns"
+            shutil.copy2(ICON_DIR / "render.icns", icon)
+            metadata = app / "Contents/Info.plist"
+            with metadata.open("wb") as stream:
+                plistlib.dump({"CFBundleIdentifier": APP_ID, "CFBundleIconFile": "render.icns"}, stream)
+            self.assertEqual(verify_mac_icon(app), {"bundle_icon": "render.icns"})
+            native_decode.assert_called_once_with("sips", "-g", "pixelWidth", "-g", "pixelHeight", icon)
+            with metadata.open("wb") as stream:
+                plistlib.dump({"CFBundleIdentifier": APP_ID}, stream)
+            with self.assertRaisesRegex(RuntimeError, "icon metadata missing"):
+                verify_mac_icon(app)
+
     def test_accepts_actual_patch_and_sub_filter(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "page.png"

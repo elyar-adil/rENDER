@@ -3,7 +3,7 @@
 The [Desktop builds workflow](../.github/workflows/desktop.yml) builds rENDER's
 own Rust desktop and headless binaries (no Electron or system WebView). Run it
 manually from Actions, or push a version tag; a master change to packaging files
-or the locked dependency graph also runs it. It only uploads Actions artifacts and has read-only repository
+or the locked dependency graph, browser window or icon assets also runs it. It only uploads Actions artifacts and has read-only repository
 permission. It does not create tags, draft/published releases, installers with
 a paid signing identity, or Apple notarization.
 
@@ -22,8 +22,15 @@ license and the target Cargo dependency license metadata/available notice files.
 Linux packages use the system's libdav1d ABI 7; `.deb` declares the required
 runtime packages and fonts. The portable tarball requires them separately. The
 native macOS and Windows packages bundle the appropriate dav1d library and its
-license. Linux uses the desktop theme's standard browser icon; there is no
-project-specific app icon in the source tree yet.
+license. Every package uses the approved rENDER artwork: macOS ships a
+multi-resolution ICNS in the app bundle, Windows embeds a multi-resolution ICO
+in the browser executable and sets the taskbar/window icons, and Linux installs
+a hicolor theme icon with a matching desktop application ID (the portable
+archive also carries a PNG). The icon assets are checked in, so ordinary builds
+have no Python/Pillow dependency. To replace them with new approved square
+artwork, install Pillow and run `python3 tools/generate_desktop_icons.py new-logo.png`.
+The native Linux/Windows window icon is embedded,
+so launching the portable executable does not require the icon asset next to it.
 
 These are preview builds, not signed distribution releases. Mac app bundles
 are ad-hoc signed with their relocated dylib, but **not** Apple Developer ID
