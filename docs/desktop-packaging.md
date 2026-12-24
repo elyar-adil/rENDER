@@ -80,8 +80,14 @@ outer corner pixels or traffic-light artwork. For macOS CI (or explicit
 `RENDER_MACOS_OUTER_SMOKE=1`), a separate visible fixture instance is
 optionally captured by its own WindowServer window ID, without shadows or
 desktop pixels. If Screen Recording access and RGBA output are available,
-`outer-window.png` must have four transparent outer corners and an opaque
-center; otherwise the report records a skipped capture reason, not a pass.
+`outer-window.png` must have four transparent outer corners, an opaque
+center, a visibly rendered green fixture patch and the tab/address chrome
+itself. Capture waits for actual painted pixels rather than treating an empty
+window as rendered. If the default presenter leaves a blank captured window,
+a forced-softbuffer contrast can diagnose the issue but never rescue the
+mandatory default visible-content assertion. If Screen Recording access or
+the ability to capture RGBA is unavailable, the report records a skipped
+capture reason, not a pass.
 CI requests both mandatory smoke paths on each OS, using Xvfb on Linux. Every artifact carries the actual smoke PNGs, a JSON result and
 `SHA256SUMS.txt` for its downloadable package files. An incomplete or failed
 smoke test fails packaging rather than uploading apparently successful builds.

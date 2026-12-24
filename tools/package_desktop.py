@@ -428,6 +428,49 @@ def png_window_corners(path):
     return {"width": width, "height": height, "corner_alpha": corners, "center_alpha": middle}
 
 
+def png_window_content(path):
+    """Measure visible fixture and browser chrome in the WindowServer capture."""
+    width, height, channels, rows = png_rows(path)
+    result = {"fixture_green_pixels": 0, "tab_strip_pixels": 0,
+              "address_field_pixels": 0, "chrome_ink_pixels": 0}
+    # Inspect the top quarter, including the browser's two control rows and
+    # the fixture's green patch immediately below them. Leave room for Retina
+    # and WindowServer display fitting; ignore the native traffic-light group
+    # when measuring the browser's own glyphs.
+    bottom = min(height, max(120, height // 4))
+    chrome_bottom = min(height, max(64, height // 6))
+    chrome_left = max(8, width // 8)
+    for y, row in enumerate(rows):
+        if y >= bottom:
+            break
+        for x in range(width):
+            i = x * channels
+            if channels == 4 and row[i + 3] < 240:
+                continue
+            red, green, blue = row[i:i+3]
+            # The native capture may be color-managed rather than raw sRGB.
+            # Tolerate reasonable component shifts, but not green traffic
+            # lights or pixels from a blank, system-gray window.
+            if abs(red - 23) <= 24 and abs(green - 165) <= 24 and abs(blue - 107) <= 24:
+                result["fixture_green_pixels"] += 1
+            if x < chrome_left or y >= chrome_bottom:
+                continue
+            if max(abs(red - 233), abs(green - 235), abs(blue - 240)) <= 7:
+                result["tab_strip_pixels"] += 1
+            if max(abs(red - 236), abs(green - 238), abs(blue - 242)) <= 7:
+                result["address_field_pixels"] += 1
+            if max(red, green, blue) < 170:
+                result["chrome_ink_pixels"] += 1
+    return result
+
+
+def window_content_ready(measurement):
+    return (measurement["fixture_green_pixels"] >= 300
+            and measurement["tab_strip_pixels"] >= 200
+            and measurement["address_field_pixels"] >= 200
+            and measurement["chrome_ink_pixels"] >= 30)
+
+
 MACOS_WINDOW_ID_SWIFT = """import Foundation
 import CoreGraphics
 import Darwin
@@ -465,8 +508,93 @@ print("no-onscreen-fixture-window")
 """
 
 
+class VisibleWindowIncomplete(RuntimeError):
+    """A captured real window remained blank or lacked the browser UI."""
+
+
+def _capture_macos_visible_window(browser, work, fixture, env, helper, *, software=False):
+    """Open one visible fixture instance and wait for actual onscreen pixels."""
+    def skipped(reason):
+        print(f"macOS WindowServer corner capture skipped: {reason}")
+        return {"status": "skipped", "reason": reason}
+
+    label = "outer-window-softbuffer-diagnostic" if software else "outer-window"
+    capture = work / f"{label}.png"
+    log_path = work / f"{label}.log"
+    visible_env = dict(env, RENDER_DEBUG_PRESENT="1", RENDER_DEBUG_FRAME="1",
+                       RENDER_CHROME_THEME="light")
+    if software:
+        # Diagnostic contrast only: a working fallback must never turn a
+        # failed default Metal presentation check into a successful package.
+        visible_env["RENDER_FORCE_SOFTBUFFER"] = "1"
+    else:
+        visible_env.pop("RENDER_FORCE_SOFTBUFFER", None)
+    with log_path.open("wb") as log:
+        child = subprocess.Popen([str(browser), str(fixture)], env=visible_env, stdout=log, stderr=log)
+        try:
+            try:
+                result = run("swift", helper, child.pid, capture_output=True, text=True, timeout=45)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                require(child.poll() is None, "visible fixture browser exited before WindowServer capture")
+                return skipped(f"window discovery unavailable: {error}")
+            window_id = result.stdout.strip()
+            require(child.poll() is None, "visible fixture browser exited before WindowServer capture")
+            if not window_id.isdecimal():
+                return skipped(f"could not obtain fixture window ID: {window_id}")
+            # Native WindowServer may publish the window before the adapter,
+            # render worker or first drawable is ready. Wait for *actual*
+            # fixture pixels and native chrome, not merely the opaque frame.
+            deadline = time.monotonic() + (18 if software else 35)
+            last_content = None
+            while time.monotonic() < deadline:
+                require(child.poll() is None, "visible fixture browser exited before drawing")
+                capture.unlink(missing_ok=True)
+                try:
+                    run("screencapture", "-x", "-o", "-l", window_id, "-t", "png", capture,
+                        capture_output=True, timeout=15)
+                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                    capture.unlink(missing_ok=True)
+                    if last_content is None:
+                        return skipped(f"window-only capture unavailable: {error}")
+                    # We already captured this actual window. A later failure
+                    # to capture cannot excuse previously observed blank pixels.
+                    time.sleep(1)
+                    continue
+                if not capture.is_file():
+                    if last_content is None:
+                        return skipped("WindowServer did not produce a window image")
+                    time.sleep(1)
+                    continue
+                geometry = png_window_corners(capture)
+                if geometry is None:
+                    capture.unlink(missing_ok=True)
+                    if last_content is None:
+                        return skipped("WindowServer capture did not preserve PNG alpha")
+                    time.sleep(1)
+                    continue
+                last_content = png_window_content(capture)
+                print(f"macOS {label} capture: {json.dumps(last_content)}")
+                if window_content_ready(last_content):
+                    print("Verified actual WindowServer window corners and visible content:",
+                          json.dumps({**geometry, **last_content}))
+                    print(log_path.read_text(encoding="utf-8", errors="replace")[-12000:])
+                    return {"status": "passed", **geometry, **last_content}
+                time.sleep(1.5)
+            print(f"macOS {label} failed to display fixture/chrome; visible browser log:")
+            print(log_path.read_text(encoding="utf-8", errors="replace")[-16000:])
+            raise VisibleWindowIncomplete(f"{label} did not display fixture and browser chrome: {last_content}")
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+
+
 def macos_outer_window_smoke(browser, work, fixture, env):
-    """Optionally verify actual macOS screen capture without taking a desktop-wide image."""
+    """Check actual composited window shape and visible pixels without screen-wide capture."""
     def skipped(reason):
         print(f"macOS WindowServer corner capture skipped: {reason}")
         return {"status": "skipped", "reason": reason}
@@ -483,46 +611,18 @@ def macos_outer_window_smoke(browser, work, fixture, env):
         return skipped(f"could not query WindowServer capture capability: {error}")
     if probe.stdout.strip() != "capture-available":
         return skipped("Screen Recording permission not available")
-    # Open a separate, visible instance of the extracted package with our
-    # isolated test profile and local fixture. Capture only its own PID's
-    # window ID; never capture a screen, other process or user's desktop.
-    capture = work / "outer-window.png"
-    with (work / "outer-window.log").open("wb") as log:
-        child = subprocess.Popen([str(browser), str(fixture)], env=env, stdout=log, stderr=log)
+    try:
+        return _capture_macos_visible_window(browser, work, fixture, env, helper)
+    except VisibleWindowIncomplete as error:
+        # A second isolated software-presenter probe helps distinguish a
+        # default Metal surface issue from a capture or application issue.
+        # Even if it works, the mandatory default-window check still fails.
         try:
-            try:
-                result = run("swift", helper, child.pid, capture_output=True, text=True, timeout=45)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                require(child.poll() is None, "visible fixture browser exited before WindowServer capture")
-                return skipped(f"window discovery unavailable: {error}")
-            window_id = result.stdout.strip()
-            require(child.poll() is None, "visible fixture browser exited before WindowServer capture")
-            if not window_id.isdecimal():
-                return skipped(f"could not obtain fixture window ID: {window_id}")
-            # The window can appear before its first paint settles.
-            time.sleep(1)
-            try:
-                run("screencapture", "-x", "-o", "-l", window_id, "-t", "png", capture,
-                    capture_output=True, timeout=30)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                capture.unlink(missing_ok=True)
-                return skipped(f"window-only capture unavailable: {error}")
-            if not capture.is_file():
-                return skipped("WindowServer did not produce a window image")
-            geometry = png_window_corners(capture)
-            if geometry is None:
-                capture.unlink()
-                return skipped("WindowServer capture did not preserve PNG alpha")
-            print("Verified actual WindowServer window corners:", json.dumps(geometry))
-            return {"status": "passed", **geometry}
-        finally:
-            if child.poll() is None:
-                child.terminate()
-                try:
-                    child.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
+            contrast = _capture_macos_visible_window(browser, work, fixture, env, helper, software=True)
+            print("Forced softbuffer diagnostic only:", json.dumps(contrast))
+        except (RuntimeError, OSError, subprocess.SubprocessError) as contrast_error:
+            print(f"Forced softbuffer diagnostic also failed: {contrast_error}")
+        raise error
 
 
 def smoke_environment(binaries, work, target, environ=None):

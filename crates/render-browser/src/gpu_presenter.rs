@@ -74,6 +74,8 @@ pub struct GpuPresenter {
     backend: String,
     presented_frames: u64,
     skipped_frames: u64,
+    present_pending: bool,
+    trace_presentations: bool,
 }
 
 impl GpuPresenter {
@@ -170,6 +172,8 @@ impl GpuPresenter {
             backend: format!("{:?}", adapter_info.backend),
             presented_frames: 0,
             skipped_frames: 0,
+            present_pending: false,
+            trace_presentations: std::env::var_os("RENDER_DEBUG_PRESENT").is_some(),
         })
     }
 
@@ -357,10 +361,17 @@ impl GpuPresenter {
     /// Draws the uploaded texture and hands the swapchain image to the window.
     fn present_texture(&mut self) -> Result<(), String> {
         let Some(frame) = self.acquire_frame()? else {
-            // A minimized window may not hand out a drawable every frame.
-            // Skipping is not a present failure: the next scroll frame
-            // acquires a fresh texture.
+            // A minimized/initially occluded window may not hand out a
+            // drawable. Keep the pending state so a static first frame is
+            // retried even if no further scroll or DOM mutation occurs.
             self.skipped_frames = self.skipped_frames.saturating_add(1);
+            self.present_pending = true;
+            if self.trace_presentations {
+                eprintln!(
+                    "render-browser GPU drawable unavailable: skipped={} presented={}",
+                    self.skipped_frames, self.presented_frames
+                );
+            }
             return Ok(());
         };
         let view = frame
@@ -398,6 +409,13 @@ impl GpuPresenter {
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|error| format!("wait for the GPU frame: {error}"))?;
         self.presented_frames = self.presented_frames.saturating_add(1);
+        self.present_pending = false;
+        if self.trace_presentations {
+            eprintln!(
+                "render-browser GPU drawable submitted: frame={} {}x{}",
+                self.presented_frames, self.width, self.height
+            );
+        }
         Ok(())
     }
 }
@@ -605,6 +623,10 @@ fn create_frame_texture(
 }
 
 impl PlatformPresenter for GpuPresenter {
+    fn needs_present_retry(&self) -> bool {
+        self.present_pending
+    }
+
     fn present_frame(
         &mut self,
         frame: &[u32],

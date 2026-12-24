@@ -219,6 +219,83 @@ fn a_frame_from_a_replaced_document_never_commits() {
 }
 
 #[test]
+fn skipped_static_first_frame_retains_damage_until_presented() {
+    use crate::app::PresentationRetry;
+
+    struct SkipsFirstFrame {
+        calls: Arc<AtomicUsize>,
+        pending: bool,
+    }
+
+    impl PlatformPresenter for SkipsFirstFrame {
+        fn present_full(
+            &mut self,
+            _frame: &[u32],
+            _width: u32,
+            _height: u32,
+        ) -> Result<(), String> {
+            self.pending = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            Ok(())
+        }
+
+        fn needs_present_retry(&self) -> bool {
+            self.pending
+        }
+
+        fn present_page(&mut self, _page: &Surface, _x: u32, _y: u32) -> Result<Duration, String> {
+            Ok(Duration::ZERO)
+        }
+    }
+
+    let (mut app, _) = headless_app_with("<!doctype html><body>first frame</body>");
+    app.frame_size = WindowSize::new(2, 2);
+    app.frame = vec![0x00ff_ffff; 4];
+    app.frame_damage.mark_full();
+    let calls = Arc::new(AtomicUsize::new(0));
+    *app.presenter.lock().expect("presenter") = Some(Box::new(SkipsFirstFrame {
+        calls: Arc::clone(&calls),
+        pending: false,
+    }));
+
+    app.present()
+        .expect("drawable unavailable is not a fatal error");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(
+        app.frame_damage.full,
+        "a skipped upload is not a visible frame"
+    );
+    let deadline = app
+        .presentation_retry
+        .deadline
+        .expect("retry a static page");
+    assert!(
+        !app.presentation_retry.take_due(
+            deadline
+                .checked_sub(Duration::from_millis(1))
+                .expect("deadline")
+        )
+    );
+    assert!(app.presentation_retry.take_due(deadline));
+    app.present().expect("the next drawable is available");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(!app.frame_damage.full);
+    assert_eq!(app.frame_damage.rects, []);
+    assert_eq!(app.presentation_retry.deadline, None);
+
+    // Do not spin when the OS hides a window (or a screenshot deliberately
+    // creates one offscreen). On restoration the event requests a full paint.
+    let mut retry = PresentationRetry::default();
+    retry.set_occluded(true);
+    retry.defer(deadline, false);
+    assert_eq!(retry.deadline, None);
+    retry.set_occluded(false);
+    retry.defer(deadline, true);
+    assert_eq!(retry.deadline, None);
+    retry.defer(deadline, false);
+    assert_eq!(retry.deadline, Some(deadline + Duration::from_millis(50)));
+}
+
+#[test]
 fn screenshot_deadline_wakes_a_settled_event_loop() {
     let now = Instant::now();
     let deadline = now + Duration::from_millis(1_500);
@@ -2788,6 +2865,7 @@ fn headless_app_with_render_worker(
         pending_scroll_delta: 0.0,
         frame_size: WindowSize::new(800, 600),
         frame_damage: FrameDamage::default(),
+        presentation_retry: crate::app::PresentationRetry::default(),
         theme: render_browser::chrome::ChromeTheme::Light,
         cursor: Point { x: 0.0, y: 0.0 },
         hot: HitTarget::Chrome,

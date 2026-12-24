@@ -63,6 +63,13 @@ pub trait PlatformPresenter: Send {
         self.present_full(frame, width, height)
     }
 
+    /// True if an otherwise successful call could not acquire a drawable
+    /// (e.g. a newly shown or occluded window). Its pixels have not reached
+    /// the platform; the shell must keep its damage and retry.
+    fn needs_present_retry(&self) -> bool {
+        false
+    }
+
     /// Composites one page surface at `origin` into the last full frame and
     /// presents the window without touching the chrome.
     ///
@@ -206,10 +213,11 @@ fn present_page(
     origin: (u32, u32),
 ) -> Option<Duration> {
     let mut presenter = presenter.lock().unwrap_or_else(PoisonError::into_inner);
-    presenter
-        .as_mut()?
-        .present_page(page, origin.0, origin.1)
-        .ok()
+    let sink = presenter.as_mut()?;
+    let elapsed = sink.present_page(page, origin.0, origin.1).ok()?;
+    // Do not mark the retained scroll frame as actually on-screen when the
+    // swapchain only accepted its upload but could not provide a drawable.
+    (!sink.needs_present_retry()).then_some(elapsed)
 }
 
 struct WorkerRasterControl<'a> {
@@ -243,6 +251,37 @@ mod tests {
     };
     use crate::font_backend::SystemFontBackend;
     use crate::worker::{RenderIdentity, RenderJob, RenderOffset, RenderViewport};
+
+    #[test]
+    fn skipped_swapchain_scroll_frame_is_not_reported_as_visible() {
+        struct SkippingSink;
+        impl PlatformPresenter for SkippingSink {
+            fn present_full(
+                &mut self,
+                _frame: &[u32],
+                _width: u32,
+                _height: u32,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn needs_present_retry(&self) -> bool {
+                true
+            }
+            fn present_page(
+                &mut self,
+                _page: &Surface,
+                _x: u32,
+                _y: u32,
+            ) -> Result<Duration, String> {
+                Ok(Duration::ZERO)
+            }
+        }
+
+        let presenter = shared_presenter();
+        *presenter.lock().expect("presenter") = Some(Box::new(SkippingSink));
+        let page = Surface::new(2, 2, Color::rgb(1, 2, 3));
+        assert_eq!(super::present_page(&presenter, &page, (0, 0)), None);
+    }
 
     #[derive(Default)]
     struct RecordingPresenter {

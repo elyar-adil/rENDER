@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from package_desktop import (
-    APP_ID, ICON_DIR, ICON_SIZES, check_arch, icon_png_dimensions, png_patch, png_window_corners, macos_outer_window_smoke,
+    APP_ID, ICON_DIR, ICON_SIZES, check_arch, icon_png_dimensions, png_patch, png_window_corners, macos_outer_window_smoke, png_window_content, window_content_ready,
     smoke_environment, verify_linux_icons, verify_mac_icon, write_portable_zip,
 )
 
@@ -60,6 +60,36 @@ class PackagingChecks(unittest.TestCase):
             # An RGB screenshot may look rounded but cannot establish clipping.
             png(path, (23, 165, 107), 0)
             self.assertIsNone(png_window_corners(path))
+
+    def test_window_content_rejects_blank_round_window(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "window.png"
+            width, height = 400, 300
+            header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+            def make_image(painted):
+                rows = []
+                for y in range(height):
+                    row = bytearray()
+                    for x in range(width):
+                        color = (246, 246, 246)
+                        if painted and y < 30:
+                            color = (233, 235, 240)
+                        elif painted and 35 <= y < 50:
+                            color = (236, 238, 242)
+                        elif painted and 65 <= y < 100 and x < 50:
+                            color = (23, 165, 107)
+                        if painted and 6 <= y < 18 and 100 <= x < 130:
+                            color = (60, 65, 70)
+                        corner = x in (0, width - 1) and y in (0, height - 1)
+                        row.extend((*color, 0 if corner else 255))
+                    rows.append(b"\x00" + row)
+                path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
+                                 chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
+            make_image(False)
+            self.assertEqual(png_window_corners(path)["corner_alpha"], [0, 0, 0, 0])
+            self.assertFalse(window_content_ready(png_window_content(path)))
+            make_image(True)
+            self.assertTrue(window_content_ready(png_window_content(path)))
 
     @patch("package_desktop.subprocess.Popen")
     @patch("package_desktop.run")

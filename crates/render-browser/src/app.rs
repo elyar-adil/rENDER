@@ -249,6 +249,40 @@ pub(super) enum PageFetchStage {
     },
 }
 
+/// A skipped swapchain acquisition must not consume the only redraw of a
+/// static page. Retry at a bounded cadence while the native window is visible;
+/// suspend when occluded or in a deliberately hidden screenshot run.
+#[derive(Default, Debug)]
+pub(super) struct PresentationRetry {
+    pub(super) deadline: Option<Instant>,
+    occluded: bool,
+}
+
+impl PresentationRetry {
+    pub(super) fn defer(&mut self, now: Instant, hidden_screenshot: bool) {
+        self.deadline =
+            (!self.occluded && !hidden_screenshot).then_some(now + Duration::from_millis(50));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.deadline = None;
+    }
+
+    pub(super) fn set_occluded(&mut self, occluded: bool) {
+        self.occluded = occluded;
+        self.clear();
+    }
+
+    pub(super) fn take_due(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some_and(|deadline| now >= deadline) {
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+}
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "each flag tracks an independent input-pipeline stage: pointer, selection, focus"
@@ -309,6 +343,7 @@ pub(super) struct BrowserApp {
     pub(super) stylesheet_warnings: usize,
     pub(super) frame_size: WindowSize<u32>,
     pub(super) frame_damage: FrameDamage,
+    pub(super) presentation_retry: PresentationRetry,
     pub(super) theme: ChromeTheme,
     pub(super) cursor: Point,
     pub(super) hot: HitTarget,
@@ -509,6 +544,7 @@ impl BrowserApp {
                 full: true,
                 rects: Vec::new(),
             },
+            presentation_retry: PresentationRetry::default(),
             theme: ChromeTheme::Light,
             cursor: Point::default(),
             hot: HitTarget::Chrome,
@@ -630,6 +666,8 @@ impl BrowserApp {
             self.start_network_navigation(self.tabs.active_id(), url);
         }
         self.request_redraw();
+        self.presentation_retry
+            .defer(Instant::now(), self.screenshot.is_some());
         Ok(())
     }
 
@@ -2117,26 +2155,45 @@ impl BrowserApp {
             .ok_or_else(|| io::Error::other("cannot present a zero-width frame"))?;
         let height = NonZeroU32::new(self.frame_size.height)
             .ok_or_else(|| io::Error::other("cannot present a zero-height frame"))?;
-        let mut presenter = self
-            .presenter
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let presenter = presenter
-            .as_mut()
-            .ok_or_else(|| io::Error::other("native surface is not initialized"))?;
-        let damage = self
-            .frame_damage
-            .take_for_present(self.frame_size.width, self.frame_size.height);
-        if damage.is_empty() {
-            return Ok(());
+        let needs_retry = {
+            let mut slot = self
+                .presenter
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let presenter = slot
+                .as_mut()
+                .ok_or_else(|| io::Error::other("native surface is not initialized"))?;
+            if presenter.needs_present_retry() {
+                self.frame_damage.mark_full();
+            }
+            let damage = self
+                .frame_damage
+                .take_for_present(self.frame_size.width, self.frame_size.height);
+            if damage.is_empty() {
+                return Ok(());
+            }
+            let damaged: Vec<(u32, u32, u32, u32)> = damage
+                .iter()
+                .map(|rect| (rect.x, rect.y, rect.width.get(), rect.height.get()))
+                .collect();
+            if let Some(window) = &self.window {
+                window.pre_present_notify();
+            }
+            presenter
+                .present_frame(&self.frame, width.get(), height.get(), &damaged)
+                .map_err(io::Error::other)?;
+            presenter.needs_present_retry()
+        };
+        if needs_retry {
+            // The upload may have completed without acquiring a drawable.
+            // Preserve the last complete raster and retry; do not lose the
+            // only paint request of an otherwise static window.
+            self.frame_damage.mark_full();
+            self.presentation_retry
+                .defer(Instant::now(), self.screenshot.is_some());
+        } else {
+            self.presentation_retry.clear();
         }
-        let damaged: Vec<(u32, u32, u32, u32)> = damage
-            .iter()
-            .map(|rect| (rect.x, rect.y, rect.width.get(), rect.height.get()))
-            .collect();
-        presenter
-            .present_frame(&self.frame, width.get(), height.get(), &damaged)
-            .map_err(io::Error::other)?;
         Ok(())
     }
 
@@ -6183,6 +6240,15 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 if self.left_pointer_down => {
                     self.handle_pointer_release();
                 }
+            WindowEvent::Occluded(occluded) => {
+                self.presentation_retry.set_occluded(occluded);
+                if !occluded {
+                    // The window can become drawable without an input, size,
+                    // or DOM event. Present its last complete frame again.
+                    self.frame_damage.mark_full();
+                    self.request_redraw();
+                }
+            }
             WindowEvent::ThemeChanged(theme) => {
                 self.apply_chrome_theme(theme_from_winit(theme));
             }
@@ -6205,6 +6271,10 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 ..
             } => self.handle_context_menu_press(),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::Focused(true) => {
+                self.frame_damage.mark_full();
+                self.request_redraw();
+            }
             WindowEvent::Focused(false) => {
                 self.title_bar_clicks.reset();
                 self.address_clicks.reset();
@@ -6372,10 +6442,15 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 .values()
                 .any(|page| page.expected_compositor.is_some())
             || animating;
+        let now = Instant::now();
+        if self.presentation_retry.take_due(now) {
+            self.request_redraw();
+        }
         let page_wake = self
             .pages
             .values()
             .filter_map(PageState::next_wake_instant)
+            .chain(self.presentation_retry.deadline)
             .min();
         // The screenshot deadline is a wakeup like any page timer. Leaving it
         // out of the wait strands a settled page in `ControlFlow::Wait` forever,
