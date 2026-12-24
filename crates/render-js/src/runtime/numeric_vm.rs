@@ -3,6 +3,9 @@
 //! and every write is mutable. Ambiguous TDZ/const/control paths stay on AST;
 //! each block/loop declaration writes its own slot on every dynamic entry.
 //!
+//! Read-only ordinary object parameters may supply scalar own data fields
+//! after a complete side-effect-free preflight; no object enters the frame.
+//! Mutations, escapes, getters, proxies and missing/inherited fields fall back.
 //! Unsupported syntax or argument types stay on the AST evaluator. No operation
 //! in this tier invokes host code, allocates a JS object, or reads an outer
 //! environment; the registers and operand stack therefore contain no GC roots.
@@ -15,6 +18,7 @@ use super::types::{CallFrame, UserFunction};
 use crate::parser::{
     BinaryOp, BindingTarget, Expr, FunctionKind, Statement, UnaryOp, VariableKind,
 };
+use crate::value::{ObjectHost, Realm};
 use crate::{JsError, JsValue};
 use std::collections::BTreeMap;
 
@@ -163,6 +167,54 @@ pub(super) struct Program {
     code: Vec<Op>,
     locals: usize,
     parameters: usize,
+    property_plan: Option<Box<PropertyPlan>>,
+}
+
+/// A bounded set of scalar snapshots from read-only ordinary parameters.
+/// The plan is shared with the compiled function, but values are acquired
+/// anew for every call, so shape/descriptor/value changes cannot stale it.
+#[derive(Clone, Debug)]
+struct PropertySnapshot {
+    parameter: u16,
+    key: String,
+    slot: u16,
+}
+
+#[derive(Clone, Debug)]
+struct PropertyPlan {
+    /// Grouped by parameter, preserving the exact per-call scalar value
+    /// checks while reading each ordinary object record only once.
+    fields: Vec<PropertySnapshot>,
+}
+
+/// Compile-time only, fixed-size bitsets (`MAX_LOCALS` = 256). The common
+/// scalar-only compile does not allocate or scan a parameter-use vector.
+#[derive(Default)]
+struct ParameterUses {
+    scalar: [u64; MAX_LOCALS.div_ceil(64)],
+    object: [u64; MAX_LOCALS.div_ceil(64)],
+}
+
+impl ParameterUses {
+    fn scalar(&mut self, slot: u16) -> Option<()> {
+        let index = usize::from(slot);
+        let (word, bit) = (index / 64, 1u64 << (index % 64));
+        if self.object[word] & bit != 0 {
+            return None;
+        }
+        self.scalar[word] |= bit;
+        Some(())
+    }
+
+    fn object(&mut self, slot: u16) -> Option<()> {
+        let index = usize::from(slot);
+        let (word, bit) = (index / 64, 1u64 << (index % 64));
+        if self.scalar[word] & bit != 0 {
+            return None;
+        }
+        self.object[word] |= bit;
+        Some(())
+    }
 }
 
 struct Execution {
@@ -183,6 +235,7 @@ impl Program {
             || function.class.is_some()
             || function.uses_arguments
             || function.has_disposables
+            || function.parameters.len() > MAX_LOCALS
         {
             return None;
         }
@@ -194,6 +247,9 @@ impl Program {
             code: Vec::new(),
             scopes: vec![BTreeMap::new()],
             locals: 0,
+            parameters: function.parameters.len(),
+            parameter_uses: ParameterUses::default(),
+            snapshots: Vec::new(),
         };
         for parameter in &*function.parameters {
             if compiler.local(parameter).is_some() {
@@ -217,16 +273,25 @@ impl Program {
         }
         compiler.emit(Op::Constant(Scalar::Undefined))?;
         compiler.emit(Op::Return)?;
+        let property_plan = (!compiler.snapshots.is_empty()).then(|| {
+            compiler
+                .snapshots
+                .sort_unstable_by_key(|field| field.parameter);
+            Box::new(PropertyPlan {
+                fields: compiler.snapshots,
+            })
+        });
         Some(Self {
             code: compiler.code,
             locals: compiler.locals,
             parameters: function.parameters.len(),
+            property_plan,
         })
     }
 
+    // Keep the proved scalar-only call path identical to P9.3: no realm
+    // reference, object-kind checks, property-plan scans or extra allocation.
     fn frame(&self, arguments: &[JsValue]) -> Option<Vec<Scalar>> {
-        // Check and bind all formal values before entering the VM. No object
-        // can reach a scalar frame; an unsupported call stays entirely on AST.
         let mut values = Vec::with_capacity(self.locals + 16);
         for index in 0..self.parameters {
             values.push(Scalar::from_js(
@@ -234,6 +299,53 @@ impl Program {
             )?);
         }
         values.resize(self.locals, Scalar::Undefined);
+        Some(values)
+    }
+
+    // Keep guarded-field setup out of the scalar hot call path. Within this
+    // path, read each receiver once and check its own data descriptors anew.
+    #[inline(never)]
+    fn guarded_frame(
+        &self,
+        plan: &PropertyPlan,
+        realm: &Realm,
+        arguments: &[JsValue],
+    ) -> Option<Vec<Scalar>> {
+        let mut values = Vec::with_capacity(self.locals + 16);
+        values.resize(self.locals, Scalar::Undefined);
+        let mut field_index = 0;
+        for index in 0..self.parameters {
+            let argument = arguments.get(index).unwrap_or(&JsValue::Undefined);
+            if plan
+                .fields
+                .get(field_index)
+                .is_none_or(|field| usize::from(field.parameter) != index)
+            {
+                values[index] = Scalar::from_js(argument)?;
+                continue;
+            }
+            // Object formal slots are unobservable and remain scalar
+            // undefined. A scalar snapshot group reads its receiver once.
+            let JsValue::Object(object) = argument else {
+                return None;
+            };
+            let record = realm.object(*object)?;
+            if !matches!(&record.host, ObjectHost::Ordinary) {
+                return None;
+            }
+            while let Some(field) = plan.fields.get(field_index)
+                && usize::from(field.parameter) == index
+            {
+                // Never walk prototypes, invoke getters, coerce or mutate.
+                let descriptor = record.own_property(&field.key)?;
+                if descriptor.is_accessor() {
+                    return None;
+                }
+                values[usize::from(field.slot)] = Scalar::from_js(&descriptor.value)?;
+                field_index += 1;
+            }
+        }
+        debug_assert_eq!(field_index, plan.fields.len());
         Some(values)
     }
 
@@ -319,6 +431,9 @@ struct Compiler<'a> {
     // once; its declaration bytecode initializes the slot at *each* entry.
     scopes: Vec<BTreeMap<&'a str, Local>>,
     locals: usize,
+    parameters: usize,
+    parameter_uses: ParameterUses,
+    snapshots: Vec<PropertySnapshot>,
 }
 
 impl<'a> Compiler<'a> {
@@ -421,20 +536,67 @@ impl<'a> Compiler<'a> {
         };
     }
 
-    fn slot(&self, target: &Expr) -> Option<u16> {
-        let Expr::Identifier(name) = target else {
-            return None;
-        };
-        let local = self.local(name)?;
-        local.initialized.then_some(local.slot)
+    fn use_scalar(&mut self, slot: u16) -> Option<()> {
+        if usize::from(slot) < self.parameters {
+            self.parameter_uses.scalar(slot)?;
+        }
+        Some(())
     }
 
-    fn writable_slot(&self, target: &Expr) -> Option<u16> {
+    fn property_slot(&mut self, target: &Expr, key: &str) -> Option<u16> {
         let Expr::Identifier(name) = target else {
             return None;
         };
         let local = self.local(name)?;
-        (local.initialized && local.kind != VariableKind::Const).then_some(local.slot)
+        // Only a direct, unmodified formal, never a shadow/temporary/outer
+        // binding or nested member path. An object must not be used as a
+        // scalar value (including object identity, alias, return or write).
+        if !local.initialized || usize::from(local.slot) >= self.parameters {
+            return None;
+        }
+        self.parameter_uses.object(local.slot)?;
+        if let Some(field) = self
+            .snapshots
+            .iter()
+            .find(|field| field.parameter == local.slot && field.key == key)
+        {
+            return Some(field.slot);
+        }
+        if self.locals == MAX_LOCALS {
+            return None;
+        }
+        let slot = u16::try_from(self.locals).ok()?;
+        self.locals += 1;
+        self.snapshots.push(PropertySnapshot {
+            parameter: local.slot,
+            key: key.to_owned(),
+            slot,
+        });
+        Some(slot)
+    }
+
+    fn slot(&mut self, target: &Expr) -> Option<u16> {
+        let Expr::Identifier(name) = target else {
+            return None;
+        };
+        let local = self.local(name)?;
+        if !local.initialized {
+            return None;
+        }
+        self.use_scalar(local.slot)?;
+        Some(local.slot)
+    }
+
+    fn writable_slot(&mut self, target: &Expr) -> Option<u16> {
+        let Expr::Identifier(name) = target else {
+            return None;
+        };
+        let local = self.local(name)?;
+        if !local.initialized || local.kind == VariableKind::Const {
+            return None;
+        }
+        self.use_scalar(local.slot)?;
+        Some(local.slot)
     }
 
     fn initializer(
@@ -452,6 +614,7 @@ impl<'a> Compiler<'a> {
         }
         if kind == VariableKind::Var {
             if let Some(value) = value {
+                self.use_scalar(local.slot)?;
                 self.expression(value, depth)?;
                 self.emit(Op::Store(local.slot))?;
                 self.emit(Op::Pop)?;
@@ -631,7 +794,18 @@ impl<'a> Compiler<'a> {
                 self.emit(Op::Constant(Scalar::from_js(value)?))?;
             }
             Expr::Identifier(_) => {
-                self.emit(Op::Load(self.slot(expression)?))?;
+                let slot = self.slot(expression)?;
+                self.emit(Op::Load(slot))?;
+            }
+            Expr::Member {
+                object, property, ..
+            } => {
+                let slot = self.property_slot(object, property)?;
+                // The ordinary Member path charges evaluation of its base
+                // identifier and get_member, in addition to the Expr step.
+                self.emit(Op::Step(None))?;
+                self.emit(Op::Step(None))?;
+                self.emit(Op::Load(slot))?;
             }
             Expr::Unary {
                 operator, operand, ..
@@ -679,7 +853,8 @@ impl<'a> Compiler<'a> {
                 prefix,
                 ..
             } if matches!(operator, BinaryOp::Add | BinaryOp::Subtract) => {
-                self.emit(Op::Update(self.writable_slot(target)?, *operator, *prefix))?;
+                let slot = self.writable_slot(target)?;
+                self.emit(Op::Update(slot, *operator, *prefix))?;
             }
             Expr::Assignment {
                 target,
@@ -764,6 +939,8 @@ pub(super) struct Stats {
     pub(super) executed: usize,
     pub(super) fallback: usize,
     pub(super) steps: usize,
+    pub(super) guarded_fields_executed: usize,
+    pub(super) guarded_fields_rejected: usize,
 }
 
 impl JsRuntime {
@@ -793,12 +970,23 @@ impl JsRuntime {
         if self.numeric_vm_stats_enabled {
             self.numeric_vm_stats.eligible += 1;
         }
-        let Some(frame) = program.frame(arguments) else {
+        let property_plan = program.property_plan.as_deref();
+        let frame = if let Some(plan) = property_plan {
+            program.guarded_frame(plan, &self.realm, arguments)
+        } else {
+            program.frame(arguments)
+        };
+        let Some(frame) = frame else {
             if self.numeric_vm_stats_enabled {
                 self.numeric_vm_stats.fallback += 1;
+                self.numeric_vm_stats.guarded_fields_rejected +=
+                    usize::from(property_plan.is_some());
             }
             return None;
         };
+        if self.numeric_vm_stats_enabled {
+            self.numeric_vm_stats.guarded_fields_executed += usize::from(property_plan.is_some());
+        }
         // Preserve the ordinary symbolic frame and exact budget/offset; no GC,
         // callback, or JS allocation can run while the scalar frame is active.
         self.call_stack.push(CallFrame::Function(index));
@@ -895,6 +1083,148 @@ mod tests {
         assert_eq!(vm.active_calls, ast.active_calls, "call depth parity");
         assert_eq!(vm.stack_frames, ast.stack_frames, "call stack parity");
         vm.stats
+    }
+
+    #[test]
+    fn guarded_fields_are_snapshotted_per_call_with_lexical_and_scalar_slots() {
+        let stats = parity(
+            r"
+            function score(cfg, n) {
+                let total = 0;
+                for (let i = 0; i < n; i++) {
+                    const delta = cfg.scale + i;
+                    total += delta * cfg.weight + cfg.enabled;
+                    { const cfg = 2; total += cfg; }
+                }
+                return total + cfg.bias;
+            }
+            const data = {scale: 3, weight: 2, enabled: true, bias: 4};
+            const first = score(data, 3);
+            data.scale = 4;
+            Object.defineProperty(data,'weight',{value: 3,writable:false});
+            const next = score(data, 3);
+            [first, next, score(Object.freeze({scale:1,weight:1,enabled:false,bias:0}),2)].join('|');
+            ",
+            "37|58|7",
+        );
+        assert_eq!(stats.executed, 3);
+        assert_eq!(stats.guarded_fields_executed, 3);
+    }
+
+    #[test]
+    fn property_guard_falls_back_without_running_getters_proxies_or_coercion_early() {
+        let stats = parity(
+            r"
+            function score(cfg, twice) {
+                return twice ? cfg.value + cfg.value : cfg.value;
+            }
+            let calls = 0, trace = '';
+            const getter = {get value(){calls++; trace += 'g'; return calls;}};
+            const proxy = new Proxy({value: 5}, {get(t,k,r){trace += 'p'; return Reflect.get(t,k,r);}});
+            const inherited = Object.create({value: 7});
+            const object = {value: {valueOf(){trace += 'v'; return 9;}}};
+            const plain = {value: 2};
+            const a = score(plain,true);
+            Object.defineProperty(plain,'value',{get(){trace += 'd';return 4;}});
+            [a, score(getter,true), score(proxy,true), score(inherited,true),
+                score(object,true), score(plain,true), calls, trace].join('|');
+            ",
+            "4|3|10|14|18|8|2|ggppvvdd",
+        );
+        assert_eq!(stats.executed, 1);
+        assert_eq!(stats.guarded_fields_executed, 1);
+        assert_eq!(stats.guarded_fields_rejected, 5);
+        assert!(stats.fallback >= 5);
+    }
+
+    #[test]
+    fn property_specialization_refuses_alias_mutation_shadow_and_exotic_bases() {
+        let stats = parity(
+            r"
+            function mutate(p){p.value++;return p.value;}
+            function rebind(p){p={value:4};return p.value;}
+            function vardef(p){var p={value:5};return p.value;}
+            function alias(p){const q=p;return q.value;}
+            function identity(p){return p === p ? p.value : 0;}
+            function local(p){ { const p={value:6}; return p.value; } }
+            function scalar(p){return p.length;}
+            function branch(p, choose){if(choose){return p.value;}return 7;}
+            const data={value:1};
+            [mutate(data),rebind(data),vardef(data),alias(data),identity(data),local(data),
+              scalar([3,4]),scalar('abc'),branch(null,false),data.value].join('|');
+            ",
+            "2|4|5|2|2|6|2|3|7|2",
+        );
+        assert_eq!(stats.executed, 0);
+        assert_eq!(stats.guarded_fields_executed, 0);
+        assert_eq!(stats.guarded_fields_rejected, 3);
+        assert!(stats.fallback >= 9);
+    }
+
+    #[test]
+    fn own_scalar_null_undefined_boolean_and_nan_match_ast() {
+        let stats = parity(
+            r"
+            function read(a,b){
+                return (a.x === void 0 ? 1 : 0) + (a.y == null ? 2 : 0)
+                    + (b.x ? 4 : 0) + (b.n !== b.n ? 8 : 0)
+                    + (1 / b.zero < 0 ? 16 : 0);
+            }
+            read({x:undefined,y:null},{x:true,n:NaN,zero:-0});
+            ",
+            "31",
+        );
+        assert_eq!(stats.executed, 1);
+    }
+
+    #[test]
+    fn guarded_formal_bitsets_cross_word_boundaries_and_reject_late_scalar_use() {
+        let parameters = (0..70)
+            .map(|index| format!("p{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let arguments = (0..70)
+            .map(|index| match index {
+                65 => "{value:7}",
+                69 => "{value:9}",
+                _ => "0",
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let source = format!(
+            "function read({parameters}){{return p69.value + p0 + p65.value;}} read({arguments});"
+        );
+        let stats = parity(&source, "16");
+        assert_eq!(stats.guarded_fields_executed, 1);
+        let stats = parity(
+            "function read(p){let x=p.value;return x+(p===p?1:0);} read({value:5});",
+            "6",
+        );
+        assert_eq!(stats.executed, 0);
+        assert_eq!(stats.guarded_fields_executed, 0);
+    }
+
+    #[test]
+    fn resource_limit_at_every_guarded_member_expression_step_matches_ast() {
+        let source = "function read(cfg,n){let sum=0;for(let i=0;i<n;i++){sum+=cfg.a*cfg.b+i;}return sum;} read({a:3,b:2},4);";
+        let complete = run(source, false, None);
+        assert_eq!(complete.value.unwrap(), "30");
+        for budget in 1..=complete.steps + 1 {
+            let ast = run(source, false, Some(budget));
+            let vm = run(source, true, Some(budget));
+            assert_eq!(ast.value, vm.value, "value/error parity budget {budget}");
+            assert_eq!(ast.steps, vm.steps, "step parity budget {budget}");
+            assert_eq!(ast.offset, vm.offset, "offset parity budget {budget}");
+            assert_eq!(
+                ast.active_calls, vm.active_calls,
+                "call depth budget {budget}"
+            );
+            assert_eq!(
+                ast.stack_frames, vm.stack_frames,
+                "call stack budget {budget}"
+            );
+        }
+        assert_eq!(run(source, true, None).stats.executed, 1);
     }
 
     #[test]
@@ -1019,7 +1349,8 @@ mod tests {
     }
 
     #[test]
-    fn lexical_scalar_is_eligible_but_closures_arguments_and_effects_stay_on_ast() {
+    fn lexical_scalar_and_guarded_property_are_eligible_but_closures_arguments_and_effects_stay_on_ast()
+     {
         let stats = parity(
             r"
             var captured = 2;
@@ -1033,8 +1364,9 @@ mod tests {
         ",
             "5|4|4|7|8|5",
         );
-        assert_eq!(stats.executed, 1);
-        assert!(stats.fallback >= 6);
+        assert_eq!(stats.executed, 2);
+        assert_eq!(stats.guarded_fields_executed, 1);
+        assert!(stats.fallback >= 5);
     }
 
     #[test]

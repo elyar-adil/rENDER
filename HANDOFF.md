@@ -6666,8 +6666,10 @@ CSS Syntax §5.4.2 / §5.4.4:一条不可解析的声明必须**单独丢弃**,�
 - P9.1：普通纯标量函数的紧凑字节码、局部槽位与跳转；按实际 AST 语义步数计费，无法安全编译或遇到对象参数则原样解释执行。先以同机同输入的 release A/B（`RENDER_JS_NO_BYTECODE=1`）验证冷编译、热执行、校验值、步数与错误位置；统计 `RENDER_JS_BYTECODE_STATS=1` 的 eligible/executed/fallback。运行 `python tools/benchmark_js_bytecode.py target/release/render-headless --runs 5`，校验每个 workload 的独立 checksum 与 PNG 一致性。未观测到收益前不得宣称超越 Chrome。
 - P9.2a：已证明纯标量函数在正常 receiver 转换、realm/调用深度检查后直接进入 VM，保留调用栈和步数/错误位置，不创建不可观察的 AST 调用记录。保留对象、字符串、闭包、默认参数、类构造器等 AST 路径。除 P9.1 热循环外，用 `python tools/benchmark_js_bytecode.py target/release/render-headless --baseline <P9.1-binary> --workload dashboard --runs 5` 验证真实页面的事件处理、160 行 DOM 更新、独立 checksum 和像素一致性；这不是原生输入延迟。
 - P9.3a：纯标量函数支持独立的 let/const 词法槽位、块遮蔽、for(let) 和每次块进入的显式初始化；只编译静态确定已初始化的访问和可写赋值。潜在 TDZ、const 非法写入、闭包捕获、直接 eval、解构或对象操作仍走 AST，保持错误、步数和 GC/作用域行为。现代语法真实性验收：`python tools/benchmark_js_bytecode.py target/release/render-headless --baseline <P9.2-binary> --workload lexical-js` 及 `--workload lexical-dashboard`，独立 checksum/DOM/像素一致。
-- P9.3b：扩展对象和调用字节码；VM 活动帧纳入 GC 根集，在稳定属性模型和正确 getter/Proxy/原型语义护栏后才做 shape/内联缓存，不做无保护的属性短路。
-- P9.3：只有 profiling 证明热解释仍为瓶颈后再评估低成本基线 JIT（避免大型投机优化器），权衡启动、内存和峰值吞吐。
+- P9.4a：只读普通对象形参的静态自有标量数据属性护栏：每次调用在执行前验证普通对象、数据描述符及标量值，提取到标量槽位；成员读取保留 AST 步数。属性缺失/继承、getter/Proxy/宿主对象、别名/逃逸/写入或非标量在执行前整体回退，不缓存值或保留对象引用。property-js 和 property-dashboard 验证实际配置对象、记录字段运算和 160 行 DOM 更新的独立校验和/像素。
+- P9.4b：扩展一般对象和调用字节码；VM 活动帧纳入 GC 根集，在稳定属性模型和正确 getter/Proxy/原型语义护栏后才做 shape/内联缓存，不做无保护的属性短路。
+- P9.5：压缩纯标量 VM 指令流和热分派；在每个分支/返回边界切分可证明无动态错误、无可观察副作用的基本块，批量计步并保留失败位置检查点，调试/中断或有副作用的操作继续逐步执行。再依据 profiling 融合局部槽位/算术/位运算，增加有证明的数值类型路径，扩大调用/属性覆盖前先实现 GC 活动根与安全形状失效护栏。验收：逐预算错误/偏移、AST/VM/官方 Test262 差分，无 DOM/像素变化，明确冷启动、热 JS、真实 dashboard、进程树 RSS/二进制体积与 Chrome 对照。
+- P9.6：若 profiling 证明热解释仍是主要瓶颈，原型验证可选轻量基线 JIT（仅已证明类型/行为的热函数，入口护栏不满足走 VM/AST；任何中途退出必须恢复精确状态，不重放已发生副作用）。代码缓存和编译预算有上限，严格 W^X，按平台验证可执行内存/签名权限；不支持或未验证的环境默认关闭，不以巨大投机优化器、启动和内存开销换虚假峰值指标。
 - 每级保留 AST 参考路径、官方 Test262 无回退、完整 workspace 检查，以及真实可见 DOM/页面加载测量；区分 headless 与桌面、冷启动与常驻热运行。
 
 

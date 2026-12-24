@@ -4,7 +4,9 @@
 Use a release-built render-headless. This is not a native desktop or real-site
 benchmark: the first call includes lazy compilation and later calls reuse the
 same JS function. Each page navigation starts a fresh process, not a flushed
-OS cache. The script validates independent checksums and identical PNG output.
+OS cache. On Unix, child CPU time is separate from wall time; it is not a
+substitute for per-kernel latency. The script validates independent checksums
+and identical PNG output.
 The dashboard additionally validates real DOM updates from synchronous scripted
 click handlers; handler durations are not native input-to-presentation latency.
 """
@@ -13,6 +15,10 @@ import hashlib
 import json
 import os
 import re
+try:
+    import resource
+except ImportError:
+    resource = None
 from pathlib import Path
 import statistics
 import struct
@@ -42,6 +48,17 @@ LEXICAL_SOURCES = {
 }
 
 
+# Real ordinary configuration objects and record fields. Exact arithmetic
+# oracle matches the scalar/lexical fixtures, but both A/B binaries run this
+# same property workload. Object allocation itself remains genuine AST work.
+PROPERTY_SOURCES = {
+    "bundle": LEXICAL_SOURCES["bundle"],
+    "arithmetic": "function calculate(p,x){for(let j=0;j<50000;j++){const next=(x*p.multiplier+p.increment)|0;x=next;}return x>>>0;} const p={multiplier:1664525,increment:1013904223};return calculate(p,seed|0);",
+    "function_calls": "function mix(p,a,b){return (a^b)+p.increment;} const p={increment:3};let s=seed|0;for(let j=0;j<40000;j++){s=mix(p,s,j)|0;}return s>>>0;",
+    "object_churn": "function sum(o){return o.a+o.b;} let total=0;for(let j=0;j<20000;j++){const o={a:j+seed,b:j^seed};total=(total+sum(o))&2147483647;}return total;",
+}
+
+
 def expected(name, seed):
     if name == "bundle":
         return sum((((seed + i) * 3) ^ (i * 17)) & 65535 for i in (0, 699, 1399))
@@ -56,8 +73,8 @@ def expected(name, seed):
     return sum(i + seed + (i ^ seed) for i in range(20000)) & 0x7FFFFFFF
 
 
-def make_fixture(path, lexical=False):
-    sources = LEXICAL_SOURCES if lexical else SOURCES
+def make_fixture(path, lexical=False, properties=False):
+    sources = PROPERTY_SOURCES if properties else (LEXICAL_SOURCES if lexical else SOURCES)
     path.write_text(
         """<!doctype html><meta charset=utf-8><title>JavaScript benchmark</title>
 <style>body{background:#f0f3f8;color:#172b45;font:16px sans-serif;padding:40px}
@@ -101,7 +118,7 @@ def dashboard_expected(batch):
     return total, result, statuses
 
 
-def make_dashboard_fixture(path, lexical=False):
+def make_dashboard_fixture(path, lexical=False, properties=False, fallback=False):
     cards = "".join(
         f'<article class="row"><strong id="label{i}">Project {i:03d} · pending</strong>'
         f'<span id="status{i}">Queued</span></article>'
@@ -142,7 +159,7 @@ document.getElementById('metrics').textContent=JSON.stringify({{viewport:[innerW
 document.getElementById('state').textContent='READY: '+batch+' updates · 160 live rows';
 document.getElementById('oracle').style.backgroundColor='#269769';
 </script></body></html>'''
-    if lexical:
+    if lexical or properties:
         # Real event and DOM mutation path is unchanged; common modern
         # lexical helpers now exercise the bytecode tier where safe.
         replacements = {
@@ -167,6 +184,63 @@ document.getElementById('oracle').style.backgroundColor='#269769';
             if old not in source:
                 raise RuntimeError(f"Missing lexical dashboard source fragment: {old}")
             source = source.replace(old, new)
+    if properties:
+        # Reused plain model parameters reflect typical score/ranking helpers.
+        # All output values and the actual user-visible DOM remain checked by
+        # the independent dashboard oracle, not by VM output alone.
+        replacements = {
+            "function diffuse(value,index) { const product=value*1664525+1013904223; const mask=index*17; return (product^mask)&65535; }":
+                "const policy={multiplier:1664525,increment:1013904223,mask:17,mix:31,bias:7}; function diffuse(value,index,p) { const product=value*p.multiplier+p.increment; const mask=index*p.mask; return (product^mask)&65535; }",
+            "function mix(value,index) { const changed=(value^index)*31+7; return changed&65535; }":
+                "function mix(value,index,p) { const changed=(value^index)*p.mix+p.bias; return changed&65535; }",
+            "value=diffuse(value,j); value=mix(value,j);":
+                "value=diffuse(value,j,policy); value=mix(value,j,policy);",
+        }
+        for old, new in replacements.items():
+            if old not in source:
+                raise RuntimeError(f"Missing own-field dashboard source fragment: {old}")
+            source = source.replace(old, new)
+    if fallback:
+        # A real data/feed-style callback workload deliberately outside the
+        # numeric tier: captured bindings, computed properties, array map /
+        # forEach, allocated row result objects, string building and actual
+        # DOM writes. It must remain correct and not regress in default mode
+        # even when the VM does not specialize these functions.
+        source = source[:source.index("<script>")] + f"""<script>
+const rows=[];
+for(let i=0;i<{ROWS};i++)rows.push({{id:i}});
+const names=['multiplier','increment','mask','mix','bias'];
+const policy={{multiplier:1664525,increment:1013904223,mask:17,mix:31,bias:7}};
+let batch=0, checks=[], durations=[], final=[];
+const button=document.getElementById('recalc');
+button.addEventListener('click',function(){{
+    let total=0;
+    const started=performance.now(), seed=batch*7919;
+    const results=rows.map(function(row){{
+        let value=(row.id+seed)&65535;
+        for(let j=0;j<{ROUNDS};j++){{
+            value=((value*policy[names[0]]+policy[names[1]])^(j*policy[names[2]]))&65535;
+            value=((value^j)*policy[names[3]]+policy[names[4]])&65535;
+        }}
+        return {{id:row.id,value:value,score:value%100}};
+    }});
+    results.forEach(function(row){{
+        const i=row.id, score=row.score, value=row.value;
+        const number=i<10?'00'+i:(i<100?'0'+i:i);
+        const padded=score<10?'0'+score:score;
+        const label='Project '+number+' · score '+padded+' · '+value;
+        document.getElementById('label'+i).textContent=label;
+        document.getElementById('status'+i).textContent=score>=50?'Active':'Review';
+        total=(total+value)>>>0;
+    }});
+    durations.push(performance.now()-started);checks.push(total);batch++;
+}});
+for(let b=0;b<{BATCHES};b++)button.click();
+for(let i=0;i<{ROWS};i++)final.push(document.getElementById('label'+i).textContent);
+document.getElementById('metrics').textContent=JSON.stringify({{viewport:[innerWidth,innerHeight,devicePixelRatio],checks:checks,durations:durations,final:final}});
+document.getElementById('state').textContent='READY: '+batch+' updates · 160 live rows';
+document.getElementById('oracle').style.backgroundColor='#269769';
+</script></body></html>"""
     path.write_text(source, encoding="utf-8")
 
 
@@ -190,6 +264,13 @@ class Output(HTMLParser):
             self.data[self.field] += data
 
 
+def child_cpu_ms():
+    if resource is None:
+        return None
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (usage.ru_utime + usage.ru_stime) * 1000
+
+
 def measure(binary, fixture, output, mode, dpr, workload, diagnostics=True):
     screenshot, dom = output.with_suffix(".png"), output.with_suffix(".html")
     env = dict(os.environ)
@@ -199,6 +280,7 @@ def measure(binary, fixture, output, mode, dpr, workload, diagnostics=True):
         env["RENDER_JS_BYTECODE_STATS"] = "1"
     if mode == "ast":
         env["RENDER_JS_NO_BYTECODE"] = "1"
+    cpu_before = child_cpu_ms()
     started = time.perf_counter()
     result = subprocess.run(
         [str(binary), "--proxy", "direct", "--url", str(fixture),
@@ -207,6 +289,8 @@ def measure(binary, fixture, output, mode, dpr, workload, diagnostics=True):
         env=env, capture_output=True, text=True, check=True, timeout=60,
     )
     elapsed = (time.perf_counter() - started) * 1000
+    cpu_after = child_cpu_ms()
+    cpu_elapsed = None if cpu_before is None else cpu_after - cpu_before
     health = json.loads(result.stdout)
     if health["timed_out"] or health["ready_state"] != "complete" or health["scripts_failed"] or health["scripts_threw"]:
         raise RuntimeError(f"Unsuccessful page: {health}")
@@ -238,10 +322,17 @@ def measure(binary, fixture, output, mode, dpr, workload, diagnostics=True):
         raise RuntimeError("Unexpected PNG")
     stats = [line for line in result.stderr.splitlines() if line.startswith("render-js bytecode:")]
     executed = sum(int(match) for line in stats for match in re.findall(r"\bexecuted: (\d+)", line))
-    if diagnostics and mode != "baseline" and (not stats or (executed > 0) != (mode == "vm")):
+    expect_vm = mode == "vm" and workload != "fallback-dashboard"
+    if diagnostics and mode != "baseline" and (not stats or (executed > 0) != expect_vm):
         raise RuntimeError(f"Expected actual bytecode {mode} execution counters, got: {stats}")
+    fallbacks = sum(int(match) for line in stats for match in re.findall(r"\bfallback: (\d+)", line))
+    if diagnostics and mode == "vm" and workload == "fallback-dashboard" and fallbacks == 0:
+        raise RuntimeError(f"Fallback dashboard unexpectedly missed actual AST fallback: {stats}")
+    guarded = sum(int(match) for line in stats for match in re.findall(r"\bguarded_fields_executed: (\d+)", line))
+    if diagnostics and workload.startswith("property-") and mode != "baseline" and (guarded > 0) != (mode == "vm"):
+        raise RuntimeError(f"Expected actual guarded-field {mode} execution counters, got: {stats}")
     return {
-        "mode": mode, "dpr": dpr, "workload": workload, "diagnostics": diagnostics, "fresh_process_ms": elapsed, "workloads": report,
+        "mode": mode, "dpr": dpr, "workload": workload, "diagnostics": diagnostics, "fresh_process_ms": elapsed, "child_cpu_ms": cpu_elapsed, "workloads": report,
         "png_sha256": hashlib.sha256(png).hexdigest(),
         "stats": stats,
     }
@@ -251,9 +342,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="release candidate render-headless")
     parser.add_argument("--baseline", type=Path, help="optional old render-headless executable")
-    parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--workload", choices=("js", "dashboard", "lexical-js", "lexical-dashboard"), default="js",
-                        help="dashboard covers real events+160 DOM row updates; lexical-* uses modern let/const")
+    parser.add_argument("--runs", type=int, default=6, help="use a multiple of comparison arms for balanced order (default: 6)")
+    parser.add_argument("--workload", choices=("js", "dashboard", "lexical-js", "lexical-dashboard", "property-js", "property-dashboard", "fallback-dashboard"), default="js",
+                        help="dashboard covers 160 live DOM rows; lexical-* uses let/const; property-* adds ordinary config/record fields; fallback-dashboard exercises dynamic arrays/closures/DOM")
     parser.add_argument("--dpr", type=int, choices=(1, 2), nargs="+", default=[1, 2])
     parser.add_argument("--diagnostics-off", action="store_true",
                         help="production timing only, after a diagnostic tier/checksum smoke; disables counter assertion")
@@ -267,16 +358,24 @@ def main():
     with tempfile.TemporaryDirectory(prefix="render-bytecode-") as folder:
         root = Path(folder)
         fixture = root / "page.html"
-        builder = make_dashboard_fixture if args.workload.endswith("dashboard") else make_fixture
-        builder(fixture, lexical=args.workload.startswith("lexical-"))
+        if args.workload.endswith("dashboard"):
+            make_dashboard_fixture(fixture, lexical=args.workload.startswith("lexical-"),
+                                   properties=args.workload.startswith("property-"),
+                                   fallback=args.workload == "fallback-dashboard")
+        else:
+            make_fixture(fixture, lexical=args.workload.startswith("lexical-"),
+                         properties=args.workload.startswith("property-"))
         for dpr in args.dpr:
             hashes = set()
             for rep in range(args.runs):
                 names = list(modes)
-                offset = rep % len(names)
-                names = names[offset:] + names[:offset]
-                if rep % 2:
+                # Each complete cycle places every arm exactly once in each
+                # position. Reverse between cycles, not every odd sample:
+                # reversing on odd samples cancels rotation for two arms.
+                cycle, offset = divmod(rep, len(names))
+                if cycle % 2:
                     names.reverse()
+                names = names[offset:] + names[:offset]
                 for mode in names:
                     row = measure(modes[mode], fixture, root / f"{dpr}-{rep}-{mode}", mode, dpr, args.workload,
                                   diagnostics=not args.diagnostics_off)
@@ -289,7 +388,9 @@ def main():
     for dpr in args.dpr:
         for mode in modes:
             series = [row for row in rows if row["dpr"] == dpr and row["mode"] == mode]
-            print(f"DPR={dpr} {mode}: fresh process {statistics.median(row['fresh_process_ms'] for row in series):.2f} ms")
+            cpu = [row["child_cpu_ms"] for row in series if row["child_cpu_ms"] is not None]
+            cpu_label = f", child CPU {statistics.median(cpu):.2f} ms" if cpu else ""
+            print(f"DPR={dpr} {mode}: fresh process {statistics.median(row['fresh_process_ms'] for row in series):.2f} ms{cpu_label}")
             if args.workload.endswith("dashboard"):
                 handlers = [row["workloads"]["durations"] for row in series]
                 print(f"  scripted handler: first {statistics.median(item[0] for item in handlers):.3f} ms, "
