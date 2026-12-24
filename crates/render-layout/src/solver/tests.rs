@@ -1538,6 +1538,123 @@ fn wrapped_flex_rows_distribute_growth_per_line() {
 }
 
 #[test]
+fn flex_wrap_uses_max_hypothetical_size_before_distributing_each_line() {
+    let markup = "<!doctype html><div id='cards'><div id='a'></div><div id='b'></div><div id='c'></div><div id='d'></div></div>";
+    let common = "html,body,div {display:block;margin:0} #cards {display:flex;flex-wrap:wrap;width:600px;align-content:flex-start} #a {flex:1 1 600px;max-width:300px;height:10px} #b,#c,#d {flex:1 1 auto;width:100px;height:10px}";
+    for (extra, expected) in [
+        (
+            "",
+            [
+                PhysicalRect::new(0.0, 0.0, 300.0, 10.0),
+                PhysicalRect::new(300.0, 0.0, 100.0, 10.0),
+                PhysicalRect::new(400.0, 0.0, 100.0, 10.0),
+                PhysicalRect::new(500.0, 0.0, 100.0, 10.0),
+            ],
+        ),
+        (
+            "#a {padding-left:10px}",
+            [
+                PhysicalRect::new(0.0, 0.0, 310.0, 10.0),
+                PhysicalRect::new(310.0, 0.0, 145.0, 10.0),
+                PhysicalRect::new(455.0, 0.0, 145.0, 10.0),
+                PhysicalRect::new(0.0, 10.0, 600.0, 10.0),
+            ],
+        ),
+        (
+            "#a {border-left:10px solid}",
+            [
+                PhysicalRect::new(0.0, 0.0, 310.0, 10.0),
+                PhysicalRect::new(310.0, 0.0, 145.0, 10.0),
+                PhysicalRect::new(455.0, 0.0, 145.0, 10.0),
+                PhysicalRect::new(0.0, 10.0, 600.0, 10.0),
+            ],
+        ),
+        (
+            "#a {margin-left:10px}",
+            [
+                PhysicalRect::new(10.0, 0.0, 300.0, 10.0),
+                PhysicalRect::new(310.0, 0.0, 145.0, 10.0),
+                PhysicalRect::new(455.0, 0.0, 145.0, 10.0),
+                PhysicalRect::new(0.0, 10.0, 600.0, 10.0),
+            ],
+        ),
+        (
+            "#a {box-sizing:border-box;padding-left:10px}",
+            [
+                PhysicalRect::new(0.0, 0.0, 300.0, 10.0),
+                PhysicalRect::new(300.0, 0.0, 100.0, 10.0),
+                PhysicalRect::new(400.0, 0.0, 100.0, 10.0),
+                PhysicalRect::new(500.0, 0.0, 100.0, 10.0),
+            ],
+        ),
+    ] {
+        let (output, _, layout) = pipeline(markup, &format!("{common} {extra}"), 600.0);
+        let actual = ["#a", "#b", "#c", "#d"].map(|selector| {
+            let id = find(&output.dom, selector);
+            let item = layout
+                .fragments
+                .reachable_fragments()
+                .find(|fragment| fragment.source == Some(id))
+                .unwrap();
+            match &item.kind {
+                FragmentKind::Box(geometry) => geometry.border_rect(),
+                FragmentKind::Text(_) => panic!("expected box"),
+            }
+        });
+        assert_eq!(actual, expected, "{extra}");
+    }
+}
+
+#[test]
+fn flex_freezes_max_violations_and_scales_shrink_by_inner_basis() {
+    let markup = "<!doctype html><div id='cards'><div id='a'></div><div id='b'></div></div>";
+    for (css, expected) in [
+        (
+            "#cards{width:300px} #a{flex:1 0 50px;max-width:80px} #b{flex:1 0 50px}",
+            [
+                PhysicalRect::new(0.0, 0.0, 80.0, 10.0),
+                PhysicalRect::new(80.0, 0.0, 220.0, 10.0),
+            ],
+        ),
+        (
+            "#cards{width:150px} #a{flex:0 1 100px;padding-left:20px} #b{flex:0 1 100px}",
+            [
+                PhysicalRect::new(0.0, 0.0, 85.0, 10.0),
+                PhysicalRect::new(85.0, 0.0, 65.0, 10.0),
+            ],
+        ),
+        (
+            "#cards{width:150px} #a{flex:0 1 100px;min-width:90px} #b{flex:0 1 100px}",
+            [
+                PhysicalRect::new(0.0, 0.0, 90.0, 10.0),
+                PhysicalRect::new(90.0, 0.0, 60.0, 10.0),
+            ],
+        ),
+    ] {
+        let (output, _, layout) = pipeline(
+            markup,
+            &format!(
+                "html,body,div{{display:block;margin:0}} #cards{{display:flex;align-items:flex-start}} #a,#b{{height:10px}} {css}"
+            ),
+            300.0,
+        );
+        let actual = ["#a", "#b"].map(|selector| {
+            let id = find(&output.dom, selector);
+            let item = layout
+                .fragments
+                .reachable_fragments()
+                .find(|fragment| fragment.source == Some(id))
+                .unwrap();
+            match &item.kind {
+                FragmentKind::Box(geometry) => geometry.border_rect(),
+                FragmentKind::Text(_) => panic!("expected box"),
+            }
+        });
+        assert_eq!(actual, expected, "{css}");
+    }
+}
+
+#[test]
 fn wrapping_uses_item_minimum_when_flex_basis_is_zero() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='cards'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>",

@@ -22,6 +22,7 @@ use render_css::properties::FlexBasis;
 use render_css::properties::FlexDirection;
 use render_css::properties::FlexWrap;
 use render_css::properties::JustifyContent;
+use render_css::properties::MaxSize;
 use render_css::properties::Size;
 use render_css::properties::TypedPropertyValue;
 use render_dom::NodeId;
@@ -225,29 +226,19 @@ impl Solver<'_> {
                 .and_then(|source| self.styles.get(&source));
             let basis = self.flex_basis(node, style, true, containing.size.width, true, source);
             let extras = self.flex_outer_extras(style, true, containing.size.width, source);
-            let minimum = match style.and_then(|style| style.typed("min-width")) {
-                Some(TypedPropertyValue::Size(Size::Auto)) | None => {
-                    self.intrinsic_flex_size(node, true, containing.size.width, 0)
-                }
-                _ => {
-                    let specified = self
-                        .resolve_size_against(
-                            style,
-                            "min-width",
-                            Some(containing.size.width),
-                            source,
-                        )
-                        .unwrap_or(0.0);
-                    self.flex_basis_content_box(
-                        style,
-                        specified,
-                        true,
-                        containing.size.width,
-                        source,
-                    )
-                }
-            };
-            let outer = (basis.max(minimum) + extras).max(0.0);
+            let (minimum, maximum, _) = self.flex_main_outer_bounds(
+                node,
+                style,
+                true,
+                containing.size.width,
+                true,
+                containing.size.width,
+                source,
+                extras,
+            );
+            // CSS Flexbox §9.3: collect items into lines using their outer
+            // hypothetical main sizes, not the unclamped flex bases.
+            let outer = (basis + extras).max(0.0).clamp(minimum, maximum);
             let next_width = if lines.last().is_some_and(Vec::is_empty) {
                 outer
             } else {
@@ -383,24 +374,17 @@ impl Solver<'_> {
             let basis = self.flex_basis(node, style, false, specified_height, true, source);
             let vertical_extras =
                 self.flex_outer_extras(style, false, containing.size.width, source);
-            let minimum = match style.and_then(|style| style.typed("min-height")) {
-                Some(TypedPropertyValue::Size(Size::Auto)) | None => {
-                    self.intrinsic_flex_size(node, false, specified_height, 0)
-                }
-                _ => {
-                    let specified = self
-                        .resolve_size_against(style, "min-height", Some(specified_height), source)
-                        .unwrap_or(0.0);
-                    self.flex_basis_content_box(
-                        style,
-                        specified,
-                        false,
-                        containing.size.width,
-                        source,
-                    )
-                }
-            };
-            let outer_height = (basis.max(minimum) + vertical_extras).max(0.0);
+            let (minimum, maximum, _) = self.flex_main_outer_bounds(
+                node,
+                style,
+                false,
+                specified_height,
+                true,
+                containing.size.width,
+                source,
+                vertical_extras,
+            );
+            let outer_height = (basis + vertical_extras).max(0.0).clamp(minimum, maximum);
             let next_height = if columns.last().is_some_and(Vec::is_empty) {
                 outer_height
             } else {
@@ -592,8 +576,11 @@ impl Solver<'_> {
                     grow,
                     shrink,
                     base_outer,
+                    base_content: basis,
+                    outer_extras: extras,
                     target_outer: base_outer,
                     min_outer: 0.0,
+                    max_outer: f32::INFINITY,
                     min_is_auto: false,
                     fragment: None,
                     natural_outer_cross: 0.0,
@@ -614,72 +601,19 @@ impl Solver<'_> {
                 .and_then(|node| node.style_source)
                 .and_then(|source| self.styles.get(&source))
                 .cloned();
-            let property = if horizontal {
-                "min-width"
-            } else {
-                "min-height"
-            };
-            let automatic_minimum = style
-                .as_ref()
-                .and_then(|style| style.typed(property))
-                .is_none_or(|value| matches!(value, TypedPropertyValue::Size(Size::Auto)));
+            let (minimum, maximum, automatic_minimum) = self.flex_main_outer_bounds(
+                node,
+                style.as_ref(),
+                horizontal,
+                main_size,
+                main_axis_definite,
+                containing.size.width,
+                source,
+                item.outer_extras,
+            );
+            item.min_outer = minimum;
+            item.max_outer = maximum;
             item.min_is_auto = automatic_minimum;
-            if automatic_minimum {
-                // Flexbox §4.5: the used value of an `auto` main-axis minimum
-                // size on a non-scrollable flex item is its content-based
-                // minimum size, and §4.5's content size suggestion is "the
-                // min-content size in the main axis". Max-content is the wrong
-                // number here and the error is visible: a row of items whose
-                // text can wrap would each hold their whole unwrapped line as a
-                // floor, so nothing ever shrank and a narrow container overflowed
-                // instead of wrapping. `flex_intrinsic_size` also keeps §4.5's
-                // "capped by the specified size suggestion", which is what the
-                // definite-size branch at the bottom of this function already
-                // did for the max-content measurement.
-                let intrinsic = if horizontal {
-                    self.flex_intrinsic_size(node, horizontal, main_size, 0, true)
-                } else {
-                    self.intrinsic_flex_size(node, horizontal, main_size, 0)
-                };
-                item.min_outer = (intrinsic
-                    + self.flex_outer_extras(
-                        style.as_ref(),
-                        horizontal,
-                        containing.size.width,
-                        source,
-                    ))
-                .max(0.0);
-            } else {
-                // Flexbox §9.7: a definite main-axis minimum size is a floor
-                // the shrink step must respect. It was only computed for the
-                // `auto` case, so an item with `min-height: 688px` could still
-                // shrink to whatever freed space the container needed and let
-                // later siblings overlap it.
-                let specified = self
-                    .resolve_size_against(style.as_ref(), property, Some(main_size), source)
-                    .unwrap_or(0.0);
-                // The flex basis, used minimum and extras must all be in
-                // compatible boxes. Under border-box the specified minimum
-                // already includes padding and border, not margins. Convert
-                // it to content size before adding the outer extras once.
-                // Percentage padding on either axis uses the inline basis,
-                // not a column flex container's block-axis main size.
-                let minimum = self.flex_basis_content_box(
-                    style.as_ref(),
-                    specified,
-                    horizontal,
-                    containing.size.width,
-                    source,
-                );
-                item.min_outer = (minimum
-                    + self.flex_outer_extras(
-                        style.as_ref(),
-                        horizontal,
-                        containing.size.width,
-                        source,
-                    ))
-                .max(0.0);
-            }
         }
         let gaps = gap * count_as_f32(items.len().saturating_sub(1));
 
@@ -787,6 +721,7 @@ impl Solver<'_> {
                 };
                 if !horizontal && Self::flex_basis_is_auto(item_style) {
                     item.base_outer = result.outer_height;
+                    item.base_content = (result.outer_height - item.outer_extras).max(0.0);
                     item.target_outer = result.outer_height;
                     // The content-based minimum is the item's content size.
                     // Measuring it before the item has a used width could
@@ -796,8 +731,9 @@ impl Solver<'_> {
                     // automatic floor equal to what its content actually used;
                     // a definite computed minimum is never relaxed this way.
                     if item.min_is_auto {
-                        item.min_outer = result.outer_height.max(0.0);
+                        item.min_outer = result.outer_height.max(0.0).min(item.max_outer);
                     }
+                    item.target_outer = item.target_outer.clamp(item.min_outer, item.max_outer);
                 }
             }
         }
@@ -1025,39 +961,185 @@ impl Solver<'_> {
         }
     }
 
+    /// Used main-size constraints in the same outer-box coordinate system as
+    /// the flex basis. A definite min wins over max when they conflict. The
+    /// automatic min-content suggestion, on the other hand, is capped by the
+    /// definite max main size (Flexbox §4.5). Padding and border are converted
+    /// once from the specified box-sizing, and margin extras stay outside.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "main and inline bases differ for column percentages"
+    )]
+    fn flex_main_outer_bounds(
+        &mut self,
+        node: FormattingNodeId,
+        style: Option<&ComputedStyle>,
+        horizontal: bool,
+        main_size: f32,
+        main_definite: bool,
+        inline_basis: f32,
+        source: Option<NodeId>,
+        extras: f32,
+    ) -> (f32, f32, bool) {
+        let min_property = if horizontal {
+            "min-width"
+        } else {
+            "min-height"
+        };
+        let max_property = if horizontal {
+            "max-width"
+        } else {
+            "max-height"
+        };
+        let basis = main_definite.then_some(main_size);
+        let automatic = style
+            .and_then(|style| style.typed(min_property))
+            .is_none_or(|value| matches!(value, TypedPropertyValue::Size(Size::Auto)));
+        let minimum = if automatic {
+            if horizontal {
+                self.flex_intrinsic_size(node, true, main_size, 0, true)
+            } else {
+                self.intrinsic_flex_size(node, false, main_size, 0)
+            }
+        } else {
+            let specified = self
+                .resolve_size_against(style, min_property, basis, source)
+                .unwrap_or(0.0);
+            self.flex_basis_content_box(style, specified, horizontal, inline_basis, source)
+        };
+        // max-* is a separate MaxSize typed property (`none` is its initial
+        // value), unlike the Size used for min-* and width/height. Reuse the
+        // same percentage-definiteness rule as block max-height resolution.
+        let maximum = match style.and_then(|style| style.typed(max_property)) {
+            Some(TypedPropertyValue::MaxSize(MaxSize::Size(Size::LengthPercentage(value))))
+                if main_definite || !length_depends_on_percentage(value) =>
+            {
+                let specified = self.resolve_length(value, main_size, source, max_property);
+                (self.flex_basis_content_box(style, specified, horizontal, inline_basis, source)
+                    + extras)
+                    .max(0.0)
+            }
+            _ => f32::INFINITY,
+        };
+        let mut minimum = (minimum + extras).max(0.0);
+        if automatic {
+            minimum = minimum.min(maximum);
+        }
+        (minimum, maximum.max(minimum), automatic)
+    }
+
+    /// CSS Flexbox §9.7: select grow/shrink from hypothetical outer sizes,
+    /// then repeatedly distribute and freeze min/max violations. The scaled
+    /// shrink factor uses the *inner* flex base, excluding border/padding and
+    /// margins. Every iteration freezes at least one item, so an adversarial
+    /// row cannot loop indefinitely. Ordinary rows finish in one iteration.
     pub(super) fn distribute_flex_space(items: &mut [FlexItem], available_without_gaps: f32) {
-        // Flexbox §9.7's "hypothetical main size" clamps the flex base size by
-        // the item's used min and max main sizes before any free space is
-        // distributed. Without the clamp, a `min-height` only acted as a floor
-        // when the line had to shrink; a line whose items exactly filled the
-        // container left a definite minimum ignored and the item collapsed to
-        // its measured content height (a 688px sign-in column became 372 and
-        // the footer painted over the social icons).
-        for item in items.iter_mut() {
-            item.target_outer = item.base_outer.max(item.min_outer);
-        }
-        let base = items.iter().map(|item| item.target_outer).sum::<f32>();
-        let free = available_without_gaps - base;
-        if free > 0.0 {
-            let grow = items.iter().map(|item| item.grow).sum::<f32>();
-            if grow > 0.0 {
-                for item in items {
-                    item.target_outer += free * item.grow / grow;
-                }
+        let grow = items
+            .iter()
+            .map(|item| item.base_outer.clamp(item.min_outer, item.max_outer))
+            .sum::<f32>()
+            < available_without_gaps;
+        let mut frozen = vec![false; items.len()];
+        let mut violations = vec![0.0; items.len()];
+        for (item, frozen) in items.iter_mut().zip(&mut frozen) {
+            let hypothetical = item.base_outer.clamp(item.min_outer, item.max_outer);
+            let factor = if grow { item.grow } else { item.shrink };
+            if factor == 0.0
+                || (grow && item.base_outer > hypothetical)
+                || (!grow && item.base_outer < hypothetical)
+            {
+                item.target_outer = hypothetical;
+                *frozen = true;
+            } else {
+                item.target_outer = item.base_outer;
             }
-        } else if free < 0.0 {
-            let scaled = items
+        }
+        let initial_free = Self::flex_remaining_space(items, &frozen, available_without_gaps);
+        for _ in 0..items.len() {
+            if frozen.iter().all(|frozen| *frozen) {
+                break;
+            }
+            let mut remaining = Self::flex_remaining_space(items, &frozen, available_without_gaps);
+            let factors = items
                 .iter()
-                .map(|item| item.shrink * item.base_outer)
+                .zip(&frozen)
+                .filter(|(_, frozen)| !**frozen)
+                .map(|(item, _)| if grow { item.grow } else { item.shrink })
                 .sum::<f32>();
-            if scaled > 0.0 {
-                for item in items {
-                    item.target_outer = (item.base_outer
-                        + free * item.shrink * item.base_outer / scaled)
-                        .max(item.min_outer);
+            if factors < 1.0 {
+                let scaled = initial_free * factors;
+                if scaled.abs() < remaining.abs() {
+                    remaining = scaled;
                 }
             }
+            let weights = if grow {
+                factors
+            } else {
+                items
+                    .iter()
+                    .zip(&frozen)
+                    .filter(|(_, frozen)| !**frozen)
+                    .map(|(item, _)| item.shrink * item.base_content)
+                    .sum::<f32>()
+            };
+            let mut total_violation = 0.0;
+            for ((item, frozen), violation) in items.iter_mut().zip(&frozen).zip(&mut violations) {
+                if *frozen {
+                    *violation = 0.0;
+                    continue;
+                }
+                let weight = if grow {
+                    item.grow
+                } else {
+                    item.shrink * item.base_content
+                };
+                let target = if weights > 0.0 && remaining != 0.0 {
+                    if grow {
+                        item.base_outer + remaining * weight / weights
+                    } else {
+                        item.base_outer - remaining.abs() * weight / weights
+                    }
+                } else {
+                    item.base_outer
+                };
+                item.target_outer = target.clamp(item.min_outer, item.max_outer);
+                *violation = item.target_outer - target;
+                total_violation += *violation;
+            }
+            if total_violation.abs() <= 0.0001 {
+                break;
+            }
+            let mut progressed = false;
+            for (frozen, violation) in frozen.iter_mut().zip(&violations) {
+                if !*frozen
+                    && ((total_violation > 0.0 && *violation > 0.0)
+                        || (total_violation < 0.0 && *violation < 0.0))
+                {
+                    *frozen = true;
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
         }
+    }
+
+    /// The spec substitutes frozen target sizes for their original bases
+    /// when calculating remaining free space.
+    fn flex_remaining_space(items: &[FlexItem], frozen: &[bool], available: f32) -> f32 {
+        available
+            - items
+                .iter()
+                .zip(frozen)
+                .map(|(item, frozen)| {
+                    if *frozen {
+                        item.target_outer
+                    } else {
+                        item.base_outer
+                    }
+                })
+                .sum::<f32>()
     }
 
     pub(super) fn flex_basis(

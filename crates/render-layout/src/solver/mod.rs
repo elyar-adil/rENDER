@@ -702,8 +702,11 @@ struct FlexItem {
     grow: f32,
     shrink: f32,
     base_outer: f32,
+    base_content: f32,
+    outer_extras: f32,
     target_outer: f32,
     min_outer: f32,
+    max_outer: f32,
     /// Whether `min_outer` is the content-based automatic minimum rather than
     /// the item's computed `min-width`/`min-height`.
     min_is_auto: bool,
