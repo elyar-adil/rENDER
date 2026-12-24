@@ -1,3 +1,17 @@
+# 交接文档 (2026-12-24) — SVG `feComponentTransfer`
+
+## 本轮推进
+
+- **SVG Filter Effects 1 §9.6**：`crates/render-core/src/image/svg.rs` 新增 `feComponentTransfer` 与 `feFuncR`/`feFuncG`/`feFuncB`/`feFuncA` 子元素解析。按规范实现 `identity`、`table`（线性插值，C=1 取 `v_n`）、`discrete`（阶梯函数，C=1 取 `v_{n-1}`）、`linear`（`slope·C + intercept`）与 `gamma`（`amplitude·C^exponent + offset`），全部在非预乘通道上计算并 clamp 到 [0,1]；同名 `feFunc` 取最后一个，缺失通道为 identity，非法类型/表值产生诊断并回退 identity。
+- 新增 5 个像素测试：默认 identity、table/discrete 的规范端点与插值、linear/gamma 及 `feFuncA` 通道隔离、重复 `feFunc` 与非法类型诊断、named result 串联 `feOffset`；SVG 测试总数 84 → 89。
+- 同步 `docs/capability_matrix.md` 与 `svg.rs` 模块/函数文档。
+
+## 验证
+
+```text
+cargo test -p render-core --lib image::svg::tests    89 passed, 0 failed
+```
+
 # 交接文档 (2026-12-24) — SVG `feTurbulence` / `feDisplacementMap`
 
 ## 本轮推进

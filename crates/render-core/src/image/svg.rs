@@ -25,7 +25,8 @@
 //!   luminance compositing, `maskUnits` and `maskContentUnits`;
 //! - `filter` references with `feGaussianBlur`, `feColorMatrix`, `feOffset`,
 //!   `feBlend`, `feComposite`, `feFlood`, `feMerge`, `feDropShadow`,
-//!   `feMorphology`, `feTurbulence` and `feDisplacementMap`, composited through
+//!   `feMorphology`, `feTurbulence`, `feDisplacementMap` and
+//!   `feComponentTransfer` (`feFuncR/G/B/A`), composited through
 //!   offscreen buffers, with
 //!   `filterUnits`, `primitiveUnits`, filter-region percentages/primitive
 //!   subregions, CSS blend modes, and Porter-Duff plus arithmetic
@@ -2148,7 +2149,8 @@ struct FilterRegion {
 ///
 /// Supported primitives are `feGaussianBlur`, `feColorMatrix`, `feOffset`,
 /// `feBlend`, `feComposite`, `feFlood`, `feMerge`, `feDropShadow`,
-/// `feMorphology`, `feTurbulence` and `feDisplacementMap`; a chain is processed
+/// `feMorphology`, `feTurbulence`, `feDisplacementMap` and
+/// `feComponentTransfer`; a chain is processed
 /// in document order, with `result`
 /// names and `in`/`in2` references. `filterUnits`, `primitiveUnits` and
 /// percentage lengths are resolved against the object bounding box or the
@@ -2604,6 +2606,22 @@ fn paint_filtered_element(
                     x_channel,
                     y_channel,
                 )
+            }
+            "feComponentTransfer" => {
+                // Filter Effects 1 §9.6: the last transfer function element of
+                // each kind wins, and omitted channels are identity.
+                let mut functions = std::array::from_fn(|_| ComponentTransfer::Identity);
+                for child in &primitive.children {
+                    let channel = match child.name.as_str() {
+                        "feFuncR" => 0,
+                        "feFuncG" => 1,
+                        "feFuncB" => 2,
+                        "feFuncA" => 3,
+                        _ => continue,
+                    };
+                    functions[channel] = parse_component_transfer(child, diagnostics);
+                }
+                component_transfer_pixels(&input, raster.width, raster.height, &functions)
             }
             name => {
                 filter_diagnostic(
@@ -3741,6 +3759,171 @@ fn displacement_map_pixels(
             {
                 output[index] = source[sample_y as usize * width as usize + sample_x as usize];
             }
+        }
+    }
+    output
+}
+
+/// One channel's transfer function from `feFuncR`/`feFuncG`/`feFuncB`/`feFuncA`.
+///
+/// Filter Effects 1 §9.6 defines five function types; `identity` is the
+/// default for any channel whose transfer function element is omitted.
+#[derive(Clone, Debug)]
+enum ComponentTransfer {
+    Identity,
+    Table(Vec<f32>),
+    Discrete(Vec<f32>),
+    Linear {
+        slope: f32,
+        intercept: f32,
+    },
+    Gamma {
+        amplitude: f32,
+        exponent: f32,
+        offset: f32,
+    },
+}
+
+impl ComponentTransfer {
+    fn apply(&self, c: f32) -> f32 {
+        let c = c.clamp(0.0, 1.0);
+        let result = match self {
+            Self::Table(values) if values.len() >= 2 => {
+                let n = values.len() - 1;
+                if c >= 1.0 {
+                    values[n]
+                } else {
+                    let scaled = c * n as f32;
+                    let k = scaled.floor() as usize;
+                    let fraction = scaled - k as f32;
+                    values[k] + fraction * (values[k + 1] - values[k])
+                }
+            }
+            Self::Discrete(values) if !values.is_empty() => {
+                let n = values.len();
+                // For C = 1 the spec uses the last step, v(n-1).
+                let k = (c * n as f32).floor().min((n - 1) as f32) as usize;
+                values[k]
+            }
+            Self::Linear { slope, intercept } => slope.mul_add(c, *intercept),
+            Self::Gamma {
+                amplitude,
+                exponent,
+                offset,
+            } => {
+                // pow(0, negative) diverges; clamp the resulting infinity below.
+                let base = if c == 0.0 && *exponent < 0.0 {
+                    f32::INFINITY
+                } else {
+                    c.powf(*exponent)
+                };
+                amplitude.mul_add(base, *offset)
+            }
+            // Identity, and malformed tables that fell back to identity.
+            _ => c,
+        };
+        result.clamp(0.0, 1.0)
+    }
+}
+
+fn parse_component_transfer(
+    element: &XmlNode,
+    diagnostics: &mut Vec<SvgRenderDiagnostic>,
+) -> ComponentTransfer {
+    let number = |name: &str, default: f32| -> f32 {
+        attribute(element, name)
+            .and_then(|raw| raw.trim().parse::<f32>().ok())
+            .unwrap_or(default)
+    };
+    let mut table_values = || -> Vec<f32> {
+        let mut values = Vec::new();
+        let mut invalid = false;
+        for token in attribute(element, "tableValues")
+            .unwrap_or("")
+            .split(|character: char| character == ',' || character.is_whitespace())
+        {
+            if token.is_empty() {
+                continue;
+            }
+            match token.parse::<f32>() {
+                Ok(value) => values.push(value),
+                Err(_) => invalid = true,
+            }
+        }
+        if invalid {
+            filter_diagnostic(
+                diagnostics,
+                element,
+                "invalid tableValues entry; skipped that value",
+            );
+        }
+        values
+    };
+    match attribute(element, "type").unwrap_or("identity").trim() {
+        "identity" => ComponentTransfer::Identity,
+        "table" => {
+            let values = table_values();
+            if values.len() < 2 {
+                filter_diagnostic(
+                    diagnostics,
+                    element,
+                    "table transfer needs at least two tableValues; used identity",
+                );
+                ComponentTransfer::Identity
+            } else {
+                ComponentTransfer::Table(values)
+            }
+        }
+        "discrete" => {
+            let values = table_values();
+            if values.is_empty() {
+                filter_diagnostic(
+                    diagnostics,
+                    element,
+                    "discrete transfer needs at least one tableValues; used identity",
+                );
+                ComponentTransfer::Identity
+            } else {
+                ComponentTransfer::Discrete(values)
+            }
+        }
+        "linear" => ComponentTransfer::Linear {
+            slope: number("slope", 1.0),
+            intercept: number("intercept", 0.0),
+        },
+        "gamma" => ComponentTransfer::Gamma {
+            amplitude: number("amplitude", 1.0),
+            exponent: number("exponent", 1.0),
+            offset: number("offset", 0.0),
+        },
+        other => {
+            filter_diagnostic(
+                diagnostics,
+                element,
+                format!("unsupported component transfer type `{other}`; used identity"),
+            );
+            ComponentTransfer::Identity
+        }
+    }
+}
+
+/// Remap every non-premultiplied channel independently, per Filter Effects 1 §9.6.
+fn component_transfer_pixels(
+    source: &[Color],
+    width: u32,
+    height: u32,
+    functions: &[ComponentTransfer; 4],
+) -> Vec<Color> {
+    let mut output = Vec::with_capacity(width as usize * height as usize);
+    for row in 0..height as usize {
+        for column in 0..width as usize {
+            let pixel = source[row * width as usize + column];
+            let channels = [pixel.red, pixel.green, pixel.blue, pixel.alpha];
+            let mapped = |channel: usize| -> u8 {
+                let value = functions[channel].apply(f32::from(channels[channel]) / 255.0);
+                (value * 255.0).round() as u8
+            };
+            output.push(Color::rgba(mapped(0), mapped(1), mapped(2), mapped(3)));
         }
     }
     output
@@ -6858,5 +7041,143 @@ mod tests {
             decode_svg_with_diagnostics(svg, ImageLimits::default()).expect("decodes");
         assert_eq!(diagnostics, []);
         assert_eq!(image.pixel(8, 8), Some(Color::rgb(255, 0, 0)));
+    }
+
+    fn filtered_rect_pixel(
+        filter_body: &str,
+        fill: &str,
+        fill_opacity: &str,
+    ) -> (Color, Vec<super::SvgRenderDiagnostic>) {
+        let svg = format!(
+            r#"<svg width="16" height="16"><defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+              {filter_body}
+            </filter></defs>
+            <rect x="4" y="4" width="8" height="8" fill="{fill}" fill-opacity="{fill_opacity}"
+              filter="url(#f)"/></svg>"#
+        );
+        let (image, diagnostics) =
+            decode_svg_with_diagnostics(svg.as_bytes(), ImageLimits::default()).expect("decodes");
+        (image.pixel(8, 8).expect("inside rect"), diagnostics)
+    }
+
+    #[test]
+    fn fe_component_transfer_defaults_to_identity() {
+        let (pixel, diagnostics) = filtered_rect_pixel("<feComponentTransfer/>", "#804020", "1");
+        assert_eq!(diagnostics, []);
+        assert_eq!(pixel, Color::rgb(128, 64, 32));
+    }
+
+    #[test]
+    fn fe_component_transfer_table_and_discrete_use_the_normative_steps() {
+        // table: n=3, C=128/255 -> k=1, fraction≈0.506 -> 0.506*255 ≈ 129
+        let (pixel, diagnostics) = filtered_rect_pixel(
+            r#"<feComponentTransfer><feFuncR type="table" tableValues="0 0 1 1"/></feComponentTransfer>"#,
+            "#808080",
+            "1",
+        );
+        assert_eq!(diagnostics, []);
+        assert_eq!(pixel, Color::rgb(129, 128, 128));
+
+        // C=1 maps to the last table value v(n).
+        let (pixel, _) = filtered_rect_pixel(
+            r#"<feComponentTransfer><feFuncR type="table" tableValues="1 0 1"/></feComponentTransfer>"#,
+            "#ffffff",
+            "1",
+        );
+        assert_eq!(pixel, Color::rgb(255, 255, 255));
+
+        // discrete: tableValues="0 0.5 1" gives steps [0, 0.5), [0.5, 1), [1, 1].
+        let (low, _) = filtered_rect_pixel(
+            r#"<feComponentTransfer><feFuncR type="discrete" tableValues="0 0.5 1"/></feComponentTransfer>"#,
+            "#404040",
+            "1",
+        );
+        assert_eq!(low, Color::rgb(0, 64, 64));
+        let (mid, _) = filtered_rect_pixel(
+            r#"<feComponentTransfer><feFuncR type="discrete" tableValues="0 0.5 1"/></feComponentTransfer>"#,
+            "#808080",
+            "1",
+        );
+        assert_eq!(mid, Color::rgb(128, 128, 128));
+        let (high, _) = filtered_rect_pixel(
+            r#"<feComponentTransfer><feFuncR type="discrete" tableValues="0 0.5 1"/></feComponentTransfer>"#,
+            "#ffffff",
+            "1",
+        );
+        assert_eq!(high, Color::rgb(255, 255, 255));
+    }
+
+    #[test]
+    fn fe_component_transfer_linear_and_gamma_support_channel_isolation() {
+        let (pixel, diagnostics) = filtered_rect_pixel(
+            r#"<feComponentTransfer>
+                 <feFuncR type="linear" slope="0.5" intercept="0"/>
+               </feComponentTransfer>"#,
+            "#804020",
+            "1",
+        );
+        assert_eq!(diagnostics, []);
+        assert_eq!(pixel, Color::rgb(64, 64, 32));
+
+        // (128/255)^2 * 255 ≈ 64.
+        let (pixel, _) = filtered_rect_pixel(
+            r#"<feComponentTransfer>
+                 <feFuncR type="gamma" amplitude="1" exponent="2" offset="0"/>
+               </feComponentTransfer>"#,
+            "#808080",
+            "1",
+        );
+        assert_eq!(pixel, Color::rgb(64, 128, 128));
+
+        // Alpha is remapped on its non-premultiplied value; RGB stays intact.
+        let (pixel, _) = filtered_rect_pixel(
+            r#"<feComponentTransfer>
+                 <feFuncA type="linear" slope="0" intercept="1"/>
+               </feComponentTransfer>"#,
+            "#804020",
+            "0.5",
+        );
+        assert_eq!(pixel, Color::rgba(128, 64, 32, 255));
+    }
+
+    #[test]
+    fn fe_component_transfer_last_function_wins_and_bad_types_diagnose() {
+        let (pixel, diagnostics) = filtered_rect_pixel(
+            r#"<feComponentTransfer>
+                 <feFuncR type="linear" slope="1" intercept="0"/>
+                 <feFuncR type="linear" slope="0" intercept="1"/>
+               </feComponentTransfer>"#,
+            "#804020",
+            "1",
+        );
+        assert_eq!(diagnostics, []);
+        assert_eq!(pixel, Color::rgb(255, 64, 32));
+
+        let (pixel, diagnostics) = filtered_rect_pixel(
+            r#"<feComponentTransfer><feFuncR type="bogus"/></feComponentTransfer>"#,
+            "#804020",
+            "1",
+        );
+        assert_eq!(pixel, Color::rgb(128, 64, 32));
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].element, "feFuncR");
+    }
+
+    #[test]
+    fn fe_component_transfer_chains_with_named_results() {
+        let svg = br##"<svg width="16" height="16"><defs>
+            <filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+              <feComponentTransfer result="bright">
+                <feFuncR type="linear" slope="0" intercept="1"/>
+              </feComponentTransfer>
+              <feOffset in="bright" dx="2" dy="0"/>
+            </filter></defs>
+            <rect x="4" y="4" width="4" height="4" fill="#804020" filter="url(#f)"/></svg>"##;
+        let (image, diagnostics) =
+            decode_svg_with_diagnostics(svg, ImageLimits::default()).expect("decodes");
+        assert_eq!(diagnostics, []);
+        assert_eq!(image.pixel(5, 5), Some(Color::TRANSPARENT));
+        assert_eq!(image.pixel(7, 5), Some(Color::rgb(255, 64, 32)));
     }
 }
