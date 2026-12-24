@@ -2462,7 +2462,8 @@ mod tests {
         let frame = publications[0]
             .frame
             .as_ref()
-            .expect("a frame is presented");
+            .expect("a frame is presented")
+            .rgba();
         assert_eq!((frame.width, frame.height), (64, 48));
         assert_eq!(frame.bytes[0], 2, "the 0.5 s frame is on screen");
 
@@ -2542,9 +2543,9 @@ mod tests {
         let node = harness.video_node();
         let first = harness.advance_ms(0);
         assert_eq!(first[0].node, node);
-        let first = first[0].frame.as_ref().unwrap().bytes.clone();
+        let first = first[0].frame.as_ref().unwrap().rgba().bytes;
         let later = harness.advance_ms(1200);
-        assert_ne!(later[0].frame.as_ref().unwrap().bytes, first);
+        assert_ne!(later[0].frame.as_ref().unwrap().rgba().bytes, first);
         harness.execute("v.pause(); v.currentTime=0.5;");
         harness.advance_ms(1210);
         assert_eq!(harness.scalar("v.currentTime+':'+v.paused"), "0.5:true");

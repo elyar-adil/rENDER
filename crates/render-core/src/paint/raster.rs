@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::css::properties::BorderStyle;
 use crate::image::{DecodedImage, ImageResources};
@@ -62,6 +62,211 @@ const MAX_SCALED_IMAGE_SURFACE_PIXELS: usize = 2 * 1024 * 1024;
 
 static SCALED_IMAGE_CACHE: OnceLock<Mutex<ScaledImageCache>> = OnceLock::new();
 
+/// Video frames change on every display tick. Unlike still-image caching,
+/// retain only a few destination-sized results and weak source identities.
+/// The weak identity keeps its allocation address from being reused while
+/// the entry exists, without retaining full decoder planes or packed readback.
+struct PlanarScaleEntry {
+    _image: Weak<DecodedImage>,
+    surface: Arc<Surface>,
+    pixels: usize,
+}
+#[derive(Default)]
+struct PlanarScaleCache {
+    entries: HashMap<ScaledImageKey, PlanarScaleEntry>,
+    order: Vec<ScaledImageKey>,
+    pixels: usize,
+}
+const MAX_PLANAR_SCALE_ENTRIES: usize = 4;
+const MAX_PLANAR_SCALE_PIXELS: usize = 2 * 1024 * 1024;
+const MAX_PLANAR_SCALE_AXIS: u32 = 8192;
+static PLANAR_SCALE_CACHE: OnceLock<Mutex<PlanarScaleCache>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+struct AxisSample {
+    low: u32,
+    high: u32,
+    fraction: f32,
+}
+
+/// Precompute only destination-coordinate sampling, using the same f32
+/// operations and edge clamping as the reference bilinear sampler. This
+/// avoids recalculating x/y division and bounds for every destination pixel.
+#[allow(clippy::float_cmp)] // exact zero-fraction branch matches reference sampler
+fn planar_axis(origin: f32, size: f32, destination: u32) -> Option<Vec<AxisSample>> {
+    if destination == 0
+        || destination > MAX_PLANAR_SCALE_AXIS
+        || !origin.is_finite()
+        || !size.is_finite()
+        || origin < 0.0
+        || size <= 0.0
+    {
+        return None;
+    }
+    let max_coord = (origin + size - 1.0).max(origin);
+    (0..destination)
+        .map(|position| {
+            let unit = (u32_to_f32(position) + 0.5) / u32_to_f32(destination);
+            let coord = origin + unit * size - 0.5;
+            if !coord.is_finite() {
+                return None;
+            }
+            let coord = coord.clamp(origin, max_coord);
+            let first = floor_to_u32(coord);
+            let fraction = coord - u32_to_f32(first);
+            let low = u32_to_f32(first).clamp(origin, max_coord) as u32;
+            let high = if fraction == 0.0 {
+                low
+            } else {
+                u32_to_f32(first.saturating_add(1)).clamp(origin, max_coord) as u32
+            };
+            Some(AxisSample {
+                low,
+                high,
+                fraction,
+            })
+        })
+        .collect()
+}
+
+#[inline]
+fn rgba_color(p: [u8; 4]) -> Color {
+    Color::rgba(p[0], p[1], p[2], p[3])
+}
+
+#[allow(clippy::float_cmp)] // identical to reference integer-coordinate fast path
+#[inline]
+fn sample_planar_axes(
+    frame: &render_js::video::decoder::PlanarVideoFrame,
+    x: AxisSample,
+    y: AxisSample,
+) -> Option<Color> {
+    if x.fraction == 0.0 && y.fraction == 0.0 {
+        return frame.rgba_at(x.low, y.low).map(rgba_color);
+    }
+    let [top_left, top_right, bottom_left, bottom_right] = frame
+        .rgba_quad(x.low, x.high, y.low, y.high)?
+        .map(|p| premultiplied(rgba_color(p)));
+    Some(unpremultiplied(PremultipliedColor::mix(
+        top_left,
+        top_right,
+        bottom_left,
+        bottom_right,
+        x.fraction,
+        y.fraction,
+    )))
+}
+
+fn scaled_planar_surface(
+    image: &Arc<DecodedImage>,
+    source: PhysicalRect,
+    width: u32,
+    height: u32,
+) -> Option<Arc<Surface>> {
+    let frame = image.planar_video()?;
+    let pixels = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
+    if pixels == 0
+        || pixels > MAX_PLANAR_SCALE_PIXELS
+        || source.origin.x < 0.0
+        || source.origin.y < 0.0
+        || source.right() > u32_to_f32(image.width())
+        || source.bottom() > u32_to_f32(image.height())
+    {
+        return None;
+    }
+    let key = ScaledImageKey {
+        image: Arc::as_ptr(image) as usize,
+        source: (
+            source.origin.x.to_bits(),
+            source.origin.y.to_bits(),
+            source.size.width.to_bits(),
+            source.size.height.to_bits(),
+        ),
+        width,
+        height,
+    };
+    let cache = PLANAR_SCALE_CACHE.get_or_init(|| Mutex::new(PlanarScaleCache::default()));
+    if let Some(entry) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entries
+        .get(&key)
+    {
+        return Some(Arc::clone(&entry.surface));
+    }
+    let started = std::env::var_os("RENDER_VIDEO_PROFILE")
+        .is_some()
+        .then(std::time::Instant::now);
+    let xs = planar_axis(source.origin.x, source.size.width, width)?;
+    let ys = planar_axis(source.origin.y, source.size.height, height)?;
+    let mut surface = Surface::new(width, height, Color::TRANSPARENT);
+    for (row, &y) in surface.pixels.chunks_exact_mut(width as usize).zip(&ys) {
+        for (pixel, &x) in row.iter_mut().zip(&xs) {
+            if let Some(color) = sample_planar_axes(frame, x, y) {
+                *pixel = color;
+            }
+        }
+    }
+    if let Some(started) = started {
+        eprintln!(
+            "render-video-profile scale mode=planar width={width} height={height} sample_us={}",
+            started.elapsed().as_micros()
+        );
+    }
+    let surface = Arc::new(surface);
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Another paint worker may have independently computed the same surface;
+    // keep the first entry so the byte accounting is not charged twice.
+    if let Some(entry) = cache.entries.get(&key) {
+        return Some(Arc::clone(&entry.surface));
+    }
+    while cache.entries.len() >= MAX_PLANAR_SCALE_ENTRIES
+        || cache.pixels.saturating_add(pixels) > MAX_PLANAR_SCALE_PIXELS
+    {
+        if cache.order.is_empty() {
+            break;
+        }
+        let old = cache.order.remove(0);
+        if let Some(entry) = cache.entries.remove(&old) {
+            cache.pixels = cache.pixels.saturating_sub(entry.pixels);
+        }
+    }
+    cache.order.push(key);
+    cache.pixels = cache.pixels.saturating_add(pixels);
+    cache.entries.insert(
+        key,
+        PlanarScaleEntry {
+            _image: Arc::downgrade(image),
+            surface: Arc::clone(&surface),
+            pixels,
+        },
+    );
+    Some(surface)
+}
+
+fn log_video_scale(
+    started: Option<std::time::Instant>,
+    image: &DecodedImage,
+    width: u32,
+    height: u32,
+) {
+    if let Some(started) = started {
+        let mode = if image.planar_video().is_some() {
+            "planar-fallback"
+        } else {
+            "packed"
+        };
+        eprintln!(
+            "render-video-profile scale mode={mode} width={width} height={height} sample_us={}",
+            started.elapsed().as_micros()
+        );
+    }
+}
+
 fn scaled_image_surface(
     image: &Arc<DecodedImage>,
     source: PhysicalRect,
@@ -84,6 +289,11 @@ fn scaled_image_surface(
         .checked_mul(usize::try_from(height).ok()?)?;
     if pixels == 0 || pixels > MAX_SCALED_IMAGE_SURFACE_PIXELS {
         return None;
+    }
+    if image.planar_video().is_some()
+        && let Some(surface) = scaled_planar_surface(image, source, width, height)
+    {
+        return Some(surface);
     }
     let image_pixels = usize::try_from(image.width())
         .ok()?
@@ -114,6 +324,8 @@ fn scaled_image_surface(
     {
         return Some(Arc::clone(&entry.surface));
     }
+    let started = (image.is_video_frame() && std::env::var_os("RENDER_VIDEO_PROFILE").is_some())
+        .then(std::time::Instant::now);
     let mut surface = Surface::new(width, height, Color::TRANSPARENT);
     for y in 0..height {
         for x in 0..width {
@@ -128,6 +340,7 @@ fn scaled_image_surface(
             }
         }
     }
+    log_video_scale(started, image, width, height);
     let surface = Arc::new(surface);
     let mut cache = cache
         .lock()
@@ -4047,6 +4260,30 @@ fn sample_image_bilinear(
     if fraction_x == 0.0 && fraction_y == 0.0 {
         return image.pixel(left, top);
     }
+    if let Some(frame) = image.planar_video() {
+        let col = |column: u32| u32_to_f32(column).clamp(clip.origin.x, max_x) as u32;
+        let row = |line: u32| u32_to_f32(line).clamp(clip.origin.y, max_y) as u32;
+        let x0 = col(left);
+        let y0 = row(top);
+        let x1 = if fraction_x == 0.0 {
+            x0
+        } else {
+            col(left.saturating_add(1))
+        };
+        let y1 = if fraction_y == 0.0 {
+            y0
+        } else {
+            row(top.saturating_add(1))
+        };
+        if let Some([a, b, c, d]) = frame
+            .rgba_quad(x0, x1, y0, y1)
+            .map(|quad| quad.map(|p| premultiplied(rgba_color(p))))
+        {
+            return Some(unpremultiplied(PremultipliedColor::mix(
+                a, b, c, d, fraction_x, fraction_y,
+            )));
+        }
+    }
     // Outside the selected source rectangle, clamp to its edge. That is the
     // texture behavior images use; returning transparent would fade the last
     // destination pixel of an upscaled image.
@@ -7373,6 +7610,82 @@ mod tests {
             sample_image_bilinear(&image, 0.75, 0.75, crop),
             Some(Color::BLACK)
         );
+    }
+
+    #[test]
+    fn planar_destination_sampling_matches_packed_reference_for_fractional_crops_and_scales() {
+        use std::sync::Arc;
+        let (width, height) = (128u32, 72u32);
+        let count = (width * height) as usize;
+        for full_range in [false, true] {
+            for matrix in [1, 2, 5, 6] {
+                let frame = Arc::new(
+                    render_js::video::decoder::PlanarVideoFrame::from_planes(
+                        width,
+                        height,
+                        (0..count)
+                            .map(|i| (i * 37 + i / 103) % 256)
+                            .map(|i| i as u8)
+                            .collect(),
+                        (0..count / 4).map(|i| ((i * 13 + 1) % 256) as u8).collect(),
+                        (0..count / 4)
+                            .map(|i| ((i * 71 + 255) % 256) as u8)
+                            .collect(),
+                        full_range,
+                        matrix,
+                    )
+                    .unwrap(),
+                );
+                let planar = Arc::new(crate::image::DecodedImage::from_planar_video(Arc::clone(
+                    &frame,
+                )));
+                let packed =
+                    crate::image::DecodedImage::from_rgba8(width, height, &frame.to_rgba())
+                        .unwrap();
+                for (source, dw, dh) in [
+                    (PhysicalRect::new(0.0, 0.0, 128.0, 72.0), 128u32, 72u32),
+                    (PhysicalRect::new(0.0, 0.0, 128.0, 72.0), 43, 24),
+                    (PhysicalRect::new(2.25, 3.5, 89.75, 58.25), 57, 31),
+                    (PhysicalRect::new(10.125, 15.75, 17.25, 12.5), 65, 48),
+                    (PhysicalRect::new(1.25, 2.5, 0.5, 0.75), 7, 9),
+                ] {
+                    let surface = super::scaled_planar_surface(&planar, source, dw, dh)
+                        .expect("bounded destination surface");
+                    for y in 0..dh {
+                        for x in 0..dw {
+                            let sx = source.origin.x
+                                + ((x as f32 + 0.5) / dw as f32) * source.size.width
+                                - 0.5;
+                            let sy = source.origin.y
+                                + ((y as f32 + 0.5) / dh as f32) * source.size.height
+                                - 0.5;
+                            let expected = sample_image_bilinear(&packed, sx, sy, source).unwrap();
+                            assert_eq!(
+                                surface.pixels()[(y * dw + x) as usize],
+                                expected,
+                                "scaled {source:?} {dw}x{dh} at {x},{y}, matrix {matrix}/{full_range}"
+                            );
+                            assert_eq!(
+                                sample_image_bilinear(&planar, sx, sy, source),
+                                Some(expected),
+                                "direct planar fractional sample"
+                            );
+                        }
+                    }
+                }
+                // Retaining a destination surface must not pin a decoder frame.
+                let weak = Arc::downgrade(&planar);
+                drop(planar);
+                assert!(weak.upgrade().is_none());
+            }
+        }
+        let cache = super::PLANAR_SCALE_CACHE
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(cache.entries.len() <= super::MAX_PLANAR_SCALE_ENTRIES);
+        assert!(cache.pixels <= super::MAX_PLANAR_SCALE_PIXELS);
     }
 
     #[test]

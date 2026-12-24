@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use image_codec::{ImageFormat as CodecImageFormat, ImageReader};
 use url::Url;
@@ -587,12 +587,29 @@ pub fn sniff_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct DecodedImage {
     width: u32,
     height: u32,
-    pixels: Vec<Color>,
+    pixels: OnceLock<Vec<Color>>,
+    planar: Option<Arc<render_js::video::decoder::PlanarVideoFrame>>,
+    video_frame: bool,
 }
+
+impl PartialEq for DecodedImage {
+    fn eq(&self, other: &Self) -> bool {
+        self.intrinsic_size() == other.intrinsic_size()
+            && match (&self.planar, &other.planar) {
+                (Some(a), Some(b)) if a == b => true,
+                _ => match (self.pixels.get(), other.pixels.get()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => (0..self.height)
+                        .all(|y| (0..self.width).all(|x| self.pixel(x, y) == other.pixel(x, y))),
+                },
+            }
+    }
+}
+impl Eq for DecodedImage {}
 
 impl DecodedImage {
     /// Construct an already-decoded straight-alpha RGBA image.
@@ -615,7 +632,9 @@ impl DecodedImage {
         Ok(Self {
             width,
             height,
-            pixels,
+            pixels: OnceLock::from(pixels),
+            planar: None,
+            video_frame: false,
         })
     }
 
@@ -636,7 +655,7 @@ impl DecodedImage {
                 expected,
             });
         }
-        let pixels = bytes
+        let pixels: Vec<Color> = bytes
             .as_chunks::<4>()
             .0
             .iter()
@@ -645,8 +664,50 @@ impl DecodedImage {
         Ok(Self {
             width,
             height,
-            pixels,
+            pixels: OnceLock::from(pixels),
+            planar: None,
+            video_frame: false,
         })
+    }
+
+    /// Keep validated decoder planes shared with the retained video frame.
+    /// The raster sampler converts only requested source pixels; explicit
+    /// whole-image readback can materialize the standard pixel slice lazily.
+    #[must_use]
+    pub fn from_planar_video(frame: Arc<render_js::video::decoder::PlanarVideoFrame>) -> Self {
+        let (width, height) = frame.dimensions();
+        Self {
+            width,
+            height,
+            pixels: OnceLock::new(),
+            planar: Some(frame),
+            video_frame: true,
+        }
+    }
+
+    /// Packed video control path shares ordinary RGBA semantics but identifies
+    /// the resource for bounded video paint profiling.
+    pub(crate) fn from_video_rgba8(
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+    ) -> Result<Self, ImageDecodeError> {
+        let mut image = Self::from_rgba8(width, height, bytes)?;
+        image.video_frame = true;
+        Ok(image)
+    }
+
+    pub(crate) const fn is_video_frame(&self) -> bool {
+        self.video_frame
+    }
+
+    /// Planar source only while a caller has not explicitly materialized it.
+    pub(crate) fn planar_video(&self) -> Option<&render_js::video::decoder::PlanarVideoFrame> {
+        if self.pixels.get().is_none() {
+            self.planar.as_deref()
+        } else {
+            None
+        }
     }
 
     #[must_use]
@@ -666,7 +727,18 @@ impl DecodedImage {
 
     #[must_use]
     pub fn pixels(&self) -> &[Color] {
-        &self.pixels
+        self.pixels.get_or_init(|| {
+            self.planar.as_ref().map_or_else(Vec::new, |frame| {
+                (0..self.height)
+                    .flat_map(|y| {
+                        (0..self.width).map(move |x| {
+                            let p = frame.rgba_at(x, y).unwrap_or([0, 0, 0, 0]);
+                            Color::rgba(p[0], p[1], p[2], p[3])
+                        })
+                    })
+                    .collect()
+            })
+        })
     }
 
     #[must_use]
@@ -674,16 +746,28 @@ impl DecodedImage {
         if x >= self.width || y >= self.height {
             return None;
         }
+        if let Some(frame) = self.planar_video() {
+            return frame
+                .rgba_at(x, y)
+                .map(|p| Color::rgba(p[0], p[1], p[2], p[3]));
+        }
         let index = usize::try_from(y)
             .ok()?
             .checked_mul(usize::try_from(self.width).ok()?)?
             .checked_add(usize::try_from(x).ok()?)?;
-        self.pixels.get(index).copied()
+        self.pixels.get()?.get(index).copied()
     }
 
     #[must_use]
     pub fn decoded_bytes(&self) -> usize {
-        self.pixels.len().saturating_mul(4)
+        // Reserve potential readback storage as well as the shared source
+        // planes, so later pixels() cannot silently exceed the image budget.
+        let packed = pixel_len(self.width, self.height)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(4);
+        self.planar
+            .as_ref()
+            .map_or(packed, |frame| packed.saturating_add(frame.decoded_bytes()))
     }
 }
 
@@ -1986,6 +2070,39 @@ mod tests {
             Some(poster_id),
             "the poster returns after the frame is gone"
         );
+    }
+
+    #[test]
+    fn planar_video_image_matches_packed_pixels_without_materializing_on_sampling() {
+        let frame = std::sync::Arc::new(
+            render_js::video::decoder::PlanarVideoFrame::from_planes(
+                4,
+                2,
+                vec![16, 55, 90, 235, 128, 20, 180, 210],
+                vec![75, 200],
+                vec![180, 10],
+                false,
+                1,
+            )
+            .unwrap(),
+        );
+        let image = DecodedImage::from_planar_video(std::sync::Arc::clone(&frame));
+        let packed = DecodedImage::from_rgba8(4, 2, &frame.to_rgba()).unwrap();
+        assert!(image.pixels.get().is_none());
+        assert_eq!(image, packed);
+        for y in 0..2 {
+            for x in 0..4 {
+                assert_eq!(image.pixel(x, y), packed.pixel(x, y));
+            }
+        }
+        assert_eq!(image.pixel(4, 0), None);
+        assert!(
+            image.pixels.get().is_none(),
+            "ordinary sampling must not allocate full packed pixels"
+        );
+        assert_eq!(image.decoded_bytes(), 4 * 2 * 4 + frame.decoded_bytes());
+        assert_eq!(image.pixels(), packed.pixels());
+        assert!(image.pixels.get().is_some());
     }
 
     fn poster_and_frame_bytes(poster_pixels: usize, frame_pixels: usize) -> usize {

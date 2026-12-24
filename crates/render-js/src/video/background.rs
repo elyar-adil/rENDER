@@ -216,7 +216,7 @@ fn work(
     results: &SyncSender<Reply>,
     control: &Control,
 ) {
-    let mut decoder = SoftwareDecoder::new();
+    let mut decoder = SoftwareDecoder::native_planar();
     let mut generation = None;
     let mut error: Option<VideoError> = None;
     let parameter_sets: Vec<&[u8]> = config
@@ -273,15 +273,9 @@ fn work(
 
 fn check_result_bound(pictures: Vec<DecodedPicture>) -> Result<Vec<DecodedPicture>, VideoError> {
     if pictures.len() > 1
-        || pictures.iter().any(|picture| {
-            let bytes = match &picture.data {
-                super::FrameData::Rgba { bytes, .. } => bytes.len(),
-                super::FrameData::Nv12 {
-                    luma, chroma_uv, ..
-                } => luma.len().saturating_add(chroma_uv.len()),
-            };
-            bytes > MAX_RESULT_BYTES
-        })
+        || pictures
+            .iter()
+            .any(|picture| picture.data.decoded_bytes() > MAX_RESULT_BYTES)
     {
         return Err(VideoError::Decode(
             "native AVC result exceeds one-picture/byte bound".into(),
@@ -516,13 +510,26 @@ mod tests {
         pipeline
     }
 
+    fn packed_readback(mut frame: VideoFrame) -> VideoFrame {
+        let super::super::FrameData::Planar420(planes) = frame.data else {
+            panic!("native worker must retain planar source, not packed pixels")
+        };
+        let (width, height) = planes.dimensions();
+        frame.data = super::super::FrameData::Rgba {
+            width,
+            height,
+            bytes: std::sync::Arc::new(planes.to_rgba()),
+        };
+        frame
+    }
+
     fn collect_background(pipeline: &mut VideoPipeline) -> Vec<VideoFrame> {
         let mut frames = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             assert!(Instant::now() < deadline, "bounded worker must finish");
             match pipeline.poll_presentation_frame().unwrap() {
-                FramePoll::Frame(frame) => frames.push(frame),
+                FramePoll::Frame(frame) => frames.push(packed_readback(frame)),
                 FramePoll::Exhausted => break,
                 FramePoll::Pending => thread::sleep(Duration::from_millis(1)),
                 FramePoll::Starved => panic!("finished fixture must not starve"),
@@ -630,6 +637,14 @@ mod tests {
         }
         assert_eq!(seek_signals, [super::super::PlaybackSignal::TimeUpdate]);
         let first = pipeline.current_frame_rgba().expect("real frame at zero");
+        pipeline.bind_to_node(render_dom::NodeId::from_u64(7));
+        let (changed, published) = pipeline.take_frame_publication();
+        assert!(changed);
+        let Some(super::super::present::PaintVideoFrame::Planar(planes)) = published else {
+            panic!("publication must keep native planes")
+        };
+        assert_eq!(planes.to_rgba(), *first.bytes);
+        assert!(planes.decoded_bytes() < first.bytes.len());
         pipeline.start_playback();
         assert!(
             !pipeline
@@ -669,7 +684,7 @@ mod tests {
         loop {
             assert!(Instant::now() < deadline);
             match pipeline.poll_presentation_frame().unwrap() {
-                FramePoll::Frame(frame) => frames.push(frame),
+                FramePoll::Frame(frame) => frames.push(packed_readback(frame)),
                 FramePoll::Pending => thread::sleep(Duration::from_millis(1)),
                 FramePoll::Starved => break,
                 FramePoll::Exhausted => panic!("open fragment cannot be EOS"),

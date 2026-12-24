@@ -1904,19 +1904,20 @@ impl Page {
                 continue;
             }
             let applied = match &publication.frame {
-                Some(frame) => DecodedImage::from_rgba8(frame.width, frame.height, &frame.bytes)
-                    .ok()
-                    .and_then(|image| {
-                        self.video_frames
-                            .set_video_frame(
-                                publication.node,
-                                &publication.media_url,
-                                image,
-                                limits,
-                            )
-                            .ok()
-                    })
-                    .map(|_| ()),
+                Some(frame) => match frame {
+                    render_js::video::present::PaintVideoFrame::Rgba(frame) => {
+                        DecodedImage::from_video_rgba8(frame.width, frame.height, &frame.bytes).ok()
+                    }
+                    render_js::video::present::PaintVideoFrame::Planar(frame) => Some(
+                        DecodedImage::from_planar_video(std::sync::Arc::clone(frame)),
+                    ),
+                }
+                .and_then(|image| {
+                    self.video_frames
+                        .set_video_frame(publication.node, &publication.media_url, image, limits)
+                        .ok()
+                })
+                .map(|_| ()),
                 None => self
                     .video_frames
                     .remove_video_frame(publication.node)

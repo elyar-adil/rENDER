@@ -115,6 +115,224 @@ struct ColorSpec {
     matrix: u8,
 }
 
+/// Immutable, validated 8-bit 4:2:0 picture owned by the native paint path.
+/// The original decoder planes move here without a full-resolution RGBA copy.
+#[derive(Debug)]
+pub struct PlanarVideoFrame {
+    frame: Frame,
+    color: ColorSpec,
+    coefficients: (i32, i32, i32, i32, i32, i32),
+}
+
+impl PartialEq for PlanarVideoFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.color == other.color
+            && self.dimensions() == other.dimensions()
+            && self.frame.y == other.frame.y
+            && self.frame.u == other.frame.u
+            && self.frame.v == other.frame.v
+    }
+}
+impl Eq for PlanarVideoFrame {}
+
+impl PlanarVideoFrame {
+    /// Build an owned decoded picture from packed planar 8-bit YUV420.
+    /// # Errors
+    /// Rejects unsupported matrices, invalid dimensions or mismatched planes.
+    pub fn from_planes(
+        width: u32,
+        height: u32,
+        y: Vec<u8>,
+        u: Vec<u8>,
+        v: Vec<u8>,
+        full_range: bool,
+        matrix: u8,
+    ) -> Result<Self, VideoError> {
+        let frame = Frame {
+            width,
+            height,
+            y,
+            u,
+            v,
+            pic_order_cnt: 0,
+        };
+        Self::validate(&frame)?;
+        if !matches!(matrix, 1 | 2 | 5 | 6) {
+            return Err(VideoError::UnsupportedCodec(
+                "unsupported planar YUV matrix".into(),
+            ));
+        }
+        Ok(Self::from_validated(
+            frame,
+            ColorSpec { full_range, matrix },
+        ))
+    }
+
+    fn from_validated(frame: Frame, color: ColorSpec) -> Self {
+        Self {
+            frame,
+            color,
+            coefficients: color.coefficients(),
+        }
+    }
+
+    fn validate(frame: &Frame) -> Result<usize, VideoError> {
+        let width = frame.width as usize;
+        let height = frame.height as usize;
+        let count = width
+            .checked_mul(height)
+            .filter(|pixels| *pixels <= MAX_CODED_PIXELS as usize)
+            .ok_or_else(|| VideoError::Decode("AVC frame exceeds pixel budget".to_owned()))?;
+        if width == 0
+            || height == 0
+            || width > 2048
+            || height > 2048
+            || !width.is_multiple_of(2)
+            || !height.is_multiple_of(2)
+            || frame.y.len() != count
+            || frame.u.len() != count / 4
+            || frame.v.len() != count / 4
+        {
+            return Err(VideoError::Decode(
+                "AVC decoder returned invalid YUV planes".to_owned(),
+            ));
+        }
+        Ok(count)
+    }
+
+    #[must_use]
+    pub const fn dimensions(&self) -> (u32, u32) {
+        (self.frame.width, self.frame.height)
+    }
+
+    /// Charge the actual allocated plane capacities, not just the visible crop.
+    #[must_use]
+    pub fn decoded_bytes(&self) -> usize {
+        self.frame
+            .y
+            .capacity()
+            .saturating_add(self.frame.u.capacity())
+            .saturating_add(self.frame.v.capacity())
+    }
+
+    /// Convert only the requested integer source pixel, using exactly the same
+    /// signed integer rounding as the packed software path. The paint sampler
+    /// still interpolates the resulting RGB pixels in its original order.
+    #[must_use]
+    #[inline]
+    pub fn rgba_at(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        let (width, height) = self.dimensions();
+        if x >= width || y >= height {
+            return None;
+        }
+        let (x, y, width) = (x as usize, y as usize, width as usize);
+        let chroma = (y / 2) * (width / 2) + x / 2;
+        Some(self.rgba_with_chroma(y * width + x, self.chroma_add(chroma)))
+    }
+
+    #[inline]
+    fn chroma_add(&self, index: usize) -> [i32; 3] {
+        let u = i32::from(self.frame.u[index]) - 128;
+        let v = i32::from(self.frame.v[index]) - 128;
+        let (_, _, red, green_u, green_v, blue) = self.coefficients;
+        [red * v, green_u * u + green_v * v, blue * u]
+    }
+
+    #[inline]
+    fn rgba_with_chroma(&self, index: usize, chroma: [i32; 3]) -> [u8; 4] {
+        let (y_offset, y_scale, _, _, _, _) = self.coefficients;
+        let luma = (i32::from(self.frame.y[index]) - y_offset) * y_scale;
+        let byte = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
+        [
+            byte(luma + chroma[0]),
+            byte(luma + chroma[1]),
+            byte(luma + chroma[2]),
+            255,
+        ]
+    }
+
+    /// Sample four integer neighbors in row-major order. Chroma contributions
+    /// are shared wherever the two columns or rows belong to the same 2×2
+    /// cell; repeated coordinates need not recompute luma. Each input pixel
+    /// still rounds and clamps independently before any RGB interpolation.
+    #[must_use]
+    #[inline]
+    pub fn rgba_quad(&self, x0: u32, x1: u32, y0: u32, y1: u32) -> Option<[[u8; 4]; 4]> {
+        let (width, height) = self.dimensions();
+        if x0 >= width || x1 >= width || y0 >= height || y1 >= height {
+            return None;
+        }
+        let (x0, x1, y0, y1, width) = (
+            x0 as usize,
+            x1 as usize,
+            y0 as usize,
+            y1 as usize,
+            width as usize,
+        );
+        let (cx0, cx1) = (x0 / 2, x1 / 2);
+        let (cy0, cy1) = ((y0 / 2) * (width / 2), (y1 / 2) * (width / 2));
+        let c00 = self.chroma_add(cy0 + cx0);
+        let c10 = if cx0 == cx1 {
+            c00
+        } else {
+            self.chroma_add(cy0 + cx1)
+        };
+        let c01 = if cy0 == cy1 {
+            c00
+        } else {
+            self.chroma_add(cy1 + cx0)
+        };
+        let c11 = if cy0 == cy1 {
+            c10
+        } else if cx0 == cx1 {
+            c01
+        } else {
+            self.chroma_add(cy1 + cx1)
+        };
+        let p00 = self.rgba_with_chroma(y0 * width + x0, c00);
+        let p10 = if x0 == x1 {
+            p00
+        } else {
+            self.rgba_with_chroma(y0 * width + x1, c10)
+        };
+        let p01 = if y0 == y1 {
+            p00
+        } else {
+            self.rgba_with_chroma(y1 * width + x0, c01)
+        };
+        let p11 = if y0 == y1 {
+            p10
+        } else if x0 == x1 {
+            p01
+        } else {
+            self.rgba_with_chroma(y1 * width + x1, c11)
+        };
+        Some([p00, p10, p01, p11])
+    }
+
+    /// Explicit compatibility/readback path; ordinary paint uses `rgba_at`.
+    #[must_use]
+    pub fn to_rgba(&self) -> Vec<u8> {
+        SoftwareDecoder::rgba_from_planes(
+            &self.frame,
+            self.frame.width as usize,
+            self.frame.y.len(),
+            self.color,
+        )
+    }
+}
+
+impl ColorSpec {
+    const fn coefficients(self) -> (i32, i32, i32, i32, i32, i32) {
+        match (self.full_range, self.matrix) {
+            (false, 1) => (16, 298, 459, -55, -136, 541),
+            (true, 1) => (0, 256, 403, -48, -120, 475),
+            (false, _) => (16, 298, 409, -100, -208, 516),
+            (true, _) => (0, 256, 359, -88, -183, 454),
+        }
+    }
+}
+
 #[derive(Default)]
 struct VideoDecodeProfile {
     codec: Duration,
@@ -138,6 +356,7 @@ pub struct SoftwareDecoder {
     parameters: Option<SeqParameterSet>,
     building_sample: Option<VideoSample>,
     profile: Option<VideoDecodeProfile>,
+    planar_output: bool,
 }
 
 impl Default for SoftwareDecoder {
@@ -149,6 +368,7 @@ impl Default for SoftwareDecoder {
             profile: std::env::var_os("RENDER_VIDEO_PROFILE")
                 .is_some()
                 .then(VideoDecodeProfile::default),
+            planar_output: false,
         }
     }
 }
@@ -157,6 +377,14 @@ impl SoftwareDecoder {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(super) fn native_planar() -> Self {
+        Self {
+            // Same-binary diagnostic control for native packed-vs-planar A/B.
+            planar_output: std::env::var_os("RENDER_VIDEO_PACKED_SOURCE").is_none(),
+            ..Self::default()
+        }
     }
 
     fn check_sps(info: SeqParameterSet) -> Result<(), VideoError> {
@@ -296,7 +524,7 @@ impl SoftwareDecoder {
                     VideoError::Decode("AVC picture has no validated SPS".to_owned())
                 })?;
                 let started = self.profile.as_ref().map(|_| Instant::now());
-                let picture = Self::picture(&frame, timing, Self::color(info))?;
+                let picture = Self::picture(frame, timing, Self::color(info), self.planar_output)?;
                 if let (Some(profile), Some(started)) = (&mut self.profile, started) {
                     profile.conversion += started.elapsed();
                     profile.pictures += 1;
@@ -325,37 +553,26 @@ impl SoftwareDecoder {
     }
 
     fn picture(
-        frame: &Frame,
+        frame: Frame,
         sample: VideoSample,
         color: ColorSpec,
+        planar_output: bool,
     ) -> Result<DecodedPicture, VideoError> {
         let width = frame.width as usize;
-        let height = frame.height as usize;
-        let count = width
-            .checked_mul(height)
-            .filter(|pixels| *pixels <= MAX_CODED_PIXELS as usize)
-            .ok_or_else(|| VideoError::Decode("AVC frame exceeds pixel budget".to_owned()))?;
-        if width == 0
-            || height == 0
-            || !width.is_multiple_of(2)
-            || !height.is_multiple_of(2)
-            || frame.y.len() != count
-            || frame.u.len() != count / 4
-            || frame.v.len() != count / 4
-        {
-            return Err(VideoError::Decode(
-                "AVC decoder returned invalid YUV planes".to_owned(),
-            ));
-        }
-        let bytes = Self::rgba_from_planes(frame, width, count, color);
-        Ok(DecodedPicture {
-            data: FrameData::Rgba {
+        let count = PlanarVideoFrame::validate(&frame)?;
+        let data = if planar_output {
+            FrameData::Planar420(std::sync::Arc::new(PlanarVideoFrame::from_validated(
+                frame, color,
+            )))
+        } else {
+            let bytes = Self::rgba_from_planes(&frame, width, count, color);
+            FrameData::Rgba {
                 width: frame.width,
                 height: frame.height,
                 bytes: std::sync::Arc::new(bytes),
-            },
-            sample,
-        })
+            }
+        };
+        Ok(DecodedPicture { data, sample })
     }
 
     /// Convert validated planar 4:2:0 YUV in 2×2 groups, sharing the three
@@ -364,13 +581,7 @@ impl SoftwareDecoder {
     /// only the loop organization and output allocation differ.
     fn rgba_from_planes(frame: &Frame, width: usize, count: usize, color: ColorSpec) -> Vec<u8> {
         let mut bytes = vec![0; count * 4];
-        let (y_offset, y_scale, red, green_u, green_v, blue) =
-            match (color.full_range, color.matrix) {
-                (false, 1) => (16, 298, 459, -55, -136, 541),
-                (true, 1) => (0, 256, 403, -48, -120, 475),
-                (false, _) => (16, 298, 409, -100, -208, 516),
-                (true, _) => (0, 256, 359, -88, -183, 454),
-            };
+        let (y_offset, y_scale, red, green_u, green_v, blue) = color.coefficients();
         let byte = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
         let stride = width * 4;
         let chroma_rows = frame
@@ -420,7 +631,11 @@ impl SoftwareDecoder {
 
 impl VideoDecoder for SoftwareDecoder {
     fn configure(&mut self, config: &AvcDecoderConfig) -> Result<(), VideoError> {
-        *self = Self::new();
+        let planar_output = self.planar_output;
+        *self = Self {
+            planar_output,
+            ..Self::new()
+        };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // The access unit converter prepends the avcC parameter sets. Validate
             // configuration up-front as well, before reporting a loaded track.
@@ -472,7 +687,8 @@ impl VideoDecoder for SoftwareDecoder {
             match (frame, self.building_sample.take()) {
                 (Some(frame), Some(sample)) => {
                     let started = self.profile.as_ref().map(|_| Instant::now());
-                    let picture = Self::picture(&frame, sample, Self::color(info))?;
+                    let picture =
+                        Self::picture(frame, sample, Self::color(info), self.planar_output)?;
                     if let (Some(profile), Some(started)) = (&mut self.profile, started) {
                         profile.conversion += started.elapsed();
                         profile.pictures += 1;
@@ -559,6 +775,55 @@ mod conversion_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn native_planar_sampling_is_byte_exact_for_every_supported_color_matrix() {
+        for full_range in [false, true] {
+            for matrix in [1, 2, 5, 6] {
+                let frame = patterned_frame(128, 72);
+                let color = ColorSpec { full_range, matrix };
+                let packed = scalar_reference(&frame, color);
+                let planar = PlanarVideoFrame::from_planes(
+                    frame.width,
+                    frame.height,
+                    frame.y,
+                    frame.u,
+                    frame.v,
+                    full_range,
+                    matrix,
+                )
+                .unwrap();
+                assert_eq!(planar.to_rgba(), packed);
+                for y in 0..72u32 {
+                    for x in 0..128u32 {
+                        let i = ((y * 128 + x) * 4) as usize;
+                        assert_eq!(planar.rgba_at(x, y).unwrap(), packed[i..i + 4]);
+                    }
+                }
+                for y in 0..71u32 {
+                    for x in 0..127u32 {
+                        for (x1, y1) in [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)] {
+                            let actual = planar.rgba_quad(x, x1, y, y1).unwrap();
+                            let coordinates = [(x, y), (x1, y), (x, y1), (x1, y1)];
+                            for (pixel, (px, py)) in actual.into_iter().zip(coordinates) {
+                                let i = ((py * 128 + px) * 4) as usize;
+                                assert_eq!(pixel, packed[i..i + 4]);
+                            }
+                        }
+                    }
+                }
+                assert_eq!(planar.rgba_quad(0, 128, 0, 0), None);
+                assert_eq!(planar.rgba_at(128, 0), None);
+                assert_eq!(planar.rgba_at(0, 72), None);
+            }
+        }
+        assert!(
+            PlanarVideoFrame::from_planes(2, 2, vec![0; 3], vec![0], vec![0], false, 1).is_err()
+        );
+        assert!(
+            PlanarVideoFrame::from_planes(2, 2, vec![0; 4], vec![0], vec![0], false, 9).is_err()
+        );
     }
 
     #[test]

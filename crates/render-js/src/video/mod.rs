@@ -124,6 +124,8 @@ pub enum FrameData {
         /// `width * height * 4` pixel bytes.
         bytes: std::sync::Arc<Vec<u8>>,
     },
+    /// Immutable decoder-owned planar YUV420; paint samples it without a full RGBA allocation.
+    Planar420(std::sync::Arc<decoder::PlanarVideoFrame>),
     /// NV12: full-resolution luma plane followed by interleaved chroma.
     Nv12 {
         width: u32,
@@ -138,11 +140,23 @@ pub enum FrameData {
 impl FrameData {
     /// Coded dimensions of the payload.
     #[must_use]
-    pub const fn dimensions(&self) -> (u32, u32) {
+    pub fn dimensions(&self) -> (u32, u32) {
         match self {
             Self::Rgba { width, height, .. } | Self::Nv12 { width, height, .. } => {
                 (*width, *height)
             }
+            Self::Planar420(frame) => frame.dimensions(),
+        }
+    }
+
+    #[must_use]
+    pub fn decoded_bytes(&self) -> usize {
+        match self {
+            Self::Rgba { bytes, .. } => bytes.capacity(),
+            Self::Nv12 {
+                luma, chroma_uv, ..
+            } => luma.capacity().saturating_add(chroma_uv.capacity()),
+            Self::Planar420(frame) => frame.decoded_bytes(),
         }
     }
 }
@@ -501,12 +515,7 @@ impl VideoPipeline {
                 },
             );
             let bytes = self.pending_pictures.values().fold(0usize, |total, frame| {
-                total.saturating_add(match &frame.data {
-                    FrameData::Rgba { bytes, .. } => bytes.len(),
-                    FrameData::Nv12 {
-                        luma, chroma_uv, ..
-                    } => luma.len().saturating_add(chroma_uv.len()),
-                })
+                total.saturating_add(frame.data.decoded_bytes())
             });
             if self.pending_pictures.len() > 16 || bytes > 64 * 1024 * 1024 {
                 return Err(VideoError::Decode(

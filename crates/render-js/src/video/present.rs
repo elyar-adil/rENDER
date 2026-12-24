@@ -80,6 +80,31 @@ pub struct PresentedFrame {
     pub bytes: std::sync::Arc<Vec<u8>>,
 }
 
+/// Native paint need not materialize the whole source frame. Explicit RGBA
+/// readback remains available separately for callers and deterministic tests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaintVideoFrame {
+    Rgba(PresentedFrame),
+    Planar(std::sync::Arc<super::decoder::PlanarVideoFrame>),
+}
+
+impl PaintVideoFrame {
+    #[must_use]
+    pub fn rgba(&self) -> PresentedFrame {
+        match self {
+            Self::Rgba(frame) => frame.clone(),
+            Self::Planar(frame) => {
+                let (width, height) = frame.dimensions();
+                PresentedFrame {
+                    width,
+                    height,
+                    bytes: std::sync::Arc::new(frame.to_rgba()),
+                }
+            }
+        }
+    }
+}
+
 /// One video element's paint-phase publication after an advance step: the DOM
 /// `<video>` box that presents the element, the resolved media URL (resource
 /// identity for the paint-side frame store), and the current frame, if any.
@@ -87,7 +112,7 @@ pub struct PresentedFrame {
 pub struct FramePublication {
     pub node: NodeId,
     pub media_url: Url,
-    pub frame: Option<PresentedFrame>,
+    pub frame: Option<PaintVideoFrame>,
     /// False when the node still presents the same picture; the embedding
     /// retains its existing image resource instead of copying pixels again.
     pub changed: bool,
@@ -233,12 +258,7 @@ impl PresentationState {
 }
 
 fn frame_data_bytes(data: &FrameData) -> usize {
-    match data {
-        FrameData::Rgba { bytes, .. } => bytes.len(),
-        FrameData::Nv12 {
-            luma, chroma_uv, ..
-        } => luma.len() + chroma_uv.len(),
-    }
+    data.decoded_bytes()
 }
 
 impl VideoPipeline {
@@ -331,6 +351,10 @@ impl VideoPipeline {
                 height,
                 bytes,
             } => (*width, *height, bytes.clone()),
+            FrameData::Planar420(frame) => {
+                let (width, height) = frame.dimensions();
+                (width, height, std::sync::Arc::new(frame.to_rgba()))
+            }
             FrameData::Nv12 {
                 width,
                 height,
@@ -350,7 +374,7 @@ impl VideoPipeline {
     }
 
     /// Emit pixels only when the presented picture or its bound node changed.
-    pub fn take_frame_publication(&mut self) -> (bool, Option<PresentedFrame>) {
+    pub fn take_frame_publication(&mut self) -> (bool, Option<PaintVideoFrame>) {
         let identity = self
             .presentation
             .bound_node
@@ -359,7 +383,21 @@ impl VideoPipeline {
             return (false, None);
         }
         self.presentation.last_publication = identity;
-        let frame = self.current_frame_rgba();
+        let frame = self
+            .presentation
+            .current_pts
+            .and_then(|pts| {
+                self.presentation
+                    .frames
+                    .iter()
+                    .find(|frame| frame.timestamp == pts)
+            })
+            .and_then(|frame| match &frame.data {
+                FrameData::Planar420(planes) => {
+                    Some(PaintVideoFrame::Planar(std::sync::Arc::clone(planes)))
+                }
+                _ => self.current_frame_rgba().map(PaintVideoFrame::Rgba),
+            });
         if frame.is_some()
             && let Some((decoded, published)) = &mut self.presentation.profile
         {
@@ -932,7 +970,7 @@ mod tests {
         let _ = FramePublication {
             node: render_dom::NodeId::from_u64(7),
             media_url: url::Url::parse("https://example.test/movie.mp4").unwrap(),
-            frame: video.current_frame_rgba(),
+            frame: video.current_frame_rgba().map(super::PaintVideoFrame::Rgba),
             changed: true,
         };
     }
