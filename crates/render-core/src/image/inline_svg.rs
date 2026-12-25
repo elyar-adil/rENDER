@@ -275,7 +275,15 @@ fn discover_with_selector(
     device_scale: f32,
     should_decode: impl FnMut(NodeId, &ElementData) -> bool,
 ) -> InlineSvgDiscovery {
-    discover_with_selector_impl(dom, limits, current_color, device_scale, should_decode, true).0
+    discover_with_selector_impl(
+        dom,
+        limits,
+        current_color,
+        device_scale,
+        should_decode,
+        true,
+    )
+    .0
 }
 
 // The in-pass index points only into already-owned successful rasters. It
@@ -833,19 +841,23 @@ mod tests {
                 max_resources: 3,
                 ..ImageLimits::default()
             };
-            let (expected, disabled_hits) = super::discover_with_selector_impl(
-                &dom, limits, color, scale, |_, _| true, false,
-            );
-            let (actual, hits) = super::discover_with_selector_impl(
-                &dom, limits, color, scale, |_, _| true, true,
-            );
+            let (expected, disabled_hits) =
+                super::discover_with_selector_impl(&dom, limits, color, scale, |_, _| true, false);
+            let (actual, hits) =
+                super::discover_with_selector_impl(&dom, limits, color, scale, |_, _| true, true);
             assert_eq!(disabled_hits, 0);
             assert_eq!(hits, 2);
             assert_eq!(actual, expected);
             assert_eq!(actual.resources.len(), 6);
             assert_eq!(actual.diagnostics.len(), 4);
-            assert_eq!(actual.resources[0].image.pixel(5, 5), Some(Color::rgb(255, 0, 0)));
-            assert_eq!(actual.resources[2].image.pixel(5, 5), Some(Color::rgb(0, 0, 255)));
+            assert_eq!(
+                actual.resources[0].image.pixel(5, 5),
+                Some(Color::rgb(255, 0, 0))
+            );
+            assert_eq!(
+                actual.resources[2].image.pixel(5, 5),
+                Some(Color::rgb(0, 0, 255))
+            );
             assert_ne!(actual.resources[0].key.owner, actual.resources[1].key.owner);
             assert_ne!(
                 actual.resources[0].key.requested_url,
@@ -872,7 +884,7 @@ mod tests {
             assert_eq!(a_diagnostics, b_diagnostics);
             assert_eq!(a.len(), b.len());
             assert_eq!(a.decoded_bytes(), b.decoded_bytes());
-            assert!(!a_diagnostics.is_empty());
+            assert_ne!(a_diagnostics, [] as [super::InlineSvgDiagnostic; 0]);
         }
     }
 
@@ -882,7 +894,12 @@ mod tests {
         let mut dom = parse(&format!("{plain}{plain}"));
         let limits = ImageLimits::default();
         let (before, hits) = super::discover_with_selector_impl(
-            &dom, limits, |_| PaintColor::BLACK, 1.0, |_, _| true, true,
+            &dom,
+            limits,
+            |_| PaintColor::BLACK,
+            1.0,
+            |_, _| true,
+            true,
         );
         assert_eq!(hits, 1);
         let rects = select_all(
@@ -891,13 +908,25 @@ mod tests {
             &parse_selector_list("rect").expect("valid selector"),
             &MatchContext::default(),
         );
-        dom.set_attribute(rects[1], "fill", "blue").expect("set fill");
+        dom.set_attribute(rects[1], "fill", "blue")
+            .expect("set fill");
         let (after, hits) = super::discover_with_selector_impl(
-            &dom, limits, |_| PaintColor::BLACK, 1.0, |_, _| true, true,
+            &dom,
+            limits,
+            |_| PaintColor::BLACK,
+            1.0,
+            |_, _| true,
+            true,
         );
         assert_eq!(hits, 0);
-        assert_eq!(after.resources[0].image.pixel(5, 5), Some(Color::rgb(255, 0, 0)));
-        assert_eq!(after.resources[1].image.pixel(5, 5), Some(Color::rgb(0, 0, 255)));
+        assert_eq!(
+            after.resources[0].image.pixel(5, 5),
+            Some(Color::rgb(255, 0, 0))
+        );
+        assert_eq!(
+            after.resources[1].image.pixel(5, 5),
+            Some(Color::rgb(0, 0, 255))
+        );
         // Force the new identity's hash to point at the old image, as though
         // a genuine digest collision had occurred. It must still be a miss.
         let owner = after.resources[1].owner;
@@ -947,11 +976,21 @@ mod tests {
         for scale in [1.0, 2.0] {
             let limits = ImageLimits::default();
             let (expected, _) = super::discover_with_selector_impl(
-                &dom, limits, |_| PaintColor::BLACK, scale, |_, _| true, false,
+                &dom,
+                limits,
+                |_| PaintColor::BLACK,
+                scale,
+                |_, _| true,
+                false,
             );
             for _ in 0..2 {
                 let (actual, hits) = super::discover_with_selector_impl(
-                    &dom, limits, |_| PaintColor::BLACK, scale, |_, _| true, true,
+                    &dom,
+                    limits,
+                    |_| PaintColor::BLACK,
+                    scale,
+                    |_, _| true,
+                    true,
                 );
                 assert_eq!(hits, 1);
                 assert_eq!(actual, expected);

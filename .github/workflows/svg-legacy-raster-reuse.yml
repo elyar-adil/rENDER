@@ -26,7 +26,7 @@ jobs:
           components: clippy, rustfmt
       - name: Verify exact candidate source and unchanged A B eligibility and lock
         run: |
-          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = 4ef07a7b1de1e26f42de518082a5bdf177791202
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = 6a79f9ba963eabc7094b9741a3713dd120b3e5e6
           test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 80792e94d60e26c796af7b8a336cfe6cba220560
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/inline.rs)" = 856596c4603770a957ea9bec42897d38b3adaace
           test "$(git rev-parse HEAD:crates/render-layout/src/tree.rs)" = 6166b89bd85a9221828ee638af775435a05bed8b
