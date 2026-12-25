@@ -37,7 +37,7 @@ use cssparser::{ParseError, Parser, ParserInput, Token};
 use render_dom::{Dom, Node, NodeId, NodeKind};
 
 use super::cascade::{
-    CascadeInput, CascadeLookup, CascadeRuleIndex, CascadedStyle, CascadedValue,
+    CascadeInput, CascadeLookup, CascadeOrigin, CascadeRuleIndex, CascadedStyle, CascadedValue,
     cascade_element_with_origins_indexed, is_shorthand, media_query_list_matches,
     mentions_variable,
 };
@@ -410,6 +410,10 @@ pub struct ComputedStyle {
     /// as opposed to the initial value, an inherited value, or the user-agent
     /// stylesheet. See [`ComputedStyle::specified`].
     specified: Arc<BTreeSet<String>>,
+    /// Two bits for actual winning physical width and height presentational
+    /// declarations. This distinguishes them from stylesheet/inline CSS that
+    /// happens to compute to the same value; it changes no property value.
+    presentational_size_hints: u8,
     /// Initial values shared by every style built from one registry. An
     /// unspecified non-inherited property is not copied into `properties`; the
     /// accessors fall back to this table. That avoids hundreds of `BTreeMap`
@@ -461,6 +465,28 @@ impl CustomProperties {
         }
         self.inherited.as_ref().and_then(|parent| parent.get(name))
     }
+}
+
+fn physical_size_hint_bit(property: &str) -> u8 {
+    match property {
+        "width" => 1,
+        "height" => 2,
+        _ => 0,
+    }
+}
+
+fn accepted_presentational_size_hint(
+    property: &str,
+    declaration: &CascadedValue,
+    specified: &BTreeSet<String>,
+    typed_properties: &BTreeMap<String, Arc<TypedPropertyValue>>,
+) -> bool {
+    declaration.origin == CascadeOrigin::UserAgent
+        && declaration.is_authored()
+        && specified.contains(property)
+        && typed_properties
+            .get(property)
+            .is_some_and(|value| matches!(value.as_ref(), TypedPropertyValue::Size(_)))
 }
 
 impl ComputedStyle {
@@ -584,6 +610,12 @@ impl ComputedStyle {
                     }
                 });
         let physical = physical_longhand_for_logical(property, direction);
+        // An actual animated/transition sample supersedes the cascade's
+        // presentational origin, even when its value equals the original.
+        self.presentational_size_hints &= !physical_size_hint_bit(property);
+        if let Some(physical) = physical {
+            self.presentational_size_hints &= !physical_size_hint_bit(physical);
+        }
         Arc::make_mut(&mut self.properties).insert(property.to_owned(), Arc::new(value.clone()));
         match parsed {
             Some(Ok(typed)) => {
@@ -714,6 +746,15 @@ impl ComputedStyle {
     #[must_use]
     pub fn specified(&self, property: &str) -> bool {
         self.specified.contains(property)
+    }
+
+    /// Whether the accepted, currently effective physical width or height
+    /// came from a winning presentational hint, rather than author/user CSS,
+    /// an ordinary UA rule, initial value or animation/transition sample.
+    /// Other property names are intentionally outside this narrow query.
+    #[must_use]
+    pub fn dimension_has_presentational_hint(&self, property: &str) -> bool {
+        self.presentational_size_hints & physical_size_hint_bit(property) != 0
     }
 
     /// Every property the document set on this element, in name order.
@@ -2317,10 +2358,19 @@ fn compute_style_with_initials(
         diag_add(&DIAG_T_UNKNOWN, started);
         diag_mark = Some(std::time::Instant::now());
     }
+    let mut presentational_size_hints = 0;
+    for property in ["width", "height"] {
+        if cascaded.get(property).is_some_and(|declaration| {
+            accepted_presentational_size_hint(property, declaration, &specified, &typed_properties)
+        }) {
+            presentational_size_hints |= physical_size_hint_bit(property);
+        }
+    }
     resolve_logical_box_properties(
         &mut properties,
         &mut typed_properties,
         &mut specified,
+        &mut presentational_size_hints,
         cascaded,
         parent,
     );
@@ -2401,6 +2451,7 @@ fn compute_style_with_initials(
             Arc::new(invalid)
         },
         specified: Arc::new(specified),
+        presentational_size_hints,
         initial: Some(Arc::clone(initials)),
         diagnostics: Arc::new(diagnostics),
     }
@@ -2428,6 +2479,7 @@ fn resolve_logical_box_properties(
     properties: &mut BTreeMap<String, Arc<ComputedValue>>,
     typed_properties: &mut BTreeMap<String, Arc<TypedPropertyValue>>,
     specified: &mut BTreeSet<String>,
+    presentational_size_hints: &mut u8,
     cascaded: &CascadedStyle,
     parent: Option<&ComputedStyle>,
 ) {
@@ -2463,6 +2515,21 @@ fn resolve_logical_box_properties(
         }
         if specified.contains(logical_name) {
             specified.insert(physical_name.to_owned());
+        }
+        // Track the same rank winner if a supported logical longhand maps
+        // onto a physical size. Unsupported logical size properties do not
+        // reach this branch and this metadata does not implement them.
+        let bit = physical_size_hint_bit(physical_name);
+        if bit != 0 {
+            *presentational_size_hints &= !bit;
+            if accepted_presentational_size_hint(
+                logical_name,
+                logical_value,
+                specified,
+                typed_properties,
+            ) {
+                *presentational_size_hints |= bit;
+            }
         }
     }
 }
@@ -4101,6 +4168,86 @@ mod tests {
             Some("red")
         );
         assert!(style.specified("color"));
+    }
+
+    #[test]
+    fn physical_size_hint_provenance_tracks_real_winners_and_samples_only() {
+        let output = parse_document(
+            "<div id='hint'></div><div id='same'></div><div id='auto'></div><div id='logical'></div><div id='ua'></div><div id='plain'></div>",
+        );
+        let ua = parse_stylesheet("#ua { width: 40px; height: 25px }");
+        let author = parse_stylesheet(
+            "#same { width: 40px } #auto { width: auto; height: 25px } #logical { inline-size: 90px; block-size: 70px }",
+        );
+        let ua_id = target_id(&output.dom, "#ua");
+        let plain_id = target_id(&output.dom, "#plain");
+        let hints = |node| {
+            if node == ua_id || node == plain_id {
+                return Vec::new();
+            }
+            [("width", "40px"), ("height", "25px")]
+                .into_iter()
+                .map(|(name, value)| crate::stylesheet::Declaration {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                    important: false,
+                })
+                .collect()
+        };
+        let styles = compute_document_styles_with_hints(
+            &output.dom,
+            &[
+                CascadeInput {
+                    sheet: &ua,
+                    origin: CascadeOrigin::UserAgent,
+                },
+                CascadeInput {
+                    sheet: &author,
+                    origin: CascadeOrigin::Author,
+                },
+            ],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+            &hints,
+        );
+        let hint = &styles[&target_id(&output.dom, "#hint")];
+        let same = &styles[&target_id(&output.dom, "#same")];
+        let auto = &styles[&target_id(&output.dom, "#auto")];
+        let logical = &styles[&target_id(&output.dom, "#logical")];
+        assert!(hint.dimension_has_presentational_hint("width"));
+        assert!(hint.dimension_has_presentational_hint("height"));
+        assert!(hint.specified("width") && hint.specified("height"));
+        assert_eq!(hint.typed("width"), same.typed("width"));
+        assert!(!same.dimension_has_presentational_hint("width"));
+        assert!(same.dimension_has_presentational_hint("height"));
+        assert!(!auto.dimension_has_presentational_hint("width"));
+        assert!(!auto.dimension_has_presentational_hint("height"));
+        assert_eq!(auto.get("width").unwrap().css_text(), "auto");
+        assert!(!styles[&ua_id].dimension_has_presentational_hint("width"));
+        assert!(!styles[&plain_id].dimension_has_presentational_hint("height"));
+        assert!(!hint.dimension_has_presentational_hint("color"));
+        // Logical size longhands are not supported physical mappings today;
+        // they must not silently modify either computed width or provenance.
+        assert!(logical.specified("inline-size") && logical.specified("block-size"));
+        assert_eq!(logical.typed("width"), hint.typed("width"));
+        assert_eq!(logical.typed("height"), hint.typed("height"));
+        assert!(logical.dimension_has_presentational_hint("width"));
+        assert!(logical.dimension_has_presentational_hint("height"));
+
+        let mut sample = hint.clone();
+        sample.set_animated_property("opacity", "0.5");
+        assert!(sample.dimension_has_presentational_hint("width"));
+        // An equal-valued sample still changes the origin of the effective
+        // width, unlike an unrelated property animation.
+        sample.set_animated_property("width", "40px");
+        assert_eq!(sample.typed("width"), hint.typed("width"));
+        assert!(!sample.dimension_has_presentational_hint("width"));
+        assert!(sample.dimension_has_presentational_hint("height"));
+        sample.set_animated_property("height", "30px");
+        assert!(!sample.dimension_has_presentational_hint("height"));
+        assert!(hint.dimension_has_presentational_hint("width"));
+        assert!(hint.dimension_has_presentational_hint("height"));
     }
 
     /// An inherited value belongs to the ancestor. A consumer asking about the
