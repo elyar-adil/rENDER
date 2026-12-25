@@ -6003,6 +6003,9 @@ fn intersection(first: Option<PhysicalRect>, second: PhysicalRect) -> Option<Phy
 mod opaque_row_tests;
 
 #[cfg(test)]
+mod row_uniform_block_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
