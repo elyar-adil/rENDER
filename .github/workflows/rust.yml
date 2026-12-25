@@ -10,7 +10,63 @@ env:
   CARGO_TARGET_DIR: target
 
 jobs:
+  gfx-upload-validation:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/gfx-upload'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact reviewed source parent and workflow-only child
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^{tree})" != "$(git rev-parse HEAD^1^{tree})"
+          test "$(git rev-parse HEAD^1^{tree})" = "7bcadefa82ff06c69e16fea7d96a0b8ce86c0439"
+          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          components: clippy, rustfmt
+      - name: Verify toolchain and install existing native AVIF dependency
+        run: |
+          rustc --version
+          rustc --version | grep -E '^rustc 1\.101\.0 '
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Focused strict browser lint
+        run: cargo clippy --locked -p render-browser --lib --tests -- -D warnings
+      - name: GPU span and presenter unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p render-browser --lib gpu_presenter::tests:: -- --nocapture --test-threads=1 | tee "$RUNNER_TEMP/gfx-unit.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$RUNNER_TEMP/gfx-unit.log"
+          grep -F 'gpu_presenter::tests::upload_spans_allow_bottom_edge_and_padded_rows ... ok' "$RUNNER_TEMP/gfx-unit.log"
+          grep -F 'gpu_presenter::tests::upload_span_replays_exact_pixels_without_final_row_padding ... ok' "$RUNNER_TEMP/gfx-unit.log"
+      - name: Actual offscreen texture upload and readback
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p render-browser --lib gpu_presenter::tests::offscreen_partial_texture_upload_preserves_every_pixel -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/gfx-readback.log"
+          grep -F 'GPU_VALIDATION_ADAPTER' "$RUNNER_TEMP/gfx-readback.log"
+          grep -F 'GPU_VALIDATION_PASS all 195 pixels match' "$RUNNER_TEMP/gfx-readback.log"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/gfx-readback.log"
+
   rust-core:
+    if: github.ref != 'refs/heads/validation/gfx-upload'
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +147,7 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
+    if: github.ref != 'refs/heads/validation/gfx-upload'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -158,6 +215,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
+    if: github.ref != 'refs/heads/validation/gfx-upload'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -233,7 +291,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always()
+    if: always() && github.ref != 'refs/heads/validation/gfx-upload'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -288,6 +346,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
+    if: github.ref != 'refs/heads/validation/gfx-upload'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
