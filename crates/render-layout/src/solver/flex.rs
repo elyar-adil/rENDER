@@ -88,9 +88,10 @@ impl Solver<'_> {
             JustifyContent::Center | JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => {
                 0.5
             }
-            JustifyContent::Normal | JustifyContent::FlexStart | JustifyContent::SpaceBetween => {
-                main_start
-            }
+            JustifyContent::Normal
+            | JustifyContent::Stretch
+            | JustifyContent::FlexStart
+            | JustifyContent::SpaceBetween => main_start,
         };
         let align_items = match style.and_then(|style| style.typed("align-items")) {
             Some(TypedPropertyValue::AlignItems(value)) => *value,

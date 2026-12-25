@@ -13,6 +13,11 @@ pub(crate) enum TrackSizing {
         minimum: f32,
         factor: f32,
     },
+    /// A resolved auto maximum can stretch under Grid content alignment.
+    Auto {
+        minimum: f32,
+    },
+    /// An unresolved length fallback is not an authored auto maximum.
     Intrinsic {
         minimum: f32,
     },
@@ -23,7 +28,9 @@ impl TrackSizing {
         match self {
             Self::Collapsed => 0.0,
             Self::Fixed(value) => value,
-            Self::Flexible { minimum, .. } | Self::Intrinsic { minimum } => minimum,
+            Self::Flexible { minimum, .. }
+            | Self::Auto { minimum }
+            | Self::Intrinsic { minimum } => minimum,
         }
         .max(0.0)
     }
@@ -152,6 +159,7 @@ pub(crate) fn size_axis(
     available: Option<f32>,
     gap: f32,
     contributions: &[f32],
+    stretch_auto: bool,
 ) -> SizedAxis {
     let gap = gap.max(0.0);
     let active = |track: &TrackSizing| *track != TrackSizing::Collapsed;
@@ -166,7 +174,9 @@ pub(crate) fn size_axis(
             match *track {
                 TrackSizing::Collapsed => 0.0,
                 TrackSizing::Fixed(value) => value.max(0.0),
-                TrackSizing::Intrinsic { minimum } => minimum.max(contribution).max(0.0),
+                TrackSizing::Auto { minimum } | TrackSizing::Intrinsic { minimum } => {
+                    minimum.max(contribution).max(0.0)
+                }
                 TrackSizing::Flexible { minimum, .. } => {
                     if available.is_some() {
                         minimum.max(0.0)
@@ -185,15 +195,33 @@ pub(crate) fn size_axis(
             .iter()
             .map(|track| match track {
                 TrackSizing::Flexible { factor, .. } => factor.max(0.0),
-                TrackSizing::Collapsed | TrackSizing::Fixed(_) | TrackSizing::Intrinsic { .. } => {
-                    0.0
-                }
+                TrackSizing::Collapsed
+                | TrackSizing::Fixed(_)
+                | TrackSizing::Auto { .. }
+                | TrackSizing::Intrinsic { .. } => 0.0,
             })
             .sum::<f32>();
         if free > 0.0 && factor_sum > 0.0 {
             for (size, track) in sizes.iter_mut().zip(tracks) {
                 if let TrackSizing::Flexible { factor, .. } = track {
                     *size += free * factor.max(0.0) / factor_sum;
+                }
+            }
+        } else if free > 0.0 && stretch_auto {
+            // CSS Grid §12.8: after intrinsic and flexible sizing, divide
+            // remaining definite free space equally among tracks with an
+            // auto max track sizing function. Collapsed tracks have been
+            // replaced by fixed zero tracks and never participate.
+            let auto_count = tracks
+                .iter()
+                .filter(|track| matches!(track, TrackSizing::Auto { .. }))
+                .count();
+            if auto_count > 0 {
+                let additional = free / count_as_f32(auto_count);
+                for (size, track) in sizes.iter_mut().zip(tracks) {
+                    if matches!(track, TrackSizing::Auto { .. }) {
+                        *size += additional;
+                    }
                 }
             }
         }
@@ -274,6 +302,7 @@ mod tests {
             Some(430.0),
             15.0,
             &[],
+            false,
         );
         assert_eq!(axis.size(0), 100.0);
         assert_eq!(axis.size(1), 100.0);
@@ -309,6 +338,7 @@ mod tests {
             Some(1060.0),
             20.0,
             &[590.0, 590.0, 590.0, 590.0],
+            false,
         );
         assert_eq!(axis.size(0), 250.0);
         assert_eq!(axis.size(3), 250.0);
@@ -326,6 +356,7 @@ mod tests {
             None,
             0.0,
             &[321.0],
+            false,
         );
         assert_eq!(axis.size(0), 321.0);
         assert_eq!(axis.extent(), 321.0);
@@ -364,7 +395,7 @@ mod tests {
                 TrackSizing::Fixed(20.0),
             ]
         );
-        let axis = size_axis(&tracks, Some(200.0), 10.0, &[100.0; 8]);
+        let axis = size_axis(&tracks, Some(200.0), 10.0, &[100.0; 8], false);
         assert_eq!(axis.active_count(), 4);
         assert_eq!(axis.active_ordinal(5), 2);
         assert_eq!(axis.offset(1), 0.0);
@@ -384,11 +415,51 @@ mod tests {
             5
         ];
         collapse_auto_fit_tracks(&mut tracks, 5, [(0, 1), (3, 1)].into_iter());
-        let axis = size_axis(&tracks, Some(200.0), 15.0, &[]);
+        let axis = size_axis(&tracks, Some(200.0), 15.0, &[], false);
         assert_eq!(axis.size(0), 92.5);
         assert_eq!(axis.size(3), 92.5);
         assert_eq!(axis.offset(3), 107.5);
         assert_eq!(axis.extent(), 200.0);
+    }
+
+    #[test]
+    fn content_stretch_only_expands_resolved_auto_maximum_tracks() {
+        let tracks = [
+            TrackSizing::Auto { minimum: 20.0 },
+            TrackSizing::Fixed(40.0),
+            TrackSizing::Auto { minimum: 30.0 },
+            TrackSizing::Intrinsic { minimum: 10.0 },
+            TrackSizing::Collapsed,
+        ];
+        let contributions = [35.0, 0.0, 30.0, 10.0, 500.0];
+        let axis = size_axis(&tracks, Some(200.0), 5.0, &contributions, true);
+        assert_eq!(axis.size(0), 70.0);
+        assert_eq!(axis.size(1), 40.0);
+        assert_eq!(axis.size(2), 65.0);
+        assert_eq!(axis.size(3), 10.0);
+        assert_eq!(axis.size(4), 0.0);
+        assert_eq!(axis.extent(), 200.0);
+        let axis = size_axis(&tracks, Some(200.0), 5.0, &contributions, false);
+        assert_eq!(axis.extent(), 130.0);
+        let axis = size_axis(&tracks, None, 5.0, &contributions, true);
+        assert_eq!(axis.extent(), 130.0);
+    }
+
+    #[test]
+    fn flexible_tracks_consume_free_space_before_auto_maximum_stretch() {
+        let tracks = [
+            TrackSizing::Auto { minimum: 30.0 },
+            TrackSizing::Fixed(50.0),
+            TrackSizing::Flexible {
+                minimum: 60.0,
+                factor: 1.0,
+            },
+        ];
+        let axis = size_axis(&tracks, Some(300.0), 10.0, &[], true);
+        assert_eq!(axis.size(0), 30.0);
+        assert_eq!(axis.size(1), 50.0);
+        assert_eq!(axis.size(2), 200.0);
+        assert_eq!(axis.extent(), 300.0);
     }
 
     #[test]

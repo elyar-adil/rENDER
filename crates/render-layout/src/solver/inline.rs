@@ -194,6 +194,7 @@ pub(super) fn justify_offsets(
             (distributed, base_gap + distributed)
         }
         JustifyContent::Normal
+        | JustifyContent::Stretch
         | JustifyContent::FlexStart
         | JustifyContent::Start
         | JustifyContent::SpaceBetween

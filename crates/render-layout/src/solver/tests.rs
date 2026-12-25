@@ -1309,6 +1309,143 @@ fn auto_fit_preserves_sparse_explicit_rows_and_implicit_tracks() {
 }
 
 #[test]
+fn grid_auto_fit_maximum_auto_stretches_only_occupied_rows_and_columns() {
+    for (alignment, direction, a, b) in [
+        (
+            "normal",
+            "ltr",
+            PhysicalRect::new(0.0, 0.0, 95.0, 65.0),
+            PhysicalRect::new(105.0, 75.0, 95.0, 65.0),
+        ),
+        (
+            "stretch",
+            "ltr",
+            PhysicalRect::new(0.0, 0.0, 95.0, 65.0),
+            PhysicalRect::new(105.0, 75.0, 95.0, 65.0),
+        ),
+        (
+            "normal",
+            "rtl",
+            PhysicalRect::new(105.0, 0.0, 95.0, 65.0),
+            PhysicalRect::new(0.0, 75.0, 95.0, 65.0),
+        ),
+        (
+            "start",
+            "ltr",
+            PhysicalRect::new(0.0, 0.0, 25.0, 25.0),
+            PhysicalRect::new(35.0, 35.0, 25.0, 25.0),
+        ),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div></div></body>",
+            &format!(
+                "html,body,div {{ display:block; margin:0 }} #grid {{ display:grid; width:200px; height:140px; grid-template-columns:repeat(auto-fit,minmax(25px,auto)); grid-template-rows:repeat(auto-fit,minmax(25px,auto)); gap:10px; justify-content:{alignment}; align-content:{alignment}; direction:{direction} }} #a {{ grid-column:3; grid-row:2 }} #b {{ grid-column:4; grid-row:3 }}"
+            ),
+            200.0,
+        );
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert_eq!(rect("#a"), a, "{alignment} {direction}");
+        assert_eq!(rect("#b"), b, "{alignment} {direction}");
+    }
+}
+
+#[test]
+fn grid_default_normal_stretches_auto_maxima_but_not_fixed_or_fractional_tracks() {
+    for (template, a, c) in [
+        (
+            "minmax(30px,auto) 50px minmax(60px,auto)",
+            [0.0, 100.0],
+            [170.0, 130.0],
+        ),
+        (
+            "minmax(30px,auto) 50px minmax(60px,1fr)",
+            [0.0, 30.0],
+            [100.0, 200.0],
+        ),
+        ("30px 50px 60px", [0.0, 30.0], [100.0, 60.0]),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>",
+            &format!(
+                "html,body,div {{ display:block; margin:0 }} #grid {{ display:grid; width:300px; height:40px; grid-template-columns:{template}; grid-template-rows:40px; gap:10px }}"
+            ),
+            300.0,
+        );
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert_eq!(
+            rect("#a"),
+            PhysicalRect::new(a[0], 0.0, a[1], 40.0),
+            "{template}"
+        );
+        assert_eq!(
+            rect("#b"),
+            PhysicalRect::new(a[1] + 10.0, 0.0, 50.0, 40.0),
+            "{template}"
+        );
+        assert_eq!(
+            rect("#c"),
+            PhysicalRect::new(c[0], 0.0, c[1], 40.0),
+            "{template}"
+        );
+    }
+}
+
+#[test]
+fn grid_default_implicit_auto_rows_stretch_only_with_definite_height() {
+    for (height, item_height, a_h, c_y) in
+        [("100px", "auto", 45.0, 55.0), ("auto", "20px", 20.0, 30.0)]
+    {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>",
+            &format!(
+                "html,body,div {{ display:block; margin:0 }} #grid {{ display:grid; width:200px; height:{height}; grid-template-columns:1fr 1fr; gap:10px }} #grid > div {{ height:{item_height} }}"
+            ),
+            200.0,
+        );
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert_eq!(
+            rect("#a"),
+            PhysicalRect::new(0.0, 0.0, 95.0, a_h),
+            "{height}"
+        );
+        assert_eq!(
+            rect("#b"),
+            PhysicalRect::new(105.0, 0.0, 95.0, a_h),
+            "{height}"
+        );
+        assert_eq!(
+            rect("#c"),
+            PhysicalRect::new(0.0, c_y, 95.0, a_h),
+            "{height}"
+        );
+    }
+}
+
+#[test]
+fn flex_justify_stretch_falls_back_to_main_start_without_growing_fixed_items() {
+    for (direction, a, b) in [("row", 0.0, 40.0), ("row-reverse", 170.0, 130.0)] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='flex'><div id='a'></div><div id='b'></div></div></body>",
+            &format!(
+                "html,body,div {{ display:block; margin:0 }} #flex {{ display:flex; width:200px; height:20px; flex-direction:{direction}; justify-content:stretch; gap:10px }} #flex > div {{ flex:0 0 30px }}"
+            ),
+            200.0,
+        );
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert_eq!(
+            rect("#a"),
+            PhysicalRect::new(a, 0.0, 30.0, 20.0),
+            "{direction}"
+        );
+        assert_eq!(
+            rect("#b"),
+            PhysicalRect::new(b, 0.0, 30.0, 20.0),
+            "{direction}"
+        );
+    }
+}
+
+#[test]
 fn isolated_inline_grid_preserves_its_grid_formatting_context() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='grid'><span id='a'></span><span id='b'></span></div></body>",
@@ -3080,7 +3217,7 @@ fn auto_columns_size_to_their_column_max_content_contribution() {
          </div></body>",
         "html, body, #grid, #grid > div { display:block; margin:0 } \
          #grid { display:grid; width:300px; grid-template-rows:20px 20px; \
-                 grid-auto-flow:column; grid-auto-columns:auto; \
+                 grid-auto-flow:column; grid-auto-columns:auto; justify-content:start; \
                  column-gap:4px; row-gap:10px } \
          #a, #b { width:40px; height:20px } \
          #c, #d { width:60px; height:20px } \
@@ -3100,6 +3237,82 @@ fn auto_columns_size_to_their_column_max_content_contribution() {
     assert_eq!(rect("#e"), PhysicalRect::new(108.0, 0.0, 45.0, 20.0));
     assert_eq!(rect("#d"), PhysicalRect::new(44.0, 30.0, 60.0, 20.0));
     assert_eq!(rect("#grid").size.height, 50.0);
+}
+
+#[test]
+fn grid_normal_stretches_auto_columns_without_overriding_explicit_item_widths() {
+    // The corresponding explicit-start test above retains the intrinsic-only
+    // positions. Under default normal, Chromium's independent geometry has
+    // tracks 89/109/94 but item widths still 40/60/45.
+    for (direction, a_x, c_x, e_x) in [("ltr", 0.0, 93.0, 206.0), ("rtl", 260.0, 147.0, 49.0)] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div><div id='c'></div><div id='d'></div><div id='e'></div><div id='f'></div></div></body>",
+            &format!(
+                "html,body,div {{ display:block; margin:0 }} #grid {{ display:grid; width:300px; grid-template-rows:20px 20px; grid-auto-flow:column; grid-auto-columns:auto; column-gap:4px; row-gap:10px; direction:{direction} }} #a,#b {{ width:40px; height:20px }} #c,#d {{ width:60px; height:20px }} #e,#f {{ width:45px; height:20px }}"
+            ),
+            300.0,
+        );
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert_eq!(
+            rect("#a"),
+            PhysicalRect::new(a_x, 0.0, 40.0, 20.0),
+            "{direction}"
+        );
+        assert_eq!(
+            rect("#b"),
+            PhysicalRect::new(a_x, 30.0, 40.0, 20.0),
+            "{direction}"
+        );
+        assert_eq!(
+            rect("#c"),
+            PhysicalRect::new(c_x, 0.0, 60.0, 20.0),
+            "{direction}"
+        );
+        assert_eq!(
+            rect("#d"),
+            PhysicalRect::new(c_x, 30.0, 60.0, 20.0),
+            "{direction}"
+        );
+        assert_eq!(
+            rect("#e"),
+            PhysicalRect::new(e_x, 0.0, 45.0, 20.0),
+            "{direction}"
+        );
+        assert_eq!(
+            rect("#f"),
+            PhysicalRect::new(e_x, 30.0, 45.0, 20.0),
+            "{direction}"
+        );
+    }
+}
+
+#[test]
+fn grid_explicit_items_resolve_box_sizing_margins_and_percent_width_in_their_area() {
+    for (direction, a_x, b_x, c_x) in [("ltr", 7.0, 107.0, 204.0), ("rtl", 244.0, 158.0, 48.0)] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>",
+            &format!(
+                "html,body,div {{ display:block; margin:0 }} #grid {{ display:grid; width:300px; grid-template-columns:100px 100px 100px; grid-template-rows:40px; direction:{direction} }} #a {{ width:40px; height:10px; padding:5px; border:2px solid; margin-left:7px; margin-right:2px }} #b {{ box-sizing:border-box; width:40px; height:20px; padding:5px; border:2px solid; margin-left:7px; margin-right:2px }} #c {{ width:50%; height:20px; margin-left:4px; margin-right:2px }}"
+            ),
+            300.0,
+        );
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert_eq!(
+            rect("#a"),
+            PhysicalRect::new(a_x, 0.0, 54.0, 24.0),
+            "{direction}"
+        );
+        assert_eq!(
+            rect("#b"),
+            PhysicalRect::new(b_x, 0.0, 40.0, 20.0),
+            "{direction}"
+        );
+        assert_eq!(
+            rect("#c"),
+            PhysicalRect::new(c_x, 0.0, 50.0, 20.0),
+            "{direction}"
+        );
+    }
 }
 
 #[test]

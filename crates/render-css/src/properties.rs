@@ -927,6 +927,7 @@ keyword_enum!(FlexWrap {
 });
 keyword_enum!(JustifyContent {
     Normal => "normal",
+    Stretch => "stretch",
     FlexStart => "flex-start",
     FlexEnd => "flex-end",
     Start => "start",
@@ -5644,6 +5645,7 @@ mod tests {
             parse("justify-content", "space-evenly").to_css(),
             "space-evenly"
         );
+        assert_eq!(parse("justify-content", "stretch").to_css(), "stretch");
         assert_eq!(parse("align-items", "stretch").to_css(), "stretch");
         assert_eq!(parse("order", "-3").to_css(), "-3");
         assert_eq!(parse("column-gap", "1rem").to_css(), "1rem");

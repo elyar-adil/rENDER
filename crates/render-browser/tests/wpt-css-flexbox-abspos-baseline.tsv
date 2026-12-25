@@ -15,7 +15,7 @@ unsupported	css/css-flexbox/abspos/flex-abspos-align-self-safe-outer-cb-003.tent
 unsupported	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-001.html	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-001-ref.html
 unsupported	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-002.html	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-002-ref.html
 unsupported	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-003.html	css/css-flexbox/abspos/flex-abspos-staticpos-align-self-safe-003-ref.html
-unsupported	css/css-flexbox/abspos/flex-abspos-staticpos-fallback-justify-content-001.html	css/css-flexbox/abspos/flex-abspos-staticpos-fallback-justify-content-001-ref.html
+pass	css/css-flexbox/abspos/flex-abspos-staticpos-fallback-justify-content-001.html	css/css-flexbox/abspos/flex-abspos-staticpos-fallback-justify-content-001-ref.html
 pass	css/css-flexbox/abspos/flex-abspos-staticpos-justify-self-001.html	css/css-flexbox/abspos/flex-abspos-staticpos-justify-self-001-ref.html
 pass	css/css-flexbox/abspos/flex-abspos-staticpos-margin-001.html	css/css-flexbox/abspos/flex-abspos-staticpos-margin-001-ref.html
 pass	css/css-flexbox/abspos/flex-abspos-staticpos-margin-002.html	css/css-flexbox/abspos/flex-abspos-staticpos-margin-002-ref.html

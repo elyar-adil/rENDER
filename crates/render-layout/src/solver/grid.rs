@@ -137,13 +137,10 @@ impl<'a> Solver<'a> {
             &auto_columns,
         );
         // A row-flow grid with no explicit columns still has one implicit
-        // column. Keeping it flexible preserves the stretch-to-container
-        // behaviour the row-major path has always had.
+        // column, whose sizing is the authored grid-auto-columns or auto.
+        // Default normal content alignment supplies any definite stretch.
         if columns.is_empty() && !flow.is_column() {
-            columns.push(TrackSizing::Flexible {
-                minimum: 0.0,
-                factor: 1.0,
-            });
+            grow_grid_columns(&mut columns, 1, template_column_count, &auto_columns);
         }
 
         let Ok(mut rows) = self.expand_grid_template(
@@ -201,7 +198,7 @@ impl<'a> Solver<'a> {
             self.report_grid_track_limit(container_source);
             return (Vec::new(), 0.0);
         }
-        rows.resize(row_count, TrackSizing::Intrinsic { minimum: 0.0 });
+        rows.resize(row_count, TrackSizing::Auto { minimum: 0.0 });
 
         let Some(placements) = self.auto_place_grid_items(
             &specs,
@@ -238,7 +235,7 @@ impl<'a> Solver<'a> {
             template_column_count,
             &auto_columns,
         );
-        rows.resize(final_rows, TrackSizing::Intrinsic { minimum: 0.0 });
+        rows.resize(final_rows, TrackSizing::Auto { minimum: 0.0 });
 
         // Grid line placement must see the full explicit auto-fit template.
         // Only now can empty repeated tracks and their neighboring gutters
@@ -299,12 +296,6 @@ impl<'a> Solver<'a> {
             }
         }
 
-        let column_axis = size_axis(
-            &columns,
-            Some(containing.size.width),
-            column_gap,
-            &column_contributions,
-        );
         // CSS Grid §12.2: `justify-content` aligns the grid inside the grid
         // container along the inline axis. `start`/`end` name writing-mode
         // edges, so the free space moves to the other side under RTL.
@@ -312,6 +303,13 @@ impl<'a> Solver<'a> {
             Some(TypedPropertyValue::JustifyContent(value)) => *value,
             _ => JustifyContent::Normal,
         };
+        let column_axis = size_axis(
+            &columns,
+            Some(containing.size.width),
+            column_gap,
+            &column_contributions,
+            matches!(justify, JustifyContent::Normal | JustifyContent::Stretch),
+        );
         let free_inline = (containing.size.width - column_axis.extent()).max(0.0);
         let (justify_offset, extra_column_gap) =
             grid_content_offsets(justify, free_inline, column_axis.active_count());
@@ -347,12 +345,13 @@ impl<'a> Solver<'a> {
             let track_width = column_width(column, column_span);
             let track_x = column_origin(column, column_span);
             let item_source = self.formatting.get(node).and_then(|node| node.source);
-            let forced_content_width = self.flex_content_width(
-                item_style,
-                track_width,
-                containing.size.width,
-                item_source,
-            );
+            // Track stretch enlarges the grid area, not an item's authored
+            // width. A definite item width is resolved by the block solver
+            // against its grid area, retaining box-sizing and inline margins.
+            // Only an auto-width item uses the existing stretch path.
+            let forced_content_width = self.grid_item_axis_is_auto(node, "width").then(|| {
+                self.flex_content_width(item_style, track_width, containing.size.width, item_source)
+            });
             let result = match self.formatting.get(node).map(|node| &node.kind) {
                 Some(FormattingNodeKind::BlockContainer { .. }) => self
                     .layout_block_with_containing_height(
@@ -368,7 +367,7 @@ impl<'a> Solver<'a> {
                         positioning_containing_rtl,
                         containing.origin.y,
                         depth,
-                        Some(forced_content_width),
+                        forced_content_width,
                         // Grid items are in-flow: their percentage heights are
                         // definite only against a definite grid height
                         // (CSS 2 §10.5).
@@ -417,7 +416,6 @@ impl<'a> Solver<'a> {
             });
         }
 
-        let row_axis = size_axis(&rows, specified_height, row_gap, &row_contributions);
         // CSS Grid §12.2: align-content distributes the block-axis free space
         // after track sizing, just as justify-content does on the inline axis.
         // An auto-height grid has no definite remaining space to distribute.
@@ -430,13 +428,19 @@ impl<'a> Solver<'a> {
                 AlignContent::SpaceBetween => JustifyContent::SpaceBetween,
                 AlignContent::SpaceAround => JustifyContent::SpaceAround,
                 AlignContent::SpaceEvenly => JustifyContent::SpaceEvenly,
-                AlignContent::Normal
-                | AlignContent::Stretch
-                | AlignContent::Start
-                | AlignContent::FlexStart => JustifyContent::Start,
+                AlignContent::Normal => JustifyContent::Normal,
+                AlignContent::Stretch => JustifyContent::Stretch,
+                AlignContent::Start | AlignContent::FlexStart => JustifyContent::Start,
             },
-            _ => JustifyContent::Start,
+            _ => JustifyContent::Normal,
         };
+        let row_axis = size_axis(
+            &rows,
+            specified_height,
+            row_gap,
+            &row_contributions,
+            matches!(align, JustifyContent::Normal | JustifyContent::Stretch),
+        );
         let free_block =
             specified_height.map_or(0.0, |height| (height - row_axis.extent()).max(0.0));
         let (align_offset, extra_row_gap) =
@@ -525,7 +529,7 @@ impl<'a> Solver<'a> {
                 minimum: 0.0,
                 factor: *factor,
             },
-            GridTrack::Breadth(GridTrackBreadth::Auto) => TrackSizing::Intrinsic { minimum: 0.0 },
+            GridTrack::Breadth(GridTrackBreadth::Auto) => TrackSizing::Auto { minimum: 0.0 },
             GridTrack::Breadth(GridTrackBreadth::LengthPercentage(value)) => self
                 .resolve_grid_length(value, available, property, source)
                 .map_or(TrackSizing::Intrinsic { minimum: 0.0 }, TrackSizing::Fixed),
@@ -538,7 +542,7 @@ impl<'a> Solver<'a> {
                         minimum,
                         factor: *factor,
                     },
-                    GridTrackBreadth::Auto => TrackSizing::Intrinsic { minimum },
+                    GridTrackBreadth::Auto => TrackSizing::Auto { minimum },
                     GridTrackBreadth::LengthPercentage(maximum) => self
                         .resolve_grid_length(maximum, available, property, source)
                         .map_or(TrackSizing::Intrinsic { minimum }, |maximum| {
@@ -823,7 +827,7 @@ fn grow_grid_columns(
     while columns.len() < target {
         let implicit_index = columns.len().saturating_sub(template_column_count);
         let track = if auto_columns.is_empty() {
-            TrackSizing::Intrinsic { minimum: 0.0 }
+            TrackSizing::Auto { minimum: 0.0 }
         } else {
             auto_columns[implicit_index % auto_columns.len()]
         };
@@ -878,6 +882,7 @@ fn grid_content_offsets(justify: JustifyContent, free: f32, count: usize) -> (f3
         // `normal` stretches auto tracks; the track sizer already gives
         // flexible tracks the remaining space, so it resolves to `start` here.
         JustifyContent::Normal
+        | JustifyContent::Stretch
         | JustifyContent::FlexStart
         | JustifyContent::Start
         | JustifyContent::SpaceBetween
