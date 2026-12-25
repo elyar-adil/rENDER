@@ -1011,7 +1011,14 @@ mod tests {
             extent,
         );
         queue.submit([encoder.finish()]);
-        assert_partial_readback(&device, &readback, stride, extent, &base_rgba, &updated_rgba);
+        assert_partial_readback(
+            &device,
+            &readback,
+            stride,
+            extent,
+            &base_rgba,
+            &updated_rgba,
+        );
         eprintln!("GPU_VALIDATION_PASS all 195 pixels match, including unchanged edges");
     }
 

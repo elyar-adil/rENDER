@@ -31,21 +31,21 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD^{tree})" != "$(git rev-parse HEAD^2^{tree})"
-          test "$(git rev-parse HEAD^1)" = "2f7cdda80ece22409940a30fa8d4e03ff583de84"
-          test "$(git rev-parse HEAD^2^{tree})" = "1690f4b4856fca1abc8cd40b84126ca433af7ea2"
+          test "$(git rev-parse HEAD^1)" = "8e32a52b2eb8ec3ca333eaf872b62a2c43e0f6db"
+          test "$(git rev-parse HEAD^2^{tree})" = "e7838a2586064eeaddd2234ed467b3f58dd894d5"
           test "$(git rev-parse HEAD^2^1)" = "4070ef407d8c610e7fca3233e374a803c951284f"
           test "$(git diff --name-only HEAD^2 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.101.0
           components: clippy, rustfmt
-      - name: Verify toolchain and install existing native AVIF dependency
+      - name: Verify toolchain and install native AVIF and Mesa Vulkan validation dependencies
         id: inputs
         run: |
           rustc --version
           rustc --version | grep -E '^rustc 1\.101\.0 '
           sudo apt-get update
-          sudo apt-get install -y pkg-config libdav1d-dev
+          sudo apt-get install -y pkg-config libdav1d-dev libvulkan1 mesa-vulkan-drivers
           pkg-config --atleast-version=1.3.0 dav1d
       - name: GPU span and presenter unit tests
         shell: bash
