@@ -8,6 +8,7 @@ use super::{
 };
 use render_core::paint::{Color, DisplayCommand, DisplayList};
 
+mod cpu_inplace;
 mod reuse;
 
 const MAX_TILE_COMMANDS: usize = 4096;
