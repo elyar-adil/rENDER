@@ -75,7 +75,7 @@ fn observe_persistence(version: &str, fields: &[&str]) -> bool {
                     }
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                     Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
-                        old_closed = true
+                        old_closed = true;
                     }
                     Err(error) => panic!("old socket peek: {error}"),
                 }
