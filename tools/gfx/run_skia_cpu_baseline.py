@@ -77,8 +77,16 @@ def run_rust(binary: Path, source: Path, work: Path, fixture: str, deadline: flo
                    RENDER_GFX_SKIA_FIXTURE_FILTER=fixture)
         output = runs([binary, TEST, "--exact", "--ignored", "--nocapture"], deadline, env)
         require(f"RENDER_SKIA_MEASURE_PASS fixture={fixture}" in output, "Rust measure marker")
-        check_series(output, "RENDER_SKIA_CPU_SAMPLE ", fixture, {"full", "retained_owned"})
-        require(len(marker_lines(output, "RENDER_SKIA_CPU_BASELINE ")) == 2, "Rust summaries")
+        require(f"RENDER_CPU_INPLACE_BENCH_PASS fixture={fixture}" in output, "exact in-place allocation/pixel marker")
+        check_series(output, "RENDER_SKIA_CPU_SAMPLE ", fixture,
+                     {"full", "retained_owned", "fast_full_prepared", "fast_full_lower",
+                      "retained_inplace", "retained_inplace_lower"})
+        require(len(marker_lines(output, "RENDER_SKIA_CPU_BASELINE ")) == 6, "Rust summaries")
+        work_rows = marker_lines(output, "RENDER_CPU_DIRECT_WORK ")
+        require(len(work_rows) == 8, "missing full/inplace actual work counters")
+        in_place = [row for row in work_rows if "path=retained_inplace" in row]
+        require(len(in_place) == 4 and all("dirty_pixels: 480," in row and
+                "surface_allocations: 0" in row for row in in_place), "in-place work counters")
         verify_inputs(source, Path(generated), fixture)
 
 def run_skia(binary: Path, source: Path, fixture: str, deadline: float) -> None:
@@ -122,7 +130,7 @@ def main() -> None:
     require(baseline_hashes == {n: sha(args.fixture_dir/n) for n in names},
             "baseline fixture inputs modified")
     print("SKIA_CROSS_BACKEND_PASS 16 paired fixture blocks, 32 invocations, "
-          "672 render-core and 1008 native Skia raw samples")
+          "2016 render-core and 1008 native Skia raw samples")
 
 if __name__ == "__main__":
     main()
