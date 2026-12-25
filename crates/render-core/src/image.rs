@@ -587,11 +587,29 @@ pub fn sniff_image_format(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
+// Ordinary images and lazy planar readback retain their original owned
+// storage. Only finished SVG rasters share immutable packed RGBA. Moving a
+// Vec into Arc does not reallocate or copy its pixel buffer.
+#[derive(Clone, Debug)]
+enum PackedPixels {
+    Owned(Vec<Color>),
+    SharedSvg(Arc<Vec<Color>>),
+}
+
+impl PackedPixels {
+    fn as_slice(&self) -> &[Color] {
+        match self {
+            Self::Owned(pixels) => pixels,
+            Self::SharedSvg(pixels) => pixels.as_slice(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DecodedImage {
     width: u32,
     height: u32,
-    pixels: OnceLock<Vec<Color>>,
+    pixels: OnceLock<PackedPixels>,
     planar: Option<Arc<render_js::video::decoder::PlanarVideoFrame>>,
     video_frame: bool,
 }
@@ -602,7 +620,7 @@ impl PartialEq for DecodedImage {
             && match (&self.planar, &other.planar) {
                 (Some(a), Some(b)) if a == b => true,
                 _ => match (self.pixels.get(), other.pixels.get()) {
-                    (Some(a), Some(b)) => a == b,
+                    (Some(a), Some(b)) => a.as_slice() == b.as_slice(),
                     _ => (0..self.height)
                         .all(|y| (0..self.width).all(|x| self.pixel(x, y) == other.pixel(x, y))),
                 },
@@ -622,6 +640,26 @@ impl DecodedImage {
         height: u32,
         pixels: Vec<Color>,
     ) -> Result<Self, ImageDecodeError> {
+        Self::from_packed_pixels(width, height, pixels, false)
+    }
+
+    // The SVG renderer has completed all mutation before transferring this
+    // owned Vec. Every later reader (including image-store clones) receives
+    // immutable access and continues to reserve the full logical image bytes.
+    pub(crate) fn from_svg_pixels(
+        width: u32,
+        height: u32,
+        pixels: Vec<Color>,
+    ) -> Result<Self, ImageDecodeError> {
+        Self::from_packed_pixels(width, height, pixels, true)
+    }
+
+    fn from_packed_pixels(
+        width: u32,
+        height: u32,
+        pixels: Vec<Color>,
+        share_svg: bool,
+    ) -> Result<Self, ImageDecodeError> {
         let expected = pixel_len(width, height).ok_or(ImageDecodeError::DimensionOverflow)?;
         if pixels.len() != expected {
             return Err(ImageDecodeError::PixelBufferLength {
@@ -632,7 +670,11 @@ impl DecodedImage {
         Ok(Self {
             width,
             height,
-            pixels: OnceLock::from(pixels),
+            pixels: OnceLock::from(if share_svg {
+                PackedPixels::SharedSvg(Arc::new(pixels))
+            } else {
+                PackedPixels::Owned(pixels)
+            }),
             planar: None,
             video_frame: false,
         })
@@ -664,7 +706,7 @@ impl DecodedImage {
         Ok(Self {
             width,
             height,
-            pixels: OnceLock::from(pixels),
+            pixels: OnceLock::from(PackedPixels::Owned(pixels)),
             planar: None,
             video_frame: false,
         })
@@ -727,18 +769,20 @@ impl DecodedImage {
 
     #[must_use]
     pub fn pixels(&self) -> &[Color] {
-        self.pixels.get_or_init(|| {
-            self.planar.as_ref().map_or_else(Vec::new, |frame| {
-                (0..self.height)
-                    .flat_map(|y| {
-                        (0..self.width).map(move |x| {
-                            let p = frame.rgba_at(x, y).unwrap_or([0, 0, 0, 0]);
-                            Color::rgba(p[0], p[1], p[2], p[3])
+        self.pixels
+            .get_or_init(|| {
+                PackedPixels::Owned(self.planar.as_ref().map_or_else(Vec::new, |frame| {
+                    (0..self.height)
+                        .flat_map(|y| {
+                            (0..self.width).map(move |x| {
+                                let p = frame.rgba_at(x, y).unwrap_or([0, 0, 0, 0]);
+                                Color::rgba(p[0], p[1], p[2], p[3])
+                            })
                         })
-                    })
-                    .collect()
+                        .collect()
+                }))
             })
-        })
+            .as_slice()
     }
 
     #[must_use]
@@ -755,7 +799,7 @@ impl DecodedImage {
             .ok()?
             .checked_mul(usize::try_from(self.width).ok()?)?
             .checked_add(usize::try_from(x).ok()?)?;
-        self.pixels.get()?.get(index).copied()
+        self.pixels.get()?.as_slice().get(index).copied()
     }
 
     #[must_use]
@@ -2070,6 +2114,114 @@ mod tests {
             Some(poster_id),
             "the poster returns after the frame is gone"
         );
+    }
+
+    #[test]
+    fn svg_shared_pixel_transfer_is_zero_copy_and_ordinary_images_stay_owned() {
+        let pixels = vec![Color::rgba(17, 42, 224, 90); 32];
+        let address = pixels.as_ptr();
+        let shared = DecodedImage::from_svg_pixels(8, 4, pixels).unwrap();
+        assert_eq!(shared.pixels().as_ptr(), address);
+        let cloned = shared.clone();
+        assert!(std::ptr::eq(shared.pixels(), cloned.pixels()));
+        assert_eq!(shared, cloned);
+        assert_eq!(shared.decoded_bytes(), 8 * 4 * 4);
+        let owned = DecodedImage::from_pixels(8, 4, shared.pixels().to_vec()).unwrap();
+        let owned_cloned = owned.clone();
+        assert!(!std::ptr::eq(owned.pixels(), owned_cloned.pixels()));
+        assert_eq!(owned, owned_cloned);
+        assert_eq!(shared, owned);
+        assert_eq!(owned, shared);
+        assert_eq!(owned.decoded_bytes(), shared.decoded_bytes());
+        let ordinary = DecodedImage::from_rgba8(8, 4, &[255; 8 * 4 * 4]).unwrap();
+        assert!(!std::ptr::eq(ordinary.pixels(), ordinary.clone().pixels()));
+        drop(shared);
+        assert_eq!(cloned.pixel(5, 3), Some(Color::rgba(17, 42, 224, 90)));
+        assert_eq!(cloned.pixel(8, 0), None);
+        assert_eq!(
+            DecodedImage::from_svg_pixels(8, 4, vec![Color::BLACK]),
+            Err(ImageDecodeError::PixelBufferLength {
+                actual: 1,
+                expected: 32
+            })
+        );
+    }
+
+    #[test]
+    fn svg_shared_pixels_preserve_inline_owner_accounting_and_mutation() {
+        let mut dom = parse_document(
+            "<svg id='a' width='12' height='8' viewBox='0 0 12 8'><rect id='r' width='12' height='8' fill='red'/></svg><svg id='b' width='12' height='8' viewBox='0 0 12 8'><rect width='12' height='8' fill='blue'/></svg>",
+        )
+        .dom;
+        let limits = ImageLimits::default();
+        let discovery = super::inline_svg::discover_inline_svgs(&dom, limits);
+        assert_eq!(discovery.resources.len(), 2);
+        assert_eq!(discovery.diagnostics, []);
+        let mut images = ImageResources::default();
+        let (ids, diagnostics) = discovery.install(&mut images, limits);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(diagnostics, []);
+        let paired = &discovery.resources;
+        let logical_bytes = 12 * 8 * 4;
+        assert_eq!(images.decoded_bytes(), 2 * logical_bytes);
+        for raster in paired {
+            let loaded = images.get_for_node(raster.owner).unwrap();
+            assert!(std::ptr::eq(raster.image.pixels(), loaded.image.pixels()));
+            assert_eq!(&raster.image, loaded.image.as_ref());
+        }
+        let snapshot = images.clone();
+        for raster in paired {
+            assert!(std::ptr::eq(
+                images.get_for_node(raster.owner).unwrap().image.pixels(),
+                snapshot.get_for_node(raster.owner).unwrap().image.pixels()
+            ));
+        }
+        // Count only pointer-verified real operations, not an inferred
+        // full-process allocation count.
+        println!(
+            "svg_shared_pixels_verified: install={} store_snapshot={} logical_owner_bytes={}",
+            paired.len(),
+            paired.len(),
+            images.decoded_bytes()
+        );
+
+        // Even two owners of the exact same shared allocation reserve two
+        // logical image byte counts; a restricted store must reject the second.
+        let mut restricted = ImageResources::default();
+        let strict = ImageLimits {
+            max_total_decoded_bytes: logical_bytes,
+            ..limits
+        };
+        restricted
+            .insert(paired[0].key.clone(), paired[0].image.clone(), strict)
+            .unwrap();
+        assert!(
+            restricted
+                .insert(paired[1].key.clone(), paired[0].image.clone(), strict)
+                .is_err()
+        );
+        assert_eq!(restricted.len(), 1);
+        assert_eq!(restricted.decoded_bytes(), logical_bytes);
+
+        // Mutation installs a new source identity and pixels; the old shared
+        // snapshot remains immutable and retains its genuine color.
+        let rect = by_id(&dom, "r");
+        dom.set_attribute(rect, "fill", "green").expect("set fill");
+        let changed = super::inline_svg::discover_inline_svgs(&dom, limits);
+        let (new_ids, new_diagnostics) = changed.install(&mut images, limits);
+        assert_eq!(new_diagnostics, []);
+        assert_ne!(new_ids[0], ids[0]);
+        assert_eq!(new_ids[1], ids[1]);
+        let owner = paired[0].owner;
+        assert_eq!(
+            snapshot.get_for_node(owner).unwrap().image.pixel(5, 4),
+            Some(Color::rgb(255, 0, 0))
+        );
+        assert_eq!(
+            images.get_for_node(owner).unwrap().image.pixel(5, 4),
+            Some(Color::rgb(0, 128, 0))
+        );
+        assert_eq!(images.decoded_bytes(), 2 * logical_bytes);
     }
 
     #[test]
