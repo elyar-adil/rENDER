@@ -11,6 +11,7 @@ env:
 
 jobs:
   rust-core:
+    if: github.ref != 'refs/heads/validation/effect-crop'
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +92,7 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
+    if: github.ref != 'refs/heads/validation/effect-crop'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -158,6 +160,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
+    if: github.ref != 'refs/heads/validation/effect-crop'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -233,7 +236,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always()
+    if: always() && github.ref != 'refs/heads/validation/effect-crop'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -288,6 +291,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
+    if: github.ref != 'refs/heads/validation/effect-crop'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
@@ -473,3 +477,103 @@ jobs:
             ${{ runner.temp }}/wpt-css-flexbox-abspos-results.log
             ${{ runner.temp }}/wpt-flex-static-position-results.log
           if-no-files-found: error
+
+  effect-crop-focused:
+    # Temporary validation branch only, never a replacement for the complete
+    # normal master/PR WPT, Test262, workspace and performance gates.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/effect-crop'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+      RUST_TEST_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact source parent and workflow-only validation child
+        run: |
+          set -euo pipefail
+          mkdir -p validation-evidence
+          git rev-parse HEAD HEAD^{tree} HEAD^ HEAD^^{tree} | tee validation-evidence/source.txt
+          test "$(git rev-parse HEAD^^{tree})" = 820278373d1b8bff8976ba1720e9a5f2703a60d6
+          test "$(git diff --name-only HEAD^ HEAD)" = $'.github/workflows/perf.yml\n.github/workflows/rust.yml'
+          git diff HEAD^ HEAD --check
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.101.0'
+          components: rustfmt, clippy
+      - name: Install native image dependency and record toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev time util-linux
+          pkg-config --atleast-version=1.3.0 dav1d
+          rustc --version --verbose | tee validation-evidence/rustc.txt
+          cargo --version | tee validation-evidence/cargo.txt
+          test "$(rustc --version | cut -d' ' -f2)" = 1.101.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: effect-crop-validation-release
+          workspaces: |
+            . -> target
+      - name: Build the exact release raster test binary
+        id: compile
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p render-core --lib --no-run --message-format=json > validation-evidence/build.jsonl
+          python - <<'PYCODE'
+          import json, os, pathlib
+          rows = [json.loads(line) for line in pathlib.Path('validation-evidence/build.jsonl').read_text().splitlines()]
+          paths = {row['executable'] for row in rows
+                   if row.get('reason') == 'compiler-artifact' and row.get('executable')
+                   and row['target']['name'] == 'render_core' and row['profile']['test']}
+          if len(paths) != 1:
+              raise SystemExit(f'expected one exact release test binary, got {len(paths)}')
+          binary = pathlib.Path(paths.pop()).resolve(strict=True)
+          with open(os.environ['GITHUB_ENV'], 'a') as f:
+              f.write(f'FILTER_TEST_BINARY={binary}\n')
+          PYCODE
+      - name: Verify all independent raster assertions against original full reference
+        id: pixels
+        run: |
+          set -euo pipefail
+          sha256sum "$FILTER_TEST_BINARY" | tee validation-evidence/binary.sha256
+          "$FILTER_TEST_BINARY" --list > validation-evidence/test-list.txt
+          for test in \
+            sparse_filter_work_preserves_transparent_rgb_and_every_pixel \
+            filter_work_handles_empty_and_full_fallback_without_approximating \
+            sparse_filter_before_fractional_repeating_mask_matches_full_reference \
+            sparse_filter_document_matches_original_full_path_at_fractional_dpr \
+            filter_work_release_benchmark_arm; do
+            grep -Fx "paint::raster::tests::$test: test" validation-evidence/test-list.txt
+          done
+          "$FILTER_TEST_BINARY" paint::raster::tests:: --test-threads=1 --nocapture 2>&1 | tee validation-evidence/raster-tests.log
+          grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed;' validation-evidence/raster-tests.log
+      - name: Balanced release renderer profile with independent raw RGBA SHA256 and peak RSS
+        run: |
+          set -euo pipefail
+          timeout --signal=TERM --kill-after=5s 900s python tools/validate_filter_crop.py "$FILTER_TEST_BINARY" validation-evidence/benchmark 2>&1 | tee validation-evidence/benchmark.log
+          python -m json.tool validation-evidence/benchmark/measurements.json >/dev/null
+      - name: Formatting (same unmodified source)
+        if: always() && steps.compile.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check 2>&1 | tee validation-evidence/fmt.log
+      - name: Strict scoped release lint (same unmodified source)
+        if: always() && steps.compile.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cargo clippy --release --locked -p render-core --all-targets -- -D warnings 2>&1 | tee validation-evidence/clippy.log
+      - name: Upload generic validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: effect-crop-focused-${{ github.run_id }}
+          path: validation-evidence/
+          if-no-files-found: error
+          retention-days: 7

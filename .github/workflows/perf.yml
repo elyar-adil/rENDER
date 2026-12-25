@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   perf-smoke:
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    if: (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref != 'refs/heads/validation/effect-crop'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
