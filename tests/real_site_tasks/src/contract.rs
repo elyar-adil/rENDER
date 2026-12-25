@@ -14,10 +14,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use render_core::document::{AuthorStyleSource, DocumentDiagnosticCode};
-use render_core::dom::{Dom, NodeId};
+use render_core::dom::{Dom, NodeId, NodeKind};
 use render_core::html::HtmlDecodeDiagnosticCode;
 use render_core::image::ImageSource;
-use render_core::layout::{ClipMode, FragmentTree};
+use render_core::layout::{ClipMode, FragmentKind, FragmentTree, PhysicalRect};
 use render_core::script::{ScriptScheduling, ScriptSource};
 
 use crate::fixture::FormShape;
@@ -576,44 +576,75 @@ fn reading_order_columns(report: &mut Report, session: &Session) {
     let fragments = session.fragments();
     let reading = lines_in_reading_order(dom, fragments);
 
+    let visible_lines = reading
+        .iter()
+        .filter(|line| !line.line.text.trim().is_empty())
+        .count();
     report.require(
-        reading.len() >= session.fixture.min_ordered_lines,
+        visible_lines >= session.fixture.min_ordered_lines,
         format!(
-            "{label}: only {} text lines were laid out, so document order cannot be \
+            "{label}: only {visible_lines} visible text lines were laid out, so document order cannot be \
              checked against anything (the contract wants at least {})",
-            reading.len(),
             session.fixture.min_ordered_lines
         ),
     );
 
-    let columns = column_of_every_line(dom, &session.output.styles, fragments, &reading);
+    let columns = column_of_every_line(dom, &session.output.styles, &reading);
     let column_count = columns.len();
-    let mut comparisons = 0_usize;
+    let mut compared_sources = BTreeSet::new();
     for (column, lines) in &columns {
-        for band in line_bands(lines) {
-            for pair in band.windows(2) {
-                // Two lines of the **same** text node have the same rank, and
-                // their order is decided by inline layout - where the line broke,
-                // not by document order. The first version compared them and
-                // reported six wrapped paragraphs on the article page as out of
-                // order, which is not a thing.
-                if pair[0].dom_rank == pair[1].dom_rank {
-                    continue;
-                }
-                comparisons += 1;
-                report.require(
-                    pair[0].dom_rank < pair[1].dom_rank,
-                    format!(
-                        "{label}: text in the column at {column:?} is out of document order: \
-                         {:?} (rank {}) is painted to the right of {:?} (rank {}), which comes \
-                         later in the document",
-                        pair[1].line.text, pair[1].dom_rank, pair[0].line.text, pair[0].dom_rank
-                    ),
-                );
-            }
+        // These authored fixtures are horizontal LTR. Do not apply a left to
+        // right predicate to a different computed direction/writing mode.
+        // Failing the scope assertion is preferable to silently dropping a
+        // fixture's visible order coverage.
+        let supported = horizontal_ltr(session.output.styles.get(column));
+        report.require(
+            supported,
+            format!("{label}: unexpected non-horizontal-LTR fixture text context {column:?}"),
+        );
+        if !supported {
+            continue;
+        }
+        // Within-band relations are unchanged; flattening the ordered bands
+        // also checks the vertical transition between consecutive bands. The
+        // previous nested windows discarded that relation entirely.
+        for (before, after) in order_relations(lines) {
+            compared_sources.insert((before.dom_rank, after.dom_rank));
+            report.require(
+                before.dom_rank < after.dom_rank,
+                format!(
+                    "{label}: text in the column at {column:?} is out of document order: \
+                     {:?} (source {:?}, rank {}, rect {:?}) is visually before {:?} \
+                     (source {:?}, rank {}, rect {:?}), which comes earlier in the document",
+                    before.line.text,
+                    before.source,
+                    before.dom_rank,
+                    before.line.rect,
+                    after.line.text,
+                    after.source,
+                    after.dom_rank,
+                    after.line.rect
+                ),
+            );
         }
     }
 
+    let internal_relations = compared_sources.len();
+    // Atomic inline boxes have their own internal reading flow; the parent's
+    // actual inline-peer geometry is a separate relation from their glyph y.
+    // Normal-flow block siblings also carry an order relation across the
+    // paragraphs/sections which each formed an independent text context.
+    for relation in normal_flow_peer_relations(dom, &session.output.styles, fragments, &reading) {
+        compared_sources.insert((relation.before.last_rank, relation.after.first_rank));
+        report.require(
+            relation.before.last_rank < relation.after.first_rank
+                && peer_order_is_valid(relation.before.kind, relation.before.rect, relation.after.rect),
+            format!("{label}: authored {:?} normal-flow peers {:?} and {:?} under {:?} are out of visual order: {:?}, {:?}",
+                relation.before.kind, relation.before.node, relation.after.node, relation.parent,
+                relation.before.rect, relation.after.rect),
+        );
+    }
+    let comparisons = compared_sources.len();
     // The coverage requirement.
     //
     // Two earlier versions were both wrong and the measurement is what said so.
@@ -630,9 +661,8 @@ fn reading_order_columns(report: &mut Report, session: &Session) {
         comparisons >= session.fixture.min_order_comparisons,
         format!(
             "{label}: the document-order assertion checked only {comparisons} order relations \
-             over {} text lines in {column_count} columns, so most of the page is not being \
-             checked; the fixture declares at least {}",
-            reading.len(),
+             ({internal_relations} within contexts) over {visible_lines} visible text lines in {column_count} \
+             contexts, so most of the page is not being checked; the fixture declares at least {}",
             session.fixture.min_order_comparisons
         ),
     );
@@ -701,62 +731,168 @@ fn line_bands(lines: &[inspect::OrderedLine]) -> Vec<Vec<inspect::OrderedLine>> 
     bands
 }
 
-/// Assign every ordered line to the column it is painted in.
-///
-/// A **column** is the innermost block-level formatting context a line is
-/// painted in, where "block-level" is read from the **computed `display`** the
-/// engine produced, not guessed from geometry.
-///
-/// # Why computed `display` and not geometry
-///
-/// The first version of this walked the ancestor chain looking for a box with a
-/// side-by-side sibling, using the boxes' rectangles. The measurement rejected it
-/// immediately and for an instructive reason: a run of `inline-block` elements
-/// on one line of text is *also* a set of boxes side by side, so every `a` in a
-/// navigation bar became its own one-line "column". 68 requirements fired on the
-/// first fixture, and each one was the same bug wearing a different hat. The
-/// failure was not too strict - it was the check not meaning what it said.
-///
-/// The fix is to use the property that actually distinguishes them. An
-/// `inline-block` establishes an inline formatting context and its text is part
-/// of its parent's line, so it is *not* a column however wide it is. A `block`,
-/// `flex`, `grid` or `table-cell` box is. That distinction is in the computed
-/// style, it is what the specification calls block-level, and asking the engine
-/// for it means the check follows the cascade rather than second-guessing it.
-///
-/// One measured side effect worth recording: the *geometry* test was the more
-/// useful of the two at catching a real bug, and it did catch one - the two
-/// tables on the specification page were laid out overlapping. That check now
-/// lives in [`table_shapes`], where it can be stated against the table's own box
-/// rather than against a heuristic for "column".
+/// Preserve visual reading comparisons across and within the existing bands.
+/// Whitespace-only fragments may determine a line's geometry, but have no
+/// readable glyphs or independent source-order meaning. Keep the original
+/// band construction/order, then bridge them when comparing visible text.
+/// Repeated fragments of one DOM text node do not manufacture comparisons.
+fn order_relations(
+    lines: &[inspect::OrderedLine],
+) -> Vec<(inspect::OrderedLine, inspect::OrderedLine)> {
+    let ordered: Vec<_> = line_bands(lines)
+        .into_iter()
+        .flatten()
+        .filter(|entry| !entry.line.text.trim().is_empty())
+        .collect();
+    ordered
+        .windows(2)
+        .filter(|pair| pair[0].dom_rank != pair[1].dom_rank)
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::{inspect, order_relations};
+    use render_core::dom::NodeId;
+    use render_core::layout::PhysicalRect;
+
+    fn line(rank: usize, x: f32, y: f32) -> inspect::OrderedLine {
+        inspect::OrderedLine {
+            source: NodeId::from_u64(u64::try_from(rank).expect("test rank")),
+            dom_rank: rank,
+            line: inspect::TextLine {
+                rect: PhysicalRect::new(x, y, 30.0, 12.0),
+                text: format!("rank {rank}"),
+                font_size: 12.0,
+            },
+        }
+    }
+
+    #[test]
+    fn normal_flow_peer_geometry_rejects_inversion_and_overlap() {
+        use super::{FlowPeerKind, peer_order_is_valid};
+        let rect = |x, y| PhysicalRect::new(x, y, 30.0, 20.0);
+        assert!(peer_order_is_valid(
+            FlowPeerKind::Block,
+            rect(0.0, 0.0),
+            rect(0.0, 20.0)
+        ));
+        assert!(!peer_order_is_valid(
+            FlowPeerKind::Block,
+            rect(0.0, 20.0),
+            rect(0.0, 0.0)
+        ));
+        assert!(!peer_order_is_valid(
+            FlowPeerKind::Block,
+            rect(0.0, 0.0),
+            rect(0.0, 10.0)
+        ));
+        // Independent atomic inline baselines may differ by more than a line.
+        assert!(peer_order_is_valid(
+            FlowPeerKind::AtomicInline,
+            rect(0.0, 40.0),
+            rect(40.0, 0.0)
+        ));
+        assert!(peer_order_is_valid(
+            FlowPeerKind::AtomicInline,
+            rect(40.0, 0.0),
+            rect(0.0, 20.0)
+        ));
+        assert!(!peer_order_is_valid(
+            FlowPeerKind::AtomicInline,
+            rect(40.0, 0.0),
+            rect(0.0, 0.0)
+        ));
+        assert!(!peer_order_is_valid(
+            FlowPeerKind::AtomicInline,
+            rect(0.0, 0.0),
+            rect(10.0, 0.0)
+        ));
+    }
+
+    #[test]
+    fn invisible_whitespace_cannot_hide_visible_reading_inversions() {
+        let mut blank = line(99, 40.0, 0.0);
+        blank.line.text = " ".to_owned();
+        let horizontal = [line(2, 0.0, 0.0), blank.clone(), line(1, 80.0, 0.0)];
+        let horizontal_pairs = order_relations(&horizontal);
+        assert_eq!(horizontal_pairs.len(), 1);
+        assert_eq!(
+            (
+                horizontal_pairs[0].0.dom_rank,
+                horizontal_pairs[0].1.dom_rank
+            ),
+            (2, 1)
+        );
+        // An entire whitespace-only band must not create artificial coverage
+        // or hide a visible inversion between the surrounding bands.
+        blank.line.rect.origin.y = 24.0;
+        let vertical = [line(2, 0.0, 0.0), blank, line(1, 0.0, 48.0)];
+        let vertical_pairs = order_relations(&vertical);
+        assert_eq!(vertical_pairs.len(), 1);
+        assert_eq!(
+            (vertical_pairs[0].0.dom_rank, vertical_pairs[0].1.dom_rank),
+            (2, 1)
+        );
+    }
+
+    #[test]
+    fn reading_order_checks_same_band_and_cross_band_inversions() {
+        let cases = [
+            (
+                vec![line(3, 0.0, 24.0), line(2, 40.0, 1.0), line(1, 0.0, 0.0)],
+                vec![(1, 2), (2, 3)],
+            ),
+            // The layout order is 1,3,2: the original within-band check
+            // accepted 1<3, but the vertical transition must reject 3>2.
+            (
+                vec![line(2, 0.0, 24.0), line(3, 40.0, 1.0), line(1, 0.0, 0.0)],
+                vec![(1, 3), (3, 2)],
+            ),
+            // Preserve the prior horizontal inversion signal too.
+            (
+                vec![line(3, 0.0, 24.0), line(1, 40.0, 1.0), line(2, 0.0, 0.0)],
+                vec![(2, 1), (1, 3)],
+            ),
+            // Wrapped fragments of the same text node count once, not twice.
+            (
+                vec![line(1, 0.0, 0.0), line(1, 0.0, 24.0), line(2, 0.0, 48.0)],
+                vec![(1, 2)],
+            ),
+        ];
+        for (index, (lines, expected)) in cases.into_iter().enumerate() {
+            let actual: Vec<_> = order_relations(&lines)
+                .into_iter()
+                .map(|(a, b)| (a.dom_rank, b.dom_rank))
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(actual.iter().all(|(a, b)| a < b), index == 0 || index == 3);
+        }
+    }
+}
+
+/// Group text by the innermost formatting context that actually lays it out.
+/// Atomic inline boxes (`inline-block`, `inline-flex`, `inline-grid`,
+/// `inline-table`) establish independent internal formatting contexts. Their
+/// children can have different baselines/line boxes from neighboring atomic
+/// boxes in the same parent inline run, so their internal text y coordinates
+/// must not be compared to one another. The outer sibling geometry is checked
+/// independently by `normal_flow_peer_relations`.
 fn column_of_every_line(
     dom: &Dom,
     styles: &std::collections::BTreeMap<NodeId, render_core::css::computed::ComputedStyle>,
-    fragments: &FragmentTree,
     reading: &[inspect::OrderedLine],
 ) -> Vec<(NodeId, Vec<inspect::OrderedLine>)> {
     let mut columns: BTreeMap<NodeId, Vec<inspect::OrderedLine>> = BTreeMap::new();
     for line in reading {
-        let Some(source) = text_node_of(line, fragments) else {
-            continue;
-        };
-        let column = column_ancestor(dom, styles, source);
-        let key = column.unwrap_or(source);
+        // The fragment carries its real source identity. Matching by equal
+        // text and rect could assign two overlapping identical fragments to
+        // the first node, silently corrupting the column and its coverage.
+        let key = column_ancestor(dom, styles, line.source).unwrap_or(line.source);
         columns.entry(key).or_default().push(line.clone());
     }
     columns.into_iter().collect()
-}
-
-/// The DOM node a text line's fragment was attributed to.
-fn text_node_of(line: &inspect::OrderedLine, fragments: &FragmentTree) -> Option<NodeId> {
-    fragments
-        .iter()
-        .find(|fragment| {
-            matches!(fragment.kind, render_core::layout::FragmentKind::Text(_))
-                && fragment.rect == line.line.rect
-                && matches!(&fragment.kind, render_core::layout::FragmentKind::Text(data) if data.text == line.line.text)
-        })
-        .and_then(|fragment| fragment.source)
 }
 
 /// The innermost ancestor of `source` that establishes a block-level
@@ -770,7 +906,16 @@ fn column_ancestor(
     styles: &std::collections::BTreeMap<NodeId, render_core::css::computed::ComputedStyle>,
     source: NodeId,
 ) -> Option<NodeId> {
-    let mut current = dom.parent(source)?;
+    // Generated control text may belong to the element itself (for example
+    // an input placeholder), not to a separate DOM text node.
+    let mut current = if dom
+        .node(source)
+        .is_some_and(|node| matches!(node.kind(), NodeKind::Element(_)))
+    {
+        source
+    } else {
+        dom.parent(source)?
+    };
     let mut guard = 0_usize;
     loop {
         guard += 1;
@@ -784,35 +929,203 @@ fn column_ancestor(
     }
 }
 
-/// Whether a computed style establishes a block-level formatting context.
-///
-/// The set is the outer display types that lay their own content out in one
-/// column, plus `flow-root` and `table-cell`, which are block-level for this
-/// purpose. `inline`, `inline-block` and `inline-flex` do not: their content
-/// participates in a line box built by the parent, which is the whole
-/// distinction this check rests on.
+/// The reduced fixtures author horizontal left-to-right layout. This is not
+/// a universal bidi/vertical-writing reading-order implementation.
+fn horizontal_ltr(style: Option<&render_core::css::computed::ComputedStyle>) -> bool {
+    let value = |name| style.and_then(|s| s.get(name)).map(|v| v.css_text());
+    matches!(value("direction"), None | Some("ltr"))
+        && matches!(value("writing-mode"), None | Some("horizontal-tb"))
+}
+
+/// A computed display that establishes the box's independent text context.
 fn establishes_a_column(style: Option<&render_core::css::computed::ComputedStyle>) -> bool {
-    let Some(style) = style else {
-        return false;
-    };
-    let Some(display) = style.get("display") else {
-        return false;
-    };
-    let text = format!("{display:?}");
-    // The computed value's Debug spelling carries `css_text: "..."`; reading the
-    // text out of it avoids depending on a `Display` impl that the type does not
-    // have, and the value is the engine's own serialisation either way.
-    let Some(start) = text.find("css_text: \"") else {
-        return false;
-    };
-    let rest = &text[start + "css_text: \"".len()..];
-    let Some(end) = rest.find('"') else {
+    let Some(display) = style.and_then(|s| s.get("display")) else {
         return false;
     };
     matches!(
-        &rest[..end],
-        "block" | "flow-root" | "table-cell" | "table-caption" | "list-item" | "flex" | "grid"
+        display.css_text(),
+        "block"
+            | "flow-root"
+            | "table-cell"
+            | "table-caption"
+            | "list-item"
+            | "flex"
+            | "grid"
+            | "inline-block"
+            | "inline-flex"
+            | "inline-grid"
+            | "inline-table"
     )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowPeerKind {
+    Block,
+    AtomicInline,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FlowPeer {
+    node: NodeId,
+    kind: FlowPeerKind,
+    rect: PhysicalRect,
+    first_rank: usize,
+    last_rank: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FlowRelation {
+    parent: NodeId,
+    before: FlowPeer,
+    after: FlowPeer,
+}
+
+/// For the supported normal-flow fixtures, nonnegative-margin static blocks
+/// stack vertically. Atomic inlines can share a row despite different baseline
+/// y positions, or wrap to a subsequent line when widths don't fit.
+fn peer_order_is_valid(kind: FlowPeerKind, a: PhysicalRect, b: PhysicalRect) -> bool {
+    let below = a.origin.y + a.size.height <= b.origin.y + 0.01;
+    match kind {
+        FlowPeerKind::Block => below,
+        FlowPeerKind::AtomicInline => a.origin.x + a.size.width <= b.origin.x + 0.01 || below,
+    }
+}
+
+/// Relations between actual visible authored sibling blocks/atomic inlines in
+/// one normal-flow parent. Do not impose a vertical order across flex/grid/table
+/// siblings, multi-columns, floats, positioned boxes, RTL/vertical writing, or
+/// deliberately negative margins. Those have different ordering rules and
+/// existing fixture-specific geometry checks. Use final reachable boxes, not
+/// tentative measurement fragments.
+fn normal_flow_peer_relations(
+    dom: &Dom,
+    styles: &BTreeMap<NodeId, render_core::css::computed::ComputedStyle>,
+    fragments: &FragmentTree,
+    reading: &[inspect::OrderedLine],
+) -> Vec<FlowRelation> {
+    let visible: Vec<_> = reading
+        .iter()
+        .filter(|line| !line.line.text.trim().is_empty())
+        .collect();
+    let mut relations = Vec::new();
+    for parent in inspect::elements(dom) {
+        let Some(style) = styles.get(&parent) else {
+            continue;
+        };
+        let value = |name| style.get(name).map(|v| v.css_text());
+        if !matches!(
+            value("display"),
+            Some(
+                "block"
+                    | "flow-root"
+                    | "list-item"
+                    | "inline-block"
+                    | "table-cell"
+                    | "table-caption"
+            )
+        ) || !horizontal_ltr(Some(style))
+            || !matches!(value("column-count"), None | Some("auto" | "1"))
+            || !matches!(value("column-width"), None | Some("auto"))
+        {
+            continue;
+        }
+        let mut previous: Option<FlowPeer> = None;
+        for &node in dom.children(parent).unwrap_or_default() {
+            let Some(dom_node) = dom.node(node) else {
+                continue;
+            };
+            // Inter-element whitespace doesn't interrupt an inline run. A
+            // visible text node does, and is checked by the text context.
+            if let NodeKind::Text(text) = dom_node.kind() {
+                if !text.trim().is_empty() {
+                    previous = None;
+                }
+                continue;
+            }
+            let Some(child) = styles.get(&node) else {
+                continue;
+            };
+            let value = |name| child.get(name).map(|v| v.css_text());
+            let kind = match value("display") {
+                Some("block" | "flow-root" | "list-item" | "flex" | "grid" | "table") => {
+                    FlowPeerKind::Block
+                }
+                Some("inline-block" | "inline-flex" | "inline-grid" | "inline-table") => {
+                    FlowPeerKind::AtomicInline
+                }
+                Some("none") => continue,
+                _ => {
+                    previous = None;
+                    continue;
+                }
+            };
+            if !matches!(value("position"), None | Some("static"))
+                || !matches!(value("float"), None | Some("none"))
+            {
+                previous = None;
+                continue;
+            }
+            let geometry = fragments.reachable_fragments().find_map(|f| {
+                if f.source == Some(node)
+                    && let FragmentKind::Box(g) = &f.kind
+                {
+                    Some(g)
+                } else {
+                    None
+                }
+            });
+            let Some(geometry) = geometry else {
+                previous = None;
+                continue;
+            };
+            let rect = geometry.border_rect();
+            if geometry.margin.top < 0.0
+                || geometry.margin.bottom < 0.0
+                || geometry.margin.left < 0.0
+                || geometry.margin.right < 0.0
+                || rect.size.width <= 0.0
+                || rect.size.height <= 0.0
+            {
+                previous = None;
+                continue;
+            }
+            let mut ranks = visible
+                .iter()
+                .filter(|line| {
+                    line.source == node || inspect::is_descendant(dom, line.source, node)
+                })
+                .map(|line| line.dom_rank);
+            let Some(first) = ranks.next() else {
+                // No readable content: don't create a relation/coverage. Keep
+                // the previous peer of the same kind across an image/empty box.
+                if previous.is_some_and(|p| p.kind != kind) {
+                    previous = None;
+                }
+                continue;
+            };
+            let (first_rank, last_rank) = ranks.fold((first, first), |(lo, hi), rank| {
+                (lo.min(rank), hi.max(rank))
+            });
+            let peer = FlowPeer {
+                node,
+                kind,
+                rect,
+                first_rank,
+                last_rank,
+            };
+            if let Some(before) = previous
+                && before.kind == peer.kind
+            {
+                relations.push(FlowRelation {
+                    parent,
+                    before,
+                    after: peer,
+                });
+            }
+            previous = Some(peer);
+        }
+    }
+    relations
 }
 
 /// The extra resource shapes the portal fixture is required to preserve.

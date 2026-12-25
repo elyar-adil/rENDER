@@ -22,6 +22,8 @@
 
 use std::collections::BTreeMap;
 
+use render_core::font_face::{FontFormat, FontSource};
+
 use real_site_tasks::contract;
 use real_site_tasks::diagnostic_set::{self, Expectation};
 use real_site_tasks::diagnostics::{Kind, Stage};
@@ -31,7 +33,7 @@ use real_site_tasks::fixture::{
     ZHIHU_HOME,
 };
 use real_site_tasks::harness::{Session, contract_viewport};
-use real_site_tasks::inspect;
+use real_site_tasks::inspect::{self, box_of, select};
 
 fn assert_contract(fixture: &'static RealSiteFixture) {
     let session = Session::load(fixture);
@@ -57,6 +59,203 @@ fn zhihu_home_page_shape_renders_offline() {
 #[test]
 fn zhihu_article_page_shape_renders_offline() {
     assert_contract(&ZHIHU_ARTICLE);
+}
+
+/// An independently authored block-flow oracle for the article fixture. Its
+/// source stylesheet deliberately stacks article, rail and comments. Require
+/// the source's actual content and geometry, not a count engineered to satisfy
+/// the generic reading-order coverage floor.
+#[test]
+fn zhihu_article_keeps_authored_content_and_stacked_block_geometry() {
+    use real_site_tasks::inspect::{
+        LaidOutBox, normalized_text, subtree_text, subtree_text_node_lines,
+    };
+    use render_core::dom::NodeId;
+
+    let session = Session::load(&ZHIHU_ARTICLE);
+    let dom = session.document.dom();
+    let unique = |selector: &str| {
+        let nodes = select(dom, selector);
+        assert_eq!(nodes.len(), 1, "authored one {selector}");
+        nodes[0]
+    };
+    let laid_out = |node: NodeId| -> LaidOutBox {
+        let geometry = box_of(session.fragments(), node).expect("authored element has a box");
+        assert!(
+            geometry.border.size.width > 0.0 && geometry.border.size.height > 0.0,
+            "empty authored box {node:?}"
+        );
+        geometry
+    };
+    let vertical = |nodes: &[NodeId], label: &str| {
+        assert!(nodes.len() >= 2, "non-vacuous {label}");
+        for pair in nodes.windows(2) {
+            let a = laid_out(pair[0]).border;
+            let b = laid_out(pair[1]).border;
+            assert!(
+                a.origin.y + a.size.height <= b.origin.y + 0.01,
+                "{label}: authored blocks reordered or overlap: {a:?}, {b:?}"
+            );
+        }
+    };
+    let visible_lines = |node: NodeId| {
+        let expected: String = subtree_text(dom, node)
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(!expected.is_empty(), "nonempty authored text {node:?}");
+        let lines = subtree_text_node_lines(dom, session.fragments(), node);
+        assert!(!lines.is_empty(), "no visible authored text {node:?}");
+        let actual: String = lines
+            .iter()
+            .flat_map(|line| line.text.chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "authored text missing or reordered in {node:?}"
+        );
+        lines
+    };
+    let text_complete = |node: NodeId| {
+        let lines = visible_lines(node);
+        let area = laid_out(node).border;
+        for line in &lines {
+            let rect = line.rect;
+            assert!(
+                rect.size.width > 0.0 && rect.size.height > 0.0,
+                "empty authored text fragment"
+            );
+            assert!(
+                rect.origin.y >= area.origin.y - 0.01
+                    && rect.origin.y + rect.size.height <= area.origin.y + area.size.height + 0.01
+                    && rect.origin.x >= area.origin.x - 0.01
+                    && rect.origin.x + rect.size.width <= area.origin.x + area.size.width + 0.01,
+                "authored text fragment escapes its block: {rect:?}, {area:?}"
+            );
+        }
+    };
+    let header = unique(".page-head");
+    let header_items = [
+        unique(".page-head .logo"),
+        unique(".page-head .top-links"),
+        unique(".page-head .search"),
+    ];
+    for pair in header_items.windows(2) {
+        let a = laid_out(pair[0]).border;
+        let b = laid_out(pair[1]).border;
+        assert!(
+            a.origin.x + a.size.width <= b.origin.x + 0.01,
+            "header navigation overlaps: {a:?}, {b:?}"
+        );
+    }
+    let article = unique(".article");
+    let rail = unique(".rail");
+    let comments = unique(".comments");
+    let footer = unique(".page-foot");
+    vertical(
+        &[header, article, rail, comments, footer],
+        "header/article/rail/comments/footer",
+    );
+    for (node, width) in [
+        (article, 700.0),
+        (rail, 700.0),
+        (comments, 1000.0),
+        (footer, 1000.0),
+    ] {
+        let rect = laid_out(node).border;
+        assert!(
+            (rect.origin.x - 140.0).abs() < 0.01 && (rect.size.width - width).abs() < 0.01,
+            "authored main column x/width: {rect:?}, expected x=140 width={width}"
+        );
+    }
+    let sections = [
+        ("#system-fonts", "系统字体是第一个变量", 2, false),
+        ("#candidate-images", "候选图片也要确定", 1, true),
+        ("#human-baseline", "基线只能由人来确认", 2, false),
+        ("#structural-assertions", "可复现的结构断言", 2, false),
+    ];
+    let title = unique(".article-title");
+    let byline = unique(".article-byline");
+    let cover = unique(".article-cover");
+    text_complete(title);
+    text_complete(byline);
+    let mut article_children = vec![title, byline, cover];
+    let mut seen_paragraphs = 0;
+    for (selector, heading_text, paragraph_count, has_figure) in sections {
+        article_children.push(unique(selector));
+        let heading = unique(&format!("{selector} > h2"));
+        assert_eq!(normalized_text(&subtree_text(dom, heading)), heading_text);
+        text_complete(heading);
+        let paragraphs = select(dom, &format!("{selector} > p.article-text"));
+        assert_eq!(
+            paragraphs.len(),
+            paragraph_count,
+            "authored paragraphs in {selector}"
+        );
+        seen_paragraphs += paragraphs.len();
+        for node in &paragraphs {
+            text_complete(*node);
+        }
+        let mut section_children = vec![heading];
+        section_children.extend(paragraphs);
+        let figures = select(dom, &format!("{selector} > img.article-figure"));
+        assert_eq!(
+            figures.len(),
+            usize::from(has_figure),
+            "authored figure in {selector}"
+        );
+        section_children.extend(figures);
+        vertical(&section_children, selector);
+    }
+    assert_eq!(seen_paragraphs, 7);
+    vertical(&article_children, "article children");
+    let rail_cards = select(dom, ".rail > .rail-card");
+    assert_eq!(rail_cards.len(), 2);
+    vertical(&rail_cards, "rail cards");
+    let comment_items = select(dom, ".comments > .comment-item");
+    assert_eq!(comment_items.len(), 5);
+    let mut comment_children = vec![unique(".comments > h2")];
+    comment_children.extend(comment_items);
+    comment_children.push(unique(".comments > .comment-form"));
+    vertical(&comment_children, "comments and composer");
+    let comment_texts = select(dom, ".comment-text");
+    assert_eq!(comment_texts.len(), 5);
+    for node in comment_texts {
+        text_complete(node);
+    }
+    let rail_links = select(dom, ".rail .rail-list li");
+    assert_eq!(rail_links.len(), 4);
+    vertical(&rail_links, "table of contents entries");
+    for node in rail_links {
+        // The authored rail has a fixed 24px li with inherited 26px line
+        // height and visible overflow. That deliberately overflows by 2px;
+        // the reference line box must match the CSS, not be clipped to 24px.
+        let style = &session.output.styles[&node];
+        assert_eq!(style.get("height").map(|v| v.css_text()), Some("24px"));
+        assert_eq!(style.get("line-height").map(|v| v.css_text()), Some("26px"));
+        let area = laid_out(node).border;
+        let lines = visible_lines(node);
+        assert_eq!(lines.len(), 1, "one authored table-of-contents line");
+        let rect = lines[0].rect;
+        assert!(
+            (area.size.height - 24.0).abs() < 0.01 && (rect.size.height - 26.0).abs() < 0.01,
+            "authored 24px box and 26px line: {area:?}, {rect:?}"
+        );
+        assert!(
+            (rect.origin.y - area.origin.y).abs() < 0.01
+                && ((rect.origin.y + rect.size.height) - (area.origin.y + area.size.height) - 2.0)
+                    .abs()
+                    < 0.01,
+            "authored two-pixel visible line overflow: {area:?}, {rect:?}"
+        );
+        assert!(
+            rect.origin.x >= area.origin.x - 0.01
+                && rect.origin.x + rect.size.width <= area.origin.x + area.size.width + 0.01,
+            "rail line horizontally contained: {area:?}, {rect:?}"
+        );
+    }
+    text_complete(footer);
 }
 
 #[test]
@@ -303,28 +502,17 @@ fn a_document_without_a_doctype_reports_the_documented_quirks_gap() {
 /// stylesheet, and it is a real assertion: the `@font-face` blocks in a
 /// production sheet are the whole reason this gate exists.
 fn expected_diagnostics(fixture: &str) -> Option<Expectation> {
-    /// The four unimplemented at-rules, one unknown at-rule, one undecidable
-    /// `@supports` and the legacy star hack. The four new fixtures each declare
-    /// exactly this, across two external sheets plus one embedded `<style>`, so
-    /// everything in the external sheets is reported twice and the embedded
-    /// sheet's error once.
+    /// Font-face collection and feature queries are implemented now. The
+    /// positive installer and conditional-layout test below replaces their old
+    /// unsupported diagnostics; the genuinely unknown at-rule and legacy star
+    /// hack still report exactly twice (two external sheets) and once (style).
     fn the_four_new_fixtures(coded: Vec<((Stage, String), usize)>) -> Expectation {
         Expectation {
             kinds: vec![
-                // Four `@font-face` blocks, in each of two external sheets.
-                (Kind::AtRuleNotEvaluated("font-face".to_owned()), 8),
                 // `@-moz-document` is in no specification, so it answers
                 // `Unrecognised`, which is a different fact from "cannot do it
                 // yet" and gets different words.
                 (Kind::AtRuleUnknown("-moz-document".to_owned()), 2),
-                // `at-rule(@font-face)` is `Undecidable`, never a bool: the block
-                // is dropped *and* reported, and the reason names the crate that
-                // has to answer it. The `@supports at-rule(@font-face)` block in
-                // each fixture is exactly this case.
-                (
-                    Kind::SupportsNotAnswered("at-rule(@font-face)".to_owned()),
-                    2,
-                ),
                 // The legacy star hack, in the *embedded* sheet only, so it is
                 // reported once. This is the diagnostic whose loss costs a whole
                 // declaration block, and it is the reason the two sources are
@@ -382,6 +570,193 @@ fn expected_diagnostics(fixture: &str) -> Option<Expectation> {
     }
 }
 
+/// Positive replacement for the old unsupported @font-face and undecided
+/// @supports diagnostics. These are the authored fixture values, not values
+/// inferred from the engine's parser. The reference harness records delivered
+/// font resources but does not fetch its synthetic URLs; real TTF/WOFF2 loading
+/// and changed advances remain native browser font tests.
+#[test]
+fn authored_font_faces_reach_the_installer_and_supports_changes_footer_layout() {
+    let fixtures = [
+        (
+            &REFERENCE_TWO_COLUMN,
+            [
+                "https://static.devdocs.example/reference.4b1e0c.css",
+                "https://static.devdocs.example/reference-rail.9d2f33.css",
+            ],
+            [
+                (
+                    "Fixture Sans",
+                    "https://static.devdocs.example/font/fixture-sans-regular.woff2",
+                ),
+                (
+                    "Fixture Serif",
+                    "https://static.devdocs.example/font/fixture-serif-bold.woff2",
+                ),
+                (
+                    "Fixture Mono",
+                    "https://static.devdocs.example/font/fixture-mono.woff2",
+                ),
+                (
+                    "Fixture Icons",
+                    "https://static.devdocs.example/font/fixture-icons.woff2",
+                ),
+            ],
+            ".site-foot",
+            "80px",
+            80.0,
+        ),
+        (
+            &STICKY_TOOLBAR,
+            [
+                "https://kubernetes.io/css/bootstrap.min.4c8d90.css",
+                "https://kubernetes.io/css/docs.9d2f33.css",
+            ],
+            [
+                ("Docs Sans", "https://kubernetes.io/fonts/docs-sans.woff2"),
+                ("Docs Serif", "https://kubernetes.io/fonts/docs-serif.woff2"),
+                ("Docs Mono", "https://kubernetes.io/fonts/docs-mono.woff2"),
+                ("Docs Icons", "https://kubernetes.io/fonts/docs-icons.woff2"),
+            ],
+            ".site-foot",
+            "80px",
+            80.0,
+        ),
+        (
+            &SPEC_DATA_TABLE,
+            [
+                "https://www.w3.org/StyleSheets/TR/2021/base.css",
+                "https://www.w3.org/StyleSheets/TR/2021/normative-tables.css",
+            ],
+            [
+                (
+                    "Spec Serif",
+                    "https://www.w3.org/StyleSheets/TR/2021/spec-serif.woff2",
+                ),
+                (
+                    "Spec Mono",
+                    "https://www.w3.org/StyleSheets/TR/2021/spec-mono.woff2",
+                ),
+                (
+                    "Spec Sans",
+                    "https://www.w3.org/StyleSheets/TR/2021/spec-sans.woff2",
+                ),
+                (
+                    "Spec Icons",
+                    "https://www.w3.org/StyleSheets/TR/2021/spec-icons.woff2",
+                ),
+            ],
+            ".spec-foot",
+            "76px",
+            76.0,
+        ),
+        (
+            &FORM_HEAVY_SIGNIN,
+            [
+                "https://static.member.example/member.4c8d90.css",
+                "https://static.member.example/member-form.9d2f33.css",
+            ],
+            [
+                (
+                    "Member Sans",
+                    "https://static.member.example/font/member-sans.woff2",
+                ),
+                (
+                    "Member Serif",
+                    "https://static.member.example/font/member-serif.woff2",
+                ),
+                (
+                    "Member Mono",
+                    "https://static.member.example/font/member-mono.woff2",
+                ),
+                (
+                    "Member Icons",
+                    "https://static.member.example/font/member-icons.woff2",
+                ),
+            ],
+            ".site-foot",
+            "76px",
+            76.0,
+        ),
+    ];
+    for (fixture, sheets, expected_faces, footer, height_css, height) in fixtures {
+        let session = Session::load(fixture);
+        assert_eq!(
+            session.font_faces.len(),
+            sheets.len(),
+            "{}: source groups",
+            fixture.label
+        );
+        for (group, sheet) in session.font_faces.iter().zip(sheets) {
+            assert_eq!(
+                group.base_url.as_ref().map(url::Url::as_str),
+                Some(sheet),
+                "{}: stylesheet base",
+                fixture.label
+            );
+            assert_eq!(
+                group.rules.len(),
+                expected_faces.len(),
+                "{}: faces in {sheet}",
+                fixture.label
+            );
+            for (rule, (family, url)) in group.rules.iter().zip(expected_faces) {
+                assert_eq!(
+                    rule.family_as_written, family,
+                    "{}: font family",
+                    fixture.label
+                );
+                assert_eq!(
+                    rule.sources,
+                    vec![FontSource::Url {
+                        url: url.to_owned(),
+                        format: FontFormat::Woff2,
+                        techs: Vec::new(),
+                    }],
+                    "{}: font source for {family}",
+                    fixture.label
+                );
+                assert_eq!(rule.weight, 400, "{}: initial font weight", fixture.label);
+                assert!(
+                    rule.conditions.is_empty(),
+                    "{}: unconditional authored face",
+                    fixture.label
+                );
+            }
+        }
+        // Each stylesheet has an unconditional footer height (72/68px) and
+        // a distinct conditional 80/76px height under at-rule(@font-face).
+        // Check the actual cascade AND used geometry; losing the conditional
+        // behind an optimistic feature answer cannot pass.
+        let nodes = select(session.document.dom(), footer);
+        assert_eq!(nodes.len(), 1, "{}: footer", fixture.label);
+        let node = nodes[0];
+        let style = &session.output.styles[&node];
+        assert_eq!(
+            style.get("height").map(|v| v.css_text()),
+            Some(height_css),
+            "{}: @supports footer style",
+            fixture.label
+        );
+        let laid_out = box_of(session.fragments(), node).expect("conditional footer laid out");
+        assert!(
+            (laid_out.content.size.height - height).abs() < 0.01,
+            "{}: @supports footer used height: {:?}",
+            fixture.label,
+            laid_out.content
+        );
+    }
+    for label in ORIGINAL_FIXTURES {
+        let fixture =
+            real_site_tasks::fixture::by_label(label).expect("original registered fixture");
+        assert!(
+            Session::load(fixture).font_faces.is_empty(),
+            "{}: no authored font faces",
+            fixture.label
+        );
+    }
+}
+
 #[test]
 fn every_fixture_reports_exactly_the_diagnostics_it_should() {
     for fixture in FIXTURES {
@@ -396,8 +771,8 @@ fn every_fixture_reports_exactly_the_diagnostics_it_should() {
             "{label}: the diagnostic stream does not match the expected set\n\
              \n  reported:\n{reported}\n  differences:\n  - {problems}\n\
              \n  An at-rule the engine does not evaluate appearing here is correct behaviour and \
-             the expected set should gain it. A diagnostic that has STOPPED appearing is a \
-             defect, and it is the worse of the two: nothing downstream can notice a missing one.",
+             the expected set should gain it. A missing diagnostic requires an actual functional \
+             replacement proof; otherwise nothing downstream can notice the lost report.",
             label = fixture.label,
             reported = stream.describe(),
             problems = problems.join("\n  - "),

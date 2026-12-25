@@ -39,6 +39,6 @@ echo "==> acceptance harness, static gate"
 python3 tests/test_real_site_capabilities.py
 
 echo "==> acceptance harness, contract"
-cargo test --manifest-path tests/real_site_tasks/Cargo.toml
+cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
 echo "All checks passed."

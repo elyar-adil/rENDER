@@ -79,17 +79,15 @@ jobs:
       - name: Test workspace
         run: cargo test --workspace --locked
 
-      # The real-site acceptance harness is a standalone crate outside the
-      # workspace, so it does not run as part of `cargo test --workspace`. It is
-      # guarded on the manifest existing so that CI stays green while the harness
-      # is being built.
-      #
-      # `--locked` requires a tracked lockfile: this crate is its own workspace root
-      # and its own `Cargo.lock` is committed for exactly that reason. An ignored
-      # lockfile here would make this step fail on a clean checkout for a reason
-      # that has nothing to do with the code under test.
+      # The real-site acceptance harness is a committed standalone crate outside
+      # the workspace. Run it on every Linux job; a missing manifest or lockfile
+      # must fail the gate rather than silently skip it. runner.os is "Linux",
+      # not the ubuntu-latest matrix label.
+      # Keep its own locked dependencies and target separate from the root's.
       - name: Real-site acceptance harness
-        if: runner.os == 'ubuntu-latest' && hashFiles('tests/real_site_tasks/Cargo.toml') != ''
+        if: runner.os == 'Linux'
+        env:
+          CARGO_TARGET_DIR: tests/real_site_tasks/target
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:

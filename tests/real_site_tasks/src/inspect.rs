@@ -338,7 +338,9 @@ pub fn scroll_region(
 /// A text line together with the DOM position of the node that produced it.
 #[derive(Clone, Debug)]
 pub struct OrderedLine {
-    /// Position of the producing node among all elements, in document order.
+    /// The actual producing text node, not inferred by matching text and rect.
+    pub source: NodeId,
+    /// Position of the producing node among all nodes, in document order.
     pub dom_rank: usize,
     pub line: TextLine,
 }
@@ -363,6 +365,7 @@ pub fn lines_in_reading_order(dom: &Dom, fragments: &FragmentTree) -> Vec<Ordere
                 return None;
             };
             Some(OrderedLine {
+                source,
                 dom_rank: *ranks.get(&source)?,
                 line: TextLine {
                     rect: fragment.rect,

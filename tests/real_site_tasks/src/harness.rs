@@ -11,14 +11,17 @@
 //! [`NoGlyphMasks`]) rather than from system fonts, so the same fixture renders
 //! the same pixels on any machine.
 
+use std::sync::Mutex;
+
 use url::Url;
 
 use render_core::document::{
     AuthorStyleSlot, AuthorStyleSource, Document, DocumentBackends, DocumentDiagnostic,
     DocumentLimits, DocumentRenderOptions, DocumentRenderOutput, ExternalStyleSheetKey,
-    ExternalStyleSheets,
+    ExternalStyleSheets, FontFaceInstaller,
 };
 use render_core::dom::{Dom, Node, NodeId, NodeKind};
+use render_core::font_face::FontFaceSource;
 use render_core::html::{DecodedHtml, HtmlDecodeOptions, decode_html_bytes};
 use render_core::image::{
     DecodedImage, DiscoveredImage, ImageDiscovery, ImageDiscoveryDiagnosticCode, ImageLimits,
@@ -85,6 +88,19 @@ pub const fn contract_selection_context() -> ImageSelectionContext {
     }
 }
 
+/// Observe exactly what the core hands its document-scoped font installer.
+/// This does not fetch the fixture's deliberately synthetic font URLs or change
+/// the deterministic reference metrics. Real TTF/WOFF2 loading and measurement
+/// are exercised by the native browser's font tests instead.
+#[derive(Default)]
+struct RecordedFontFaces(Mutex<Vec<FontFaceSource>>);
+
+impl FontFaceInstaller for RecordedFontFaces {
+    fn install_font_faces(&self, sources: &[FontFaceSource]) {
+        *self.0.lock().expect("font-face recording lock") = sources.to_vec();
+    }
+}
+
 /// One fixture, decoded, discovered, answered locally, and rendered.
 pub struct Session {
     pub fixture: &'static RealSiteFixture,
@@ -105,6 +121,9 @@ pub struct Session {
     /// The deterministic decoded images installed for every discovered request.
     pub images: ImageResources,
     pub script_discovery: ScriptDiscovery,
+    /// Actual source groups delivered to the font installation hook, in order.
+    /// Their fake URLs are not loaded by the reference renderer.
+    pub font_faces: Vec<FontFaceSource>,
     pub output: DocumentRenderOutput,
 }
 
@@ -158,9 +177,14 @@ impl Session {
         let script_discovery =
             discover_scripts(&document, &base_url, ScriptDiscoveryLimits::default());
 
+        let recorded_faces = RecordedFontFaces::default();
+        let backends = DocumentBackends {
+            font_face_installer: Some(&recorded_faces),
+            ..reference_backends()
+        };
         let output = document.render_with_external_style_sheets_and_images(
             contract_render_options(),
-            reference_backends(),
+            backends,
             &base_url,
             &style_sheets,
             &images,
@@ -177,6 +201,10 @@ impl Session {
             image_discovery,
             images,
             script_discovery,
+            font_faces: recorded_faces
+                .0
+                .into_inner()
+                .expect("font-face recording lock"),
             output,
         }
     }
