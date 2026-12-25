@@ -3,7 +3,7 @@
 //! these exact commands; neither snapshots nor any website data are involved.
 
 use super::*;
-use crate::graphics::alpha_compute::cpu_inplace::CpuResidentAlpha;
+use crate::graphics::alpha_compute::cpu_inplace::{CpuResidentAlpha, CpuStats};
 use crate::graphics::integer;
 use std::fmt::Write;
 use std::fs;
@@ -86,6 +86,44 @@ fn cpu_full(display: &DisplayList, expected: &[Color]) -> u128 {
     ns
 }
 
+fn report_direct_work(name: &str, path: &str, i: usize, stats: CpuStats) {
+    if i == WARMUP || i + 1 == WARMUP + SAMPLES {
+        eprintln!(
+            "RENDER_CPU_DIRECT_WORK fixture={name} path={path} index={} {stats:?}",
+            i - WARMUP
+        );
+    }
+}
+
+fn direct_full_sample(
+    name: &str,
+    display: &DisplayList,
+    plan: &Arc<AlphaPlan>,
+    expected: &[Color],
+    path: usize,
+    i: usize,
+) -> u128 {
+    let start = Instant::now();
+    let mut frame = CpuResidentAlpha::default();
+    let candidate = if path == 2 {
+        Arc::clone(plan)
+    } else {
+        Arc::new(AlphaPlan::lower(display, Color::WHITE).unwrap())
+    };
+    let stats = frame.render(candidate).unwrap();
+    let ns = start.elapsed().as_nanos();
+    assert_eq!(stats.surface_allocations, 1);
+    assert_eq!(stats.dirty_pixels, u64::try_from(expected.len()).unwrap());
+    assert_eq!(frame.pixels(), expected);
+    let label = if path == 2 {
+        "fast_full_prepared"
+    } else {
+        "fast_full_lower"
+    };
+    report_direct_work(name, label, i, stats);
+    ns
+}
+
 fn measure(root: &Path, name: &str, a: DisplayList, b: DisplayList, timed: bool) {
     let a = Arc::new(a);
     let b = Arc::new(b);
@@ -150,28 +188,7 @@ fn measure(root: &Path, name: &str, a: DisplayList, b: DisplayList, timed: bool)
                     retained = frame;
                     ns
                 }
-                2 | 3 => {
-                    let start = Instant::now();
-                    let mut frame = CpuResidentAlpha::default();
-                    let candidate = if path == 2 {
-                        Arc::clone(plan)
-                    } else {
-                        Arc::new(AlphaPlan::lower(display, Color::WHITE).unwrap())
-                    };
-                    let stats = frame.render(candidate).unwrap();
-                    let ns = start.elapsed().as_nanos();
-                    assert_eq!(stats.surface_allocations, 1);
-                    assert_eq!(stats.dirty_pixels, u64::try_from(expected.len()).unwrap());
-                    assert_eq!(frame.pixels(), expected);
-                    if i == WARMUP || i + 1 == WARMUP + SAMPLES {
-                        eprintln!(
-                            "RENDER_CPU_DIRECT_WORK fixture={name} path={} index={} {stats:?}",
-                            labels[path],
-                            i - WARMUP
-                        );
-                    }
-                    ns
-                }
+                2 | 3 => direct_full_sample(name, display, plan, expected, path, i),
                 4 | 5 => {
                     let start = Instant::now();
                     let (frame, candidate, expected_pointer) = if path == 4 {
@@ -189,13 +206,7 @@ fn measure(root: &Path, name: &str, a: DisplayList, b: DisplayList, timed: bool)
                     assert_eq!(stats.dirty_pixels, 480);
                     assert_eq!(frame.pixels().as_ptr(), expected_pointer);
                     assert_eq!(frame.pixels(), expected);
-                    if i == WARMUP || i + 1 == WARMUP + SAMPLES {
-                        eprintln!(
-                            "RENDER_CPU_DIRECT_WORK fixture={name} path={} index={} {stats:?}",
-                            labels[path],
-                            i - WARMUP
-                        );
-                    }
+                    report_direct_work(name, labels[path], i, stats);
                     ns
                 }
                 _ => unreachable!(),
