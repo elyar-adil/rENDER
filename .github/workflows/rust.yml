@@ -11,6 +11,7 @@ env:
 
 jobs:
   rust-core:
+    if: github.ref != 'refs/heads/validation/svg-used-size'
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +92,7 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
+    if: github.ref != 'refs/heads/validation/svg-used-size'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -158,6 +160,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
+    if: github.ref != 'refs/heads/validation/svg-used-size'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -233,7 +236,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always()
+    if: always() && github.ref != 'refs/heads/validation/svg-used-size'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -288,6 +291,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
+    if: github.ref != 'refs/heads/validation/svg-used-size'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
@@ -473,3 +477,103 @@ jobs:
             ${{ runner.temp }}/wpt-css-flexbox-abspos-results.log
             ${{ runner.temp }}/wpt-flex-static-position-results.log
           if-no-files-found: error
+
+
+  svg-used-size-focused:
+    # Temporary, generic validation only; normal master/PR gates are unchanged.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/svg-used-size'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: 2
+      CARGO_INCREMENTAL: 0
+      RUST_BACKTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact source parent and validation-only paths
+        run: |
+          test "$(git rev-parse HEAD^{tree})" != "$(git rev-parse HEAD^1^{tree})"
+          test "$(git rev-parse HEAD^1^{tree})" = baa1b69358420ed3f54be5b94eb470abd9477601
+          test "$(git rev-parse HEAD^1^1)" = 53796b4f72051b281bfbb6fb3acb0846ec22f44c
+          diff -u <(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml tools/validation/svg-used-size-chrome.mjs tools/validation/svg-used-size-results.py) <(git diff --name-only HEAD^1 HEAD)
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install native AVIF dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev
+          pkg-config --atleast-version=1.3.0 dav1d
+          command -v google-chrome
+          google-chrome --version
+          test -x /usr/bin/time
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: svg-used-size-focused
+      - name: Actual SVG regression tests
+        shell: bash
+        run: |
+          mkdir -p svg-used-size-evidence
+          set -o pipefail
+          cargo test --locked --release -p render-core --lib svg_used_size -- --nocapture 2>&1 | tee svg-used-size-evidence/focused-tests.log
+          cargo test --locked --release -p render-core --lib inline_svg -- --nocapture 2>&1 | tee svg-used-size-evidence/legacy-svg-tests.log
+      - name: Paired fresh-process cold and second-render benchmark
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p render-core --lib --no-run --message-format=json > svg-used-size-evidence/test-binary.jsonl
+          testbin="$(python -c 'import json; rows=[json.loads(l) for l in open("svg-used-size-evidence/test-binary.jsonl")]; exe=[r["executable"] for r in rows if r.get("reason")=="compiler-artifact" and r.get("target",{}).get("name")=="render_core" and r.get("profile",{}).get("test") and r.get("executable")]; assert len(exe)==1, exe; print(exe[0])')"
+          test -x "$testbin"
+          for dpr in 1 2; do
+            for repetition in 1 2 3; do
+              if (( (dpr + repetition) % 2 == 0 )); then modes=(legacy actual); else modes=(actual legacy); fi
+              for mode in "${modes[@]}"; do
+                output="$PWD/svg-used-size-evidence/d$dpr-$mode-$repetition"
+                mkdir -p "$output"
+                export SVG_USED_SIZE_BENCH_MODE="$mode" SVG_USED_SIZE_BENCH_DPR="$dpr" SVG_USED_SIZE_BENCH_OUTPUT="$output"
+                /usr/bin/time -v -o "$output/time.txt" timeout 100s "$testbin" --ignored --exact document::tests::svg_used_size_release_benchmark --nocapture > "$output/run.log" 2>&1
+                grep -q 'test result: ok. 1 passed' "$output/run.log"
+                cat "$output/run.log"
+              done
+            done
+          done
+          unset SVG_USED_SIZE_BENCH_MODE SVG_USED_SIZE_BENCH_DPR SVG_USED_SIZE_BENCH_OUTPUT
+      - name: Independent Chrome visual and geometry reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dpr in 1 2; do
+            timeout 75s node tools/validation/svg-used-size-chrome.mjs "svg-used-size-evidence/d$dpr-actual-1/fixture.html" "svg-used-size-evidence/chrome-d$dpr" "$dpr"
+          done
+          python tools/validation/svg-used-size-results.py svg-used-size-evidence
+      - name: Formatting and extract style-only diff
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p svg-used-size-evidence
+          cargo fmt --all --check 2>&1 | tee svg-used-size-evidence/fmt.log
+      - name: Strict core lint
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p svg-used-size-evidence
+          cargo clippy --locked -p render-core --all-targets --release -- -D warnings 2>&1 | tee svg-used-size-evidence/clippy.log
+      - name: Upload generic validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-used-size-evidence-${{ github.run_id }}
+          path: svg-used-size-evidence/
+          if-no-files-found: error
+          retention-days: 7
