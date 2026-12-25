@@ -3,6 +3,7 @@
 //! these exact commands; neither snapshots nor any website data are involved.
 
 use super::*;
+use crate::graphics::alpha_compute::cpu_inplace::CpuResidentAlpha;
 use crate::graphics::integer;
 use std::fmt::Write;
 use std::fs;
@@ -99,33 +100,117 @@ fn measure(root: &Path, name: &str, a: DisplayList, b: DisplayList, timed: bool)
         return;
     }
     let mut retained = retained_seed(&a);
-    let mut full_samples = Vec::new();
-    let mut dirty_samples = Vec::new();
+    // Skia parses its immutable scene before timing. The prepared variant has
+    // the same boundary; the lower variants additionally count display-list
+    // admission and tile binning to expose the browser-facing cost separately.
+    let prepared_a = Arc::new(AlphaPlan::lower(&a, Color::WHITE).unwrap());
+    let prepared_b = Arc::new(AlphaPlan::lower(&b, Color::WHITE).unwrap());
+    let mut inplace = CpuResidentAlpha::default();
+    let mut inplace_lower = CpuResidentAlpha::default();
+    assert_eq!(
+        inplace
+            .render(Arc::clone(&prepared_a))
+            .unwrap()
+            .surface_allocations,
+        1
+    );
+    assert_eq!(
+        inplace_lower
+            .render(Arc::clone(&prepared_a))
+            .unwrap()
+            .surface_allocations,
+        1
+    );
+    assert_eq!(inplace.pixels(), expected_a.surface.pixels());
+    assert_eq!(inplace_lower.pixels(), expected_a.surface.pixels());
+    let pointer = inplace.pixels().as_ptr();
+    let lower_pointer = inplace_lower.pixels().as_ptr();
+    let labels = [
+        "full",
+        "retained_owned",
+        "fast_full_prepared",
+        "fast_full_lower",
+        "retained_inplace",
+        "retained_inplace_lower",
+    ];
+    let mut samples: [Vec<u128>; 6] = std::array::from_fn(|_| Vec::new());
     for i in 0..(WARMUP + SAMPLES) {
-        let (display, expected) = if i.is_multiple_of(2) {
-            (&b, expected_b.surface.pixels())
+        let (display, plan, expected) = if i.is_multiple_of(2) {
+            (&b, &prepared_b, expected_b.surface.pixels())
         } else {
-            (&a, expected_a.surface.pixels())
+            (&a, &prepared_a, expected_a.surface.pixels())
         };
-        let (full_ns, dirty_ns) = if i.is_multiple_of(2) {
-            let full_ns = cpu_full(display, expected);
-            let (frame, dirty_ns) = retained_step(display, &retained, false);
-            assert_eq!(frame.surface().pixels(), expected);
-            retained = frame;
-            (full_ns, dirty_ns)
-        } else {
-            let (frame, dirty_ns) = retained_step(display, &retained, false);
-            assert_eq!(frame.surface().pixels(), expected);
-            retained = frame;
-            (cpu_full(display, expected), dirty_ns)
-        };
-        if i >= WARMUP {
-            full_samples.push(full_ns);
-            dirty_samples.push(dirty_ns);
+        for offset in 0..labels.len() {
+            let path = (i + offset) % labels.len();
+            let ns = match path {
+                0 => cpu_full(display, expected),
+                1 => {
+                    let (frame, ns) = retained_step(display, &retained, false);
+                    assert_eq!(frame.surface().pixels(), expected);
+                    retained = frame;
+                    ns
+                }
+                2 | 3 => {
+                    let start = Instant::now();
+                    let mut frame = CpuResidentAlpha::default();
+                    let candidate = if path == 2 {
+                        Arc::clone(plan)
+                    } else {
+                        Arc::new(AlphaPlan::lower(display, Color::WHITE).unwrap())
+                    };
+                    let stats = frame.render(candidate).unwrap();
+                    let ns = start.elapsed().as_nanos();
+                    assert_eq!(stats.surface_allocations, 1);
+                    assert_eq!(stats.dirty_pixels, u64::try_from(expected.len()).unwrap());
+                    assert_eq!(frame.pixels(), expected);
+                    if i == WARMUP || i + 1 == WARMUP + SAMPLES {
+                        eprintln!(
+                            "RENDER_CPU_DIRECT_WORK fixture={name} path={} index={} {stats:?}",
+                            labels[path],
+                            i - WARMUP
+                        );
+                    }
+                    ns
+                }
+                4 | 5 => {
+                    let start = Instant::now();
+                    let (frame, candidate, expected_pointer) = if path == 4 {
+                        (&mut inplace, Arc::clone(plan), pointer)
+                    } else {
+                        (
+                            &mut inplace_lower,
+                            Arc::new(AlphaPlan::lower(display, Color::WHITE).unwrap()),
+                            lower_pointer,
+                        )
+                    };
+                    let stats = frame.render(candidate).unwrap();
+                    let ns = start.elapsed().as_nanos();
+                    assert_eq!(stats.surface_allocations, 0);
+                    assert_eq!(stats.dirty_pixels, 480);
+                    assert_eq!(frame.pixels().as_ptr(), expected_pointer);
+                    assert_eq!(frame.pixels(), expected);
+                    if i == WARMUP || i + 1 == WARMUP + SAMPLES {
+                        eprintln!(
+                            "RENDER_CPU_DIRECT_WORK fixture={name} path={} index={} {stats:?}",
+                            labels[path],
+                            i - WARMUP
+                        );
+                    }
+                    ns
+                }
+                _ => unreachable!(),
+            };
+            if i >= WARMUP {
+                samples[path].push(ns);
+            }
         }
     }
-    report(name, "full", &full_samples);
-    report(name, "retained_owned", &dirty_samples);
+    for (label, series) in labels.into_iter().zip(&samples) {
+        report(name, label, series);
+    }
+    eprintln!(
+        "RENDER_CPU_INPLACE_BENCH_PASS fixture={name} exact pixels at every sample, unchanged resident allocation address, 480 repair pixels"
+    );
 }
 
 #[test]
@@ -175,7 +260,7 @@ fn export_neutral_skia_fixtures_and_measure_actual_cpu() {
     if timed {
         assert_eq!(count, 1);
         eprintln!(
-            "RENDER_SKIA_MEASURE_PASS fixture={} two CPU paths, 21 samples each",
+            "RENDER_SKIA_MEASURE_PASS fixture={} six CPU paths, 21 samples each",
             filter.unwrap()
         );
     } else {
