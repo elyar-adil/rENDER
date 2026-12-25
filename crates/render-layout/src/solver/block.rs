@@ -468,9 +468,24 @@ impl Solver<'_> {
             node.source,
         );
         let replaced_size = self.replaced_size(node.source, css_width, css_height);
-        let specified_width = css_width.or(replaced_size.map(|size| size.width));
         let non_content = padding.horizontal() + border.horizontal();
         let fixed_margins = margin_left.value + margin_right.value;
+        let ratio_only = self.normal_flow_svg_ratio(node_id, node.source, style);
+        let ratio_width = ratio_only.map(|ratio| {
+            self.ratio_only_svg_width(
+                ratio,
+                style,
+                node.source,
+                basis,
+                (basis - non_content - fixed_margins).max(0.0),
+                non_content,
+                padding.vertical() + border.vertical(),
+                box_sizing,
+                containing.size.height,
+                containing_height_definite,
+            )
+        });
+        let specified_width = css_width.or(ratio_width).or(replaced_size.map(|size| size.width));
         let left = self.resolve_inset(style, "left", containing.size.width, node.source);
         let right = self.resolve_inset(style, "right", containing.size.width, node.source);
         let positioned_content_width = if out_of_flow && specified_width.is_none() {
@@ -694,6 +709,10 @@ impl Solver<'_> {
         let bottom = self.resolve_inset(style, "bottom", containing.size.height, node.source);
         let specified_content_height = forced_content_height.or_else(|| {
             css_height
+                .or(ratio_only.and_then(|ratio| {
+                    let height = content_width / ratio.0 * ratio.1;
+                    height.is_finite().then_some(height)
+                }))
                 .or(replaced_size.map(|size| size.height))
                 .or(aspect_ratio_height)
                 .map(|height| match (css_height.is_some(), box_sizing) {

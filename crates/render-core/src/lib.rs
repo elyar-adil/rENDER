@@ -44,4 +44,14 @@ impl render_layout::ImageResourceProvider for image::ImageResources {
         self.get_for_node(node)
             .map(|loaded| loaded.image.intrinsic_size())
     }
+
+    fn inline_svg_ratio_only_for_node(&self, node: render_dom::NodeId) -> Option<(f32, f32)> {
+        self.get_for_node(node)
+            .and_then(|loaded| loaded.image.inline_svg_ratio_only())
+    }
+
+    fn logical_intrinsic_size_for_node(&self, node: render_dom::NodeId) -> Option<(f32, f32)> {
+        self.get_for_node(node)
+            .and_then(|loaded| loaded.image.inline_svg_layout_size())
+    }
 }

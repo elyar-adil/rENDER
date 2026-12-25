@@ -237,6 +237,20 @@ pub trait ImageResourceProvider: Sync {
     /// Intrinsic pixel size of the decoded image currently loaded for `node`.
     #[must_use]
     fn intrinsic_size_for_node(&self, node: NodeId) -> Option<(u32, u32)>;
+
+    /// Positive natural aspect ratio without either authored intrinsic axis
+    /// for an inline SVG. The finite raster fallback is not a natural size.
+    #[must_use]
+    fn inline_svg_ratio_only_for_node(&self, _node: NodeId) -> Option<(f32, f32)> {
+        None
+    }
+
+    /// Optional intrinsic CSS geometry for vector content whose raster is
+    /// generated at a distinct device scale. Other resources use pixel size.
+    #[must_use]
+    fn logical_intrinsic_size_for_node(&self, _node: NodeId) -> Option<(f32, f32)> {
+        None
+    }
 }
 
 /// The deterministic, font-free measurer the reference path measures with.

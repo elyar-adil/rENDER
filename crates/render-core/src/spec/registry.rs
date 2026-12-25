@@ -727,8 +727,8 @@ pub static CURRENT_FEATURES: &[FeatureDefinition] = &[
                 rasterises it after the cascade with the same rasteriser that draws an \
                 `<img src=icon.svg>`, layers the raster over the page's images, and paints \
                 it through the ordinary image command into the element's laid-out box. Its \
-                size comes from the `width`/`height` geometry attributes with a `viewBox` \
-                fallback. `currentColor` resolves to the element's computed `color`, and a \
+                CSS size uses the authored `width`/`height` geometry and a separate `viewBox` \
+                intrinsic ratio. `currentColor` resolves to the element's computed `color`, and a \
                 root `fill` or `stroke` attribute is inherited by its shapes. The \
                 never-rendered element types take no part in layout. The rasteriser's \
                 subset is shapes, `path` with `M m L l H h V v C c S s Q q T t Z z` where \
@@ -746,8 +746,8 @@ pub static CURRENT_FEATURES: &[FeatureDefinition] = &[
                 with in/in2/result, units, subregions and region clipping; turbulence, \
                 displacement, image, component-transfer, convolve, tile, lighting, \
                 linearRGB interpolation and fractional offsets remain open. An `<svg>` \
-                with a percentage or absent `width` is sized from its `viewBox` where a \
-                browser would use the containing block, which is the safe direction and \
+                with both dimensions auto still uses its intrinsic `viewBox` extent where a \
+                browser may use the containing block, which remains a partial case and \
                 is documented as a difference.",
         dependencies: &[HTML_FOREIGN, LAYOUT, PAINT],
         tests: SVG_TESTS,
