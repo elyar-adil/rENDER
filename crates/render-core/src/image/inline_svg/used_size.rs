@@ -16,9 +16,9 @@ use render_layout::{
 };
 
 use super::{
-    Dom, ElementData, ImageLimits, ImageResources, ImageSelectionContext, InlineSvgDiscovery,
-    Namespace, NodeId, NodeKind, attribute_value, discover_with_selector, legacy_raster_size,
-    normalized_device_scale, rasterise, svg_geometry,
+    Dom, ElementData, ImageLimits, ImageResources, ImageSelectionContext, InlineSvgDiagnosticCode,
+    InlineSvgDiscovery, Namespace, NodeId, NodeKind, attribute_value, discover_with_selector,
+    legacy_raster_size, normalized_device_scale, rasterise, svg_geometry,
 };
 use crate::css::computed::ComputedStyle;
 use crate::css::properties::{LengthPercentage, LengthUnit, Size, TypedPropertyValue};
@@ -238,43 +238,45 @@ fn eligible(
     styles: &BTreeMap<NodeId, ComputedStyle>,
     limits: ImageLimits,
     scale: f32,
-) -> Option<Deferred> {
+) -> Result<Deferred, &'static str> {
     if scale < 1.0 {
-        return None;
+        return Err("scale");
     }
-    let style = styles.get(&owner)?;
-    let css = (absolute_px(style, "width")?, absolute_px(style, "height")?);
+    let style = styles.get(&owner).ok_or("style")?;
+    let css = (
+        absolute_px(style, "width").ok_or("fixed_size")?,
+        absolute_px(style, "height").ok_or("fixed_size")?,
+    );
     if !style_is(style, "object-fit", &["fill"]) {
-        return None;
+        return Err("object_fit");
     }
-    let raw_viewbox = attribute_value(element, "viewBox")?;
+    let raw_viewbox = attribute_value(element, "viewBox").ok_or("viewbox")?;
     let mut values = raw_viewbox
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|part| !part.is_empty());
     let mut parsed = [0.0_f32; 4];
     for number in &mut parsed {
-        let token = values.next()?;
-        let raw = token.parse::<f32>().ok()?;
-        let legacy = super::svg_length(token)?;
+        let token = values.next().ok_or("viewbox")?;
+        let raw = token.parse::<f32>().map_err(|_| "viewbox")?;
+        let legacy = super::svg_length(token).ok_or("viewbox")?;
         if raw != legacy {
-            return None;
+            return Err("viewbox");
         }
         *number = raw;
     }
     if values.next().is_some() || parsed.iter().any(|number| !number.is_finite()) {
-        return None;
+        return Err("viewbox");
     }
-    let (vx, vy, vw, vh) = svg_geometry(element).view_box?;
-    if [vx, vy, vw, vh] != parsed
-        || vw <= 0.0
-        || vh <= 0.0
-        || f64::from(css.0) * f64::from(vh) != f64::from(css.1) * f64::from(vw)
-    {
-        return None;
+    let (vx, vy, vw, vh) = svg_geometry(element).view_box.ok_or("viewbox")?;
+    if [vx, vy, vw, vh] != parsed || vw <= 0.0 || vh <= 0.0 {
+        return Err("viewbox");
+    }
+    if f64::from(css.0) * f64::from(vh) != f64::from(css.1) * f64::from(vw) {
+        return Err("aspect");
     }
     let legacy = legacy_raster_size(element, scale);
     if !legacy_dimensions_valid(legacy, limits) {
-        return None;
+        return Err("legacy_dimensions");
     }
     // Cheap preflight; the final box still decides whether the target qualifies.
     let target = physical_target(
@@ -282,11 +284,18 @@ fn eligible(
         css,
         scale,
         legacy,
-    )?;
-    (pixel_count(target).saturating_mul(4) <= pixel_count(legacy)
-        && simple_root(dom, owner, element)
-        && plain_paint_ancestry(dom, owner, styles))
-    .then_some(Deferred { legacy, css })
+    )
+    .ok_or("physical_target")?;
+    if pixel_count(target).saturating_mul(4) > pixel_count(legacy) {
+        return Err("insufficient_savings");
+    }
+    if !simple_root(dom, owner, element) {
+        return Err("markup");
+    }
+    if !plain_paint_ancestry(dom, owner, styles) {
+        return Err("paint_ancestry");
+    }
+    Ok(Deferred { legacy, css })
 }
 
 #[allow(
@@ -347,21 +356,53 @@ impl RasterPlan {
         let scale = normalized_device_scale(device_scale);
         let mut order = BTreeMap::new();
         let mut pending = BTreeMap::new();
+        let stage_timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
+        let mut rejections = BTreeMap::<&'static str, usize>::new();
         let ready = discover_with_selector(dom, limits, current_color, scale, |owner, element| {
             let ordinal = order.len();
             order.insert(owner, ordinal);
-            if let Some(deferred) = eligible(dom, owner, element, styles, limits, scale) {
-                pending.insert(owner, deferred);
-                false
-            } else {
-                true
+            match eligible(dom, owner, element, styles, limits, scale) {
+                Ok(deferred) => {
+                    pending.insert(owner, deferred);
+                    false
+                }
+                Err(reason) => {
+                    if stage_timing {
+                        *rejections.entry(reason).or_default() += 1;
+                    }
+                    true
+                }
             }
         });
+        if stage_timing {
+            eprintln!(
+                "stage inline-svg-plan: roots={} eligible={} legacy_rasters={} legacy_diagnostics={} rejected={rejections:?}",
+                order.len(),
+                pending.len(),
+                ready.resources.len(),
+                ready.diagnostics.len()
+            );
+        }
         if pending.is_empty() {
+            if stage_timing {
+                eprintln!("stage inline-svg-plan-result: no_eligible");
+            }
             return Discovery::Ready(ready);
         }
-        Self::checked(ready, pending, order, base, limits)
-            .map_or(Discovery::RetryLegacy, Discovery::Deferred)
+        match Self::checked(ready, pending, order, base, limits) {
+            Ok(plan) => {
+                if stage_timing {
+                    eprintln!("stage inline-svg-plan-result: deferred");
+                }
+                Discovery::Deferred(plan)
+            }
+            Err(reason) => {
+                if stage_timing {
+                    eprintln!("stage inline-svg-plan-result: retry_legacy reason={reason}");
+                }
+                Discovery::RetryLegacy
+            }
+        }
     }
 
     fn checked(
@@ -370,40 +411,60 @@ impl RasterPlan {
         order: BTreeMap<NodeId, usize>,
         base: Option<&ImageResources>,
         limits: ImageLimits,
-    ) -> Option<Self> {
-        // A partial old-path decode warning must keep its original ordering and
-        // semantics. Likewise any existing owner resource or resource-budget
-        // uncertainty forces the original decode/install path.
-        if !ready.diagnostics.is_empty()
-            || order
-                .keys()
-                .any(|owner| base.is_some_and(|base| base.get_for_node(*owner).is_some()))
+    ) -> Result<Self, &'static str> {
+        if order
+            .keys()
+            .any(|owner| base.is_some_and(|base| base.get_for_node(*owner).is_some()))
         {
-            return None;
+            return Err("base_owner_overlap");
         }
         let mut dimensions = BTreeMap::new();
         let mut bytes = base.map_or(0, ImageResources::decoded_bytes);
         for raster in &ready.resources {
             dimensions.insert(raster.owner, raster.image.intrinsic_size());
-            bytes = bytes.checked_add(raster.image.decoded_bytes())?;
+            bytes = bytes
+                .checked_add(raster.image.decoded_bytes())
+                .ok_or("byte_overflow")?;
+        }
+        // A successfully decoded legacy raster may carry documented fallback
+        // warnings. Keep them in their original order, without rejecting clean
+        // deferred siblings. Missing/failed roots and global errors are still
+        // unsafe, and deferred roots must not contribute their own warnings.
+        if ready.diagnostics.iter().any(|diag| {
+            !matches!(
+                diag.code,
+                InlineSvgDiagnosticCode::UnsupportedFilter
+                    | InlineSvgDiagnosticCode::UnsupportedReference
+                    | InlineSvgDiagnosticCode::UnsupportedAttribute
+            ) || diag.node.is_none_or(|owner| {
+                !dimensions.contains_key(&owner) || pending.contains_key(&owner)
+            })
+        }) {
+            return Err("unsafe_legacy_diagnostic");
         }
         for (&owner, deferred) in &pending {
             dimensions.insert(owner, deferred.legacy);
             let count = usize::try_from(pixel_count(deferred.legacy))
-                .ok()?
-                .checked_mul(4)?;
-            bytes = bytes.checked_add(count)?;
+                .ok()
+                .and_then(|pixels| pixels.checked_mul(4))
+                .ok_or("byte_overflow")?;
+            bytes = bytes.checked_add(count).ok_or("byte_overflow")?;
         }
-        if dimensions.len() != order.len()
-            || bytes > limits.max_total_decoded_bytes
-            || base
-                .map_or(0, ImageResources::len)
-                .checked_add(order.len())?
-                > limits.max_resources
+        if dimensions.len() != order.len() {
+            return Err("missing_dimensions");
+        }
+        if bytes > limits.max_total_decoded_bytes {
+            return Err("byte_budget");
+        }
+        if base
+            .map_or(0, ImageResources::len)
+            .checked_add(order.len())
+            .ok_or("resource_overflow")?
+            > limits.max_resources
         {
-            return None;
+            return Err("resource_budget");
         }
-        Some(Self {
+        Ok(Self {
             ready,
             pending,
             order,
