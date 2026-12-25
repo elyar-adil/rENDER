@@ -2,6 +2,7 @@ name: Rust Core
 
 on:
   push:
+    branches-ignore: [validation/svg-intrinsic-css-dpr]
   pull_request:
 
 env:

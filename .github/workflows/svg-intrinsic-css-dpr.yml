@@ -1,0 +1,123 @@
+name: Integral SVG CSS intrinsic DPR validation
+
+on:
+  push:
+    branches: [validation/svg-intrinsic-css-dpr]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validated:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/svg-intrinsic-css-dpr'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Verify exact B source, preserved A and unchanged eligibility
+        run: |
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/inline.rs)" = 856596c4603770a957ea9bec42897d38b3adaace
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 80792e94d60e26c796af7b8a336cfe6cba220560
+          test "$(git rev-parse HEAD:crates/render-layout/src/tree.rs)" = 6166b89bd85a9221828ee638af775435a05bed8b
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 45a4339479882e48f28b58609c507dbcd513ebf1
+          test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: svg-intrinsic-css-dpr
+      - name: Actual release layout, B, A and raster eligibility tests
+        run: |
+          set -euo pipefail
+          mkdir -p svg-dpr-evidence
+          cargo test --locked --release -p render-layout --lib -- --nocapture | tee svg-dpr-evidence/layout.log
+          cargo test --locked --release -p render-core svg_integral_absolute_intrinsic_size_is_css_pixels_at_both_dprs -- --nocapture | tee svg-dpr-evidence/intrinsic.log
+          cargo test --locked --release -p render-core explicit_inline_svg_has_a_fixed_replaced_box_and_paints_at_both_dprs -- --nocapture | tee svg-dpr-evidence/inline-svg.log
+          cargo test --locked --release -p render-core svg_used_size -- --nocapture | tee svg-dpr-evidence/used-size.log
+      - name: Actual candidate production headless and independent offline Chromium
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p render-browser --bin render-headless
+          install -m 0755 target/release/render-headless "$RUNNER_TEMP/svg-candidate-headless"
+          python -m venv "$RUNNER_TEMP/svg-box-reference"
+          "$RUNNER_TEMP/svg-box-reference/bin/pip" install playwright pillow
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_used_box_diagnostic.py --binary "$RUNNER_TEMP/svg-candidate-headless" --out svg-dpr-evidence/neutral-candidate
+      - name: Fetch exact official pin and full selected WPT manifests
+        run: |
+          set -euo pipefail
+          revision=c7fdee80f3f17b4e9813964916afdfd57ace863f
+          root="$RUNNER_TEMP/wpt"
+          mkdir "$root"
+          git -C "$root" init
+          git -C "$root" remote add origin https://github.com/web-platform-tests/wpt.git
+          git -C "$root" config remote.origin.promisor true
+          git -C "$root" config remote.origin.partialclonefilter blob:none
+          git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
+          git -C "$root" sparse-checkout init --cone
+          git -C "$root" sparse-checkout set svg css/css-sizing css/css-inline/baseline-shift css/css-display css/css-grid/alignment css/css-grid/reference css/css-grid/support css/css-flexbox/abspos css/css-flexbox/reference css/css-flexbox/support css/reference css/support common resources fonts
+          git -C "$root" checkout --detach FETCH_HEAD
+          test "$(git -C "$root" rev-parse HEAD)" = "$revision"
+          printf '%s' "$revision" > "$root/.render-revision"
+          python tools/svg_inline_atomic_validation.py manifest "$root" svg-dpr-evidence/svg-pairs.tsv svg-dpr-evidence/svg-controls.tsv
+          for area in css/css-display css/css-grid/alignment css/css-flexbox/abspos; do
+            name=$(echo "$area" | tr / -)
+            python tools/wpt/discover-reftests.py --root "$root" --area "$area" --output "svg-dpr-evidence/$name.tsv"
+          done
+      - name: Measure exact A-containing production baseline, neutral and named WPT
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/svg-base" 31383686fb7140648e9cdd144f9e37b642b8c9d0
+          test "$(git -C "$RUNNER_TEMP/svg-base" rev-parse HEAD)" = 31383686fb7140648e9cdd144f9e37b642b8c9d0
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/svg-base/Cargo.toml" -p render-browser --bin render-headless
+          install -m 0755 target/release/render-headless "$RUNNER_TEMP/svg-base-headless"
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_used_box_diagnostic.py --binary "$RUNNER_TEMP/svg-base-headless" --out svg-dpr-evidence/neutral-base
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_intrinsic_dpr_validation.py svg-dpr-evidence/neutral-base svg-dpr-evidence/neutral-candidate
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py measure "$RUNNER_TEMP/svg-base-headless" "$RUNNER_TEMP/wpt" svg-dpr-evidence/svg-pairs.tsv svg-dpr-evidence/svg-base-actual --group targets
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py measure "$RUNNER_TEMP/svg-base-headless" "$RUNNER_TEMP/wpt" svg-dpr-evidence/svg-controls.tsv svg-dpr-evidence/svg-base-controls --group controls
+      - name: Actual candidate named WPT pixel and zero-regression gate
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py measure "$RUNNER_TEMP/svg-candidate-headless" "$RUNNER_TEMP/wpt" svg-dpr-evidence/svg-pairs.tsv svg-dpr-evidence/svg-candidate-actual --group targets
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py measure "$RUNNER_TEMP/svg-candidate-headless" "$RUNNER_TEMP/wpt" svg-dpr-evidence/svg-controls.tsv svg-dpr-evidence/svg-candidate-controls --group controls
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py compare svg-dpr-evidence/svg-base-actual/result.json svg-dpr-evidence/svg-candidate-actual/result.json --group targets
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py compare svg-dpr-evidence/svg-base-controls/result.json svg-dpr-evidence/svg-candidate-controls/result.json --group controls
+          cargo test --locked --release -p render-browser --test wpt_reftests
+      - name: Full existing CSS Display Grid and Flexbox WPT gates
+        run: |
+          set -euo pipefail
+          for suite in css-display css-grid-alignment css-flexbox-abspos; do
+            RENDER_WPT_ROOT="$RUNNER_TEMP/wpt" RENDER_WPT_MANIFEST="$PWD/svg-dpr-evidence/css-$suite.tsv" RENDER_WPT_BASELINE="$PWD/crates/render-browser/tests/wpt-$suite-baseline.tsv" cargo test --locked --release -p render-browser --test wpt_reftests -- --ignored --exact official_wpt_reftests --nocapture | tee "svg-dpr-evidence/$suite.log"
+          done
+      - name: Formatting
+        if: always()
+        run: cargo fmt --all --check
+      - name: Strict lint
+        if: always()
+        run: cargo clippy --locked -p render-layout -p render-core --all-targets -- -D warnings
+      - name: Site neutrality and lock
+        if: always()
+        run: |
+          python tools/check_site_neutrality_test.py
+          python tools/check_site_neutrality.py
+          git diff --exit-code -- Cargo.lock
+      - name: Generic validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-intrinsic-css-dpr-${{ github.run_id }}
+          path: svg-dpr-evidence/
+          retention-days: 7
+          if-no-files-found: error
