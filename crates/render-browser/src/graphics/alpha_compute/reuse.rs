@@ -37,7 +37,11 @@ impl DeviceEpoch {
         device.set_device_lost_callback(move |_, _| {
             callback.store(true, Ordering::Release);
         });
-        Self { device, queue, lost }
+        Self {
+            device,
+            queue,
+            lost,
+        }
     }
 
     pub(super) fn is_lost(&self) -> bool {
@@ -65,10 +69,10 @@ pub(super) fn validate_active_ranges(batch: &Batch, dirty: usize) -> Result<(), 
     {
         return Err(Ineligible::Geometry.into());
     }
-    let available = u32::try_from(batch.commands.len() / COMMAND_BYTES)
-        .map_err(|_| Ineligible::Budget)?;
+    let available =
+        u32::try_from(batch.commands.len() / COMMAND_BYTES).map_err(|_| Ineligible::Budget)?;
     let mut cursor = 0u32;
-    for tile in batch.tiles.chunks_exact(TILE_BYTES) {
+    for tile in batch.tiles.as_chunks::<TILE_BYTES>().0 {
         let first = u32::from_le_bytes(tile[16..20].try_into().expect("tile first word"));
         let count = u32::from_le_bytes(tile[20..24].try_into().expect("tile count word"));
         if first != cursor {
@@ -134,7 +138,13 @@ impl Bindings {
             ],
         });
         // The bind group holds the texture view and both buffer resources.
-        Self { tiles, commands, group, tile_capacity, command_capacity }
+        Self {
+            tiles,
+            commands,
+            group,
+            tile_capacity,
+            command_capacity,
+        }
     }
 
     fn accommodates(&self, tiles: u64, commands: u64) -> bool {
@@ -197,11 +207,7 @@ impl<'a> ResidentReuse<'a> {
         Ok(())
     }
 
-    fn prepare(
-        &self,
-        plan: &AlphaPlan,
-        dirty: &[usize],
-    ) -> Result<(Batch, u64, u64), ReuseError> {
+    fn prepare(&self, plan: &AlphaPlan, dirty: &[usize]) -> Result<(Batch, u64, u64), ReuseError> {
         let compatible = self.base.previous.as_ref().filter(|old| {
             old.width == plan.width
                 && old.height == plan.height
@@ -214,7 +220,9 @@ impl<'a> ResidentReuse<'a> {
         };
         validate_active_ranges(&batch, dirty.len())?;
         let limits = self.epoch.device.limits();
-        let maximum = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let maximum = limits
+            .max_storage_buffer_binding_size
+            .min(limits.max_buffer_size);
         let z = u32::try_from(dirty.len()).map_err(|_| Ineligible::Budget)?;
         let max_groups = limits.max_compute_workgroups_per_dimension;
         if z > max_groups || batch.groups_x > max_groups || batch.groups_y > max_groups {
@@ -232,17 +240,27 @@ impl<'a> ResidentReuse<'a> {
         commands: u64,
         stats: &mut ReuseStats,
     ) {
-        let recreate = self.base.previous.as_ref()
+        let recreate = self
+            .base
+            .previous
+            .as_ref()
             .is_none_or(|old| old.width != plan.width || old.height != plan.height);
         if recreate {
             self.bindings = None;
             self.base.texture = Some(create_texture(&self.epoch.device, plan));
             stats.texture_recreated = true;
         }
-        if self.bindings.as_ref().is_none_or(|old| !old.accommodates(tiles, commands)) {
+        if self
+            .bindings
+            .as_ref()
+            .is_none_or(|old| !old.accommodates(tiles, commands))
+        {
             // Keep the other reusable capacity when only one buffer grows.
             let (tiles, commands) = self.bindings.as_ref().map_or((tiles, commands), |old| {
-                (tiles.max(old.tile_capacity), commands.max(old.command_capacity))
+                (
+                    tiles.max(old.tile_capacity),
+                    commands.max(old.command_capacity),
+                )
             });
             self.bindings = Some(Bindings::new(
                 &self.epoch.device,
@@ -260,9 +278,16 @@ impl<'a> ResidentReuse<'a> {
         let bindings = self.bindings.as_ref().expect("resident inputs");
         // Queue operations remain ordered. The shader's explicit validated
         // first/count indices cannot read unwritten capacity tails.
-        self.epoch.queue.write_buffer(&bindings.tiles, 0, &batch.tiles);
-        self.epoch.queue.write_buffer(&bindings.commands, 0, &batch.commands);
-        let mut encoder = self.epoch.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        self.epoch
+            .queue
+            .write_buffer(&bindings.tiles, 0, &batch.tiles);
+        self.epoch
+            .queue
+            .write_buffer(&bindings.commands, 0, &batch.commands);
+        let mut encoder = self
+            .epoch
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&self.base.pipeline);
@@ -296,7 +321,12 @@ impl<'a> ResidentReuse<'a> {
         self.ensure_bindings(plan, tiles, commands, &mut stats);
         self.ensure_live()?;
         self.enqueue(&batch, z);
-        if self.epoch.device.poll(wgpu::PollType::wait_indefinitely()).is_err() {
+        if self
+            .epoch
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .is_err()
+        {
             // A completion failure leaves the device state uncertain. Poison
             // this entire epoch, rather than accepting another resident frame.
             self.epoch.lost.store(true, Ordering::Release);
@@ -310,15 +340,19 @@ impl<'a> ResidentReuse<'a> {
         stats.draw.pixel_work = batch.pixel_work;
         stats.draw.dirty_pixels = batch.dirty_pixels;
         stats.draw.dispatch_invocations = u64::from(batch.groups_x)
-            * u64::from(batch.groups_y) * u64::from(z)
-            * u64::from(WORKGROUP_EDGE) * u64::from(WORKGROUP_EDGE);
+            * u64::from(batch.groups_y)
+            * u64::from(z)
+            * u64::from(WORKGROUP_EDGE)
+            * u64::from(WORKGROUP_EDGE);
         stats.upload_bytes = batch.tiles.len() + batch.commands.len();
         stats.resident_capacity_bytes = self.capacity_bytes();
         Ok(stats)
     }
 
     fn capacity_bytes(&self) -> u64 {
-        self.bindings.as_ref().map_or(0, |b| b.tile_capacity + b.command_capacity)
+        self.bindings
+            .as_ref()
+            .map_or(0, |b| b.tile_capacity + b.command_capacity)
     }
 }
 
@@ -347,8 +381,14 @@ mod tests {
         assert_eq!(validate_active_ranges(&batch, 1), Ok(()));
         // Would read a stale spare record if the entire capacity were trusted.
         batch.tiles[20..24].copy_from_slice(&2u32.to_le_bytes());
-        assert_eq!(validate_active_ranges(&batch, 1), Err(Ineligible::Geometry.into()));
+        assert_eq!(
+            validate_active_ranges(&batch, 1),
+            Err(Ineligible::Geometry.into())
+        );
         batch.tiles[16..20].copy_from_slice(&1u32.to_le_bytes());
-        assert_eq!(validate_active_ranges(&batch, 1), Err(Ineligible::Geometry.into()));
+        assert_eq!(
+            validate_active_ranges(&batch, 1),
+            Err(Ineligible::Geometry.into())
+        );
     }
 }

@@ -3,8 +3,8 @@
 //! No window/compositor presentation, browser navigation, physical GPU, Skia
 //! or Chrome comparison is measured here. Readback is outside all timings.
 
-use super::*;
 use super::super::reuse::{DeviceEpoch, ResidentReuse, ReuseStats};
+use super::*;
 use render_core::layout::PhysicalPoint;
 use render_core::paint::{NoRasterCancellation, PaintScene, RasterRequest, RetainedFrame};
 use std::sync::Arc;
@@ -214,11 +214,7 @@ fn compute_step(
     }
 }
 
-fn reuse_step(
-    renderer: &mut ResidentReuse<'_>,
-    display: &DisplayList,
-    validate: bool,
-) -> Sample {
+fn reuse_step(renderer: &mut ResidentReuse<'_>, display: &DisplayList, validate: bool) -> Sample {
     let start = Instant::now();
     let plan = AlphaPlan::lower(display, Color::WHITE).expect("bounded reuse benchmark");
     // The resident reuse path completes submission before returning stats.
@@ -228,13 +224,20 @@ fn reuse_step(
     assert_eq!(stats.draw.dirty_pixels, 480);
     assert_eq!(stats.draw.dispatch_invocations, 576);
     assert_eq!(stats.draw.cpu_viewport_upload_bytes, 0);
-    assert_eq!(stats.upload_bytes, stats.draw.metadata_bytes + stats.draw.command_bytes);
+    assert_eq!(
+        stats.upload_bytes,
+        stats.draw.metadata_bytes + stats.draw.command_bytes
+    );
     assert_eq!(stats.buffer_allocations + stats.bind_group_builds, 0);
     assert!(!stats.texture_recreated);
     if validate {
         assert_cpu_pixels(&renderer.base, display, Color::WHITE);
     }
-    Sample { ns, compute: Some(stats.draw), reuse: Some(stats) }
+    Sample {
+        ns,
+        compute: Some(stats.draw),
+        reuse: Some(stats),
+    }
 }
 
 fn print_samples(case: Case, width: u16, height: u16, path: Path, samples: &[Sample]) {
@@ -267,7 +270,8 @@ struct Comparators<'a> {
 
 impl<'a> Comparators<'a> {
     fn new(epoch: &'a DeviceEpoch, a: &Arc<DisplayList>) -> Self {
-        let make = || ResidentAlpha::new(&epoch.device, &epoch.queue).expect("compute requirements");
+        let make =
+            || ResidentAlpha::new(&epoch.device, &epoch.queue).expect("compute requirements");
         let mut result = Self {
             fresh: make(),
             dirty: make(),
@@ -280,7 +284,10 @@ impl<'a> Comparators<'a> {
         let dirty = complete(&mut result.dirty, a);
         let unchanged = complete(&mut result.unchanged, a);
         let repair = complete(&mut result.repair_dirty, a);
-        let reuse = result.reuse_dirty.render(&AlphaPlan::lower(a, Color::WHITE).unwrap()).expect("seed reusable resources");
+        let reuse = result
+            .reuse_dirty
+            .render(&AlphaPlan::lower(a, Color::WHITE).unwrap())
+            .expect("seed reusable resources");
         assert_eq!(reuse.draw.dirty_tiles, reuse.draw.total_tiles);
         assert_eq!(dirty.dirty_tiles, dirty.total_tiles);
         assert_eq!(repair.dirty_tiles, repair.total_tiles);
@@ -303,13 +310,21 @@ impl<'a> Comparators<'a> {
                 let ns = start.elapsed().as_nanos();
                 assert_eq!(output.diagnostics, []);
                 assert_eq!(output.surface.pixels(), expected);
-                Sample { ns, compute: None, reuse: None }
+                Sample {
+                    ns,
+                    compute: None,
+                    reuse: None,
+                }
             }
             Path::CpuRetained => {
                 let (retained, ns) = retained_step(display, &self.retained, false);
                 assert_eq!(retained.surface().pixels(), expected);
                 self.retained = retained;
-                Sample { ns, compute: None, reuse: None }
+                Sample {
+                    ns,
+                    compute: None,
+                    reuse: None,
+                }
             }
             Path::CpuUnchanged => {
                 let (retained, ns) = retained_step(unchanged, &self.retained_unchanged, true);
@@ -318,7 +333,11 @@ impl<'a> Comparators<'a> {
                     self.retained_unchanged.surface().pixels()
                 );
                 self.retained_unchanged = retained;
-                Sample { ns, compute: None, reuse: None }
+                Sample {
+                    ns,
+                    compute: None,
+                    reuse: None,
+                }
             }
             Path::ComputeFresh => compute_step(&mut self.fresh, display, path, validate),
             Path::ComputeDirty => compute_step(&mut self.dirty, display, path, validate),
