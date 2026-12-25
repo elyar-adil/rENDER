@@ -2409,9 +2409,7 @@ fn prepare_layout(
             );
             let installed = resolved.and_then(|(discovery, stats)| {
                 let (images, diagnostics) = with_inline_svgs(environment.images, &discovery);
-                diagnostics
-                    .is_empty()
-                    .then_some((images, diagnostics, stats))
+                (diagnostics == discovery.diagnostics).then_some((images, diagnostics, stats))
             });
             svg_time += stage_elapsed("inline-svg-realize", &mut stage_mark);
             if let Some((images, diagnostics, stats)) = installed {
@@ -5630,6 +5628,81 @@ mod tests {
                 actual_boxes
                     .iter()
                     .all(|rect| rect.size.width == 24.0 && rect.size.height == 24.0)
+            );
+        }
+    }
+
+    #[test]
+    fn svg_used_size_keeps_unrelated_legacy_warnings() {
+        use crate::image::inline_svg::InlineSvgDiagnosticCode;
+        // The unsupported reference retains its documented legacy fallback.
+        // Two owners put warnings on either side of the independent clean icons.
+        let with_warnings = |html: String| {
+            let before = r#"<svg id="missing-first" width="24" height="24" viewBox="0 0 24 24" style="left:0;top:160px"><use href="icons.svg#missing"/></svg>"#;
+            let after = r##"<svg id="missing-last" width="24" height="24" viewBox="0 0 24 24" style="left:32px;top:160px"><use href="#undefined"/></svg>"##;
+            format!(
+                "{}{after}",
+                html.replace("</style>", &format!("</style>{before}"))
+            )
+        };
+        let large = Document::parse(&with_warnings(svg_used_size_fixture(
+            960,
+            "M160 160H800V800H160Z",
+        )));
+        let direct = Document::parse(&with_warnings(svg_used_size_fixture(24, "M4 4H20V20H4Z")));
+        for scale in [1_u32, 2] {
+            let mut options = DocumentRenderOptions {
+                device_scale: if scale == 1 { 1.0 } else { 2.0 },
+                ..DocumentRenderOptions::default()
+            };
+            options.layout.viewport = crate::layout::PhysicalSize {
+                width: 160.0,
+                height: 200.0,
+            };
+            let actual = large.render_reference(options);
+            let old = crate::image::inline_svg::used_size::with_legacy_for_test(|| {
+                large.render_reference(options)
+            });
+            let vector = direct.render_reference(options);
+            assert_eq!(actual.diagnostics.inline_svg, old.diagnostics.inline_svg);
+            assert_eq!(actual.diagnostics.inline_svg, vector.diagnostics.inline_svg);
+            assert_eq!(actual.diagnostics.inline_svg.len(), 2);
+            for (diagnostic, selector) in actual
+                .diagnostics
+                .inline_svg
+                .iter()
+                .zip(["#missing-first", "#missing-last"])
+            {
+                assert_eq!(
+                    diagnostic.code,
+                    InlineSvgDiagnosticCode::UnsupportedReference
+                );
+                assert_eq!(diagnostic.node, Some(target_id(large.dom(), selector)));
+            }
+            assert_eq!(actual.layout, old.layout);
+            assert_eq!(actual.raster.surface.pixels(), old.raster.surface.pixels());
+            assert_eq!(
+                actual.raster.surface.pixels(),
+                vector.raster.surface.pixels()
+            );
+            assert_eq!(actual.stage_timings.inline_svg_used_size_icons, 25);
+            assert_eq!(
+                actual.stage_timings.inline_svg_legacy_pixels,
+                25 * 960 * 960 * u64::from(scale).pow(2)
+            );
+            assert_eq!(
+                actual.stage_timings.inline_svg_actual_pixels,
+                25 * 24 * 24 * u64::from(scale).pow(2)
+            );
+            assert_eq!(old.stage_timings.inline_svg_used_size_icons, 0);
+            assert_eq!(vector.stage_timings.inline_svg_used_size_icons, 0);
+            assert_eq!(
+                actual.raster.surface.pixel(8 * scale, 8 * scale),
+                Some(Color::rgb(22, 70, 173))
+            );
+            assert_eq!(
+                actual.raster.surface.pixel(8 * scale, 168 * scale),
+                Some(Color::WHITE)
             );
         }
     }
