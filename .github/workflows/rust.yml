@@ -2,6 +2,7 @@ name: Rust Core
 
 on:
   push:
+    branches-ignore: [validation/svg-ratio-block]
   pull_request:
 
 env:
