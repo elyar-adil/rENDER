@@ -170,10 +170,14 @@ skip an aged connection. This crate therefore does **not** expose it - offering 
 setting that provably does nothing is worse than not having it, and a real
 policy would mean replacing the agent's pool, which is not reachable from here.
 
-It is not needed for correctness. A pooled connection is probed by `is_open()`
-before it is handed to a request, so an origin that closed an idle socket costs
-one wasted pool slot and one new handshake rather than a failed request, which
-`a_pooled_connection_the_origin_closed_is_discarded_not_failed` demonstrates.
+The pool probes a socket before checkout, but an origin can still close it
+after that probe. HTTP/1.0 also defaults to a nonpersistent connection even when
+a response has Content-Length. The pinned protocol crate has a narrowly scoped
+backport of the upstream response-persistence decision (RFC 9112 §9.3): a
+final HTTP/1.0 response without explicit keep-alive leaves the pool, as does
+any response with an explicit close token. HTTP/1.1 default persistence and
+HTTP/1.0 explicit keep-alive remain available for self-delimited responses.
+The fix changes connection disposition; it does not replay any request.
 
 ## HTTP/2
 
