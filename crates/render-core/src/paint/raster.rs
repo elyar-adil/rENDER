@@ -3574,6 +3574,12 @@ struct FullCoverageAlpha {
     weighted: [u16; 3],
 }
 
+enum OpaqueBlockProof {
+    Uniform(Color),
+    FastReject,
+    FullReject,
+}
+
 impl FullCoverageAlpha {
     fn new(source: Color) -> Self {
         let alpha = u16::from(source.alpha);
@@ -3606,7 +3612,44 @@ impl FullCoverageAlpha {
         )
     }
 
+    fn prove_opaque_block(block: &[Color; 128]) -> OpaqueBlockProof {
+        let first = block[0];
+        // These three samples may reject but never prove uniformity.
+        if first.alpha != u8::MAX || block[64] != first || block[127] != first {
+            return OpaqueBlockProof::FastReject;
+        }
+        if block.iter().all(|&pixel| pixel == first) {
+            OpaqueBlockProof::Uniform(first)
+        } else {
+            OpaqueBlockProof::FullReject
+        }
+    }
+
     fn paint_row(&self, row: &mut [Color]) {
+        if row.len() < 512 {
+            self.paint_row_direct(row);
+            return;
+        }
+        let (blocks, tail) = row.as_chunks_mut::<128>();
+        let mut proof_enabled = true;
+        for block in blocks {
+            if proof_enabled {
+                match Self::prove_opaque_block(block) {
+                    OpaqueBlockProof::Uniform(color) => {
+                        block.fill(self.over_opaque(color));
+                        continue;
+                    }
+                    OpaqueBlockProof::FastReject => {}
+                    // Pay a failed full scan at most once per row.
+                    OpaqueBlockProof::FullReject => proof_enabled = false,
+                }
+            }
+            self.paint_row_direct(block);
+        }
+        self.paint_row_direct(tail);
+    }
+
+    fn paint_row_direct(&self, row: &mut [Color]) {
         for pixel in row {
             *pixel = if pixel.alpha == u8::MAX {
                 self.over_opaque(*pixel)

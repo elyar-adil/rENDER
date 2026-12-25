@@ -215,3 +215,116 @@ fn full_coverage_rows_clips_and_cancellation_match_legacy_path() {
         "OPAQUE_ROW_CLIP_CANCEL_PASS exact legacy pixels and cancellation for mixed destinations, clipped/fractional/rounded geometry and repeated paint"
     );
 }
+
+#[test]
+fn opaque_block_proof_rejects_hidden_mismatch_and_transparency() {
+    let base = Color::rgb(17, 73, 109);
+    let mut block = [base; 128];
+    assert!(matches!(
+        FullCoverageAlpha::prove_opaque_block(&block),
+        OpaqueBlockProof::Uniform(color) if color == base
+    ));
+    for position in [1, 63, 65, 126] {
+        block[position] = Color::rgb(17, 73, 110);
+        assert!(matches!(
+            FullCoverageAlpha::prove_opaque_block(&block),
+            OpaqueBlockProof::FullReject
+        ));
+        block[position] = base;
+    }
+    for position in [0, 64, 127] {
+        block[position] = Color::rgba(17, 73, 109, 254);
+        assert!(matches!(
+            FullCoverageAlpha::prove_opaque_block(&block),
+            OpaqueBlockProof::FastReject
+        ));
+        block[position] = base;
+    }
+    block.fill(Color::rgba(17, 73, 109, 200));
+    assert!(matches!(
+        FullCoverageAlpha::prove_opaque_block(&block),
+        OpaqueBlockProof::FastReject
+    ));
+    eprintln!("OPAQUE_ROW_BLOCK_PROOF_PASS all-cell proof and exact reject classes");
+}
+
+fn adaptive_pattern(width: usize, pattern: usize) -> Vec<Color> {
+    let base = Color::rgb(17, 73, 109);
+    let changed = Color::rgb(173, 79, 19);
+    (0..width)
+        .map(|x| {
+            let value = u8::try_from(x % 256).unwrap();
+            match pattern {
+                0 => base,
+                1 => Color::rgb(value, 255 - value, value.rotate_left(3)),
+                2 if x == 126 => changed,
+                3 if x % 128 == 126 => changed,
+                4 if x % 128 == 126 => Color::rgba(17, 73, 109, 254),
+                5 => Color::rgba(17, 73, 109, 126),
+                6 if x >= width / 2 => changed,
+                7 if x == width.saturating_sub(2) => changed,
+                _ => base,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn adaptive_opaque_rows_match_direct_and_legacy_across_boundaries() {
+    let mut pixels = 0;
+    for width in [1, 64, 127, 128, 255, 511, 512, 513, 639, 640, 641, 1279, 1280, 2560] {
+        for pattern in 0..8 {
+            let initial = adaptive_pattern(width, pattern);
+            for alpha in [0, 1, 63, 127, 128, 254, 255] {
+                let source = Color::rgba(37, 219, 7, alpha);
+                let mixer = FullCoverageAlpha::new(source);
+                let mut actual = initial.clone();
+                let pointer = actual.as_ptr();
+                let mut direct = initial.clone();
+                mixer.paint_row(&mut actual);
+                mixer.paint_row_direct(&mut direct);
+                assert_eq!(actual.as_ptr(), pointer);
+                assert_eq!(actual, direct);
+                let legacy: Vec<_> = initial
+                    .iter()
+                    .map(|&pixel| blend(pixel, source, 1.0))
+                    .collect();
+                assert_eq!(actual, legacy);
+                pixels += width;
+            }
+        }
+    }
+    assert_eq!(pixels, 512400);
+    eprintln!("OPAQUE_ROW_ADAPTIVE_EXACT_PASS {pixels} exact direct and legacy pixels");
+}
+
+#[test]
+fn adaptive_wide_fill_rect_preserves_partial_surface_on_cancel() {
+    let rect = PhysicalRect::new(0.0, 0.0, 641.0, 16.0);
+    let clip = ClipRegion::rect(PhysicalRect::new(0.5, 0.5, 639.5, 14.5));
+    let source = Color::rgba(123, 77, 219, 129);
+    for pattern in [0, 1, 3, 4, 5] {
+        let mut initial = Surface::new(641, 16, Color::WHITE);
+        for row in initial.pixels_mut().chunks_mut(641) {
+            row.copy_from_slice(&adaptive_pattern(641, pattern));
+        }
+        for clip in [None, Some(&clip)] {
+            for limit in [0, 1, 5, 20, 40] {
+                let mut old = initial.clone();
+                let mut new = initial.clone();
+                let old_cancel = CancelAfter::new(limit);
+                let new_cancel = CancelAfter::new(limit);
+                assert_eq!(
+                    reference_fill_rect(&mut old, rect, source, clip, Some(&old_cancel)),
+                    fill_rect(&mut new, rect, source, clip, Some(&new_cancel))
+                );
+                assert_eq!(
+                    old_cancel.calls.load(Ordering::Relaxed),
+                    new_cancel.calls.load(Ordering::Relaxed)
+                );
+                assert_eq!(old, new);
+            }
+        }
+    }
+    eprintln!("OPAQUE_ROW_ADAPTIVE_CANCEL_PASS wide rows and clipped edge cancellation exact");
+}
