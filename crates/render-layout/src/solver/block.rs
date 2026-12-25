@@ -517,7 +517,13 @@ impl Solver<'_> {
             None
         };
         let (css_width, css_height, replaced_size) = natural.map_or_else(
-            || (css_width, css_height, self.replaced_size(node.source, css_width, css_height)),
+            || {
+                (
+                    css_width,
+                    css_height,
+                    self.replaced_size(node.source, css_width, css_height),
+                )
+            },
             |(width, height, size)| (width, height, Some(size)),
         );
         let specified_width = css_width.or(replaced_size.map(|size| size.width));

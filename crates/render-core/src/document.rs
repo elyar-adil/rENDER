@@ -40,8 +40,7 @@ use crate::image::inline_svg::{
 use crate::image::{ImageLimits, ImageResources};
 use crate::layout::{
     FormattingDiagnostic, FormattingLimits, FormattingTree, FragmentKind, ImageResourceProvider,
-    LayoutDiagnostic,
-    LayoutOptions, LayoutOutput, PhysicalPoint, PhysicalRect, TextMeasurer,
+    LayoutDiagnostic, LayoutOptions, LayoutOutput, PhysicalPoint, PhysicalRect, TextMeasurer,
     build_formatting_tree_from_root, layout_formatting_tree_with_images_and_containers,
 };
 use crate::paint::{
@@ -2364,7 +2363,12 @@ fn prepare_layout(
             BTreeMap::new()
         } else {
             natural_svg_block_ratios(
-                dom, &styles, &discovery, &diagnostics, images.as_ref(), true,
+                dom,
+                &styles,
+                &discovery,
+                &diagnostics,
+                images.as_ref(),
+                true,
             )
         };
         let layout = layout_with_natural_svg_blocks(
@@ -2429,12 +2433,22 @@ fn prepare_layout(
                 let (images, diagnostics) = with_inline_svgs(environment.images, &discovery);
                 let ready_still_installed = ratios.is_empty() || {
                     let installed_ratios = natural_svg_block_ratios(
-                        dom, &styles, &discovery, &diagnostics, images.as_ref(), true,
+                        dom,
+                        &styles,
+                        &discovery,
+                        &diagnostics,
+                        images.as_ref(),
+                        true,
                     );
-                    ratios.keys().all(|owner| installed_ratios.contains_key(owner))
+                    ratios
+                        .keys()
+                        .all(|owner| installed_ratios.contains_key(owner))
                 };
-                (diagnostics == discovery.diagnostics && ready_still_installed)
-                    .then_some((images, diagnostics, stats))
+                (diagnostics == discovery.diagnostics && ready_still_installed).then_some((
+                    images,
+                    diagnostics,
+                    stats,
+                ))
             });
             svg_time += stage_elapsed("inline-svg-realize", &mut stage_mark);
             if let Some((images, diagnostics, stats)) = installed {
@@ -3015,7 +3029,9 @@ fn natural_svg_block_ratio(
     fn px(style: &ComputedStyle, name: &str) -> Option<f32> {
         match style.typed(name)? {
             TypedPropertyValue::Size(Size::LengthPercentage(LengthPercentage::Length(length)))
-                if length.unit == LengthUnit::Px && length.value.is_finite() && length.value > 0.0 =>
+                if length.unit == LengthUnit::Px
+                    && length.value.is_finite()
+                    && length.value > 0.0 =>
             {
                 Some(length.value)
             }
@@ -3061,7 +3077,9 @@ fn natural_svg_block_ratio(
             ]
             .into_iter()
             .all(|(name, expected)| {
-                style.get(name).is_none_or(|value| expected.contains(&value.css_text()))
+                style
+                    .get(name)
+                    .is_none_or(|value| expected.contains(&value.css_text()))
             })
     }
     let node = dom.node(owner)?;
@@ -3103,9 +3121,14 @@ fn natural_svg_block_ratio(
     let style = styles.get(&owner)?;
     if !block(style)
         || !plain(style)
-        || style.get("position").is_some_and(|value| value.css_text() != "static")
+        || style
+            .get("position")
+            .is_some_and(|value| value.css_text() != "static")
         || style.specified_properties().iter().any(|name| {
-            !matches!(name.as_str(), "width" | "height" | "display" | "color" | "fill" | "stroke")
+            !matches!(
+                name.as_str(),
+                "width" | "height" | "display" | "color" | "fill" | "stroke"
+            )
         })
     {
         return None;
@@ -3113,7 +3136,10 @@ fn natural_svg_block_ratio(
     let mut auto = false;
     for name in ["width", "height"] {
         if style.dimension_has_presentational_hint(name)
-            || matches!(style.typed(name), Some(TypedPropertyValue::Size(Size::Auto)))
+            || matches!(
+                style.typed(name),
+                Some(TypedPropertyValue::Size(Size::Auto))
+            )
         {
             auto = true;
         } else if px(style, name).is_none() {
@@ -3134,13 +3160,17 @@ fn natural_svg_block_ratio(
         match child_node.kind() {
             NodeKind::Text(text) if text.trim().is_empty() => {}
             NodeKind::Comment(_) => {}
-            NodeKind::Element(shape) if shape.namespace == Namespace::Svg
-                && matches!(shape.local_name.as_str(), "path" | "rect" | "circle"
-                    | "ellipse" | "line" | "polygon" | "polyline")
-                && shape.shadow_root.is_none()
-                && child_node.children().is_empty()
-                && styles.get(child).is_some_and(|style| !style.specified("width")
-                    && !style.specified("height") && plain(style)) => {}
+            NodeKind::Element(shape)
+                if shape.namespace == Namespace::Svg
+                    && matches!(
+                        shape.local_name.as_str(),
+                        "path" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline"
+                    )
+                    && shape.shadow_root.is_none()
+                    && child_node.children().is_empty()
+                    && styles.get(child).is_some_and(|style| {
+                        !style.specified("width") && !style.specified("height") && plain(style)
+                    }) => {}
             _ => return None,
         }
     }
@@ -3156,7 +3186,10 @@ fn natural_svg_block_ratio(
         || !block(parent_style)
         || !plain(parent_style)
         || parent.children().len() > 64
-        || parent.children().iter().any(|&child| child != owner && is_substantial(dom, child))
+        || parent
+            .children()
+            .iter()
+            .any(|&child| child != owner && is_substantial(dom, child))
     {
         return None;
     }
@@ -3171,9 +3204,12 @@ fn natural_svg_block_ratio(
         let entry = dom.node(id)?;
         match entry.kind() {
             NodeKind::Document => return Some(ratio),
-            NodeKind::Element(element) if element.namespace == Namespace::Html
-                && element.shadow_root.is_none()
-                && styles.get(&id).is_some_and(|style| block(style) && plain(style)) => {}
+            NodeKind::Element(element)
+                if element.namespace == Namespace::Html
+                    && element.shadow_root.is_none()
+                    && styles
+                        .get(&id)
+                        .is_some_and(|style| block(style) && plain(style)) => {}
             _ => return None,
         }
         ancestor = entry.parent();
@@ -3189,26 +3225,37 @@ fn natural_svg_block_ratios(
     installed: Option<&ImageResources>,
     require_installed: bool,
 ) -> BTreeMap<NodeId, f32> {
-    if diagnostics.iter().any(|diagnostic| diagnostic.node.is_none()) {
+    if diagnostics
+        .iter()
+        .any(|diagnostic| diagnostic.node.is_none())
+    {
         return BTreeMap::new();
     }
     let rejected: BTreeSet<_> = diagnostics
         .iter()
         .filter_map(|diagnostic| diagnostic.node)
         .collect();
-    discovery.resources.iter().filter_map(|resource| {
-        if rejected.contains(&resource.owner) {
-            return None;
-        }
-        if require_installed && !installed
-            .and_then(|images| images.get_for_node(resource.owner))
-            .is_some_and(|loaded| loaded.key == resource.key
-                && loaded.image.intrinsic_size() == resource.image.intrinsic_size())
-        {
-            return None;
-        }
-        natural_svg_block_ratio(dom, resource.owner, styles).map(|ratio| (resource.owner, ratio))
-    }).collect()
+    discovery
+        .resources
+        .iter()
+        .filter_map(|resource| {
+            if rejected.contains(&resource.owner) {
+                return None;
+            }
+            if require_installed
+                && !installed
+                    .and_then(|images| images.get_for_node(resource.owner))
+                    .is_some_and(|loaded| {
+                        loaded.key == resource.key
+                            && loaded.image.intrinsic_size() == resource.image.intrinsic_size()
+                    })
+            {
+                return None;
+            }
+            natural_svg_block_ratio(dom, resource.owner, styles)
+                .map(|ratio| (resource.owner, ratio))
+        })
+        .collect()
 }
 
 struct NaturalSvgLayoutImages<'a, I> {
@@ -3241,15 +3288,29 @@ fn layout_with_natural_svg_blocks<I: ImageResourceProvider>(
 ) -> LayoutOutput {
     if !ratios.is_empty() {
         let corrected = layout_formatting_tree_with_images_and_containers(
-            dom, formatting, styles, options, text_measurer,
-            Some(&NaturalSvgLayoutImages { base: images, ratios }), Some(containers),
+            dom,
+            formatting,
+            styles,
+            options,
+            text_measurer,
+            Some(&NaturalSvgLayoutImages {
+                base: images,
+                ratios,
+            }),
+            Some(containers),
         );
         if corrected.diagnostics.is_empty() {
             return corrected;
         }
     }
     layout_formatting_tree_with_images_and_containers(
-        dom, formatting, styles, options, text_measurer, images, Some(containers),
+        dom,
+        formatting,
+        styles,
+        options,
+        text_measurer,
+        images,
+        Some(containers),
     )
 }
 
@@ -6387,25 +6448,41 @@ mod tests {
                     device_scale: if scale == 1 { 1.0 } else { 2.0 },
                     ..DocumentRenderOptions::default()
                 });
-                let geometry = output.layout.fragments.reachable_fragments().find_map(|fragment|
-                    match &fragment.kind {
-                        FragmentKind::Box(geometry) if fragment.source == Some(icon) =>
-                            Some(geometry.content_rect),
+                let geometry = output
+                    .layout
+                    .fragments
+                    .reachable_fragments()
+                    .find_map(|fragment| match &fragment.kind {
+                        FragmentKind::Box(geometry) if fragment.source == Some(icon) => {
+                            Some(geometry.content_rect)
+                        }
                         _ => None,
-                    }
-                ).expect("outer ratio-only SVG content box");
-                assert!((geometry.size.width - expected.0).abs() < 0.001,
-                    "{parent_width} {css} {view} DPR {scale}: {geometry:?}");
-                assert!((geometry.size.height - expected.1).abs() < 0.001,
-                    "{parent_width} {css} {view} DPR {scale}: {geometry:?}");
+                    })
+                    .expect("outer ratio-only SVG content box");
+                assert!(
+                    (geometry.size.width - expected.0).abs() < 0.001,
+                    "{parent_width} {css} {view} DPR {scale}: {geometry:?}"
+                );
+                assert!(
+                    (geometry.size.height - expected.1).abs() < 0.001,
+                    "{parent_width} {css} {view} DPR {scale}: {geometry:?}"
+                );
                 assert!(output.diagnostics.inline_svg.is_empty());
                 assert_eq!(output.stage_timings.inline_svg_used_size_icons, 0);
-                assert_eq!(output.raster.surface.pixel(8 * scale, 8 * scale),
-                    Some(Color::rgb(22, 70, 173)));
+                assert_eq!(
+                    output.raster.surface.pixel(8 * scale, 8 * scale),
+                    Some(Color::rgb(22, 70, 173))
+                );
                 let style = &output.styles[&icon];
                 // Geometry changed, but the cascade/provenance values did not.
-                assert_eq!(style.dimension_has_presentational_hint("width"), !css.contains("width:"));
-                assert_eq!(style.dimension_has_presentational_hint("height"), !css.contains("height:"));
+                assert_eq!(
+                    style.dimension_has_presentational_hint("width"),
+                    !css.contains("width:")
+                );
+                assert_eq!(
+                    style.dimension_has_presentational_hint("height"),
+                    !css.contains("height:")
+                );
             }
         }
     }
@@ -6424,7 +6501,12 @@ mod tests {
             ("width:180px", "display:block;max-width:100%", "", ""),
             ("width:180px", "display:block;aspect-ratio:1/1", "", ""),
             ("width:180px", "display:block;padding:2px", "", ""),
-            ("width:180px", "display:block;width:66px;height:44px", "", ""),
+            (
+                "width:180px",
+                "display:block;width:66px;height:44px",
+                "",
+                "",
+            ),
             ("width:180px", "display:block", "width=36 height=24", ""),
             ("width:180px", "display:block", "width=50% height=50%", ""),
             ("width:180px", "display:block", "", "width:inherit"),
@@ -6434,9 +6516,15 @@ mod tests {
                 r#"<!doctype html><section style="{parent}"><svg id="icon" style="{root}" {attrs} viewBox="0 0 75 50"><path style="{shape}" d="M0 0H75V50H0Z"/></svg></section>"#
             ));
             let output = document.render_reference(DocumentRenderOptions::default());
-            assert!(natural_svg_block_ratio(
-                document.dom(), target_id(document.dom(), "#icon"), &output.styles,
-            ).is_none(), "{parent} / {root} / {attrs} / {shape}");
+            assert!(
+                super::natural_svg_block_ratio(
+                    document.dom(),
+                    target_id(document.dom(), "#icon"),
+                    &output.styles,
+                )
+                .is_none(),
+                "{parent} / {root} / {attrs} / {shape}"
+            );
         }
     }
 
@@ -6448,7 +6536,7 @@ mod tests {
             #tiny{width:24px;height:24px}
             </style><section><svg id="ratio" viewBox="0 0 75 50"><path d="M0 0H75V50H0Z"/></svg></section>
             <svg id="tiny" viewBox="0 0 960 960"><path d="M0 0H960V960H0Z" fill="currentColor"/></svg>
-            <svg width="24" height="24" viewBox="0 0 24 24"><use href="missing.svg#id"/></svg>"#
+            <svg width="24" height="24" viewBox="0 0 24 24"><use href="missing.svg#id"/></svg>"#,
         );
         let icon = target_id(document.dom(), "#ratio");
         for scale in [1.0, 2.0] {
@@ -6464,15 +6552,22 @@ mod tests {
             });
             assert_eq!(output.diagnostics.inline_svg, legacy.diagnostics.inline_svg);
             assert_eq!(output.layout.fragments, legacy.layout.fragments);
-            assert_eq!(output.raster.surface.pixels(), legacy.raster.surface.pixels());
+            assert_eq!(
+                output.raster.surface.pixels(),
+                legacy.raster.surface.pixels()
+            );
             assert_eq!(output.stage_timings.inline_svg_used_size_icons, 1);
-            let geometry = output.layout.fragments.reachable_fragments().find_map(|fragment|
-                match &fragment.kind {
-                    FragmentKind::Box(geometry) if fragment.source == Some(icon) =>
-                        Some(geometry.content_rect),
+            let geometry = output
+                .layout
+                .fragments
+                .reachable_fragments()
+                .find_map(|fragment| match &fragment.kind {
+                    FragmentKind::Box(geometry) if fragment.source == Some(icon) => {
+                        Some(geometry.content_rect)
+                    }
                     _ => None,
-                }
-            ).expect("outer ratio-only SVG content box");
+                })
+                .expect("outer ratio-only SVG content box");
             assert!((geometry.size.width - 180.0).abs() < 0.001);
             assert!((geometry.size.height - 120.0).abs() < 0.001);
         }

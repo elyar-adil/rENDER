@@ -26,12 +26,12 @@ jobs:
           components: clippy, rustfmt
       - name: Verify exact ratio block source with unchanged cascade and raster guards
         run: |
-          test "$(git rev-parse HEAD^^{tree})" = fb0421a971e189a7777e590870e2bd493cd0f58f
-          test "$(git rev-parse HEAD^^)" = a0815f8465f22d665e5c5c7d77850af6040e0139
-          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = a430aea6f4b367599aa5d5416d92408b68e445fd
+          test "$(git rev-parse HEAD^2^{tree})" = d6c3349c21606cf9a2e0a14900c7071b728fb42b
+          test "$(git rev-parse HEAD^2^)" = a0815f8465f22d665e5c5c7d77850af6040e0139
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 5a570a0d20f49c32aba67ad16c451b42452d432d
           test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 90c5cd01b4a3300a542137f0bc4942e49a2403a0
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/mod.rs)" = 835cd4ed66f59a20ce1b4840fe517f25e5255693
-          test "$(git rev-parse HEAD:crates/render-layout/src/solver/block.rs)" = 1aab8688603b253c515da11662574fb5aeb204f0
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/block.rs)" = d8b8a16e8039f39cb0ad3f2a178530bd472e039a
           test "$(git rev-parse HEAD:crates/render-css/src/computed.rs)" = 0fabe9ba6320086c63e2af544950359a4e9aadcb
           test "$(git rev-parse HEAD:crates/render-layout/src/tree.rs)" = 6166b89bd85a9221828ee638af775435a05bed8b
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/inline.rs)" = 856596c4603770a957ea9bec42897d38b3adaace
