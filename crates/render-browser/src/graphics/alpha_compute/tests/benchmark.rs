@@ -5,6 +5,7 @@
 
 mod skia_export;
 
+use super::super::reuse::{DeviceEpoch, ResidentReuse, ReuseStats};
 use super::*;
 use render_core::layout::PhysicalPoint;
 use render_core::paint::{NoRasterCancellation, PaintScene, RasterRequest, RetainedFrame};
@@ -28,17 +29,19 @@ enum Path {
     ComputeFresh,
     ComputeDirty,
     ComputeRepairDirty,
+    ComputeReuseDirty,
     ComputeUnchanged,
 }
 
 impl Path {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::CpuFull,
         Self::CpuRetained,
         Self::CpuUnchanged,
         Self::ComputeFresh,
         Self::ComputeDirty,
         Self::ComputeRepairDirty,
+        Self::ComputeReuseDirty,
         Self::ComputeUnchanged,
     ];
 }
@@ -47,6 +50,7 @@ impl Path {
 struct Sample {
     ns: u128,
     compute: Option<Stats>,
+    reuse: Option<ReuseStats>,
 }
 
 fn fixture(width: u16, height: u16, case: Case, changed: bool) -> DisplayList {
@@ -198,7 +202,9 @@ fn compute_step(
             assert_eq!(stats.dirty_pixels, 0);
             assert_eq!(stats.dispatch_invocations, 0);
         }
-        Path::CpuFull | Path::CpuRetained | Path::CpuUnchanged => unreachable!(),
+        Path::CpuFull | Path::CpuRetained | Path::CpuUnchanged | Path::ComputeReuseDirty => {
+            unreachable!()
+        }
     }
     if validate {
         assert_cpu_pixels(renderer, display, Color::WHITE);
@@ -206,6 +212,33 @@ fn compute_step(
     Sample {
         ns,
         compute: Some(stats),
+        reuse: None,
+    }
+}
+
+fn reuse_step(renderer: &mut ResidentReuse<'_>, display: &DisplayList, validate: bool) -> Sample {
+    let start = Instant::now();
+    let plan = AlphaPlan::lower(display, Color::WHITE).expect("bounded reuse benchmark");
+    // The resident reuse path completes submission before returning stats.
+    let stats = renderer.render(&plan).expect("resident reuse completion");
+    let ns = start.elapsed().as_nanos();
+    assert_eq!(stats.draw.dirty_tiles, 1);
+    assert_eq!(stats.draw.dirty_pixels, 480);
+    assert_eq!(stats.draw.dispatch_invocations, 576);
+    assert_eq!(stats.draw.cpu_viewport_upload_bytes, 0);
+    assert_eq!(
+        stats.upload_bytes,
+        stats.draw.metadata_bytes + stats.draw.command_bytes
+    );
+    assert_eq!(stats.buffer_allocations + stats.bind_group_builds, 0);
+    assert!(!stats.texture_recreated);
+    if validate {
+        assert_cpu_pixels(&renderer.base, display, Color::WHITE);
+    }
+    Sample {
+        ns,
+        compute: Some(stats.draw),
+        reuse: Some(stats),
     }
 }
 
@@ -221,8 +254,8 @@ fn print_samples(case: Case, width: u16, height: u16, path: Path, samples: &[Sam
     );
     for (index, sample) in samples.iter().enumerate() {
         eprintln!(
-            "GPU_ALPHA_BENCH_SAMPLE case={case:?} width={width} height={height} path={path:?} index={index} ns={} compute={:?}",
-            sample.ns, sample.compute
+            "GPU_ALPHA_BENCH_SAMPLE case={case:?} width={width} height={height} path={path:?} index={index} ns={} compute={:?} reuse={:?}",
+            sample.ns, sample.compute, sample.reuse
         );
     }
 }
@@ -231,18 +264,21 @@ struct Comparators<'a> {
     fresh: ResidentAlpha<'a>,
     dirty: ResidentAlpha<'a>,
     repair_dirty: ResidentAlpha<'a>,
+    reuse_dirty: ResidentReuse<'a>,
     unchanged: ResidentAlpha<'a>,
     retained: RetainedFrame,
     retained_unchanged: RetainedFrame,
 }
 
 impl<'a> Comparators<'a> {
-    fn new(device: &'a wgpu::Device, queue: &'a wgpu::Queue, a: &Arc<DisplayList>) -> Self {
-        let make = || ResidentAlpha::new(device, queue).expect("compute requirements");
+    fn new(epoch: &'a DeviceEpoch, a: &Arc<DisplayList>) -> Self {
+        let make =
+            || ResidentAlpha::new(&epoch.device, &epoch.queue).expect("compute requirements");
         let mut result = Self {
             fresh: make(),
             dirty: make(),
             repair_dirty: make(),
+            reuse_dirty: ResidentReuse::new(epoch).expect("reuse epoch"),
             unchanged: make(),
             retained: retained_seed(a),
             retained_unchanged: retained_seed(a),
@@ -250,6 +286,11 @@ impl<'a> Comparators<'a> {
         let dirty = complete(&mut result.dirty, a);
         let unchanged = complete(&mut result.unchanged, a);
         let repair = complete(&mut result.repair_dirty, a);
+        let reuse = result
+            .reuse_dirty
+            .render(&AlphaPlan::lower(a, Color::WHITE).unwrap())
+            .expect("seed reusable resources");
+        assert_eq!(reuse.draw.dirty_tiles, reuse.draw.total_tiles);
         assert_eq!(dirty.dirty_tiles, dirty.total_tiles);
         assert_eq!(repair.dirty_tiles, repair.total_tiles);
         assert_eq!(unchanged.dirty_tiles, unchanged.total_tiles);
@@ -271,13 +312,21 @@ impl<'a> Comparators<'a> {
                 let ns = start.elapsed().as_nanos();
                 assert_eq!(output.diagnostics, []);
                 assert_eq!(output.surface.pixels(), expected);
-                Sample { ns, compute: None }
+                Sample {
+                    ns,
+                    compute: None,
+                    reuse: None,
+                }
             }
             Path::CpuRetained => {
                 let (retained, ns) = retained_step(display, &self.retained, false);
                 assert_eq!(retained.surface().pixels(), expected);
                 self.retained = retained;
-                Sample { ns, compute: None }
+                Sample {
+                    ns,
+                    compute: None,
+                    reuse: None,
+                }
             }
             Path::CpuUnchanged => {
                 let (retained, ns) = retained_step(unchanged, &self.retained_unchanged, true);
@@ -286,19 +335,24 @@ impl<'a> Comparators<'a> {
                     self.retained_unchanged.surface().pixels()
                 );
                 self.retained_unchanged = retained;
-                Sample { ns, compute: None }
+                Sample {
+                    ns,
+                    compute: None,
+                    reuse: None,
+                }
             }
             Path::ComputeFresh => compute_step(&mut self.fresh, display, path, validate),
             Path::ComputeDirty => compute_step(&mut self.dirty, display, path, validate),
             Path::ComputeRepairDirty => {
                 compute_step(&mut self.repair_dirty, display, path, validate)
             }
+            Path::ComputeReuseDirty => reuse_step(&mut self.reuse_dirty, display, validate),
             Path::ComputeUnchanged => compute_step(&mut self.unchanged, unchanged, path, validate),
         }
     }
 }
 
-fn benchmark_case(device: &wgpu::Device, queue: &wgpu::Queue, width: u16, height: u16, case: Case) {
+fn benchmark_case(epoch: &DeviceEpoch, width: u16, height: u16, case: Case) {
     let a = Arc::new(fixture(width, height, case, false));
     let b = Arc::new(fixture(width, height, case, true));
     let expected_a = CpuRasterizer.rasterize(&a, Color::WHITE, &NoGlyphMasks);
@@ -306,7 +360,7 @@ fn benchmark_case(device: &wgpu::Device, queue: &wgpu::Queue, width: u16, height
     assert_eq!(expected_a.diagnostics, []);
     assert_eq!(expected_b.diagnostics, []);
     assert_ne!(expected_a.surface.pixels(), expected_b.surface.pixels());
-    let mut comparators = Comparators::new(device, queue, &a);
+    let mut comparators = Comparators::new(epoch, &a);
     let mut samples: [Vec<Sample>; Path::ALL.len()] = std::array::from_fn(|_| Vec::new());
     for iteration in 0..(WARMUP + SAMPLES) {
         let (display, expected) = if iteration.is_multiple_of(2) {
@@ -335,15 +389,16 @@ fn benchmark_case(device: &wgpu::Device, queue: &wgpu::Queue, width: u16, height
 #[ignore = "requires an actual wgpu adapter and optimized test build"]
 fn bounded_direct_alpha_cpu_and_compute_benchmark() {
     let (device, queue) = device();
+    let epoch = DeviceEpoch::new(device, queue);
     eprintln!(
         "GPU_ALPHA_BENCH_SCOPE synthetic primitive microbenchmark; logged adapter only; optimized hosted profile required; no presentation, readback in timing, Skia or Chrome comparison"
     );
     for (width, height) in [(640, 360), (1280, 720)] {
         for case in [Case::Sparse, Case::Overlap] {
-            benchmark_case(&device, &queue, width, height, case);
+            benchmark_case(&epoch, width, height, case);
         }
     }
     eprintln!(
-        "GPU_ALPHA_BENCH_PASS four fixtures, seven paths, 21 samples each and exact pixel controls"
+        "GPU_ALPHA_BENCH_PASS four fixtures, eight paths, 21 samples each and exact pixel controls"
     );
 }

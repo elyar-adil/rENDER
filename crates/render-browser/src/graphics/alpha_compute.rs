@@ -8,6 +8,8 @@ use super::{
 };
 use render_core::paint::{Color, DisplayCommand, DisplayList};
 
+mod reuse;
+
 const MAX_TILE_COMMANDS: usize = 4096;
 // Whole-scene conservative bound: tile pixels times (1 + ordered commands).
 // Applied incrementally during lowering, before any GPU resource work.
@@ -532,6 +534,7 @@ impl<'a> ResidentAlpha<'a> {
 mod tests {
     mod benchmark;
     mod repair;
+    mod reuse_controls;
 
     use super::*;
     use crate::graphics::tests::{item, list};
