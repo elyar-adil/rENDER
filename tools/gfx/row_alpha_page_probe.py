@@ -45,7 +45,17 @@ def fixture_pages():
     mixed = document("<section id='mixed'><article id='rounded'><div id='offscreen'><div id='translucent'>Alpha control</div><img id='picture' src='/tiny.png' width='112' height='112'></div><div id='shade'>Rounded fractional clip and text</div></article></section>" + cards,
                      "#mixed{height:660px;padding:18.5px;background:#b9cbe0}#rounded{position:relative;width:90%;height:560px;overflow:hidden;border-radius:23.5px;background:rgba(31,102,220,.45)}#offscreen{opacity:.62;position:absolute;left:14.25px;top:23.5px;width:84%;height:75%;background:rgba(222,80,29,.61);transform:translate(2.5px,3.75px)}#translucent{margin:10.5px;padding:13px;background:rgba(10,183,99,.4)}#shade{position:absolute;left:185.5px;top:290px;width:70%;height:180px;background:linear-gradient(90deg,rgba(25,90,170,.4),rgba(190,20,80,.72));border-radius:18px;padding:23px}#picture{margin:8px}")
     opaque = document("<section class='panel' id='opaque'><div class='layer' style='background:#3264bb'></div><div style='position:absolute;left:38px;top:130px;width:400px;height:260px;background:#e2b239'></div></section>" + cards, "")
-    return {"layered": layered, "mixed": mixed, "opaque": opaque}
+    narrow_layers = "".join(
+        f"<div class='layer' style='background:rgba({17+i*17},{39+i*11},{71+i*13},.55)'></div>"
+        for i in range(6))
+    narrow = document("".join(
+        f"<section id='narrow{i}' class='narrow'>{narrow_layers}</section>" for i in range(5)) + cards,
+        ".narrow{display:inline-block;position:relative;width:224px;height:580px;margin:8px;background:#e5edf8}")
+    stripes = "".join(
+        f"<div class='stripe' style='left:{x}px'></div>" for x in range(62, WIDTH, 64))
+    wide = document("<section id='wide' class='panel'>" + stripes + layers + "</section>" + cards,
+                    ".panel#wide{background:#b5d1e3}.stripe{position:absolute;top:0;width:1px;height:100%;background:#115ab1}")
+    return {"layered": layered, "mixed": mixed, "opaque": opaque, "narrow": narrow, "wide": wide}
 
 
 def png_chunk(tag, data):
@@ -177,7 +187,15 @@ def distribution(samples):
     return {"median": statistics.median(values), "p95": values[math.ceil(.95 * len(values))-1], "samples": len(values)}
 
 
-def paired_headless(binaries, server, work, deadline):
+def regression(label, baseline, candidate, absolute_floor, regressions):
+    limit = baseline + max(baseline * .03, absolute_floor)
+    passed = candidate <= limit
+    print(f"OPAQUE_ROW_ADAPTIVE_PERF_GATE {label} baseline={baseline} candidate={candidate} limit={limit} passed={passed}")
+    if not passed:
+        regressions.append(label)
+
+
+def paired_headless(binaries, server, work, deadline, regressions):
     for index, name in enumerate(fixture_pages()):
         for dpr in (1, 2):
             url = f"http://127.0.0.1:{server.server_port}/{name}.html"
@@ -208,25 +226,34 @@ def paired_headless(binaries, server, work, deadline):
                 if hashlib.sha256(png).hexdigest() != reference[1]:
                     require(decode_rgba(png) == reference[2], "diagnostic decoded RGBA mismatch")
                 print(f"OPAQUE_ROW_PAGE_SUMMARY fixture={name} dpr={dpr} backend={backend} ready_ms={distribution(health_times[backend])} process_ns={distribution(process_times[backend])}")
+            regression(f"fixture={name} dpr={dpr} stage=ready_ms",
+                       statistics.median(health_times[0]), statistics.median(health_times[1]), 2, regressions)
             print(f"OPAQUE_ROW_PAGE_EXACT fixture={name} dpr={dpr} pixels={reference[2][0]*reference[2][1]} rgba_sha256={reference[2][2]} geometry={len(reference[0]['geometry'])}")
 
 
-def paired_perf(binaries, work, pages, deadline):
+def paired_perf(binaries, work, pages, deadline, regressions):
     for index, (name, content) in enumerate(pages.items()):
         html = work / f"{name}.html"
         html.write_bytes(content)
         reference = None
+        raster_times, scroll_times = [[], []], [[], []]
         for block in range(2):
             order = (0, 1) if (index + block) % 2 == 0 else (1, 0)
             for backend in order:
                 result, _ = run([binaries[backend], "--fixture", html, "--iterations", 3, "--warmup", 1, "--scroll-steps", 4, "--width", WIDTH, "--height", HEIGHT], deadline)
                 report = json.loads(result.stdout)
                 require(report["iterations"] == 3 and report["warmup_iterations"] == 1 and report["scroll_steps"] == 4 and len(report["results"]) == 1, "render-perf sample contract")
-                output = report["results"][0]["output"]
+                result_row = report["results"][0]
+                output = result_row["output"]
+                raster_times[backend].append(result_row["stages"]["raster"]["median"])
+                scroll_times[backend].append(result_row["scroll_render"]["median"])
                 if reference is None:
                     reference = output
                 require(output == reference, f"paint/layout/diagnostic shape changed: {name}")
                 print(f"OPAQUE_ROW_PERF_BLOCK fixture={name} block={block} backend={backend} {json.dumps(report, separators=(',', ':'))}", flush=True)
+        for stage, times in (("raster_us", raster_times), ("scroll_us", scroll_times)):
+            regression(f"fixture={name} stage={stage} block_median",
+                       statistics.median(times[0]), statistics.median(times[1]), 50, regressions)
 
 
 def main():
@@ -262,14 +289,16 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="opaque-row-", dir=args.work_dir) as scratch:
             work = Path(scratch)
-            deadline = time.monotonic() + 360
-            paired_headless([args.baseline_headless, args.candidate_headless], server, work, deadline)
-            paired_perf([args.baseline_perf, args.candidate_perf], work, pages, deadline)
+            deadline = time.monotonic() + 480
+            regressions = []
+            paired_headless([args.baseline_headless, args.candidate_headless], server, work, deadline, regressions)
+            paired_perf([args.baseline_perf, args.candidate_perf], work, pages, deadline, regressions)
+            require(not regressions, f"material regression in {regressions}")
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
-    print("OPAQUE_ROW_REAL_PAGE_PASS six DPR/fixture exact decoded RGBA+geometry cases, 60 measured headless samples, 12 paired render-perf blocks; synthetic HTML only")
+    print("OPAQUE_ROW_REAL_PAGE_PASS ten DPR/fixture exact decoded RGBA+geometry cases, 100 measured headless samples, 20 paired render-perf blocks; synthetic HTML only")
 
 
 if __name__ == "__main__":

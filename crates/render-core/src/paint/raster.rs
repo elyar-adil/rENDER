@@ -3574,6 +3574,12 @@ struct FullCoverageAlpha {
     weighted: [u16; 3],
 }
 
+enum OpaqueBlockProof {
+    Uniform(Color),
+    FastReject,
+    FullReject,
+}
+
 impl FullCoverageAlpha {
     fn new(source: Color) -> Self {
         let alpha = u16::from(source.alpha);
@@ -3604,6 +3610,39 @@ impl FullCoverageAlpha {
             self.channel(self.weighted[1], destination.green),
             self.channel(self.weighted[2], destination.blue),
         )
+    }
+
+    fn prove_opaque_block(block: &[Color; 128]) -> OpaqueBlockProof {
+        let first = block[0];
+        // These three samples may reject but never prove uniformity.
+        if first.alpha != u8::MAX || block[64] != first || block[127] != first {
+            return OpaqueBlockProof::FastReject;
+        }
+        if block.iter().all(|&pixel| pixel == first) {
+            OpaqueBlockProof::Uniform(first)
+        } else {
+            OpaqueBlockProof::FullReject
+        }
+    }
+
+    fn paint_row_adaptive(&self, row: &mut [Color]) {
+        let (blocks, tail) = row.as_chunks_mut::<128>();
+        let mut proof_enabled = true;
+        for block in blocks {
+            if proof_enabled {
+                match Self::prove_opaque_block(block) {
+                    OpaqueBlockProof::Uniform(color) => {
+                        block.fill(self.over_opaque(color));
+                        continue;
+                    }
+                    OpaqueBlockProof::FastReject => {}
+                    // Pay a failed full scan at most once per row.
+                    OpaqueBlockProof::FullReject => proof_enabled = false,
+                }
+            }
+            self.paint_row(block);
+        }
+        self.paint_row(tail);
     }
 
     fn paint_row(&self, row: &mut [Color]) {
@@ -3667,7 +3706,11 @@ fn fill_rect(
             continue;
         };
         if let Some(alpha) = &alpha {
-            alpha.paint_row(row);
+            if row.len() >= 512 {
+                alpha.paint_row_adaptive(row);
+            } else {
+                alpha.paint_row(row);
+            }
         } else {
             row.fill(color);
         }
