@@ -74,8 +74,12 @@ enum Ineligible {
     reason = "finite exact integer in i32 range"
 )]
 fn integer(value: f32) -> Option<i32> {
-    (value.is_finite() && value.fract() == 0.0 && (-16_777_216.0..=16_777_216.0).contains(&value))
-        .then(|| value as i32)
+    let exact = value.is_finite() && value.fract() == 0.0;
+    if exact && (-16_777_216.0..=16_777_216.0).contains(&value) {
+        Some(value as i32)
+    } else {
+        None
+    }
 }
 
 fn viewport_axis(value: f32) -> Option<u32> {
@@ -269,7 +273,7 @@ mod tests {
             vec![[200, 0, 0, 255], [0, 0, 200, 255]]
         );
         assert_eq!(plan.dirty_indices(None), (0..6).collect::<Vec<_>>());
-        assert!(plan.dirty_indices(Some(&plan)).is_empty());
+        assert_eq!(plan.dirty_indices(Some(&plan)), [] as [usize; 0]);
         let removed = OpaqueScenePlan::lower(&list(257.0, 129.0, vec![red]), Color::WHITE).unwrap();
         assert_eq!(removed.dirty_indices(Some(&plan)), [1]);
     }

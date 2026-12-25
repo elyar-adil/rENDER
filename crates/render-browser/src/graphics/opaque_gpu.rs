@@ -136,22 +136,7 @@ impl<'a> ResidentOpaque<'a> {
             return Err("opaque geometry exceeds GPU buffer size limits".to_owned());
         }
         if recreate {
-            self.texture = Some(self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("rENDER persistent opaque tile texture"),
-                size: wgpu::Extent3d {
-                    width: plan.width,
-                    height: plan.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            }));
+            self.texture = Some(create_resident_texture(self.device, plan));
         }
         let texture = self
             .texture
@@ -211,6 +196,25 @@ impl<'a> ResidentOpaque<'a> {
         // The only upload above is instance geometry, never viewport pixels.
         Ok(stats)
     }
+}
+
+fn create_resident_texture(device: &wgpu::Device, plan: &OpaqueScenePlan) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("rENDER persistent opaque tile texture"),
+        size: wgpu::Extent3d {
+            width: plan.width,
+            height: plan.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
 }
 
 type DrawRanges = Vec<std::ops::Range<u32>>;
@@ -295,7 +299,7 @@ mod tests {
 
     fn assert_cpu_pixels(renderer: &ResidentOpaque<'_>, list: &DisplayList, background: Color) {
         let expected = CpuRasterizer.rasterize(list, background, &NoGlyphMasks);
-        assert!(expected.diagnostics.is_empty());
+        assert_eq!(expected.diagnostics, []);
         let width = expected.surface.width();
         let height = expected.surface.height();
         let row_bytes = (width * 4).next_multiple_of(256);
