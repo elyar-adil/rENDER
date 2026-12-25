@@ -34,6 +34,7 @@ use crate::image::inline_svg::{
     InlineSvgDiagnostic, InlineSvgDiscovery, discover_inline_svgs_with_colors_at_scale,
     svg_geometry,
 };
+use crate::image::inline_svg::used_size::{Discovery as SvgDiscovery, RasterPlan};
 use crate::image::{ImageLimits, ImageResources};
 use crate::layout::{
     FormattingDiagnostic, FormattingLimits, FormattingTree, FragmentKind, LayoutDiagnostic,
@@ -1687,6 +1688,11 @@ pub struct RenderStageTimings {
     pub transitions: u64,
     pub animations: u64,
     pub inline_svg: u64,
+    /// Count and pixel areas (legacy request versus actual decode) for the
+    /// eligible actual-size raster path, excluding unchanged legacy rasters.
+    pub inline_svg_used_size_icons: u64,
+    pub inline_svg_legacy_pixels: u64,
+    pub inline_svg_actual_pixels: u64,
     pub formatting: u64,
     pub layout: u64,
     /// Rendering the nested documents of `<iframe>` elements, which happens
@@ -2328,29 +2334,81 @@ fn prepare_layout(
     // its `color` for `currentColor`. The rasters are layered over the
     // caller's images, so layout and paint find them by element like any
     // other image resource.
-    let inline_svg = discover_inline_svgs_with_colors_at_scale(
-        dom,
-        ImageLimits::default(),
-        |node| computed_text_color(&styles, node),
-        options.device_scale,
-    );
-    let (inline_images, inline_svg_diagnostics) = with_inline_svgs(environment.images, &inline_svg);
-    let images = inline_images.as_ref().or(environment.images);
-    stages.inline_svg = stage_micros(stage_elapsed("inline-svg", &mut stage_mark));
+    let limits = ImageLimits::default();
+    let color = |node| computed_text_color(&styles, node);
+    let discovery = RasterPlan::discover(dom, &styles, environment.images, limits, color, options.device_scale);
+    let discovery_time = stage_elapsed("inline-svg-discovery", &mut stage_mark);
     let formatting =
         build_formatting_tree_from_root(dom, root, &styles, &options.formatting_limits);
     stages.formatting = stage_micros(stage_elapsed("formatting", &mut stage_mark));
     let layout_options = root_layout_options(root, dom, &styles, options.layout);
-    let layout = layout_formatting_tree_with_images_and_containers(
-        dom,
-        &formatting,
-        &styles,
-        layout_options,
-        backends.text_measurer,
-        images,
-        Some(match_context.containers.as_ref()),
-    );
-    stages.layout = stage_micros(stage_elapsed("layout", &mut stage_mark));
+    let legacy_path = |discovery: Option<InlineSvgDiscovery>| {
+        let svg_started = std::time::Instant::now();
+        let discovery = discovery.unwrap_or_else(|| discover_inline_svgs_with_colors_at_scale(
+            dom, limits, color, options.device_scale,
+        ));
+        let (images, diagnostics) = with_inline_svgs(environment.images, &discovery);
+        let svg_elapsed = svg_started.elapsed();
+        let layout_started = std::time::Instant::now();
+        let layout = layout_formatting_tree_with_images_and_containers(
+            dom, &formatting, &styles, layout_options, backends.text_measurer,
+            images.as_ref().or(environment.images), Some(match_context.containers.as_ref()),
+        );
+        ((layout, images, diagnostics), svg_elapsed, layout_started.elapsed())
+    };
+    let mut svg_time = discovery_time;
+    let mut layout_time = std::time::Duration::ZERO;
+    let (layout, inline_images, inline_svg_diagnostics) = match discovery {
+        SvgDiscovery::Ready(discovery) => {
+            let (result, svg_elapsed, layout_elapsed) = legacy_path(Some(discovery));
+            // Old path has no extra layout and no preflight re-decode.
+            svg_time += svg_elapsed;
+            layout_time += layout_elapsed;
+            result
+        }
+        SvgDiscovery::RetryLegacy => {
+            let (result, svg_elapsed, layout_elapsed) = legacy_path(None);
+            svg_time += svg_elapsed;
+            layout_time += layout_elapsed;
+            result
+        }
+        SvgDiscovery::Deferred(plan) => {
+            let layout = layout_formatting_tree_with_images_and_containers(
+                dom, &formatting, &styles, layout_options, backends.text_measurer,
+                Some(&plan.layout_images(environment.images)), Some(match_context.containers.as_ref()),
+            );
+            layout_time += stage_elapsed("layout-metadata", &mut stage_mark);
+            let resolved = plan.finish(dom, &layout, limits, color, options.device_scale, options.scroll_offset);
+            let installed = resolved.and_then(|(discovery, stats)| {
+                let (images, diagnostics) = with_inline_svgs(environment.images, &discovery);
+                diagnostics.is_empty().then_some((images, diagnostics, stats))
+            });
+            svg_time += stage_elapsed("inline-svg-realize", &mut stage_mark);
+            if let Some((images, diagnostics, stats)) = installed {
+                stages.inline_svg_used_size_icons = stats.icons;
+                stages.inline_svg_legacy_pixels = stats.legacy_pixels;
+                stages.inline_svg_actual_pixels = stats.actual_pixels;
+                if stage_timing {
+                    eprintln!("stage inline-svg-used-size: icons={} legacy_pixels={} actual_pixels={}",
+                        stats.icons, stats.legacy_pixels, stats.actual_pixels);
+                }
+                (layout, images, diagnostics)
+            } else {
+                // No metadata-only geometry is committed after a failed decode
+                // or store operation. Recover the exact old path in full.
+                let (result, svg_elapsed, layout_elapsed) = legacy_path(None);
+                svg_time += svg_elapsed;
+                layout_time += layout_elapsed;
+                result
+            }
+        }
+    };
+    stages.inline_svg = stage_micros(svg_time);
+    stages.layout = stage_micros(layout_time);
+    if stage_timing {
+        eprintln!("stage inline-svg: {svg_time:?}");
+        eprintln!("stage layout: {layout_time:?}");
+    }
     if std::env::var_os("RENDER_DEBUG_FRAGMENT").is_some() && layout.fragments.iter().count() > 20 {
         eprintln!(
             "fragment tree: {} fragments",
@@ -5455,6 +5513,192 @@ mod tests {
         let x = (content.origin.x + content.size.width / 2.0) as u32;
         let y = (content.origin.y + content.size.height / 2.0) as u32;
         output.raster.surface.pixel(x, y)
+    }
+
+    fn svg_used_size_fixture(view: u32, path: &str) -> String {
+        use std::fmt::Write as _;
+        let mut html = String::from(
+            "<!doctype html><style>body{margin:0;color:#1646ad;background:white}svg{display:block;position:absolute;width:24px;height:24px}</style>",
+        );
+        let mut positions = String::new();
+        for index in 0..25 {
+            let left = (index % 5) * 32;
+            let top = (index / 5) * 32;
+            write!(positions, "#i{index}{{left:{left}px;top:{top}px}}").unwrap();
+            // A neutral set of geometric marks, independent of any page.
+            write!(html, r#"<svg id="i{index}" viewBox="0 0 {view} {view}"><path d="{path}" fill="currentColor"/></svg>"#).unwrap();
+        }
+        html.replace("</style>", &format!("{positions}</style>"))
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp, reason = "integer fixture geometry and DPR must be exact")]
+    fn svg_used_size_many_paths_match_direct_device_vector() {
+        let large = Document::parse(&svg_used_size_fixture(960, "M160 160H800V800H160Z"));
+        let direct = Document::parse(&svg_used_size_fixture(24, "M4 4H20V20H4Z"));
+        for device_scale in [1.0, 2.0] {
+            let mut options = DocumentRenderOptions { device_scale, ..DocumentRenderOptions::default() };
+            options.layout.viewport = crate::layout::PhysicalSize { width: 160.0, height: 160.0 };
+            let actual = large.render_reference(options);
+            let expected = direct.render_reference(options);
+            assert_eq!(actual.diagnostics.inline_svg, expected.diagnostics.inline_svg);
+            assert_eq!(actual.stage_timings.inline_svg_used_size_icons, 25);
+            let scale = if device_scale == 1.0 { 1_u32 } else { 2 };
+            assert_eq!(actual.stage_timings.inline_svg_legacy_pixels, 25 * 960 * 960 * u64::from(scale).pow(2));
+            assert_eq!(actual.stage_timings.inline_svg_actual_pixels, 25 * 24 * 24 * u64::from(scale).pow(2));
+            assert_eq!(expected.stage_timings.inline_svg_used_size_icons, 0);
+            assert_eq!(actual.raster.surface.pixels(), expected.raster.surface.pixels());
+            assert_eq!(actual.raster.surface.pixel(8 * scale, 8 * scale),
+                Some(Color::rgb(22, 70, 173)));
+            let actual_boxes: Vec<_> = actual.layout.fragments.reachable_fragments()
+                .filter_map(|fragment| match &fragment.kind {
+                    FragmentKind::Box(geometry) if fragment.source.is_some_and(|node| {
+                        large.dom().attribute(node, "id").ok().flatten().is_some_and(|id| id.starts_with('i'))
+                    }) => Some(geometry.content_rect), _ => None
+                }).collect();
+            assert_eq!(actual_boxes.len(), 25);
+            assert!(actual_boxes.iter().all(|rect| rect.size.width == 24.0 && rect.size.height == 24.0));
+        }
+    }
+
+    #[test]
+    fn svg_used_size_follows_ancestor_size_and_current_color_changes() {
+        let mut document = Document::parse(
+            r#"<!doctype html><style>body{margin:0}svg{display:block;width:24px;height:24px;color:blue}.wide svg{width:32px;height:32px;color:red}</style><div id="host"><svg viewBox="0 0 960 960"><path d="M0 0H960V960H0Z" fill="currentColor"/></svg></div>"#,
+        );
+        let mut options = DocumentRenderOptions { device_scale: 2.0, ..DocumentRenderOptions::default() };
+        options.layout.viewport = crate::layout::PhysicalSize { width: 64.0, height: 64.0 };
+        let host = target_id(document.dom(), "#host");
+        let first = document.render_reference(options);
+        assert_eq!(first.stage_timings.inline_svg_used_size_icons, 1);
+        assert_eq!(first.stage_timings.inline_svg_actual_pixels, 48 * 48);
+        assert_eq!(first.raster.surface.pixel(16, 16), Some(Color::rgb(0, 0, 255)));
+        // The SVG subtree itself is identical; its resolved box and color change.
+        document.dom_mut().set_attribute(host, "class", "wide").unwrap();
+        let second = document.render_reference(options);
+        assert_eq!(second.stage_timings.inline_svg_used_size_icons, 1);
+        assert_eq!(second.stage_timings.inline_svg_actual_pixels, 64 * 64);
+        assert_eq!(second.raster.surface.pixel(16, 16), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(second.raster.surface.pixel(56, 56), Some(Color::rgb(255, 0, 0)));
+    }
+
+    #[test]
+    fn svg_used_size_keeps_ambiguous_viewports_on_legacy_path() {
+        for (css, markup) in [
+            ("width:24px;height:24px;transform:scale(2)", r#"<path d="M0 0H960V960Z"/>"#),
+            ("width:23.5px;height:23.5px", r#"<path d="M0 0H960V960Z"/>"#),
+            ("width:24px;height:12px", r#"<path d="M0 0H960V960Z"/>"#),
+            ("width:24px;height:24px;object-fit:contain", r#"<path d="M0 0H960V960Z"/>"#),
+            ("width:24px;height:24px", r#"<g><path d="M0 0H960V960Z"/></g>"#),
+            ("width:24px;height:24px", r#"<path d="M0 0H960V960Z" filter="url(#f)"/>"#),
+            ("width:24px;height:24px;display:none", r#"<path d="M0 0H960V960Z"/>"#),
+        ] {
+            let document = Document::parse(&format!(
+                r#"<style>body{{margin:0}}svg{{display:block;{css}}}</style><svg viewBox="0 0 960 960">{markup}</svg>"#,
+            ));
+            let mut options = DocumentRenderOptions::default();
+            options.layout.viewport = crate::layout::PhysicalSize { width: 64.0, height: 64.0 };
+            let output = document.render_reference(options);
+            assert_eq!(output.stage_timings.inline_svg_used_size_icons, 0, "{css} {markup}");
+            let legacy = crate::image::inline_svg::used_size::with_legacy_for_test(|| document.render_reference(options));
+            assert_eq!(output.layout, legacy.layout, "{css} {markup}");
+            assert_eq!(output.diagnostics.inline_svg, legacy.diagnostics.inline_svg);
+            assert_eq!(output.raster.surface.pixels(), legacy.raster.surface.pixels());
+
+        }
+    }
+
+    #[test]
+    fn svg_used_size_resource_budget_and_decode_failure_fall_back() {
+        use crate::image::inline_svg::{InlineSvgDiagnosticCode, discover_inline_svgs_with_colors_at_scale};
+        use crate::image::inline_svg::used_size::{Discovery, RasterPlan};
+        use crate::image::{ImageLimits, ImageResources};
+        let document = Document::parse(
+            r#"<style>body{margin:0}svg{display:block;width:24px;height:24px}</style><svg viewBox="0 0 960 960"><path d="M0 0H960V960Z"/></svg>"#,
+        );
+        let mut options = DocumentRenderOptions::default();
+        options.layout.viewport = crate::layout::PhysicalSize { width: 64.0, height: 64.0 };
+        let rendered = document.render_reference(options);
+        assert_eq!(rendered.stage_timings.inline_svg_used_size_icons, 1);
+        let limits = ImageLimits { max_total_decoded_bytes: 24 * 24 * 4, ..ImageLimits::default() };
+        assert!(matches!(RasterPlan::discover(document.dom(), &rendered.styles, None, limits, |_| Color::BLACK, 1.0), Discovery::RetryLegacy));
+        let legacy = discover_inline_svgs_with_colors_at_scale(document.dom(), limits, |_| Color::BLACK, 1.0);
+        let (_, store_diagnostics) = legacy.install(&mut ImageResources::default(), limits);
+        assert_eq!(store_diagnostics.len(), 1);
+        assert_eq!(store_diagnostics[0].code, InlineSvgDiagnosticCode::StoreLimit);
+        let limits = ImageLimits { max_resources: 0, ..ImageLimits::default() };
+        assert!(matches!(RasterPlan::discover(document.dom(), &rendered.styles, None, limits, |_| Color::BLACK, 1.0), Discovery::RetryLegacy));
+        let limits = ImageLimits { max_encoded_bytes: 1, ..ImageLimits::default() };
+        let Discovery::Deferred(plan) = RasterPlan::discover(document.dom(), &rendered.styles, None, limits, |_| Color::BLACK, 1.0) else { panic!("eligible metadata should be deferred before the actual decode") };
+        assert!(plan.finish(document.dom(), &rendered.layout, limits, |_| Color::BLACK, 1.0, crate::layout::PhysicalPoint::default()).is_none());
+        let legacy = discover_inline_svgs_with_colors_at_scale(document.dom(), limits, |_| Color::BLACK, 1.0);
+        assert_eq!(legacy.diagnostics.len(), 1);
+        assert_eq!(legacy.diagnostics[0].code, InlineSvgDiagnosticCode::EncodedBytesLimit);
+    }
+
+    /// Each ignored test invocation is a fresh process. The fixture is parsed
+    /// once, rendered cold, then rendered a second time on the same document.
+    /// Validation passes the exact legacy/actual arm only to this test binary.
+    #[test]
+    #[ignore = "explicit paired release benchmark, not part of ordinary workspace tests"]
+    #[allow(clippy::cast_precision_loss, reason = "bounded exact benchmark dimensions")]
+    fn svg_used_size_release_benchmark() {
+        use crate::image::inline_svg::used_size::with_legacy_for_test;
+        let mode = std::env::var("SVG_USED_SIZE_BENCH_MODE").expect("legacy or actual arm");
+        let dpr: u32 = std::env::var("SVG_USED_SIZE_BENCH_DPR").unwrap().parse().unwrap();
+        assert!([1, 2].contains(&dpr));
+        let path = std::path::PathBuf::from(std::env::var_os("SVG_USED_SIZE_BENCH_OUTPUT").unwrap());
+        let html = svg_used_size_fixture(960, "M160 160H800V800H160Z");
+        let mut options = DocumentRenderOptions { device_scale: dpr as f32, ..DocumentRenderOptions::default() };
+        options.layout.viewport = crate::layout::PhysicalSize { width: 160.0, height: 160.0 };
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("fixture.html"), &html).unwrap();
+        let run = || {
+            let parse_started = std::time::Instant::now();
+            let document = Document::parse(&html);
+            let parse_us = parse_started.elapsed().as_micros();
+            println!("svg-used-size parse_us={parse_us}");
+            for pass in 0..2 {
+                let started = std::time::Instant::now();
+                let output = document.render_reference(options);
+                let wall = started.elapsed().as_micros();
+                let stats = &output.stage_timings;
+                assert!(output.diagnostics.inline_svg.is_empty());
+                if mode == "actual" {
+                    assert_eq!(stats.inline_svg_used_size_icons, 25);
+                    assert_eq!(stats.inline_svg_actual_pixels, 25 * 24 * 24 * u64::from(dpr).pow(2));
+                    assert_eq!(stats.inline_svg_legacy_pixels, 25 * 960 * 960 * u64::from(dpr).pow(2));
+                } else {
+                    assert_eq!(stats.inline_svg_used_size_icons, 0);
+                }
+                let surface = &output.raster.surface;
+                assert_eq!((surface.width(), surface.height()), (160 * dpr, 160 * dpr));
+                println!("svg-used-size mode={mode} dpr={dpr} pass={pass} wall_us={wall} svg_us={} layout_us={} raster_us={} icons={} legacy_pixels={} actual_pixels={}", stats.inline_svg, stats.layout, stats.raster, stats.inline_svg_used_size_icons, stats.inline_svg_legacy_pixels, stats.inline_svg_actual_pixels);
+                let mut rgba = Vec::with_capacity(surface.pixels().len() * 4);
+                for pixel in surface.pixels() {
+                    rgba.extend_from_slice(&[pixel.red, pixel.green, pixel.blue, pixel.alpha]);
+                }
+                std::fs::write(path.join(format!("pass-{pass}.rgba")), rgba).unwrap();
+                let mut boxes = Vec::new();
+                for fragment in output.layout.fragments.reachable_fragments() {
+                    if let (Some(node), FragmentKind::Box(geometry)) = (fragment.source, &fragment.kind)
+                        && let Some(id) = document.dom().attribute(node, "id").ok().flatten()
+                        && id.starts_with('i')
+                    {
+                        let rect = geometry.content_rect;
+                        boxes.push(format!("{id},{},{},{},{}", rect.origin.x, rect.origin.y, rect.size.width, rect.size.height));
+                    }
+                }
+                assert_eq!(boxes.len(), 25);
+                boxes.sort();
+                std::fs::write(path.join(format!("pass-{pass}.csv")), boxes.join("\n")).unwrap();
+            }
+        };
+        match mode.as_str() {
+            "legacy" => with_legacy_for_test(run),
+            "actual" => run(),
+            _ => panic!("unknown benchmark mode"),
+        }
     }
 
     /// An inline `svg` is laid out as a box and its raster is painted into that
