@@ -6553,6 +6553,84 @@ mod tests {
             .expect("element has a box")
     }
 
+    #[test]
+    fn svg_physical_hint_provenance_survives_real_layout_and_container_feedback() {
+        let document = Document::parse(
+            r#"<style>html,body{margin:0}svg{display:block}
+               #flex{display:flex}#grid{display:grid}
+               #container{container-type:size;width:120px;height:80px}
+               @container (width > 80px){#queried{width:42px}}
+               #animated{animation:change 1s linear}
+               @keyframes change{from{width:30px}to{width:50px}}</style>
+               <svg id="normal" viewBox="0 0 30 20"><rect width="30" height="20"/></svg>
+               <div id="flex"><svg id="flexsvg" viewBox="0 0 30 20"/></div>
+               <div id="grid"><svg id="gridsvg" viewBox="0 0 30 20"/></div>
+               <svg id="outer" viewBox="0 0 30 20"><svg id="inner" viewBox="0 0 12 8"/></svg>
+               <div id="container"><svg id="queried" viewBox="0 0 30 20"/></div>
+               <svg id="animated" viewBox="0 0 30 20"/>"#,
+        );
+        for device_scale in [1.0, 2.0] {
+            let output = document.render_reference(DocumentRenderOptions {
+                device_scale,
+                animation_time: 0.5,
+                ..DocumentRenderOptions::default()
+            });
+            assert!(output.stage_timings.container_feedback_passes > 0);
+            for (id, width, height) in [
+                ("#normal", "30px", "20px"),
+                ("#flexsvg", "30px", "20px"),
+                ("#gridsvg", "30px", "20px"),
+                ("#outer", "30px", "20px"),
+                ("#inner", "12px", "8px"),
+            ] {
+                let style = &output.styles[&target_id(document.dom(), id)];
+                assert_eq!(style.get("width").unwrap().css_text(), width);
+                assert_eq!(style.get("height").unwrap().css_text(), height);
+                assert!(style.dimension_has_presentational_hint("width"), "{id}");
+                assert!(style.dimension_has_presentational_hint("height"), "{id}");
+            }
+            let queried = &output.styles[&target_id(document.dom(), "#queried")];
+            assert_eq!(queried.get("width").unwrap().css_text(), "42px");
+            assert!(!queried.dimension_has_presentational_hint("width"));
+            assert!(queried.dimension_has_presentational_hint("height"));
+            let animated = &output.styles[&target_id(document.dom(), "#animated")];
+            assert_eq!(animated.get("width").unwrap().css_text(), "40px");
+            assert!(!animated.dimension_has_presentational_hint("width"));
+            assert!(animated.dimension_has_presentational_hint("height"));
+            assert!(
+                (fragment_width(&output, target_id(document.dom(), "#normal")) - 30.0).abs() < 0.01
+            );
+        }
+    }
+
+    #[test]
+    fn svg_width_transition_sample_does_not_claim_the_target_hint() {
+        let mut document = Document::parse(
+            r#"<style>svg{display:block;transition:width 1s linear}
+               svg.wide{width:40px}</style>
+               <svg id="box" class="wide" viewBox="0 0 20 20"/>"#,
+        );
+        let node = target_id(document.dom(), "#box");
+        let mut transitions = TransitionState::default();
+        let start = render_with_transitions(&document, &mut transitions, 0.0);
+        assert!(!start.styles[&node].dimension_has_presentational_hint("width"));
+        document
+            .dom_mut()
+            .set_attribute(node, "class", "")
+            .expect("class attribute");
+        let _ = render_with_transitions(&document, &mut transitions, 0.0);
+        let mid = render_with_transitions(&document, &mut transitions, 0.5);
+        assert!((fragment_width(&mid, node) - 30.0).abs() < 0.01);
+        assert!(!mid.styles[&node].dimension_has_presentational_hint("width"));
+        assert!(mid.styles[&node].dimension_has_presentational_hint("height"));
+        let end = render_with_transitions(&document, &mut transitions, 1.0);
+        assert!((fragment_width(&end, node) - 20.0).abs() < 0.01);
+        assert!(!end.styles[&node].dimension_has_presentational_hint("width"));
+        let settled = render_with_transitions(&document, &mut transitions, 1.5);
+        assert!((fragment_width(&settled, node) - 20.0).abs() < 0.01);
+        assert!(settled.styles[&node].dimension_has_presentational_hint("width"));
+    }
+
     /// CSS Transitions interpolate a changed length, reach layout mid-flight,
     /// and emit one transitionend after the duration.
     #[test]
