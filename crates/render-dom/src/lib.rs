@@ -234,6 +234,15 @@ impl ElementData {
 }
 
 impl Attribute {
+    /// The qualified attribute name, preserving a namespace prefix and case.
+    #[must_use]
+    pub fn qualified_name(&self) -> String {
+        self.prefix.as_ref().map_or_else(
+            || self.local_name.clone(),
+            |prefix| format!("{prefix}:{}", self.local_name),
+        )
+    }
+
     /// Whether this attribute's qualified name (its prefix and local name
     /// joined by `:`) is `name`. DOM §4.9.2 matches attributes by qualified
     /// name, whatever their namespace.
@@ -1334,6 +1343,21 @@ impl Dom {
     ///
     /// Returns an error when the node is unknown or is not an element.
     pub fn attribute(&self, element: NodeId, local_name: &str) -> Result<Option<&str>, DomError> {
+        Ok(self
+            .attribute_record(element, local_name)?
+            .map(|attribute| attribute.value.as_str()))
+    }
+
+    /// Return the matching attribute record (qualified name, namespace, value)
+    /// rather than just its value. Element's qualified-name matching applies.
+    ///
+    /// # Errors
+    /// Returns an error if `element` is unknown or not an element.
+    pub fn attribute_record(
+        &self,
+        element: NodeId,
+        local_name: &str,
+    ) -> Result<Option<&Attribute>, DomError> {
         let NodeKind::Element(data) = self.kind(element)? else {
             return Err(DomError::invalid_node_type("attributes require an element"));
         };
@@ -1345,15 +1369,14 @@ impl Dom {
         Ok(data
             .attributes
             .iter()
-            .find(|attribute| attribute.has_qualified_name(&normalized))
-            .map(|attribute| attribute.value.as_str()))
+            .find(|attribute| attribute.has_qualified_name(&normalized)))
     }
 
     /// Set a namespaced attribute, as `Element.setAttributeNS` does.
     ///
     /// An attribute is identified by the `(namespace, local name)` pair only;
-    /// the prefix is part of the attribute's qualified name and is replaced,
-    /// never used to find an existing attribute. A `None` namespace is the null
+    /// the prefix is part of the attribute's qualified name and is retained
+    /// on value updates, never used to find an existing attribute. A `None` namespace is the null
     /// namespace, which is what plain HTML attributes use. Unlike
     /// [`Self::set_attribute`], `local_name` is never case-folded: only the HTML
     /// tokenizer lower-cases names, and foreign content carries case-sensitive
@@ -1389,7 +1412,6 @@ impl Dom {
             attribute.namespace == namespace && attribute.local_name == local_name
         }) {
             attribute.value = value;
-            attribute.prefix = prefix;
         } else {
             data.attributes.push(Attribute {
                 namespace,
@@ -1421,16 +1443,27 @@ impl Dom {
         namespace: Option<&str>,
         local_name: &str,
     ) -> Result<Option<&str>, DomError> {
+        Ok(self
+            .attribute_ns_record(element, namespace, local_name)?
+            .map(|attribute| attribute.value.as_str()))
+    }
+
+    /// Return an attribute record by its namespace/local-name identity.
+    ///
+    /// # Errors
+    /// Returns an error if `element` is unknown or not an element.
+    pub fn attribute_ns_record(
+        &self,
+        element: NodeId,
+        namespace: Option<&str>,
+        local_name: &str,
+    ) -> Result<Option<&Attribute>, DomError> {
         let NodeKind::Element(data) = self.kind(element)? else {
             return Err(DomError::invalid_node_type("attributes require an element"));
         };
-        Ok(data
-            .attributes
-            .iter()
-            .find(|attribute| {
-                attribute.namespace.as_deref() == namespace && attribute.local_name == local_name
-            })
-            .map(|attribute| attribute.value.as_str()))
+        Ok(data.attributes.iter().find(|attribute| {
+            attribute.namespace.as_deref() == namespace && attribute.local_name == local_name
+        }))
     }
 
     /// Remove a namespaced attribute, as `Element.removeAttributeNS` does.
@@ -2056,7 +2089,7 @@ mod tests {
         dom.set_attribute_ns(
             element,
             Some("http://www.w3.org/1999/xlink"),
-            Some("xlink"),
+            Some("different"),
             "href",
             "#b",
         )

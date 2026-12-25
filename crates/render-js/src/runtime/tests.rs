@@ -2960,6 +2960,49 @@ fn attribute_methods_are_element_only_and_return_qualified_names_in_order() {
 }
 
 #[test]
+fn xml_namespace_allows_arbitrary_prefix_but_xml_prefix_is_reserved() {
+    let value = evaluate_script(
+        r"
+        var el=document.createElement('div');
+        var XML='http://www.w3.org/XML/1998/namespace';
+        el.setAttributeNS(XML,'a:bb','pass');
+        el.setAttributeNS(XML,'cc','other');
+        el.removeAttributeNS(XML,'a:bb');
+        var before=[el.attributes[0].name,el.getAttributeNS(XML,'bb'),el.attributes[1].name];
+        el.removeAttributeNS(XML,'bb');
+        var reserved='';try{el.setAttributeNS('urn:other','xml:bad','fail')}catch(e){reserved=e.name;}
+        before.concat([el.getAttributeNS(XML,'bb')===null,el.getAttributeNS(XML,'cc'),reserved]).join('|');
+        ",
+    );
+    assert_eq!(
+        value,
+        JsValue::String("a:bb|pass|cc|true|other|NamespaceError".into())
+    );
+}
+
+#[test]
+fn attached_attr_names_and_values_preserve_namespace_identity() {
+    let value = evaluate_script(
+        r"
+      var el = document.createElement('div');
+      el.setAttribute('foo','plain');
+      el.setAttributeNS('urn:one','foo','one');
+      el.setAttributeNS('urn:two','p:foo','two');
+      el.setAttribute('item','method-name');
+      var map=el.attributes;
+      var plain=map[0], one=map.item(1), two=map.getNamedItemNS('urn:two','foo');
+      var before=[el.getAttributeNames().join(','),plain.name,plain.value,plain.namespaceURI===null,
+        one.name,one.value,one.namespaceURI,two.name,two.value,two.localName,two.prefix,
+        two.nodeType,map['p:foo'].value,el.getAttributeNodeNS('urn:one','foo').value,map.getNamedItem('p:foo').value,typeof map.item];
+      el.setAttributeNS('urn:two','q:foo','updated');
+      var after=[two.name,two.value,two.prefix,map[2].name,el.getAttributeNode('p:foo').value,map.getNamedItem('q:foo')===null,typeof map['q:foo']];
+      before.join('|')+';'+after.join('|');
+    ",
+    );
+    assert_eq!(value, JsValue::String("foo,foo,p:foo,item|foo|plain|true|foo|one|urn:one|p:foo|two|foo|p|2|two|one|two|function;p:foo|updated|p|p:foo|updated|true|undefined".into()));
+}
+
+#[test]
 fn setting_the_legacy_class_name_attribute_sets_the_class_attribute() {
     // Old virtual-DOM builds spell the IDL name in `setAttribute`; the
     // platform stores `classname`, but the intent is always the class.

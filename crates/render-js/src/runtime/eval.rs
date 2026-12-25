@@ -6479,37 +6479,67 @@ impl JsRuntime {
                     )]
                     return Ok(JsValue::Number(attributes.len() as f64));
                 }
-                if let Ok(index) = property.parse::<usize>() {
+                if is_canonical_index(property)
+                    && let Ok(index) = property.parse::<usize>()
+                {
                     return match attributes.get(index) {
                         Some(attribute) => {
                             self.ensure_heap_capacity(1)?;
-                            Ok(JsValue::Object(
-                                self.realm.attr_wrapper(node, attribute.local_name.clone()),
-                            ))
+                            Ok(JsValue::Object(self.realm.attr_wrapper(node, attribute)))
                         }
                         None => Ok(JsValue::Undefined),
                     };
                 }
-                // Named access: the attribute node, or `null` per spec.
-                if let Some(attribute) = attributes
-                    .iter()
-                    .find(|candidate| candidate.local_name == property)
+                // Legacy named properties do not override prototype methods
+                // such as item/getNamedItem. If no named attribute exists,
+                // let the normal property lookup return undefined.
+                if inherited.is_none()
+                    && let Some(attribute) = attributes
+                        .iter()
+                        .find(|candidate| candidate.has_qualified_name(property))
                 {
                     self.ensure_heap_capacity(1)?;
-                    let name = attribute.local_name.clone();
-                    return Ok(JsValue::Object(self.realm.attr_wrapper(node, name)));
+                    return Ok(JsValue::Object(self.realm.attr_wrapper(node, attribute)));
                 }
-                return Ok(JsValue::Null);
             }
-            Some(ObjectHost::Attr { owner, name }) => {
-                let value = match dom.attribute(owner, &name.clone())? {
-                    Some(value) => value.to_owned(),
-                    None => String::new(),
-                };
+            Some(ObjectHost::Attr {
+                owner,
+                namespace,
+                local_name,
+                prefix,
+            }) => {
+                let current = dom.attribute_ns_record(owner, namespace.as_deref(), &local_name)?;
                 match property {
-                    "name" | "nodeName" => return Ok(JsValue::String((name.clone()).into())),
+                    "nodeType" => return Ok(JsValue::Number(2.0)),
+                    "name" | "nodeName" => {
+                        return Ok(JsValue::String(
+                            crate::runtime::builtins::dom::qualified_attr_name(
+                                current,
+                                &local_name,
+                                prefix.as_deref(),
+                            )
+                            .into(),
+                        ));
+                    }
                     "value" | "nodeValue" | "textContent" => {
-                        return Ok(JsValue::String((value).into()));
+                        return Ok(JsValue::String(
+                            current
+                                .map_or_else(String::new, |attribute| attribute.value.clone())
+                                .into(),
+                        ));
+                    }
+                    "namespaceURI" => {
+                        return Ok(
+                            namespace.map_or(JsValue::Null, |uri| JsValue::String(uri.into()))
+                        );
+                    }
+                    "localName" => return Ok(JsValue::String(local_name.into())),
+                    "prefix" => {
+                        let value =
+                            current.map_or(prefix.as_deref(), |attr| attr.prefix.as_deref());
+                        return Ok(value.map_or(JsValue::Null, |prefix| {
+                            JsValue::String(prefix.to_owned().into())
+                        }));
                     }
                     "specified" => return Ok(JsValue::Boolean(true)),
                     _ => {}

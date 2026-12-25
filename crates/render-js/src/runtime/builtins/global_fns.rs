@@ -1218,6 +1218,7 @@ impl JsRuntime {
             }
             NativeFunction::GetAttribute
             | NativeFunction::GetAttributeNode
+            | NativeFunction::GetAttributeNodeNs
             | NativeFunction::GetAttributeNames => {
                 self.dispatch_dom_native(dom, function, receiver, arguments)
             }
@@ -1364,12 +1365,9 @@ impl JsRuntime {
                 receiver,
                 arguments,
             ),
-            NativeFunction::NamedMapGetNamedItem => self.dispatch_dom_native(
-                dom,
-                NativeFunction::NamedMapGetNamedItem,
-                receiver,
-                arguments,
-            ),
+            NativeFunction::NamedMapGetNamedItem | NativeFunction::NamedMapGetNamedItemNs => {
+                self.dispatch_dom_native(dom, function, receiver, arguments)
+            }
             NativeFunction::NamedMapItem => {
                 self.dispatch_dom_native(dom, NativeFunction::NamedMapItem, receiver, arguments)
             }

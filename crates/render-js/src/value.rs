@@ -968,6 +968,7 @@ pub(crate) enum NativeFunction {
     CloneNode,
     NamedMapItem,
     NamedMapGetNamedItem,
+    NamedMapGetNamedItemNs,
     AttrGetName,
     AttrGetValue,
     CreateTextNode,
@@ -1051,6 +1052,7 @@ pub(crate) enum NativeFunction {
     SetAttribute,
     GetAttribute,
     GetAttributeNode,
+    GetAttributeNodeNs,
     GetAttributeNames,
     HasAttribute,
     RemoveAttribute,
@@ -2742,7 +2744,11 @@ pub(crate) enum ObjectHost {
     StaticNodeList(Vec<NodeId>),
     Attr {
         owner: NodeId,
-        name: String,
+        namespace: Option<String>,
+        local_name: String,
+        /// Preserve the original prefix if the attached attribute no longer
+        /// exists. Full detached `Attr` identity/lifetime is a separate gap.
+        prefix: Option<String>,
     },
     RegExp(usize),
     RegExpConstructor,
@@ -5951,6 +5957,7 @@ impl Realm {
                 ("setAttribute", NativeFunction::SetAttribute),
                 ("getAttribute", NativeFunction::GetAttribute),
                 ("getAttributeNode", NativeFunction::GetAttributeNode),
+                ("getAttributeNodeNS", NativeFunction::GetAttributeNodeNs),
                 ("getAttributeNames", NativeFunction::GetAttributeNames),
                 ("hasAttribute", NativeFunction::HasAttribute),
                 ("removeAttribute", NativeFunction::RemoveAttribute),
@@ -6130,6 +6137,7 @@ impl Realm {
                 &[
                     ("item", NativeFunction::NamedMapItem),
                     ("getNamedItem", NativeFunction::NamedMapGetNamedItem),
+                    ("getNamedItemNS", NativeFunction::NamedMapGetNamedItemNs),
                 ][..],
             ),
             ("Attr", &[][..]),
@@ -14442,11 +14450,18 @@ impl Realm {
         })
     }
 
-    /// Create an `Attr` wrapper for `name` on `owner`.
-    pub(crate) fn attr_wrapper(&mut self, owner: NodeId, name: String) -> ObjectId {
+    /// Create an attached `Attr` wrapper using the namespace/local-name key.
+    /// A qualified name alone cannot distinguish same-named attributes from
+    /// different namespaces. Retaining keys avoids cloning large values.
+    pub(crate) fn attr_wrapper(&mut self, owner: NodeId, attr: &render_dom::Attribute) -> ObjectId {
         self.allocate(JsObject {
             prototype: Some(self.dom_prototype("Attr")),
-            host: ObjectHost::Attr { owner, name },
+            host: ObjectHost::Attr {
+                owner,
+                namespace: attr.namespace.clone(),
+                local_name: attr.local_name.clone(),
+                prefix: attr.prefix.clone(),
+            },
             ..JsObject::default()
         })
     }

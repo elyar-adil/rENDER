@@ -575,32 +575,32 @@ impl JsRuntime {
                 let names = element
                     .attributes
                     .iter()
-                    .map(|attr| {
-                        let name = match &attr.prefix {
-                            Some(prefix) => format!("{prefix}:{}", attr.local_name),
-                            None => attr.local_name.clone(),
-                        };
-                        JsValue::String(name.into())
-                    })
+                    .map(|attr| JsValue::String(attr.qualified_name().into()))
                     .collect::<Vec<_>>();
                 Ok(JsValue::Object(self.create_array_from_values(&names)?))
             }
             NativeFunction::GetAttributeNode => {
                 let node = self.require_element(dom, receiver)?;
                 let name = required_argument(arguments, 0, "getAttributeNode")?.to_js_string();
-                let lookup = match dom.node(node).map(render_dom::Node::kind) {
-                    Some(NodeKind::Element(element))
-                        if element.namespace == render_dom::Namespace::Html =>
-                    {
-                        name.to_lossy().to_ascii_lowercase()
-                    }
-                    _ => name.to_lossy(),
-                };
-                if dom.attribute(node, &lookup)?.is_none() {
+                let Some(attribute) = dom.attribute_record(node, &name.to_lossy())? else {
                     return Ok(JsValue::Null);
-                }
+                };
                 self.ensure_heap_capacity(1)?;
-                Ok(JsValue::Object(self.realm.attr_wrapper(node, lookup)))
+                Ok(JsValue::Object(self.realm.attr_wrapper(node, attribute)))
+            }
+            NativeFunction::GetAttributeNodeNs => {
+                let node = self.require_element(dom, receiver)?;
+                let namespace = null_namespace_as_none(nullable_string_argument(arguments, 0));
+                let local = required_argument(arguments, 1, "getAttributeNodeNS")?
+                    .to_js_string()
+                    .to_lossy();
+                let Some(attribute) =
+                    dom.attribute_ns_record(node, namespace.as_deref(), &local)?
+                else {
+                    return Ok(JsValue::Null);
+                };
+                self.ensure_heap_capacity(1)?;
+                Ok(JsValue::Object(self.realm.attr_wrapper(node, attribute)))
             }
             NativeFunction::HasAttribute => {
                 let node = self.require_element(dom, receiver)?;
@@ -744,43 +744,65 @@ impl JsRuntime {
             NativeFunction::ClassListItem => self.class_list_item(dom, receiver, arguments),
             NativeFunction::ClassListReplace => self.class_list_replace(dom, receiver, arguments),
             NativeFunction::ClassListToString => self.class_list_to_string(dom, receiver),
-            NativeFunction::NamedMapItem | NativeFunction::NamedMapGetNamedItem => {
+            NativeFunction::NamedMapItem
+            | NativeFunction::NamedMapGetNamedItem
+            | NativeFunction::NamedMapGetNamedItemNs => {
                 let Some(ObjectHost::NamedNodeMap(map_node)) = self.realm.host(receiver) else {
                     return Err(JsError::type_error("incompatible attributes receiver"));
                 };
-                let key = required_argument(arguments, 0, "item")?.to_js_string();
                 let attribute = if function == NativeFunction::NamedMapItem {
-                    let index_result = key.to_lossy().parse::<usize>();
-                    dom.node(map_node)
-                        .and_then(|node| match node.kind() {
-                            NodeKind::Element(element) => {
-                                element.attributes.get(index_result.unwrap_or(usize::MAX))
-                            }
-                            _ => None,
-                        })
-                        .map(|attribute| attribute.local_name.clone())
+                    let index_result = required_argument(arguments, 0, "item")?
+                        .to_js_string()
+                        .to_lossy()
+                        .parse::<usize>();
+                    dom.node(map_node).and_then(|node| match node.kind() {
+                        NodeKind::Element(element) => {
+                            element.attributes.get(index_result.unwrap_or(usize::MAX))
+                        }
+                        _ => None,
+                    })
+                } else if function == NativeFunction::NamedMapGetNamedItemNs {
+                    let namespace = null_namespace_as_none(nullable_string_argument(arguments, 0));
+                    let local = required_argument(arguments, 1, "getNamedItemNS")?
+                        .to_js_string()
+                        .to_lossy();
+                    dom.attribute_ns_record(map_node, namespace.as_deref(), &local)?
                 } else {
-                    dom.attribute(map_node, &(key).to_lossy())?
-                        .map(|_value| key.to_lossy())
+                    let key = required_argument(arguments, 0, "getNamedItem")?
+                        .to_js_string()
+                        .to_lossy();
+                    dom.attribute_record(map_node, &key)?
                 };
                 match attribute {
-                    Some(name) => {
+                    Some(attribute) => {
                         self.ensure_heap_capacity(1)?;
-                        Ok(JsValue::Object(self.realm.attr_wrapper(map_node, name)))
+                        Ok(JsValue::Object(
+                            self.realm.attr_wrapper(map_node, attribute),
+                        ))
                     }
                     None => Ok(JsValue::Null),
                 }
             }
             NativeFunction::AttrGetName | NativeFunction::AttrGetValue => {
-                let (owner, name) = match self.realm.host(receiver) {
-                    Some(ObjectHost::Attr { owner, name }) => (owner, name.clone()),
+                let (owner, namespace, local_name, prefix) = match self.realm.host(receiver) {
+                    Some(ObjectHost::Attr {
+                        owner,
+                        namespace,
+                        local_name,
+                        prefix,
+                    }) => (owner, namespace, local_name, prefix),
                     _ => return Err(JsError::type_error("incompatible Attr receiver")),
                 };
+                let current = dom.attribute_ns_record(owner, namespace.as_deref(), &local_name)?;
                 if function == NativeFunction::AttrGetName {
-                    Ok(JsValue::String((name).into()))
+                    Ok(JsValue::String(
+                        qualified_attr_name(current, &local_name, prefix.as_deref()).into(),
+                    ))
                 } else {
                     Ok(JsValue::String(
-                        (dom.attribute(owner, &name)?.unwrap_or_default().to_owned()).into(),
+                        current
+                            .map_or_else(String::new, |attribute| attribute.value.clone())
+                            .into(),
                     ))
                 }
             }
@@ -811,6 +833,26 @@ pub(in crate::runtime) fn dom_contains(dom: &Dom, root: NodeId, candidate: NodeI
         current = dom.parent(node);
     }
     false
+}
+
+/// Attached wrappers identify the record by namespace/local-name. Existing
+/// attribute prefixes are retained by `setAttributeNS` value updates. A
+/// missing record retains its original name for now, without modeling full
+/// detached `Attr` object identity and lifetime.
+pub(in crate::runtime) fn qualified_attr_name(
+    current: Option<&render_dom::Attribute>,
+    local_name: &str,
+    original_prefix: Option<&str>,
+) -> String {
+    current.map_or_else(
+        || {
+            original_prefix.map_or_else(
+                || local_name.to_owned(),
+                |prefix| format!("{prefix}:{local_name}"),
+            )
+        },
+        render_dom::Attribute::qualified_name,
+    )
 }
 
 pub(in crate::runtime) fn find_body_node(dom: &Dom, root: NodeId) -> Option<NodeId> {
@@ -1619,9 +1661,6 @@ impl JsRuntime {
         let xmlns_name = prefix == Some("xmlns") || qualified_name == "xmlns";
         let namespace_error = (prefix.is_some() && namespace.is_none())
             || (prefix == Some("xml") && namespace != Some(XML_NAMESPACE))
-            || (namespace == Some(XML_NAMESPACE)
-                && prefix != Some("xml")
-                && qualified_name != "xml")
             || (xmlns_name != (namespace == Some(XMLNS_NAMESPACE)));
         if namespace_error {
             return Err(self.dom_exception(
