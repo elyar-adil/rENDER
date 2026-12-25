@@ -5990,6 +5990,60 @@ mod tests {
         }
     }
 
+    #[test]
+    #[allow(clippy::float_cmp, reason = "exact integer neutral fixture geometry")]
+    fn explicit_inline_svg_has_a_fixed_replaced_box_and_paints_at_both_dprs() {
+        let document = Document::parse(
+            r#"<!doctype html><style>body{margin:0;background:white}svg{display:inline;vertical-align:top;width:32px;height:24px;color:#1646ad}</style><svg id="icon" viewBox="0 0 96 72"><path d="M0 0H96V72H0Z" fill="currentColor"/></svg>"#,
+        );
+        let icon = target_id(document.dom(), "#icon");
+        for scale in [1_u32, 2] {
+            let mut options = DocumentRenderOptions {
+                device_scale: if scale == 1 { 1.0 } else { 2.0 },
+                ..DocumentRenderOptions::default()
+            };
+            options.layout.viewport = crate::layout::PhysicalSize {
+                width: 64.0,
+                height: 64.0,
+            };
+            let output = document.render_reference(options);
+            let geometry = output
+                .layout
+                .fragments
+                .reachable_fragments()
+                .find_map(|fragment| match &fragment.kind {
+                    FragmentKind::Box(geometry) if fragment.source == Some(icon) => {
+                        Some(geometry.content_rect)
+                    }
+                    _ => None,
+                })
+                .expect("outer inline SVG has a replaced content box");
+            assert_eq!(geometry.origin, PhysicalPoint::default());
+            assert_eq!((geometry.size.width, geometry.size.height), (32.0, 24.0));
+            let painted: Vec<_> = output
+                .display
+                .list
+                .items()
+                .iter()
+                .filter(|item| item.source == Some(icon))
+                .filter_map(|item| match &item.command {
+                    DisplayCommand::Image(paint) => Some(paint.destination),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(painted, vec![geometry]);
+            assert_eq!(output.diagnostics.inline_svg, []);
+            assert_eq!(
+                output.raster.surface.pixel(8 * scale, 8 * scale),
+                Some(Color::rgb(22, 70, 173))
+            );
+            assert_eq!(
+                output.raster.surface.pixel(38 * scale, 8 * scale),
+                Some(Color::WHITE)
+            );
+        }
+    }
+
     /// An inline `svg` is laid out as a box and its raster is painted into that
     /// box, with no caller installing anything: the pipeline discovers it.
     #[test]

@@ -8,7 +8,7 @@ use render_css::properties::{
     TypedPropertyValue,
 };
 use render_css::pseudo::{self, PseudoElement};
-use render_dom::{Dom, DomRevision, NodeId, NodeKind};
+use render_dom::{Dom, DomRevision, Namespace, NodeId, NodeKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FormattingNodeId(u32);
@@ -939,6 +939,34 @@ impl Builder<'_> {
     }
 
     fn formatting_kind(&mut self, node: NodeId, display: &Display) -> (FormattingNodeKind, bool) {
+        // An outer HTML-embedded SVG is replaced content, even when author CSS
+        // explicitly selects inline flow. Limit this correction to that case:
+        // nested SVG viewports and non-flow display modes keep their old paths.
+        if matches!(
+            display,
+            Display::Normal {
+                outside: DisplayOutside::Inline,
+                inside: DisplayInside::Flow,
+                list_item: false,
+            }
+        ) && self.dom.node(node).is_some_and(|entry| {
+            matches!(entry.kind(), NodeKind::Element(element)
+                if element.namespace == Namespace::Svg && element.local_name == "svg")
+                && entry
+                    .parent()
+                    .and_then(|parent| self.dom.node(parent))
+                    .is_some_and(|parent| {
+                        matches!(parent.kind(), NodeKind::Element(element)
+                            if element.namespace == Namespace::Html)
+                    })
+        }) {
+            return (
+                FormattingNodeKind::AtomicInline {
+                    context: FormattingContextKind::Block,
+                },
+                true,
+            );
+        }
         if matches!(
             self.dom.node(node).map(render_dom::Node::kind),
             Some(NodeKind::Element(element))
@@ -1766,6 +1794,68 @@ mod tests {
                 "{tag} must be an atomic inline"
             );
         }
+    }
+
+    #[test]
+    fn only_outer_html_svg_inline_flow_is_newly_atomic() {
+        let output = parse_document(
+            r#"<!doctype html><body>
+            <svg id="inline"><path/></svg>
+            <svg id="inline_block"><path/></svg>
+            <svg id="block"><svg id="nested"/></svg>
+            <svg id="flex"><path/></svg>
+            <svg id="grid"><path/></svg>
+            <svg id="inline_flex"><path/></svg>
+            <svg id="hidden"><path/></svg>
+            <svg id="contents"><path/></svg>
+            <span id="html"></span>"#,
+        );
+        let styles = styles(
+            &output.dom,
+            "body{display:block}#inline,#nested,#html{display:inline}#inline_block{display:inline-block}#block{display:block}#flex{display:flex}#grid{display:grid}#inline_flex{display:inline-flex}#hidden{display:none}#contents{display:contents}",
+        );
+        let tree = build_formatting_tree(&output.dom, &styles, &FormattingLimits::default());
+        let kind = |selector| {
+            let source = find(&output.dom, selector);
+            tree.iter()
+                .find(|node| node.source == Some(source))
+                .map(|node| node.kind.clone())
+        };
+        assert_eq!(
+            kind("#inline"),
+            Some(FormattingNodeKind::AtomicInline {
+                context: FormattingContextKind::Block,
+            })
+        );
+        assert_eq!(kind("#inline"), kind("#inline_block"));
+        assert_eq!(
+            kind("#block"),
+            Some(FormattingNodeKind::BlockContainer {
+                context: FormattingContextKind::Block,
+            })
+        );
+        assert_eq!(kind("#nested"), Some(FormattingNodeKind::Inline));
+        assert_eq!(kind("#html"), Some(FormattingNodeKind::Inline));
+        assert_eq!(
+            kind("#flex"),
+            Some(FormattingNodeKind::BlockContainer {
+                context: FormattingContextKind::Flex,
+            })
+        );
+        assert_eq!(
+            kind("#grid"),
+            Some(FormattingNodeKind::BlockContainer {
+                context: FormattingContextKind::Grid,
+            })
+        );
+        assert_eq!(
+            kind("#inline_flex"),
+            Some(FormattingNodeKind::AtomicInline {
+                context: FormattingContextKind::Flex,
+            })
+        );
+        assert!(kind("#hidden").is_none());
+        assert!(kind("#contents").is_none());
     }
 
     #[test]
