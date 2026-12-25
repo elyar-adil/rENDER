@@ -1,4 +1,4 @@
-//! Test-only ordered integer source-over compute on a resident RGBA8Uint texture.
+//! Test-only ordered integer source-over compute on a resident `RGBA8Uint` texture.
 //! All sources have full pixel coverage over an opaque backdrop. No floating
 //! point blend, CPU viewport upload or production presentation is involved.
 
@@ -121,11 +121,13 @@ impl AlphaPlan {
             };
             for row in bounds.top / TILE_EDGE..=(bounds.bottom - 1) / TILE_EDGE {
                 for col in bounds.left / TILE_EDGE..=(bounds.right - 1) / TILE_EDGE {
-                    let index = usize::try_from(row * columns + col)
-                        .map_err(|_| Ineligible::Budget)?;
+                    let index =
+                        usize::try_from(row * columns + col).map_err(|_| Ineligible::Budget)?;
                     let tile = &mut tiles[index];
                     refs = refs.checked_add(1).ok_or(Ineligible::Budget)?;
-                    work = work.checked_add(area(tile.bounds)).ok_or(Ineligible::Budget)?;
+                    work = work
+                        .checked_add(area(tile.bounds))
+                        .ok_or(Ineligible::Budget)?;
                     if refs > MAX_TILE_REFS
                         || work > MAX_PIXEL_WORK
                         || tile.commands.len() >= MAX_TILE_COMMANDS
@@ -195,7 +197,10 @@ impl Batch {
             let work = area(tile.bounds)
                 .checked_mul(u64::from(count) + 1)
                 .ok_or(Ineligible::Budget)?;
-            result.pixel_work = result.pixel_work.checked_add(work).ok_or(Ineligible::Budget)?;
+            result.pixel_work = result
+                .pixel_work
+                .checked_add(work)
+                .ok_or(Ineligible::Budget)?;
             if result.pixel_work > MAX_PIXEL_WORK {
                 return Err(Ineligible::Budget);
             }
@@ -288,7 +293,9 @@ impl<'a> ResidentAlpha<'a> {
         {
             return Err(Ineligible::Budget);
         }
-        let recreate = self.previous.as_ref()
+        let recreate = self
+            .previous
+            .as_ref()
             .is_none_or(|old| old.width != plan.width || old.height != plan.height);
         let dirty = plan.dirty_indices(self.previous.as_ref());
         let mut stats = Stats {
@@ -332,7 +339,10 @@ impl<'a> ResidentAlpha<'a> {
                 view_formats: &[],
             }));
         }
-        let view = self.texture.as_ref().expect("resident texture")
+        let view = self
+            .texture
+            .as_ref()
+            .expect("resident texture")
             .create_view(&wgpu::TextureViewDescriptor::default());
         let tiles = storage_buffer(self.device, self.queue, &batch.tiles);
         let commands = storage_buffer(self.device, self.queue, &batch.commands);
@@ -341,12 +351,23 @@ impl<'a> ResidentAlpha<'a> {
             label: Some("rENDER alpha dirty tile inputs"),
             layout: &layout,
             entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: tiles.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: commands.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: tiles.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: commands.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
             ],
         });
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&self.pipeline);
@@ -367,7 +388,9 @@ mod tests {
     use super::*;
     use crate::graphics::tests::{item, list};
     use render_core::layout::PhysicalRect;
-    use render_core::paint::{ClipShape, CpuRasterizer, ImagePaint, ImageResourceId, NoGlyphMasks, PaintCoordinateSpace};
+    use render_core::paint::{
+        ClipShape, CpuRasterizer, ImagePaint, ImageResourceId, NoGlyphMasks, PaintCoordinateSpace,
+    };
 
     fn device() -> (wgpu::Device, wgpu::Queue) {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -470,39 +493,85 @@ mod tests {
     fn alpha_plan_rejects_unproved_geometry_and_expensive_scenes() {
         let rect = PhysicalRect::new(0.0, 0.0, 4.0, 4.0);
         let solid = item(rect, Color::rgba(1, 2, 3, 128), 0);
-        assert_eq!(AlphaPlan::lower(&list(9.0, 9.0, vec![solid.clone()]), Color::TRANSPARENT), Err(Ineligible::Background));
+        assert_eq!(
+            AlphaPlan::lower(&list(9.0, 9.0, vec![solid.clone()]), Color::TRANSPARENT),
+            Err(Ineligible::Background)
+        );
         let fractional = item(PhysicalRect::new(0.5, 0.0, 4.0, 4.0), Color::BLACK, 0);
-        assert_eq!(AlphaPlan::lower(&list(9.0, 9.0, vec![fractional]), Color::WHITE), Err(Ineligible::Geometry));
+        assert_eq!(
+            AlphaPlan::lower(&list(9.0, 9.0, vec![fractional]), Color::WHITE),
+            Err(Ineligible::Geometry)
+        );
         let mut viewport = solid.clone();
         viewport.coordinate_space = PaintCoordinateSpace::Viewport;
-        assert_eq!(AlphaPlan::lower(&list(9.0, 9.0, vec![solid.clone(), viewport]), Color::WHITE), Err(Ineligible::CoordinateSpace));
-        #[allow(clippy::default_trait_access, reason = "the CornerRadii type is not re-exported")]
-        let rounded_clip = DisplayCommand::PushClip(ClipShape::RoundedRect { rect, radii: Default::default() });
+        assert_eq!(
+            AlphaPlan::lower(&list(9.0, 9.0, vec![solid.clone(), viewport]), Color::WHITE),
+            Err(Ineligible::CoordinateSpace)
+        );
+        #[allow(
+            clippy::default_trait_access,
+            reason = "the CornerRadii type is not re-exported"
+        )]
+        let rounded_clip = DisplayCommand::PushClip(ClipShape::RoundedRect {
+            rect,
+            radii: Default::default(),
+        });
         for command in [
             DisplayCommand::PushClip(ClipShape::Rect(rect)),
             rounded_clip,
-            DisplayCommand::Image(ImagePaint { resource: ImageResourceId(1), source: rect,
-                destination: rect, interpolate: false, content_revision: None }),
+            DisplayCommand::Image(ImagePaint {
+                resource: ImageResourceId(1),
+                source: rect,
+                destination: rect,
+                interpolate: false,
+                content_revision: None,
+            }),
             DisplayCommand::PopTransform,
             DisplayCommand::PopStackingContext,
         ] {
             let mut bad = solid.clone();
             bad.command = command;
-            assert_eq!(AlphaPlan::lower(&list(9.0, 9.0, vec![bad]), Color::WHITE), Err(Ineligible::UnsupportedCommand));
+            assert_eq!(
+                AlphaPlan::lower(&list(9.0, 9.0, vec![bad]), Color::WHITE),
+                Err(Ineligible::UnsupportedCommand)
+            );
         }
-        assert_eq!(AlphaPlan::lower(&list(9.0, 9.0, vec![solid; MAX_TILE_COMMANDS + 1]), Color::WHITE), Err(Ineligible::Budget));
-        let full = item(PhysicalRect::new(0.0, 0.0, 4096.0, 4096.0), Color::rgba(1, 2, 3, 128), 0);
-        assert!(AlphaPlan::lower(&list(4096.0, 4096.0, vec![full.clone(); 3]), Color::WHITE).is_ok());
-        assert_eq!(AlphaPlan::lower(&list(4096.0, 4096.0, vec![full; 4]), Color::WHITE), Err(Ineligible::Budget));
+        assert_eq!(
+            AlphaPlan::lower(
+                &list(9.0, 9.0, vec![solid; MAX_TILE_COMMANDS + 1]),
+                Color::WHITE
+            ),
+            Err(Ineligible::Budget)
+        );
+        let full = item(
+            PhysicalRect::new(0.0, 0.0, 4096.0, 4096.0),
+            Color::rgba(1, 2, 3, 128),
+            0,
+        );
+        assert!(
+            AlphaPlan::lower(&list(4096.0, 4096.0, vec![full.clone(); 3]), Color::WHITE).is_ok()
+        );
+        assert_eq!(
+            AlphaPlan::lower(&list(4096.0, 4096.0, vec![full; 4]), Color::WHITE),
+            Err(Ineligible::Budget)
+        );
     }
 
     #[test]
     fn alpha_batch_is_ordered_and_encodes_only_dirty_tiles() {
         let rect = PhysicalRect::new(125.0, 0.0, 8.0, 2.0);
-        let plan = AlphaPlan::lower(&list(257.0, 129.0, vec![
-            item(rect, Color::rgba(1, 2, 3, 4), 0),
-            item(rect, Color::rgba(5, 6, 7, 8), 1),
-        ]), Color::WHITE).unwrap();
+        let plan = AlphaPlan::lower(
+            &list(
+                257.0,
+                129.0,
+                vec![
+                    item(rect, Color::rgba(1, 2, 3, 4), 0),
+                    item(rect, Color::rgba(5, 6, 7, 8), 1),
+                ],
+            ),
+            Color::WHITE,
+        )
+        .unwrap();
         let batch = Batch::build(&plan, &[1, 5]).unwrap();
         assert_eq!(batch.tiles.len(), 2 * TILE_BYTES);
         assert_eq!(batch.commands.len(), 2 * COMMAND_BYTES);
@@ -527,17 +596,31 @@ mod tests {
             );
             commands.push(item(
                 rect,
-                Color::rgb(channel(index * 71), channel(index * 17 + 31), channel(index * 113 + 213)),
+                Color::rgb(
+                    channel(index * 71),
+                    channel(index * 17 + 31),
+                    channel(index * 113 + 213),
+                ),
                 index * 3,
             ));
             commands.push(item(
                 rect,
-                Color::rgba(channel(index * 13 + 16), channel(index * 43 + 73), channel(index * 97 + 11), channel(index)),
+                Color::rgba(
+                    channel(index * 13 + 16),
+                    channel(index * 43 + 73),
+                    channel(index * 97 + 11),
+                    channel(index),
+                ),
                 index * 3 + 1,
             ));
             commands.push(item(
                 rect,
-                Color::rgba(channel(index * 29 + 255), channel(index * 17 + 3), channel(index * 59 + 72), channel(index * 53 + 127)),
+                Color::rgba(
+                    channel(index * 29 + 255),
+                    channel(index * 17 + 3),
+                    channel(index * 59 + 72),
+                    channel(index * 53 + 127),
+                ),
                 index * 3 + 2,
             ));
         }
@@ -550,11 +633,18 @@ mod tests {
         let (device, queue) = device();
         let mut renderer = ResidentAlpha::new(&device, &queue).expect("compute limits");
         let all_alpha = alpha_grid();
-        assert_eq!(checked(&mut renderer, &all_alpha, Color::WHITE).dirty_tiles, 1);
+        assert_eq!(
+            checked(&mut renderer, &all_alpha, Color::WHITE).dirty_tiles,
+            1
+        );
         for dpr in [1u8, 2] {
             let rect = PhysicalRect::new(120.0, 110.0, 20.0, 19.0);
             let red = item(rect, Color::rgba(231, 19, 77, 127), 0);
-            let blue = item(PhysicalRect::new(128.0, 115.0, 5.0, 4.0), Color::rgba(7, 117, 211, 128), 1);
+            let blue = item(
+                PhysicalRect::new(128.0, 115.0, 5.0, 4.0),
+                Color::rgba(7, 117, 211, 128),
+                1,
+            );
             let zero = item(rect, Color::rgba(12, 34, 56, 0), 2);
             let solid = item(PhysicalRect::new(127.0, 127.0, 6.0, 3.0), Color::BLACK, 3);
             let scale = f32::from(dpr);
@@ -567,9 +657,20 @@ mod tests {
             assert_eq!(unchanged.dirty_tiles, 0);
             assert_eq!(unchanged.metadata_bytes + unchanged.command_bytes, 0);
             let reordered = scene(vec![zero.clone(), blue, red.clone(), solid.clone()]);
-            assert_eq!(checked(&mut renderer, &reordered, Color::WHITE).dirty_tiles, 1);
-            let moved = scene(vec![zero, red.clone(), item(
-                PhysicalRect::new(145.0, 116.0, 4.0, 4.0), Color::rgba(7, 117, 211, 128), 1), solid]);
+            assert_eq!(
+                checked(&mut renderer, &reordered, Color::WHITE).dirty_tiles,
+                1
+            );
+            let moved = scene(vec![
+                zero,
+                red.clone(),
+                item(
+                    PhysicalRect::new(145.0, 116.0, 4.0, 4.0),
+                    Color::rgba(7, 117, 211, 128),
+                    1,
+                ),
+                solid,
+            ]);
             assert_eq!(checked(&mut renderer, &moved, Color::WHITE).dirty_tiles, 1);
             let removed = scene(vec![red]);
             assert!(checked(&mut renderer, &removed, Color::WHITE).dirty_tiles > 0);
