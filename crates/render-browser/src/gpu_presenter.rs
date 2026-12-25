@@ -1011,6 +1011,18 @@ mod tests {
             extent,
         );
         queue.submit([encoder.finish()]);
+        assert_partial_readback(&device, &readback, stride, extent, &base_rgba, &updated_rgba);
+        eprintln!("GPU_VALIDATION_PASS all 195 pixels match, including unchanged edges");
+    }
+
+    fn assert_partial_readback(
+        device: &wgpu::Device,
+        readback: &wgpu::Buffer,
+        stride: u32,
+        extent: wgpu::Extent3d,
+        base_rgba: &[u8],
+        updated_rgba: &[u8],
+    ) {
         let slice = readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -1022,22 +1034,21 @@ mod tests {
         rx.recv_timeout(std::time::Duration::from_secs(10))
             .expect("readback callback")
             .expect("map GPU readback");
-        let actual = slice.get_mapped_range();
+        let actual = slice.get_mapped_range().expect("mapped GPU readback range");
         let stride = usize::try_from(stride).unwrap();
-        for y in 0..usize::try_from(height).unwrap() {
-            for x in 0..usize::try_from(width).unwrap() {
+        for y in 0..usize::try_from(extent.height).unwrap() {
+            for x in 0..usize::try_from(extent.width).unwrap() {
                 let offset = y * stride + x * 4;
                 let expected = if x > 0 && y > 0 {
-                    &updated_rgba
+                    updated_rgba
                 } else {
-                    &base_rgba
+                    base_rgba
                 };
                 assert_eq!(&actual[offset..offset + 4], &expected[offset..offset + 4]);
             }
         }
         drop(actual);
         readback.unmap();
-        eprintln!("GPU_VALIDATION_PASS all 195 pixels match, including unchanged edges");
     }
 
     /// The upload must reorder the compositor's ARGB words into RGBA bytes,
