@@ -458,7 +458,8 @@ fn upload_span(
         return Ok(None);
     }
     if x.checked_add(width).is_none_or(|right| right > frame_width)
-        || y.checked_add(height).is_none_or(|bottom| bottom > frame_height)
+        || y.checked_add(height)
+            .is_none_or(|bottom| bottom > frame_height)
     {
         return Err("the GPU upload region lies outside the frame".to_owned());
     }
@@ -897,19 +898,14 @@ mod tests {
         let frame = (0..195).map(|pixel| pixel * 257).collect::<Vec<_>>();
         fill_rgba(&frame, 65, 3, &mut rgba).unwrap();
         let stride = rgba_row_bytes(65).unwrap();
-        for (x, y, width, height) in [
-            (1, 0, 5, 2),
-            (1, 1, 64, 2),
-            (64, 2, 1, 1),
-            (0, 0, 65, 3),
-        ] {
+        for (x, y, width, height) in [(1, 0, 5, 2), (1, 1, 64, 2), (64, 2, 1, 1), (0, 0, 65, 3)] {
             let span = upload_span(65, 3, x, y, width, height).unwrap().unwrap();
             let data = &rgba[span];
             let bytes = usize::try_from(width).unwrap() * 4;
             let rows = usize::try_from(height).unwrap();
             for row in 0..rows {
-                let original = (usize::try_from(y).unwrap() + row) * stride
-                    + usize::try_from(x).unwrap() * 4;
+                let original =
+                    (usize::try_from(y).unwrap() + row) * stride + usize::try_from(x).unwrap() * 4;
                 assert_eq!(
                     &data[row * stride..row * stride + bytes],
                     &rgba[original..original + bytes],
@@ -928,14 +924,13 @@ mod tests {
             backends: wgpu::Backends::PRIMARY,
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
-        let adapter =
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                apply_limit_buckets: false,
-            }))
-            .expect("GPU_VALIDATION_UNAVAILABLE: no compatible wgpu adapter");
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .expect("GPU_VALIDATION_UNAVAILABLE: no compatible wgpu adapter");
         let info = adapter.get_info();
         eprintln!(
             "GPU_VALIDATION_ADAPTER name={} backend={:?} type={:?}",
