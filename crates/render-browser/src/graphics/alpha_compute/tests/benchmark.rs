@@ -258,20 +258,12 @@ impl<'a> Comparators<'a> {
             }
             Path::ComputeFresh => compute_step(&mut self.fresh, display, path, validate),
             Path::ComputeDirty => compute_step(&mut self.dirty, display, path, validate),
-            Path::ComputeUnchanged => {
-                compute_step(&mut self.unchanged, unchanged, path, validate)
-            }
+            Path::ComputeUnchanged => compute_step(&mut self.unchanged, unchanged, path, validate),
         }
     }
 }
 
-fn benchmark_case(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    width: u16,
-    height: u16,
-    case: Case,
-) {
+fn benchmark_case(device: &wgpu::Device, queue: &wgpu::Queue, width: u16, height: u16, case: Case) {
     let a = Arc::new(fixture(width, height, case, false));
     let b = Arc::new(fixture(width, height, case, true));
     let expected_a = CpuRasterizer.rasterize(&a, Color::WHITE, &NoGlyphMasks);
@@ -308,11 +300,15 @@ fn benchmark_case(
 #[ignore = "requires an actual wgpu adapter and optimized test build"]
 fn bounded_direct_alpha_cpu_and_compute_benchmark() {
     let (device, queue) = device();
-    eprintln!("GPU_ALPHA_BENCH_SCOPE synthetic primitive microbenchmark; logged adapter only; optimized hosted profile required; no presentation, readback in timing, Skia or Chrome comparison");
+    eprintln!(
+        "GPU_ALPHA_BENCH_SCOPE synthetic primitive microbenchmark; logged adapter only; optimized hosted profile required; no presentation, readback in timing, Skia or Chrome comparison"
+    );
     for (width, height) in [(640, 360), (1280, 720)] {
         for case in [Case::Sparse, Case::Overlap] {
             benchmark_case(&device, &queue, width, height, case);
         }
     }
-    eprintln!("GPU_ALPHA_BENCH_PASS four fixtures, six paths, 21 samples each and exact pixel controls");
+    eprintln!(
+        "GPU_ALPHA_BENCH_PASS four fixtures, six paths, 21 samples each and exact pixel controls"
+    );
 }
