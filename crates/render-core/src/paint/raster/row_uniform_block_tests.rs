@@ -202,7 +202,7 @@ fn input_row(width: usize, pattern: Pattern, ordinal: usize) -> Vec<Color> {
             // Deliberate worst case for 64-cell blocks: every block has a
             // hidden mismatch at its penultimate cell. Larger blocks also
             // contain these mismatches. Adaptive must bound paid scans.
-            for chunk in row.chunks_exact_mut(64) {
+            for chunk in row.as_chunks_mut::<64>().0 {
                 chunk[62] = second;
             }
         }
@@ -220,7 +220,8 @@ fn exact_blocks_tails_transparency_and_adaptive_rejection() {
                 for alpha in [0, 1, 63, 127, 128, 254, 255] {
                     let source = Color::rgba(17, 143, 231, alpha);
                     let row_alpha = FullCoverageAlpha::new(source);
-                    let expected: Vec<_> = input.iter().map(|&dst| blend(dst, source, 1.0)).collect();
+                    let expected: Vec<_> =
+                        input.iter().map(|&dst| blend(dst, source, 1.0)).collect();
                     let mut output = input.clone();
                     let address = output.as_ptr();
                     let stats = paint(&row_alpha, &mut output, path);
@@ -230,7 +231,10 @@ fn exact_blocks_tails_transparency_and_adaptive_rejection() {
                     if matches!(pattern, Pattern::TransparentUniform) {
                         assert_eq!(stats.proven_blocks, 0);
                     }
-                    if matches!(path, Path::Adaptive64 | Path::Adaptive128 | Path::Adaptive256) {
+                    if matches!(
+                        path,
+                        Path::Adaptive64 | Path::Adaptive128 | Path::Adaptive256
+                    ) {
                         assert!(stats.full_rejects <= 1);
                     }
                     pixels += width;
@@ -243,7 +247,9 @@ fn exact_blocks_tails_transparency_and_adaptive_rejection() {
     for path in Path::ALL {
         assert_eq!(paint(&alpha, &mut empty, path), Stats::default());
     }
-    eprintln!("ROW_UNIFORM_BLOCK_PROOF_PASS {pixels} exact actual float pixels, tails, hidden mismatch, transparency, allocation pointer and bounded adaptive scans");
+    eprintln!(
+        "ROW_UNIFORM_BLOCK_PROOF_PASS {pixels} exact actual float pixels, tails, hidden mismatch, transparency, allocation pointer and bounded adaptive scans"
+    );
 }
 
 fn sample(
@@ -265,7 +271,10 @@ fn sample(
     assert_eq!(work, expected);
     assert_eq!(work.as_ptr(), address);
     assert_eq!(stats.direct_pixels + stats.proven_pixels, work.len());
-    if matches!(path, Path::Adaptive64 | Path::Adaptive128 | Path::Adaptive256) {
+    if matches!(
+        path,
+        Path::Adaptive64 | Path::Adaptive128 | Path::Adaptive256
+    ) {
         assert!(stats.full_rejects <= work.len() / width);
     }
     (ns, stats)
@@ -326,5 +335,7 @@ fn bounded_uniform_block_comparison() {
             benchmark_case(width, pattern);
         }
     }
-    eprintln!("ROW_UNIFORM_BLOCK_BENCH_PASS ten widths, seven patterns, eight paths, 11760 exact timed row-set samples; no live dispatch");
+    eprintln!(
+        "ROW_UNIFORM_BLOCK_BENCH_PASS ten widths, seven patterns, eight paths, 11760 exact timed row-set samples; no live dispatch"
+    );
 }
