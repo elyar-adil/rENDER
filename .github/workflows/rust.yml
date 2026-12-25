@@ -323,6 +323,11 @@ jobs:
           git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
           git -C "$root" sparse-checkout init --cone
           git -C "$root" sparse-checkout set css/css-display css/css-flexbox/abspos css/css-flexbox/reference css/css-flexbox/support css/css-grid/alignment css/css-grid/reference css/css-grid/support css/cssom-view css/reference css/support common resources fonts
+          # Validation branch only; the existing general WPT gate stays unchanged
+          # on other refs. Only official SVG sizing fixtures are added.
+          if [ "$GITHUB_REF" = refs/heads/validation/svg-intrinsic-sizing ]; then
+            git -C "$root" sparse-checkout add svg/coordinate-systems
+          fi
           git -C "$root" checkout --detach FETCH_HEAD
           test "$(git -C "$root" rev-parse HEAD)" = "$revision"
           printf '%s' "$revision" > "$root/.render-revision"
@@ -436,6 +441,26 @@ jobs:
           cargo build --release --locked -p render-browser --bin render-headless
           python3 tools/wpt/probe-cssom-view.py --binary target/release/render-headless \
             --suite "$RUNNER_TEMP/wpt" --out "$RUNNER_TEMP/wpt-cssom-view-results"
+
+      - name: Generic SVG intrinsic sizing native validation
+        id: wpt-svg-intrinsic
+        if: always() && github.ref == 'refs/heads/validation/svg-intrinsic-sizing' && steps.wpt-checkout.outcome == 'success' && steps.wpt-build.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Reuse the headless binary built for CSSOM View. A missing
+          # executable or hosted Chrome fails the specific validation.
+          test -x target/release/render-headless
+          chrome="$(command -v google-chrome)"
+          python3 tools/wpt/probe-svg-intrinsic.py --binary target/release/render-headless \
+            --suite "$RUNNER_TEMP/wpt" --chrome "$chrome" --out "$RUNNER_TEMP/wpt-svg-intrinsic-results"
+
+      - uses: actions/upload-artifact@v4
+        if: always() && github.ref == 'refs/heads/validation/svg-intrinsic-sizing' && steps.wpt-svg-intrinsic.outcome != 'skipped'
+        with:
+          name: wpt-svg-intrinsic-results
+          path: ${{ runner.temp }}/wpt-svg-intrinsic-results
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         if: always() && steps.wpt-cssom-view.outcome != 'skipped'

@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVG intrinsic control sizing</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 0; background: white; font-size: 16px }
+header { display: flex; align-items: center; gap: 12px; height: 68px; padding: 8px 20px }
+button { position: relative; display: flex; align-items: center; justify-content: center; flex: none; width: 44px; height: 44px; padding: 0; border: 0; background: #e0e8f0 }
+#w { width: 24px }
+#h { height: 24px }
+#both { width: 24px; height: 24px }
+#css-percent { position: absolute; inset: 0; width: 100%; height: 100% }
+#attr-percent { display: block }
+#marks { margin: 20px }
+.row { height: 60px }
+.row svg { display: block }
+#aspect { width: 80px; height: auto }
+#relative { height: 16px }
+#max { max-width: 36px; max-height: 36px }
+</style>
+<header>
+  <button id="b1" aria-label="Width"><svg id="w" viewBox="0 0 512 512"><rect width="512" height="512" fill="#2563eb"/></svg></button>
+  <button id="b2" aria-label="Height"><svg id="h" viewBox="0 0 512 512"><rect width="512" height="512" fill="#2563eb"/></svg></button>
+  <button id="b3" aria-label="Both"><svg id="both" viewBox="0 0 512 512"><rect width="512" height="512" fill="#2563eb"/></svg></button>
+  <button id="b4" aria-label="CSS percentage"><svg id="css-percent" viewBox="0 0 512 512"><rect width="512" height="512" fill="#2563eb"/></svg></button>
+  <button id="b5" aria-label="Attribute percentage"><svg id="attr-percent" width="100%" height="100%" viewBox="0 0 24 24"><rect width="24" height="24" fill="#2563eb"/></svg></button>
+</header>
+<div id="marks">
+  <div class="row"><svg id="aspect" viewBox="0 0 512 128"><rect width="512" height="128" fill="#2563eb"/></svg></div>
+  <div class="row"><svg id="one-attr" width="80" viewBox="0 0 512 128"><rect width="512" height="128" fill="#2563eb"/></svg></div>
+  <div class="row"><svg id="relative" width="2em" viewBox="0 0 32 16"><rect width="32" height="16" fill="#2563eb"/></svg></div>
+  <div class="row"><svg id="max" viewBox="0 0 512 512"><rect width="512" height="512" fill="#2563eb"/></svg></div>
+</div>
+<script>
+var geometry = {};
+var ids = ["b1","b2","b3","b4","b5","w","h","both","css-percent","attr-percent","aspect","one-attr","relative","max"];
+for (var i=0; i<ids.length; i++) {
+  var r = document.getElementById(ids[i]).getBoundingClientRect();
+  geometry[ids[i]] = [r.x,r.y,r.width,r.height];
+}
+document.documentElement.setAttribute("data-svg-controls",JSON.stringify({
+  width: window.innerWidth, height: window.innerHeight,
+  dpr: window.devicePixelRatio, geometry: geometry
+}));
+</script>
