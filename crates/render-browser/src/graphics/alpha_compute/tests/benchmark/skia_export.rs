@@ -107,13 +107,32 @@ fn measure(root: &Path, name: &str, a: DisplayList, b: DisplayList, timed: bool)
     let prepared_b = Arc::new(AlphaPlan::lower(&b, Color::WHITE).unwrap());
     let mut inplace = CpuResidentAlpha::default();
     let mut inplace_lower = CpuResidentAlpha::default();
-    assert_eq!(inplace.render(Arc::clone(&prepared_a)).unwrap().surface_allocations, 1);
-    assert_eq!(inplace_lower.render(Arc::clone(&prepared_a)).unwrap().surface_allocations, 1);
+    assert_eq!(
+        inplace
+            .render(Arc::clone(&prepared_a))
+            .unwrap()
+            .surface_allocations,
+        1
+    );
+    assert_eq!(
+        inplace_lower
+            .render(Arc::clone(&prepared_a))
+            .unwrap()
+            .surface_allocations,
+        1
+    );
     assert_eq!(inplace.pixels(), expected_a.surface.pixels());
     assert_eq!(inplace_lower.pixels(), expected_a.surface.pixels());
     let pointer = inplace.pixels().as_ptr();
     let lower_pointer = inplace_lower.pixels().as_ptr();
-    let labels = ["full", "retained_owned", "fast_full_prepared", "fast_full_lower", "retained_inplace", "retained_inplace_lower"];
+    let labels = [
+        "full",
+        "retained_owned",
+        "fast_full_prepared",
+        "fast_full_lower",
+        "retained_inplace",
+        "retained_inplace_lower",
+    ];
     let mut samples: [Vec<u128>; 6] = std::array::from_fn(|_| Vec::new());
     for i in 0..(WARMUP + SAMPLES) {
         let (display, plan, expected) = if i.is_multiple_of(2) {
@@ -134,44 +153,64 @@ fn measure(root: &Path, name: &str, a: DisplayList, b: DisplayList, timed: bool)
                 2 | 3 => {
                     let start = Instant::now();
                     let mut frame = CpuResidentAlpha::default();
-                    let candidate = if path==2 { Arc::clone(plan) } else { Arc::new(AlphaPlan::lower(display, Color::WHITE).unwrap()) };
+                    let candidate = if path == 2 {
+                        Arc::clone(plan)
+                    } else {
+                        Arc::new(AlphaPlan::lower(display, Color::WHITE).unwrap())
+                    };
                     let stats = frame.render(candidate).unwrap();
                     let ns = start.elapsed().as_nanos();
-                    assert_eq!(stats.surface_allocations,1);
-                    assert_eq!(stats.dirty_pixels,u64::try_from(expected.len()).unwrap());
-                    assert_eq!(frame.pixels(),expected);
+                    assert_eq!(stats.surface_allocations, 1);
+                    assert_eq!(stats.dirty_pixels, u64::try_from(expected.len()).unwrap());
+                    assert_eq!(frame.pixels(), expected);
                     if i == WARMUP || i + 1 == WARMUP + SAMPLES {
-                        eprintln!("RENDER_CPU_DIRECT_WORK fixture={name} path={} index={} {stats:?}", labels[path], i-WARMUP);
+                        eprintln!(
+                            "RENDER_CPU_DIRECT_WORK fixture={name} path={} index={} {stats:?}",
+                            labels[path],
+                            i - WARMUP
+                        );
                     }
                     ns
                 }
                 4 | 5 => {
                     let start = Instant::now();
-                    let (frame,candidate,expected_pointer) = if path==4 {
+                    let (frame, candidate, expected_pointer) = if path == 4 {
                         (&mut inplace, Arc::clone(plan), pointer)
                     } else {
-                        (&mut inplace_lower, Arc::new(AlphaPlan::lower(display,Color::WHITE).unwrap()), lower_pointer)
+                        (
+                            &mut inplace_lower,
+                            Arc::new(AlphaPlan::lower(display, Color::WHITE).unwrap()),
+                            lower_pointer,
+                        )
                     };
-                    let stats=frame.render(candidate).unwrap();
-                    let ns=start.elapsed().as_nanos();
-                    assert_eq!(stats.surface_allocations,0);
-                    assert_eq!(stats.dirty_pixels,480);
-                    assert_eq!(frame.pixels().as_ptr(),expected_pointer);
-                    assert_eq!(frame.pixels(),expected);
+                    let stats = frame.render(candidate).unwrap();
+                    let ns = start.elapsed().as_nanos();
+                    assert_eq!(stats.surface_allocations, 0);
+                    assert_eq!(stats.dirty_pixels, 480);
+                    assert_eq!(frame.pixels().as_ptr(), expected_pointer);
+                    assert_eq!(frame.pixels(), expected);
                     if i == WARMUP || i + 1 == WARMUP + SAMPLES {
-                        eprintln!("RENDER_CPU_DIRECT_WORK fixture={name} path={} index={} {stats:?}", labels[path], i-WARMUP);
+                        eprintln!(
+                            "RENDER_CPU_DIRECT_WORK fixture={name} path={} index={} {stats:?}",
+                            labels[path],
+                            i - WARMUP
+                        );
                     }
                     ns
                 }
                 _ => unreachable!(),
             };
-            if i>=WARMUP { samples[path].push(ns); }
+            if i >= WARMUP {
+                samples[path].push(ns);
+            }
         }
     }
-    for (label,series) in labels.into_iter().zip(&samples) {
-        report(name,label,series);
+    for (label, series) in labels.into_iter().zip(&samples) {
+        report(name, label, series);
     }
-    eprintln!("RENDER_CPU_INPLACE_BENCH_PASS fixture={name} exact pixels at every sample, unchanged resident allocation address, 480 repair pixels");
+    eprintln!(
+        "RENDER_CPU_INPLACE_BENCH_PASS fixture={name} exact pixels at every sample, unchanged resident allocation address, 480 repair pixels"
+    );
 }
 
 #[test]
