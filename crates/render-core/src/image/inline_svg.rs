@@ -407,9 +407,7 @@ impl SvgRasterCache {
         };
         for raster in &discovery.resources {
             let loaded = images.get_for_node_url(raster.owner, &raster.key.requested_url)?;
-            if loaded.key != raster.key
-                || !loaded.image.shares_svg_pixels_with(&raster.image)
-            {
+            if loaded.key != raster.key || !loaded.image.shares_svg_pixels_with(&raster.image) {
                 return None;
             }
         }
@@ -429,7 +427,15 @@ impl SvgRasterCache {
         }
         for raster in &discovery.resources {
             let identity = &raster.key.source_snapshot;
-            if next.lookup(identity, &raster.source, raster.image.intrinsic_size(), raster.key.selection_context).is_some() {
+            if next
+                .lookup(
+                    identity,
+                    &raster.source,
+                    raster.image.intrinsic_size(),
+                    raster.key.selection_context,
+                )
+                .is_some()
+            {
                 next.duplicates += 1;
                 continue;
             }
@@ -441,15 +447,22 @@ impl SvgRasterCache {
                 next.source_skipped += 1;
                 continue;
             }
-            let data_bytes = raster.image.decoded_bytes().saturating_add(PREVIOUS_ENTRY_OVERHEAD);
-            let minimum = data_bytes.saturating_add(raster.source.len()).saturating_add(identity.len());
+            let data_bytes = raster
+                .image
+                .decoded_bytes()
+                .saturating_add(PREVIOUS_ENTRY_OVERHEAD);
+            let minimum = data_bytes
+                .saturating_add(raster.source.len())
+                .saturating_add(identity.len());
             if minimum > snapshot_cap.saturating_sub(next.retained_bytes) {
                 next.budget_skipped += 1;
                 continue;
             }
             let source = raster.source.clone();
             let identity = identity.clone();
-            let bytes = data_bytes.saturating_add(source.capacity()).saturating_add(identity.capacity());
+            let bytes = data_bytes
+                .saturating_add(source.capacity())
+                .saturating_add(identity.capacity());
             if bytes > snapshot_cap.saturating_sub(next.retained_bytes) {
                 next.budget_skipped += 1;
                 continue;
@@ -482,7 +495,13 @@ fn discover_with_selector_impl(
     allow_reuse: bool,
 ) -> (InlineSvgDiscovery, usize) {
     let (discovery, hits, _) = discover_with_selector_cached_impl(
-        dom, limits, current_color, device_scale, should_decode, allow_reuse, None,
+        dom,
+        limits,
+        current_color,
+        device_scale,
+        should_decode,
+        allow_reuse,
+        None,
     );
     (discovery, hits)
 }
@@ -496,7 +515,13 @@ fn discover_with_selector_cached(
     previous: Option<&SvgRasterCache>,
 ) -> InlineSvgDiscovery {
     discover_with_selector_cached_impl(
-        dom, limits, current_color, device_scale, should_decode, true, previous,
+        dom,
+        limits,
+        current_color,
+        device_scale,
+        should_decode,
+        true,
+        previous,
     )
     .0
 }
@@ -624,7 +649,9 @@ fn discover_with_selector_cached_impl(
         if let Some(previous) = previous {
             eprintln!(
                 "stage inline-svg-previous: hits={previous_hits} entries={} retained_bytes={} budget_bytes={}",
-                previous.entry_count(), previous.retained_bytes(), previous.budget_bytes()
+                previous.entry_count(),
+                previous.retained_bytes(),
+                previous.budget_bytes()
             );
             eprintln!(
                 "stage inline-svg-previous-misses: empty={previous_empty} scale={previous_scale_miss} source_limit={previous_source_miss} identity={previous_identity_miss} failures={failed_rasters} in_pass={reuse_hits}"
@@ -750,20 +777,23 @@ fn rasterise_impl(
         }
         identity
     };
-    let previous_miss = reuse.as_ref().and_then(|reuse| reuse.older).map_or(
-        RasterReuseHit::Miss,
-        |older| {
-            if older.entries.is_empty() {
-                RasterReuseHit::PreviousEmpty
-            } else if older.device_scale_bits != Some(normalized_device_scale(device_scale).to_bits()) {
-                RasterReuseHit::PreviousScale
-            } else if source.len() > MAX_REUSE_SOURCE_BYTES {
-                RasterReuseHit::PreviousSourceLimit
-            } else {
-                RasterReuseHit::PreviousIdentity
-            }
-        },
-    );
+    let previous_miss =
+        reuse
+            .as_ref()
+            .and_then(|reuse| reuse.older)
+            .map_or(RasterReuseHit::Miss, |older| {
+                if older.entries.is_empty() {
+                    RasterReuseHit::PreviousEmpty
+                } else if older.device_scale_bits
+                    != Some(normalized_device_scale(device_scale).to_bits())
+                {
+                    RasterReuseHit::PreviousScale
+                } else if source.len() > MAX_REUSE_SOURCE_BYTES {
+                    RasterReuseHit::PreviousSourceLimit
+                } else {
+                    RasterReuseHit::PreviousIdentity
+                }
+            });
     let candidate = reuse
         .filter(|reuse| {
             (!reuse.index.is_empty() || reuse.older.is_some_and(|old| !old.entries.is_empty()))
@@ -784,9 +814,15 @@ fn rasterise_impl(
             })
             .map(|old| (&old.image, RasterReuseHit::InPass))
             .or_else(|| {
-                reuse.older
-                    .filter(|old| old.device_scale_bits == Some(normalized_device_scale(device_scale).to_bits()))
-                    .and_then(|old| old.lookup(identity, &source, (width, height), selection_context))
+                reuse
+                    .older
+                    .filter(|old| {
+                        old.device_scale_bits
+                            == Some(normalized_device_scale(device_scale).to_bits())
+                    })
+                    .and_then(|old| {
+                        old.lookup(identity, &source, (width, height), selection_context)
+                    })
                     .map(|image| (image, RasterReuseHit::Previous))
             })
     });
@@ -1238,7 +1274,13 @@ mod tests {
         let color = |_| PaintColor::rgb(25, 90, 170);
         let discover = |dom: &Dom, scale, cache: &super::SvgRasterCache| {
             super::discover_with_selector_cached_impl(
-                dom, limits, color, scale, |_, _| true, true, Some(cache),
+                dom,
+                limits,
+                color,
+                scale,
+                |_, _| true,
+                true,
+                Some(cache),
             )
         };
         for budget in [0, 16 * 1024 * 1024, 32 * 1024 * 1024, 64 * 1024 * 1024] {
@@ -1248,7 +1290,9 @@ mod tests {
             let mut images = ImageResources::default();
             let (_, diagnostics) = first.install(&mut images, limits);
             assert_eq!(diagnostics, []);
-            let retained = empty.stage_ready(&first, Some(&images), &diagnostics, 2.0).unwrap();
+            let retained = empty
+                .stage_ready(&first, Some(&images), &diagnostics, 2.0)
+                .unwrap();
             assert!(retained.retained_bytes() <= budget / 2);
             assert_eq!(retained.entry_count(), if budget == 0 { 0 } else { 2 });
             let (second, _, hits) = discover(&dom, 2.0, &retained);
@@ -1257,23 +1301,38 @@ mod tests {
             let mut second_images = ImageResources::default();
             let (_, diagnostics) = second.install(&mut second_images, limits);
             assert_eq!(images.decoded_bytes(), second_images.decoded_bytes());
-            let next = retained.stage_ready(&second, Some(&second_images), &diagnostics, 2.0).unwrap();
+            let next = retained
+                .stage_ready(&second, Some(&second_images), &diagnostics, 2.0)
+                .unwrap();
             assert!(retained.retained_bytes() + next.retained_bytes() <= budget);
             assert_eq!(discover(&dom, 1.0, &retained).2, 0);
             let (different_color, _, color_hits) = super::discover_with_selector_cached_impl(
-                &dom, limits, |_| PaintColor::rgb(170, 90, 25), 2.0,
-                |_, _| true, true, Some(&retained),
+                &dom,
+                limits,
+                |_| PaintColor::rgb(170, 90, 25),
+                2.0,
+                |_, _| true,
+                true,
+                Some(&retained),
             );
             assert_eq!(color_hits, 0);
-            assert_ne!(first.resources[0].image.pixel(5, 5), different_color.resources[0].image.pixel(5, 5));
+            assert_ne!(
+                first.resources[0].image.pixel(5, 5),
+                different_color.resources[0].image.pixel(5, 5)
+            );
             let shape = select_all(
-                &dom, dom.document(), &parse_selector_list("#shape").unwrap(),
+                &dom,
+                dom.document(),
+                &parse_selector_list("#shape").unwrap(),
                 &MatchContext::default(),
             )[0];
             dom.set_attribute(shape, "fill", "red").unwrap();
             let (mutated, _, hits) = discover(&dom, 2.0, &retained);
             assert_eq!(hits, usize::from(budget != 0));
-            assert_eq!(mutated.resources[0].image.pixel(5, 5), Some(Color::rgb(255, 0, 0)));
+            assert_eq!(
+                mutated.resources[0].image.pixel(5, 5),
+                Some(Color::rgb(255, 0, 0))
+            );
             assert_eq!(mutated.resources[1], first.resources[1]);
             dom.set_attribute(shape, "fill", "currentColor").unwrap();
         }
@@ -1281,51 +1340,123 @@ mod tests {
 
     #[test]
     fn previous_svg_cache_never_stages_partial_warning_wrong_backing_or_limit() {
-        let dom = parse("<svg id='a' width='16' height='16'><rect width='16' height='16'/></svg><svg id='b' width='16' height='16'><rect width='16' height='16'/></svg>");
+        let dom = parse(
+            "<svg id='a' width='16' height='16'><rect width='16' height='16'/></svg><svg id='b' width='16' height='16'><rect width='16' height='16'/></svg>",
+        );
         let limits = ImageLimits::default();
         let discovery = discover_inline_svgs(&dom, limits);
         let cache = super::SvgRasterCache::with_budget_bytes(16 * 1024 * 1024);
         let mut too_small = ImageResources::default();
-        let restricted = ImageLimits { max_resources: 1, ..limits };
+        let restricted = ImageLimits {
+            max_resources: 1,
+            ..limits
+        };
         let (_, diagnostics) = discovery.install(&mut too_small, restricted);
         assert_ne!(diagnostics, [] as [super::InlineSvgDiagnostic; 0]);
-        assert!(cache.stage_ready(&discovery, Some(&too_small), &diagnostics, 1.0).is_none());
-        assert!(cache.stage_ready(&discovery, Some(&too_small), &[], 1.0).is_none());
+        assert!(
+            cache
+                .stage_ready(&discovery, Some(&too_small), &diagnostics, 1.0)
+                .is_none()
+        );
+        assert!(
+            cache
+                .stage_ready(&discovery, Some(&too_small), &[], 1.0)
+                .is_none()
+        );
         let mut images = ImageResources::default();
         let (_, diagnostics) = discovery.install(&mut images, limits);
-        let ready = cache.stage_ready(&discovery, Some(&images), &diagnostics, 1.0).unwrap();
+        let ready = cache
+            .stage_ready(&discovery, Some(&images), &diagnostics, 1.0)
+            .unwrap();
         assert_eq!(ready.entry_count(), 2);
         let raster = &discovery.resources[0];
         let identity = &raster.key.source_snapshot;
         let mut changed_context = raster.key.selection_context;
         changed_context.viewport_width += 1;
-        assert!(ready.lookup(identity, &raster.source, (16, 16), changed_context).is_none());
-        assert!(ready.lookup(identity, "different source", (16, 16), raster.key.selection_context).is_none());
-        assert!(ready.lookup(identity, &raster.source, (16, 15), raster.key.selection_context).is_none());
+        assert!(
+            ready
+                .lookup(identity, &raster.source, (16, 16), changed_context)
+                .is_none()
+        );
+        assert!(
+            ready
+                .lookup(
+                    identity,
+                    "different source",
+                    (16, 16),
+                    raster.key.selection_context
+                )
+                .is_none()
+        );
+        assert!(
+            ready
+                .lookup(
+                    identity,
+                    &raster.source,
+                    (16, 15),
+                    raster.key.selection_context
+                )
+                .is_none()
+        );
         let (_, _, scale_hits) = super::discover_with_selector_cached_impl(
-            &dom, limits, |_| PaintColor::BLACK, 0.5, |_, _| true, true, Some(&ready),
+            &dom,
+            limits,
+            |_| PaintColor::BLACK,
+            0.5,
+            |_, _| true,
+            true,
+            Some(&ready),
         );
         assert_eq!(scale_hits, 0);
-        let warning_dom = parse("<svg width='8' height='8'><defs><filter id='f'><feImage/></filter></defs><rect width='8' height='8' filter='url(#f)'/></svg>");
+        let warning_dom = parse(
+            "<svg width='8' height='8'><defs><filter id='f'><feImage/></filter></defs><rect width='8' height='8' filter='url(#f)'/></svg>",
+        );
         let warning = discover_inline_svgs(&warning_dom, limits);
         let mut warning_images = ImageResources::default();
         let (_, warning_diagnostics) = warning.install(&mut warning_images, limits);
-        assert_ne!(warning_diagnostics, [] as [super::InlineSvgDiagnostic; 0]);
-        assert!(ready.stage_ready(&warning, Some(&warning_images), &warning_diagnostics, 1.0).is_none());
+        assert_eq!(warning.diagnostics.len(), 1);
+        assert_eq!(
+            warning.diagnostics[0].code,
+            super::InlineSvgDiagnosticCode::UnsupportedFilter
+        );
+        assert_eq!(warning_diagnostics, []);
+        assert!(
+            ready
+                .stage_ready(&warning, Some(&warning_images), &warning_diagnostics, 1.0)
+                .is_none()
+        );
         let mut wrong = ImageResources::default();
         for raster in &discovery.resources {
-            let owned = crate::image::DecodedImage::from_pixels(16, 16, raster.image.pixels().to_vec()).unwrap();
+            let owned =
+                crate::image::DecodedImage::from_pixels(16, 16, raster.image.pixels().to_vec())
+                    .unwrap();
             wrong.insert(raster.key.clone(), owned, limits).unwrap();
         }
-        assert!(ready.stage_ready(&discovery, Some(&wrong), &[], 1.0).is_none());
+        assert!(
+            ready
+                .stage_ready(&discovery, Some(&wrong), &[], 1.0)
+                .is_none()
+        );
         let (failed, _, hits) = super::discover_with_selector_cached_impl(
-            &dom, ImageLimits { max_width: 8, ..limits }, |_| PaintColor::BLACK, 1.0,
-            |_, _| true, true, Some(&ready),
+            &dom,
+            ImageLimits {
+                max_width: 8,
+                ..limits
+            },
+            |_| PaintColor::BLACK,
+            1.0,
+            |_, _| true,
+            true,
+            Some(&ready),
         );
         assert_eq!(hits, 0);
         assert_eq!(failed.resources.len(), 0);
         assert_eq!(failed.diagnostics.len(), 2);
-        assert!(ready.stage_ready(&failed, None, &failed.diagnostics, 1.0).is_none());
+        assert!(
+            ready
+                .stage_ready(&failed, None, &failed.diagnostics, 1.0)
+                .is_none()
+        );
     }
 
     #[test]

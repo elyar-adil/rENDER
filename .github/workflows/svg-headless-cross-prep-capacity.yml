@@ -23,10 +23,10 @@ jobs:
       - name: Verify exact caller-cache source and independent SVG immutable backing
         run: |
           test "$(git rev-parse HEAD:crates/render-core/src/image.rs)" = 6132db1bf755a36939aa17a8fe2880fbe401715d
-          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = 05ad305cb7e61336dae59c9241adc34127ea49f1
-          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 1db2f9ab2d8f60f12ed03da6e6e02171329518c1
-          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 010c3e83ba78d7a3d61818d205832fad12da9bd9
-          test "$(git rev-parse HEAD:crates/render-browser/src/headless.rs)" = c431c30d3cca1e8f44e848b3b7aaa33c4b2fc5d6
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = d680caaf784629c3188a8badf5d489f56aa15e05
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 594e46f1147a9eeee37dc5f1caafbd6addd724d6
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = b018db0bc97aee710e63bc84c4e415d234ad990e
+          test "$(git rev-parse HEAD:crates/render-browser/src/headless.rs)" = 396da696a308a10f437961c31d095add305908b9
           test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 60f73ac2d76620bfea4cc82d21adeac882b5225c
           test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
       - name: Native dependencies

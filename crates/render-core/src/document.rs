@@ -32,8 +32,8 @@ use crate::font_face::{FontFaceSheet, FontFaceSource, parse_font_faces};
 use crate::html::{HtmlParseError, QuirksMode, parse_document_with_scripting, serialize_html_node};
 use crate::image::inline_svg::used_size::{Discovery as SvgDiscovery, RasterPlan};
 use crate::image::inline_svg::{
-    InlineSvgDiagnostic, InlineSvgDiscovery, SvgRasterCache, discover_inline_svgs_with_colors_at_scale,
-    svg_geometry,
+    InlineSvgDiagnostic, InlineSvgDiscovery, SvgRasterCache,
+    discover_inline_svgs_with_colors_at_scale, svg_geometry,
 };
 use crate::image::{ImageLimits, ImageResources};
 use crate::layout::{
@@ -2115,11 +2115,21 @@ fn prepare_layout(
     transitions: &mut TransitionState,
 ) -> PreparedLayout {
     prepare_layout_with_svg_cache(
-        dom, root, quirks_mode, options, backends, environment, transitions, None,
+        dom,
+        root,
+        quirks_mode,
+        options,
+        backends,
+        environment,
+        transitions,
+        None,
     )
 }
 
-#[allow(clippy::too_many_arguments, reason = "optional read-only SVG cache is distinct from render state")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "optional read-only SVG cache is distinct from render state"
+)]
 fn prepare_layout_with_svg_cache(
     dom: &Dom,
     root: NodeId,
@@ -2394,11 +2404,22 @@ fn prepare_layout_with_svg_cache(
     let color = |node| computed_text_color(&styles, node);
     let discovery = if let Some(previous) = previous_cache {
         RasterPlan::discover_with_previous(
-            dom, &styles, environment.images, limits, color, options.device_scale, Some(previous),
+            dom,
+            &styles,
+            environment.images,
+            limits,
+            color,
+            options.device_scale,
+            Some(previous),
         )
     } else {
         RasterPlan::discover(
-            dom, &styles, environment.images, limits, color, options.device_scale,
+            dom,
+            &styles,
+            environment.images,
+            limits,
+            color,
+            options.device_scale,
         )
     };
     let discovery_time = stage_elapsed("inline-svg-discovery", &mut stage_mark);
@@ -2424,11 +2445,17 @@ fn prepare_layout_with_svg_cache(
             Some(match_context.containers.as_ref()),
         );
         let layout_elapsed = layout_started.elapsed();
-        let next_svg_cache = if may_stage && layout.diagnostics.is_empty()
+        let next_svg_cache = if may_stage
+            && layout.diagnostics.is_empty()
             && let Some(previous) = previous_cache
         {
             let cache_started = std::time::Instant::now();
-            let next = previous.stage_ready(&discovery, images.as_ref(), &diagnostics, options.device_scale);
+            let next = previous.stage_ready(
+                &discovery,
+                images.as_ref(),
+                &diagnostics,
+                options.device_scale,
+            );
             svg_elapsed += cache_started.elapsed();
             next
         } else {
@@ -2446,8 +2473,8 @@ fn prepare_layout_with_svg_cache(
     let mut next_svg_cache = None;
     let (layout, inline_images, inline_svg_diagnostics) = match discovery {
         SvgDiscovery::Ready(discovery) => {
-            let (result, svg_elapsed, layout_elapsed, staged) = legacy_path(Some(discovery), true);
-            next_svg_cache = staged;
+            let (result, svg_elapsed, layout_elapsed, cache_candidate) = legacy_path(Some(discovery), true);
+            next_svg_cache = cache_candidate;
             // Old path has no extra layout and no preflight re-decode.
             svg_time += svg_elapsed;
             layout_time += layout_elapsed;
@@ -2543,11 +2570,21 @@ fn render_dom(
     transitions: &mut TransitionState,
 ) -> DocumentRenderOutput {
     render_dom_with_svg_cache(
-        dom, root, quirks_mode, options, backends, environment, transitions, None,
+        dom,
+        root,
+        quirks_mode,
+        options,
+        backends,
+        environment,
+        transitions,
+        None,
     )
 }
 
-#[allow(clippy::too_many_arguments, reason = "optional mutable caller SVG cache is separate from render state")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "optional mutable caller SVG cache is separate from render state"
+)]
 fn render_dom_with_svg_cache(
     dom: &Dom,
     root: NodeId,
@@ -2578,7 +2615,14 @@ fn render_dom_with_svg_cache(
         transition_events,
         mut stages,
     } = prepare_layout_with_svg_cache(
-        dom, root, quirks_mode, options, backends, environment, transitions, cache.as_deref(),
+        dom,
+        root,
+        quirks_mode,
+        options,
+        backends,
+        environment,
+        transitions,
+        cache.as_deref(),
     );
     let images = inline_images.as_ref().or(environment.images);
     let mut stage_mark = std::time::Instant::now();
@@ -2647,7 +2691,8 @@ fn render_dom_with_svg_cache(
     );
     stages.raster = stage_micros(stage_elapsed("raster", &mut stage_mark));
     if let Some(cache) = cache {
-        let committed = if display.diagnostics.is_empty() && raster.diagnostics.is_empty()
+        let committed = if display.diagnostics.is_empty()
+            && raster.diagnostics.is_empty()
             && let Some(next) = next_svg_cache
         {
             *cache = next;
@@ -2659,7 +2704,9 @@ fn render_dom_with_svg_cache(
         if stage_timing {
             eprintln!(
                 "stage inline-svg-cache-commit: entries={} retained_bytes={} budget_bytes={}",
-                cache.entry_count(), cache.retained_bytes(), cache.budget_bytes()
+                cache.entry_count(),
+                cache.retained_bytes(),
+                cache.budget_bytes()
             );
             cache.print_admission();
             eprintln!("stage inline-svg-cache-publication: committed={committed}");
