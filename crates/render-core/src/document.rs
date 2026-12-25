@@ -6088,6 +6088,61 @@ mod tests {
         assert_eq!(output.diagnostics.inline_svg, []);
     }
 
+    #[test]
+    #[allow(clippy::float_cmp, reason = "exact integer neutral fixture geometry")]
+    fn svg_integral_absolute_intrinsic_size_is_css_pixels_at_both_dprs() {
+        for (width, height) in [("36", "24"), ("36px", "24px"), ("36PX", "24Px")] {
+            for (css, expected) in [
+                ("width:auto;height:auto", (36.0, 24.0)),
+                ("width:20px;height:16px", (20.0, 16.0)),
+                ("width:auto;height:18px", (27.0, 18.0)),
+                ("width:50%;height:auto", (48.0, 32.0)),
+            ] {
+                let document = Document::parse(&format!(
+                    r#"<!doctype html><style>body{{margin:0;background:white}}svg{{display:block;{css};color:#1646ad}}</style><svg id="icon" width="{width}" height="{height}" viewBox="0 0 96 64"><path d="M0 0H96V64H0Z" fill="currentColor"/></svg>"#
+                ));
+                let icon = target_id(document.dom(), "#icon");
+                for scale in [1_u32, 2] {
+                    let mut options = DocumentRenderOptions {
+                        device_scale: if scale == 1 { 1.0 } else { 2.0 },
+                        ..DocumentRenderOptions::default()
+                    };
+                    options.layout.viewport = crate::layout::PhysicalSize {
+                        width: 96.0,
+                        height: 64.0,
+                    };
+                    let output = document.render_reference(options);
+                    let geometry = output
+                        .layout
+                        .fragments
+                        .reachable_fragments()
+                        .find_map(|fragment| match &fragment.kind {
+                            FragmentKind::Box(geometry) if fragment.source == Some(icon) => {
+                                Some(geometry.content_rect)
+                            }
+                            _ => None,
+                        })
+                        .expect("the outer SVG has a content box");
+                    assert_eq!(
+                        (geometry.size.width, geometry.size.height),
+                        expected,
+                        "{width} {height} {css} DPR {scale}"
+                    );
+                    assert_eq!(geometry.origin, PhysicalPoint::default());
+                    assert_eq!(output.diagnostics.inline_svg, []);
+                    assert_eq!(
+                        output.raster.surface.pixel(8 * scale, 8 * scale),
+                        Some(Color::rgb(22, 70, 173))
+                    );
+                    assert_eq!(
+                        output.raster.surface.pixel(50 * scale, 8 * scale),
+                        Some(Color::WHITE)
+                    );
+                }
+            }
+        }
+    }
+
     /// An `svg` appended after the document was parsed is discovered and
     /// painted on the next render. A JS `innerHTML` import creates exactly
     /// this shape (Bing's Rewards medallion is inserted that way), so a raster

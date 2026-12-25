@@ -44,6 +44,7 @@ use render_css::properties::Float;
 use render_css::properties::JustifyContent;
 use render_css::properties::LineBreak;
 use render_css::properties::Overflow;
+use render_css::properties::Size;
 use render_css::properties::TextAlign;
 use render_css::properties::TypedPropertyValue;
 use render_css::properties::VerticalAlign;
@@ -2380,6 +2381,39 @@ impl<'a> Solver<'a> {
         if is_svg && intrinsic.is_none() {
             return None;
         }
+        // The raster dimensions of an inline SVG are device pixels. When an
+        // outer HTML-embedded SVG has both explicit positive integral absolute
+        // geometry attributes and both computed CSS dimensions are auto and unresolved, its
+        // natural dimensions are CSS pixels, not the DPR-scaled image size.
+        // Preserve all existing one-auto, percentage, viewBox-only, nested,
+        // and conflicting resolved CSS sizing paths in this scoped correction.
+        if is_svg
+            && css_width.is_none()
+            && css_height.is_none()
+            && self.styles.get(&source).is_some_and(|style| {
+                ["width", "height"].iter().all(|property| {
+                    matches!(
+                        style.typed(property),
+                        Some(TypedPropertyValue::Size(Size::Auto))
+                    )
+                })
+            })
+            && self
+                .dom
+                .node(source)
+                .and_then(Node::parent)
+                .and_then(|parent| self.dom.node(parent))
+                .is_some_and(|parent| {
+                    matches!(parent.kind(), NodeKind::Element(element)
+                        if element.namespace == Namespace::Html)
+                })
+            && let (Some(width), Some(height)) = (
+                self.svg_integral_css_dimension(source, "width"),
+                self.svg_integral_css_dimension(source, "height"),
+            )
+        {
+            return Some(PhysicalSize { width, height });
+        }
         let ratio = intrinsic
             .filter(|(_, height)| *height > 0.0)
             .map(|(width, height)| width / height)
@@ -2412,6 +2446,20 @@ impl<'a> Solver<'a> {
             width: width.max(0.0),
             height: height.max(0.0),
         })
+    }
+
+    fn svg_integral_css_dimension(&self, source: NodeId, name: &str) -> Option<f32> {
+        let raw = self.dom.attribute(source, name).ok().flatten()?.trim();
+        // Unitless SVG absolute lengths and px are CSS user units. Other units,
+        // percentages and fractional attributes stay on their existing paths.
+        let number = raw
+            .strip_suffix("px")
+            .or_else(|| raw.strip_suffix("PX"))
+            .or_else(|| raw.strip_suffix("Px"))
+            .or_else(|| raw.strip_suffix("pX"))
+            .unwrap_or(raw);
+        let value = number.parse::<u32>().ok()?;
+        (value > 0).then(|| image_dimension_to_f32(value))
     }
 
     pub(super) fn html_image_dimension(&self, source: NodeId, name: &str) -> Option<f32> {
