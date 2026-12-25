@@ -41,6 +41,7 @@
 //!   backend. Metadata remains attached to pictures through AVC reorder.
 //!   [`PlaceholderDecoder`] is retained only as an explicit negative test backend.
 
+pub(crate) mod av1_ipc;
 pub mod avc;
 mod background;
 pub mod decoder;
@@ -49,6 +50,8 @@ pub mod fragmented;
 pub mod present;
 pub mod source_buffer;
 pub mod source_registry;
+pub mod stream;
+pub mod webm;
 
 #[cfg(test)]
 pub(crate) mod test_mp4;
@@ -62,6 +65,7 @@ pub use decoder::SoftwareDecoder;
 pub use decoder::VideoDecoder;
 pub use demuxer::DemuxedTrack;
 pub use demuxer::VideoCodec;
+pub use demuxer::VideoDecoderConfig;
 pub use demuxer::VideoSample;
 pub use demuxer::VideoTrackInfo;
 pub use demuxer::demux_h264_track;
@@ -71,6 +75,7 @@ pub use present::PlaybackSignal;
 use present::PresentationState;
 pub use present::PresentedFrame;
 pub use present::TIMEUPDATE_INTERVAL;
+use stream::FragmentedVideoParser;
 
 /// Default bound on frames retained by a [`FrameQueue`]. At typical frame
 /// rates this is several seconds of buffered video, and it keeps a decoder
@@ -242,7 +247,7 @@ pub struct VideoPipeline {
     container: Vec<u8>,
     /// A fragmented stream owns its retained bytes inside the incremental
     /// parser. Progressive MP4 retains the original container instead.
-    fragmented: Option<FragmentedAvcParser>,
+    fragmented: Option<FragmentedVideoParser>,
     next_sample: usize,
     flushed: bool,
     decoder: Box<dyn VideoDecoder>,
@@ -250,6 +255,7 @@ pub struct VideoPipeline {
     background_enabled: bool,
     background: Option<background::DecodeWorker>,
     background_samples_without_picture: usize,
+    background_wait_started: Option<std::time::Instant>,
     queue: FrameQueue,
     /// Exact container presentation permutation (including B-frame offsets).
     presentation_order: Vec<usize>,
@@ -278,7 +284,7 @@ impl VideoPipeline {
                 "invalid or excessive AVC sample count".to_owned(),
             ));
         }
-        pipeline.decoder.configure(&pipeline.track.avc_config)?;
+        pipeline.decoder.configure(pipeline.track.avc_config()?)?;
         pipeline.decoder_ready = true;
         // A real play/load is not successful solely because MP4 metadata
         // parsed: require at least one decoded picture first.
@@ -312,7 +318,12 @@ impl VideoPipeline {
                 .track()
                 .ok_or_else(|| VideoError::Container("missing fragmented AVC track".to_owned()))?
                 .clone();
-            Ok(Self::from_track(track, Vec::new(), Some(parser), decoder))
+            Ok(Self::from_track(
+                track,
+                Vec::new(),
+                Some(FragmentedVideoParser::Avc(parser)),
+                decoder,
+            ))
         } else {
             let track = demux_h264_track(container)?;
             Ok(Self::from_track(track, container.to_vec(), None, decoder))
@@ -322,7 +333,7 @@ impl VideoPipeline {
     fn from_track(
         track: DemuxedTrack,
         container: Vec<u8>,
-        fragmented: Option<FragmentedAvcParser>,
+        fragmented: Option<FragmentedVideoParser>,
         decoder: Box<dyn VideoDecoder>,
     ) -> Self {
         let duration = track.info.duration_seconds;
@@ -338,6 +349,7 @@ impl VideoPipeline {
             background_enabled: false,
             background: None,
             background_samples_without_picture: 0,
+            background_wait_started: None,
             queue: FrameQueue::new(DEFAULT_FRAME_QUEUE_CAPACITY),
             presentation_order,
             next_presentation: 0,
@@ -373,6 +385,13 @@ impl VideoPipeline {
         parser: FragmentedAvcParser,
         native_background: bool,
     ) -> Result<Self, VideoError> {
+        Self::from_stream_parser_mode(FragmentedVideoParser::Avc(parser), native_background)
+    }
+
+    pub(super) fn from_stream_parser_mode(
+        parser: FragmentedVideoParser,
+        native_background: bool,
+    ) -> Result<Self, VideoError> {
         if parser.is_failed() || parser.is_ended() {
             return Err(VideoError::Container(
                 "cannot create a decoder from failed or ended fragmented input".to_owned(),
@@ -396,7 +415,7 @@ impl VideoPipeline {
             // acquired by the background worker only when input is decoded.
             pipeline.enable_background_decode()?;
         } else {
-            pipeline.decoder.configure(&pipeline.track.avc_config)?;
+            pipeline.decoder.configure(pipeline.track.avc_config()?)?;
             pipeline.decoder_ready = true;
         }
         Ok(pipeline)
@@ -451,11 +470,18 @@ impl VideoPipeline {
             VideoError::Container("finish requires a fragmented video pipeline".to_owned())
         })?;
         parser.finish()?;
-        self.track.info.duration_seconds = parser
+        let ended_track = parser
             .track()
-            .ok_or_else(|| VideoError::Container("missing ended fragmented track".to_owned()))?
-            .info
-            .duration_seconds;
+            .ok_or_else(|| VideoError::Container("missing ended fragmented track".to_owned()))?;
+        let start = self.track.samples.len();
+        let newly_committed = ended_track.samples.get(start..).ok_or_else(|| {
+            VideoError::Container("fragmented sample table shrank at EOS".to_owned())
+        })?;
+        self.track.samples.extend_from_slice(newly_committed);
+        self.track.info.sample_count = self.track.samples.len();
+        self.presentation_order
+            .extend(Self::ordered_samples(&self.track.samples, start));
+        self.track.info.duration_seconds = ended_track.info.duration_seconds;
         self.presentation
             .set_duration(self.track.info.duration_seconds);
         Ok(())
@@ -500,6 +526,7 @@ impl VideoPipeline {
             worker.reset();
         }
         self.background_samples_without_picture = 0;
+        self.background_wait_started = None;
         self.next_sample = index;
         self.flushed = false;
         self.decoder_ready = false;
@@ -585,7 +612,7 @@ impl VideoPipeline {
         if self
             .fragmented
             .as_ref()
-            .is_some_and(FragmentedAvcParser::is_failed)
+            .is_some_and(FragmentedVideoParser::is_failed)
         {
             return Err(VideoError::Container(
                 "fragmented media parser is failed".to_owned(),
@@ -636,7 +663,7 @@ impl VideoPipeline {
             let container = self
                 .fragmented
                 .as_ref()
-                .map_or(self.container.as_slice(), FragmentedAvcParser::bytes);
+                .map_or(self.container.as_slice(), FragmentedVideoParser::bytes);
             let end = start
                 .checked_add(usize::try_from(sample.size).unwrap_or(usize::MAX))
                 .filter(|end| *end <= container.len())
@@ -648,22 +675,18 @@ impl VideoPipeline {
                 })?;
             let payload = container[start..end].to_vec();
             if !self.decoder_ready {
-                self.decoder.configure(&self.track.avc_config)?;
+                self.decoder.configure(self.track.avc_config()?)?;
                 self.decoder_ready = true;
             }
-            let parameter_sets: Vec<&[u8]> = self
-                .track
-                .avc_config
+            let config = self.track.avc_config()?;
+            let parameter_sets: Vec<&[u8]> = config
                 .sequence_parameters
                 .iter()
-                .chain(self.track.avc_config.picture_parameters.iter())
+                .chain(config.picture_parameters.iter())
                 .map(Vec::as_slice)
                 .collect();
-            let access_unit = avc::avcc_sample_to_annex_b(
-                &payload,
-                self.track.avc_config.nal_length_size,
-                &parameter_sets,
-            )?;
+            let access_unit =
+                avc::avcc_sample_to_annex_b(&payload, config.nal_length_size, &parameter_sets)?;
             let pictures = self.decoder.decode(&access_unit, sample)?;
             self.store_pictures(pictures)?;
             self.next_sample += 1;
@@ -883,7 +906,8 @@ mod tests {
         let fixture = TestMp4Builder::new().build();
         let track = crate::video::demux_h264_track(&fixture).expect("fixture demuxes");
         let sps = track
-            .avc_config
+            .avc_config()
+            .unwrap()
             .sequence_parameters
             .first()
             .expect("fixture carries an SPS");

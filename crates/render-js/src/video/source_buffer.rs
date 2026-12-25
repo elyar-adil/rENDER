@@ -5,7 +5,9 @@
 //! The initialization parser transfers ownership to the decoder exactly once.
 //! This typed engine contract does not by itself expose a DOM MSE interface.
 
-use super::{FragmentedAvcParser, VideoError, VideoPipeline, fragmented::MAX_MEDIA_BYTES};
+use super::{
+    VideoError, VideoPipeline, fragmented::MAX_MEDIA_BYTES, stream::FragmentedVideoParser,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -28,7 +30,7 @@ pub struct AppendOutcome {
 /// One bounded, contiguous, single-video-track AVC stream.
 /// The owning media element and the append controller share the decoder.
 pub struct AvcSourceBuffer {
-    parser: Option<FragmentedAvcParser>,
+    parser: Option<FragmentedVideoParser>,
     pipeline: Option<Rc<RefCell<VideoPipeline>>>,
     pending: Option<Vec<u8>>,
     retained_bytes: usize,
@@ -40,7 +42,7 @@ pub struct AvcSourceBuffer {
 impl Default for AvcSourceBuffer {
     fn default() -> Self {
         Self {
-            parser: Some(FragmentedAvcParser::new()),
+            parser: Some(FragmentedVideoParser::avc()),
             pipeline: None,
             pending: None,
             retained_bytes: 0,
@@ -60,6 +62,15 @@ impl AvcSourceBuffer {
     pub(super) fn with_native_background(native_background: bool) -> Self {
         Self {
             native_background,
+            ..Self::default()
+        }
+    }
+
+    // Experimental native AV1 only; default MSE source remains AVC MP4.
+    pub(super) fn with_native_av1() -> Self {
+        Self {
+            parser: Some(FragmentedVideoParser::webm()),
+            native_background: true,
             ..Self::default()
         }
     }
@@ -146,7 +157,7 @@ impl AvcSourceBuffer {
                 VideoError::Container("missing initialized AVC stream".to_owned())
             })?;
             self.pipeline = Some(Rc::new(RefCell::new(
-                VideoPipeline::from_fragmented_parser_mode(parser, self.native_background)?,
+                VideoPipeline::from_stream_parser_mode(parser, self.native_background)?,
             )));
         }
         Ok(AppendOutcome {

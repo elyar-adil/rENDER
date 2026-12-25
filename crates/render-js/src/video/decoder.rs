@@ -324,6 +324,11 @@ impl PlanarVideoFrame {
         (self.frame.width, self.frame.height)
     }
 
+    #[cfg(test)]
+    pub(crate) fn plane_bytes(&self) -> [&[u8]; 3] {
+        [&self.frame.y, &self.frame.u, &self.frame.v]
+    }
+
     /// Charge the actual allocated plane capacities, not just the visible crop.
     #[must_use]
     pub fn decoded_bytes(&self) -> usize {
@@ -368,6 +373,40 @@ impl PlanarVideoFrame {
             byte(luma + chroma[2]),
             255,
         ]
+    }
+
+    /// Sample the exact midpoint of an even-aligned 2×2 YUV420 cell.
+    /// Each RGB neighbor must be rounded and clipped before averaging; the
+    /// midpoint of four already-opaque neighbors is exactly `(sum + 2) / 4`.
+    /// Returns `None` for any other cell, so fractional/edge sampling keeps
+    /// using the general reference path.
+    #[must_use]
+    #[inline]
+    pub fn rgba_cell_midpoint(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        let (width, height) = self.dimensions();
+        if x >= width || y >= height || !x.is_multiple_of(2) || !y.is_multiple_of(2) {
+            return None;
+        }
+        // PlanarVideoFrame::validate guarantees even, nonzero dimensions.
+        let (x, y, width) = (x as usize, y as usize, width as usize);
+        let start = y * width + x;
+        let chroma = self.chroma_add((y / 2) * (width / 2) + x / 2);
+        let (offset, scale, ..) = self.coefficients;
+        let luma = [start, start + 1, start + width, start + width + 1]
+            .map(|index| (i32::from(self.frame.y[index]) - offset) * scale);
+        let channel = |add: i32| {
+            let sum: i32 = luma
+                .iter()
+                .map(|value| ((value + add + 128) >> 8).clamp(0, 255))
+                .sum();
+            ((sum + 2) / 4) as u8
+        };
+        Some([
+            channel(chroma[0]),
+            channel(chroma[1]),
+            channel(chroma[2]),
+            255,
+        ])
     }
 
     /// Sample four integer neighbors in row-major order. Chroma contributions

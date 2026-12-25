@@ -3,8 +3,11 @@
 //! immutable decoded pictures cross this boundary. Never wait on the UI
 //! thread for a result, queue slot, cancellation, or thread join.
 
+use super::VideoDecoderConfig;
+use super::av1_ipc::{AV1_PROCESS_BYTES, AV1_REPLY_PICTURES, Av1Client};
 use super::avc::{AvcDecoderConfig, MAX_ACCESS_UNIT_BYTES, avcc_sample_to_annex_b};
 use super::decoder::NativeDecodeBudget;
+use super::webm::{WebmSample, WebmTrack};
 use super::{DecodedPicture, SoftwareDecoder, VideoDecoder, VideoError, VideoSample};
 use std::sync::{
     Arc,
@@ -44,12 +47,14 @@ impl WorkerPool {
     }
     fn acquire(&self, bytes: usize) -> Result<WorkerPermit<'_>, VideoError> {
         if !reserve_atomic(&self.slots, 1, self.max_slots) {
-            return Err(VideoError::Decode("native AVC worker limit reached".into()));
+            return Err(VideoError::Decode(
+                "native video worker limit reached".into(),
+            ));
         }
         if !reserve_atomic(&self.bytes, bytes, self.max_bytes) {
             self.slots.fetch_sub(1, Ordering::AcqRel);
             return Err(VideoError::Decode(
-                "native AVC worker memory budget reached".into(),
+                "native video worker memory budget reached".into(),
             ));
         }
         Ok(WorkerPermit { pool: self, bytes })
@@ -80,6 +85,39 @@ impl Drop for WorkerPermit<'_> {
     }
 }
 
+// AV1 owns a hard-capped separate decoder process; charge its full virtual
+// cap plus every potentially outstanding result picture and retained input.
+fn av1_result_bytes(track: &WebmTrack) -> Result<usize, VideoError> {
+    let count = track
+        .width
+        .checked_mul(track.height)
+        .filter(|n| *n <= 4096 * 2160)
+        .ok_or_else(|| VideoError::Decode("AV1 pixel budget exceeded".into()))?;
+    if track.width == 0
+        || track.height == 0
+        || track.width > 4096
+        || track.height > 4096
+        || track.width % 2 != 0
+        || track.height % 2 != 0
+    {
+        return Err(VideoError::Decode("AV1 invalid frame shape".into()));
+    }
+    let count =
+        usize::try_from(count).map_err(|_| VideoError::Decode("AV1 frame size overflow".into()))?;
+    count
+        .checked_add(count / 2)
+        .ok_or_else(|| VideoError::Decode("AV1 result size overflow".into()))
+}
+fn av1_reservation(result_bytes: usize) -> Result<usize, VideoError> {
+    result_bytes
+        .checked_mul(MAX_JOBS)
+        .and_then(|n| n.checked_mul(AV1_REPLY_PICTURES))
+        .and_then(|n| n.checked_add(AV1_PROCESS_BYTES))
+        .and_then(|n| n.checked_add(MAX_INFLIGHT_BYTES))
+        .and_then(|n| n.checked_add(MAX_WORKER_SCRATCH_BYTES))
+        .ok_or_else(|| VideoError::Decode("AV1 worker reservation overflow".into()))
+}
+
 fn reservation(budget: NativeDecodeBudget) -> Result<usize, VideoError> {
     budget
         .result_bytes
@@ -91,7 +129,11 @@ fn reservation(budget: NativeDecodeBudget) -> Result<usize, VideoError> {
 }
 
 enum JobKind {
-    Sample { sample: VideoSample, bytes: Vec<u8> },
+    Sample {
+        sample: VideoSample,
+        bytes: Vec<u8>,
+        webm_timing: Option<WebmSample>,
+    },
     Flush,
 }
 struct Job {
@@ -113,8 +155,8 @@ struct Reply {
 }
 #[derive(Default)]
 struct Control {
-    generation: AtomicU64,
-    cancelled: AtomicBool,
+    generation: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
 }
 
 pub(super) struct DecodeWorker {
@@ -151,6 +193,41 @@ impl DecodeWorker {
         })
     }
 
+    pub(super) fn try_spawn_av1(config: WebmTrack) -> Result<Option<Self>, VideoError> {
+        let result_bytes = av1_result_bytes(&config)?;
+        let needed = av1_reservation(result_bytes)?;
+        if needed > MAX_WORKER_BYTES {
+            return Err(VideoError::Decode(
+                "AV1 worker exceeds process-wide budget".into(),
+            ));
+        }
+        // An EOS/seek can start a new pipeline while the previous process is
+        // reaping. Preserve actual lifetime credit and report transient busy
+        // distinctly instead of releasing early or failing the seek.
+        let Ok(permit) = WORKERS.acquire(needed) else {
+            return Ok(None);
+        };
+        let (tx, commands) = sync_channel::<Job>(MAX_JOBS);
+        let (results, rx) = sync_channel::<Reply>(MAX_JOBS);
+        let control = Arc::new(Control::default());
+        let worker_control = Arc::clone(&control);
+        thread::Builder::new()
+            .name("render-av1-decode".into())
+            .spawn(move || {
+                let _permit = permit;
+                work_av1(&config, result_bytes, &commands, &results, &worker_control);
+            })
+            .map_err(|error| VideoError::Decode(format!("start AV1 worker: {error}")))?;
+        Ok(Some(Self {
+            tx,
+            rx,
+            control,
+            generation: 0,
+            inflight: 0,
+            inflight_bytes: 0,
+        }))
+    }
+
     pub(super) fn has_inflight(&self) -> bool {
         self.inflight != 0
     }
@@ -168,6 +245,7 @@ impl DecodeWorker {
         &mut self,
         sample: VideoSample,
         bytes: &[u8],
+        webm_timing: Option<WebmSample>,
     ) -> Result<bool, VideoError> {
         if bytes.len() > MAX_JOB_BYTES {
             return Err(VideoError::Decode(
@@ -180,6 +258,7 @@ impl DecodeWorker {
         self.enqueue(JobKind::Sample {
             sample,
             bytes: bytes.to_vec(),
+            webm_timing,
         })
     }
 
@@ -285,7 +364,7 @@ fn work(
                 Err(previous.clone())
             } else {
                 let pictures = match job.kind {
-                    JobKind::Sample { sample, bytes } => {
+                    JobKind::Sample { sample, bytes, .. } => {
                         avcc_sample_to_annex_b(&bytes, config.nal_length_size, &parameter_sets)
                             .and_then(|access_unit| decoder.decode(&access_unit, sample))
                     }
@@ -313,6 +392,96 @@ fn work(
             break;
         }
     }
+}
+
+fn work_av1(
+    config: &WebmTrack,
+    result_bytes: usize,
+    commands: &Receiver<Job>,
+    results: &SyncSender<Reply>,
+    control: &Control,
+) {
+    let mut decoder: Option<Av1Client> = None;
+    let mut generation = None;
+    let mut error: Option<VideoError> = None;
+    while let Ok(job) = commands.recv() {
+        if control.cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        let input_bytes = job.bytes();
+        let picture = if job.generation != control.generation.load(Ordering::Acquire) {
+            Ok(Vec::new())
+        } else {
+            if generation != Some(job.generation) {
+                // A generation change kills/reaps the previous bounded process
+                // before opening another. Watchdog also kills stale IPC.
+                decoder = None;
+                generation = Some(job.generation);
+                match Av1Client::spawn(
+                    config,
+                    job.generation,
+                    Arc::clone(&control.cancelled),
+                    Arc::clone(&control.generation),
+                ) {
+                    Ok(client) => {
+                        decoder = Some(client);
+                        error = None;
+                    }
+                    Err(failure) => error = Some(failure),
+                }
+            }
+            if let Some(previous) = &error {
+                Err(previous.clone())
+            } else if let Some(client) = &mut decoder {
+                let pictures = match job.kind {
+                    JobKind::Sample {
+                        sample,
+                        bytes,
+                        webm_timing: Some(timing),
+                    } => client.decode(sample, timing, &bytes),
+                    JobKind::Sample { .. } => Err(VideoError::Decode(
+                        "AV1 packet lacks exact WebM timing".into(),
+                    )),
+                    JobKind::Flush => client.flush(),
+                };
+                let pictures =
+                    pictures.and_then(|pictures| check_av1_result_bound(pictures, result_bytes));
+                if let Err(failure) = &pictures {
+                    error = Some(failure.clone());
+                }
+                pictures
+            } else {
+                Err(VideoError::DecoderUnavailable)
+            }
+        };
+        if control.cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        if results
+            .send(Reply {
+                generation: job.generation,
+                input_bytes,
+                picture,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+fn check_av1_result_bound(
+    pictures: Vec<DecodedPicture>,
+    limit: usize,
+) -> Result<Vec<DecodedPicture>, VideoError> {
+    if pictures.len() > AV1_REPLY_PICTURES
+        || pictures.iter().any(|p| p.data.decoded_bytes() > limit)
+    {
+        return Err(VideoError::Decode(
+            "AV1 reply exceeds picture/byte budget".into(),
+        ));
+    }
+    Ok(pictures)
 }
 
 fn check_result_bound(
@@ -354,7 +523,26 @@ impl super::VideoPipeline {
                 "background AVC must start before first sample".into(),
             ));
         }
-        NativeDecodeBudget::from_config(&self.track.avc_config)?;
+        match &self.track.config {
+            VideoDecoderConfig::Avc(config) => {
+                NativeDecodeBudget::from_config(config)?;
+            }
+            VideoDecoderConfig::Av1(config) => {
+                if !super::av1_ipc::enabled()
+                    || std::env::var_os("RENDER_VIDEO_PACKED_SOURCE").is_some()
+                {
+                    return Err(VideoError::UnsupportedCodec(
+                        "bounded native AV1 worker unavailable".into(),
+                    ));
+                }
+                let bytes = av1_reservation(av1_result_bytes(config)?)?;
+                if bytes > MAX_WORKER_BYTES {
+                    return Err(VideoError::Decode(
+                        "AV1 worker exceeds process-wide budget".into(),
+                    ));
+                }
+            }
+        }
         self.background_enabled = true;
         Ok(())
     }
@@ -377,7 +565,7 @@ impl super::VideoPipeline {
         if self
             .fragmented
             .as_ref()
-            .is_some_and(super::FragmentedAvcParser::is_failed)
+            .is_some_and(super::FragmentedVideoParser::is_failed)
         {
             return Err(VideoError::Container(
                 "fragmented media parser is failed".into(),
@@ -395,7 +583,22 @@ impl super::VideoPipeline {
                     Ok(FramePoll::Exhausted)
                 };
             }
-            self.background = Some(DecodeWorker::spawn(self.track.avc_config.clone())?);
+            self.background = match &self.track.config {
+                VideoDecoderConfig::Avc(config) => Some(DecodeWorker::spawn(config.clone())?),
+                VideoDecoderConfig::Av1(config) => DecodeWorker::try_spawn_av1(config.clone())?,
+            };
+            if self.background.is_none() {
+                let started = self
+                    .background_wait_started
+                    .get_or_insert_with(std::time::Instant::now);
+                if started.elapsed() >= std::time::Duration::from_secs(2) {
+                    return Err(VideoError::Decode(
+                        "native AV1 worker capacity unavailable".into(),
+                    ));
+                }
+                return Ok(FramePoll::Pending);
+            }
+            self.background_wait_started = None;
         }
         // Take only as many replies as needed to get the next PTS. A worker can
         // run ahead by at most MAX_JOBS, then naturally waits for queue credit.
@@ -442,6 +645,17 @@ impl super::VideoPipeline {
             {
                 return Ok(FramePoll::Pending);
             }
+            if !self.is_fragmented_open()
+                && !self.flushed
+                && matches!(self.track.config, VideoDecoderConfig::Av1(_))
+            {
+                // AV1 requires the explicit decoder drain acknowledgement,
+                // even when every expected sample has already presented
+                // before endOfStream. Keep its process reservation until
+                // that reply reaches this generation and is validated.
+                self.fill_background_queue()?;
+                return Ok(FramePoll::Pending);
+            }
             return if self.is_fragmented_open() {
                 Ok(FramePoll::Starved)
             } else {
@@ -478,7 +692,8 @@ impl super::VideoPipeline {
             if self.next_sample >= self.track.samples.len() {
                 if !self.is_fragmented_open()
                     && !self.flushed
-                    && self.next_presentation < self.presentation_order.len()
+                    && (self.next_presentation < self.presentation_order.len()
+                        || matches!(self.track.config, VideoDecoderConfig::Av1(_)))
                     && self
                         .background
                         .as_mut()
@@ -493,21 +708,25 @@ impl super::VideoPipeline {
             let start = usize::try_from(sample.offset).map_err(|_| {
                 VideoError::Container("sample offset exceeds addressable bytes".into())
             })?;
-            let container = self
-                .fragmented
-                .as_ref()
-                .map_or(self.container.as_slice(), super::FragmentedAvcParser::bytes);
+            let container = self.fragmented.as_ref().map_or(
+                self.container.as_slice(),
+                super::FragmentedVideoParser::bytes,
+            );
             let end = start
                 .checked_add(usize::try_from(sample.size).unwrap_or(usize::MAX))
                 .filter(|end| *end <= container.len())
                 .ok_or_else(|| {
                     VideoError::Container("sample range overruns native AVC container".into())
                 })?;
+            let timing = self
+                .fragmented
+                .as_ref()
+                .and_then(|parser| parser.exact_webm_sample(sample.index));
             if !self
                 .background
                 .as_mut()
                 .expect("background mode")
-                .enqueue_sample(sample, &container[start..end])?
+                .enqueue_sample(sample, &container[start..end], timing)?
             {
                 break;
             }
@@ -599,15 +818,96 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires explicitly built sibling AV1 worker and native experimental opt-in"]
+    fn actual_native_av1_worker_pipeline_exact_pixels_eos_and_seek_generation() {
+        use sha2::{Digest, Sha256};
+        const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/webm-av1-silent.webm");
+        const HASHES: [&str; 4] = [
+            "44f958d2effd4d7e16647a83848b3bc8d9f55ca47f6b1a1bbb662f62f0b5b729",
+            "c73608f448e6c9d17721dc2952583798089e72102a73817e7e56c814567a7c12",
+            "09fc1ed1c6565056fa8968efc5560d20f4ef903aaa9aaac0f6dbe167ad3677ea",
+            "1584ebfb447b7b2e8fe80a33c793f69ca1638321088c7a68b926ebe52bcb39dc",
+        ];
+        assert!(super::super::av1_ipc::enabled());
+        let mut parser = super::super::FragmentedVideoParser::webm();
+        parser.append(FIXTURE).unwrap();
+        let mut pipeline = VideoPipeline::from_stream_parser_mode(parser, true).unwrap();
+        pipeline.finish_fragmented().unwrap();
+        let collect = |pipeline: &mut VideoPipeline, start: usize| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut index = start;
+            loop {
+                assert!(Instant::now() < deadline, "actual AV1 worker timed out");
+                match pipeline.poll_presentation_frame().unwrap() {
+                    FramePoll::Frame(frame) => {
+                        assert_eq!(frame.timestamp, index as f64 * 0.25);
+                        let super::super::FrameData::Planar420(planes) = frame.data else {
+                            panic!("AV1 worker did not return planar data")
+                        };
+                        assert_eq!(planes.dimensions(), (64, 48));
+                        let mut h = Sha256::new();
+                        for plane in planes.plane_bytes() {
+                            h.update(plane);
+                        }
+                        assert_eq!(format!("{:x}", h.finalize()), HASHES[index]);
+                        index += 1;
+                    }
+                    FramePoll::Pending => std::thread::sleep(Duration::from_millis(1)),
+                    FramePoll::Starved => panic!("ended AV1 stream starved"),
+                    FramePoll::Exhausted => break,
+                }
+            }
+            assert_eq!(index, HASHES.len());
+            assert!(
+                pipeline.flushed,
+                "AV1 EOS requires actual worker drain acknowledgement"
+            );
+            assert!(
+                pipeline.background.is_none(),
+                "drained codec worker is released"
+            );
+        };
+        collect(&mut pipeline, 0);
+        println!("AV1 actual typed 4-picture EOS verified");
+        pipeline.reset_decoder_to_sample(2);
+        collect(&mut pipeline, 2);
+        println!("AV1 actual typed 2-picture seek generation verified");
+    }
+
+    #[test]
+    fn native_av1_process_and_two_picture_replies_fit_shared_worker_budget() {
+        let track = WebmTrack {
+            codec: super::super::webm::WebmCodec::Av1,
+            number: 1,
+            width: 4096,
+            height: 2160,
+            timecode_scale_ns: 1_000_000,
+            default_duration_ns: Some(16_666_666),
+            codec_private: Vec::new(),
+        };
+        let bytes = av1_result_bytes(&track).unwrap();
+        assert_eq!(bytes, 4096 * 2160 * 3 / 2);
+        let reservation = av1_reservation(bytes).unwrap();
+        assert!(reservation <= MAX_WORKER_BYTES);
+        let pool = WorkerPool::new(MAX_WORKERS, MAX_WORKER_BYTES);
+        let first = pool.acquire(reservation).unwrap();
+        assert!(pool.acquire(reservation).is_err());
+        assert_eq!(pool.bytes.load(Ordering::Acquire), reservation);
+        drop(first);
+        assert_eq!(pool.bytes.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn low_planar_and_uhd_tiers_fit_the_global_budget_without_overcommit() {
         let init = include_bytes!("../../tests/fixtures/fragmented-avc-uhd-init.mp4");
         let mut parser = super::super::fragmented::FragmentedAvcParser::new();
         parser.append(init).unwrap();
-        let high = NativeDecodeBudget::from_config(&parser.track().unwrap().avc_config).unwrap();
+        let high =
+            NativeDecodeBudget::from_config(parser.track().unwrap().avc_config().unwrap()).unwrap();
         let empty = AvcDecoderConfig {
             sequence_parameters: Vec::new(),
             picture_parameters: Vec::new(),
-            ..parser.track().unwrap().avc_config.clone()
+            ..parser.track().unwrap().avc_config().unwrap().clone()
         };
         let low = NativeDecodeBudget::from_config(&empty).unwrap();
         let pool = WorkerPool::new(MAX_WORKERS, MAX_WORKER_BYTES);

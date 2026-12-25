@@ -11,7 +11,7 @@
 //! independent sync-started fragments with contiguous decode/presentation times.
 
 use super::demuxer::avc_track_metadata;
-use super::{DemuxedTrack, VideoError, VideoSample};
+use super::{DemuxedTrack, VideoDecoderConfig, VideoError, VideoSample};
 use std::io::Cursor;
 
 pub(super) const MAX_MEDIA_BYTES: usize = 16 * 1024 * 1024;
@@ -398,7 +398,7 @@ fn parse_initialization(bytes: &[u8], moov: BoxRange) -> Result<Initialization, 
     Ok(Initialization {
         track: DemuxedTrack {
             info,
-            avc_config,
+            config: VideoDecoderConfig::Avc(avc_config),
             samples: Vec::new(),
         },
         track_id,

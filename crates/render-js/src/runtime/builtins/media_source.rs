@@ -1,4 +1,4 @@
-//! Narrow real MSE binding for one contiguous fragmented AVC video track.
+//! Narrow real MSE binding for one contiguous AVC or experimental native AV1 video track.
 use crate::runtime::JsRuntime;
 use crate::runtime::builtins::dom_exception::DomExceptionName;
 use crate::runtime::types::JsMicrotask;
@@ -25,7 +25,61 @@ pub(crate) enum MseOp {
     VideoBuffered,
 }
 
+// Explicit experimental native-only AV1 admission. Verify a bounded
+// worker exists and accept the actual narrow Main 8-bit 4:2:0, level<=5.1
+// codec string. No broad/default VP9/AV1 compatibility claim.
+fn native_av1_type(mime: &str, native_background: bool) -> bool {
+    if !native_background || !crate::video::av1_ipc::enabled() {
+        return false;
+    }
+    let mut parts = mime.split(';');
+    if !parts
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("video/webm")
+    {
+        return false;
+    }
+    let Some(parameter) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let Some((name, value)) = parameter.split_once('=') else {
+        return false;
+    };
+    if !name.trim().eq_ignore_ascii_case("codecs") {
+        return false;
+    }
+    let value = value.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(value);
+    let code = value.to_ascii_lowercase();
+    let mut fields = code.split('.');
+    if fields.next() != Some("av01") || fields.next() != Some("0") {
+        return false;
+    }
+    let Some(level_tier) = fields.next() else {
+        return false;
+    };
+    let Some(level) = level_tier.strip_suffix('m') else {
+        return false;
+    };
+    level.len() == 2
+        && level.bytes().all(|b| b.is_ascii_digit())
+        && level.parse::<u8>().is_ok_and(|level| level <= 13)
+        && fields.next() == Some("08")
+        && fields.next().is_none()
+}
+
 fn supported_type(mime: &str, native_background: bool) -> bool {
+    if native_av1_type(mime, native_background) {
+        return true;
+    }
     let mut parts = mime.split(';');
     if !parts
         .next()
@@ -283,10 +337,11 @@ impl JsRuntime {
         if mime.trim().is_empty() {
             return Err(JsError::type_error("empty SourceBuffer type"));
         }
-        if !supported_type(&mime, self.native_background_mse) {
+        let av1 = native_av1_type(&mime, self.native_background_mse);
+        if !av1 && !supported_type(&mime, self.native_background_mse) {
             return Err(self.dom_exception(
                 DomExceptionName::NotSupported,
-                "only a single AVC MP4 video track is supported",
+                "only an available bounded single video codec is supported",
             ));
         }
         self.ensure_heap_capacity(1)?;
@@ -299,7 +354,7 @@ impl JsRuntime {
             .ok_or_else(|| JsError::resource("missing source buffer identity"))? =
             ObjectHost::SourceBuffer;
         self.media_source_registry
-            .add_buffer_with_native(receiver, buffer, self.native_background_mse)
+            .add_buffer_with_native(receiver, buffer, self.native_background_mse, av1)
             .map_err(|e| self.mse_registry_error(e))?;
         self.sync_mse_lists(receiver);
         Ok(JsValue::Object(buffer))

@@ -314,14 +314,19 @@ does not change the progressive 33 ms timer.
 
 ## 4K video acceptance target
 
-The current portable AVC implementation intentionally rejects 3840×2160:
-the checked SPS dimensions/pixels, decoder picture memory and worker
-per-picture bounds are still 1920×1088. A 4K 8-bit YUV420 frame is about
-11.9 MiB; its packed RGBA equivalent is about 31.6 MiB. Merely raising
-the four-result queue's RGBA cap would retain over 126 MiB of pictures
-before decoder references, history, compressed input, raster surfaces or
-other tabs. Do not advertise 4K based on a MIME flag, upscaled image,
-reduced source resolution or a decoded single frame.
+The portable synchronous AVC decoder remains intentionally bounded to
+1920×1088. The native asynchronous MSE path has a checked dynamic UHD tier
+(up to 4096×2160 and supported AVC level 5.2 SPS, bounded reference/picture
+bytes), with immutable YUV420 planes rather than full RGBA frame copies.
+A 3840×2160 8-bit YUV420 frame is about 11.9 MiB; packed RGBA is about
+31.6 MiB. A real Linux X11 software-path validation of the native AVC tier
+at public commit `22631a6d905771403ed8f03812d8e45dd65ee0ec` decoded actual 4K
+30fps and 60fps sources, and verified 1:1 distant one-pixel source detail
+without scaling. Observed cadence was only about 11.2 and 11.4 fps,
+respectively, so this is a functional source-resolution milestone, not
+real-time 4K30/60 or hardware acceleration. Do not advertise 4K based on a
+MIME flag, upscaled image, reduced source resolution or a decoded single
+frame.
 
 The next milestones are:
 
@@ -357,9 +362,52 @@ The next milestones are:
    distinguish sampled/published/decoded frames, and report any platform
    where hardware or real-time throughput is unverified.
 
-Only actual successful full-resolution native evidence may promote 4K
-support. No silent downgrade, public-site compatibility claim or hardware
-claim follows from the present 1080p worker milestone.
+Only actual continuous full-resolution native evidence may promote real-time
+4K support. No silent downgrade, public-site compatibility claim or hardware
+claim follows from the functional native AVC source-resolution milestone.
+
+### Experimental native AV1 WebM, Linux only, disabled by default
+
+A separate optional AV1 worker tests a single-video WebM MSE path without
+adding an AV1 decoder to the default workspace or installation. Build it only
+on a Linux system with the development files for the existing dav1d dependency
+available through pkg-config:
+
+```sh
+cargo build --release --locked -p render-browser --bin render-browser
+cargo build --release --locked --manifest-path tools/av1-worker/Cargo.toml
+cp tools/av1-worker/target/release/render-av1-worker target/release/
+RENDER_EXPERIMENTAL_AV1_MSE=1 target/release/render-browser
+```
+
+The worker must be the regular sibling `render-av1-worker`; the browser starts
+it through the fixed `/usr/bin/prlimit` path, with a verified 320 MiB hard Linux
+address-space limit, sanitized environment, bounded generation-tagged binary
+IPC and a watchdog. No default build, package or `headless` mode advertises AV1.
+The experimental native MSE type accepts only `video/webm` with one explicit
+short `av01.0.<level>M.08` Main-tier 8-bit codec string at level index ≤13.
+Actual stream configuration, dimensions and decoded picture layout are
+checked again. The supported decoder subset is planar 8-bit 4:2:0.
+
+The scope is contiguous, constant-frame-duration, one-visible-video-track
+WebM with no lacing, encryption, track changes or invisible packet support.
+No silent resolution downgrade is allowed. The global worker pool reserves
+its process cap, bounded input and result planes until actual worker exit
+(≤512 MiB reserved worker memory). Browser presentation history, reorder,
+retained compressed input and raster caches have separate limits; this is
+**not** a 512 MiB entire-browser RSS guarantee. The retained WebM input is
+currently capped at 16 MiB, so sustained video without removal/eviction is
+not supported. Audio, A/V sync, VP9, high-bit-depth and adaptive switching,
+progressive WebM playback and other platforms remain open.
+
+Actual locally generated silent 3840×2160 clips are required for every speed
+claim. The software-only Linux X11 test checks actual decoded identities,
+true 1:1 distant single-pixel detail through a clipped full-size element,
+ordinary viewport scaling, EOS, starvation and seek generation. It does not
+certify real-time 4K60, a full 4K native display/surface, hardware acceleration,
+or any live YouTube/Bilibili site workflow. The X11 CPU-presenter request-size
+limit was observed at a full 3900×2316 window; no downscaled stand-in is treated
+as full-size display validation.
 
 ## Next gates
 

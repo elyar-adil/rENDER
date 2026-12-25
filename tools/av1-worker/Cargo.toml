@@ -1,0 +1,12 @@
+[package]
+name = "render-av1-worker"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "LicenseRef-rENDER-Non-Commercial-1.0"
+
+# Deliberately separate optional worker, not a default workspace dependency.
+[workspace]
+[dependencies]
+dav1d = "=0.10.4"

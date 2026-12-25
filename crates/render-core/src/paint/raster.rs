@@ -144,6 +144,19 @@ fn sample_planar_axes(
     if x.fraction == 0.0 && y.fraction == 0.0 {
         return frame.rgba_at(x.low, y.low).map(rgba_color);
     }
+    // Integer-factor video downscaling often lands at the exact center of
+    // an even-aligned chroma cell. The four source RGB channels are opaque;
+    // equal quarter weights and alpha 255 are exactly representable in f32,
+    // so half-up integer averaging produces the reference pixel. Do not
+    // approximate fractions, crop-clamped neighbors or other chroma cells.
+    if x.fraction == 0.5
+        && y.fraction == 0.5
+        && x.high == x.low.saturating_add(1)
+        && y.high == y.low.saturating_add(1)
+        && let Some(pixel) = frame.rgba_cell_midpoint(x.low, y.low)
+    {
+        return Some(rgba_color(pixel));
+    }
     let [top_left, top_right, bottom_left, bottom_right] = frame
         .rgba_quad(x.low, x.high, y.low, y.high)?
         .map(|p| premultiplied(rgba_color(p)));
@@ -7645,6 +7658,10 @@ mod tests {
                 for (source, dw, dh) in [
                     (PhysicalRect::new(0.0, 0.0, 128.0, 72.0), 128u32, 72u32),
                     (PhysicalRect::new(0.0, 0.0, 128.0, 72.0), 43, 24),
+                    (PhysicalRect::new(0.0, 0.0, 128.0, 72.0), 64, 36),
+                    (PhysicalRect::new(0.0, 0.0, 128.0, 72.0), 32, 18),
+                    (PhysicalRect::new(0.0, 0.0, 120.0, 72.0), 20, 12),
+                    (PhysicalRect::new(1.0, 1.0, 120.0, 66.0), 20, 11),
                     (PhysicalRect::new(2.25, 3.5, 89.75, 58.25), 57, 31),
                     (PhysicalRect::new(10.125, 15.75, 17.25, 12.5), 65, 48),
                     (PhysicalRect::new(1.25, 2.5, 0.5, 0.75), 7, 9),
@@ -7686,6 +7703,70 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(cache.entries.len() <= super::MAX_PLANAR_SCALE_ENTRIES);
         assert!(cache.pixels <= super::MAX_PLANAR_SCALE_PIXELS);
+    }
+
+    #[test]
+    fn planar_uhd_to_640x360_matches_previous_opaque_sampler_at_every_pixel() {
+        let (width, height) = (3840u32, 2160u32);
+        let count = (width * height) as usize;
+        // Independent deterministic varied YUV samples, including saturation
+        // and clipping extremes. Compare against the original four-neighbor
+        // premultiplied float expression, not against the new integer kernel.
+        let bytes = |len, mut state: u32| {
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    state as u8
+                })
+                .collect()
+        };
+        let frame = Arc::new(
+            render_js::video::decoder::PlanarVideoFrame::from_planes(
+                width,
+                height,
+                bytes(count, 12345),
+                bytes(count / 4, 67890),
+                bytes(count / 4, 24680),
+                false,
+                1,
+            )
+            .unwrap(),
+        );
+        assert!(frame.rgba_cell_midpoint(1, 0).is_none());
+        assert!(frame.rgba_cell_midpoint(width, 0).is_none());
+        assert!(frame.rgba_cell_midpoint(0, height).is_none());
+        let image = Arc::new(crate::image::DecodedImage::from_planar_video(Arc::clone(
+            &frame,
+        )));
+        let source = PhysicalRect::new(0.0, 0.0, 3840.0, 2160.0);
+        let out = super::scaled_planar_surface(&image, source, 640, 360).unwrap();
+        let xs = super::planar_axis(0.0, 3840.0, 640).unwrap();
+        let ys = super::planar_axis(0.0, 2160.0, 360).unwrap();
+        let mut exact_cells = 0;
+        let (rows, remainder) = out.pixels().as_chunks::<640>();
+        assert_eq!(remainder, []);
+        for (row, y) in rows.iter().zip(ys) {
+            for (&actual, &x) in row.iter().zip(&xs) {
+                let [a, b, c, d] = frame
+                    .rgba_quad(x.low, x.high, y.low, y.high)
+                    .unwrap()
+                    .map(|p| super::premultiplied(super::rgba_color(p)));
+                let expected = super::unpremultiplied(super::PremultipliedColor::mix(
+                    a, b, c, d, x.fraction, y.fraction,
+                ));
+                assert_eq!(actual, expected, "source {},{}", x.low, y.low);
+                if x.fraction.to_bits() == 0.5f32.to_bits()
+                    && y.fraction.to_bits() == 0.5f32.to_bits()
+                    && x.low.is_multiple_of(2)
+                    && y.low.is_multiple_of(2)
+                {
+                    exact_cells += 1;
+                }
+            }
+        }
+        assert!(exact_cells > 640 * 360 / 2);
     }
 
     #[test]

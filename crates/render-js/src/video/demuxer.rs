@@ -29,11 +29,13 @@ use crate::video::VideoError;
 use crate::video::avc::AvcDecoderConfig;
 use crate::video::avc::parse_avc_decoder_config;
 
-/// Codec identity of the demuxed track. Phase 1 only recognizes H.264.
+/// Codec identity of typed video tracks; actual playback requires a backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoCodec {
     /// ITU H.264 / MPEG-4 AVC (`avc1` sample entries).
     H264,
+    /// AV1 video in a bounded `WebM` track.
+    Av1,
 }
 
 /// Static description of the selected video track.
@@ -72,16 +74,41 @@ pub struct VideoSample {
     pub keyframe: bool,
 }
 
-/// A demuxed H.264 video track: metadata, decoder configuration, and the
+/// Typed codec-specific configuration; never synthesize AVC parameter sets
+/// for another codec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoDecoderConfig {
+    /// H.264 AVC configuration record.
+    Avc(AvcDecoderConfig),
+    /// Checked AV1 `WebM` track and codec private bytes.
+    Av1(super::webm::WebmTrack),
+}
+
+/// A demuxed video track: metadata, decoder configuration, and the
 /// sample table resolved to absolute offsets in the container buffer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DemuxedTrack {
     /// Track-level metadata surfaced to script and the pipeline.
     pub info: VideoTrackInfo,
-    /// Parsed `avcC` decoder configuration (SPS/PPS, NAL length size).
-    pub avc_config: AvcDecoderConfig,
+    /// Codec-specific decoder configuration.
+    pub config: VideoDecoderConfig,
     /// Samples in decode order with absolute offsets and timestamps.
     pub samples: Vec<VideoSample>,
+}
+
+impl DemuxedTrack {
+    /// Borrow AVC configuration only for an actual AVC track.
+    ///
+    /// # Errors
+    /// Other codec configuration cannot enter the AVC decoder.
+    pub fn avc_config(&self) -> Result<&AvcDecoderConfig, VideoError> {
+        match &self.config {
+            VideoDecoderConfig::Avc(config) => Ok(config),
+            VideoDecoderConfig::Av1(_) => Err(VideoError::UnsupportedCodec(
+                "AV1 requires its own decoder backend".into(),
+            )),
+        }
+    }
 }
 
 /// Demux `bytes` and select its first playable H.264 video track.
@@ -116,7 +143,7 @@ pub fn demux_h264_track(bytes: &[u8]) -> Result<DemuxedTrack, VideoError> {
     info.sample_count = samples.len();
     Ok(DemuxedTrack {
         info,
-        avc_config,
+        config: VideoDecoderConfig::Avc(avc_config),
         samples,
     })
 }
@@ -396,7 +423,7 @@ mod tests {
         assert_eq!(track.info.width, 64);
         assert_eq!(track.info.height, 48);
         assert_eq!(track.info.sample_count, 4);
-        assert_eq!(track.avc_config.nal_length_size, 4);
+        assert_eq!(track.avc_config().unwrap().nal_length_size, 4);
         assert_eq!(track.samples.len(), 4);
         let timestamps: Vec<f64> = track
             .samples
