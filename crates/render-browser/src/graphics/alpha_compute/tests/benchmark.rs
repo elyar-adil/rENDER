@@ -4,6 +4,7 @@
 //! or Chrome comparison is measured here. Readback is outside all timings.
 
 mod skia_export;
+mod uniform_bench;
 
 use super::super::reuse::{DeviceEpoch, ResidentReuse, ReuseStats};
 use super::*;
