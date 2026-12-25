@@ -3,6 +3,7 @@
 //! This initial prototype is deliberately test-only: the live browser still
 //! uses its existing deterministic CPU raster and presentation path.
 
+mod alpha_math;
 mod image_gpu;
 mod image_scene;
 mod opaque_gpu;
