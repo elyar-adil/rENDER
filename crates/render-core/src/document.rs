@@ -5649,10 +5649,7 @@ mod tests {
             960,
             "M160 160H800V800H160Z",
         )));
-        let direct = Document::parse(&with_warnings(svg_used_size_fixture(
-            24,
-            "M4 4H20V20H4Z",
-        )));
+        let direct = Document::parse(&with_warnings(svg_used_size_fixture(24, "M4 4H20V20H4Z")));
         for scale in [1_u32, 2] {
             let mut options = DocumentRenderOptions {
                 device_scale: if scale == 1 { 1.0 } else { 2.0 },
@@ -5668,10 +5665,7 @@ mod tests {
             });
             let vector = direct.render_reference(options);
             assert_eq!(actual.diagnostics.inline_svg, old.diagnostics.inline_svg);
-            assert_eq!(
-                actual.diagnostics.inline_svg,
-                vector.diagnostics.inline_svg
-            );
+            assert_eq!(actual.diagnostics.inline_svg, vector.diagnostics.inline_svg);
             assert_eq!(actual.diagnostics.inline_svg.len(), 2);
             for (diagnostic, selector) in actual
                 .diagnostics
