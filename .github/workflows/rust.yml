@@ -10,7 +10,118 @@ env:
   CARGO_TARGET_DIR: target
 
 jobs:
+  gfx-row-alpha-production-validation:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/gfx-row-alpha-production'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "3"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "3"
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact reviewed production source and validation-only child
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1^{tree})" = "9d60c2d85055c71e5a06778b7581f4197716a7b8"
+          test "$(git rev-parse HEAD^1^1)" = "0892482d92e28517f900326f5df31eb26b1067a2"
+          test "$(git diff --name-only HEAD^1 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
+          test "$(git diff --name-only HEAD^1^1 HEAD^1 | sort)" = "$(printf '%s\n' crates/render-core/src/paint/raster.rs crates/render-core/src/paint/raster/opaque_row_tests.rs tools/gfx/row_alpha_page_probe.py)"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          components: clippy, rustfmt
+      - name: Install trusted existing browser build and font-test inputs
+        id: inputs
+        run: |
+          set -euo pipefail
+          rustc --version | grep -E '^rustc 1\.101\.0 '
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+          dpkg-query -W pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          uname -a
+          lscpu
+          df -h .
+      - name: Exact production opaque-row float reference and independent clips/cancellation
+        id: focused
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 480 cargo test --locked -p render-core --lib opaque_row_tests:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/gfx-row-alpha-focused.log"
+          grep -E 'Finished.*test.*\[optimized\]' "$RUNNER_TEMP/gfx-row-alpha-focused.log"
+          grep -F 'OPAQUE_ROW_EXHAUSTIVE_PASS 16777216 actual legacy floating blend combinations' "$RUNNER_TEMP/gfx-row-alpha-focused.log"
+          grep -F 'OPAQUE_ROW_MIXED_PASS 131072 exact mixed alpha pixels' "$RUNNER_TEMP/gfx-row-alpha-focused.log"
+          grep -F 'OPAQUE_ROW_CLIP_CANCEL_PASS exact legacy pixels and cancellation for mixed destinations, clipped/fractional/rounded geometry and repeated paint' "$RUNNER_TEMP/gfx-row-alpha-focused.log"
+          grep -F 'test result: ok. 3 passed; 0 failed;' "$RUNNER_TEMP/gfx-row-alpha-focused.log"
+      - name: Full render-core regression suite and site neutrality
+        id: core_tests
+        if: always() && steps.focused.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 240 cargo test --locked -p render-core --lib 2>&1 | tee "$RUNNER_TEMP/gfx-row-alpha-core.log"
+          python tools/check_site_neutrality_test.py
+          python tools/check_site_neutrality.py
+      - name: Build exact old/new production release binaries in isolated source worktrees
+        id: binaries
+        if: always() && steps.core_tests.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/gfx-row-alpha-release-target"
+          old="$(mktemp -d "$RUNNER_TEMP/gfx-row-alpha-old.XXXXXXXX")"
+          bin="$(mktemp -d "$RUNNER_TEMP/gfx-row-alpha-bin.XXXXXXXX")"
+          git worktree add --detach "$old" 0892482d92e28517f900326f5df31eb26b1067a2
+          test "$(git -C "$old" rev-parse HEAD)" = "0892482d92e28517f900326f5df31eb26b1067a2"
+          test "$(git -C "$old" rev-parse HEAD^{tree})" = "732081e81480e295c0f3673bd2b737f1fed94a42"
+          cmp "$old/Cargo.lock" "$GITHUB_WORKSPACE/Cargo.lock"
+          (cd "$old" && timeout 840 cargo build --locked --release -p render-browser --bin render-headless --bin render-perf) 2>&1 | tee "$RUNNER_TEMP/gfx-row-alpha-old-build.log"
+          cp "$CARGO_TARGET_DIR/release/render-headless" "$bin/old-headless"
+          cp "$CARGO_TARGET_DIR/release/render-perf" "$bin/old-perf"
+          timeout 840 cargo build --locked --release -p render-browser --bin render-headless --bin render-perf 2>&1 | tee "$RUNNER_TEMP/gfx-row-alpha-new-build.log"
+          cp "$CARGO_TARGET_DIR/release/render-headless" "$bin/new-headless"
+          cp "$CARGO_TARGET_DIR/release/render-perf" "$bin/new-perf"
+          sha256sum "$bin"/*
+          ! cmp -s "$bin/old-headless" "$bin/new-headless"
+          ! cmp -s "$bin/old-perf" "$bin/new-perf"
+          printf 'RENDER_ROW_ALPHA_BIN_DIR=%s\n' "$bin" >> "$GITHUB_ENV"
+      - name: Paired actual neutral headless and retained scroll page A/B benchmark
+        if: always() && steps.binaries.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/gfx-row-alpha-probe.XXXXXXXX")"
+          timeout 375 python3 tools/gfx/row_alpha_page_probe.py --baseline-headless "$RENDER_ROW_ALPHA_BIN_DIR/old-headless" --candidate-headless "$RENDER_ROW_ALPHA_BIN_DIR/new-headless" --baseline-perf "$RENDER_ROW_ALPHA_BIN_DIR/old-perf" --candidate-perf "$RENDER_ROW_ALPHA_BIN_DIR/new-perf" --work-dir "$work" 2>&1 | tee "$RUNNER_TEMP/gfx-row-alpha-page.log"
+          grep -F 'OPAQUE_ROW_REAL_PAGE_PASS six DPR/fixture exact decoded RGBA+geometry cases, 60 measured headless samples, 12 paired render-perf blocks; synthetic HTML only' "$RUNNER_TEMP/gfx-row-alpha-page.log"
+          test "$(grep -c '^OPAQUE_ROW_PAGE_EXACT ' "$RUNNER_TEMP/gfx-row-alpha-page.log")" = 6
+          test "$(grep -c '^OPAQUE_ROW_PAGE_SAMPLE ' "$RUNNER_TEMP/gfx-row-alpha-page.log")" = 60
+          test "$(grep -c '^OPAQUE_ROW_PAGE_PROFILE ' "$RUNNER_TEMP/gfx-row-alpha-page.log")" = 12
+          test "$(grep -c '^OPAQUE_ROW_PERF_BLOCK ' "$RUNNER_TEMP/gfx-row-alpha-page.log")" = 12
+          grep -E '^stage raster:' "$RUNNER_TEMP/gfx-row-alpha-page.log"
+          grep -E '^render-raster profile|solid +count=' "$RUNNER_TEMP/gfx-row-alpha-page.log"
+      - name: Formatting and strict render-core lint
+        if: always() && steps.inputs.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+      - name: Strict render-core lint
+        if: always() && steps.inputs.outcome == 'success'
+        run: cargo clippy --locked -p render-core --lib --tests -- -D warnings
+
   rust-core:
+    if: github.ref != 'refs/heads/validation/gfx-row-alpha-production'
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +202,7 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
+    if: github.ref != 'refs/heads/validation/gfx-row-alpha-production'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -158,6 +270,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
+    if: github.ref != 'refs/heads/validation/gfx-row-alpha-production'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -233,7 +346,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always()
+    if: always() && github.ref != 'refs/heads/validation/gfx-row-alpha-production'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -288,6 +401,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
+    if: github.ref != 'refs/heads/validation/gfx-row-alpha-production'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
