@@ -397,6 +397,7 @@ fn rasterise(
         message: format!("inline SVG did not rasterise: {error}"),
     })?;
     image.set_inline_svg_layout_size(logical_size);
+    image.set_inline_svg_ratio_only(geometry.ratio_only());
     let identity = raster_identity(&source, current_color, scale);
     Ok((
         InlineSvgRaster {
@@ -546,6 +547,17 @@ impl SvgGeometry {
             self.view_box.map(|v| v.3),
             self.view_box.map(|v| v.2),
         )
+    }
+
+    /// A viewBox gives a natural aspect ratio, not natural width or height.
+    /// Keep it separate from the finite pre-layout raster fallback.
+    #[must_use]
+    pub fn ratio_only(self) -> Option<(f32, f32)> {
+        if self.width.is_some() || self.height.is_some() {
+            return None;
+        }
+        self.view_box
+            .and_then(|(_, _, width, height)| positive(width / height).map(|_| (width, height)))
     }
 
     /// Layout geometry in CSS pixels, distinct from the rounded scaled raster.
@@ -1255,6 +1267,10 @@ mod tests {
             }
         );
         // A missing or percentage dimension falls back to the viewBox extent.
+        assert_eq!(geometry("#viewbox-only").ratio_only(), Some((10.0, 4.0)));
+        assert_eq!(geometry("#explicit").ratio_only(), None);
+        assert_eq!(geometry("#one").ratio_only(), None);
+        assert_eq!(geometry("#bare").ratio_only(), None);
         assert_eq!(geometry("#viewbox-only").used_width(), Some(10.0));
         assert_eq!(geometry("#viewbox-only").used_height(), Some(4.0));
         assert_eq!(geometry("#percent").used_width(), Some(30.0));

@@ -596,12 +596,15 @@ pub struct DecodedImage {
     video_frame: bool,
     /// Inline SVG only: CSS geometry before rounding and device-scale rasterisation.
     inline_svg_layout_size: Option<(f32, f32)>,
+    /// A positive viewBox with neither authored absolute intrinsic axis.
+    inline_svg_ratio_only: Option<(f32, f32)>,
 }
 
 impl PartialEq for DecodedImage {
     fn eq(&self, other: &Self) -> bool {
         self.intrinsic_size() == other.intrinsic_size()
             && self.inline_svg_layout_size == other.inline_svg_layout_size
+            && self.inline_svg_ratio_only == other.inline_svg_ratio_only
             && match (&self.planar, &other.planar) {
                 (Some(a), Some(b)) if a == b => true,
                 _ => match (self.pixels.get(), other.pixels.get()) {
@@ -639,6 +642,7 @@ impl DecodedImage {
             planar: None,
             video_frame: false,
             inline_svg_layout_size: None,
+            inline_svg_ratio_only: None,
         })
     }
 
@@ -672,6 +676,7 @@ impl DecodedImage {
             planar: None,
             video_frame: false,
             inline_svg_layout_size: None,
+            inline_svg_ratio_only: None,
         })
     }
 
@@ -688,6 +693,7 @@ impl DecodedImage {
             planar: Some(frame),
             video_frame: true,
             inline_svg_layout_size: None,
+            inline_svg_ratio_only: None,
         }
     }
 
@@ -737,6 +743,16 @@ impl DecodedImage {
         if size.0.is_finite() && size.0 >= 0.0 && size.1.is_finite() && size.1 >= 0.0 {
             self.inline_svg_layout_size = Some(size);
         }
+    }
+
+    pub(crate) fn set_inline_svg_ratio_only(&mut self, ratio: Option<(f32, f32)>) {
+        self.inline_svg_ratio_only = ratio.filter(|(width, height)| {
+            width.is_finite() && *width > 0.0 && height.is_finite() && *height > 0.0
+        });
+    }
+
+    pub(crate) const fn inline_svg_ratio_only(&self) -> Option<(f32, f32)> {
+        self.inline_svg_ratio_only
     }
 
     pub(crate) const fn inline_svg_layout_size(&self) -> Option<(f32, f32)> {

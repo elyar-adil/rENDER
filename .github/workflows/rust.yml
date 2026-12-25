@@ -11,6 +11,7 @@ env:
 
 jobs:
   rust-core:
+    if: github.ref != 'refs/heads/validation/svg-intrinsic-sizing'
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +92,7 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
+    if: github.ref != 'refs/heads/validation/svg-intrinsic-sizing'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -158,6 +160,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
+    if: github.ref != 'refs/heads/validation/svg-intrinsic-sizing'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -233,7 +236,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always()
+    if: always() && github.ref != 'refs/heads/validation/svg-intrinsic-sizing'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -288,6 +291,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
+    if: github.ref != 'refs/heads/validation/svg-intrinsic-sizing'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
@@ -323,11 +327,6 @@ jobs:
           git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
           git -C "$root" sparse-checkout init --cone
           git -C "$root" sparse-checkout set css/css-display css/css-flexbox/abspos css/css-flexbox/reference css/css-flexbox/support css/css-grid/alignment css/css-grid/reference css/css-grid/support css/cssom-view css/reference css/support common resources fonts
-          # Validation branch only; the existing general WPT gate stays unchanged
-          # on other refs. Only official SVG sizing fixtures are added.
-          if [ "$GITHUB_REF" = refs/heads/validation/svg-intrinsic-sizing ]; then
-            git -C "$root" sparse-checkout add svg/coordinate-systems
-          fi
           git -C "$root" checkout --detach FETCH_HEAD
           test "$(git -C "$root" rev-parse HEAD)" = "$revision"
           printf '%s' "$revision" > "$root/.render-revision"
@@ -442,26 +441,6 @@ jobs:
           python3 tools/wpt/probe-cssom-view.py --binary target/release/render-headless \
             --suite "$RUNNER_TEMP/wpt" --out "$RUNNER_TEMP/wpt-cssom-view-results"
 
-      - name: Generic SVG intrinsic sizing native validation
-        id: wpt-svg-intrinsic
-        if: always() && github.ref == 'refs/heads/validation/svg-intrinsic-sizing' && steps.wpt-checkout.outcome == 'success' && steps.wpt-build.outcome == 'success'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Reuse the headless binary built for CSSOM View. A missing
-          # executable or hosted Chrome fails the specific validation.
-          test -x target/release/render-headless
-          chrome="$(command -v google-chrome)"
-          python3 tools/wpt/probe-svg-intrinsic.py --binary target/release/render-headless \
-            --suite "$RUNNER_TEMP/wpt" --chrome "$chrome" --out "$RUNNER_TEMP/wpt-svg-intrinsic-results"
-
-      - uses: actions/upload-artifact@v4
-        if: always() && github.ref == 'refs/heads/validation/svg-intrinsic-sizing' && steps.wpt-svg-intrinsic.outcome != 'skipped'
-        with:
-          name: wpt-svg-intrinsic-results
-          path: ${{ runner.temp }}/wpt-svg-intrinsic-results
-          if-no-files-found: error
-
       - uses: actions/upload-artifact@v4
         if: always() && steps.wpt-cssom-view.outcome != 'skipped'
         with:
@@ -497,4 +476,131 @@ jobs:
             ${{ runner.temp }}/wpt-css-flexbox-abspos.tsv
             ${{ runner.temp }}/wpt-css-flexbox-abspos-results.log
             ${{ runner.temp }}/wpt-flex-static-position-results.log
+          if-no-files-found: error
+
+  svg-intrinsic-focused:
+    # Temporary exact validation ref only; full master/PR gates still run.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/svg-intrinsic-sizing'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: '1'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Verify exact source parent and validation-only merge overlay
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p validation-evidence
+          git rev-parse HEAD HEAD^{tree} HEAD^1 HEAD^2 HEAD^2^{tree} | tee validation-evidence/source.txt
+          test "$(git rev-parse HEAD^1)" = 7e23cb0866b69926cbddd03bcf159727bf65bcc2
+          test "$(git rev-parse HEAD^2^{tree})" = ad3f48058dbe39ccd42e99b5f88c0d353aeac7c3
+          test "$(git cat-file -p HEAD^2 | awk '$1=="parent" {print $2}')" = 4070ef407d8c610e7fca3233e374a803c951284f
+          test "$(git diff --name-only HEAD^2 HEAD)" = $'.github/workflows/perf.yml\n.github/workflows/rust.yml\ntools/wpt/capture-svg-chrome.mjs\ntools/wpt/fixtures/svg-intrinsic-controls.html\ntools/wpt/fixtures/svg-ratio-only-controls.html\ntools/wpt/probe-svg-intrinsic.py'
+          git diff HEAD^2 HEAD --check
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.101.0'
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wpt-display-release
+          workspaces: |
+            . -> target
+
+      - name: Install the existing native AVIF and font dependencies
+        id: deps
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+          rustc --version --verbose | tee validation-evidence/rustc.txt
+          cargo --version | tee validation-evidence/cargo.txt
+          test "$(rustc --version | cut -d' ' -f2)" = 1.101.0
+          node --version | tee validation-evidence/node.txt
+          node -e 'if (typeof WebSocket !== "function") process.exit(1)'
+          command -v google-chrome
+
+      - name: Source formatting (failure remains a job failure)
+        id: fmt
+        run: |
+          set -o pipefail
+          cargo fmt --all --check 2>&1 | tee validation-evidence/fmt.log
+
+      - name: Site neutrality
+        if: always() && steps.deps.outcome == 'success'
+        run: |
+          set -euo pipefail
+          python3 tools/check_site_neutrality_test.py
+          python3 tools/check_site_neutrality.py
+
+      - name: Relevant strict Clippy (failure remains a job failure)
+        if: always() && steps.deps.outcome == 'success'
+        run: |
+          set -o pipefail
+          cargo clippy --release --locked -p render-core -p render-layout -p render-browser --all-targets -- -D warnings 2>&1 | tee validation-evidence/clippy.log
+
+      - name: Full relevant core and layout lib tests
+        if: always() && steps.deps.outcome == 'success'
+        id: core
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p render-core -p render-layout --lib 2>&1 | tee validation-evidence/core-layout.log
+          grep -F 'inline_svg_authored_axis_uses_intrinsic_ratio_at_each_device_scale' validation-evidence/core-layout.log | grep -F 'ok'
+          grep -F 'ratio_only_inline_svg_fits_independent_normal_flow_containing_block' validation-evidence/core-layout.log | grep -F 'ok'
+
+      - name: Fetch exact official SVG cases and original harness at the pin
+        if: always() && steps.deps.outcome == 'success'
+        id: wpt
+        run: |
+          set -euo pipefail
+          revision=c7fdee80f3f17b4e9813964916afdfd57ace863f
+          root="$RUNNER_TEMP/wpt"
+          mkdir "$root"
+          git -C "$root" init
+          git -C "$root" remote add origin https://github.com/web-platform-tests/wpt.git
+          git -C "$root" config remote.origin.promisor true
+          git -C "$root" config remote.origin.partialclonefilter blob:none
+          git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
+          git -C "$root" sparse-checkout init --cone
+          git -C "$root" sparse-checkout set svg/coordinate-systems css/reference resources
+          git -C "$root" checkout --detach FETCH_HEAD
+          test "$(git -C "$root" rev-parse HEAD)" = "$revision"
+
+      - name: Build the actual release headless binary
+        if: always() && steps.deps.outcome == 'success'
+        id: headless
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p render-browser --bin render-headless 2>&1 | tee validation-evidence/headless-build.log
+          sha256sum target/release/render-headless | tee validation-evidence/headless.sha256
+
+      - name: Original 15 named SVG assertions, DPR1/2 neutral geometry/pixels and ratio-only geometry
+        if: always() && steps.wpt.outcome == 'success' && steps.headless.outcome == 'success'
+        run: |
+          set -euo pipefail
+          python3 tools/wpt/probe-svg-intrinsic.py --self-test
+          chrome="$(command -v google-chrome)"
+          python3 tools/wpt/probe-svg-intrinsic.py --binary target/release/render-headless \
+            --suite "$RUNNER_TEMP/wpt" --chrome "$chrome" --out "$RUNNER_TEMP/wpt-svg-intrinsic-results" \
+            --require-both-auto 2>&1 | tee validation-evidence/specific.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: svg-intrinsic-focused-results
+          path: |
+            validation-evidence
+            ${{ runner.temp }}/wpt-svg-intrinsic-results
           if-no-files-found: error

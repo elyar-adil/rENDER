@@ -37,6 +37,16 @@ SIZES = {
     "css-percent": (44, 44), "attr-percent": (44, 44),
     "aspect": (80, 20), "one-attr": (80, 20), "relative": (32, 16), "max": (36, 36),
 }
+# Independent Chromium 156, actual 800x600 CSS viewport at DPR 1 and 2.
+# Coordinates are CSS pixels, border boxes, with the mutation read synchronously.
+RATIO_ONLY_GEOMETRY = {
+    "plain": [0, 0, 500, 400], "edges": [30, 423, 486, 249],
+    "maxw": [0, 695, 120, 60], "maxh": [0, 755, 80, 40],
+    "minw": [0, 795, 600, 300], "minh": [0, 1095, 600, 300],
+    "conflict": [0, 1395, 200, 40], "borderbox": [0, 1435, 120, 66],
+    "bodyratio": [0, 1501, 800, 400], "mutate": [0, 1901, 500, 400],
+    "inline": [0, 2301, 500, 400], "mutation": [0, 1901, 500, 375],
+}
 BLUE, CONTROL = (37, 99, 235, 255), (224, 232, 240, 255)
 HARNESS = re.compile(r'<script\s+src\s*=\s*["\']?/resources/testharness\.js["\']?\s*>\s*</script>')
 SINK = """<script>setup({output:false});
@@ -213,7 +223,7 @@ def serve(root):
     return server
 
 
-def native(binary, url, out, label, width, height, dpr, wait=10000):
+def native(binary, url, out, label, width, height, dpr, wait=10000, diagnostic_health=False):
     png, dom, log = (out / (label + suffix) for suffix in (".png", ".dom.html", ".log"))
     try:
         result = subprocess.run([
@@ -224,9 +234,8 @@ def native(binary, url, out, label, width, height, dpr, wait=10000):
         log.write_text(result.stdout + "\n" + result.stderr, encoding="utf-8")
         require(result.returncode == 0 and png.is_file() and dom.is_file(), f"{label}: native failed")
         health = json.loads(result.stdout.strip().splitlines()[-1])
-        require(health["ready_state"] == "complete" and not health["timed_out"] and
-                health["scripts_failed"] == 0 and health["scripts_threw"] == 0,
-                f"{label}: incomplete native health")
+        if not diagnostic_health:
+            require_native_health(health, label)
         return health, png, dom
     except subprocess.TimeoutExpired as e:
         raw = lambda value: value.encode() if isinstance(value, str) else value or b""
@@ -234,7 +243,15 @@ def native(binary, url, out, label, width, height, dpr, wait=10000):
         raise ValueError(f"{label}: native timeout") from e
 
 
-def assess_inline(gate):
+def require_native_health(health, label, completed_harness=False):
+    require(health["ready_state"] == "complete" and
+            health["scripts_failed"] == 0 and health["scripts_threw"] == 0,
+            f"{label}: incomplete native health")
+    require(not health["timed_out"] or completed_harness,
+            f"{label}: incomplete native idle health")
+
+
+def assess_inline(gate, require_both_auto=False):
     require(gate and gate["status"] == 0, "official inline SVG testharness not completed")
     tests = gate["tests"]
     status = {test["name"]: test["status"] for test in tests}
@@ -242,6 +259,8 @@ def assess_inline(gate):
             "official inline SVG test population changed")
     require(all(status[name] == 0 for name in REQUIRED), "targeted official inline SVG test failed")
     require(all(status[name] in (0, 1) for name in BOTH_AUTO), "both-auto diagnostic incomplete")
+    if require_both_auto:
+        require(all(status[name] == 0 for name in BOTH_AUTO), "targeted both-auto official inline SVG test failed")
     return {name: status[name] for name in sorted(BOTH_AUTO)}
 
 
@@ -249,6 +268,14 @@ def inline_assessment_self_test():
     tests = [{"name": n, "status": 0} for n in sorted(REQUIRED)] + [
         {"name": n, "status": 1} for n in sorted(BOTH_AUTO)]
     require(len(assess_inline({"status": 0, "tests": tests})) == 3, "assessment self-test")
+    try:
+        assess_inline({"status": 0, "tests": tests}, require_both_auto=True)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("both-auto gate accepted the previous three actual failures")
+    require(len(assess_inline({"status": 0, "tests": [{**t, "status": 0} for t in tests]},
+                              require_both_auto=True)) == 3, "complete 15-case assessment self-test")
     invalid = [
         {"status": 1, "tests": tests},
         {"status": 0, "tests": tests[:-1]},
@@ -263,10 +290,21 @@ def inline_assessment_self_test():
             pass
         else:
             raise ValueError("assessment self-test accepted incomplete/failed targeted results")
-    print("Official harness exact population and failure self-test PASS")
+    health = {"ready_state": "complete", "scripts_failed": 0, "scripts_threw": 0, "timed_out": True}
+    require_native_health(health, "self-test", completed_harness=True)
+    for status, complete in [(health, False), ({**health, "scripts_failed": 1}, True),
+                             ({**health, "scripts_threw": 1}, True),
+                             ({**health, "ready_state": "loading"}, True)]:
+        try:
+            require_native_health(status, "self-test", completed_harness=complete)
+        except ValueError:
+            pass
+        else:
+            raise ValueError("health self-test accepted incomplete/failed observation")
+    print("Official harness exact population, failure and separate idle-health self-test PASS")
 
 
-def wpt_gate(binary, root, out, reports):
+def wpt_gate(binary, root, out, reports, require_both_auto=False):
     verify_pin(root)
     server = serve(root)
     try:
@@ -274,9 +312,11 @@ def wpt_gate(binary, root, out, reports):
         for p in CASES + [REFERENCE]:
             label = Path(p).name
             try:
-                health, png, dom = native(binary, origin + p, out, label, 800, 600, 1)
+                health, png, dom = native(binary, origin + p, out, label, 800, 600, 1,
+                                          diagnostic_health=True)
                 result = observe(dom, "data-svg-wpt-results") if p in CASES[:2] else None
-                reports[p] = {"health": health, "official": result, "png": png.name}
+                reports[p] = {"health": health, "official": result, "png": png.name,
+                              "idle_timed_out": health["timed_out"]}
             except (ValueError, OSError, KeyError) as e:
                 reports[p] = {"error": str(e)}
             print("SVG WPT", p, "result", reports[p].get("official"),
@@ -302,8 +342,11 @@ def wpt_gate(binary, root, out, reports):
                                 for y in range(h) for x in range(w))
                         except (ValueError, OSError) as e:
                             item["diagnostic_error"] = str(e)
-        both_auto = assess_inline(reports[CASES[0]].get("official"))
-        print("Official 001 targeted: 12/12; both-auto diagnostic:", both_auto, flush=True)
+        inline = reports[CASES[0]]
+        both_auto = assess_inline(inline.get("official"), require_both_auto=require_both_auto)
+        require_native_health(inline["health"], "official 001", completed_harness=True)
+        print("Official 001 targeted: " + ("15/15" if require_both_auto else "12/12") + "; both-auto:", both_auto,
+              "idle timed out:", inline["idle_timed_out"], flush=True)
     finally:
         server.shutdown()
         server.server_close()
@@ -312,22 +355,16 @@ def wpt_gate(binary, root, out, reports):
 def chrome_reference(chrome, fixture, out, dpr):
     png = out / f"chrome-dpr{dpr}.png"
     dom = out / f"chrome-dpr{dpr}.dom.html"
-    with tempfile.TemporaryDirectory(prefix="svg-chrome-") as profile:
-        args = [
-            str(chrome), "--headless", "--disable-gpu", "--disable-background-networking",
-            "--no-first-run", "--disable-sync", f"--user-data-dir={profile}",
-            "--window-size=800,600", f"--force-device-scale-factor={dpr}",
-            "--dump-dom", f"--screenshot={png}", fixture.as_uri(),
-        ]
-        result = subprocess.run(args, capture_output=True, text=True, timeout=30)
-        dom.write_text(result.stdout, encoding="utf-8")
-        (out / f"chrome-dpr{dpr}.log").write_text(result.stderr, encoding="utf-8")
-        require(result.returncode == 0 and png.is_file(), "hosted Chromium screenshot failed")
+    helper = Path(__file__).resolve().parent / "capture-svg-chrome.mjs"
+    result = subprocess.run(["node", str(helper), str(chrome), fixture.as_uri(),
+                             str(out / f"chrome-dpr{dpr}"), str(dpr)],
+                            capture_output=True, text=True, timeout=30)
+    (out / f"chrome-dpr{dpr}.log").write_text(result.stdout + "\n" + result.stderr, encoding="utf-8")
+    require(result.returncode == 0 and png.is_file() and dom.is_file(), "hosted Chromium CDP screenshot failed")
     report = observe(dom, "data-svg-controls")
     require(report and report["dpr"] == dpr, "Chromium missing actual viewport/DPR")
     width, height = report["width"], report["height"]
-    require(isinstance(width, int) and isinstance(height, int) and
-            320 <= width <= 1600 and 350 <= height <= 1000, "Chromium fixture viewport")
+    require((width, height) == (800, 600), "Chromium fixture viewport")
     image = decode_png(png)
     require(image[:2] == (width * dpr, height * dpr), "Chromium screenshot viewport/DPR differs")
     return report, image
@@ -374,6 +411,45 @@ def controls_gate(binary, chrome, fixture, out, reports):
               f"{len(samples)} solid pixel matches", flush=True)
 
 
+def ratio_only_gate(binary, chrome, fixture, out, reports):
+    out.mkdir()
+    for dpr in (1, 2):
+        reference, chrome_image = chrome_reference(chrome, fixture, out, dpr)
+        health, png, dom = native(binary, fixture.as_uri(), out, f"native-dpr{dpr}",
+                                  800, 600, dpr, wait=1500)
+        actual_image = decode_png(png)
+        actual = observe(dom, "data-svg-controls")
+        require(health["viewport"] == {"width": 800, "height": 600, "dpr": dpr},
+                "ratio-only native actual viewport/DPR differs")
+        require(actual and (actual["width"], actual["height"], actual["dpr"]) == (800, 600, dpr),
+                "ratio-only native DOM viewport/DPR differs")
+        require(actual_image[:2] == chrome_image[:2] == (800 * dpr, 600 * dpr),
+                "ratio-only native screenshot dimensions differ")
+        native_geometry, chrome_geometry = actual["geometry"], reference["geometry"]
+        reports[f"dpr{dpr}"] = {"native_geometry": native_geometry, "chrome_geometry": chrome_geometry}
+        require(set(native_geometry) == set(chrome_geometry) == set(RATIO_ONLY_GEOMETRY),
+                "ratio-only missing or ambiguous geometry identifiers")
+        for name, expected in RATIO_ONLY_GEOMETRY.items():
+            r, c = native_geometry[name], chrome_geometry[name]
+            require(len(r) == len(c) == 4 and all(math.isfinite(v) for v in r+c),
+                    f"ratio-only {name}: invalid geometry")
+            require(all(abs(x-y) <= 0.01 for x,y in zip(c, expected)),
+                    f"DPR{dpr} ratio-only {name}: changed independent Chrome geometry {c}")
+            require(all(abs(x-y) <= 0.01 for x,y in zip(r,c)),
+                    f"DPR{dpr} ratio-only {name}: native={r} Chrome={c}")
+        # The native DOM recorded the synchronous geometry before and after
+        # mutation; the final independently reported native paint geometry
+        # must agree with the new dimensions, not the old cached box.
+        rendered = [e for e in health["geometry"] if e["id"] == "mutate"]
+        require(len(rendered) == 1, "ratio-only final native rendered mutation missing")
+        final = [rendered[0][key] for key in ("x", "y", "width", "height")]
+        require(all(abs(x-y) <= 0.01 for x,y in zip(final, chrome_geometry["mutation"])),
+                f"ratio-only stale native rendered mutation {final}")
+        reports[f"dpr{dpr}"]["native_final_rendered_mutation"] = final
+        print(f"Generic ratio-only SVG DPR{dpr}: 12 geometry matches, final rendered mutation matches",
+              flush=True)
+
+
 def main():
     if sys.argv[1:] == ["--self-test"]:
         png_self_test()
@@ -384,10 +460,13 @@ def main():
     parser.add_argument("--suite", type=Path, required=True)
     parser.add_argument("--chrome", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--require-both-auto", action="store_true",
+                        help="require all 15 original inline SVG assertions")
     args = parser.parse_args()
     root, out, binary, chrome = (p.resolve() for p in (args.suite, args.out, args.binary, args.chrome))
     out.mkdir(parents=True, exist_ok=False)
-    reports = {"scope": "generic inline SVG; external cases diagnostic only", "wpt": {}, "controls": {}}
+    reports = {"scope": "generic inline SVG; external cases diagnostic only", "wpt": {},
+               "controls": {}, "ratio_only_controls": {}}
     errors = []
     try:
         png_self_test()
@@ -397,8 +476,14 @@ def main():
                           out, reports["controls"])
         except (ValueError, OSError, KeyError, subprocess.SubprocessError) as e:
             errors.append(f"controls: {e}")
+        if args.require_both_auto:
+            try:
+                ratio_only_gate(binary, chrome, Path(__file__).resolve().parent / "fixtures/svg-ratio-only-controls.html",
+                                out / "ratio-only", reports["ratio_only_controls"])
+            except (ValueError, OSError, KeyError, subprocess.SubprocessError) as e:
+                errors.append(f"ratio-only controls: {e}")
         try:
-            wpt_gate(binary, root, out, reports["wpt"])
+            wpt_gate(binary, root, out, reports["wpt"], require_both_auto=args.require_both_auto)
         except (ValueError, OSError, KeyError, subprocess.SubprocessError) as e:
             errors.append(f"official WPT: {e}")
     finally:

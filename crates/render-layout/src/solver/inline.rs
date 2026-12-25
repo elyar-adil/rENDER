@@ -28,7 +28,7 @@ use crate::solver::block::has_inline_size_containment;
 use crate::solver::block::inline_float_band;
 use crate::solver::block::overflow_axes;
 use crate::solver::is_word_separator;
-use crate::solver::resolve::count_as_f32;
+use crate::solver::resolve::{count_as_f32, position};
 use crate::tree::FormattingContextKind;
 use crate::tree::FormattingNodeId;
 use crate::tree::FormattingNodeKind;
@@ -36,14 +36,18 @@ use render_css::computed::ComputedStyle;
 use render_css::computed::ComputedValue;
 use render_css::length::{LengthContext, resolve_length_expr};
 use render_css::properties::AlignItems;
+use render_css::properties::AspectRatio;
 use render_css::properties::BoxSizing;
 use render_css::properties::Direction;
 use render_css::properties::Display;
+use render_css::properties::DisplayInside;
 use render_css::properties::DisplayOutside;
 use render_css::properties::Float;
 use render_css::properties::JustifyContent;
 use render_css::properties::LineBreak;
 use render_css::properties::Overflow;
+use render_css::properties::Position;
+use render_css::properties::Size;
 use render_css::properties::TextAlign;
 use render_css::properties::TypedPropertyValue;
 use render_css::properties::VerticalAlign;
@@ -2292,6 +2296,28 @@ impl<'a> Solver<'a> {
             self.options.viewport.height,
             source,
         );
+        // This is actual in-flow layout, not the intrinsic-width walk. A
+        // ratio-only SVG may fill an independently sized normal-flow CB.
+        if float_band_width.is_none()
+            && let Some(ratio) = self.normal_flow_svg_ratio(node_id, source, style.as_ref())
+        {
+            let margin = self.resolve_edge(style.as_ref(), "margin-left", containing_width, source)
+                + self.resolve_edge(style.as_ref(), "margin-right", containing_width, source);
+            let (block_border, block_padding) =
+                self.resolve_box_edges(style.as_ref(), containing_width, source);
+            return self.ratio_only_svg_width(
+                ratio,
+                style.as_ref(),
+                source,
+                containing_width,
+                (containing_width - margin - padding - border).max(0.0),
+                padding + border,
+                block_padding.vertical() + block_border.vertical(),
+                box_sizing,
+                0.0,
+                false,
+            );
+        }
         let replaced_width = self
             .replaced_size(source, css_width, css_height)
             .map(|size| size.width);
@@ -2325,6 +2351,108 @@ impl<'a> Solver<'a> {
             padding + border,
             box_sizing,
         )
+    }
+
+    /// CSS 2.2 §10.3.2: without natural axes, a ratio-only replaced box
+    /// may solve the normal block width equation if that CB does not
+    /// itself depend on this box. Prove that conservatively for a chain
+    /// of normal block flow ancestors only; flex/grid/table/shrink-to-fit
+    /// contexts retain their previous intrinsic behavior in this stage.
+    pub(super) fn normal_flow_svg_ratio(
+        &self,
+        node: FormattingNodeId,
+        source: Option<NodeId>,
+        style: Option<&ComputedStyle>,
+    ) -> Option<(f32, f32)> {
+        let source = source?;
+        let ratio = self.images?.inline_svg_ratio_only_for_node(source)?;
+        if !ratio.0.is_finite()
+            || ratio.0 <= 0.0
+            || !ratio.1.is_finite()
+            || ratio.1 <= 0.0
+            || self.is_out_of_flow(node)
+            || self.float_side(node) != Float::None
+            || ["width", "height"].iter().any(|name| {
+                !matches!(
+                    style.and_then(|style| style.typed(name)),
+                    None | Some(TypedPropertyValue::Size(Size::Auto))
+                )
+            })
+            || matches!(
+                style.and_then(|style| style.typed("aspect-ratio")),
+                Some(TypedPropertyValue::AspectRatio(AspectRatio::Ratio(_)))
+            )
+        {
+            return None;
+        }
+        let mut parent = self.dom.parent(source)?;
+        for _ in 0..self.options.limits.max_depth {
+            if matches!(self.dom.node(parent).map(Node::kind), Some(NodeKind::Document)) {
+                return Some(ratio);
+            }
+            let parent_style = self.styles.get(&parent)?;
+            if !matches!(
+                parent_style.typed("display"),
+                Some(TypedPropertyValue::Display(Display::Normal {
+                    outside: DisplayOutside::Block,
+                    inside: DisplayInside::Flow | DisplayInside::FlowRoot,
+                    ..
+                })),
+            ) || !matches!(
+                position(Some(parent_style)),
+                Position::Static | Position::Relative | Position::Sticky
+            ) || !matches!(
+                parent_style.typed("float"),
+                None | Some(TypedPropertyValue::Float(Float::None))
+            ) || !matches!(
+                parent_style.typed("width"),
+                None | Some(TypedPropertyValue::Size(Size::Auto | Size::LengthPercentage(_)))
+            ) {
+                return None;
+            }
+            parent = self.dom.parent(parent)?;
+        }
+        None
+    }
+
+    /// Transfer an applicable height constraint through a natural ratio,
+    /// then apply the width constraints again (conflicting min constraints
+    /// win). Only invoked for both-auto, ratio-only normal-flow SVG.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn ratio_only_svg_width(
+        &mut self,
+        ratio: (f32, f32),
+        style: Option<&ComputedStyle>,
+        source: Option<NodeId>,
+        width_basis: f32,
+        available: f32,
+        horizontal_edges: f32,
+        vertical_edges: f32,
+        box_sizing: BoxSizing,
+        height_basis: f32,
+        height_definite: bool,
+    ) -> f32 {
+        let width = self.apply_min_max_width(
+            style, available, width_basis, source, horizontal_edges, box_sizing,
+        );
+        let height = width / ratio.0 * ratio.1;
+        if !height.is_finite() {
+            return width;
+        }
+        let constrained_height = self.apply_min_max_height(
+            style, height, height_basis, height_definite, source, vertical_edges, box_sizing,
+        );
+        if constrained_height.to_bits() == height.to_bits() {
+            return width;
+        }
+        let transferred = constrained_height / ratio.1 * ratio.0;
+        if transferred.is_finite() {
+            self.apply_min_max_width(
+                style, transferred, width_basis, source, horizontal_edges, box_sizing,
+            )
+        } else {
+            width
+        }
     }
 
     pub(super) fn replaced_size(

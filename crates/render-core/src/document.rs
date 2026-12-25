@@ -6722,7 +6722,9 @@ mod tests {
                 ("#small", (1.0, 0.25)),
                 ("#percent", (44.0, 44.0)),
                 ("#max", (36.0, 36.0)),
-                ("#viewbox", (20.0, 10.0)),
+                // A ratio-only viewBox has no natural axes: the normal-flow
+                // body is 1280 CSS px (margin:0), so use its width and ratio.
+                ("#viewbox", (1280.0, 640.0)),
                 ("#bare", (300.0, 150.0)),
                 ("#explicit", (32.0, 20.0)),
                 ("#zero", (0.0, 12.0)),
@@ -6744,6 +6746,81 @@ mod tests {
                     .expect("SVG lays out a box");
                 assert_eq!(actual, expected, "{selector} at DPR {device_scale}");
             }
+        }
+    }
+
+    /// Independently checked against a real Chromium CSS 800x600 viewport
+    /// at DPR 1 and 2. The viewBox ratio is not a natural pixel width;
+    /// the normal containing block sets the used width before constraints.
+    #[test]
+    fn ratio_only_inline_svg_fits_independent_normal_flow_containing_block() {
+        let mut document = Document::parse(
+            r#"<!doctype html><style>
+                html { overflow:hidden } body { margin:0 }
+                .wrap { width:500px } svg { display:block }
+                .edge { padding:20px; border:3px solid black }
+                #edges { margin:0 7px; padding:4px; border:2px solid black }
+                #maxw { max-width:120px } #maxh { max-height:40px }
+                #minw { min-width:600px } #minh { min-height:300px }
+                #conflict { min-width:200px; max-height:40px }
+                #borderbox { box-sizing:border-box; padding:4px; border:2px solid black;
+                             max-width:120px }
+            </style>
+            <div class=wrap><svg id=plain viewBox="0 0 10 8"></svg></div>
+            <div class="wrap edge"><svg id=edges viewBox="0 0 20 10"></svg></div>
+            <div class=wrap><svg id=maxw viewBox="0 0 20 10"></svg></div>
+            <div class=wrap><svg id=maxh viewBox="0 0 20 10"></svg></div>
+            <div class=wrap><svg id=minw viewBox="0 0 20 10"></svg></div>
+            <div class=wrap><svg id=minh viewBox="0 0 20 10"></svg></div>
+            <div class=wrap><svg id=conflict viewBox="0 0 20 10"></svg></div>
+            <div class=wrap><svg id=borderbox viewBox="0 0 20 10"></svg></div>
+            <svg id=bodyratio viewBox="0 0 20 10"></svg>
+            <div class=wrap><svg id=mutate viewBox="0 0 10 8"></svg></div>
+            <div class=wrap><svg id=inline viewBox="0 0 10 8" style="display:inline"></svg></div>"#,
+        );
+        let mutate = target_id(document.dom(), "#mutate");
+        for device_scale in [1.0, 2.0] {
+            document.dom_mut().set_attribute(mutate, "viewBox", "0 0 10 8").unwrap();
+            let options = DocumentRenderOptions {
+                device_scale,
+                layout: LayoutOptions {
+                    viewport: PhysicalSize { width: 800.0, height: 600.0 },
+                    ..LayoutOptions::default()
+                },
+                ..DocumentRenderOptions::default()
+            };
+            let assert_size = |document: &Document, output: &DocumentRenderOutput,
+                               selector: &str, expected: (f32, f32)| {
+                let target = target_id(document.dom(), selector);
+                let actual = output.layout.fragments.iter().find_map(|fragment| {
+                    if let FragmentKind::Box(geometry) = &fragment.kind
+                        && fragment.source == Some(target)
+                    {
+                        return Some((geometry.content_rect.size.width, geometry.content_rect.size.height));
+                    }
+                    None
+                }).expect("SVG lays out a box");
+                assert_eq!(actual, expected, "{selector} at DPR {device_scale}");
+            };
+            let output = document.render_reference(options);
+            for (selector, expected) in [
+                ("#plain", (500.0, 400.0)),
+                ("#edges", (474.0, 237.0)),
+                ("#maxw", (120.0, 60.0)),
+                ("#maxh", (80.0, 40.0)),
+                ("#minw", (600.0, 300.0)),
+                ("#minh", (600.0, 300.0)),
+                ("#conflict", (200.0, 40.0)),
+                ("#borderbox", (108.0, 54.0)),
+                ("#bodyratio", (800.0, 400.0)),
+                ("#mutate", (500.0, 400.0)),
+                ("#inline", (500.0, 400.0)),
+            ] {
+                assert_size(&document, &output, selector, expected);
+            }
+            document.dom_mut().set_attribute(mutate, "viewBox", "0 0 40 30").unwrap();
+            let changed = document.render_reference(options);
+            assert_size(&document, &changed, "#mutate", (500.0, 375.0));
         }
     }
 

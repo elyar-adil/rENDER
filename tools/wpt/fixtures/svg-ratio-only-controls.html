@@ -1,0 +1,30 @@
+<!doctype html><meta charset=utf-8><style>
+html { overflow: hidden } body { margin: 0 }
+.wrap { width:500px }
+svg { display:block }
+.edge { padding:20px; border:3px solid black }
+#edges { margin: 0 7px; padding:4px; border:2px solid black }
+#maxw { max-width:120px }
+#maxh { max-height:40px }
+#minw { min-width:600px }
+#minh { min-height:300px }
+#conflict { min-width:200px; max-height:40px }
+#borderbox { box-sizing:border-box; padding:4px; border:2px solid black; max-width:120px }
+</style>
+<div class=wrap><svg id=plain viewBox="0 0 10 8"></svg></div>
+<div class="wrap edge"><svg id=edges viewBox="0 0 20 10"></svg></div>
+<div class=wrap><svg id=maxw viewBox="0 0 20 10"></svg></div>
+<div class=wrap><svg id=maxh viewBox="0 0 20 10"></svg></div>
+<div class=wrap><svg id=minw viewBox="0 0 20 10"></svg></div>
+<div class=wrap><svg id=minh viewBox="0 0 20 10"></svg></div>
+<div class=wrap><svg id=conflict viewBox="0 0 20 10"></svg></div>
+<div class=wrap><svg id=borderbox viewBox="0 0 20 10"></svg></div>
+<svg id=bodyratio viewBox="0 0 20 10"></svg>
+<div class=wrap><svg id=mutate viewBox="0 0 10 8"></svg></div>
+<div class=wrap><svg id=inline viewBox="0 0 10 8" style="display:inline"></svg></div>
+<script>
+var geometry={};function read(id) {var r=document.getElementById(id).getBoundingClientRect();return [r.x,r.y,r.width,r.height]}
+for(var id of ["plain","edges","maxw","maxh","minw","minh","conflict","borderbox","bodyratio","mutate","inline"]) geometry[id]=read(id);
+document.getElementById("mutate").setAttribute("viewBox","0 0 40 30");geometry.mutation=read("mutate");
+document.documentElement.setAttribute("data-svg-controls", JSON.stringify({width:innerWidth,height:innerHeight,dpr:devicePixelRatio,geometry:geometry}))
+</script>
