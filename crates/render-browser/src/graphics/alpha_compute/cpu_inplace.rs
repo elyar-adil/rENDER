@@ -4,6 +4,8 @@
 use super::*;
 use std::sync::Arc;
 
+pub(super) mod uniform;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct CpuStats {
     pub(super) dirty_pixels: u64,
