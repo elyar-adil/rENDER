@@ -154,7 +154,10 @@ mod tests {
         let display = list(32.0, 32.0, commands);
         assert!(eligible(&display, Color::WHITE));
         let actual = CpuRasterizer.rasterize(&display, Color::WHITE, &NoGlyphMasks);
-        assert_eq!(actual.diagnostics, [] as [render_core::paint::RasterDiagnostic; 0]);
+        assert_eq!(
+            actual.diagnostics,
+            [] as [render_core::paint::RasterDiagnostic; 0]
+        );
         assert_eq!(actual.surface.pixels(), expected.as_slice());
         let a = Color::rgba(255, 0, 0, 128);
         let b = Color::rgba(0, 0, 255, 128);

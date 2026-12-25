@@ -30,8 +30,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = "69e285f5d01ed7c15a32892bc24ed4c2ef2021a7"
-          test "$(git rev-parse HEAD^2^{tree})" = "03459fe54e27fe35e9a49e23340d2483d6492ed7"
+          test "$(git rev-parse HEAD^1)" = "bcc7eb1813f3944276789fae3b4ba86e26e11a58"
+          test "$(git rev-parse HEAD^2^{tree})" = "f30d02db4eb01f862e80324423a653ba471e095b"
           test "$(git rev-parse HEAD^2^1)" = "4ed887f7259509d155eee794e45cde70a3367d07"
           test "$(git diff --name-only HEAD^2 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
       - uses: dtolnay/rust-toolchain@stable
