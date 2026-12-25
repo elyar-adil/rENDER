@@ -10,7 +10,135 @@ env:
   CARGO_TARGET_DIR: target
 
 jobs:
+  gfx-alpha-repair-validation:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/gfx-alpha-repair'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "3"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "3"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact reviewed source parent and workflow-only child
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1^{tree})" = "c6071c0576f8a663199c604a4be0b76253aec498"
+          test "$(git rev-parse HEAD^1^1)" = "b9525cd37387253b2f223cddad40fa4995b44f30"
+          test "$(git diff --name-only HEAD^1 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          components: clippy, rustfmt
+      - name: Verify toolchain and install native AVIF and Mesa Vulkan validation dependencies
+        id: inputs
+        run: |
+          rustc --version
+          rustc --version | grep -E '^rustc 1\.101\.0 '
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libvulkan1 mesa-vulkan-drivers
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Exact alpha math, integer compute admission, opaque and image tile tests
+        id: pure
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p render-browser --lib graphics:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'test result: ok. 14 passed; 0 failed; 5 ignored;' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -E 'Finished.*test.*\[optimized\]' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'ALPHA_CHANNEL_PASS 16777216 exact combinations at opacity=1' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'ALPHA_CPU_RASTER_PASS 1024 exact pixels and ordered repeated blending' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'ALPHA_CPU_REPAIR_PASS 64 exact ordered transitions, 45632 pixels' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'graphics::alpha_compute::tests::repair::repair_replays_ordered_intersections_and_bounds_work ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'graphics::alpha_compute::tests::alpha_plan_rejects_unproved_geometry_and_expensive_scenes ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'graphics::alpha_compute::tests::alpha_batch_is_ordered_and_encodes_only_dirty_tiles ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'graphics::alpha_math::tests::alpha_scope_rejects_transparent_backdrop_and_unproved_commands ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'graphics::tests::ordered_tiles_dirty_only_when_exact_commands_change ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'graphics::tests::eligibility_rejects_whole_unsupported_scene ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'graphics::tests::eligibility_enforces_budgets_and_invalid_geometry ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'graphics::opaque_gpu::tests::batch_uploads_only_dirty_tile_geometry_in_order ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'graphics::image_scene::tests::immutable_catalog_reuses_identity_and_detects_same_id_replacement ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'graphics::image_scene::tests::negative_or_unknown_image_and_clip_state_reject_without_catalog_mutation ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'graphics::image_gpu::tests::image_batch_preserves_rect_image_order_and_exact_source_map ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+      - name: Actual direct GPU resident opaque tile readback
+        if: always() && steps.pure.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p render-browser --lib graphics::opaque_gpu::tests::resident_opaque_tiles_match_cpu_reference_and_replay_only_damage -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/gfx-opaque-readback.log"
+          grep -E 'GPU_OPAQUE_ADAPTER .*backend=Vulkan type=Cpu' "$RUNNER_TEMP/gfx-opaque-readback.log"
+          grep -F 'GPU_OPAQUE_PASS exact resident tile pixels and damage across 65x3, 257x129, DPR1/2' "$RUNNER_TEMP/gfx-opaque-readback.log"
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/gfx-opaque-readback.log"
+      - name: Actual direct GPU resident immutable image and rectangular clip readback
+        if: always() && steps.pure.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p render-browser --lib graphics::image_gpu::tests::resident_images_and_rect_clips_match_cpu_reference_and_cache_generation -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/gfx-image-readback.log"
+          grep -E 'GPU_IMAGE_ADAPTER .*backend=Vulkan type=Cpu' "$RUNNER_TEMP/gfx-image-readback.log"
+          grep -F 'GPU_IMAGE_PASS 1161903 exact pixels across 14 frames, DPR1/2, asset generations, clips and dirty replay' "$RUNNER_TEMP/gfx-image-readback.log"
+          test "$(grep -c '^GPU_IMAGE_DRAW ' "$RUNNER_TEMP/gfx-image-readback.log")" = 14
+          test "$(grep -c '^GPU_IMAGE_DRAW .*cpu_viewport_upload_bytes: 0' "$RUNNER_TEMP/gfx-image-readback.log")" = 14
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/gfx-image-readback.log"
+      - name: Actual ordered integer alpha compute resident texture readback
+        if: always() && steps.pure.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p render-browser --lib graphics::alpha_compute::tests::resident_alpha_compute_matches_cpu_pixels_order_damage_and_resize -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/gfx-alpha-compute-readback.log"
+          grep -E 'GPU_ALPHA_ADAPTER .*backend=Vulkan type=Cpu' "$RUNNER_TEMP/gfx-alpha-compute-readback.log"
+          grep -F 'GPU_ALPHA_COMPUTE_PASS exact resident pixels and damage, DPR1/2' "$RUNNER_TEMP/gfx-alpha-compute-readback.log"
+          test "$(grep -c '^GPU_ALPHA_DRAW ' "$RUNNER_TEMP/gfx-alpha-compute-readback.log")" = 15
+          test "$(grep -c '^GPU_ALPHA_DRAW .*cpu_viewport_upload_bytes: 0' "$RUNNER_TEMP/gfx-alpha-compute-readback.log")" = 15
+          test "$(grep -c '^GPU_ALPHA_DRAW .*dirty_tiles: 0, metadata_bytes: 0, command_bytes: 0, pixel_work: 0' "$RUNNER_TEMP/gfx-alpha-compute-readback.log")" = 2
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/gfx-alpha-compute-readback.log"
+      - name: Actual exact resident repair rectangle GPU/CPU readback
+        if: always() && steps.pure.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p render-browser --lib graphics::alpha_compute::tests::repair::resident_repair_matches_cpu_overlap_reorder_remove_move_edges_and_resize -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/gfx-alpha-repair-readback.log"
+          grep -E 'GPU_ALPHA_ADAPTER .*backend=Vulkan type=Cpu' "$RUNNER_TEMP/gfx-alpha-repair-readback.log"
+          grep -F 'GPU_ALPHA_REPAIR_PASS exact pixels across change, no-op, reorder, cross-tile move, removal, backdrop, resize and DPR2' "$RUNNER_TEMP/gfx-alpha-repair-readback.log"
+          test "$(grep -c '^GPU_ALPHA_REPAIR_DRAW ' "$RUNNER_TEMP/gfx-alpha-repair-readback.log")" = 11
+          test "$(grep -c '^GPU_ALPHA_REPAIR_DRAW .*cpu_viewport_upload_bytes: 0' "$RUNNER_TEMP/gfx-alpha-repair-readback.log")" = 11
+          test "$(grep -c '^GPU_ALPHA_REPAIR_DRAW .*dirty_tiles: 0, metadata_bytes: 0, command_bytes: 0, pixel_work: 0, cpu_viewport_upload_bytes: 0, dirty_pixels: 0, dispatch_invocations: 0' "$RUNNER_TEMP/gfx-alpha-repair-readback.log")" = 1
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/gfx-alpha-repair-readback.log"
+      - name: Optimized same-host direct primitive microbenchmark (software Vulkan only)
+        if: always() && steps.pure.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p render-browser --lib graphics::alpha_compute::tests::benchmark::bounded_direct_alpha_cpu_and_compute_benchmark -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/gfx-alpha-benchmark.log"
+          grep -E 'Finished.*test.*\[optimized\]' "$RUNNER_TEMP/gfx-alpha-benchmark.log"
+          grep -E 'GPU_ALPHA_ADAPTER .*backend=Vulkan type=Cpu' "$RUNNER_TEMP/gfx-alpha-benchmark.log"
+          grep -F 'GPU_ALPHA_BENCH_PASS four fixtures, seven paths, 21 samples each and exact pixel controls' "$RUNNER_TEMP/gfx-alpha-benchmark.log"
+          test "$(grep -c '^GPU_ALPHA_BENCH case=' "$RUNNER_TEMP/gfx-alpha-benchmark.log")" = 28
+          test "$(grep -c '^GPU_ALPHA_BENCH_SAMPLE ' "$RUNNER_TEMP/gfx-alpha-benchmark.log")" = 588
+          test "$(grep -c '^GPU_ALPHA_BENCH_SAMPLE .*path=Compute.*cpu_viewport_upload_bytes: 0' "$RUNNER_TEMP/gfx-alpha-benchmark.log")" = 336
+          test "$(grep -c '^GPU_ALPHA_BENCH_SAMPLE .*path=ComputeRepairDirty .*dirty_tiles: 1,.*dirty_pixels: 480, dispatch_invocations: 576' "$RUNNER_TEMP/gfx-alpha-benchmark.log")" = 84
+          test "$(grep -c '^GPU_ALPHA_BENCH_SAMPLE .*path=ComputeDirty .*dirty_tiles: 1,.*dirty_pixels: 16384, dispatch_invocations: 16384' "$RUNNER_TEMP/gfx-alpha-benchmark.log")" = 84
+          test "$(grep -c '^GPU_ALPHA_BENCH_SAMPLE .*path=ComputeDirty .*dirty_tiles: 1,' "$RUNNER_TEMP/gfx-alpha-benchmark.log")" = 84
+          test "$(grep -c '^GPU_ALPHA_BENCH_SAMPLE .*path=ComputeUnchanged .*dirty_tiles: 0, metadata_bytes: 0, command_bytes: 0, pixel_work: 0' "$RUNNER_TEMP/gfx-alpha-benchmark.log")" = 84
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/gfx-alpha-benchmark.log"
+      - name: Formatting
+        if: always() && steps.inputs.outcome == 'success'
+        run: cargo fmt --all --check
+      - name: Focused strict browser lint
+        if: always() && steps.inputs.outcome == 'success'
+        run: cargo clippy --locked -p render-browser --lib --tests -- -D warnings
+
   rust-core:
+    if: github.ref != 'refs/heads/validation/gfx-alpha-repair'
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +219,7 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
+    if: github.ref != 'refs/heads/validation/gfx-alpha-repair'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -158,6 +287,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
+    if: github.ref != 'refs/heads/validation/gfx-alpha-repair'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -233,7 +363,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always()
+    if: always() && github.ref != 'refs/heads/validation/gfx-alpha-repair'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -288,6 +418,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
+    if: github.ref != 'refs/heads/validation/gfx-alpha-repair'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
