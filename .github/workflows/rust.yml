@@ -11,6 +11,7 @@ env:
 
 jobs:
   rust-core:
+    if: github.ref != 'refs/heads/validation/http10-persistence'
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +92,7 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
+    if: github.ref != 'refs/heads/validation/http10-persistence'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -158,6 +160,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
+    if: github.ref != 'refs/heads/validation/http10-persistence'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -233,7 +236,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always()
+    if: always() && github.ref != 'refs/heads/validation/http10-persistence'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -288,6 +291,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
+    if: github.ref != 'refs/heads/validation/http10-persistence'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
@@ -473,3 +477,128 @@ jobs:
             ${{ runner.temp }}/wpt-css-flexbox-abspos-results.log
             ${{ runner.temp }}/wpt-flex-static-position-results.log
           if-no-files-found: error
+
+  # Temporary validation branch only. This is not a substitute for the
+  # normal Rust Core gates, and this workflow-only child must not be merged.
+  http10-transport-focused:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/http10-persistence'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: 1
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          components: rustfmt, clippy
+
+      - name: Verify reviewed source tree and exact pinned inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^^)" = 4070ef407d8c610e7fca3233e374a803c951284f
+          test "$(git rev-parse "$(git rev-parse HEAD^)^{tree}")" = db4ddeb878908874906196568923b61f4c44b474
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/rust.yml' ':!.github/workflows/perf.yml'
+          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
+          rustc --version --verbose
+          rustc --version | grep -F 'rustc 1.101.0 (4fe83d837'
+          cargo --version | grep -F 'cargo 1.101.0 (6b5fa4792'
+          sha256sum -c <<'EOF'
+          105f7a4b1683daaeade762959b7d5f801d4e43a11c349f57dc2614a990cb9abe  Cargo.lock
+          df97b642b6e4b7c59009b6d1bf6e082565aa9942317ea8bbb6a0739ab8c73b36  tests/real_site_tasks/Cargo.lock
+          86458a17eaac8444d4527d568d497e03b1db10c4814a5d031baedf1f92ca1412  vendor/ureq-proto-0.6.0/Cargo.lock
+          5d46e3d7c1b53445602b32e9e8b2b2c8fa28acf1d6a1e2594c57b92e9caa168c  vendor/ureq-proto-0.6.4/Cargo.lock
+          EOF
+
+      - name: Resolve both exact locked workspaces
+        id: metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > "$RUNNER_TEMP/root-metadata.json"
+          cargo metadata --manifest-path tests/real_site_tasks/Cargo.toml --locked --format-version 1 --filter-platform x86_64-unknown-linux-gnu > "$RUNNER_TEMP/standalone-metadata.json"
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, tomllib
+          root = pathlib.Path.cwd()
+          for label, lock, version, count in [
+              ("root", "Cargo.lock", "0.6.0", 389),
+              ("standalone", "tests/real_site_tasks/Cargo.lock", "0.6.4", 177),
+          ]:
+              previous = tomllib.loads(subprocess.check_output(
+                  ["git", "show", f"HEAD^^:{lock}"], text=True
+              ))
+              current = tomllib.loads(pathlib.Path(lock).read_text())
+              def index(doc):
+                  result = {(p["name"], p["version"]): p for p in doc["package"]}
+                  assert len(result) == len(doc["package"])
+                  return result
+              old, new = index(previous), index(current)
+              assert len(old) == len(new) == count and old.keys() == new.keys()
+              key = ("ureq-proto", version)
+              assert [k for k in old if old[k] != new[k]] == [key]
+              assert {k: v for k, v in old[key].items() if k not in ("source", "checksum")} == new[key]
+              data = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / f"{label}-metadata.json").read_text())
+              proto = [p for p in data["packages"] if p["name"] == "ureq-proto"]
+              assert len(proto) == 1 and proto[0]["version"] == version and proto[0]["source"] is None
+              assert pathlib.Path(proto[0]["manifest_path"]).resolve() == (root / "vendor" / f"ureq-proto-{version}" / "Cargo.toml").resolve()
+              assert any(n["id"] == proto[0]["id"] for n in data["resolve"]["nodes"])
+              print(f"{label}: exact {count} lock identities; resolved local ureq-proto {version}")
+          PY
+          git diff --exit-code -- Cargo.lock tests/real_site_tasks/Cargo.lock
+
+      - name: Pinned 0.6.0 upstream protocol cleanup tests
+        if: always() && steps.metadata.outcome == 'success'
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/vendor-proto-0.6.0
+        run: cargo test --manifest-path vendor/ureq-proto-0.6.0/Cargo.toml --locked --lib client::test::state_cleanup -- --nocapture
+
+      - name: Pinned 0.6.4 upstream protocol cleanup tests
+        if: always() && steps.metadata.outcome == 'success'
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target/vendor-proto-0.6.4
+        run: cargo test --manifest-path vendor/ureq-proto-0.6.4/Cargo.toml --locked --lib client::test::state_cleanup -- --nocapture
+
+      - name: Actual HTTP response persistence and no-replay regression
+        id: net-focused
+        if: always() && steps.metadata.outcome == 'success'
+        run: cargo test --locked -p render-net --test http10_persistence -- --nocapture --test-threads=1
+
+      - name: Full transport crate regression
+        if: always() && steps.net-focused.outcome == 'success'
+        run: cargo test --locked -p render-net
+
+      - name: Engine workspace formatting
+        if: always() && steps.metadata.outcome == 'success'
+        run: cargo fmt --all --check
+
+      - name: Vendor 0.6.0 formatting
+        if: always() && steps.metadata.outcome == 'success'
+        run: cargo fmt --manifest-path vendor/ureq-proto-0.6.0/Cargo.toml --check
+
+      - name: Vendor 0.6.4 formatting
+        if: always() && steps.metadata.outcome == 'success'
+        run: cargo fmt --manifest-path vendor/ureq-proto-0.6.4/Cargo.toml --check
+
+      - name: Focused transport lint
+        if: always() && steps.net-focused.outcome == 'success'
+        run: cargo clippy --locked -p render-net --all-targets -- -D warnings
+
+      - name: Confirm no lock or source modifications
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code -- Cargo.lock tests/real_site_tasks/Cargo.lock vendor/ureq-proto-0.6.0/Cargo.lock vendor/ureq-proto-0.6.4/Cargo.lock
+          git diff --exit-code
