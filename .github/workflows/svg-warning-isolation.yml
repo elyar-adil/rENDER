@@ -1,0 +1,145 @@
+name: SVG warning isolation (focused validation)
+
+on:
+  push:
+    branches: [validation/svg-warning-isolation]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: target
+
+jobs:
+  validation:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/svg-warning-isolation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: svg-warning-isolation
+
+      - name: Actual release tests, including mixed warning owners
+        run: |
+          set -euo pipefail
+          mkdir -p svg-warning-evidence
+          git rev-parse HEAD > svg-warning-evidence/child-commit.txt
+          git rev-parse HEAD:crates/render-core/src/document.rs > svg-warning-evidence/document-blob.txt
+          git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs > svg-warning-evidence/used-size-blob.txt
+          test "$(cat svg-warning-evidence/document-blob.txt)" = a3b3556fb86846a054d0ee95f026092bc51287a8
+          test "$(cat svg-warning-evidence/used-size-blob.txt)" = 45a4339479882e48f28b58609c507dbcd513ebf1
+          test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
+          RENDER_STAGE_TIMING=1 cargo test --locked --release -p render-core svg_used_size -- --nocapture 2>&1 | tee svg-warning-evidence/used-size-tests.log
+          test "$(grep -Fc 'stage inline-svg-plan: roots=27 eligible=25 legacy_rasters=2 legacy_diagnostics=2' svg-warning-evidence/used-size-tests.log)" -eq 2
+          cargo test --locked --release -p render-core image::inline_svg:: -- --nocapture 2>&1 | tee svg-warning-evidence/legacy-inline-tests.log
+
+      - name: Paired existing generic SVG release benchmark
+        run: |
+          set -euo pipefail
+          for dpr in 1 2; do
+            for mode in legacy actual; do
+              out="$PWD/svg-warning-evidence/d$dpr-$mode"
+              mkdir -p "$out"
+              RENDER_STAGE_TIMING=1 SVG_USED_SIZE_BENCH_MODE="$mode" SVG_USED_SIZE_BENCH_DPR="$dpr" SVG_USED_SIZE_BENCH_OUTPUT="$out" cargo test --locked --release -p render-core svg_used_size_release_benchmark -- --ignored --nocapture 2>&1 | tee "$out/run.log"
+            done
+            for pass in 0 1; do
+              cmp "svg-warning-evidence/d$dpr-legacy/pass-$pass.rgba" "svg-warning-evidence/d$dpr-actual/pass-$pass.rgba"
+              cmp "svg-warning-evidence/d$dpr-legacy/pass-$pass.csv" "svg-warning-evidence/d$dpr-actual/pass-$pass.csv"
+            done
+          done
+
+      - name: Offline Chromium geometry and solid pixels of generated icons
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/svg-reference"
+          "$RUNNER_TEMP/svg-reference/bin/pip" install playwright pillow
+          "$RUNNER_TEMP/svg-reference/bin/python" - <<'PY'
+          from io import BytesIO
+          from pathlib import Path
+          import shutil
+          from PIL import Image
+          from playwright.sync_api import sync_playwright
+          base = Path("svg-warning-evidence")
+          chrome = shutil.which("google-chrome") or shutil.which("chromium")
+          assert chrome, "runner must have Chromium"
+          with sync_playwright() as p:
+              browser = p.chromium.launch(executable_path=chrome, headless=True)
+              for dpr in (1, 2):
+                  folder = base / f"d{dpr}-actual"
+                  context = browser.new_context(viewport={"width": 160, "height": 160},
+                                                device_scale_factor=dpr, service_workers="block")
+                  context.route("**/*", lambda route: route.abort())
+                  page = context.new_page()
+                  page.set_content((folder / "fixture.html").read_text())
+                  geometry = page.locator("svg").evaluate_all("""nodes => nodes.map(n => {
+                      const r=n.getBoundingClientRect();
+                      return [n.id,r.x,r.y,r.width,r.height].join(",");
+                  }).sort()""")
+                  assert geometry == (folder / "pass-0.csv").read_text().splitlines(), geometry
+                  screenshot = page.screenshot()
+                  (folder / "chromium.png").write_bytes(screenshot)
+                  image = Image.open(BytesIO(screenshot)).convert("RGBA")
+                  actual = Image.frombytes("RGBA", (160*dpr, 160*dpr),
+                                           (folder / "pass-0.rgba").read_bytes())
+                  for i in range(25):
+                      x = (i % 5) * 32
+                      y = (i // 5) * 32
+                      for dx,dy,expected in ((8,8,(22,70,173,255)), (1,1,(255,255,255,255))):
+                          pixel = ((x+dx)*dpr,(y+dy)*dpr)
+                          assert image.getpixel(pixel) == actual.getpixel(pixel) == expected
+                  context.close()
+              browser.close()
+          print("Chromium geometry: 25/25 per DPR; 50 stable solid samples per DPR")
+          PY
+
+      - name: Actual production release compile
+        run: cargo build --locked --release -p render-browser --bin render-headless
+
+      - name: Formatting (independent of test result)
+        if: always()
+        run: cargo fmt --all --check
+
+      - name: Strict lint (independent of formatting result)
+        if: always()
+        run: cargo clippy --locked -p render-core --all-targets -- -D warnings
+
+      - name: Site neutrality and lock
+        if: always()
+        run: |
+          python tools/check_site_neutrality_test.py
+          python tools/check_site_neutrality.py
+          git diff --exit-code -- Cargo.lock
+
+      - name: Generic validation evidence (no website data)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-warning-isolation-${{ github.run_id }}
+          path: svg-warning-evidence/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Generic production binary
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-warning-isolation-headless-${{ github.run_id }}
+          path: target/release/render-headless
+          if-no-files-found: error
+          retention-days: 7
