@@ -1,0 +1,84 @@
+name: Actual combined SVG index and shared RGBA generic diagnostic
+on:
+  push:
+    branches: [validation/svg-index-shared-combined]
+permissions:
+  contents: read
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target-svg-combined
+  CARGO_TERM_COLOR: always
+jobs:
+  measured:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/svg-index-shared-combined'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify exact combined production parent and SVG source
+        run: |
+          test "$(git rev-parse HEAD^)" = 9ca1b67f004ca39e967d0a514a6d156e10fc0f4a
+          test "$(git rev-parse HEAD:crates/render-core/src/image.rs)" = b520d47eed1bfa47af0034759f4fe83c26126ac1
+          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 60f73ac2d76620bfea4cc82d21adeac882b5225c
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = 6a79f9ba963eabc7094b9741a3713dd120b3e5e6
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 45a4339479882e48f28b58609c507dbcd513ebf1
+          test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
+          printf '%s\n' crates/render-core/src/image.rs crates/render-core/src/image/inline_svg.rs crates/render-core/src/image/svg.rs > "$RUNNER_TEMP/expected-source.txt"
+          git diff --name-only 379846193231bbe9ed00e48aa8b51a534f7b652f HEAD^ > "$RUNNER_TEMP/actual-source.txt"
+          diff -u "$RUNNER_TEMP/expected-source.txt" "$RUNNER_TEMP/actual-source.txt"
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk time
+          pkg-config --atleast-version=1.3.0 dav1d
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: svg-index-shared-combined
+      - name: Actual combined release engine accounting and SVG controls
+        run: |
+          set -euo pipefail
+          mkdir -p svg-combined-evidence
+          cargo test --locked --release -p render-core --lib -- --nocapture | tee svg-combined-evidence/core.log
+          grep -F 'svg_shared_pixels_verified: install=2 store_snapshot=2 logical_owner_bytes=768' svg-combined-evidence/core.log
+      - name: Build actual distinct combined and same-raster baseline
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p render-browser --bin render-headless
+          install -m 0755 "$CARGO_TARGET_DIR/release/render-headless" "$RUNNER_TEMP/svg-candidate-headless"
+          git worktree add --detach "$RUNNER_TEMP/svg-base" 379846193231bbe9ed00e48aa8b51a534f7b652f
+          test "$(git -C "$RUNNER_TEMP/svg-base" rev-parse HEAD)" = 379846193231bbe9ed00e48aa8b51a534f7b652f
+          CARGO_TARGET_DIR="$RUNNER_TEMP/svg-combined-base-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/svg-base/Cargo.toml" -p render-browser --bin render-headless
+          install -m 0755 "$RUNNER_TEMP/svg-combined-base-target/release/render-headless" "$RUNNER_TEMP/svg-base-headless"
+          test "$(sha256sum "$RUNNER_TEMP/svg-base-headless" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/svg-candidate-headless" | cut -d' ' -f1)"
+      - name: Actual same-host generic one/two preparation duplicate and unique ABBA
+        run: |
+          python -m venv "$RUNNER_TEMP/svg-combined-reference"
+          "$RUNNER_TEMP/svg-combined-reference/bin/pip" install playwright pillow
+          "$RUNNER_TEMP/svg-combined-reference/bin/python" tools/svg_index_shared_combined.py --base "$RUNNER_TEMP/svg-base-headless" --candidate "$RUNNER_TEMP/svg-candidate-headless" --out svg-combined-evidence/paired
+          git rev-parse HEAD^ > svg-combined-evidence/production-source.txt
+          sha256sum "$RUNNER_TEMP/svg-base-headless" "$RUNNER_TEMP/svg-candidate-headless" > svg-combined-evidence/headless-sha256.txt
+      - name: Site neutrality and lock
+        if: always()
+        run: |
+          python tools/check_site_neutrality_test.py
+          python tools/check_site_neutrality.py
+          git diff --exit-code -- Cargo.lock
+      - name: Generic combined actual evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-index-shared-combined-${{ github.run_id }}
+          path: svg-combined-evidence/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Generic exact combined production headless
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-index-shared-combined-headless-${{ github.run_id }}
+          path: ${{ runner.temp }}/svg-candidate-headless
+          retention-days: 7
+          if-no-files-found: error
