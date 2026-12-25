@@ -95,16 +95,26 @@ fn target_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textu
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
 
 fn extent(width: u32, height: u32) -> wgpu::Extent3d {
-    wgpu::Extent3d { width, height, depth_or_array_layers: 1 }
+    wgpu::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    }
 }
 
-fn bind_asset(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, texture: &wgpu::Texture) -> wgpu::BindGroup {
+fn bind_asset(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    texture: &wgpu::Texture,
+) -> wgpu::BindGroup {
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("rENDER opaque image texture binding"),
@@ -127,10 +137,26 @@ fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> wgpu::Rend
         immediate_size: 0,
     });
     let attributes = [
-        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 0 },
-        wgpu::VertexAttribute { format: wgpu::VertexFormat::Unorm8x4, offset: 16, shader_location: 1 },
-        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32x4, offset: 20, shader_location: 2 },
-        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint32, offset: 36, shader_location: 3 },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x4,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Unorm8x4,
+            offset: 16,
+            shader_location: 1,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Uint32x4,
+            offset: 20,
+            shader_location: 2,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Uint32,
+            offset: 36,
+            shader_location: 3,
+        },
     ];
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("rENDER ordered opaque image/rectangle pipeline"),
@@ -187,15 +213,34 @@ impl<'a> ResidentImageScene<'a> {
         let pipeline = pipeline(device, &layout);
         let dummy_texture = asset_texture(device, 1, 1);
         let dummy = bind_asset(device, &layout, &dummy_texture);
-        Self { device, queue, pipeline, layout, _dummy_texture: dummy_texture, dummy, texture: None, assets: Vec::new(), previous: None }
+        Self {
+            device,
+            queue,
+            pipeline,
+            layout,
+            _dummy_texture: dummy_texture,
+            dummy,
+            texture: None,
+            assets: Vec::new(),
+            previous: None,
+        }
     }
 
     fn sync_assets(&mut self, scene: &ImageScene, stats: &mut ImageDrawStats) {
         let old_count = self.assets.len();
-        self.assets.retain(|entry| scene.assets.iter().any(|asset| same_asset(&entry.snapshot, asset)));
+        self.assets.retain(|entry| {
+            scene
+                .assets
+                .iter()
+                .any(|asset| same_asset(&entry.snapshot, asset))
+        });
         stats.evicted_assets = old_count - self.assets.len();
         for asset in &scene.assets {
-            if self.assets.iter().any(|entry| same_asset(&entry.snapshot, asset)) {
+            if self
+                .assets
+                .iter()
+                .any(|entry| same_asset(&entry.snapshot, asset))
+            {
                 continue;
             }
             let texture = asset_texture(self.device, asset.width, asset.height);
@@ -215,26 +260,50 @@ impl<'a> ResidentImageScene<'a> {
                 extent(asset.width, asset.height),
             );
             let binding = bind_asset(self.device, &self.layout, &texture);
-            self.assets.push(GpuAsset { snapshot: Arc::clone(asset), _texture: texture, binding });
+            self.assets.push(GpuAsset {
+                snapshot: Arc::clone(asset),
+                _texture: texture,
+                binding,
+            });
             stats.asset_uploads += 1;
             stats.asset_upload_bytes += asset.rgba.len();
         }
-        stats.resident_asset_bytes = self.assets.iter().map(|entry| entry.snapshot.rgba.len()).sum();
+        stats.resident_asset_bytes = self
+            .assets
+            .iter()
+            .map(|entry| entry.snapshot.rgba.len())
+            .sum();
     }
 
     fn render(&mut self, scene: &ImageScene) -> Result<ImageDrawStats, String> {
         let limits = self.device.limits();
-        if scene.width > limits.max_texture_dimension_2d || scene.height > limits.max_texture_dimension_2d
-            || scene.assets.iter().any(|asset| asset.width > limits.max_texture_dimension_2d || asset.height > limits.max_texture_dimension_2d)
+        if scene.width > limits.max_texture_dimension_2d
+            || scene.height > limits.max_texture_dimension_2d
+            || scene.assets.iter().any(|asset| {
+                asset.width > limits.max_texture_dimension_2d
+                    || asset.height > limits.max_texture_dimension_2d
+            })
         {
             return Err("image tile texture exceeds adapter dimensions".to_owned());
         }
-        let recreate = self.previous.as_ref().is_none_or(|old| old.width != scene.width || old.height != scene.height);
-        let dirty = scene.dirty_indices(if recreate { None } else { self.previous.as_ref() });
-        let mut stats = ImageDrawStats { total_tiles: scene.tiles.len(), dirty_tiles: dirty.len(), ..ImageDrawStats::default() };
+        let recreate = self
+            .previous
+            .as_ref()
+            .is_none_or(|old| old.width != scene.width || old.height != scene.height);
+        let dirty = scene.dirty_indices(if recreate {
+            None
+        } else {
+            self.previous.as_ref()
+        });
+        let mut stats = ImageDrawStats {
+            total_tiles: scene.tiles.len(),
+            dirty_tiles: dirty.len(),
+            ..ImageDrawStats::default()
+        };
         // Check the entire geometry budget before mutating texture state.
         let batch = build_batch(scene, &dirty)?;
-        let bytes = u64::try_from(batch.bytes.len()).map_err(|_| "image tile geometry overflow".to_owned())?;
+        let bytes = u64::try_from(batch.bytes.len())
+            .map_err(|_| "image tile geometry overflow".to_owned())?;
         if bytes > limits.max_buffer_size {
             return Err("image tile geometry exceeds adapter limit".to_owned());
         }
@@ -246,7 +315,10 @@ impl<'a> ResidentImageScene<'a> {
         if recreate {
             self.texture = Some(target_texture(self.device, scene.width, scene.height));
         }
-        let target = self.texture.as_ref().ok_or_else(|| "missing resident image tile target".to_owned())?;
+        let target = self
+            .texture
+            .as_ref()
+            .ok_or_else(|| "missing resident image tile target".to_owned())?;
         let instances = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rENDER ordered image tile instances"),
             size: bytes,
@@ -269,13 +341,24 @@ impl<'a> ResidentImageScene<'a> {
         recreate: bool,
     ) -> Result<(), String> {
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("rENDER image tile replay"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view, depth_slice: None, resolve_target: None,
-                    ops: wgpu::Operations { load: if recreate { wgpu::LoadOp::Clear(wgpu::Color::BLACK) } else { wgpu::LoadOp::Load }, store: wgpu::StoreOp::Store },
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: if recreate {
+                            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+                        } else {
+                            wgpu::LoadOp::Load
+                        },
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -286,9 +369,19 @@ impl<'a> ResidentImageScene<'a> {
             pass.set_vertex_buffer(0, instances.slice(..));
             for draw in &batch.draws {
                 let bounds = draw.scissor;
-                pass.set_scissor_rect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top);
+                pass.set_scissor_rect(
+                    bounds.left,
+                    bounds.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                );
                 let binding = if let Some(asset) = &draw.asset {
-                    &self.assets.iter().find(|entry| same_asset(&entry.snapshot, asset)).ok_or_else(|| "missing resident asset".to_owned())?.binding
+                    &self
+                        .assets
+                        .iter()
+                        .find(|entry| same_asset(&entry.snapshot, asset))
+                        .ok_or_else(|| "missing resident asset".to_owned())?
+                        .binding
                 } else {
                     &self.dummy
                 };
@@ -299,7 +392,6 @@ impl<'a> ResidentImageScene<'a> {
         self.queue.submit(Some(encoder.finish()));
         Ok(())
     }
-
 }
 
 struct Draw {
@@ -318,14 +410,43 @@ fn build_batch(scene: &ImageScene, dirty: &[usize]) -> Result<Batch, String> {
     let mut batch = Batch::default();
     for &index in dirty {
         let tile = &scene.tiles[index];
-        push_draw(&mut batch, tile.bounds, tile.bounds, scene.background, [0; 4], None, scene)?;
+        push_draw(
+            &mut batch,
+            tile.bounds,
+            tile.bounds,
+            scene.background,
+            [0; 4],
+            None,
+            scene,
+        )?;
         for command in &tile.commands {
             match command {
                 TileCommand::Rect(rect) => {
-                    push_draw(&mut batch, tile.bounds, rect.bounds, rect.rgba, [0; 4], None, scene)?;
+                    push_draw(
+                        &mut batch,
+                        tile.bounds,
+                        rect.bounds,
+                        rect.rgba,
+                        [0; 4],
+                        None,
+                        scene,
+                    )?;
                 }
-                TileCommand::Image { bounds, source_x, source_y, asset } => {
-                    push_draw(&mut batch, tile.bounds, *bounds, [255; 4], [*source_x, *source_y, bounds.left, bounds.top], Some(Arc::clone(asset)), scene)?;
+                TileCommand::Image {
+                    bounds,
+                    source_x,
+                    source_y,
+                    asset,
+                } => {
+                    push_draw(
+                        &mut batch,
+                        tile.bounds,
+                        *bounds,
+                        [255; 4],
+                        [*source_x, *source_y, bounds.left, bounds.top],
+                        Some(Arc::clone(asset)),
+                        scene,
+                    )?;
                 }
             }
         }
@@ -333,7 +454,10 @@ fn build_batch(scene: &ImageScene, dirty: &[usize]) -> Result<Batch, String> {
     Ok(batch)
 }
 
-#[allow(clippy::cast_precision_loss, reason = "bounded integer device coordinates")]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "bounded integer device coordinates"
+)]
 fn push_draw(
     batch: &mut Batch,
     scissor: PixelRect,
@@ -343,26 +467,38 @@ fn push_draw(
     asset: Option<Arc<ImageAsset>>,
     scene: &ImageScene,
 ) -> Result<(), String> {
-    let index = u32::try_from(batch.draws.len()).map_err(|_| "image tile draw count overflow".to_owned())?;
+    let index = u32::try_from(batch.draws.len())
+        .map_err(|_| "image tile draw count overflow".to_owned())?;
     let x = |pixel: u32| (pixel as f32 / scene.width as f32) * 2.0 - 1.0;
     let y = |pixel: u32| 1.0 - (pixel as f32 / scene.height as f32) * 2.0;
-    for edge in [x(bounds.left), y(bounds.top), x(bounds.right), y(bounds.bottom)] {
+    for edge in [
+        x(bounds.left),
+        y(bounds.top),
+        x(bounds.right),
+        y(bounds.bottom),
+    ] {
         batch.bytes.extend_from_slice(&edge.to_le_bytes());
     }
     batch.bytes.extend_from_slice(&color);
     for value in mapping {
         batch.bytes.extend_from_slice(&value.to_le_bytes());
     }
-    batch.bytes.extend_from_slice(&u32::from(asset.is_some()).to_le_bytes());
-    batch.draws.push(Draw { scissor, index, asset });
+    batch
+        .bytes
+        .extend_from_slice(&u32::from(asset.is_some()).to_le_bytes());
+    batch.draws.push(Draw {
+        scissor,
+        index,
+        asset,
+    });
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graphics::image_scene::{Catalog, ImageScene};
     use crate::graphics::image_scene::tests::{clip_item, image_item, install_image};
+    use crate::graphics::image_scene::{Catalog, ImageScene};
     use crate::graphics::tests::{item, list};
     use render_core::dom::{Dom, NodeId};
     use render_core::image::{ImageResources, ImageSource};
@@ -379,9 +515,13 @@ mod tests {
             compatible_surface: None,
             force_fallback_adapter: false,
             apply_limit_buckets: false,
-        })).expect("GPU_IMAGE_UNAVAILABLE: no compatible wgpu adapter");
+        }))
+        .expect("GPU_IMAGE_UNAVAILABLE: no compatible wgpu adapter");
         let info = adapter.get_info();
-        eprintln!("GPU_IMAGE_ADAPTER name={} backend={:?} type={:?}", info.name, info.backend, info.device_type);
+        eprintln!(
+            "GPU_IMAGE_ADAPTER name={} backend={:?} type={:?}",
+            info.name, info.backend, info.device_type
+        );
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .expect("GPU_IMAGE_UNAVAILABLE: no usable wgpu device")
     }
@@ -407,17 +547,36 @@ mod tests {
         ];
         if image_visible {
             let x = if moved { 128.0 } else { 124.0 };
-            items.push(image_item(owner, resource, rect(x, 124.0, 12.0, 8.0), rect(2.0, 1.0, 12.0, 8.0), 3));
+            items.push(image_item(
+                owner,
+                resource,
+                rect(x, 124.0, 12.0, 8.0),
+                rect(2.0, 1.0, 12.0, 8.0),
+                3,
+            ));
         }
-        items.push(item(rect(130.0, 126.0, 3.0, 2.0), Color::rgb(12, 211, 90), 4));
+        items.push(item(
+            rect(130.0, 126.0, 3.0, 2.0),
+            Color::rgb(12, 211, 90),
+            4,
+        ));
         items.push(clip_item(nested, false, 5));
         items.push(clip_item(clip, false, 6));
         list(257.0 * scale + f32::from(extra_width), 129.0 * scale, items)
     }
 
-    fn assert_cpu_pixels(renderer: &ResidentImageScene<'_>, display: &DisplayList, images: &ImageResources, background: Color) -> usize {
+    fn assert_cpu_pixels(
+        renderer: &ResidentImageScene<'_>,
+        display: &DisplayList,
+        images: &ImageResources,
+        background: Color,
+    ) -> usize {
         let expected = CpuRasterizer.rasterize_viewport_with_images(
-            display, background, &NoGlyphMasks, PhysicalPoint::default(), Some(images),
+            display,
+            background,
+            &NoGlyphMasks,
+            PhysicalPoint::default(),
+            Some(images),
         );
         assert_eq!(expected.diagnostics, []);
         let width = expected.surface.width();
@@ -429,7 +588,9 @@ mod tests {
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let mut encoder = renderer.device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        let mut encoder = renderer
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: renderer.texture.as_ref().unwrap(),
@@ -439,7 +600,11 @@ mod tests {
             },
             wgpu::TexelCopyBufferInfo {
                 buffer: &readback,
-                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(height) },
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row_bytes),
+                    rows_per_image: Some(height),
+                },
             },
             extent(width, height),
         );
@@ -449,15 +614,24 @@ mod tests {
         slice.map_async(wgpu::MapMode::Read, move |result| {
             tx.send(result).expect("image readback receiver");
         });
-        renderer.device.poll(wgpu::PollType::wait_indefinitely()).expect("image readback poll");
-        rx.recv_timeout(std::time::Duration::from_secs(10)).expect("image readback callback").expect("map image readback");
+        renderer
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("image readback poll");
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("image readback callback")
+            .expect("map image readback");
         let actual = slice.get_mapped_range().expect("mapped image readback");
         let row_bytes = usize::try_from(row_bytes).unwrap();
         let width = usize::try_from(width).unwrap();
         for (y, row) in expected.surface.pixels().chunks_exact(width).enumerate() {
             for (x, color) in row.iter().enumerate() {
                 let offset = y * row_bytes + x * 4;
-                assert_eq!(&actual[offset..offset + 4], &[color.red, color.green, color.blue, color.alpha], "at {x},{y}");
+                assert_eq!(
+                    &actual[offset..offset + 4],
+                    &[color.red, color.green, color.blue, color.alpha],
+                    "at {x},{y}"
+                );
             }
         }
         drop(actual);
@@ -472,7 +646,8 @@ mod tests {
         images: &ImageResources,
         pixels: &mut usize,
     ) -> ImageDrawStats {
-        let scene = ImageScene::lower(display, Color::WHITE, images, catalog).expect("image fixture eligible");
+        let scene = ImageScene::lower(display, Color::WHITE, images, catalog)
+            .expect("image fixture eligible");
         let stats = renderer.render(&scene).expect("direct GPU image scene");
         assert_eq!(stats.cpu_viewport_upload_bytes, 0);
         assert_eq!(stats.geometry_bytes, stats.draw_calls * INSTANCE_BYTES);
@@ -490,14 +665,20 @@ mod tests {
         let image = image_item(owner, id, r, PhysicalRect::new(2.0, 2.0, 4.0, 4.0), 1);
         let top = item(PhysicalRect::new(128.0, 128.0, 1.0, 1.0), Color::BLACK, 2);
         let display = list(257.0, 129.0, vec![image, top]);
-        let plan = ImageScene::lower(&display, Color::WHITE, &resources, &mut Catalog::default()).unwrap();
+        let plan =
+            ImageScene::lower(&display, Color::WHITE, &resources, &mut Catalog::default()).unwrap();
         let batch = build_batch(&plan, &[4]).unwrap();
         assert_eq!(batch.draws.len(), 3);
         assert!(batch.draws[0].asset.is_none());
         assert!(batch.draws[1].asset.is_some());
         assert!(batch.draws[2].asset.is_none());
         // Image source offset advances by (2, 2) when clipped to tile (128,128).
-        let map = batch.bytes[INSTANCE_BYTES + 20..INSTANCE_BYTES + 36].chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).collect::<Vec<_>>();
+        let map = batch.bytes[INSTANCE_BYTES + 20..INSTANCE_BYTES + 36]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|v| u32::from_le_bytes(*v))
+            .collect::<Vec<_>>();
         assert_eq!(map, [4, 4, 128, 128]);
     }
 
@@ -509,7 +690,14 @@ mod tests {
         let asset_width = 32 * u32::from(dpr);
         let asset_height = 16 * u32::from(dpr);
         let asset_bytes = usize::try_from(asset_width * asset_height * 4).unwrap();
-        let (first, id) = install_image(owner, asset_width, asset_height, 11, 255, ImageSource::Element);
+        let (first, id) = install_image(
+            owner,
+            asset_width,
+            asset_height,
+            11,
+            255,
+            ImageSource::Element,
+        );
         let normal = fixture(dpr, 0, owner, id, false, true);
         let initial = checked(&mut renderer, &mut catalog, &normal, &first, pixels);
         assert_eq!(initial.dirty_tiles, initial.total_tiles);
@@ -532,7 +720,14 @@ mod tests {
         assert_eq!(resized_stats.dirty_tiles, resized_stats.total_tiles);
         assert_eq!(resized_stats.asset_uploads, 0);
         assert_eq!(resized_stats.asset_upload_bytes, 0);
-        let (replacement, same_id) = install_image(owner, asset_width, asset_height, 97, 255, ImageSource::Element);
+        let (replacement, same_id) = install_image(
+            owner,
+            asset_width,
+            asset_height,
+            97,
+            255,
+            ImageSource::Element,
+        );
         assert_eq!(same_id, id);
         let replaced = checked(&mut renderer, &mut catalog, &resized, &replacement, pixels);
         assert_eq!(replaced.asset_uploads, 1);
@@ -559,6 +754,8 @@ mod tests {
             exercise_dpr(&device, &queue, dpr, &mut pixels);
         }
         assert_eq!(pixels, 1_161_903);
-        eprintln!("GPU_IMAGE_PASS {pixels} exact pixels across 14 frames, DPR1/2, asset generations, clips and dirty replay");
+        eprintln!(
+            "GPU_IMAGE_PASS {pixels} exact pixels across 14 frames, DPR1/2, asset generations, clips and dirty replay"
+        );
     }
 }

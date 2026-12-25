@@ -73,8 +73,12 @@ fn device_rect(rect: PhysicalRect) -> Result<PixelRect, Ineligible> {
     let height = integer(rect.size.height).ok_or(Ineligible::Geometry)?;
     let right = integer(rect.right()).ok_or(Ineligible::Geometry)?;
     let bottom = integer(rect.bottom()).ok_or(Ineligible::Geometry)?;
-    if left < 0 || top < 0 || width <= 0 || height <= 0
-        || left.checked_add(width) != Some(right) || top.checked_add(height) != Some(bottom)
+    if left < 0
+        || top < 0
+        || width <= 0
+        || height <= 0
+        || left.checked_add(width) != Some(right)
+        || top.checked_add(height) != Some(bottom)
     {
         return Err(Ineligible::Geometry);
     }
@@ -86,8 +90,12 @@ fn device_rect(rect: PhysicalRect) -> Result<PixelRect, Ineligible> {
     })
 }
 
-fn width(bounds: PixelRect) -> u32 { bounds.right - bounds.left }
-fn height(bounds: PixelRect) -> u32 { bounds.bottom - bounds.top }
+fn width(bounds: PixelRect) -> u32 {
+    bounds.right - bounds.left
+}
+fn height(bounds: PixelRect) -> u32 {
+    bounds.bottom - bounds.top
+}
 
 fn still_source(
     images: &ImageResources,
@@ -98,7 +106,9 @@ fn still_source(
     // matching element's still-image metadata, never a live frame/canvas,
     // animated resource, unknown id or unresolved node association.
     let owner = item.source.ok_or(Ineligible::UnsupportedCommand)?;
-    let loaded = images.get_for_node(owner).ok_or(Ineligible::UnsupportedCommand)?;
+    let loaded = images
+        .get_for_node(owner)
+        .ok_or(Ineligible::UnsupportedCommand)?;
     if loaded.id != paint.resource
         || loaded.key.source != ImageSource::Element
         || loaded.animation.is_some()
@@ -107,7 +117,9 @@ fn still_source(
     {
         return Err(Ineligible::UnsupportedCommand);
     }
-    let source = images.get_shared(paint.resource).ok_or(Ineligible::UnsupportedCommand)?;
+    let source = images
+        .get_shared(paint.resource)
+        .ok_or(Ineligible::UnsupportedCommand)?;
     if !Arc::ptr_eq(&source, &loaded.image) {
         return Err(Ineligible::UnsupportedCommand);
     }
@@ -115,8 +127,10 @@ fn still_source(
 }
 
 fn packed_bytes(source: &DecodedImage) -> Result<usize, Ineligible> {
-    if source.width() == 0 || source.height() == 0
-        || source.width() > MAX_AXIS || source.height() > MAX_AXIS
+    if source.width() == 0
+        || source.height() == 0
+        || source.width() > MAX_AXIS
+        || source.height() > MAX_AXIS
     {
         return Err(Ineligible::Geometry);
     }
@@ -143,7 +157,12 @@ struct Lowering<'a> {
 }
 
 impl Lowering<'_> {
-    fn asset(&mut self, item: &DisplayItem, paint: &ImagePaint, resources: &ImageResources) -> Result<Arc<ImageAsset>, Ineligible> {
+    fn asset(
+        &mut self,
+        item: &DisplayItem,
+        paint: &ImagePaint,
+        resources: &ImageResources,
+    ) -> Result<Arc<ImageAsset>, Ineligible> {
         let source = still_source(resources, item, paint)?;
         let id = paint.resource.0;
         if let Some(entry) = self.next.get(&id) {
@@ -158,11 +177,18 @@ impl Lowering<'_> {
         if self.bytes > MAX_ASSET_BYTES || self.next.len() >= MAX_ASSETS {
             return Err(Ineligible::Budget);
         }
-        let asset = if let Some(old) = self.previous.entries.get(&id).filter(|old| Arc::ptr_eq(&old.source, &source)) {
+        let asset = if let Some(old) = self
+            .previous
+            .entries
+            .get(&id)
+            .filter(|old| Arc::ptr_eq(&old.source, &source))
+        {
             Arc::clone(&old.asset)
         } else {
             let pixels = source.pixels();
-            if pixels.len().checked_mul(4) != Some(bytes) || pixels.iter().any(|p| p.alpha != u8::MAX) {
+            if pixels.len().checked_mul(4) != Some(bytes)
+                || pixels.iter().any(|p| p.alpha != u8::MAX)
+            {
                 return Err(Ineligible::UnsupportedCommand);
             }
             let mut rgba = Vec::with_capacity(bytes);
@@ -178,7 +204,13 @@ impl Lowering<'_> {
                 rgba: rgba.into(),
             })
         };
-        self.next.insert(id, CatalogEntry { source, asset: Arc::clone(&asset) });
+        self.next.insert(
+            id,
+            CatalogEntry {
+                source,
+                asset: Arc::clone(&asset),
+            },
+        );
         Ok(asset)
     }
 }
@@ -204,8 +236,16 @@ impl VisibleCommand {
     fn clip_to_tile(&self, tile: PixelRect) -> Option<TileCommand> {
         let bounds = self.bounds().intersect(tile)?;
         Some(match self {
-            Self::Rect(rect) => TileCommand::Rect(OpaqueRect { bounds, rgba: rect.rgba }),
-            Self::Image { source, destination, asset, .. } => TileCommand::Image {
+            Self::Rect(rect) => TileCommand::Rect(OpaqueRect {
+                bounds,
+                rgba: rect.rgba,
+            }),
+            Self::Image {
+                source,
+                destination,
+                asset,
+                ..
+            } => TileCommand::Image {
                 bounds,
                 source_x: source.left + (bounds.left - destination.left),
                 source_y: source.top + (bounds.top - destination.top),
@@ -227,9 +267,14 @@ fn lower_item(
                 return Err(Ineligible::UnsupportedCommand);
             }
             let device = device_rect(*rect)?;
-            Ok(active_clip.and_then(|clip| device.intersect(clip)).map(|bounds| {
-                VisibleCommand::Rect(OpaqueRect { bounds, rgba: to_rgba(*color) })
-            }))
+            Ok(active_clip
+                .and_then(|clip| device.intersect(clip))
+                .map(|bounds| {
+                    VisibleCommand::Rect(OpaqueRect {
+                        bounds,
+                        rgba: to_rgba(*color),
+                    })
+                }))
         }
         DisplayCommand::Image(paint) => {
             if item.bounds != paint.destination {
@@ -248,7 +293,12 @@ fn lower_item(
                 return Ok(None);
             };
             lower.used.insert(asset.resource);
-            Ok(Some(VisibleCommand::Image { bounds, source, destination, asset }))
+            Ok(Some(VisibleCommand::Image {
+                bounds,
+                source,
+                destination,
+                asset,
+            }))
         }
         _ => Err(Ineligible::UnsupportedCommand),
     }
@@ -271,17 +321,30 @@ impl ImageScene {
         if background.alpha != u8::MAX {
             return Err(Ineligible::Background);
         }
-        let viewport = PixelRect { left: 0, top: 0, right: width, bottom: height };
+        let viewport = PixelRect {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
         let columns = width.div_ceil(TILE_EDGE);
         let rows = height.div_ceil(TILE_EDGE);
         let mut tiles = create_tiles(width, height, columns, rows);
-        let mut lower = Lowering { previous: catalog, next: BTreeMap::new(), generation: catalog.generation, bytes: 0, used: BTreeSet::new() };
+        let mut lower = Lowering {
+            previous: catalog,
+            next: BTreeMap::new(),
+            generation: catalog.generation,
+            bytes: 0,
+            used: BTreeSet::new(),
+        };
         let mut clips = vec![Some(viewport)];
         let mut space = None;
         let mut refs = 0usize;
         for item in list.items() {
             match space {
-                Some(prev) if prev != item.coordinate_space => return Err(Ineligible::CoordinateSpace),
+                Some(prev) if prev != item.coordinate_space => {
+                    return Err(Ineligible::CoordinateSpace);
+                }
                 None => space = Some(item.coordinate_space),
                 Some(_) => {}
             }
@@ -313,18 +376,39 @@ impl ImageScene {
         // Evict unreferenced assets from the catalog. A rejected scene never
         // mutates the retained catalog or its generation.
         lower.next.retain(|id, _| lower.used.contains(id));
-        let assets = lower.next.values().map(|entry| Arc::clone(&entry.asset)).collect();
-        let Lowering { next, generation, .. } = lower;
+        let assets = lower
+            .next
+            .values()
+            .map(|entry| Arc::clone(&entry.asset))
+            .collect();
+        let Lowering {
+            next, generation, ..
+        } = lower;
         catalog.generation = generation;
         catalog.entries = next;
-        Ok(Self { width, height, background: to_rgba(background), tiles, assets })
+        Ok(Self {
+            width,
+            height,
+            background: to_rgba(background),
+            tiles,
+            assets,
+        })
     }
 
     pub(super) fn dirty_indices(&self, previous: Option<&Self>) -> Vec<usize> {
-        let Some(previous) = previous.filter(|old| old.width == self.width && old.height == self.height && old.background == self.background) else {
+        let Some(previous) = previous.filter(|old| {
+            old.width == self.width
+                && old.height == self.height
+                && old.background == self.background
+        }) else {
             return (0..self.tiles.len()).collect();
         };
-        self.tiles.iter().zip(&previous.tiles).enumerate().filter_map(|(index, (new, old))| (new != old).then_some(index)).collect()
+        self.tiles
+            .iter()
+            .zip(&previous.tiles)
+            .enumerate()
+            .filter_map(|(index, (new, old))| (new != old).then_some(index))
+            .collect()
     }
 }
 
@@ -335,7 +419,12 @@ fn create_tiles(width: u32, height: u32, columns: u32, rows: u32) -> Vec<ImageTi
             let left = col * TILE_EDGE;
             let top = row * TILE_EDGE;
             tiles.push(ImageTile {
-                bounds: PixelRect { left, top, right: (left + TILE_EDGE).min(width), bottom: (top + TILE_EDGE).min(height) },
+                bounds: PixelRect {
+                    left,
+                    top,
+                    right: (left + TILE_EDGE).min(width),
+                    bottom: (top + TILE_EDGE).min(height),
+                },
                 commands: Vec::new(),
             });
         }
@@ -343,7 +432,12 @@ fn create_tiles(width: u32, height: u32, columns: u32, rows: u32) -> Vec<ImageTi
     tiles
 }
 
-fn bin_tiles(tiles: &mut [ImageTile], command: &VisibleCommand, columns: u32, refs: &mut usize) -> Result<(), Ineligible> {
+fn bin_tiles(
+    tiles: &mut [ImageTile],
+    command: &VisibleCommand,
+    columns: u32,
+    refs: &mut usize,
+) -> Result<(), Ineligible> {
     let bounds = command.bounds();
     for row in bounds.top / TILE_EDGE..=(bounds.bottom - 1) / TILE_EDGE {
         for col in bounds.left / TILE_EDGE..=(bounds.right - 1) / TILE_EDGE {
@@ -353,7 +447,9 @@ fn bin_tiles(tiles: &mut [ImageTile], command: &VisibleCommand, columns: u32, re
             }
             let index = usize::try_from(row * columns + col).map_err(|_| Ineligible::Budget)?;
             let tile = &mut tiles[index];
-            let clipped = command.clip_to_tile(tile.bounds).ok_or(Ineligible::Geometry)?;
+            let clipped = command
+                .clip_to_tile(tile.bounds)
+                .ok_or(Ineligible::Geometry)?;
             tile.commands.push(clipped);
         }
     }
@@ -376,45 +472,73 @@ pub(super) mod tests {
         alpha: u8,
         source: ImageSource,
     ) -> (ImageResources, ImageResourceId) {
-        let colors = (0..width * height).map(|pixel| {
-            let component = |value: u32| u8::try_from(value % 256).unwrap();
-            Color::rgba(
-                component(pixel * 7 + u32::from(seed)),
-                component(pixel * 19 + 41),
-                component(pixel * 13 + 173),
-                alpha,
-            )
-        }).collect();
+        let colors = (0..width * height)
+            .map(|pixel| {
+                let component = |value: u32| u8::try_from(value % 256).unwrap();
+                Color::rgba(
+                    component(pixel * 7 + u32::from(seed)),
+                    component(pixel * 19 + 41),
+                    component(pixel * 13 + 173),
+                    alpha,
+                )
+            })
+            .collect();
         let image = DecodedImage::from_pixels(width, height, colors).unwrap();
         install_decoded(owner, image, source)
     }
 
-    fn install_decoded(owner: NodeId, image: DecodedImage, source: ImageSource) -> (ImageResources, ImageResourceId) {
+    fn install_decoded(
+        owner: NodeId,
+        image: DecodedImage,
+        source: ImageSource,
+    ) -> (ImageResources, ImageResourceId) {
         let mut resources = ImageResources::default();
-        let id = resources.insert(
-            ImageResourceKey {
-                owner,
-                requested_url: "https://fixture.invalid/still".parse().unwrap(),
-                source_snapshot: "still".to_owned(),
-                source,
-                selection_context: ImageSelectionContext::default(),
-            },
-            image,
-            ImageLimits::default(),
-        ).unwrap();
+        let id = resources
+            .insert(
+                ImageResourceKey {
+                    owner,
+                    requested_url: "https://fixture.invalid/still".parse().unwrap(),
+                    source_snapshot: "still".to_owned(),
+                    source,
+                    selection_context: ImageSelectionContext::default(),
+                },
+                image,
+                ImageLimits::default(),
+            )
+            .unwrap();
         (resources, id)
     }
 
-    pub(in crate::graphics) fn image_item(owner: NodeId, resource: ImageResourceId, destination: PhysicalRect, source: PhysicalRect, ordinal: u32) -> DisplayItem {
+    pub(in crate::graphics) fn image_item(
+        owner: NodeId,
+        resource: ImageResourceId,
+        destination: PhysicalRect,
+        source: PhysicalRect,
+        ordinal: u32,
+    ) -> DisplayItem {
         let mut result = item(destination, Color::WHITE, ordinal);
         result.source = Some(owner);
-        result.command = DisplayCommand::Image(ImagePaint { resource, destination, source, interpolate: false, content_revision: None });
+        result.command = DisplayCommand::Image(ImagePaint {
+            resource,
+            destination,
+            source,
+            interpolate: false,
+            content_revision: None,
+        });
         result
     }
 
-    pub(in crate::graphics) fn clip_item(rect: PhysicalRect, push: bool, ordinal: u32) -> DisplayItem {
+    pub(in crate::graphics) fn clip_item(
+        rect: PhysicalRect,
+        push: bool,
+        ordinal: u32,
+    ) -> DisplayItem {
         let mut result = item(rect, Color::WHITE, ordinal);
-        result.command = if push { DisplayCommand::PushClip(ClipShape::Rect(rect)) } else { DisplayCommand::PopClip };
+        result.command = if push {
+            DisplayCommand::PushClip(ClipShape::Rect(rect))
+        } else {
+            DisplayCommand::PopClip
+        };
         result
     }
 
@@ -428,7 +552,15 @@ pub(super) mod tests {
         let source = PhysicalRect::new(1.0, 1.0, 4.0, 4.0);
         let dest = PhysicalRect::new(126.0, 126.0, 4.0, 4.0);
         let clip = PhysicalRect::new(127.0, 127.0, 3.0, 3.0);
-        let display = list(257.0, 129.0, vec![clip_item(clip, true, 0), image_item(owner, id, dest, source, 1), clip_item(clip, false, 2)]);
+        let display = list(
+            257.0,
+            129.0,
+            vec![
+                clip_item(clip, true, 0),
+                image_item(owner, id, dest, source, 1),
+                clip_item(clip, false, 2),
+            ],
+        );
         let mut catalog = Catalog::default();
         let a = ImageScene::lower(&display, Color::WHITE, &first, &mut catalog).unwrap();
         assert_eq!(a.assets.len(), 1);
@@ -439,7 +571,13 @@ pub(super) mod tests {
         assert_ne!(a.assets[0].generation, c.assets[0].generation);
         assert_ne!(a.assets[0].rgba, c.assets[0].rgba);
         assert_eq!(c.dirty_indices(Some(&b)), [0, 1, 3, 4]);
-        let empty = ImageScene::lower(&list(257.0, 129.0, Vec::new()), Color::WHITE, &next, &mut catalog).unwrap();
+        let empty = ImageScene::lower(
+            &list(257.0, 129.0, Vec::new()),
+            Color::WHITE,
+            &next,
+            &mut catalog,
+        )
+        .unwrap();
         assert_eq!(empty.assets, []);
         assert_eq!(catalog.entries.len(), 0);
     }
@@ -452,11 +590,15 @@ pub(super) mod tests {
         let rect = PhysicalRect::new(1.0, 1.0, 4.0, 4.0);
         let eligible = image_item(owner, id, rect, rect, 0);
         let mut catalog = Catalog::default();
-        let reject = |commands: Vec<DisplayItem>, images: &ImageResources, catalog: &mut Catalog| {
-            assert!(ImageScene::lower(&list(65.0, 3.0, commands), Color::WHITE, images, catalog).is_err());
-            assert_eq!(catalog.entries.len(), 0);
-            assert_eq!(catalog.generation, 0);
-        };
+        let reject =
+            |commands: Vec<DisplayItem>, images: &ImageResources, catalog: &mut Catalog| {
+                assert!(
+                    ImageScene::lower(&list(65.0, 3.0, commands), Color::WHITE, images, catalog)
+                        .is_err()
+                );
+                assert_eq!(catalog.entries.len(), 0);
+                assert_eq!(catalog.generation, 0);
+            };
         for bad in [
             image_item(owner, id, PhysicalRect::new(1.0, 1.0, 8.0, 4.0), rect, 1),
             image_item(owner, id, PhysicalRect::new(0.5, 1.0, 4.0, 4.0), rect, 1),
@@ -473,21 +615,60 @@ pub(super) mod tests {
         reject(vec![live], &resources, &mut catalog);
         let mut wrong_space = eligible.clone();
         wrong_space.coordinate_space = PaintCoordinateSpace::Viewport;
-        reject(vec![eligible.clone(), wrong_space], &resources, &mut catalog);
+        reject(
+            vec![eligible.clone(), wrong_space],
+            &resources,
+            &mut catalog,
+        );
         let mut unsupported = eligible.clone();
         unsupported.command = DisplayCommand::PopTransform;
         reject(vec![unsupported], &resources, &mut catalog);
-        reject(vec![clip_item(rect, true, 0), eligible.clone()], &resources, &mut catalog);
+        reject(
+            vec![clip_item(rect, true, 0), eligible.clone()],
+            &resources,
+            &mut catalog,
+        );
         reject(vec![clip_item(rect, false, 0)], &resources, &mut catalog);
         let (alpha, alpha_id) = install_image(owner, 8, 8, 1, 128, ImageSource::Element);
-        reject(vec![image_item(owner, alpha_id, rect, rect, 0)], &alpha, &mut catalog);
+        reject(
+            vec![image_item(owner, alpha_id, rect, rect, 0)],
+            &alpha,
+            &mut catalog,
+        );
         let (video, video_id) = install_image(owner, 8, 8, 1, 255, ImageSource::VideoFrame);
-        reject(vec![image_item(owner, video_id, rect, rect, 0)], &video, &mut catalog);
+        reject(
+            vec![image_item(owner, video_id, rect, rect, 0)],
+            &video,
+            &mut catalog,
+        );
         let planar = render_core::video::decoder::PlanarVideoFrame::from_planes(
-            8, 8, vec![120; 64], vec![128; 16], vec![128; 16], false, 1,
-        ).unwrap();
-        let (planar, planar_id) = install_decoded(owner, DecodedImage::from_planar_video(Arc::new(planar)), ImageSource::Element);
-        reject(vec![image_item(owner, planar_id, rect, rect, 0)], &planar, &mut catalog);
-        assert!(ImageScene::lower(&list(65.0, 3.0, vec![eligible]), Color::TRANSPARENT, &resources, &mut catalog).is_err());
+            8,
+            8,
+            vec![120; 64],
+            vec![128; 16],
+            vec![128; 16],
+            false,
+            1,
+        )
+        .unwrap();
+        let (planar, planar_id) = install_decoded(
+            owner,
+            DecodedImage::from_planar_video(Arc::new(planar)),
+            ImageSource::Element,
+        );
+        reject(
+            vec![image_item(owner, planar_id, rect, rect, 0)],
+            &planar,
+            &mut catalog,
+        );
+        assert!(
+            ImageScene::lower(
+                &list(65.0, 3.0, vec![eligible]),
+                Color::TRANSPARENT,
+                &resources,
+                &mut catalog
+            )
+            .is_err()
+        );
     }
 }
