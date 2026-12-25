@@ -4441,15 +4441,162 @@ pub(super) fn apply_layer_effects(
     }
 }
 
-/// Blends `source` into `destination` through `transform`, which maps source
-/// pixel coordinates to destination pixel coordinates.
-///
-/// Every destination pixel inside the transformed source bounding box �?/// intersected with `clip` and the destination bounds �?inverse-maps to a
-/// bilinear source sample that blends in with `opacity`. Only the clip
-/// rectangle is honored here, on par with the former 1:1 composite: rounded
-/// clip shapes stay a paint-time concern because the source surface already
-/// carries their coverage. A singular transform paints nothing.
+/// Offscreen layers are often viewport-sized even when their content is a
+/// small icon. Work on an exact integer sub-surface only when all operations
+/// have finite support and transparent pixels outside it stay transparent.
+/// The original surface edge still clips every intermediate blur and shadow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterWorkRegion {
+    Full,
+    Empty,
+    Crop {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+}
+
+fn filter_work_region(surface: &Surface, effect: &FilterEffect) -> FilterWorkRegion {
+    // Small or purely component-wise filters do not justify an extra scan
+    // and copy. Avoid optimizing any uncertain or extreme parameters.
+    if surface.pixels.len() < 4096 {
+        return FilterWorkRegion::Full;
+    }
+    let mut spatial = false;
+    for op in &effect.operations {
+        match op {
+            FilterOperation::Blur(sigma) => {
+                if !sigma.is_finite() {
+                    return FilterWorkRegion::Full;
+                }
+                spatial |= blur_reach(*sigma) > 0;
+            }
+            FilterOperation::DropShadow {
+                offset_x,
+                offset_y,
+                blur,
+                ..
+            } => {
+                if !offset_x.is_finite()
+                    || !offset_y.is_finite()
+                    || !blur.is_finite()
+                    || offset_x.abs() > 1_000_000.0
+                    || offset_y.abs() > 1_000_000.0
+                {
+                    return FilterWorkRegion::Full;
+                }
+                spatial = true;
+            }
+            FilterOperation::Brightness(amount)
+            | FilterOperation::Grayscale(amount)
+            | FilterOperation::Saturate(amount) => {
+                if !amount.is_finite() {
+                    return FilterWorkRegion::Full;
+                }
+            }
+        }
+    }
+    if !spatial {
+        return FilterWorkRegion::Full;
+    }
+
+    // Unlike a compositor's alpha bounds, this includes noncanonical
+    // transparent RGBA pixels. Outside these bounds every bit is zero, so
+    // preserving the original raw surface (including hidden RGB) is exact.
+    let mut left = surface.width();
+    let mut top = surface.height();
+    let mut right = 0;
+    let mut bottom = 0;
+    let stride = surface.width() as usize;
+    for (y, row) in surface.pixels.chunks_exact(stride).enumerate() {
+        let Some(first) = row.iter().position(|pixel| *pixel != Color::TRANSPARENT) else {
+            continue;
+        };
+        let last = row
+            .iter()
+            .rposition(|pixel| *pixel != Color::TRANSPARENT)
+            .unwrap_or(first);
+        let y = u32::try_from(y).expect("row is bounded by the surface height");
+        left = left.min(u32::try_from(first).expect("column is bounded by the surface width"));
+        right = right.max(u32::try_from(last + 1).expect("column is bounded by the surface width"));
+        top = top.min(y);
+        bottom = bottom.max(y + 1);
+    }
+    if left >= right || top >= bottom {
+        return FilterWorkRegion::Empty;
+    }
+
+    // Outsets are nonnegative and compose in operation order. Their union
+    // contains the input, every possible intermediate translated shadow and
+    // both separable blur passes. Clamping to the original surface keeps the
+    // exact same zero-padding behavior at edges.
+    let halo = filter_outset(effect);
+    let x = left.saturating_sub(halo.left);
+    let y = top.saturating_sub(halo.top);
+    let width = right.saturating_add(halo.right).min(surface.width()) - x;
+    let height = bottom.saturating_add(halo.bottom).min(surface.height()) - y;
+    let pixels = u64::from(width) * u64::from(height);
+    let full = u64::from(surface.width()) * u64::from(surface.height());
+    // On a nearly full surface, the existing allocation/loops are cheaper
+    // than copying a large crop. The threshold selects work, not quality.
+    if pixels.saturating_mul(2) >= full {
+        FilterWorkRegion::Full
+    } else {
+        FilterWorkRegion::Crop {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+// Test-only switch for an actual document renderer A/B against the original
+// full-surface effect implementation. It never enters a production build.
+#[cfg(test)]
+thread_local! {
+    static REFERENCE_FILTER_EFFECTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FILTER_CROP_COUNT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn apply_filter_effect(surface: &mut Surface, effect: &FilterEffect) {
+    #[cfg(test)]
+    if REFERENCE_FILTER_EFFECTS.with(std::cell::Cell::get) {
+        apply_filter_effect_full(surface, effect);
+        return;
+    }
+    match filter_work_region(surface, effect) {
+        FilterWorkRegion::Full => apply_filter_effect_full(surface, effect),
+        FilterWorkRegion::Empty => {}
+        FilterWorkRegion::Crop {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            #[cfg(test)]
+            FILTER_CROP_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+            let original_stride = surface.width() as usize;
+            let crop_stride = width as usize;
+            let mut crop = Surface::new(width, height, Color::TRANSPARENT);
+            for (row, target) in crop.pixels.chunks_exact_mut(crop_stride).enumerate() {
+                let start = (y as usize + row) * original_stride + x as usize;
+                target.copy_from_slice(&surface.pixels[start..start + crop_stride]);
+            }
+            // The old algorithm, accumulation order, premultiplied color and
+            // filter ordering remain identical. Only proven zero cells are
+            // omitted; the mask still uses its original coordinate system.
+            apply_filter_effect_full(&mut crop, effect);
+            for (row, source) in crop.pixels.chunks_exact(crop_stride).enumerate() {
+                let start = (y as usize + row) * original_stride + x as usize;
+                surface.pixels[start..start + crop_stride].copy_from_slice(source);
+            }
+        }
+    }
+}
+
+fn apply_filter_effect_full(surface: &mut Surface, effect: &FilterEffect) {
     for operation in &effect.operations {
         match operation {
             FilterOperation::Blur(sigma) => blur_surface(surface, *sigma),
@@ -5825,6 +5972,263 @@ mod tests {
         RasterCancelled, Surface, paint_box_shadow, paint_box_shadow_analytic,
         sample_image_bilinear,
     };
+
+    fn assert_surface_bytes_eq(actual: &Surface, expected: &Surface, context: &str) {
+        assert_eq!((actual.width(), actual.height()), (expected.width(), expected.height()), "{context}");
+        let mismatch = actual.pixels().iter().zip(expected.pixels()).position(|(left, right)| left != right);
+        assert!(mismatch.is_none(), "{context}: first raw RGBA pixel difference at {mismatch:?}");
+    }
+
+    #[test]
+    fn sparse_filter_work_preserves_transparent_rgb_and_every_pixel() {
+        use super::{FilterWorkRegion, apply_filter_effect, apply_filter_effect_full, filter_work_region};
+        use crate::paint::display_list::{FilterEffect, FilterOperation};
+        let effects = [
+            FilterEffect { operations: vec![FilterOperation::Blur(1.75)] },
+            FilterEffect { operations: vec![FilterOperation::DropShadow { offset_x: -7.4, offset_y: 4.6, blur: 2.2, color: Color::rgba(24, 66, 180, 137) }] },
+            FilterEffect { operations: vec![FilterOperation::Brightness(1.15), FilterOperation::DropShadow { offset_x: 8.5, offset_y: -6.5, blur: 1.3, color: Color::rgba(32, 120, 60, 211) }, FilterOperation::Grayscale(0.45), FilterOperation::Blur(2.3), FilterOperation::DropShadow { offset_x: -5.0, offset_y: 7.0, blur: 0.0, color: Color::rgba(160, 0, 90, 99) }, FilterOperation::Saturate(1.4)] },
+        ];
+        // Center, both clipped edges and a corner. The hidden RGB pixel is
+        // part of the exact input, even though it contributes no visible alpha.
+        for (x, y) in [(90, 55), (0, 0), (171, 103), (0, 103)] {
+            let mut original = Surface::new(180, 112, Color::TRANSPARENT);
+            for row in y..y + 9 {
+                for col in x..x + 9 {
+                    let index = original.index(col, row).unwrap();
+                    original.pixels[index] = if (col + row) % 3 == 0 { Color::rgba(215, 38, 76, 77) } else { Color::rgba(43, 158, 221, 255) };
+                }
+            }
+            let hidden = original.index(x + 2, y + 2).unwrap();
+            original.pixels[hidden] = Color::rgba(91, 14, 208, 0);
+            if x == 90 {
+                // Hidden RGB outside the alpha bounds must be included too.
+                let isolated = original.index(70, 44).unwrap();
+                original.pixels[isolated] = Color::rgba(222, 51, 77, 0);
+            }
+            for effect in &effects {
+                assert!(matches!(filter_work_region(&original, effect), FilterWorkRegion::Crop { .. }));
+                let mut expected = original.clone();
+                apply_filter_effect_full(&mut expected, effect);
+                let mut actual = original.clone();
+                apply_filter_effect(&mut actual, effect);
+                assert_surface_bytes_eq(&actual, &expected, &format!("effect={effect:?}, origin=({x},{y})"));
+            }
+        }
+    }
+
+    #[test]
+    fn filter_work_handles_empty_and_full_fallback_without_approximating() {
+        use super::{FilterWorkRegion, apply_filter_effect, apply_filter_effect_full, filter_work_region};
+        use crate::paint::display_list::{FilterEffect, FilterOperation};
+        let effect = FilterEffect { operations: vec![FilterOperation::Blur(3.3), FilterOperation::DropShadow { offset_x: 0.0, offset_y: -2.0, blur: 1.0, color: Color::rgba(20, 80, 140, 180) }] };
+        let empty = Surface::new(128, 96, Color::TRANSPARENT);
+        assert_eq!(filter_work_region(&empty, &effect), FilterWorkRegion::Empty);
+        let mut hidden_only = empty.clone();
+        let index = hidden_only.index(10, 20).unwrap();
+        hidden_only.pixels[index] = Color::rgba(204, 9, 75, 0);
+        assert!(matches!(filter_work_region(&hidden_only, &effect), FilterWorkRegion::Crop { .. }));
+        for original in [empty, hidden_only, Surface::new(128, 96, Color::rgba(45, 65, 190, 140))] {
+            let mut expected = original.clone();
+            apply_filter_effect_full(&mut expected, &effect);
+            let mut actual = original;
+            apply_filter_effect(&mut actual, &effect);
+            assert_surface_bytes_eq(&actual, &expected, "empty or full filter fallback");
+        }
+        let full = Surface::new(128, 96, Color::WHITE);
+        assert_eq!(filter_work_region(&full, &effect), FilterWorkRegion::Full);
+        let invalid = FilterEffect { operations: vec![FilterOperation::Blur(f32::NAN)] };
+        assert_eq!(filter_work_region(&full, &invalid), FilterWorkRegion::Full);
+    }
+
+    #[test]
+    fn sparse_filter_before_fractional_repeating_mask_matches_full_reference() {
+        use super::{apply_filter_effect_full, apply_layer_effects, apply_mask_image};
+        use crate::paint::display_list::{FilterEffect, FilterOperation, MaskImage, MaskLayer};
+        let mut original = Surface::new(160, 128, Color::TRANSPARENT);
+        for y in 35..48 {
+            for x in 57..68 {
+                let index = original.index(x, y).unwrap();
+                original.pixels[index] = Color::rgba(160, 30, 200, 140);
+            }
+        }
+        let filter = FilterEffect { operations: vec![FilterOperation::Blur(2.5), FilterOperation::DropShadow { offset_x: 3.75, offset_y: -2.25, blur: 0.7, color: Color::rgba(0, 100, 190, 210) }] };
+        let tile = PhysicalRect::new(42.25, 30.5, 19.75, 13.5);
+        let mask = MaskLayer {
+            image: MaskImage::Linear(LinearGradient {
+                rect: tile, start: tile.origin,
+                end: PhysicalPoint { x: tile.right(), y: tile.bottom() },
+                stops: vec![GradientStop { offset: 0.0, color: Color::TRANSPARENT }, GradientStop { offset: 1.0, color: Color::WHITE }],
+                repeating: false,
+            }),
+            tile, clip: PhysicalRect::new(30.5, 24.25, 85.5, 60.25), repeat_x: true, repeat_y: true,
+        };
+        let offset = PhysicalPoint { x: -0.75, y: 1.25 };
+        let mut expected = original.clone();
+        apply_filter_effect_full(&mut expected, &filter);
+        apply_mask_image(&mut expected, &mask, offset, None);
+        apply_layer_effects(&mut original, Some(&filter), Some(&mask), offset, None);
+        assert_surface_bytes_eq(&original, &expected, "fractional repeating mask");
+    }
+
+    /// Independent authored geometry: small composited shapes with clipping,
+    /// masks, fractional translation and a full-area fallback control.
+    fn filter_fixture(name: &str) -> String {
+        use std::fmt::Write;
+
+        let style = r#"<!doctype html><style>
+            *{box-sizing:border-box} html,body{margin:0}
+            body{background:#f5f6fa}
+            .stage{position:relative;width:100%;height:600px;overflow:hidden}
+            .tile{position:absolute;width:52px;height:44px;border-radius:9px;
+                background:linear-gradient(135deg,#8bd2f0,#445ba8);opacity:.82}
+            .a{filter:blur(3.25px)}
+            .b{filter:drop-shadow(6px -3px 4px #263e83aa)}
+            .c{filter:brightness(1.1) drop-shadow(-5px 7px 2px #48296999)
+                blur(1.4px) saturate(1.2)}
+            .mask{mask-image:repeating-linear-gradient(37deg,transparent 0px,
+                #000 15px,transparent 27px);mask-repeat:repeat;
+                transform:translate(.5px,1.25px) rotate(7deg)}
+            .outer{position:absolute;left:34px;top:275px;width:120px;height:96px;
+                overflow:hidden;opacity:.7;transform:rotate(-8deg);background:#fff}
+            .edge{left:-18px;top:18px;filter:drop-shadow(10px 0 5px #0009)
+                blur(2.5px)}
+            .nested{left:83px;top:56px;filter:blur(4px);opacity:.8}
+            .off{left:1600px;top:90px;filter:blur(8px)}
+            .full{position:absolute;inset:0;background:linear-gradient(110deg,
+                #c5d1e4,#f8eee7);filter:blur(6px)}
+            .back{backdrop-filter:blur(8px);position:absolute;left:20px;top:20px;
+                width:190px;height:80px;background:#fff7}
+            </style><div class=stage>"#;
+        let mut html = String::from(style);
+        match name {
+            "sparse" | "ordinary" => {
+                for i in 0..9 {
+                    let x = 24 + (i % 5) * 157;
+                    let y = 36 + (i / 5) * 122;
+                    let class = if name == "ordinary" {
+                        ""
+                    } else {
+                        ["a", "b", "c"][i % 3]
+                    };
+                    let mask = if name == "sparse" && i % 4 == 0 {
+                        "mask"
+                    } else {
+                        ""
+                    };
+                    write!(
+                        html,
+                        "<div class='tile {class} {mask}' style='left:{x}px;top:{y}px'></div>"
+                    )
+                    .expect("writing to a String is infallible");
+                }
+                if name == "sparse" {
+                    html.push_str("<div class=outer><div class='tile edge'></div><div class='tile nested'></div></div><div class='tile off'></div>");
+                }
+            }
+            "full" => html.push_str("<div class=full></div>"),
+            "backdrop" => html.push_str("<div class=back></div>"),
+            _ => panic!("unknown independent filter fixture"),
+        }
+        html.push_str("</div>");
+        html
+    }
+
+    fn render_filter_fixture(
+        name: &str,
+        viewport: PhysicalSize,
+        dpr: f32,
+        reference: bool,
+    ) -> (Surface, u64, u32) {
+        use crate::document::{Document, DocumentRenderOptions};
+
+        // Restore even on an unwind so an independent test never inherits an
+        // old reference-path override on the same test harness thread.
+        struct RestoreReference(bool);
+        impl Drop for RestoreReference {
+            fn drop(&mut self) {
+                super::REFERENCE_FILTER_EFFECTS.with(|flag| flag.set(self.0));
+            }
+        }
+        let doc = Document::parse(&filter_fixture(name));
+        let mut options = DocumentRenderOptions::default();
+        options.layout.viewport = viewport;
+        options.device_scale = dpr;
+        super::FILTER_CROP_COUNT.with(|count| count.set(0));
+        let _restore =
+            RestoreReference(super::REFERENCE_FILTER_EFFECTS.with(|flag| flag.replace(reference)));
+        let output = doc.render_reference(options);
+        let count = super::FILTER_CROP_COUNT.with(std::cell::Cell::get);
+        assert!(
+            output.diagnostics.raster.is_empty(),
+            "{:?}",
+            output.diagnostics.raster
+        );
+        (output.raster.surface, output.stage_timings.raster, count)
+    }
+
+    #[test]
+    fn sparse_filter_document_matches_original_full_path_at_fractional_dpr() {
+        // Normal debug CI stays bounded. The explicit release benchmark below
+        // independently checks the larger DPR1 and DPR2 surfaces.
+        let viewport = PhysicalSize {
+            width: 384.0,
+            height: 240.0,
+        };
+        let dpr = 1.25;
+        let (expected, _, reference_count) = render_filter_fixture("sparse", viewport, dpr, true);
+        let (actual, _, crop_count) = render_filter_fixture("sparse", viewport, dpr, false);
+        assert_eq!(reference_count, 0);
+        assert!(crop_count > 0, "fixture did not exercise the cropped effect path");
+        assert_surface_bytes_eq(&actual, &expected, "fractional DPR document");
+        // Backdrop-filter parsing/painting is not a capability claim; this
+        // control only ensures that the optimization does not change pixels.
+        let (expected, _, _) = render_filter_fixture("backdrop", viewport, dpr, true);
+        let (actual, _, _) = render_filter_fixture("backdrop", viewport, dpr, false);
+        assert_surface_bytes_eq(&actual, &expected, "backdrop control");
+    }
+
+    /// Explicit release-only benchmark arm. Each invocation is a fresh test
+    /// process for separate peak RSS, and writes its complete raw RGBA surface
+    /// after timing. The paired driver hashes the full bytes independently.
+    #[test]
+    #[ignore = "explicit paired release filter profile; ordinary correctness tests run above"]
+    #[allow(clippy::assertions_on_constants, reason = "only a release binary may profile")]
+    fn filter_work_release_benchmark_arm() {
+        use std::io::Write;
+        assert!(!cfg!(debug_assertions), "benchmark must use the optimized release profile");
+        let fixture = std::env::var("RENDER_FILTER_BENCH_FIXTURE").expect("fixture");
+        let dpr = match std::env::var("RENDER_FILTER_BENCH_DPR").as_deref() {
+            Ok("1") => 1.0,
+            Ok("2") => 2.0,
+            _ => panic!("unsupported benchmark DPR"),
+        };
+        let reference = match std::env::var("RENDER_FILTER_BENCH_REFERENCE").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => panic!("explicit benchmark arm required"),
+        };
+        let output_path = std::env::var_os("RENDER_FILTER_BENCH_RGBA").expect("raw RGBA path");
+        let start = std::time::Instant::now();
+        let viewport = PhysicalSize {
+            width: 1024.0,
+            height: 600.0,
+        };
+        let (surface, raster_us, crop_count) =
+            render_filter_fixture(&fixture, viewport, dpr, reference);
+        let elapsed = start.elapsed().as_micros();
+        if reference || fixture == "ordinary" || fixture == "full" {
+            assert_eq!(crop_count, 0, "control should not enter the cropped path");
+        } else {
+            assert!(crop_count > 0, "sparse candidate must exercise the crop");
+        }
+        let file = std::fs::File::create(output_path).expect("create raw RGBA");
+        let mut writer = std::io::BufWriter::new(file);
+        for pixel in surface.pixels() {
+            writer.write_all(&[pixel.red, pixel.green, pixel.blue, pixel.alpha]).expect("write raw RGBA");
+        }
+        writer.flush().expect("flush raw RGBA");
+        println!("filter-bench raster_us={raster_us} total_us={elapsed} crop_count={crop_count} width={} height={}", surface.width(), surface.height());
+    }
 
     #[derive(Clone, Copy, Debug)]
     struct Cancelled;
