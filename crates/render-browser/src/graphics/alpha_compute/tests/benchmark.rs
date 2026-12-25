@@ -3,6 +3,8 @@
 //! No window/compositor presentation, browser navigation, physical GPU, Skia
 //! or Chrome comparison is measured here. Readback is outside all timings.
 
+mod skia_export;
+
 use super::super::reuse::{DeviceEpoch, ResidentReuse, ReuseStats};
 use super::*;
 use render_core::layout::PhysicalPoint;

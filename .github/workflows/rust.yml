@@ -32,9 +32,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = "4282b954dce0dc584545abc50e55a596efd7e2dd"
-          test "$(git rev-parse HEAD^2^{tree})" = "6a0a1ad84f7b26bab5404db7bc766ee47a4f3c7b"
-          test "$(git rev-parse HEAD^2^1)" = "1c76079d0bf049201398ca0ac51144e0f4c90cdd"
+          test "$(git rev-parse HEAD^1)" = "90555aa6adb776f95add49f087e0318a9ea2d94c"
+          test "$(git rev-parse HEAD^2^{tree})" = "bea1383981ec54f8b8d57b7a5d4e62c923332e86"
+          test "$(git rev-parse HEAD^2^1)" = "f6e25971e0a45f6b9f7682b290d4dedb47fe745d"
           test "$(git diff --name-only HEAD^2 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -54,7 +54,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p render-browser --lib graphics:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/gfx-opaque-unit.log"
-          grep -F 'test result: ok. 15 passed; 0 failed; 7 ignored;' "$RUNNER_TEMP/gfx-opaque-unit.log"
+          grep -F 'test result: ok. 15 passed; 0 failed; 8 ignored;' "$RUNNER_TEMP/gfx-opaque-unit.log"
           grep -E 'Finished.*test.*\[optimized\]' "$RUNNER_TEMP/gfx-opaque-unit.log"
           grep -F 'graphics::alpha_compute::reuse::tests::capacity_grows_within_limit_and_rejects_invalid_active_ranges ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
           grep -F 'ALPHA_CHANNEL_PASS 16777216 exact combinations at opacity=1' "$RUNNER_TEMP/gfx-opaque-unit.log"
@@ -71,6 +71,17 @@ jobs:
           grep -F 'graphics::image_scene::tests::immutable_catalog_reuses_identity_and_detects_same_id_replacement ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
           grep -F 'graphics::image_scene::tests::negative_or_unknown_image_and_clip_state_reject_without_catalog_mutation ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
           grep -F 'graphics::image_gpu::tests::image_batch_preserves_rect_image_order_and_exact_source_map ... ok' "$RUNNER_TEMP/gfx-opaque-unit.log"
+      - name: Combined source preserves exact Skia fixture export and references
+        if: always() && steps.pure.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture_dir="$(mktemp -d "$RUNNER_TEMP/gfx-skia-combined.XXXXXX")"
+          RENDER_GFX_SKIA_FIXTURE_DIR="$fixture_dir" RENDER_GFX_SKIA_FIXTURE_MODE=export cargo test --locked -p render-browser --lib graphics::alpha_compute::tests::benchmark::skia_export::export_neutral_skia_fixtures_and_measure_actual_cpu -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/gfx-skia-combined-export.log"
+          grep -F 'RENDER_SKIA_FIXTURE_PASS 8 neutral A/B fixture pairs, 16 exact CPU RGBA references' "$RUNNER_TEMP/gfx-skia-combined-export.log"
+          test "$(find "$fixture_dir" -maxdepth 1 -type f -name '*.scene' | wc -l)" = 16
+          test "$(find "$fixture_dir" -maxdepth 1 -type f -name '*.rgba' | wc -l)" = 16
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/gfx-skia-combined-export.log"
       - name: Actual direct GPU resident opaque tile readback
         if: always() && steps.pure.outcome == 'success'
         shell: bash
