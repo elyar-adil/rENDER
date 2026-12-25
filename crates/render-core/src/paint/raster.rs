@@ -3565,6 +3565,58 @@ fn finite_non_negative(value: f32) -> f32 {
     }
 }
 
+/// Source-over for the existing full-coverage row branch. Opaque destination
+/// math is exact for each 8-bit channel; translucent destinations still use
+/// the original float implementation (including its alpha denominator).
+struct FullCoverageAlpha {
+    source: Color,
+    inverse: u16,
+    weighted: [u16; 3],
+}
+
+impl FullCoverageAlpha {
+    fn new(source: Color) -> Self {
+        let alpha = u16::from(source.alpha);
+        Self {
+            source,
+            inverse: 255 - alpha,
+            weighted: [
+                u16::from(source.red) * alpha,
+                u16::from(source.green) * alpha,
+                u16::from(source.blue) * alpha,
+            ],
+        }
+    }
+
+    #[inline]
+    fn channel(&self, weighted_source: u16, destination: u8) -> u8 {
+        // weighted_source + dst * inverse <= 65025. The exact nearest
+        // integer quotient by 255 never has a half-integer tie; the +128
+        // shift form equals (numerator + 127) / 255 for this whole range.
+        let weighted = weighted_source + u16::from(destination) * self.inverse + 128;
+        ((weighted + (weighted >> 8)) >> 8).to_le_bytes()[0]
+    }
+
+    #[inline]
+    fn over_opaque(&self, destination: Color) -> Color {
+        Color::rgb(
+            self.channel(self.weighted[0], destination.red),
+            self.channel(self.weighted[1], destination.green),
+            self.channel(self.weighted[2], destination.blue),
+        )
+    }
+
+    fn paint_row(&self, row: &mut [Color]) {
+        for pixel in row {
+            *pixel = if pixel.alpha == u8::MAX {
+                self.over_opaque(*pixel)
+            } else {
+                blend(*pixel, self.source, 1.0)
+            };
+        }
+    }
+}
+
 fn fill_rect(
     surface: &mut Surface,
     rect: PhysicalRect,
@@ -3592,6 +3644,7 @@ fn fill_rect(
     let (fast_left, fast_right, fast_top, fast_bottom) =
         full_coverage_interior(clip, rect_clip, (left, right, top, bottom));
     let width = usize::try_from(surface.width).unwrap_or(usize::MAX);
+    let alpha = (color.alpha != u8::MAX).then(|| FullCoverageAlpha::new(color));
     for y in fast_top..fast_bottom {
         if control.is_some_and(RasterControl::is_cancelled) {
             return false;
@@ -3613,12 +3666,10 @@ fn fill_rect(
         let Some(row) = surface.pixels.get_mut(start..end) else {
             continue;
         };
-        if color.alpha == u8::MAX {
-            row.fill(color);
+        if let Some(alpha) = &alpha {
+            alpha.paint_row(row);
         } else {
-            for pixel in row {
-                *pixel = blend(*pixel, color, 1.0);
-            }
+            row.fill(color);
         }
     }
     // The clip edge cells, plus everything when the clip is not rect-only.
@@ -5947,6 +5998,9 @@ fn intersection(first: Option<PhysicalRect>, second: PhysicalRect) -> Option<Phy
     let bottom = first.bottom().min(second.bottom());
     (right > left && bottom > top).then(|| PhysicalRect::new(left, top, right - left, bottom - top))
 }
+
+#[cfg(test)]
+mod opaque_row_tests;
 
 #[cfg(test)]
 mod tests {

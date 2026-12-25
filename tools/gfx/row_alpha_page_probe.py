@@ -1,0 +1,276 @@
+"""Neutral actual-browser A/B probe for the exact full-coverage CPU row path.
+
+Both release binaries come from reviewed sibling worktrees on the same host.
+No live site, captured page, credentials, dependencies or external HTTP calls.
+Headless internal elapsed time is distinct from process/PNG I/O time, and
+raster profilers run only in separately labeled diagnostic invocations.
+"""
+import argparse
+import hashlib
+import http.server
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+import zlib
+
+WIDTH, HEIGHT = 1280, 720
+SAMPLES = 5
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def document(body, extra_css):
+    return ("<!doctype html><html><head><meta charset='utf-8'><style>"
+            "html,body{margin:0;background:#fff;color:#172b4b;font:16px sans-serif}"
+            "*{box-sizing:border-box}#fixture{position:relative;width:100%;min-height:1250px}"
+            ".panel{position:relative;width:100%;height:680px}.layer{position:absolute;top:0;left:0;width:100%;height:100%}"
+            ".card{margin:12px 20px;padding:18px;height:96px;background:#e5edf8}"
+            + extra_css + "</style></head><body><main id='fixture'>" + body + "</main></body></html>").encode()
+
+
+def fixture_pages():
+    layers = "".join(f"<div class='layer' id='layer{i}' style='background:rgba({13*i+17},{23*i+31},{27*i+7},{(21*i+80)/255:.7f})'></div>" for i in range(8))
+    cards = "".join(f"<article class='card' id='card{i}'>Neutral feed item {i}</article>" for i in range(9))
+    layered = document("<section class='panel' id='stack'>" + layers + "<div id='overlay' style='position:absolute;top:42px;left:36px;width:210px;height:240px;background:rgba(16,207,143,.68)'></div></section>" + cards, "")
+    mixed = document("<section id='mixed'><article id='rounded'><div id='offscreen'><div id='translucent'>Alpha control</div><img id='picture' src='/tiny.png' width='112' height='112'></div><div id='shade'>Rounded fractional clip and text</div></article></section>" + cards,
+                     "#mixed{height:660px;padding:18.5px;background:#b9cbe0}#rounded{position:relative;width:90%;height:560px;overflow:hidden;border-radius:23.5px;background:rgba(31,102,220,.45)}#offscreen{opacity:.62;position:absolute;left:14.25px;top:23.5px;width:84%;height:75%;background:rgba(222,80,29,.61);transform:translate(2.5px,3.75px)}#translucent{margin:10.5px;padding:13px;background:rgba(10,183,99,.4)}#shade{position:absolute;left:185.5px;top:290px;width:70%;height:180px;background:linear-gradient(90deg,rgba(25,90,170,.4),rgba(190,20,80,.72));border-radius:18px;padding:23px}#picture{margin:8px}")
+    opaque = document("<section class='panel' id='opaque'><div class='layer' style='background:#3264bb'></div><div style='position:absolute;left:38px;top:130px;width:400px;height:260px;background:#e2b239'></div></section>" + cards, "")
+    return {"layered": layered, "mixed": mixed, "opaque": opaque}
+
+
+def png_chunk(tag, data):
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+
+
+def tiny_png():
+    side = 16
+    rows = b"".join(bytes([0]) + b"".join(bytes((x*15, y*15, 99, (x+y)*8)) for x in range(side)) for y in range(side))
+    return (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0))
+            + png_chunk(b"IDAT", zlib.compress(rows)) + png_chunk(b"IEND", b""))
+
+
+def decode_rgba(data):
+    require(data[:8] == b"\x89PNG\r\n\x1a\n", "PNG signature")
+    offset, compressed = 8, bytearray()
+    width = height = None
+    while offset + 12 <= len(data):
+        size = struct.unpack_from(">I", data, offset)[0]
+        tag = data[offset+4:offset+8]
+        payload = data[offset+8:offset+8+size]
+        crc = struct.unpack_from(">I", data, offset+8+size)[0]
+        require(zlib.crc32(tag + payload) & 0xffffffff == crc, "PNG CRC")
+        offset += size + 12
+        if tag == b"IHDR":
+            width, height, depth, kind, compression, filtering, interlace = struct.unpack(">IIBBBBB", payload)
+            require((depth, kind, compression, filtering, interlace) == (8, 6, 0, 0, 0), "expected noninterlaced RGBA8")
+        elif tag == b"IDAT":
+            compressed.extend(payload)
+        elif tag == b"IEND":
+            break
+    require(width is not None and height is not None, "PNG dimensions")
+    stride = width * 4
+    rows = zlib.decompress(compressed)
+    require(len(rows) == height * (stride + 1), "PNG scanline length")
+    output = bytearray()
+    prior = bytearray(stride)
+    for y in range(height):
+        start = y * (stride + 1)
+        mode = rows[start]
+        row = bytearray(rows[start+1:start+1+stride])
+        require(mode <= 4, "PNG filter")
+        if mode:
+            for x in range(stride):
+                left = row[x-4] if x >= 4 else 0
+                above = prior[x]
+                diagonal = prior[x-4] if x >= 4 else 0
+                if mode == 1:
+                    pred = left
+                elif mode == 2:
+                    pred = above
+                elif mode == 3:
+                    pred = (left + above) // 2
+                else:
+                    estimate = left + above - diagonal
+                    distances = abs(estimate-left), abs(estimate-above), abs(estimate-diagonal)
+                    pred = (left, above, diagonal)[distances.index(min(distances))]
+                row[x] = (row[x] + pred) & 255
+        output.extend(row)
+        prior = row
+    return width, height, hashlib.sha256(output).hexdigest()
+
+
+def selftest_png_decoder():
+    # Independently encode five rows, one per PNG filter mode; the expected
+    # byte stream is known before filtering. Also exercise the image fixture.
+    width, height = 5, 5
+    raw = [bytes((y*37 + x*19) % 256 for x in range(width*4)) for y in range(height)]
+    filtered = bytearray()
+    prior = bytes(width*4)
+    for mode, row in enumerate(raw):
+        filtered.append(mode)
+        for x, value in enumerate(row):
+            left = row[x-4] if x >= 4 else 0
+            above = prior[x]
+            diagonal = prior[x-4] if x >= 4 else 0
+            if mode == 0:
+                pred = 0
+            elif mode == 1:
+                pred = left
+            elif mode == 2:
+                pred = above
+            elif mode == 3:
+                pred = (left + above)//2
+            else:
+                estimate = left + above - diagonal
+                distances = abs(estimate-left), abs(estimate-above), abs(estimate-diagonal)
+                pred = (left, above, diagonal)[distances.index(min(distances))]
+            filtered.append((value-pred) & 255)
+        prior = row
+    data = (b"\x89PNG\r\n\x1a\n" + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + png_chunk(b"IDAT", zlib.compress(filtered)) + png_chunk(b"IEND", b""))
+    require(decode_rgba(data) == (width, height, hashlib.sha256(b"".join(raw)).hexdigest()), "PNG decoder five-filter selftest")
+    require(decode_rgba(tiny_png())[:2] == (16, 16), "fixture PNG control")
+
+
+def run(args, deadline, diagnostic=False):
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, "probe exceeded global time budget")
+    env = os.environ.copy()
+    for key in ("RENDER_STAGE_TIMING", "RENDER_RASTER_PROFILE", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(key, None)
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    if diagnostic:
+        env["RENDER_STAGE_TIMING"] = "1"
+        env["RENDER_RASTER_PROFILE"] = "1"
+    start = time.perf_counter_ns()
+    result = subprocess.run([str(arg) for arg in args], env=env, capture_output=True, text=True, check=False, timeout=min(45, remaining))
+    elapsed = time.perf_counter_ns() - start
+    if result.returncode:
+        print(result.stderr, flush=True)
+    require(result.returncode == 0, f"binary failed: {result.returncode}")
+    return result, elapsed
+
+
+def headless(binary, url, path, dpr, deadline, diagnostic=False):
+    result, process_ns = run([binary, "--url", url, "--out", path, "--width", WIDTH, "--height", HEIGHT, "--dpr", dpr, "--wait-ms", 5000, "--print-health"], deadline, diagnostic)
+    health = json.loads(result.stdout)
+    require(not health["timed_out"] and health["ready_state"] == "complete", "real page did not settle")
+    require(health["surface"] == {"width": WIDTH*dpr, "height": HEIGHT*dpr}, "actual surface size")
+    elapsed_ms = health.pop("elapsed_ms")
+    if diagnostic:
+        print(result.stderr, end="", flush=True)
+    return health, elapsed_ms, process_ns, path.read_bytes()
+
+
+def distribution(samples):
+    values = sorted(samples)
+    return {"median": statistics.median(values), "p95": values[math.ceil(.95 * len(values))-1], "samples": len(values)}
+
+
+def paired_headless(binaries, server, work, deadline):
+    for index, name in enumerate(fixture_pages()):
+        for dpr in (1, 2):
+            url = f"http://127.0.0.1:{server.server_port}/{name}.html"
+            reference = None
+            health_times = [[], []]
+            process_times = [[], []]
+            for sample in range(SAMPLES + 1):
+                order = (0, 1) if (index + dpr + sample) % 2 == 0 else (1, 0)
+                for backend in order:
+                    output = work / f"{name}-{dpr}-{backend}.png"
+                    health, elapsed_ms, process_ns, png = headless(binaries[backend], url, output, dpr, deadline)
+                    if name == "mixed":
+                        require(health["images_loaded"] >= 1, "mixed fixture failed to exercise actual image")
+                    if reference is None:
+                        reference = health, hashlib.sha256(png).hexdigest(), decode_rgba(png)
+                    require(health == reference[0], f"health or geometry changed: {name} dpr={dpr}")
+                    if hashlib.sha256(png).hexdigest() != reference[1]:
+                        require(decode_rgba(png) == reference[2], "decoded RGBA mismatch")
+                    if sample:
+                        health_times[backend].append(elapsed_ms)
+                        process_times[backend].append(process_ns)
+                        print(f"OPAQUE_ROW_PAGE_SAMPLE fixture={name} dpr={dpr} backend={backend} pair={sample} ready_ms={elapsed_ms} process_ns={process_ns}")
+            # Independent diagnostic profiling only, not in measured sample series.
+            for backend in (0, 1):
+                print(f"OPAQUE_ROW_PAGE_PROFILE fixture={name} dpr={dpr} backend={backend}", flush=True)
+                health, _, _, png = headless(binaries[backend], url, work / f"profile-{name}-{dpr}-{backend}.png", dpr, deadline, True)
+                require(health == reference[0], "diagnostic health mismatch")
+                if hashlib.sha256(png).hexdigest() != reference[1]:
+                    require(decode_rgba(png) == reference[2], "diagnostic decoded RGBA mismatch")
+                print(f"OPAQUE_ROW_PAGE_SUMMARY fixture={name} dpr={dpr} backend={backend} ready_ms={distribution(health_times[backend])} process_ns={distribution(process_times[backend])}")
+            print(f"OPAQUE_ROW_PAGE_EXACT fixture={name} dpr={dpr} pixels={reference[2][0]*reference[2][1]} rgba_sha256={reference[2][2]} geometry={len(reference[0]['geometry'])}")
+
+
+def paired_perf(binaries, work, pages, deadline):
+    for index, (name, content) in enumerate(pages.items()):
+        html = work / f"{name}.html"
+        html.write_bytes(content)
+        reference = None
+        for block in range(2):
+            order = (0, 1) if (index + block) % 2 == 0 else (1, 0)
+            for backend in order:
+                result, _ = run([binaries[backend], "--fixture", html, "--iterations", 3, "--warmup", 1, "--scroll-steps", 4, "--width", WIDTH, "--height", HEIGHT], deadline)
+                report = json.loads(result.stdout)
+                require(report["iterations"] == 3 and report["warmup_iterations"] == 1 and report["scroll_steps"] == 4 and len(report["results"]) == 1, "render-perf sample contract")
+                output = report["results"][0]["output"]
+                if reference is None:
+                    reference = output
+                require(output == reference, f"paint/layout/diagnostic shape changed: {name}")
+                print(f"OPAQUE_ROW_PERF_BLOCK fixture={name} block={block} backend={backend} {json.dumps(report, separators=(',', ':'))}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    for name in ("baseline-headless", "candidate-headless", "baseline-perf", "candidate-perf", "work-dir"):
+        parser.add_argument(f"--{name}", type=Path, required=True)
+    args = parser.parse_args()
+    for p in (args.baseline_headless, args.candidate_headless, args.baseline_perf, args.candidate_perf, args.work_dir):
+        require(p.is_absolute() and p.exists(), f"invalid absolute input {p}")
+    selftest_png_decoder()
+    pages = fixture_pages()
+    payloads = {f"/{name}.html": ("text/html; charset=utf-8", content) for name, content in pages.items()}
+    payloads["/tiny.png"] = ("image/png", tiny_png())
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            response = payloads.get(self.path)
+            if response is None:
+                self.send_error(404)
+                return
+            content_type, content = response
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="opaque-row-", dir=args.work_dir) as scratch:
+            work = Path(scratch)
+            deadline = time.monotonic() + 360
+            paired_headless([args.baseline_headless, args.candidate_headless], server, work, deadline)
+            paired_perf([args.baseline_perf, args.candidate_perf], work, pages, deadline)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    print("OPAQUE_ROW_REAL_PAGE_PASS six DPR/fixture exact decoded RGBA+geometry cases, 60 measured headless samples, 12 paired render-perf blocks; synthetic HTML only")
+
+
+if __name__ == "__main__":
+    main()
