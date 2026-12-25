@@ -174,9 +174,14 @@ fn export_neutral_skia_fixtures_and_measure_actual_cpu() {
     }
     if timed {
         assert_eq!(count, 1);
-        eprintln!("RENDER_SKIA_MEASURE_PASS fixture={} two CPU paths, 21 samples each", filter.unwrap());
+        eprintln!(
+            "RENDER_SKIA_MEASURE_PASS fixture={} two CPU paths, 21 samples each",
+            filter.unwrap()
+        );
     } else {
         assert_eq!(count, 8);
-        eprintln!("RENDER_SKIA_FIXTURE_PASS 8 neutral A/B fixture pairs, 16 exact CPU RGBA references");
+        eprintln!(
+            "RENDER_SKIA_FIXTURE_PASS 8 neutral A/B fixture pairs, 16 exact CPU RGBA references"
+        );
     }
 }
