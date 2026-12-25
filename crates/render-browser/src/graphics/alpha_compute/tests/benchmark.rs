@@ -25,16 +25,18 @@ enum Path {
     CpuUnchanged,
     ComputeFresh,
     ComputeDirty,
+    ComputeRepairDirty,
     ComputeUnchanged,
 }
 
 impl Path {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::CpuFull,
         Self::CpuRetained,
         Self::CpuUnchanged,
         Self::ComputeFresh,
         Self::ComputeDirty,
+        Self::ComputeRepairDirty,
         Self::ComputeUnchanged,
     ];
 }
@@ -160,15 +162,39 @@ fn compute_step(
         renderer.texture = None;
     }
     let start = Instant::now();
-    let stats = complete(renderer, display);
+    let stats = if matches!(path, Path::ComputeRepairDirty) {
+        let plan = AlphaPlan::lower(display, Color::WHITE).expect("bounded repair benchmark");
+        let stats = renderer
+            .render_repairs(&plan)
+            .expect("repair benchmark submit");
+        renderer
+            .device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("repair benchmark completion");
+        stats
+    } else {
+        complete(renderer, display)
+    };
     let ns = start.elapsed().as_nanos();
+    assert_eq!(stats.cpu_viewport_upload_bytes, 0);
     match path {
         Path::ComputeFresh => assert_eq!(stats.dirty_tiles, stats.total_tiles),
-        Path::ComputeDirty => assert_eq!(stats.dirty_tiles, 1),
+        Path::ComputeDirty => {
+            assert_eq!(stats.dirty_tiles, 1);
+            assert_eq!(stats.dirty_pixels, 128 * 128);
+            assert_eq!(stats.dispatch_invocations, 128 * 128);
+        }
+        Path::ComputeRepairDirty => {
+            assert_eq!(stats.dirty_tiles, 1);
+            assert_eq!(stats.dirty_pixels, 480);
+            assert_eq!(stats.dispatch_invocations, 576);
+        }
         Path::ComputeUnchanged => {
             assert_eq!(stats.dirty_tiles, 0);
             assert_eq!(stats.metadata_bytes + stats.command_bytes, 0);
             assert_eq!(stats.pixel_work, 0);
+            assert_eq!(stats.dirty_pixels, 0);
+            assert_eq!(stats.dispatch_invocations, 0);
         }
         Path::CpuFull | Path::CpuRetained | Path::CpuUnchanged => unreachable!(),
     }
@@ -202,6 +228,7 @@ fn print_samples(case: Case, width: u16, height: u16, path: Path, samples: &[Sam
 struct Comparators<'a> {
     fresh: ResidentAlpha<'a>,
     dirty: ResidentAlpha<'a>,
+    repair_dirty: ResidentAlpha<'a>,
     unchanged: ResidentAlpha<'a>,
     retained: RetainedFrame,
     retained_unchanged: RetainedFrame,
@@ -213,13 +240,16 @@ impl<'a> Comparators<'a> {
         let mut result = Self {
             fresh: make(),
             dirty: make(),
+            repair_dirty: make(),
             unchanged: make(),
             retained: retained_seed(a),
             retained_unchanged: retained_seed(a),
         };
         let dirty = complete(&mut result.dirty, a);
         let unchanged = complete(&mut result.unchanged, a);
+        let repair = complete(&mut result.repair_dirty, a);
         assert_eq!(dirty.dirty_tiles, dirty.total_tiles);
+        assert_eq!(repair.dirty_tiles, repair.total_tiles);
         assert_eq!(unchanged.dirty_tiles, unchanged.total_tiles);
         result
     }
@@ -258,6 +288,9 @@ impl<'a> Comparators<'a> {
             }
             Path::ComputeFresh => compute_step(&mut self.fresh, display, path, validate),
             Path::ComputeDirty => compute_step(&mut self.dirty, display, path, validate),
+            Path::ComputeRepairDirty => {
+                compute_step(&mut self.repair_dirty, display, path, validate)
+            }
             Path::ComputeUnchanged => compute_step(&mut self.unchanged, unchanged, path, validate),
         }
     }
@@ -309,6 +342,6 @@ fn bounded_direct_alpha_cpu_and_compute_benchmark() {
         }
     }
     eprintln!(
-        "GPU_ALPHA_BENCH_PASS four fixtures, six paths, 21 samples each and exact pixel controls"
+        "GPU_ALPHA_BENCH_PASS four fixtures, seven paths, 21 samples each and exact pixel controls"
     );
 }
