@@ -3766,6 +3766,72 @@ fn full_coverage_interior(
     (fast_left, fast_right, fast_top, fast_bottom)
 }
 
+/// Immutable clip reduction prepared once per linear-gradient draw. The exact
+/// existing pixel relation and sample helpers remain responsible for coverage.
+enum PreparedGradientClip<'a> {
+    Unclipped,
+    Rect(RectCellClip),
+    Mixed {
+        clip: &'a ClipRegion,
+        bounds: RectCellClip,
+        rounded: PhysicalRect,
+        radii: CornerRadii,
+    },
+    Complex(&'a ClipRegion),
+}
+
+impl<'a> PreparedGradientClip<'a> {
+    fn new(clip: Option<&'a ClipRegion>) -> Self {
+        let Some(clip) = clip else {
+            return Self::Unclipped;
+        };
+        if let Some(rect) = RectCellClip::of(clip) {
+            return Self::Rect(rect);
+        }
+        if let Some((bounds, Some((rounded, radii)))) = mixed_clip_reduction(clip) {
+            return Self::Mixed {
+                clip,
+                bounds,
+                rounded,
+                radii,
+            };
+        }
+        Self::Complex(clip)
+    }
+
+    fn coverage(&self, x: u32, y: u32) -> f32 {
+        match self {
+            Self::Unclipped => 1.0,
+            Self::Rect(rect) => rect.coverage(x, y),
+            Self::Mixed {
+                clip,
+                bounds,
+                rounded,
+                radii,
+            } => match bounds.relation(x, y) {
+                CellRelation::Outside => 0.0,
+                CellRelation::Inside => rounded_rect_cell_coverage(*rounded, *radii, x, y),
+                CellRelation::Partial => Self::remaining(clip, x, y),
+            },
+            Self::Complex(clip) => Self::remaining(clip, x, y),
+        }
+    }
+
+    fn remaining(clip: &ClipRegion, x: u32, y: u32) -> f32 {
+        if clip.shape_count == 1 {
+            match clip.shapes[0] {
+                ClipShape::Rect(rect) => rect_cell_coverage(rect, x, y),
+                ClipShape::RoundedRect { rect, radii } => {
+                    rounded_rect_cell_coverage(rect, radii, x, y)
+                }
+                _ => clip_coverage(Some(clip), u32_to_f32(x) + 0.5, u32_to_f32(y) + 0.5),
+            }
+        } else {
+            clip_coverage(Some(clip), u32_to_f32(x) + 0.5, u32_to_f32(y) + 0.5)
+        }
+    }
+}
+
 fn paint_linear_gradient(
     surface: &mut Surface,
     gradient: &LinearGradient,
@@ -3789,13 +3855,13 @@ fn paint_linear_gradient(
     let top = floor_to_u32(visible.origin.y);
     let right = ceil_to_u32(visible.right().min(u32_to_f32(surface.width)));
     let bottom = ceil_to_u32(visible.bottom().min(u32_to_f32(surface.height)));
-    let rect_clip = clip.and_then(RectCellClip::of);
+    let prepared_clip = PreparedGradientClip::new(clip);
     for y in top..bottom {
         if control.is_some_and(RasterControl::is_cancelled) {
             return false;
         }
         for x in left..right {
-            let coverage = pixel_coverage(clip, rect_clip, x, y);
+            let coverage = prepared_clip.coverage(x, y);
             if coverage <= 0.0 {
                 continue;
             }
@@ -3807,6 +3873,15 @@ fn paint_linear_gradient(
                 surface.pixels[index] = blend(surface.pixels[index], color, coverage);
             }
         }
+    }
+    if raster_profile_enabled() {
+        let kind = match prepared_clip {
+            PreparedGradientClip::Unclipped => "unclipped",
+            PreparedGradientClip::Rect(_) => "rect",
+            PreparedGradientClip::Mixed { .. } => "mixed",
+            PreparedGradientClip::Complex(_) => "complex",
+        };
+        eprintln!("render-raster prepared-gradient-clip kind={kind}");
     }
     true
 }
@@ -6001,6 +6076,8 @@ fn intersection(first: Option<PhysicalRect>, second: PhysicalRect) -> Option<Phy
 
 #[cfg(test)]
 mod opaque_row_tests;
+#[cfg(test)]
+mod prepared_gradient_clip_tests;
 
 #[cfg(test)]
 mod tests {
