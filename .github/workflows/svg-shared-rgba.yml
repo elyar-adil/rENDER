@@ -26,7 +26,7 @@ jobs:
           components: clippy, rustfmt
       - name: Verify exact SVG backing source and unchanged A B eligibility and lock
         run: |
-          test "$(git rev-parse HEAD:crates/render-core/src/image.rs)" = f8be61418e0520d912dd812fb46825d6b0beb021
+          test "$(git rev-parse HEAD:crates/render-core/src/image.rs)" = b520d47eed1bfa47af0034759f4fe83c26126ac1
           test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 60f73ac2d76620bfea4cc82d21adeac882b5225c
           test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = ebcc7f89cf80a66e3947cc45aa452ef089d7c2a6
           test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 80792e94d60e26c796af7b8a336cfe6cba220560

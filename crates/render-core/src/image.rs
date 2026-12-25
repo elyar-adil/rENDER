@@ -2167,7 +2167,7 @@ mod tests {
         for raster in paired {
             let loaded = images.get_for_node(raster.owner).unwrap();
             assert!(std::ptr::eq(raster.image.pixels(), loaded.image.pixels()));
-            assert_eq!(raster.image, loaded.image);
+            assert_eq!(&raster.image, loaded.image.as_ref());
         }
         let snapshot = images.clone();
         for raster in paired {
