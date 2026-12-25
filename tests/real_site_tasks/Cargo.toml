@@ -53,3 +53,7 @@ unsafe_code = "forbid"
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+
+# Preserve this independent workspace's existing 0.6.4 version.
+[patch.crates-io]
+ureq-proto = { path = "../../vendor/ureq-proto-0.6.4" }
