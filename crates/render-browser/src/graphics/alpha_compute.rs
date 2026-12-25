@@ -176,10 +176,44 @@ fn bounds_words(bounds: PixelRect) -> [u32; 4] {
     [bounds.left, bounds.top, bounds.right, bounds.bottom]
 }
 
+/// The prefix and suffix contain identical ordered commands. Outside the
+/// union of both changed middles, none of those middle commands covers a
+/// pixel, so the complete old and new per-pixel histories are identical.
+/// Inside the union, replay every intersecting current command from the
+/// opaque background. This handles removal, moves, and order changes without
+/// compositing over stale destination pixels.
+fn repair_bounds(old: &AlphaTile, new: &AlphaTile) -> Option<PixelRect> {
+    let prefix = old
+        .commands
+        .iter()
+        .zip(&new.commands)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = old.commands[prefix..]
+        .iter()
+        .rev()
+        .zip(new.commands[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    old.commands[prefix..old.commands.len() - suffix]
+        .iter()
+        .chain(&new.commands[prefix..new.commands.len() - suffix])
+        .map(|command| command.bounds)
+        .reduce(|a, b| PixelRect {
+            left: a.left.min(b.left),
+            top: a.top.min(b.top),
+            right: a.right.max(b.right),
+            bottom: a.bottom.max(b.bottom),
+        })
+}
+
 struct Batch {
     tiles: Vec<u8>,
     commands: Vec<u8>,
     pixel_work: u64,
+    dirty_pixels: u64,
+    groups_x: u32,
+    groups_y: u32,
 }
 
 impl Batch {
@@ -188,9 +222,13 @@ impl Batch {
             tiles: Vec::new(),
             commands: Vec::new(),
             pixel_work: 0,
+            dirty_pixels: 0,
+            groups_x: TILE_EDGE.div_ceil(WORKGROUP_EDGE),
+            groups_y: TILE_EDGE.div_ceil(WORKGROUP_EDGE),
         };
         for &index in dirty {
             let tile = &plan.tiles[index];
+            result.dirty_pixels += area(tile.bounds);
             let first = u32::try_from(result.commands.len() / COMMAND_BYTES)
                 .map_err(|_| Ineligible::Budget)?;
             let count = u32::try_from(tile.commands.len()).map_err(|_| Ineligible::Budget)?;
@@ -220,6 +258,84 @@ impl Batch {
         }
         Ok(result)
     }
+
+    fn build_repairs(
+        plan: &AlphaPlan,
+        previous: &AlphaPlan,
+        dirty: &[usize],
+    ) -> Result<Self, Ineligible> {
+        // A caller must never repair over pixels from a different backdrop or
+        // viewport. The render path uses full-tile initialization in this case.
+        if plan.width != previous.width
+            || plan.height != previous.height
+            || plan.background != previous.background
+        {
+            return Err(Ineligible::Geometry);
+        }
+        let mut result = Self {
+            tiles: Vec::new(),
+            commands: Vec::new(),
+            pixel_work: 0,
+            dirty_pixels: 0,
+            groups_x: 0,
+            groups_y: 0,
+        };
+        for &index in dirty {
+            let tile = &plan.tiles[index];
+            let old = &previous.tiles[index];
+            if tile.bounds != old.bounds {
+                return Err(Ineligible::Geometry);
+            }
+            let repair = repair_bounds(old, tile).ok_or(Ineligible::Geometry)?;
+            if repair.intersect(tile.bounds) != Some(repair) {
+                return Err(Ineligible::Geometry);
+            }
+            let first = u32::try_from(result.commands.len() / COMMAND_BYTES)
+                .map_err(|_| Ineligible::Budget)?;
+            // Keep every current command intersecting the repair, including
+            // the equal prefix and suffix when they affect these pixels.
+            for rect in &tile.commands {
+                if let Some(clipped) = rect.bounds.intersect(repair) {
+                    append_words(&mut result.commands, &bounds_words(clipped));
+                    append_words(&mut result.commands, &[u32::from_le_bytes(rect.rgba)]);
+                }
+            }
+            let end = u32::try_from(result.commands.len() / COMMAND_BYTES)
+                .map_err(|_| Ineligible::Budget)?;
+            let count = end.checked_sub(first).ok_or(Ineligible::Budget)?;
+            let pixels = area(repair);
+            result.dirty_pixels = result
+                .dirty_pixels
+                .checked_add(pixels)
+                .ok_or(Ineligible::Budget)?;
+            result.pixel_work = result
+                .pixel_work
+                .checked_add(
+                    pixels
+                        .checked_mul(u64::from(count) + 1)
+                        .ok_or(Ineligible::Budget)?,
+                )
+                .ok_or(Ineligible::Budget)?;
+            if result.pixel_work > MAX_PIXEL_WORK {
+                return Err(Ineligible::Budget);
+            }
+            result.groups_x = result
+                .groups_x
+                .max((repair.right - repair.left).div_ceil(WORKGROUP_EDGE));
+            result.groups_y = result
+                .groups_y
+                .max((repair.bottom - repair.top).div_ceil(WORKGROUP_EDGE));
+            append_words(&mut result.tiles, &bounds_words(repair));
+            append_words(
+                &mut result.tiles,
+                &[first, count, u32::from_le_bytes(plan.background)],
+            );
+        }
+        if result.commands.is_empty() {
+            result.commands.resize(COMMAND_BYTES, 0);
+        }
+        Ok(result)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -230,6 +346,8 @@ struct Stats {
     command_bytes: usize,
     pixel_work: u64,
     cpu_viewport_upload_bytes: usize,
+    dirty_pixels: u64,
+    dispatch_invocations: u64,
 }
 
 struct ResidentAlpha<'a> {
@@ -249,6 +367,25 @@ fn storage_buffer(device: &wgpu::Device, queue: &wgpu::Queue, bytes: &[u8]) -> w
     });
     queue.write_buffer(&buffer, 0, bytes);
     buffer
+}
+
+fn create_texture(device: &wgpu::Device, plan: &AlphaPlan) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("rENDER persistent integer alpha texture"),
+        size: wgpu::Extent3d {
+            width: plan.width,
+            height: plan.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Uint,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
 }
 
 impl<'a> ResidentAlpha<'a> {
@@ -287,6 +424,14 @@ impl<'a> ResidentAlpha<'a> {
     }
 
     fn render(&mut self, plan: &AlphaPlan) -> Result<Stats, Ineligible> {
+        self.render_mode(plan, false)
+    }
+
+    fn render_repairs(&mut self, plan: &AlphaPlan) -> Result<Stats, Ineligible> {
+        self.render_mode(plan, true)
+    }
+
+    fn render_mode(&mut self, plan: &AlphaPlan, precise: bool) -> Result<Stats, Ineligible> {
         let limits = self.device.limits();
         if plan.width > limits.max_texture_dimension_2d
             || plan.height > limits.max_texture_dimension_2d
@@ -307,13 +452,22 @@ impl<'a> ResidentAlpha<'a> {
             return Ok(stats);
         }
         let z = u32::try_from(dirty.len()).map_err(|_| Ineligible::Budget)?;
-        let groups = TILE_EDGE.div_ceil(WORKGROUP_EDGE);
+        let compatible = self.previous.as_ref().filter(|old| {
+            old.width == plan.width
+                && old.height == plan.height
+                && old.background == plan.background
+        });
+        let batch = if let (true, Some(previous)) = (precise, compatible) {
+            Batch::build_repairs(plan, previous, &dirty)?
+        } else {
+            Batch::build(plan, &dirty)?
+        };
         if z > limits.max_compute_workgroups_per_dimension
-            || groups > limits.max_compute_workgroups_per_dimension
+            || batch.groups_x > limits.max_compute_workgroups_per_dimension
+            || batch.groups_y > limits.max_compute_workgroups_per_dimension
         {
             return Err(Ineligible::Budget);
         }
-        let batch = Batch::build(plan, &dirty)?;
         for bytes in [&batch.tiles, &batch.commands] {
             let len = u64::try_from(bytes.len()).map_err(|_| Ineligible::Budget)?;
             if len > limits.max_buffer_size || len > limits.max_storage_buffer_binding_size {
@@ -322,22 +476,7 @@ impl<'a> ResidentAlpha<'a> {
         }
         // All host-side admission checks are complete before mutation or upload.
         if recreate {
-            self.texture = Some(self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("rENDER persistent integer alpha texture"),
-                size: wgpu::Extent3d {
-                    width: plan.width,
-                    height: plan.height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Uint,
-                usage: wgpu::TextureUsages::STORAGE_BINDING
-                    | wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            }));
+            self.texture = Some(create_texture(self.device, plan));
         }
         let view = self
             .texture
@@ -372,13 +511,19 @@ impl<'a> ResidentAlpha<'a> {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups(groups, groups, z);
+            pass.dispatch_workgroups(batch.groups_x, batch.groups_y, z);
         }
         self.queue.submit(Some(encoder.finish()));
         self.previous = Some(plan.clone());
         stats.metadata_bytes = batch.tiles.len();
         stats.command_bytes = batch.commands.len();
         stats.pixel_work = batch.pixel_work;
+        stats.dirty_pixels = batch.dirty_pixels;
+        stats.dispatch_invocations = u64::from(batch.groups_x)
+            * u64::from(batch.groups_y)
+            * u64::from(z)
+            * u64::from(WORKGROUP_EDGE)
+            * u64::from(WORKGROUP_EDGE);
         Ok(stats)
     }
 }
@@ -386,6 +531,7 @@ impl<'a> ResidentAlpha<'a> {
 #[cfg(test)]
 mod tests {
     mod benchmark;
+    mod repair;
 
     use super::*;
     use crate::graphics::tests::{item, list};
