@@ -18,3 +18,6 @@ pub mod resources;
 pub mod scripts;
 pub mod settings;
 pub mod worker;
+
+#[cfg(test)]
+mod graphics;
