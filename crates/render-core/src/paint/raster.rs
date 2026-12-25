@@ -3790,6 +3790,16 @@ fn paint_linear_gradient(
     let right = ceil_to_u32(visible.right().min(u32_to_f32(surface.width)));
     let bottom = ceil_to_u32(visible.bottom().min(u32_to_f32(surface.height)));
     let rect_clip = clip.and_then(RectCellClip::of);
+    let geometry = AxisGradientGeometry {
+        start,
+        direction_x,
+        direction_y,
+        length_squared,
+    };
+    let bounds = (left, right, top, bottom);
+    if geometry.can_reuse_samples(gradient, bounds) {
+        return geometry.paint_axis(surface, gradient, bounds, clip, control);
+    }
     for y in top..bottom {
         if control.is_some_and(RasterControl::is_cancelled) {
             return false;
@@ -3809,6 +3819,97 @@ fn paint_linear_gradient(
         }
     }
     true
+}
+
+// No angle snapping: the stored endpoints must produce an exact zero
+// component. The other component keeps the original arithmetic. Signed zero
+// in the unused term cannot change a finite stop comparison/interpolation's
+// quantized Color; nonfinite data stays on the generic path.
+struct AxisGradientGeometry {
+    start: PhysicalPoint,
+    direction_x: f32,
+    direction_y: f32,
+    length_squared: f32,
+}
+
+impl AxisGradientGeometry {
+    fn can_reuse_samples(
+        &self,
+        gradient: &LinearGradient,
+        (left, right, top, bottom): (u32, u32, u32, u32),
+    ) -> bool {
+        let width = right.saturating_sub(left);
+        let height = bottom.saturating_sub(top);
+        ((self.direction_y == 0.0 && (32..=16_384).contains(&width) && height >= 4)
+            || (self.direction_x == 0.0 && width >= 32 && height > 0))
+            && self.start.x.is_finite()
+            && self.start.y.is_finite()
+            && self.direction_x.is_finite()
+            && self.direction_y.is_finite()
+            && self.length_squared.is_finite()
+            && gradient.stops.iter().all(|stop| stop.offset.is_finite())
+    }
+
+    fn color(&self, gradient: &LinearGradient, x: u32, y: u32) -> Color {
+        let point_x = u32_to_f32(x) + 0.5 - self.start.x;
+        let point_y = u32_to_f32(y) + 0.5 - self.start.y;
+        let progress =
+            (point_x * self.direction_x + point_y * self.direction_y) / self.length_squared;
+        gradient_color_at(&gradient.stops, progress, gradient.repeating)
+    }
+
+    fn paint_axis(
+        &self,
+        surface: &mut Surface,
+        gradient: &LinearGradient,
+        (left, right, top, bottom): (u32, u32, u32, u32),
+        clip: Option<&ClipRegion>,
+        control: Option<&dyn RasterControl>,
+    ) -> bool {
+        let rect_clip = clip.and_then(RectCellClip::of);
+        let horizontal = self.direction_y == 0.0;
+        let mut column_colors = Vec::new();
+        for y in top..bottom {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
+            if horizontal && column_colors.is_empty() {
+                // At most 16,384 Colors; never allocate before the first
+                // cancellation check, never cache across commands or frames.
+                column_colors.extend((left..right).map(|x| self.color(gradient, x, y)));
+            }
+            let row_color = if horizontal {
+                None
+            } else {
+                Some(self.color(gradient, left, y))
+            };
+            for (column, x) in (left..right).enumerate() {
+                let coverage = pixel_coverage(clip, rect_clip, x, y);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let color = match row_color {
+                    Some(color) => color,
+                    None => column_colors[column],
+                };
+                if let Some(index) = surface.index(x, y) {
+                    surface.pixels[index] = blend(surface.pixels[index], color, coverage);
+                }
+            }
+        }
+        if raster_profile_enabled() {
+            let samples = if horizontal {
+                column_colors.len()
+            } else {
+                usize::try_from(bottom - top).unwrap_or(0)
+            };
+            eprintln!(
+                "render-raster axis-gradient horizontal={horizontal} samples={samples} cache_bytes={}",
+                column_colors.capacity() * std::mem::size_of::<Color>()
+            );
+        }
+        true
+    }
 }
 
 fn paint_radial_gradient(
@@ -6001,6 +6102,8 @@ fn intersection(first: Option<PhysicalRect>, second: PhysicalRect) -> Option<Phy
 
 #[cfg(test)]
 mod opaque_row_tests;
+#[cfg(test)]
+mod axis_gradient_tests;
 
 #[cfg(test)]
 mod tests {
