@@ -255,7 +255,6 @@ fn adaptive_pattern(width: usize, pattern: usize) -> Vec<Color> {
         .map(|x| {
             let value = u8::try_from(x % 256).unwrap();
             match pattern {
-                0 => base,
                 1 => Color::rgb(value, 255 - value, value.rotate_left(3)),
                 2 if x == 126 => changed,
                 3 if x % 128 == 126 => changed,
@@ -272,7 +271,9 @@ fn adaptive_pattern(width: usize, pattern: usize) -> Vec<Color> {
 #[test]
 fn adaptive_opaque_rows_match_direct_and_legacy_across_boundaries() {
     let mut pixels = 0;
-    for width in [1, 64, 127, 128, 255, 511, 512, 513, 639, 640, 641, 1279, 1280, 2560] {
+    for width in [
+        1, 64, 127, 128, 255, 511, 512, 513, 639, 640, 641, 1279, 1280, 2560,
+    ] {
         for pattern in 0..8 {
             let initial = adaptive_pattern(width, pattern);
             for alpha in [0, 1, 63, 127, 128, 254, 255] {
@@ -281,8 +282,12 @@ fn adaptive_opaque_rows_match_direct_and_legacy_across_boundaries() {
                 let mut actual = initial.clone();
                 let pointer = actual.as_ptr();
                 let mut direct = initial.clone();
-                mixer.paint_row(&mut actual);
-                mixer.paint_row_direct(&mut direct);
+                if width >= 512 {
+                    mixer.paint_row_adaptive(&mut actual);
+                } else {
+                    mixer.paint_row(&mut actual);
+                }
+                mixer.paint_row(&mut direct);
                 assert_eq!(actual.as_ptr(), pointer);
                 assert_eq!(actual, direct);
                 let legacy: Vec<_> = initial
@@ -294,7 +299,7 @@ fn adaptive_opaque_rows_match_direct_and_legacy_across_boundaries() {
             }
         }
     }
-    assert_eq!(pixels, 512400);
+    assert_eq!(pixels, 512_400);
     eprintln!("OPAQUE_ROW_ADAPTIVE_EXACT_PASS {pixels} exact direct and legacy pixels");
 }
 

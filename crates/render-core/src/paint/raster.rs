@@ -3625,11 +3625,7 @@ impl FullCoverageAlpha {
         }
     }
 
-    fn paint_row(&self, row: &mut [Color]) {
-        if row.len() < 512 {
-            self.paint_row_direct(row);
-            return;
-        }
+    fn paint_row_adaptive(&self, row: &mut [Color]) {
         let (blocks, tail) = row.as_chunks_mut::<128>();
         let mut proof_enabled = true;
         for block in blocks {
@@ -3644,12 +3640,12 @@ impl FullCoverageAlpha {
                     OpaqueBlockProof::FullReject => proof_enabled = false,
                 }
             }
-            self.paint_row_direct(block);
+            self.paint_row(block);
         }
-        self.paint_row_direct(tail);
+        self.paint_row(tail);
     }
 
-    fn paint_row_direct(&self, row: &mut [Color]) {
+    fn paint_row(&self, row: &mut [Color]) {
         for pixel in row {
             *pixel = if pixel.alpha == u8::MAX {
                 self.over_opaque(*pixel)
@@ -3710,7 +3706,11 @@ fn fill_rect(
             continue;
         };
         if let Some(alpha) = &alpha {
-            alpha.paint_row(row);
+            if row.len() >= 512 {
+                alpha.paint_row_adaptive(row);
+            } else {
+                alpha.paint_row(row);
+            }
         } else {
             row.fill(color);
         }
