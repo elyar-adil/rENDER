@@ -22,8 +22,8 @@ jobs:
           components: clippy, rustfmt
       - name: Verify physical provenance-only source and unchanged SVG raster/layout
         run: |
-          test "$(git rev-parse HEAD:crates/render-css/src/computed.rs)" = 9bec7d8fd116c55098ae08c4d53dde69878e51b8
-          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 850ba7b27ccc73767d0c019508a7c6cba50acccf
+          test "$(git rev-parse HEAD:crates/render-css/src/computed.rs)" = 0fabe9ba6320086c63e2af544950359a4e9aadcb
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 9a0823c356e85ce69983b7630bca7f3788423799
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/inline.rs)" = 856596c4603770a957ea9bec42897d38b3adaace
           test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 45a4339479882e48f28b58609c507dbcd513ebf1
           test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1

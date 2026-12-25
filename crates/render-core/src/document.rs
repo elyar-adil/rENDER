@@ -6597,7 +6597,9 @@ mod tests {
             assert_eq!(animated.get("width").unwrap().css_text(), "40px");
             assert!(!animated.dimension_has_presentational_hint("width"));
             assert!(animated.dimension_has_presentational_hint("height"));
-            assert!((fragment_width(&output, target_id(document.dom(), "#normal")) - 30.0).abs() < 0.01);
+            assert!(
+                (fragment_width(&output, target_id(document.dom(), "#normal")) - 30.0).abs() < 0.01
+            );
         }
     }
 
@@ -6612,7 +6614,10 @@ mod tests {
         let mut transitions = TransitionState::default();
         let start = render_with_transitions(&document, &mut transitions, 0.0);
         assert!(!start.styles[&node].dimension_has_presentational_hint("width"));
-        document.dom_mut().set_attribute(node, "class", "").expect("class attribute");
+        document
+            .dom_mut()
+            .set_attribute(node, "class", "")
+            .expect("class attribute");
         let _ = render_with_transitions(&document, &mut transitions, 0.0);
         let mid = render_with_transitions(&document, &mut transitions, 0.5);
         assert!((fragment_width(&mid, node) - 30.0).abs() < 0.01);

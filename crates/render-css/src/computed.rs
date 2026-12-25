@@ -4185,23 +4185,26 @@ mod tests {
             if node == ua_id || node == plain_id {
                 return Vec::new();
             }
-            [
-                ("width", "40px"),
-                ("height", "25px"),
-            ]
-            .into_iter()
-            .map(|(name, value)| crate::stylesheet::Declaration {
-                name: name.to_owned(),
-                value: value.to_owned(),
-                important: false,
-            })
-            .collect()
+            [("width", "40px"), ("height", "25px")]
+                .into_iter()
+                .map(|(name, value)| crate::stylesheet::Declaration {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                    important: false,
+                })
+                .collect()
         };
         let styles = compute_document_styles_with_hints(
             &output.dom,
             &[
-                CascadeInput { sheet: &ua, origin: CascadeOrigin::UserAgent },
-                CascadeInput { sheet: &author, origin: CascadeOrigin::Author },
+                CascadeInput {
+                    sheet: &ua,
+                    origin: CascadeOrigin::UserAgent,
+                },
+                CascadeInput {
+                    sheet: &author,
+                    origin: CascadeOrigin::Author,
+                },
             ],
             &PropertyRegistry::standard_baseline(),
             &ComputationLimits::default(),
