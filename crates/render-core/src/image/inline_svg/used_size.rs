@@ -472,6 +472,12 @@ impl RasterPlan {
         })
     }
 
+    /// Only the already decoded legacy owners; pending used-size icons
+    /// must retain their existing sizing/eligibility path.
+    pub(crate) fn ready_discovery(&self) -> &InlineSvgDiscovery {
+        &self.ready
+    }
+
     pub(crate) fn layout_images<'a>(
         &'a self,
         base: Option<&'a ImageResources>,

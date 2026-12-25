@@ -21,7 +21,9 @@ use crate::css::computed::{
 };
 use crate::css::container::{ContainerContext, container_geometry_for_style};
 use crate::css::length::{LengthContext, resolve_length_expr};
-use crate::css::properties::TypedPropertyValue;
+use crate::css::properties::{
+    Display, DisplayInside, DisplayOutside, LengthPercentage, LengthUnit, Size, TypedPropertyValue,
+};
 use crate::css::selector::{ColorScheme, HoverDependencies, InteractionState, MatchContext};
 use crate::css::stylesheet::{Declaration, StyleSheet, StyleSheetDiagnostic, parse_stylesheet};
 use crate::css::transition::{
@@ -37,7 +39,8 @@ use crate::image::inline_svg::{
 };
 use crate::image::{ImageLimits, ImageResources};
 use crate::layout::{
-    FormattingDiagnostic, FormattingLimits, FormattingTree, FragmentKind, LayoutDiagnostic,
+    FormattingDiagnostic, FormattingLimits, FormattingTree, FragmentKind, ImageResourceProvider,
+    LayoutDiagnostic,
     LayoutOptions, LayoutOutput, PhysicalPoint, PhysicalRect, TextMeasurer,
     build_formatting_tree_from_root, layout_formatting_tree_with_images_and_containers,
 };
@@ -2357,14 +2360,22 @@ fn prepare_layout(
         let (images, diagnostics) = with_inline_svgs(environment.images, &discovery);
         let svg_elapsed = svg_started.elapsed();
         let layout_started = std::time::Instant::now();
-        let layout = layout_formatting_tree_with_images_and_containers(
+        let ratios = if uses_containers {
+            BTreeMap::new()
+        } else {
+            natural_svg_block_ratios(
+                dom, &styles, &discovery, &diagnostics, images.as_ref(), true,
+            )
+        };
+        let layout = layout_with_natural_svg_blocks(
             dom,
             &formatting,
             &styles,
             layout_options,
             backends.text_measurer,
             images.as_ref().or(environment.images),
-            Some(match_context.containers.as_ref()),
+            match_context.containers.as_ref(),
+            &ratios,
         );
         (
             (layout, images, diagnostics),
@@ -2389,14 +2400,21 @@ fn prepare_layout(
             result
         }
         SvgDiscovery::Deferred(plan) => {
-            let layout = layout_formatting_tree_with_images_and_containers(
+            let ready = plan.ready_discovery();
+            let ratios = if uses_containers {
+                BTreeMap::new()
+            } else {
+                natural_svg_block_ratios(dom, &styles, ready, &ready.diagnostics, None, false)
+            };
+            let layout = layout_with_natural_svg_blocks(
                 dom,
                 &formatting,
                 &styles,
                 layout_options,
                 backends.text_measurer,
                 Some(&plan.layout_images(environment.images)),
-                Some(match_context.containers.as_ref()),
+                match_context.containers.as_ref(),
+                &ratios,
             );
             layout_time += stage_elapsed("layout-metadata", &mut stage_mark);
             let resolved = plan.finish(
@@ -2409,7 +2427,14 @@ fn prepare_layout(
             );
             let installed = resolved.and_then(|(discovery, stats)| {
                 let (images, diagnostics) = with_inline_svgs(environment.images, &discovery);
-                (diagnostics == discovery.diagnostics).then_some((images, diagnostics, stats))
+                let ready_still_installed = ratios.is_empty() || {
+                    let installed_ratios = natural_svg_block_ratios(
+                        dom, &styles, &discovery, &diagnostics, images.as_ref(), true,
+                    );
+                    ratios.keys().all(|owner| installed_ratios.contains_key(owner))
+                };
+                (diagnostics == discovery.diagnostics && ready_still_installed)
+                    .then_some((images, diagnostics, stats))
             });
             svg_time += stage_elapsed("inline-svg-realize", &mut stage_mark);
             if let Some((images, diagnostics, stats)) = installed {
@@ -2976,6 +3001,256 @@ fn apply_animations(
             style.set_animated_property(&property, &value);
         }
     }
+}
+
+/// A ratio-only SVG can have a natural ratio without natural dimensions.
+/// In this first scoped normal-block path, the viewBox number is NEVER a
+/// CSS width/height. Keep the already decoded resource and the original
+/// computed style intact; only the normal block solver sees this metadata.
+fn natural_svg_block_ratio(
+    dom: &Dom,
+    owner: NodeId,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+) -> Option<f32> {
+    fn px(style: &ComputedStyle, name: &str) -> Option<f32> {
+        match style.typed(name)? {
+            TypedPropertyValue::Size(Size::LengthPercentage(LengthPercentage::Length(length)))
+                if length.unit == LengthUnit::Px && length.value.is_finite() && length.value > 0.0 =>
+            {
+                Some(length.value)
+            }
+            _ => None,
+        }
+    }
+    fn block(style: &ComputedStyle) -> bool {
+        matches!(
+            style.typed("display"),
+            Some(TypedPropertyValue::Display(Display::Normal {
+                outside: DisplayOutside::Block,
+                inside: DisplayInside::Flow,
+                list_item: false,
+            }))
+        )
+    }
+    fn plain(style: &ComputedStyle) -> bool {
+        style.diagnostics().is_empty()
+            && [
+                ("float", &["none"][..]),
+                ("position", &["static", "relative", "absolute"][..]),
+                ("animation-name", &["none"][..]),
+                ("animation-duration", &["0s"][..]),
+                ("transition-duration", &["0s"][..]),
+                ("transform", &["none"][..]),
+                ("translate", &["none"][..]),
+                ("rotate", &["none"][..]),
+                ("scale", &["none"][..]),
+                ("perspective", &["none"][..]),
+                ("filter", &["none"][..]),
+                ("backdrop-filter", &["none"][..]),
+                ("clip-path", &["none"][..]),
+                ("mask-image", &["none"][..]),
+                ("opacity", &["1"][..]),
+                ("zoom", &["normal", "1", "100%"][..]),
+                ("visibility", &["visible"][..]),
+                ("content-visibility", &["visible"][..]),
+                ("contain", &["none"][..]),
+                ("column-count", &["auto"][..]),
+                ("column-width", &["auto"][..]),
+                ("writing-mode", &["horizontal-tb"][..]),
+                ("direction", &["ltr"][..]),
+            ]
+            .into_iter()
+            .all(|(name, expected)| {
+                style.get(name).is_none_or(|value| expected.contains(&value.css_text()))
+            })
+    }
+    let node = dom.node(owner)?;
+    let NodeKind::Element(element) = node.kind() else {
+        return None;
+    };
+    if element.namespace != Namespace::Svg
+        || element.local_name != "svg"
+        || element.shadow_root.is_some()
+        || !matches!(dom.attribute(owner, "width"), Ok(None))
+        || !matches!(dom.attribute(owner, "height"), Ok(None))
+    {
+        return None;
+    }
+    // Deliberately accept the unambiguous whitespace-separated number form
+    // first; leave other valid spellings and all malformed forms unchanged.
+    let raw = dom.attribute(owner, "viewBox").ok()??;
+    let mut numbers = raw.split_ascii_whitespace().map(str::parse::<f32>);
+    let x = numbers.next()?.ok()?;
+    let y = numbers.next()?.ok()?;
+    let width = numbers.next()?.ok()?;
+    let height = numbers.next()?.ok()?;
+    if numbers.next().is_some()
+        || ![x, y, width, height].into_iter().all(f32::is_finite)
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+    let view = svg_geometry(element).view_box?;
+    if [view.0, view.1, view.2, view.3].map(f32::to_bits) != [x, y, width, height].map(f32::to_bits)
+    {
+        return None;
+    }
+    let ratio = width / height;
+    if !ratio.is_finite() || ratio <= 0.0 {
+        return None;
+    }
+    let style = styles.get(&owner)?;
+    if !block(style)
+        || !plain(style)
+        || style.get("position").is_some_and(|value| value.css_text() != "static")
+        || style.specified_properties().iter().any(|name| {
+            !matches!(name.as_str(), "width" | "height" | "display" | "color" | "fill" | "stroke")
+        })
+    {
+        return None;
+    }
+    let mut auto = false;
+    for name in ["width", "height"] {
+        if style.dimension_has_presentational_hint(name)
+            || matches!(style.typed(name), Some(TypedPropertyValue::Size(Size::Auto)))
+        {
+            auto = true;
+        } else if px(style, name).is_none() {
+            return None;
+        }
+    }
+    if !auto {
+        return None;
+    }
+    // A shape that explicitly asks for width or height in CSS could depend
+    // on the existing synthetic parent hint via inherit. Do not change such
+    // an SVG's geometry until that broader CSS sizing seam is supported.
+    if node.children().len() > 64 {
+        return None;
+    }
+    for child in node.children() {
+        let child_node = dom.node(*child)?;
+        match child_node.kind() {
+            NodeKind::Text(text) if text.trim().is_empty() => {}
+            NodeKind::Comment(_) => {}
+            NodeKind::Element(shape) if shape.namespace == Namespace::Svg
+                && matches!(shape.local_name.as_str(), "path" | "rect" | "circle"
+                    | "ellipse" | "line" | "polygon" | "polyline")
+                && shape.shadow_root.is_none()
+                && child_node.children().is_empty()
+                && styles.get(child).is_some_and(|style| !style.specified("width")
+                    && !style.specified("height") && plain(style)) => {}
+            _ => return None,
+        }
+    }
+    let parent_id = node.parent()?;
+    let parent = dom.node(parent_id)?;
+    if !matches!(parent.kind(), NodeKind::Element(element)
+        if element.namespace == Namespace::Html && element.shadow_root.is_none())
+    {
+        return None;
+    }
+    let parent_style = styles.get(&parent_id)?;
+    if px(parent_style, "width").is_none()
+        || !block(parent_style)
+        || !plain(parent_style)
+        || parent.children().len() > 64
+        || parent.children().iter().any(|&child| child != owner && is_substantial(dom, child))
+    {
+        return None;
+    }
+    // No special parent formatting context, shadow tree, or content-skipping
+    // ancestor. A positioned HTML parent with definite width is fine: the
+    // SVG itself is still a normal-flow block in that containing block.
+    let mut ancestor = Some(parent_id);
+    for _ in 0..64 {
+        let Some(id) = ancestor else {
+            return Some(ratio);
+        };
+        let entry = dom.node(id)?;
+        match entry.kind() {
+            NodeKind::Document => return Some(ratio),
+            NodeKind::Element(element) if element.namespace == Namespace::Html
+                && element.shadow_root.is_none()
+                && styles.get(&id).is_some_and(|style| block(style) && plain(style)) => {}
+            _ => return None,
+        }
+        ancestor = entry.parent();
+    }
+    None
+}
+
+fn natural_svg_block_ratios(
+    dom: &Dom,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    discovery: &InlineSvgDiscovery,
+    diagnostics: &[InlineSvgDiagnostic],
+    installed: Option<&ImageResources>,
+    require_installed: bool,
+) -> BTreeMap<NodeId, f32> {
+    if diagnostics.iter().any(|diagnostic| diagnostic.node.is_none()) {
+        return BTreeMap::new();
+    }
+    let rejected: BTreeSet<_> = diagnostics
+        .iter()
+        .filter_map(|diagnostic| diagnostic.node)
+        .collect();
+    discovery.resources.iter().filter_map(|resource| {
+        if rejected.contains(&resource.owner) {
+            return None;
+        }
+        if require_installed && !installed
+            .and_then(|images| images.get_for_node(resource.owner))
+            .is_some_and(|loaded| loaded.key == resource.key
+                && loaded.image.intrinsic_size() == resource.image.intrinsic_size())
+        {
+            return None;
+        }
+        natural_svg_block_ratio(dom, resource.owner, styles).map(|ratio| (resource.owner, ratio))
+    }).collect()
+}
+
+struct NaturalSvgLayoutImages<'a, I> {
+    base: Option<&'a I>,
+    ratios: &'a BTreeMap<NodeId, f32>,
+}
+
+impl<I: ImageResourceProvider> ImageResourceProvider for NaturalSvgLayoutImages<'_, I> {
+    fn intrinsic_size_for_node(&self, node: NodeId) -> Option<(u32, u32)> {
+        self.base?.intrinsic_size_for_node(node)
+    }
+
+    fn natural_svg_block_ratios(&self) -> Option<&BTreeMap<NodeId, f32>> {
+        Some(self.ratios)
+    }
+}
+
+// Keep unmodified layout whenever the narrow corrected attempt reports a
+// diagnostic. No new raster preparation or resource installation is involved.
+#[allow(clippy::too_many_arguments)]
+fn layout_with_natural_svg_blocks<I: ImageResourceProvider>(
+    dom: &Dom,
+    formatting: &FormattingTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    options: LayoutOptions,
+    text_measurer: &dyn TextMeasurer,
+    images: Option<&I>,
+    containers: &ContainerContext,
+    ratios: &BTreeMap<NodeId, f32>,
+) -> LayoutOutput {
+    if !ratios.is_empty() {
+        let corrected = layout_formatting_tree_with_images_and_containers(
+            dom, formatting, styles, options, text_measurer,
+            Some(&NaturalSvgLayoutImages { base: images, ratios }), Some(containers),
+        );
+        if corrected.diagnostics.is_empty() {
+            return corrected;
+        }
+    }
+    layout_formatting_tree_with_images_and_containers(
+        dom, formatting, styles, options, text_measurer, images, Some(containers),
+    )
 }
 
 fn with_inline_svgs(
@@ -6086,6 +6361,121 @@ mod tests {
         assert_eq!(painted, vec![laid_out]);
         assert_eq!(centre_pixel(&output, icon), Some(Color::rgb(255, 0, 0)));
         assert_eq!(output.diagnostics.inline_svg, []);
+    }
+
+    #[test]
+    fn ratio_only_outer_normal_block_svg_uses_definite_parent_css_width() {
+        for (parent_width, css, view, expected) in [
+            (180, "", "0 0 75 50", (180.0, 120.0)),
+            (180, "width:auto;height:auto", "0 0 75 50", (180.0, 120.0)),
+            (180, "width:66px", "0 0 75 50", (66.0, 44.0)),
+            (180, "height:44px", "0 0 75 50", (66.0, 44.0)),
+            (180, "width:66px;height:auto", "0 0 75 50", (66.0, 44.0)),
+            (180, "width:auto;height:44px", "0 0 75 50", (66.0, 44.0)),
+            (90, "", "0 0 75 50", (90.0, 60.0)),
+            (270, "", "0 0 75 50", (270.0, 180.0)),
+            (24, "", "0 0 512 512", (24.0, 24.0)),
+            (180, "", "10 5 75 50", (180.0, 120.0)),
+            (180, "", "0 0 7.5 5.5", (180.0, 132.0)),
+        ] {
+            let document = Document::parse(&format!(
+                r#"<!doctype html><style>body{{margin:0;background:white}}section{{width:{parent_width}px}}svg{{display:block;color:#1646ad;{css}}}</style><section><svg id="icon" viewBox="{view}"><path d="M-64 -64H640V640H-64Z" fill="currentColor"/></svg></section>"#
+            ));
+            let icon = target_id(document.dom(), "#icon");
+            for scale in [1_u32, 2] {
+                let output = document.render_reference(DocumentRenderOptions {
+                    device_scale: if scale == 1 { 1.0 } else { 2.0 },
+                    ..DocumentRenderOptions::default()
+                });
+                let geometry = output.layout.fragments.reachable_fragments().find_map(|fragment|
+                    match &fragment.kind {
+                        FragmentKind::Box(geometry) if fragment.source == Some(icon) =>
+                            Some(geometry.content_rect),
+                        _ => None,
+                    }
+                ).expect("outer ratio-only SVG content box");
+                assert!((geometry.size.width - expected.0).abs() < 0.001,
+                    "{parent_width} {css} {view} DPR {scale}: {geometry:?}");
+                assert!((geometry.size.height - expected.1).abs() < 0.001,
+                    "{parent_width} {css} {view} DPR {scale}: {geometry:?}");
+                assert!(output.diagnostics.inline_svg.is_empty());
+                assert_eq!(output.stage_timings.inline_svg_used_size_icons, 0);
+                assert_eq!(output.raster.surface.pixel(8 * scale, 8 * scale),
+                    Some(Color::rgb(22, 70, 173)));
+                let style = &output.styles[&icon];
+                // Geometry changed, but the cascade/provenance values did not.
+                assert_eq!(style.dimension_has_presentational_hint("width"), !css.contains("width:"));
+                assert_eq!(style.dimension_has_presentational_hint("height"), !css.contains("height:"));
+            }
+        }
+    }
+
+    #[test]
+    fn ratio_block_metadata_rejects_complex_or_author_inherited_geometry() {
+        for (parent, root, attrs, shape) in [
+            ("display:flex;width:180px", "display:block", "", ""),
+            ("display:grid;width:180px", "display:block", "", ""),
+            ("width:50%", "display:block", "", ""),
+            ("width:180px", "display:inline", "", ""),
+            ("width:180px", "display:none", "", ""),
+            ("width:180px", "display:contents", "", ""),
+            ("width:180px", "position:absolute;display:block", "", ""),
+            ("width:180px", "display:block;width:50%", "", ""),
+            ("width:180px", "display:block;max-width:100%", "", ""),
+            ("width:180px", "display:block;aspect-ratio:1/1", "", ""),
+            ("width:180px", "display:block;padding:2px", "", ""),
+            ("width:180px", "display:block;width:66px;height:44px", "", ""),
+            ("width:180px", "display:block", "width=36 height=24", ""),
+            ("width:180px", "display:block", "width=50% height=50%", ""),
+            ("width:180px", "display:block", "", "width:inherit"),
+            ("width:180px", "display:block", "", "height:inherit"),
+        ] {
+            let document = Document::parse(&format!(
+                r#"<!doctype html><section style="{parent}"><svg id="icon" style="{root}" {attrs} viewBox="0 0 75 50"><path style="{shape}" d="M0 0H75V50H0Z"/></svg></section>"#
+            ));
+            let output = document.render_reference(DocumentRenderOptions::default());
+            assert!(natural_svg_block_ratio(
+                document.dom(), target_id(document.dom(), "#icon"), &output.styles,
+            ).is_none(), "{parent} / {root} / {attrs} / {shape}");
+        }
+    }
+
+    #[test]
+    fn scoped_ratio_block_with_unrelated_deferred_icon_and_warning() {
+        let document = Document::parse(
+            r#"<!doctype html><style>
+            body{margin:0}section{width:180px}svg{display:block;color:#1646ad}
+            #tiny{width:24px;height:24px}
+            </style><section><svg id="ratio" viewBox="0 0 75 50"><path d="M0 0H75V50H0Z"/></svg></section>
+            <svg id="tiny" viewBox="0 0 960 960"><path d="M0 0H960V960H0Z" fill="currentColor"/></svg>
+            <svg width="24" height="24" viewBox="0 0 24 24"><use href="missing.svg#id"/></svg>"#
+        );
+        let icon = target_id(document.dom(), "#ratio");
+        for scale in [1.0, 2.0] {
+            let output = document.render_reference(DocumentRenderOptions {
+                device_scale: scale,
+                ..DocumentRenderOptions::default()
+            });
+            let legacy = crate::image::inline_svg::used_size::with_legacy_for_test(|| {
+                document.render_reference(DocumentRenderOptions {
+                    device_scale: scale,
+                    ..DocumentRenderOptions::default()
+                })
+            });
+            assert_eq!(output.diagnostics.inline_svg, legacy.diagnostics.inline_svg);
+            assert_eq!(output.layout.fragments, legacy.layout.fragments);
+            assert_eq!(output.raster.surface.pixels(), legacy.raster.surface.pixels());
+            assert_eq!(output.stage_timings.inline_svg_used_size_icons, 1);
+            let geometry = output.layout.fragments.reachable_fragments().find_map(|fragment|
+                match &fragment.kind {
+                    FragmentKind::Box(geometry) if fragment.source == Some(icon) =>
+                        Some(geometry.content_rect),
+                    _ => None,
+                }
+            ).expect("outer ratio-only SVG content box");
+            assert!((geometry.size.width - 180.0).abs() < 0.001);
+            assert!((geometry.size.height - 120.0).abs() < 0.001);
+        }
     }
 
     #[test]

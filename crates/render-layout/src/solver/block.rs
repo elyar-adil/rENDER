@@ -467,7 +467,59 @@ impl Solver<'_> {
             containing_height_definite.then_some(containing.size.height),
             node.source,
         );
-        let replaced_size = self.replaced_size(node.source, css_width, css_height);
+        // A raster has physical pixel dimensions, not necessarily CSS
+        // natural dimensions. A ratio-only SVG in normal block flow uses
+        // its definite containing width (CSS 2.1 §10.3.4, §10.6.2) when
+        // both natural sizes are absent. Ignore only the winning synthetic
+        // viewBox hints for this sizing operation, never shared computed CSS.
+        let natural = if self.svg_block_ratios.is_some()
+            && !out_of_flow
+            && forced_content_width.is_none()
+            && forced_content_height.is_none()
+            && context == FormattingContextKind::Block
+        {
+            node.source
+                .and_then(|source| self.svg_block_ratios?.get(&source).copied())
+                .and_then(|ratio| {
+                    let style = style?;
+                    let width = if style.dimension_has_presentational_hint("width") {
+                        None
+                    } else {
+                        css_width
+                    };
+                    let height = if style.dimension_has_presentational_hint("height") {
+                        None
+                    } else {
+                        css_height
+                    };
+                    let width_used = width
+                        .or_else(|| height.map(|height| height * ratio))
+                        .unwrap_or(basis);
+                    let height_used = height.unwrap_or(width_used / ratio);
+                    (ratio.is_finite()
+                        && ratio > 0.0
+                        && width_used.is_finite()
+                        && width_used > 0.0
+                        && height_used.is_finite()
+                        && height_used > 0.0
+                        && width_used <= 1_000_000.0
+                        && height_used <= 1_000_000.0)
+                        .then_some((
+                            width,
+                            height,
+                            crate::geometry::PhysicalSize {
+                                width: width_used,
+                                height: height_used,
+                            },
+                        ))
+                })
+        } else {
+            None
+        };
+        let (css_width, css_height, replaced_size) = natural.map_or_else(
+            || (css_width, css_height, self.replaced_size(node.source, css_width, css_height)),
+            |(width, height, size)| (width, height, Some(size)),
+        );
         let specified_width = css_width.or(replaced_size.map(|size| size.width));
         let non_content = padding.horizontal() + border.horizontal();
         let fixed_margins = margin_left.value + margin_right.value;
