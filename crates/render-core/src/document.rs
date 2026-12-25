@@ -2473,7 +2473,8 @@ fn prepare_layout_with_svg_cache(
     let mut next_svg_cache = None;
     let (layout, inline_images, inline_svg_diagnostics) = match discovery {
         SvgDiscovery::Ready(discovery) => {
-            let (result, svg_elapsed, layout_elapsed, cache_candidate) = legacy_path(Some(discovery), true);
+            let (result, svg_elapsed, layout_elapsed, cache_candidate) =
+                legacy_path(Some(discovery), true);
             next_svg_cache = cache_candidate;
             // Old path has no extra layout and no preflight re-decode.
             svg_time += svg_elapsed;

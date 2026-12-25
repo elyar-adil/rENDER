@@ -1339,7 +1339,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_svg_cache_never_stages_partial_warning_wrong_backing_or_limit() {
+    fn previous_svg_cache_never_stages_partial_or_wrong_identity() {
         let dom = parse(
             "<svg id='a' width='16' height='16'><rect width='16' height='16'/></svg><svg id='b' width='16' height='16'><rect width='16' height='16'/></svg>",
         );
@@ -1408,6 +1408,22 @@ mod tests {
             Some(&ready),
         );
         assert_eq!(scale_hits, 0);
+    }
+
+    #[test]
+    fn previous_svg_cache_never_stages_warning_wrong_backing_or_limit() {
+        let dom = parse(
+            "<svg id='a' width='16' height='16'><rect width='16' height='16'/></svg><svg id='b' width='16' height='16'><rect width='16' height='16'/></svg>",
+        );
+        let limits = ImageLimits::default();
+        let discovery = discover_inline_svgs(&dom, limits);
+        let cache = super::SvgRasterCache::with_budget_bytes(16 * 1024 * 1024);
+        let mut images = ImageResources::default();
+        let (_, diagnostics) = discovery.install(&mut images, limits);
+        let ready = cache
+            .stage_ready(&discovery, Some(&images), &diagnostics, 1.0)
+            .unwrap();
+        assert_eq!(ready.entry_count(), 2);
         let warning_dom = parse(
             "<svg width='8' height='8'><defs><filter id='f'><feImage/></filter></defs><rect width='8' height='8' filter='url(#f)'/></svg>",
         );

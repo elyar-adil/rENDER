@@ -23,9 +23,9 @@ jobs:
       - name: Verify exact caller-cache source and independent SVG immutable backing
         run: |
           test "$(git rev-parse HEAD:crates/render-core/src/image.rs)" = 6132db1bf755a36939aa17a8fe2880fbe401715d
-          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = d680caaf784629c3188a8badf5d489f56aa15e05
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = f42e9bff5dc0a7d5d7eda5e8b91a70708f25b715
           test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 594e46f1147a9eeee37dc5f1caafbd6addd724d6
-          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = b018db0bc97aee710e63bc84c4e415d234ad990e
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 23a59757ca074513fa5376451460e2dbdf3f45f7
           test "$(git rev-parse HEAD:crates/render-browser/src/headless.rs)" = 396da696a308a10f437961c31d095add305908b9
           test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 60f73ac2d76620bfea4cc82d21adeac882b5225c
           test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
