@@ -2245,6 +2245,95 @@ fn an_absolute_box_with_no_insets_shrinks_to_fit_at_its_static_position() {
 }
 
 #[test]
+fn static_position_inline_start_uses_the_unpositioned_parent_in_both_directions() {
+    for direction in ["ltr", "rtl"] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='cb'><div id='parent'><div id='overlay'>\
+             <div id='fixed'></div><div id='nested'></div></div><div id='explicit'></div>\
+             </div></div></body>",
+            &format!(
+                "html,body,div {{ display:block; margin:0 }} \
+                 #cb {{ position:relative; width:400px; height:100px; margin-left:40px }} \
+                 #parent {{ direction:{direction}; width:200px; margin-left:30px; \
+                    padding:0 20px; border:2px solid transparent }} \
+                 #overlay {{ position:absolute; width:40px; height:20px; margin-inline-start:10px }} \
+                 #fixed {{ position:fixed; left:7px; top:9px; width:4px; height:4px }} \
+                 #nested {{ position:absolute; left:5px; top:3px; width:4px; height:4px }} \
+                 #explicit {{ position:absolute; left:12px; top:0; width:16px; height:8px }}"
+            ),
+            800.0,
+        );
+        let parent = fragment(&layout, find(&output.dom, "#parent"));
+        let FragmentKind::Box(geometry) = &parent.kind else {
+            panic!("expected block fragment");
+        };
+        let content = geometry.content_rect;
+        let overlay = fragment(&layout, find(&output.dom, "#overlay")).rect;
+        let expected_x = if direction == "rtl" {
+            content.right() - 10.0 - 40.0
+        } else {
+            content.origin.x + 10.0
+        };
+        assert_eq!(overlay.origin.x, expected_x, "{direction}");
+        assert_eq!(overlay.origin.y, content.origin.y, "{direction}");
+        assert_eq!(
+            fragment(&layout, find(&output.dom, "#fixed")).rect,
+            PhysicalRect::new(7.0, 9.0, 4.0, 4.0),
+            "viewport-fixed descendant must not move in {direction}"
+        );
+        assert_eq!(
+            fragment(&layout, find(&output.dom, "#nested")).rect,
+            PhysicalRect::new(overlay.origin.x + 5.0, overlay.origin.y + 3.0, 4.0, 4.0)
+        );
+        assert_eq!(
+            fragment(&layout, find(&output.dom, "#explicit")).rect,
+            PhysicalRect::new(52.0, 0.0, 16.0, 8.0)
+        );
+    }
+}
+
+#[test]
+fn positioned_blocks_keep_their_ordered_static_flow_cursor_and_margin_collapse() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='cb'><div id='normal'><div id='before'></div>\
+         <div id='one'></div><div id='between'></div><div id='two'></div>\
+         <div id='after'></div><div id='explicit'></div></div></div>\
+         <div id='collapsed'><div id='cBefore'></div><div id='cOne'></div>\
+         <div id='cBetween'></div><div id='cTwo'></div></div></body>",
+        "html,body,div { display:block; margin:0 } body { padding:10px } \
+         #cb { position:relative; width:300px; height:200px; padding:3px; border:1px solid black } \
+         #normal { padding:5px; border:2px solid black } \
+         #one { height:20px; margin-bottom:12px } \
+         #two { height:30px; margin-top:8px; margin-bottom:-3px } \
+         #before,#between,#after,#cBefore,#cBetween { position:absolute; width:10px; height:10px } \
+         #explicit { position:absolute; top:2px; left:4px; width:10px; height:10px } \
+         #collapsed { width:300px; margin-top:4px } \
+         #cOne { height:20px; margin-top:16px; margin-bottom:11px } \
+         #cTwo { height:30px; margin-top:8px }",
+        800.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    // Exact independent Chromium geometry: overlays neither advance flow nor
+    // participate in the collapsed sibling margins.
+    assert_eq!(rect("#before"), PhysicalRect::new(21.0, 21.0, 10.0, 10.0));
+    assert_eq!(rect("#between"), PhysicalRect::new(21.0, 53.0, 10.0, 10.0));
+    assert_eq!(rect("#after"), PhysicalRect::new(21.0, 80.0, 10.0, 10.0));
+    assert_eq!(rect("#explicit"), PhysicalRect::new(15.0, 13.0, 10.0, 10.0));
+    assert_eq!(rect("#normal"), PhysicalRect::new(14.0, 14.0, 300.0, 73.0));
+    assert_eq!(rect("#one"), PhysicalRect::new(21.0, 21.0, 286.0, 20.0));
+    assert_eq!(rect("#two"), PhysicalRect::new(21.0, 53.0, 286.0, 30.0));
+    assert_eq!(rect("#cBefore"), PhysicalRect::new(10.0, 234.0, 10.0, 10.0));
+    assert_eq!(
+        rect("#cBetween"),
+        PhysicalRect::new(10.0, 265.0, 10.0, 10.0)
+    );
+    assert_eq!(
+        rect("#collapsed"),
+        PhysicalRect::new(10.0, 234.0, 300.0, 61.0)
+    );
+}
+
+#[test]
 fn a_shrink_to_fit_flex_row_sums_its_items() {
     // CSS Flexbox §9.9: the max-content main size of a row flex container is
     // the sum of its items' max-content contributions. Taking the widest child

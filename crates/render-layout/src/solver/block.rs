@@ -404,6 +404,7 @@ impl Solver<'_> {
         // keep it across the containing-block substitution below.
         let static_position_y = margin_box_y;
         let static_position_rect = containing;
+        let static_position_rtl = containing_rtl;
         let (containing, containing_rtl, containing_height_definite) = match position {
             // A fixed box resolves against the nearest transform/containment
             // ancestor's padding box, or the initial containing block. The
@@ -632,7 +633,27 @@ impl Solver<'_> {
             }
         }
 
-        let content_x = containing.origin.x + margin_left.value + border.left + padding.left;
+        // When both horizontal insets are auto, place an ordinary positioned
+        // block at the inline-start edge of its original static-position
+        // containing box. The substituted positioning containing block still
+        // supplies percentage/width and explicit inset bases. Do this before
+        // laying out descendants, so a viewport-fixed descendant does not get
+        // translated along with a late horizontal positioning correction.
+        let margin_box_x = if out_of_flow
+            && left.is_none()
+            && right.is_none()
+            && flex_static_alignment.is_none()
+        {
+            if static_position_rtl {
+                static_position_rect.right()
+                    - (content_width + non_content + margin_left.value + margin_right.value)
+            } else {
+                static_position_rect.origin.x
+            }
+        } else {
+            containing.origin.x
+        };
+        let content_x = margin_box_x + margin_left.value + border.left + padding.left;
         let mut content_y = margin_box_y + margin_top + border.top + padding.top;
         let provisional_content = PhysicalRect::new(content_x, content_y, content_width, 0.0);
         let fragment = self.allocate_fragment(
@@ -792,17 +813,22 @@ impl Solver<'_> {
                 self_rtl
             };
         let content_hidden = content_visibility_hidden(style);
-        let (flow_children, positioned_children): (Vec<_>, Vec<_>) = if content_hidden {
-            // CSS Containment 2 §4.1: `content-visibility: hidden` skips the
-            // element's contents entirely while keeping its own box. Size
-            // containment makes an `auto` content height zero, and no child
-            // fragments are produced, so nothing inside can paint.
-            (Vec::new(), Vec::new())
-        } else {
-            node.children
-                .into_iter()
-                .partition(|child| !self.is_out_of_flow(*child))
-        };
+        // Preserve each positioned child's original place between flow
+        // children, without adding it to in-flow sizing or margin collapse.
+        // The optional block-axis coordinate is filled by the ordinary block
+        // flow cursor below; flex/grid/table use their existing alignment.
+        let mut flow_children = Vec::new();
+        let mut positioned_children = Vec::new();
+        // CSS Containment 2 §4.1: hidden content produces no child fragments.
+        if !content_hidden {
+            for child in node.children {
+                if self.is_out_of_flow(child) {
+                    positioned_children.push((child, flow_children.len(), None::<f32>));
+                } else {
+                    flow_children.push(child);
+                }
+            }
+        }
         // Vertical margin collapsing state shared by the block-flow branch.
         // A box's own top and bottom margins are replaced by the collapsed
         // groups they form with their first/last in-flow children, and an
@@ -906,7 +932,27 @@ impl Solver<'_> {
                 let mut in_flow_count = 0usize;
                 let mut all_in_flow_collapse_through = true;
                 let mut first_in_flow_had_clearance = false;
-                for child in flow_children {
+                let track_static_y = context == FormattingContextKind::Block
+                    && columns.is_none()
+                    && !positioned_children.is_empty();
+                let mut next_positioned = 0;
+                for (flow_index, child) in flow_children.into_iter().enumerate() {
+                    if track_static_y {
+                        while let Some(positioned) = positioned_children.get_mut(next_positioned) {
+                            if positioned.1 != flow_index {
+                                break;
+                            }
+                            // Before a real in-flow block the final content
+                            // edge remains the static origin (including parent
+                            // top-margin collapse). Once a block has occupied
+                            // space, its trailing margin strut is part of the
+                            // hypothetical next block's margin-box position.
+                            if in_flow_count > 0 && !all_in_flow_collapse_through {
+                                positioned.2 = Some(cursor_y + pending.value());
+                            }
+                            next_positioned += 1;
+                        }
+                    }
                     // CSS Multi-column §4: a spanning child closes the column set before
                     // it, and is laid out at the full width of the container.
                     let spans = columns.is_some()
@@ -1050,6 +1096,13 @@ impl Solver<'_> {
                         set_top = cursor_y;
                     }
                 }
+                if track_static_y && in_flow_count > 0 && !all_in_flow_collapse_through {
+                    // Positioned children after the last normal-flow child
+                    // share the final hypothetical margin-box cursor.
+                    for positioned in &mut positioned_children[next_positioned..] {
+                        positioned.2 = Some(cursor_y + pending.value());
+                    }
+                }
                 let mut flow_height = match columns {
                     Some(geometry) => {
                         let end = self.distribute_column_set(
@@ -1157,6 +1210,14 @@ impl Solver<'_> {
                                 );
                             }
                         }
+                        // Recorded static positions after real content were
+                        // taken in the provisional coordinate space. Apply
+                        // the same correction as the in-flow child fragments.
+                        for (_, _, static_y) in &mut positioned_children {
+                            if let Some(y) = static_y {
+                                *y += delta + child_shift;
+                            }
+                        }
                         flow_height -= first_strut.value();
                         effective_top = collapsed_top;
                     }
@@ -1256,14 +1317,14 @@ impl Solver<'_> {
                 content_height + padding.vertical(),
             )
         };
-        for child in positioned_children {
+        for (child, _, static_y) in positioned_children {
             if let Some(result) = self.layout_block_like(
                 child,
                 PhysicalRect::new(content_x, content_y, content_width, content_height),
                 self_rtl,
                 positioned_child_containing,
                 positioned_child_containing_rtl,
-                content_y,
+                static_y.unwrap_or(content_y),
                 depth.saturating_add(1),
                 // Positioned children resolve against used heights: the
                 // final containing rects above are the post-layout padding
@@ -1317,16 +1378,11 @@ impl Solver<'_> {
                 }
                 (Some(left), None) => containing.origin.x + left,
                 (None, Some(right)) => containing.right() - right - outer.size.width,
-                (None, None) => flex_static_alignment.map_or_else(
-                    || {
-                        if containing_rtl {
-                            containing.right() - outer.size.width
-                        } else {
-                            outer.origin.x
-                        }
-                    },
-                    |alignment| alignment.target_x(static_position_rect, outer.size.width),
-                ),
+                // Ordinary both-auto blocks were already aligned at their
+                // static inline-start edge before laying out descendants.
+                (None, None) => flex_static_alignment.map_or(outer.origin.x, |alignment| {
+                    alignment.target_x(static_position_rect, outer.size.width)
+                }),
             };
             let target_y = top.map_or_else(
                 || {
@@ -1341,18 +1397,18 @@ impl Solver<'_> {
                 },
                 |top| containing.origin.y + top,
             );
-            if flex_static_alignment.is_some() {
-                self.translate_fragment_subtree_for_margin(
-                    fragment,
-                    target_x - outer.origin.x,
-                    target_y - outer.origin.y,
-                );
-            } else {
-                self.translate_fragment_subtree(
-                    fragment,
-                    target_x - outer.origin.x,
-                    target_y - outer.origin.y,
-                );
+            let dx = target_x - outer.origin.x;
+            let dy = target_y - outer.origin.y;
+            // Both-auto block boxes are now placed at their static position
+            // before their descendants are laid out. A zero displacement has
+            // no geometry effect, so avoid allocating a traversal stack and
+            // walking the entire already-positioned subtree.
+            if dx != 0.0 || dy != 0.0 {
+                if flex_static_alignment.is_some() {
+                    self.translate_fragment_subtree_for_margin(fragment, dx, dy);
+                } else {
+                    self.translate_fragment_subtree(fragment, dx, dy);
+                }
             }
         }
         self.fixed_positioning_containing = saved_fixed_containing;
