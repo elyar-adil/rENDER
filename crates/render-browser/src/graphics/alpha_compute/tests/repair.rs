@@ -22,7 +22,11 @@ fn repair_replays_ordered_intersections_and_bounds_work() {
     let after = rect(30.0, 30.0, 100.0, 96.0, Color::rgba(7, 8, 9, 128), 2);
     let unrelated = rect(0.0, 0.0, 10.0, 10.0, Color::WHITE, 3);
     let a_plan = plan(
-        &list(257.0, 129.0, vec![before.clone(), a, after.clone(), unrelated.clone()]),
+        &list(
+            257.0,
+            129.0,
+            vec![before.clone(), a, after.clone(), unrelated.clone()],
+        ),
         Color::WHITE,
     );
     let b_plan = plan(
@@ -40,7 +44,12 @@ fn repair_replays_ordered_intersections_and_bounds_work() {
     assert_eq!(&repaired.commands[56..60], &[7, 8, 9, 128]);
     assert_eq!(
         repair_bounds(&a_plan.tiles[0], &b_plan.tiles[0]),
-        Some(PixelRect { left: 36, top: 42, right: 56, bottom: 66 })
+        Some(PixelRect {
+            left: 36,
+            top: 42,
+            right: 56,
+            bottom: 66
+        })
     );
     assert_eq!(repair_bounds(&b_plan.tiles[0], &b_plan.tiles[0]), None);
     let wrong_background = plan(&list(257.0, 129.0, vec![]), Color::BLACK);
@@ -85,9 +94,18 @@ fn resident_repair_matches_cpu_overlap_reorder_remove_move_edges_and_resize() {
     assert_eq!(change.dispatch_invocations, 576);
     assert_eq!(change.pixel_work, 480 * 4);
     let unchanged = checked_repair(&mut renderer, &changed_scene, Color::WHITE);
-    assert_eq!(unchanged, Stats { total_tiles: 6, ..Stats::default() });
+    assert_eq!(
+        unchanged,
+        Stats {
+            total_tiles: 6,
+            ..Stats::default()
+        }
+    );
     let reordered = scene(vec![back.clone(), b.clone(), changed]);
-    assert_eq!(checked_repair(&mut renderer, &reordered, Color::WHITE).dirty_pixels, 480);
+    assert_eq!(
+        checked_repair(&mut renderer, &reordered, Color::WHITE).dirty_pixels,
+        480
+    );
     let moved = scene(vec![back.clone(), b, edge]);
     let movement = checked_repair(&mut renderer, &moved, Color::WHITE);
     assert_eq!(movement.dirty_tiles, 4);
@@ -108,11 +126,13 @@ fn resident_repair_matches_cpu_overlap_reorder_remove_move_edges_and_resize() {
     let dpr_a = scene(vec![
         rect(0.0, 0.0, 257.0, 129.0, Color::BLACK, 0),
         rect(36.0, 42.0, 20.0, 24.0, Color::rgba(1, 23, 45, 128), 1),
-    ]).scaled(2.0);
+    ])
+    .scaled(2.0);
     let dpr_b = scene(vec![
         rect(0.0, 0.0, 257.0, 129.0, Color::BLACK, 0),
         rect(36.0, 42.0, 20.0, 24.0, Color::rgba(89, 23, 45, 128), 1),
-    ]).scaled(2.0);
+    ])
+    .scaled(2.0);
     assert_eq!(
         checked_repair(&mut renderer, &dpr_a, Color::WHITE).dirty_pixels,
         514 * 258
@@ -120,7 +140,9 @@ fn resident_repair_matches_cpu_overlap_reorder_remove_move_edges_and_resize() {
     let scaled = checked_repair(&mut renderer, &dpr_b, Color::WHITE);
     assert_eq!(scaled.dirty_tiles, 2);
     assert_eq!(scaled.dirty_pixels, 1920);
-    eprintln!("GPU_ALPHA_REPAIR_PASS exact pixels across change, no-op, reorder, cross-tile move, removal, backdrop, resize and DPR2");
+    eprintln!(
+        "GPU_ALPHA_REPAIR_PASS exact pixels across change, no-op, reorder, cross-tile move, removal, backdrop, resize and DPR2"
+    );
 }
 
 fn word(bytes: &[u8], index: usize) -> u32 {
@@ -208,16 +230,18 @@ fn cpu_patch_reconstruction_matches_complete_raster_across_64_ordered_transition
         let patch = cpu_repair_patch(&batch);
         for y in 0..23 {
             for x in 0..31 {
-                let pixel = if x >= repair.left
-                    && x < repair.right
-                    && y >= repair.top
-                    && y < repair.bottom
-                {
-                    patch.pixel(x - repair.left, y - repair.top)
-                } else {
-                    old_pixels.surface.pixel(x, y)
-                };
-                assert_eq!(pixel, new_pixels.surface.pixel(x, y), "seed={seed} at {x},{y}");
+                let pixel =
+                    if x >= repair.left && x < repair.right && y >= repair.top && y < repair.bottom
+                    {
+                        patch.pixel(x - repair.left, y - repair.top)
+                    } else {
+                        old_pixels.surface.pixel(x, y)
+                    };
+                assert_eq!(
+                    pixel,
+                    new_pixels.surface.pixel(x, y),
+                    "seed={seed} at {x},{y}"
+                );
             }
         }
     }

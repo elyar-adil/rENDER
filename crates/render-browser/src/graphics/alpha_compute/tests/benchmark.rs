@@ -164,7 +164,9 @@ fn compute_step(
     let start = Instant::now();
     let stats = if matches!(path, Path::ComputeRepairDirty) {
         let plan = AlphaPlan::lower(display, Color::WHITE).expect("bounded repair benchmark");
-        let stats = renderer.render_repairs(&plan).expect("repair benchmark submit");
+        let stats = renderer
+            .render_repairs(&plan)
+            .expect("repair benchmark submit");
         renderer
             .device
             .poll(wgpu::PollType::wait_indefinitely())
@@ -286,7 +288,9 @@ impl<'a> Comparators<'a> {
             }
             Path::ComputeFresh => compute_step(&mut self.fresh, display, path, validate),
             Path::ComputeDirty => compute_step(&mut self.dirty, display, path, validate),
-            Path::ComputeRepairDirty => compute_step(&mut self.repair_dirty, display, path, validate),
+            Path::ComputeRepairDirty => {
+                compute_step(&mut self.repair_dirty, display, path, validate)
+            }
             Path::ComputeUnchanged => compute_step(&mut self.unchanged, unchanged, path, validate),
         }
     }

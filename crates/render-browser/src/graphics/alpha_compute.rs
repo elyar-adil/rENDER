@@ -453,7 +453,9 @@ impl<'a> ResidentAlpha<'a> {
         }
         let z = u32::try_from(dirty.len()).map_err(|_| Ineligible::Budget)?;
         let compatible = self.previous.as_ref().filter(|old| {
-            old.width == plan.width && old.height == plan.height && old.background == plan.background
+            old.width == plan.width
+                && old.height == plan.height
+                && old.background == plan.background
         });
         let batch = if let (true, Some(previous)) = (precise, compatible) {
             Batch::build_repairs(plan, previous, &dirty)?

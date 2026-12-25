@@ -26,15 +26,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify exact reviewed source parent and workflow-only child
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1^{tree})" = "c6071c0576f8a663199c604a4be0b76253aec498"
-          test "$(git rev-parse HEAD^1^1)" = "b9525cd37387253b2f223cddad40fa4995b44f30"
-          test "$(git diff --name-only HEAD^1 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
+          test "$(git rev-parse HEAD^1)" = "eec761213bf9a9b7f0687739d9bb4a7842c98912"
+          test "$(git rev-parse HEAD^2^{tree})" = "651b9e3895f2cd1fc23cb26aaaee496984b4a058"
+          test "$(git rev-parse HEAD^2^1)" = "b9525cd37387253b2f223cddad40fa4995b44f30"
+          test "$(git diff --name-only HEAD^2 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.101.0
