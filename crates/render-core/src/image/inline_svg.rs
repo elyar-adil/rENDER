@@ -368,7 +368,10 @@ fn is_html_integration_point(element: &ElementData) -> bool {
         && SVG_HTML_INTEGRATION_POINTS.contains(&element.local_name.as_str())
 }
 
-#[allow(clippy::too_many_arguments, reason = "the optional physical target is independent of legacy geometry, device scale, and decode budget")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the optional physical target is independent of legacy geometry, device scale, and decode budget"
+)]
 fn rasterise(
     dom: &Dom,
     owner: NodeId,
@@ -460,14 +463,22 @@ fn rasterise(
 }
 
 fn normalized_device_scale(scale: f32) -> f32 {
-    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 fn legacy_raster_size(element: &ElementData, scale: f32) -> (u32, u32) {
     let (width, height) = svg_geometry(element).raster_size();
     (
-        (width as f32 * scale.max(1.0)).round().clamp(1.0, u32::MAX as f32) as u32,
-        (height as f32 * scale.max(1.0)).round().clamp(1.0, u32::MAX as f32) as u32,
+        (width as f32 * scale.max(1.0))
+            .round()
+            .clamp(1.0, u32::MAX as f32) as u32,
+        (height as f32 * scale.max(1.0))
+            .round()
+            .clamp(1.0, u32::MAX as f32) as u32,
     )
 }
 

@@ -497,10 +497,10 @@ jobs:
           persist-credentials: false
       - name: Verify exact source parent and validation-only paths
         run: |
-          test "$(git rev-parse HEAD^{tree})" != "$(git rev-parse HEAD^1^{tree})"
-          test "$(git rev-parse HEAD^1^{tree})" = baa1b69358420ed3f54be5b94eb470abd9477601
-          test "$(git rev-parse HEAD^1^1)" = 53796b4f72051b281bfbb6fb3acb0846ec22f44c
-          diff -u <(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml tools/validation/svg-used-size-chrome.mjs tools/validation/svg-used-size-results.py) <(git diff --name-only HEAD^1 HEAD)
+          test "$(git rev-parse HEAD^1)" = 087bca1a9b1e9c423c8ddc67fc49c94456c797c7
+          test "$(git rev-parse HEAD^2^{tree})" = 49aceda456799c092e19fcbc068f44498ae84a9c
+          test "$(git rev-parse HEAD^2^1)" = 53796b4f72051b281bfbb6fb3acb0846ec22f44c
+          diff -u <(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml tools/validation/svg-used-size-chrome.mjs tools/validation/svg-used-size-results.py) <(git diff --name-only HEAD^2 HEAD)
       - uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy, rustfmt

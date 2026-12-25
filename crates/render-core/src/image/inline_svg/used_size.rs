@@ -4,11 +4,16 @@
 //! unchanged in this metadata-only provider. Physical raster dimensions are
 //! decided separately, after layout. This is not an intrinsic-sizing rewrite.
 
-#![allow(clippy::float_cmp, reason = "exact integer device alignment and equal aspect ratios are required; approximate comparisons would admit changed viewport mapping")]
+#![allow(
+    clippy::float_cmp,
+    reason = "exact integer device alignment and equal aspect ratios are required; approximate comparisons would admit changed viewport mapping"
+)]
 
 use std::collections::BTreeMap;
 
-use render_layout::{FragmentKind, ImageResourceProvider, LayoutOutput, PhysicalPoint, PhysicalRect};
+use render_layout::{
+    FragmentKind, ImageResourceProvider, LayoutOutput, PhysicalPoint, PhysicalRect,
+};
 
 use super::{
     Dom, ElementData, ImageLimits, ImageResources, ImageSelectionContext, InlineSvgDiscovery,
@@ -73,7 +78,8 @@ pub(crate) struct LayoutImages<'a> {
 impl ImageResourceProvider for LayoutImages<'_> {
     fn intrinsic_size_for_node(&self, node: NodeId) -> Option<(u32, u32)> {
         self.dimensions.get(&node).copied().or_else(|| {
-            self.base.and_then(|base| base.intrinsic_size_for_node(node))
+            self.base
+                .and_then(|base| base.intrinsic_size_for_node(node))
         })
     }
 }
@@ -90,7 +96,9 @@ fn absolute_px(style: &ComputedStyle, property: &str) -> Option<f32> {
 }
 
 fn style_is(style: &ComputedStyle, property: &str, allowed: &[&str]) -> bool {
-    style.get(property).is_none_or(|value| allowed.contains(&value.css_text()))
+    style
+        .get(property)
+        .is_none_or(|value| allowed.contains(&value.css_text()))
 }
 
 fn plain_paint_ancestry(
@@ -128,13 +136,13 @@ fn plain_paint_ancestry(
                     return false;
                 }
             }
-            if !style_is(style, "visibility", &["visible"])
-                || !style_is(style, "opacity", &["1"])
-            {
+            if !style_is(style, "visibility", &["visible"]) || !style_is(style, "opacity", &["1"]) {
                 return false;
             }
         }
-        let Some(entry) = dom.node(node) else { return false };
+        let Some(entry) = dom.node(node) else {
+            return false;
+        };
         // Shadow host / slot paint ancestry is not necessarily DOM ancestry.
         if matches!(entry.kind(), NodeKind::ShadowRoot(_))
             || matches!(entry.kind(), NodeKind::Element(element)
@@ -148,7 +156,10 @@ fn plain_paint_ancestry(
 }
 
 fn contains_url(value: &str) -> bool {
-    value.as_bytes().windows(4).any(|bytes| bytes.eq_ignore_ascii_case(b"url("))
+    value
+        .as_bytes()
+        .windows(4)
+        .any(|bytes| bytes.eq_ignore_ascii_case(b"url("))
 }
 
 fn simple_path_attributes(element: &ElementData) -> bool {
@@ -156,10 +167,16 @@ fn simple_path_attributes(element: &ElementData) -> bool {
         attribute.namespace.is_none()
             && matches!(
                 attribute.local_name.as_str(),
-                "d" | "fill" | "fill-rule" | "stroke" | "stroke-width"
-                    | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit"
+                "d" | "fill"
+                    | "fill-rule"
+                    | "stroke"
+                    | "stroke-width"
+                    | "stroke-linecap"
+                    | "stroke-linejoin"
+                    | "stroke-miterlimit"
             )
-            && (!matches!(attribute.local_name.as_str(), "fill" | "stroke") || !contains_url(&attribute.value))
+            && (!matches!(attribute.local_name.as_str(), "fill" | "stroke")
+                || !contains_url(&attribute.value))
     })
 }
 
@@ -168,11 +185,22 @@ fn simple_root(dom: &Dom, owner: NodeId, element: &ElementData) -> bool {
         (attribute.namespace.is_none()
             || (attribute.local_name == "xmlns"
                 && attribute.namespace.as_deref() == Some("http://www.w3.org/2000/xmlns/")))
-        && matches!(
-            attribute.local_name.as_str(),
-            "viewBox" | "width" | "height" | "id" | "class" | "role" | "aria-hidden"
-                | "focusable" | "xmlns" | "fill" | "stroke"
-        ) && (!matches!(attribute.local_name.as_str(), "fill" | "stroke") || !contains_url(&attribute.value))
+            && matches!(
+                attribute.local_name.as_str(),
+                "viewBox"
+                    | "width"
+                    | "height"
+                    | "id"
+                    | "class"
+                    | "role"
+                    | "aria-hidden"
+                    | "focusable"
+                    | "xmlns"
+                    | "fill"
+                    | "stroke"
+            )
+            && (!matches!(attribute.local_name.as_str(), "fill" | "stroke")
+                || !contains_url(&attribute.value))
     }) {
         return false;
     }
@@ -182,8 +210,10 @@ fn simple_root(dom: &Dom, owner: NodeId, element: &ElementData) -> bool {
         root.children().iter().all(|child| {
             dom.node(*child).is_some_and(|node| match node.kind() {
                 NodeKind::Element(path) => {
-                    path.namespace == Namespace::Svg && path.local_name == "path"
-                        && node.children().is_empty() && simple_path_attributes(path)
+                    path.namespace == Namespace::Svg
+                        && path.local_name == "path"
+                        && node.children().is_empty()
+                        && simple_path_attributes(path)
                 }
                 NodeKind::Text(text) => text.trim().is_empty(),
                 NodeKind::Comment(_) => true,
@@ -209,29 +239,37 @@ fn eligible(
     limits: ImageLimits,
     scale: f32,
 ) -> Option<Deferred> {
-    if scale < 1.0 { return None; }
+    if scale < 1.0 {
+        return None;
+    }
     let style = styles.get(&owner)?;
     let css = (absolute_px(style, "width")?, absolute_px(style, "height")?);
     if !style_is(style, "object-fit", &["fill"]) {
         return None;
     }
     let raw_viewbox = attribute_value(element, "viewBox")?;
-    let mut values = raw_viewbox.split(|c: char| c == ',' || c.is_whitespace())
+    let mut values = raw_viewbox
+        .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|part| !part.is_empty());
     let mut parsed = [0.0_f32; 4];
     for number in &mut parsed {
         let token = values.next()?;
         let raw = token.parse::<f32>().ok()?;
         let legacy = super::svg_length(token)?;
-        if raw != legacy { return None; }
+        if raw != legacy {
+            return None;
+        }
         *number = raw;
     }
     if values.next().is_some() || parsed.iter().any(|number| !number.is_finite()) {
         return None;
     }
     let (vx, vy, vw, vh) = svg_geometry(element).view_box?;
-    if [vx, vy, vw, vh] != parsed || vw <= 0.0 || vh <= 0.0
-        || f64::from(css.0) * f64::from(vh) != f64::from(css.1) * f64::from(vw) {
+    if [vx, vy, vw, vh] != parsed
+        || vw <= 0.0
+        || vh <= 0.0
+        || f64::from(css.0) * f64::from(vh) != f64::from(css.1) * f64::from(vw)
+    {
         return None;
     }
     let legacy = legacy_raster_size(element, scale);
@@ -239,13 +277,23 @@ fn eligible(
         return None;
     }
     // Cheap preflight; the final box still decides whether the target qualifies.
-    let target = physical_target(PhysicalRect::new(0.0, 0.0, css.0, css.1), css, scale, legacy)?;
+    let target = physical_target(
+        PhysicalRect::new(0.0, 0.0, css.0, css.1),
+        css,
+        scale,
+        legacy,
+    )?;
     (pixel_count(target).saturating_mul(4) <= pixel_count(legacy)
-        && simple_root(dom, owner, element) && plain_paint_ancestry(dom, owner, styles))
-        .then_some(Deferred { legacy, css })
+        && simple_root(dom, owner, element)
+        && plain_paint_ancestry(dom, owner, styles))
+    .then_some(Deferred { legacy, css })
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "integer physical target is finite, positive and bounded by actual legacy dimensions before the cast")]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "integer physical target is finite, positive and bounded by actual legacy dimensions before the cast"
+)]
 fn physical_target(
     rect: PhysicalRect,
     css: (f32, f32),
@@ -256,12 +304,18 @@ fn physical_target(
         return None;
     }
     let (x, y, width, height) = (
-        rect.origin.x * scale, rect.origin.y * scale, rect.size.width * scale,
+        rect.origin.x * scale,
+        rect.origin.y * scale,
+        rect.size.width * scale,
         rect.size.height * scale,
     );
-    if [x, y, width, height].iter().any(|v| !v.is_finite() || v.fract() != 0.0)
-        || width < 1.0 || height < 1.0
-        || f64::from(width) > f64::from(legacy.0) || f64::from(height) > f64::from(legacy.1)
+    if [x, y, width, height]
+        .iter()
+        .any(|v| !v.is_finite() || v.fract() != 0.0)
+        || width < 1.0
+        || height < 1.0
+        || f64::from(width) > f64::from(legacy.0)
+        || f64::from(height) > f64::from(legacy.1)
     {
         return None;
     }
@@ -284,7 +338,10 @@ impl RasterPlan {
         #[cfg(test)]
         if FORCE_LEGACY.with(std::cell::Cell::get) {
             return Discovery::Ready(super::discover_inline_svgs_with_colors_at_scale(
-                dom, limits, current_color, device_scale,
+                dom,
+                limits,
+                current_color,
+                device_scale,
             ));
         }
         let scale = normalized_device_scale(device_scale);
@@ -318,7 +375,9 @@ impl RasterPlan {
         // semantics. Likewise any existing owner resource or resource-budget
         // uncertainty forces the original decode/install path.
         if !ready.diagnostics.is_empty()
-            || order.keys().any(|owner| base.is_some_and(|base| base.get_for_node(*owner).is_some()))
+            || order
+                .keys()
+                .any(|owner| base.is_some_and(|base| base.get_for_node(*owner).is_some()))
         {
             return None;
         }
@@ -330,19 +389,36 @@ impl RasterPlan {
         }
         for (&owner, deferred) in &pending {
             dimensions.insert(owner, deferred.legacy);
-            let count = usize::try_from(pixel_count(deferred.legacy)).ok()?.checked_mul(4)?;
+            let count = usize::try_from(pixel_count(deferred.legacy))
+                .ok()?
+                .checked_mul(4)?;
             bytes = bytes.checked_add(count)?;
         }
-        if dimensions.len() != order.len() || bytes > limits.max_total_decoded_bytes
-            || base.map_or(0, ImageResources::len).checked_add(order.len())? > limits.max_resources
+        if dimensions.len() != order.len()
+            || bytes > limits.max_total_decoded_bytes
+            || base
+                .map_or(0, ImageResources::len)
+                .checked_add(order.len())?
+                > limits.max_resources
         {
             return None;
         }
-        Some(Self { ready, pending, order, dimensions })
+        Some(Self {
+            ready,
+            pending,
+            order,
+            dimensions,
+        })
     }
 
-    pub(crate) fn layout_images<'a>(&'a self, base: Option<&'a ImageResources>) -> LayoutImages<'a> {
-        LayoutImages { dimensions: &self.dimensions, base }
+    pub(crate) fn layout_images<'a>(
+        &'a self,
+        base: Option<&'a ImageResources>,
+    ) -> LayoutImages<'a> {
+        LayoutImages {
+            dimensions: &self.dimensions,
+            base,
+        }
     }
 
     pub(crate) fn finish(
@@ -367,7 +443,8 @@ impl RasterPlan {
                 let mut content = geometry.content_rect;
                 content.origin.x -= scroll.x;
                 content.origin.y -= scroll.y;
-                boxes.entry(owner)
+                boxes
+                    .entry(owner)
                     .and_modify(|rect| *rect = None)
                     .or_insert(Some(content));
             }
@@ -377,13 +454,25 @@ impl RasterPlan {
             let element = super::node_element(dom.node(owner)?.kind())?;
             // Hidden, multiply fragmented, fractional, resized or otherwise
             // ambiguous boxes keep the original raster. No hidden SVG skip.
-            let target = boxes.get(&owner).copied().flatten()
+            let target = boxes
+                .get(&owner)
+                .copied()
+                .flatten()
                 .and_then(|rect| physical_target(rect, deferred.css, scale, deferred.legacy))
-                .filter(|target| pixel_count(*target).saturating_mul(4) <= pixel_count(deferred.legacy));
+                .filter(|target| {
+                    pixel_count(*target).saturating_mul(4) <= pixel_count(deferred.legacy)
+                });
             let (raster, warnings) = rasterise(
-                dom, owner, element, color(owner), limits,
-                ImageSelectionContext::default(), scale, target
-            ).ok()?;
+                dom,
+                owner,
+                element,
+                color(owner),
+                limits,
+                ImageSelectionContext::default(),
+                scale,
+                target,
+            )
+            .ok()?;
             if !warnings.is_empty() {
                 return None;
             }
@@ -394,7 +483,9 @@ impl RasterPlan {
             }
             self.ready.resources.push(raster);
         }
-        self.ready.resources.sort_by_key(|raster| self.order[&raster.owner]);
+        self.ready
+            .resources
+            .sort_by_key(|raster| self.order[&raster.owner]);
         Some((self.ready, stats))
     }
 }
