@@ -14,10 +14,7 @@ fn uniform_opaque_color(row: &[Color], minimum: usize) -> Option<Color> {
         return None;
     }
     let &first = row.first()?;
-    if first.alpha != u8::MAX
-        || row[row.len() / 2] != first
-        || row.last() != Some(&first)
-    {
+    if first.alpha != u8::MAX || row[row.len() / 2] != first || row.last() != Some(&first) {
         return None;
     }
     // These samples reject obvious nonuniform rows cheaply, but are NEVER
@@ -101,7 +98,8 @@ fn uniform_proof_rejects_hidden_mismatch_and_all_mixed_destinations() {
                 for alpha in [0, 1, 63, 127, 128, 254, 255] {
                     let source = Color::rgba(17, 143, 231, alpha);
                     let row_alpha = FullCoverageAlpha::new(source);
-                    let expected: Vec<_> = input.iter().map(|&dst| blend(dst, source, 1.0)).collect();
+                    let expected: Vec<_> =
+                        input.iter().map(|&dst| blend(dst, source, 1.0)).collect();
                     let mut output = input.clone();
                     assert_eq!(candidate(&row_alpha, &mut output, minimum), uniform);
                     assert_eq!(output, expected);
@@ -111,7 +109,9 @@ fn uniform_proof_rejects_hidden_mismatch_and_all_mixed_destinations() {
         }
     }
     assert_eq!(uniform_opaque_color(&[], 0), None);
-    eprintln!("ROW_UNIFORM_PROOF_PASS {pixels} exact actual float pixels, hidden mismatch/alpha fallback, 5 thresholds");
+    eprintln!(
+        "ROW_UNIFORM_PROOF_PASS {pixels} exact actual float pixels, hidden mismatch/alpha fallback, 5 thresholds"
+    );
 }
 
 fn sample(
@@ -137,22 +137,34 @@ fn sample(
     (ns, proven)
 }
 
-fn report(width: usize, pattern: Pattern, minimum: Option<usize>, rows: usize, values: &[(u128, usize)]) {
+fn report(
+    width: usize,
+    pattern: Pattern,
+    minimum: Option<usize>,
+    rows: usize,
+    values: &[(u128, usize)],
+) {
     assert_eq!(values.len(), SAMPLES);
     let mut times: Vec<_> = values.iter().map(|&(ns, _)| ns).collect();
     times.sort_unstable();
     eprintln!(
         "ROW_UNIFORM_THRESHOLD width={width} pattern={pattern:?} minimum={minimum:?} rows={rows} samples={} median_ns={} p95_ns={}",
-        times.len(), times[times.len()/2], times[(times.len()*95).div_ceil(100)-1]
+        times.len(),
+        times[times.len() / 2],
+        times[(times.len() * 95).div_ceil(100) - 1]
     );
     for (index, (ns, proven)) in values.iter().enumerate() {
-        eprintln!("ROW_UNIFORM_THRESHOLD_SAMPLE width={width} pattern={pattern:?} minimum={minimum:?} rows={rows} index={index} ns={ns} proven={proven}");
+        eprintln!(
+            "ROW_UNIFORM_THRESHOLD_SAMPLE width={width} pattern={pattern:?} minimum={minimum:?} rows={rows} index={index} ns={ns} proven={proven}"
+        );
     }
 }
 
 fn benchmark_case(width: usize, pattern: Pattern) {
     let rows = (32768 / width).clamp(8, 256);
-    let seed: Vec<Color> = (0..rows).flat_map(|ordinal| input_row(width, pattern, ordinal)).collect();
+    let seed: Vec<Color> = (0..rows)
+        .flat_map(|ordinal| input_row(width, pattern, ordinal))
+        .collect();
     let row_alpha = FullCoverageAlpha::new(Color::rgba(40, 120, 220, 129));
     let mut expected = seed.clone();
     for row in expected.chunks_exact_mut(width) {
@@ -166,7 +178,12 @@ fn benchmark_case(width: usize, pattern: Pattern) {
             let index = (iteration + offset) % paths.len();
             let minimum = paths[index];
             let (ns, proven) = sample(&row_alpha, &seed, &mut work, &expected, width, minimum);
-            let expect = if minimum.is_some_and(|min| width >= min) && matches!(pattern, Pattern::Uniform) { rows } else { 0 };
+            let expect =
+                if minimum.is_some_and(|min| width >= min) && matches!(pattern, Pattern::Uniform) {
+                    rows
+                } else {
+                    0
+                };
             assert_eq!(proven, expect);
             if iteration >= WARMUP {
                 values[index].push((ns, proven));
@@ -186,5 +203,7 @@ fn bounded_uniform_threshold_comparison() {
             benchmark_case(width, pattern);
         }
     }
-    eprintln!("ROW_UNIFORM_THRESHOLD_PASS eight widths, six patterns, baseline and five thresholds, 6048 exact timed row-set samples; no live dispatch");
+    eprintln!(
+        "ROW_UNIFORM_THRESHOLD_PASS eight widths, six patterns, baseline and five thresholds, 6048 exact timed row-set samples; no live dispatch"
+    );
 }
