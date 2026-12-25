@@ -4557,8 +4557,14 @@ impl BrowserApp {
             self.content_pointer_target(),
             self.native_document_point(),
         ) else {
+            self.native_input.reset_click_sequence();
             return;
         };
+        let pressed_at = Instant::now().duration_since(self.started_at);
+        let scale = self.layout.as_ref().map_or(1.0, |layout| layout.scale);
+        let click_count =
+            self.native_input
+                .next_click_count(origin, target, pressed_at, self.cursor, scale);
         let press = Press {
             origin,
             target,
@@ -4566,9 +4572,10 @@ impl BrowserApp {
             point,
             physical: self.cursor,
             modifiers: self.modifiers,
-            pressed_at: Instant::now().duration_since(self.started_at),
-            scale: self.layout.as_ref().map_or(1.0, |layout| layout.scale),
+            pressed_at,
+            scale,
             dragged: false,
+            click_count,
         };
         self.native_primary_press = Some(press);
         if !self.queue_native_button_transition(0, before, Completion::Press(press)) {
@@ -5937,12 +5944,18 @@ impl BrowserApp {
             0.0,
             true,
         );
+        let click_detail = match &completion {
+            Completion::Press(press) | Completion::Release { press, .. } => {
+                f32::from(press.click_count)
+            }
+            _ => 1.0,
+        };
         let mouse = self.native_mouse_event(
             target,
             mouse_type,
             f32::from(button),
             Point::default(),
-            1.0,
+            click_detail,
             false,
         );
         self.enqueue_native_work(
@@ -6103,13 +6116,35 @@ impl BrowserApp {
                 && self.content_pointer_eligible()
                 && self.content_pointer_target() == Some(press.target))
             .then(|| {
-                self.native_mouse_event(press.target, "click", 0.0, Point::default(), 1.0, true)
+                self.native_mouse_event(
+                    press.target,
+                    "click",
+                    0.0,
+                    Point::default(),
+                    f32::from(press.click_count),
+                    true,
+                )
             })
             .flatten();
+            let double_click = (click.is_some() && press.click_count == 2)
+                .then(|| {
+                    self.native_mouse_event(
+                        press.target,
+                        "dblclick",
+                        0.0,
+                        Point::default(),
+                        2.0,
+                        false,
+                    )
+                })
+                .flatten();
+            self.native_input
+                .record_physical_click(press, click.is_some());
             let completion = Completion::Release {
                 press,
                 point,
                 click,
+                double_click,
             };
             self.queue_native_button_transition(0, before, completion);
             self.primary_press_on_content = false;

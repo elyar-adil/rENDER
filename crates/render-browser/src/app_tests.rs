@@ -3346,6 +3346,184 @@ fn native_mouse_button_press_releases_before_typed_click() {
     );
 }
 
+fn native_click_count_fixture() -> (BrowserApp, TabId) {
+    let html = "<!doctype html><html id=log><style>html,body{margin:0;padding:0}button{display:block;width:200px;height:42px}p{width:400px}input{width:24px;height:24px}a{display:block;width:180px;height:42px}</style><button id=button>Increment action</button><p id=plain>alpha beta gamma delta</p><input id=check type=checkbox><a id=link href='/next'>Link reference</a>";
+    let (mut app, tab) = headless_app_with(html);
+    install_pointer_fixture(&mut app, tab, 1.0);
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script(r"
+        var events=[];
+        function record(e) {
+            events.push([e.type,e.target.id,e.detail===undefined?'-':e.detail,e.isTrusted,e instanceof MouseEvent,e instanceof PointerEvent,e.shiftKey===true].join(':'));
+            if(e.type==='click'&&e.target.id==='link') e.preventDefault();
+        }
+        for (const type of ['pointerdown','mousedown','pointerup','mouseup','click','dblclick','input','change']) document.addEventListener(type,record);
+    ").unwrap();
+    let _ = page.run_page_turns();
+    (app, tab)
+}
+
+fn native_click_count_log(app: &mut BrowserApp, tab: TabId, clear: bool) -> String {
+    drain_native_test(app);
+    let page = app.pages.get_mut(&tab).unwrap();
+    // The event listener only records an array. Read it after the gesture:
+    // mutating a diagnostic attribute during input would invalidate this
+    // static unit fixture's layout snapshot before the next selection hit.
+    page.page
+        .queue_script("document.getElementById('log').setAttribute('data-events',events.join('|'))")
+        .unwrap();
+    let _ = page.run_page_turns();
+    let result = pointer_log(app, tab, clear);
+    install_pointer_fixture(app, tab, 1.0);
+    result
+}
+
+fn native_click_at(app: &mut BrowserApp, at_ms: u64, x: f32, y: f32) {
+    move_page_to(app, x, y);
+    // A controlled monotonic press timestamp makes the unit event sequence
+    // deterministic under CI contention; independent native input tests use
+    // actual host time instead.
+    app.started_at = Instant::now()
+        .checked_sub(Duration::from_millis(at_ms))
+        .expect("test clock");
+    native_primary_press(app);
+    app.handle_pointer_release();
+    drain_native_test(app);
+}
+
+#[test]
+fn native_double_click_on_selectable_button_text_keeps_both_clicks_and_dblclick() {
+    let (mut app, tab) = native_click_count_fixture();
+    let rect = text_fragment_rect(&app, tab, "button");
+    let x = rect.origin.x + rect.size.width / 2.0;
+    let y = rect.origin.y + rect.size.height / 2.0;
+    native_click_at(&mut app, 10, x, y);
+    native_click_at(&mut app, 120, x, y);
+    assert_eq!(
+        native_click_count_log(&mut app, tab, true),
+        "pointerdown:button:0:true:true:true:false|mousedown:button:1:true:true:false:false|pointerup:button:0:true:true:true:false|mouseup:button:1:true:true:false:false|click:button:1:true:true:true:false|pointerdown:button:0:true:true:true:false|mousedown:button:2:true:true:false:false|pointerup:button:0:true:true:true:false|mouseup:button:2:true:true:false:false|click:button:2:true:true:true:false|dblclick:button:2:true:true:false:false"
+    );
+    native_click_at(&mut app, 220, x, y);
+    let third = native_click_count_log(&mut app, tab, true);
+    assert!(
+        third.contains("click:button:3:true:true:true:false"),
+        "{third}"
+    );
+    assert!(!third.contains("dblclick"), "{third}");
+    native_click_at(&mut app, 800, x, y);
+    assert!(native_click_count_log(&mut app, tab, true).contains("click:button:1:"));
+    native_click_at(&mut app, 900, x + 10.0, y);
+    assert!(native_click_count_log(&mut app, tab, false).contains("click:button:1:"));
+}
+
+#[test]
+fn native_word_selection_and_shift_extension_do_not_suppress_dom_clicks() {
+    let (mut app, tab) = native_click_count_fixture();
+    let rect = text_fragment_rect(&app, tab, "plain");
+    let y = rect.origin.y + rect.size.height / 2.0;
+    // First locate the actual beta word using the existing reference selection
+    // hit test. A fractional text-fragment coordinate can land on whitespace.
+    let x = (0..=20_u16)
+        .map(|step| rect.origin.x + rect.size.width * f32::from(step) / 20.0)
+        .find(|&x| {
+            app.content_clicks.reset();
+            click_content_at(&mut app, x, y);
+            app.handle_pointer_release();
+            click_content_at(&mut app, x, y);
+            app.handle_pointer_release();
+            app.pages.get(&tab).unwrap().page_selection_text() == "beta"
+        })
+        .expect("reference selection locates beta");
+    app.content_clicks.reset();
+    let _ = native_click_count_log(&mut app, tab, true);
+    native_click_at(&mut app, 10, x, y);
+    native_click_at(&mut app, 120, x, y);
+    assert_eq!(app.pages.get(&tab).unwrap().page_selection_text(), "beta");
+    let log = native_click_count_log(&mut app, tab, true);
+    assert!(
+        log.contains("click:plain:1:")
+            && log.contains("click:plain:2:")
+            && log.contains("dblclick:plain:2:"),
+        "{log}"
+    );
+    native_click_at(&mut app, 800, rect.origin.x + 2.0, y);
+    app.modifiers = ModifiersState::SHIFT;
+    native_click_at(&mut app, 900, rect.right() - 2.0, y);
+    assert_ne!(app.pages.get(&tab).unwrap().page_selection_text(), "");
+    let log = native_click_count_log(&mut app, tab, true);
+    assert!(log.contains("click:plain:1:true:true:true:true"), "{log}");
+    app.modifiers = ModifiersState::empty();
+    move_page_to(&mut app, rect.origin.x + 2.0, y);
+    app.started_at = Instant::now()
+        .checked_sub(Duration::from_millis(1600))
+        .expect("test clock");
+    native_primary_press(&mut app);
+    move_page_to(&mut app, rect.right() - 2.0, y);
+    app.handle_pointer_release();
+    let log = native_click_count_log(&mut app, tab, true);
+    assert!(
+        !log.contains("|click:") && !log.contains("dblclick"),
+        "drag policy changed: {log}"
+    );
+    native_click_at(&mut app, 1700, rect.right() - 2.0, y);
+    assert!(native_click_count_log(&mut app, tab, false).contains("click:plain:1:"));
+}
+
+#[test]
+fn native_double_click_checkbox_events_and_canceled_link_are_not_duplicated() {
+    let (mut app, tab) = native_click_count_fixture();
+    let check = find_id(app.pages.get(&tab).unwrap().page.document().dom(), "check");
+    let rect = app
+        .pages
+        .get(&tab)
+        .unwrap()
+        .geometry
+        .get(&check.as_u64())
+        .expect("checkbox geometry");
+    let x = rect.x + rect.width / 2.0;
+    let y = rect.y + rect.height / 2.0;
+    native_click_at(&mut app, 10, x, y);
+    native_click_at(&mut app, 120, x, y);
+    let log = native_click_count_log(&mut app, tab, true);
+    assert!(
+        log.contains("click:check:1:")
+            && log.contains("click:check:2:")
+            && log.contains("dblclick:check:2:"),
+        "{log}"
+    );
+    // Checkbox checkedness/activation is a separate unimplemented HTML
+    // behavior on the current baseline (no input/change events or toggle).
+    // This test is only for the generic physical event sequence.
+    assert_eq!(
+        log.split('|')
+            .filter(|event| event.starts_with("click:check:"))
+            .count(),
+        2,
+        "{log}"
+    );
+    assert_eq!(
+        log.split('|')
+            .filter(|event| event.starts_with("dblclick:check:"))
+            .count(),
+        1,
+        "{log}"
+    );
+    let rect = text_fragment_rect(&app, tab, "link");
+    let x = rect.origin.x + rect.size.width / 2.0;
+    let y = rect.origin.y + rect.size.height / 2.0;
+    // Changing target resets click count even within time window.
+    native_click_at(&mut app, 220, x, y);
+    native_click_at(&mut app, 320, x, y);
+    let log = native_click_count_log(&mut app, tab, false);
+    assert!(
+        log.contains("click:link:1:")
+            && log.contains("click:link:2:")
+            && log.contains("dblclick:link:2:"),
+        "{log}"
+    );
+    assert_eq!(app.pages.get(&tab).unwrap().history.len(), 1);
+}
+
 #[test]
 fn native_canceled_pointerdown_suppresses_compatibility_mouse_but_not_click() {
     let (mut app, tab) = native_button_fixture();

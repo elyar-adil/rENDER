@@ -1432,7 +1432,7 @@ impl JsRuntime {
             {
                 "PointerEvent"
             }
-            "mousemove" | "mousedown" | "mouseup" => "MouseEvent",
+            "mousemove" | "mousedown" | "mouseup" | "dblclick" => "MouseEvent",
             _ => "Event",
         };
         let event = self

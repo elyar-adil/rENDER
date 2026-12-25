@@ -29,6 +29,8 @@ pub(crate) struct Press {
     pub(super) pressed_at: Duration,
     pub(super) scale: f32,
     pub(super) dragged: bool,
+    /// Consecutive valid physical clicks on this target, not selection mode.
+    pub(super) click_count: u16,
 }
 
 #[derive(Debug)]
@@ -39,8 +41,12 @@ pub(super) enum Completion {
         press: Press,
         point: Option<Point>,
         click: Option<PageDomEvent>,
+        double_click: Option<PageDomEvent>,
     },
-    Click(NodeId),
+    Click {
+        target: NodeId,
+        double_click: Option<PageDomEvent>,
+    },
     Submit(NodeId),
     Keyboard {
         key: RawKeyInput,
@@ -78,9 +84,40 @@ pub(crate) struct NativeInput {
     pub(super) epoch: u64,
     pending: VecDeque<Work>,
     flight: Option<InFlight>,
+    /// The last completed non-drag physical click in this document.
+    last_click: Option<Press>,
 }
 
 impl NativeInput {
+    pub(super) fn next_click_count(
+        &self,
+        origin: Origin,
+        target: NodeId,
+        at: Duration,
+        physical: Point,
+        scale: f32,
+    ) -> u16 {
+        let limit = 5.0 * scale.max(0.5);
+        self.last_click
+            .filter(|previous| {
+                let dx = physical.x - previous.physical.x;
+                let dy = physical.y - previous.physical.y;
+                previous.origin == origin
+                    && previous.target == target
+                    && at.saturating_sub(previous.pressed_at) <= Duration::from_millis(500)
+                    && dx.mul_add(dx, dy * dy) <= limit * limit
+            })
+            .map_or(1, |previous| previous.click_count.saturating_add(1))
+    }
+
+    pub(super) fn record_physical_click(&mut self, press: Press, valid: bool) {
+        self.last_click = (valid && !press.dragged).then_some(press);
+    }
+
+    pub(super) fn reset_click_sequence(&mut self) {
+        self.last_click = None;
+    }
+
     pub(crate) fn pending(&self) -> bool {
         self.flight.is_some() || !self.pending.is_empty()
     }
@@ -123,6 +160,7 @@ impl BrowserApp {
             page.native_input_task = None;
         }
         self.native_input.pending.clear();
+        self.native_input.reset_click_sequence();
         self.suppress_compat_mouse = false;
         self.native_mouse_document = None;
         self.native_primary_press = None;
@@ -319,12 +357,31 @@ impl BrowserApp {
                 press,
                 point,
                 click,
+                double_click,
             } => {
-                self.apply_native_release(press, point, click);
+                self.apply_native_release(press, point, click, double_click);
             }
-            Completion::Click(target)
-                if allowed && self.native_target_live(work.origin, target) =>
-            {
+            Completion::Click {
+                target,
+                double_click,
+            } => {
+                // dblclick follows the second click even if its default was
+                // canceled. Queue it behind a possible submit continuation;
+                // document/target invalidation still discards stale input.
+                if let Some(event) = double_click
+                    && self.native_target_live(work.origin, event.target)
+                {
+                    self.native_input.pending.push_front(Work {
+                        origin: work.origin,
+                        phase: Phase::Direct,
+                        event: Some(event),
+                        mouse: None,
+                        completion: Completion::None,
+                    });
+                }
+                if !allowed || !self.native_target_live(work.origin, target) {
+                    return;
+                }
                 let form = self.pages.get(&work.origin.tab).and_then(|page| {
                     content_interaction::submit_form_for_node(page.page.document().dom(), target)
                 });
@@ -355,7 +412,7 @@ impl BrowserApp {
                 self.handle_keyboard_now(&key);
                 self.modifiers = old_modifiers;
             }
-            Completion::None | Completion::Click(_) | Completion::Submit(_) => {}
+            Completion::None | Completion::Submit(_) => {}
         }
     }
 
@@ -407,6 +464,7 @@ impl BrowserApp {
         press: Press,
         point: Option<Point>,
         click: Option<PageDomEvent>,
+        double_click: Option<PageDomEvent>,
     ) {
         let old_cursor = self.cursor;
         let physical_press = self.native_primary_press;
@@ -420,9 +478,11 @@ impl BrowserApp {
             }
             self.extend_page_selection(press.origin.tab);
         }
-        let activate = self
-            .page_gesture
-            .is_none_or(|gesture| !gesture.dragged && gesture.activate_on_release);
+        // Selection mode only controls selection/default behavior for the
+        // legacy embedding path. A second physical click (including word
+        // selection), or a shift-click, still dispatches a trusted DOM click.
+        // Retain the existing explicit selection-drag suppression.
+        let activate = self.page_gesture.is_none_or(|gesture| !gesture.dragged);
         self.set_content_active(None);
         if self.content_selecting {
             if press.dragged
@@ -451,7 +511,10 @@ impl BrowserApp {
             self.native_input.pending.push_front(Work {
                 origin: press.origin,
                 phase: Phase::Direct,
-                completion: Completion::Click(event.target),
+                completion: Completion::Click {
+                    target: event.target,
+                    double_click,
+                },
                 event: Some(event),
                 mouse: None,
             });
