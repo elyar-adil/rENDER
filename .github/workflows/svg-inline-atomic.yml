@@ -27,7 +27,7 @@ jobs:
       - name: Verify exact source and unchanged raster eligibility
         run: |
           test "$(git rev-parse HEAD:crates/render-layout/src/tree.rs)" = 6166b89bd85a9221828ee638af775435a05bed8b
-          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 2647556844433068b117a6a9e18e5fd5878e161e
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = cfe7d52f5ec623c95d3c31833049a56fe8c8a603
           test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 45a4339479882e48f28b58609c507dbcd513ebf1
           test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
       - name: Install native dependencies
@@ -49,6 +49,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --release -p render-browser --bin render-headless
+          install -m 0755 target/release/render-headless "$RUNNER_TEMP/svg-candidate-headless"
           python -m venv "$RUNNER_TEMP/svg-box-reference"
           "$RUNNER_TEMP/svg-box-reference/bin/pip" install playwright pillow
           "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_used_box_diagnostic.py --binary target/release/render-headless --out svg-atomic-evidence/neutral
@@ -69,26 +70,28 @@ jobs:
           git -C "$root" checkout --detach FETCH_HEAD
           test "$(git -C "$root" rev-parse HEAD)" = "$revision"
           printf '%s' "$revision" > "$root/.render-revision"
-          python tools/svg_inline_atomic_validation.py manifest "$root" svg-atomic-evidence/svg-pairs.tsv
+          python tools/svg_inline_atomic_validation.py manifest "$root" svg-atomic-evidence/svg-pairs.tsv svg-atomic-evidence/svg-controls.tsv
           for area in css/css-display css/css-grid/alignment css/css-flexbox/abspos; do
             name=$(echo "$area" | tr / -)
             python tools/wpt/discover-reftests.py --root "$root" --area "$area" --output "svg-atomic-evidence/$name.tsv"
           done
-      - name: Measure actual named WPT baseline at exact source parent
+      - name: Measure official named SVG WPT baseline with actual production headless
         run: |
           set -euo pipefail
           git worktree add --detach "$RUNNER_TEMP/svg-base" 1c76079d0bf049201398ca0ac51144e0f4c90cdd
-          cargo test --locked --release --manifest-path "$RUNNER_TEMP/svg-base/Cargo.toml" -p render-browser --test wpt_reftests --no-run
-          set +e
-          RENDER_WPT_ROOT="$RUNNER_TEMP/wpt" RENDER_WPT_MANIFEST="$PWD/svg-atomic-evidence/svg-pairs.tsv" cargo test --locked --release --manifest-path "$RUNNER_TEMP/svg-base/Cargo.toml" -p render-browser --test wpt_reftests -- --ignored --exact official_wpt_reftests --nocapture 2>&1 | tee svg-atomic-evidence/svg-baseline.log
-          status=${PIPESTATUS[0]}
-          set -e
-          python tools/svg_inline_atomic_validation.py baseline svg-atomic-evidence/svg-pairs.tsv svg-atomic-evidence/svg-baseline.log "$status" svg-atomic-evidence/svg-baseline.tsv
-      - name: Actual candidate named WPT zero-regression gate
+          test "$(git -C "$RUNNER_TEMP/svg-base" rev-parse HEAD)" = 1c76079d0bf049201398ca0ac51144e0f4c90cdd
+          cargo build --locked --release --manifest-path "$RUNNER_TEMP/svg-base/Cargo.toml" -p render-browser --bin render-headless
+          install -m 0755 target/release/render-headless "$RUNNER_TEMP/svg-base-headless"
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py measure "$RUNNER_TEMP/svg-base-headless" "$RUNNER_TEMP/wpt" svg-atomic-evidence/svg-pairs.tsv svg-atomic-evidence/svg-base-actual --group targets
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py measure "$RUNNER_TEMP/svg-base-headless" "$RUNNER_TEMP/wpt" svg-atomic-evidence/svg-controls.tsv svg-atomic-evidence/svg-base-controls --group controls
+      - name: Actual candidate named WPT pixel and zero-regression gate
         run: |
           set -euo pipefail
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py measure "$RUNNER_TEMP/svg-candidate-headless" "$RUNNER_TEMP/wpt" svg-atomic-evidence/svg-pairs.tsv svg-atomic-evidence/svg-candidate-actual --group targets
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py measure "$RUNNER_TEMP/svg-candidate-headless" "$RUNNER_TEMP/wpt" svg-atomic-evidence/svg-controls.tsv svg-atomic-evidence/svg-candidate-controls --group controls
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py compare svg-atomic-evidence/svg-base-actual/result.json svg-atomic-evidence/svg-candidate-actual/result.json --group targets
+          "$RUNNER_TEMP/svg-box-reference/bin/python" tools/svg_named_actual_wpt.py compare svg-atomic-evidence/svg-base-controls/result.json svg-atomic-evidence/svg-candidate-controls/result.json --group controls
           cargo test --locked --release -p render-browser --test wpt_reftests
-          RENDER_WPT_ROOT="$RUNNER_TEMP/wpt" RENDER_WPT_MANIFEST="$PWD/svg-atomic-evidence/svg-pairs.tsv" RENDER_WPT_BASELINE="$PWD/svg-atomic-evidence/svg-baseline.tsv" cargo test --locked --release -p render-browser --test wpt_reftests -- --ignored --exact official_wpt_reftests --nocapture | tee svg-atomic-evidence/svg-candidate.log
       - name: Full existing selected official CSS Display Grid and Flexbox WPT gates
         run: |
           set -euo pipefail

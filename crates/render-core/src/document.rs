@@ -5991,10 +5991,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::float_cmp,
-        reason = "exact integer neutral fixture geometry"
-    )]
+    #[allow(clippy::float_cmp, reason = "exact integer neutral fixture geometry")]
     fn explicit_inline_svg_has_a_fixed_replaced_box_and_paints_at_both_dprs() {
         let document = Document::parse(
             r#"<!doctype html><style>body{margin:0;background:white}svg{display:inline;vertical-align:top;width:32px;height:24px;color:#1646ad}</style><svg id="icon" viewBox="0 0 96 72"><path d="M0 0H96V72H0Z" fill="currentColor"/></svg>"#,
