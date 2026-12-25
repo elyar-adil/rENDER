@@ -1239,6 +1239,76 @@ fn auto_fit_minmax_grid_responds_to_available_inline_size() {
 }
 
 #[test]
+fn auto_fit_sparse_explicit_lines_and_spans_keep_only_occupied_tracks() {
+    // Seven explicit tracks fit before placement. Negative lines resolve
+    // against all seven, even though only three tracks remain noncollapsed.
+    for (direction, a_x, b_x, fill_a, fill_b) in [
+        ("ltr", 30.0, 150.0, 30.0, 180.0),
+        ("rtl", 90.0, 30.0, 120.0, 0.0),
+    ] {
+        for (kind, a_x, b_x, a_width) in [
+            ("auto-fit", a_x, b_x, 80.0),
+            ("auto-fill", fill_a, fill_b, 50.0),
+        ] {
+            let (output, _, layout) = pipeline(
+                "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div></div></body>",
+                &format!(
+                    "html,body,div {{ display:block; margin:0 }} #grid {{ display:grid; width:200px; direction:{direction}; grid-template-columns:repeat({kind},20px); column-gap:10px; grid-template-rows:20px; justify-content:space-evenly }} #a {{ grid-column:2 / 4 }} #b {{ grid-column:-2 / -1 }}"
+                ),
+                200.0,
+            );
+            let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+            assert_eq!(
+                rect("#a"),
+                PhysicalRect::new(a_x, 0.0, a_width, 20.0),
+                "{direction} {kind}"
+            );
+            assert_eq!(
+                rect("#b"),
+                PhysicalRect::new(b_x, 0.0, 20.0, 20.0),
+                "{direction} {kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn auto_fit_minmax_sparse_cards_expand_with_gutter_and_negative_lines() {
+    let html =
+        "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div></div></body>";
+    let css = "html,body,div { display:block; margin:0 } #grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:10px } #grid > div { height:20px } #a { grid-column:1 } #b { grid-column:-2 }";
+    for (width, card, right) in [(620.0, 305.0, 315.0), (320.0, 155.0, 165.0)] {
+        let (output, _, layout) = pipeline(html, css, width);
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert_eq!(rect("#a"), PhysicalRect::new(0.0, 0.0, card, 20.0));
+        assert_eq!(rect("#b"), PhysicalRect::new(right, 0.0, card, 20.0));
+    }
+}
+
+#[test]
+fn auto_fit_preserves_sparse_explicit_rows_and_implicit_tracks() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div></div></body>",
+        "html,body,div { display:block; margin:0 } #grid { display:grid; width:200px; height:200px; grid-template-columns:repeat(auto-fit,25px); grid-template-rows:repeat(auto-fit,25px); align-content:space-evenly; justify-content:space-evenly } #a { grid-row:2; grid-column:3 } #b { grid-row:3; grid-column:4 }",
+        200.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#a"), PhysicalRect::new(50.0, 50.0, 25.0, 25.0));
+    assert_eq!(rect("#b"), PhysicalRect::new(125.0, 125.0, 25.0, 25.0));
+
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div></div></body>",
+        "html,body,div { display:block; margin:0 } #grid { display:grid; width:200px; grid-template-columns:repeat(auto-fit,30px); grid-auto-columns:40px; grid-template-rows:20px; column-gap:5px } #a { grid-column:3 } #b { grid-column:7 }",
+        200.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    // Five tracks fit explicitly, so columns six and seven are implicit:
+    // column six still takes up space even though it is empty.
+    assert_eq!(rect("#a"), PhysicalRect::new(0.0, 0.0, 30.0, 20.0));
+    assert_eq!(rect("#b"), PhysicalRect::new(80.0, 0.0, 40.0, 20.0));
+}
+
+#[test]
 fn isolated_inline_grid_preserves_its_grid_formatting_context() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='grid'><span id='a'></span><span id='b'></span></div></body>",

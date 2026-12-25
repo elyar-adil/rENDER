@@ -5,6 +5,7 @@ use crate::geometry::PhysicalRect;
 use crate::grid::GridLimitError;
 use crate::grid::TrackSizing;
 use crate::grid::automatic_position;
+use crate::grid::collapse_auto_fit_tracks;
 use crate::grid::expand_auto_repeat;
 use crate::grid::required_rows;
 use crate::grid::size_axis;
@@ -102,7 +103,6 @@ impl<'a> Solver<'a> {
             &column_template,
             Some(containing.size.width),
             column_gap,
-            children.len(),
             "grid-template-columns",
             container_source,
         ) else {
@@ -146,16 +146,10 @@ impl<'a> Solver<'a> {
             });
         }
 
-        let row_item_count = if flow.is_column() {
-            children.len()
-        } else {
-            required_rows(children.len(), columns.len())
-        };
         let Ok(mut rows) = self.expand_grid_template(
             &row_template,
             specified_height,
             row_gap,
-            row_item_count,
             "grid-template-rows",
             container_source,
         ) else {
@@ -246,6 +240,44 @@ impl<'a> Solver<'a> {
         );
         rows.resize(final_rows, TrackSizing::Intrinsic { minimum: 0.0 });
 
+        // Grid line placement must see the full explicit auto-fit template.
+        // Only now can empty repeated tracks and their neighboring gutters
+        // collapse. In-flow spans keep every track they cross noncollapsed.
+        if matches!(
+            column_template,
+            GridTemplate::AutoRepeat {
+                kind: GridAutoRepeat::Fit,
+                ..
+            }
+        ) {
+            collapse_auto_fit_tracks(
+                &mut columns,
+                template_column_count,
+                specs
+                    .iter()
+                    .zip(&placements)
+                    .filter_map(|(spec, placement)| {
+                        placement.map(|(_, column)| (column, spec.column_span))
+                    }),
+            );
+        }
+        if matches!(
+            row_template,
+            GridTemplate::AutoRepeat {
+                kind: GridAutoRepeat::Fit,
+                ..
+            }
+        ) {
+            collapse_auto_fit_tracks(
+                &mut rows,
+                template_row_count,
+                specs
+                    .iter()
+                    .zip(&placements)
+                    .filter_map(|(spec, placement)| placement.map(|(row, _)| (row, spec.row_span))),
+            );
+        }
+
         // Auto-sized implicit columns take their width from the largest item
         // in the column, exactly as the row axis takes its height from the
         // row's tallest item.
@@ -282,7 +314,7 @@ impl<'a> Solver<'a> {
         };
         let free_inline = (containing.size.width - column_axis.extent()).max(0.0);
         let (justify_offset, extra_column_gap) =
-            grid_content_offsets(justify, free_inline, columns.len());
+            grid_content_offsets(justify, free_inline, column_axis.active_count());
         let column_width = |column: usize, span: usize| -> f32 {
             (column..column.saturating_add(span))
                 .map(|column| column_axis.size(column))
@@ -290,7 +322,8 @@ impl<'a> Solver<'a> {
                 + (column_gap + extra_column_gap) * count_as_f32(span.saturating_sub(1))
         };
         let column_origin = |column: usize, span: usize| -> f32 {
-            let logical = column_axis.offset(column) + extra_column_gap * count_as_f32(column);
+            let logical = column_axis.offset(column)
+                + extra_column_gap * count_as_f32(column_axis.active_ordinal(column));
             let width = column_width(column, span);
             if container_rtl {
                 // Positive grid line numbers count from the inline-start edge
@@ -406,7 +439,8 @@ impl<'a> Solver<'a> {
         };
         let free_block =
             specified_height.map_or(0.0, |height| (height - row_axis.extent()).max(0.0));
-        let (align_offset, extra_row_gap) = grid_content_offsets(align, free_block, rows.len());
+        let (align_offset, extra_row_gap) =
+            grid_content_offsets(align, free_block, row_axis.active_count());
         let mut fragments = Vec::with_capacity(items.len());
         for item in items {
             let row_height = (item.row..item.row.saturating_add(item.row_span))
@@ -430,7 +464,7 @@ impl<'a> Solver<'a> {
                 containing.origin.y
                     + align_offset
                     + row_axis.offset(item.row)
-                    + extra_row_gap * count_as_f32(item.row)
+                    + extra_row_gap * count_as_f32(row_axis.active_ordinal(item.row))
                     - outer.origin.y,
             );
             fragments.push(item.fragment);
@@ -443,7 +477,6 @@ impl<'a> Solver<'a> {
         template: &GridTemplate,
         available: Option<f32>,
         gap: f32,
-        item_count: usize,
         property: &str,
         source: Option<NodeId>,
     ) -> Result<Vec<TrackSizing>, ()> {
@@ -453,7 +486,7 @@ impl<'a> Solver<'a> {
                 .iter()
                 .map(|track| self.resolve_grid_track(track, available, property, source))
                 .collect(),
-            GridTemplate::AutoRepeat { kind, tracks } => {
+            GridTemplate::AutoRepeat { tracks, .. } => {
                 let pattern = tracks
                     .iter()
                     .map(|track| self.resolve_grid_track(track, available, property, source))
@@ -462,8 +495,6 @@ impl<'a> Solver<'a> {
                     &pattern,
                     available.unwrap_or(0.0),
                     gap,
-                    item_count,
-                    *kind == GridAutoRepeat::Fit,
                     self.options.limits.max_grid_tracks,
                 ) {
                     Ok(tracks) => tracks,

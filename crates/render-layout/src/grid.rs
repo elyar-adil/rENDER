@@ -6,14 +6,22 @@
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum TrackSizing {
+    /// An unoccupied explicit auto-fit track, retained for grid-line indexing.
+    Collapsed,
     Fixed(f32),
-    Flexible { minimum: f32, factor: f32 },
-    Intrinsic { minimum: f32 },
+    Flexible {
+        minimum: f32,
+        factor: f32,
+    },
+    Intrinsic {
+        minimum: f32,
+    },
 }
 
 impl TrackSizing {
     pub(crate) fn minimum(self) -> f32 {
         match self {
+            Self::Collapsed => 0.0,
             Self::Fixed(value) => value,
             Self::Flexible { minimum, .. } | Self::Intrinsic { minimum } => minimum,
         }
@@ -26,6 +34,9 @@ pub(crate) struct SizedAxis {
     sizes: Vec<f32>,
     offsets: Vec<f32>,
     extent: f32,
+    // Only needed when there are collapsed tracks; ordinary grids use their indices.
+    active_ordinals: Option<Vec<usize>>,
+    active_count: usize,
 }
 
 impl SizedAxis {
@@ -35,6 +46,16 @@ impl SizedAxis {
 
     pub(crate) fn offset(&self, index: usize) -> f32 {
         self.offsets.get(index).copied().unwrap_or(0.0)
+    }
+
+    pub(crate) fn active_ordinal(&self, index: usize) -> usize {
+        self.active_ordinals
+            .as_ref()
+            .map_or(index, |ordinals| ordinals[index])
+    }
+
+    pub(crate) const fn active_count(&self) -> usize {
+        self.active_count
     }
 
     pub(crate) const fn extent(&self) -> f32 {
@@ -48,15 +69,14 @@ pub(crate) enum GridLimitError {
 }
 
 /// Expand a standalone auto-repeat once the available size is definite.
-/// `auto-fit` collapses repetitions that have no item; `auto-fill` retains all
-/// repetitions that fit. The expansion is checked before allocating.
+/// Both auto-fit and auto-fill establish all fitting explicit grid lines before
+/// placement; auto-fit emptiness is resolved only after placement.
+/// The expansion is checked before allocating.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 pub(crate) fn expand_auto_repeat(
     pattern: &[TrackSizing],
     available: f32,
     gap: f32,
-    item_count: usize,
-    auto_fit: bool,
     max_tracks: usize,
 ) -> Result<Vec<TrackSizing>, GridLimitError> {
     if pattern.is_empty() {
@@ -73,12 +93,7 @@ pub(crate) fn expand_auto_repeat(
     } else {
         1
     };
-    let repetitions = if auto_fit {
-        let occupied = item_count.div_ceil(pattern.len()).max(1);
-        fitting_repetitions.min(occupied)
-    } else {
-        fitting_repetitions
-    };
+    let repetitions = fitting_repetitions;
     let track_count = repetitions
         .checked_mul(pattern.len())
         .filter(|count| *count <= max_tracks)
@@ -88,6 +103,33 @@ pub(crate) fn expand_auto_repeat(
         expanded.extend_from_slice(pattern);
     }
     Ok(expanded)
+}
+
+/// Collapse only unoccupied explicit auto-fit tracks. A placed item occupies
+/// every track in its span, including when it has a zero-size box. Implicit
+/// tracks after the repeated template never collapse.
+pub(crate) fn collapse_auto_fit_tracks(
+    tracks: &mut [TrackSizing],
+    explicit_count: usize,
+    spans: impl Iterator<Item = (usize, usize)>,
+) {
+    // Difference counts make overlapping spans O(items + explicit tracks),
+    // without visiting each spanned track again.
+    let mut endpoints = vec![(0usize, 0usize); explicit_count + 1];
+    for (start, span) in spans {
+        let end = start.saturating_add(span).min(explicit_count);
+        if start < end {
+            endpoints[start].0 += 1;
+            endpoints[end].1 += 1;
+        }
+    }
+    let mut occupied = 0usize;
+    for (track, (starts, ends)) in tracks.iter_mut().take(explicit_count).zip(endpoints) {
+        occupied = occupied - ends + starts;
+        if occupied == 0 {
+            *track = TrackSizing::Collapsed;
+        }
+    }
 }
 
 pub(crate) fn required_rows(item_count: usize, column_count: usize) -> usize {
@@ -112,13 +154,17 @@ pub(crate) fn size_axis(
     contributions: &[f32],
 ) -> SizedAxis {
     let gap = gap.max(0.0);
-    let gaps = gap * count_as_f32(tracks.len().saturating_sub(1));
+    let active = |track: &TrackSizing| *track != TrackSizing::Collapsed;
+    let active_count = tracks.iter().filter(|track| active(track)).count();
+    let has_collapsed = active_count != tracks.len();
+    let gaps = gap * count_as_f32(active_count.saturating_sub(1));
     let mut sizes = tracks
         .iter()
         .enumerate()
         .map(|(index, track)| {
             let contribution = contributions.get(index).copied().unwrap_or(0.0).max(0.0);
             match *track {
+                TrackSizing::Collapsed => 0.0,
                 TrackSizing::Fixed(value) => value.max(0.0),
                 TrackSizing::Intrinsic { minimum } => minimum.max(contribution).max(0.0),
                 TrackSizing::Flexible { minimum, .. } => {
@@ -139,7 +185,9 @@ pub(crate) fn size_axis(
             .iter()
             .map(|track| match track {
                 TrackSizing::Flexible { factor, .. } => factor.max(0.0),
-                TrackSizing::Fixed(_) | TrackSizing::Intrinsic { .. } => 0.0,
+                TrackSizing::Collapsed | TrackSizing::Fixed(_) | TrackSizing::Intrinsic { .. } => {
+                    0.0
+                }
             })
             .sum::<f32>();
         if free > 0.0 && factor_sum > 0.0 {
@@ -152,6 +200,31 @@ pub(crate) fn size_axis(
     }
 
     let mut cursor = 0.0;
+    if has_collapsed {
+        let mut active_count = 0;
+        let mut active_ordinals = Vec::with_capacity(tracks.len());
+        let mut offsets = Vec::with_capacity(tracks.len());
+        for (index, track) in tracks.iter().enumerate() {
+            // Collapsed runs do not allocate their own gutters. Successive
+            // noncollapsed tracks retain the normal single grid gutter.
+            if active(track) && active_count > 0 {
+                cursor += gap;
+            }
+            offsets.push(cursor);
+            active_ordinals.push(active_count);
+            if active(track) {
+                active_count += 1;
+                cursor += sizes[index];
+            }
+        }
+        return SizedAxis {
+            sizes,
+            offsets,
+            extent: cursor,
+            active_ordinals: Some(active_ordinals),
+            active_count,
+        };
+    }
     let offsets = sizes
         .iter()
         .map(|size| {
@@ -165,6 +238,8 @@ pub(crate) fn size_axis(
         sizes,
         offsets,
         extent,
+        active_ordinals: None,
+        active_count: tracks.len(),
     }
 }
 
@@ -178,8 +253,8 @@ mod tests {
     #![allow(clippy::float_cmp)]
 
     use super::{
-        GridLimitError, TrackSizing, automatic_position, expand_auto_repeat, required_rows,
-        size_axis,
+        GridLimitError, TrackSizing, automatic_position, collapse_auto_fit_tracks,
+        expand_auto_repeat, required_rows, size_axis,
     };
 
     #[test]
@@ -257,27 +332,63 @@ mod tests {
     }
 
     #[test]
-    fn auto_repeat_is_responsive_bounded_and_auto_fit_uses_occupied_tracks() {
+    fn auto_repeat_establishes_all_fitting_explicit_lines_before_placement() {
         let pattern = [TrackSizing::Flexible {
             minimum: 140.0,
             factor: 1.0,
         }];
         assert_eq!(
-            expand_auto_repeat(&pattern, 620.0, 10.0, 3, true, 32)
-                .unwrap()
-                .len(),
-            3
-        );
-        assert_eq!(
-            expand_auto_repeat(&pattern, 620.0, 10.0, 3, false, 32)
-                .unwrap()
-                .len(),
+            expand_auto_repeat(&pattern, 620.0, 10.0, 32).unwrap().len(),
             4
         );
         assert_eq!(
-            expand_auto_repeat(&pattern, 100_000.0, 0.0, 1_000, false, 8),
+            expand_auto_repeat(&pattern, 100_000.0, 0.0, 8),
             Err(GridLimitError::TrackLimit)
         );
+    }
+
+    #[test]
+    fn auto_fit_retains_explicit_lines_spans_implicit_tracks_and_active_gutters() {
+        let mut tracks = vec![TrackSizing::Fixed(20.0); 8];
+        collapse_auto_fit_tracks(&mut tracks, 7, [(1, 2), (5, 1), (7, 1)].into_iter());
+        assert_eq!(
+            tracks,
+            [
+                TrackSizing::Collapsed,
+                TrackSizing::Fixed(20.0),
+                TrackSizing::Fixed(20.0),
+                TrackSizing::Collapsed,
+                TrackSizing::Collapsed,
+                TrackSizing::Fixed(20.0),
+                TrackSizing::Collapsed,
+                TrackSizing::Fixed(20.0),
+            ]
+        );
+        let axis = size_axis(&tracks, Some(200.0), 10.0, &[100.0; 8]);
+        assert_eq!(axis.active_count(), 4);
+        assert_eq!(axis.active_ordinal(5), 2);
+        assert_eq!(axis.offset(1), 0.0);
+        assert_eq!(axis.offset(2), 30.0);
+        assert_eq!(axis.offset(5), 60.0);
+        assert_eq!(axis.offset(7), 90.0);
+        assert_eq!(axis.extent(), 110.0);
+    }
+
+    #[test]
+    fn auto_fit_collapsed_fractions_do_not_consume_free_space_or_gap() {
+        let mut tracks = vec![
+            TrackSizing::Flexible {
+                minimum: 20.0,
+                factor: 1.0
+            };
+            5
+        ];
+        collapse_auto_fit_tracks(&mut tracks, 5, [(0, 1), (3, 1)].into_iter());
+        let axis = size_axis(&tracks, Some(200.0), 15.0, &[]);
+        assert_eq!(axis.size(0), 92.5);
+        assert_eq!(axis.size(3), 92.5);
+        assert_eq!(axis.offset(3), 107.5);
+        assert_eq!(axis.extent(), 200.0);
     }
 
     #[test]
