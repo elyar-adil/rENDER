@@ -385,6 +385,8 @@ impl<'a> ResidentAlpha<'a> {
 
 #[cfg(test)]
 mod tests {
+    mod benchmark;
+
     use super::*;
     use crate::graphics::tests::{item, list};
     use render_core::layout::PhysicalRect;
