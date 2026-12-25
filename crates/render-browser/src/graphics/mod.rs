@@ -68,7 +68,11 @@ enum Ineligible {
 /// Finite exact integer coordinates within a conservative representable range.
 /// Negative origins/dimensions and unbounded f32 conversions are rejected
 /// conservatively; no rounding of fractional edges is permitted.
-#[allow(clippy::cast_possible_truncation, clippy::float_cmp, reason = "finite exact integer in i32 range")]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::float_cmp,
+    reason = "finite exact integer in i32 range"
+)]
 fn integer(value: f32) -> Option<i32> {
     (value.is_finite() && value.fract() == 0.0 && (-16_777_216.0..=16_777_216.0).contains(&value))
         .then(|| value as i32)
@@ -83,7 +87,11 @@ fn to_rgba(color: Color) -> [u8; 4] {
     [color.red, color.green, color.blue, color.alpha]
 }
 
-fn clip_to_viewport(rect: PhysicalRect, width: u32, height: u32) -> Result<Option<PixelRect>, Ineligible> {
+fn clip_to_viewport(
+    rect: PhysicalRect,
+    width: u32,
+    height: u32,
+) -> Result<Option<PixelRect>, Ineligible> {
     let left = integer(rect.origin.x).ok_or(Ineligible::Geometry)?;
     let top = integer(rect.origin.y).ok_or(Ineligible::Geometry)?;
     let rect_width = integer(rect.size.width).ok_or(Ineligible::Geometry)?;
@@ -131,7 +139,8 @@ impl OpaqueScenePlan {
                 let top = row * TILE_EDGE;
                 tiles.push(TilePlan {
                     bounds: PixelRect {
-                        left, top,
+                        left,
+                        top,
                         right: (left + TILE_EDGE).min(width),
                         bottom: (top + TILE_EDGE).min(height),
                     },
@@ -149,26 +158,38 @@ impl OpaqueScenePlan {
                 return Err(Ineligible::UnsupportedCommand);
             }
             match space {
-                Some(previous) if previous != item.coordinate_space => return Err(Ineligible::CoordinateSpace),
+                Some(previous) if previous != item.coordinate_space => {
+                    return Err(Ineligible::CoordinateSpace);
+                }
                 None => space = Some(item.coordinate_space),
                 Some(_) => {}
             }
-            let Some(bounds) = clip_to_viewport(*rect, width, height)? else { continue };
+            let Some(bounds) = clip_to_viewport(*rect, width, height)? else {
+                continue;
+            };
             for row in bounds.top / TILE_EDGE..=(bounds.bottom - 1) / TILE_EDGE {
                 for col in bounds.left / TILE_EDGE..=(bounds.right - 1) / TILE_EDGE {
                     refs = refs.checked_add(1).ok_or(Ineligible::Budget)?;
                     if refs > MAX_TILE_REFS {
                         return Err(Ineligible::Budget);
                     }
-                    let index = usize::try_from(row * columns + col)
-                        .map_err(|_| Ineligible::Budget)?;
+                    let index =
+                        usize::try_from(row * columns + col).map_err(|_| Ineligible::Budget)?;
                     let tile = &mut tiles[index];
                     let clipped = bounds.intersect(tile.bounds).ok_or(Ineligible::Geometry)?;
-                    tile.commands.push(OpaqueRect { bounds: clipped, rgba: to_rgba(*color) });
+                    tile.commands.push(OpaqueRect {
+                        bounds: clipped,
+                        rgba: to_rgba(*color),
+                    });
                 }
             }
         }
-        Ok(Self { width, height, background: to_rgba(background), tiles })
+        Ok(Self {
+            width,
+            height,
+            background: to_rgba(background),
+            tiles,
+        })
     }
 
     /// Compare complete ordered per-tile values, not resource/DOM revision
@@ -177,11 +198,16 @@ impl OpaqueScenePlan {
     /// from its opaque background, not over stale pixels.
     fn dirty_indices(&self, previous: Option<&Self>) -> Vec<usize> {
         let Some(previous) = previous.filter(|old| {
-            old.width == self.width && old.height == self.height && old.background == self.background
+            old.width == self.width
+                && old.height == self.height
+                && old.background == self.background
         }) else {
             return (0..self.tiles.len()).collect();
         };
-        self.tiles.iter().zip(&previous.tiles).enumerate()
+        self.tiles
+            .iter()
+            .zip(&previous.tiles)
+            .enumerate()
             .filter_map(|(index, (new, old))| (new != old).then_some(index))
             .collect()
     }
@@ -192,11 +218,19 @@ mod tests {
     use super::*;
     use render_core::dom::Dom;
     use render_core::layout::{FragmentId, PhysicalPoint, PhysicalSize};
-    use render_core::paint::{ClipShape, DisplayItem, DisplayItemId, FontInstanceId, GlyphRun, ImagePaint, ImageResourceId, LinearGradient, PaintCoordinateSpace, PaintPhase, Transform2D};
+    use render_core::paint::{
+        ClipShape, DisplayItem, DisplayItemId, FontInstanceId, GlyphRun, ImagePaint,
+        ImageResourceId, LinearGradient, PaintCoordinateSpace, PaintPhase, Transform2D,
+    };
 
     pub(super) fn item(rect: PhysicalRect, color: Color, ordinal: u32) -> DisplayItem {
         DisplayItem {
-            id: DisplayItemId { source: None, fragment_hint: ordinal, phase: PaintPhase::Background, ordinal },
+            id: DisplayItemId {
+                source: None,
+                fragment_hint: ordinal,
+                phase: PaintPhase::Background,
+                ordinal,
+            },
             fragment: FragmentId::from_index(0),
             source: None,
             bounds: rect,
@@ -211,12 +245,29 @@ mod tests {
 
     #[test]
     fn ordered_tiles_dirty_only_when_exact_commands_change() {
-        let red = item(PhysicalRect::new(125.0, 0.0, 8.0, 4.0), Color::rgb(200, 0, 0), 0);
-        let blue = item(PhysicalRect::new(130.0, 0.0, 5.0, 3.0), Color::rgb(0, 0, 200), 1);
-        let plan = OpaqueScenePlan::lower(&list(257.0, 129.0, vec![red.clone(), blue]), Color::WHITE).unwrap();
+        let red = item(
+            PhysicalRect::new(125.0, 0.0, 8.0, 4.0),
+            Color::rgb(200, 0, 0),
+            0,
+        );
+        let blue = item(
+            PhysicalRect::new(130.0, 0.0, 5.0, 3.0),
+            Color::rgb(0, 0, 200),
+            1,
+        );
+        let plan =
+            OpaqueScenePlan::lower(&list(257.0, 129.0, vec![red.clone(), blue]), Color::WHITE)
+                .unwrap();
         assert_eq!(plan.tiles.len(), 6);
         assert_eq!(plan.tiles[0].commands.len(), 1);
-        assert_eq!(plan.tiles[1].commands.iter().map(|c| c.rgba).collect::<Vec<_>>(), vec![[200, 0, 0, 255], [0, 0, 200, 255]]);
+        assert_eq!(
+            plan.tiles[1]
+                .commands
+                .iter()
+                .map(|c| c.rgba)
+                .collect::<Vec<_>>(),
+            vec![[200, 0, 0, 255], [0, 0, 200, 255]]
+        );
         assert_eq!(plan.dirty_indices(None), (0..6).collect::<Vec<_>>());
         assert!(plan.dirty_indices(Some(&plan)).is_empty());
         let removed = OpaqueScenePlan::lower(&list(257.0, 129.0, vec![red]), Color::WHITE).unwrap();
@@ -229,13 +280,28 @@ mod tests {
         let solid = item(rect, Color::WHITE, 0);
         let mut fractional = solid.clone();
         fractional.bounds.origin.x = 0.5;
-        fractional.command = DisplayCommand::SolidRect { rect: fractional.bounds, color: Color::WHITE };
-        assert_eq!(OpaqueScenePlan::lower(&list(65.0, 3.0, vec![fractional]), Color::WHITE), Err(Ineligible::Geometry));
+        fractional.command = DisplayCommand::SolidRect {
+            rect: fractional.bounds,
+            color: Color::WHITE,
+        };
+        assert_eq!(
+            OpaqueScenePlan::lower(&list(65.0, 3.0, vec![fractional]), Color::WHITE),
+            Err(Ineligible::Geometry)
+        );
         let alpha = item(rect, Color::rgba(255, 0, 0, 128), 1);
-        assert_eq!(OpaqueScenePlan::lower(&list(65.0, 3.0, vec![solid.clone(), alpha]), Color::WHITE), Err(Ineligible::UnsupportedCommand));
+        assert_eq!(
+            OpaqueScenePlan::lower(&list(65.0, 3.0, vec![solid.clone(), alpha]), Color::WHITE),
+            Err(Ineligible::UnsupportedCommand)
+        );
         let mut viewport = solid.clone();
         viewport.coordinate_space = PaintCoordinateSpace::Viewport;
-        assert_eq!(OpaqueScenePlan::lower(&list(65.0, 3.0, vec![solid.clone(), viewport]), Color::WHITE), Err(Ineligible::CoordinateSpace));
+        assert_eq!(
+            OpaqueScenePlan::lower(
+                &list(65.0, 3.0, vec![solid.clone(), viewport]),
+                Color::WHITE
+            ),
+            Err(Ineligible::CoordinateSpace)
+        );
         for command in [
             DisplayCommand::PushClip(ClipShape::Rect(rect)),
             DisplayCommand::PopClip,
@@ -266,10 +332,22 @@ mod tests {
         ] {
             let mut unsupported = solid.clone();
             unsupported.command = command;
-            assert_eq!(OpaqueScenePlan::lower(&list(65.0, 3.0, vec![solid.clone(), unsupported]), Color::WHITE), Err(Ineligible::UnsupportedCommand));
+            assert_eq!(
+                OpaqueScenePlan::lower(
+                    &list(65.0, 3.0, vec![solid.clone(), unsupported]),
+                    Color::WHITE
+                ),
+                Err(Ineligible::UnsupportedCommand)
+            );
         }
-        assert_eq!(OpaqueScenePlan::lower(&list(f32::NAN, 3.0, Vec::new()), Color::WHITE), Err(Ineligible::Viewport));
-        assert_eq!(OpaqueScenePlan::lower(&list(65.0, 3.0, Vec::new()), Color::TRANSPARENT), Err(Ineligible::Background));
+        assert_eq!(
+            OpaqueScenePlan::lower(&list(f32::NAN, 3.0, Vec::new()), Color::WHITE),
+            Err(Ineligible::Viewport)
+        );
+        assert_eq!(
+            OpaqueScenePlan::lower(&list(65.0, 3.0, Vec::new()), Color::TRANSPARENT),
+            Err(Ineligible::Background)
+        );
     }
     #[test]
     fn eligibility_enforces_budgets_and_invalid_geometry() {
@@ -285,11 +363,18 @@ mod tests {
             PhysicalRect::new(16_777_216.0, 0.0, 2.0, 2.0),
         ] {
             assert_eq!(
-                OpaqueScenePlan::lower(&list(65.0, 3.0, vec![item(rect, Color::WHITE, 0)]), Color::WHITE),
+                OpaqueScenePlan::lower(
+                    &list(65.0, 3.0, vec![item(rect, Color::WHITE, 0)]),
+                    Color::WHITE
+                ),
                 Err(Ineligible::Geometry),
             );
         }
-        let malformed = item(PhysicalRect::new(f32::INFINITY, 0.0, 1.0, 1.0), Color::WHITE, 0);
+        let malformed = item(
+            PhysicalRect::new(f32::INFINITY, 0.0, 1.0, 1.0),
+            Color::WHITE,
+            0,
+        );
         assert_eq!(
             OpaqueScenePlan::lower(&list(65.0, 3.0, vec![malformed]), Color::WHITE),
             Err(Ineligible::Geometry),
@@ -299,5 +384,4 @@ mod tests {
             Err(Ineligible::Viewport),
         );
     }
-
 }
