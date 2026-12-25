@@ -17,8 +17,9 @@ use render_layout::{
 
 use super::{
     Dom, ElementData, ImageLimits, ImageResources, ImageSelectionContext, InlineSvgDiagnosticCode,
-    InlineSvgDiscovery, Namespace, NodeId, NodeKind, attribute_value, discover_with_selector,
-    legacy_raster_size, normalized_device_scale, rasterise, svg_geometry,
+    InlineSvgDiscovery, Namespace, NodeId, NodeKind, SvgRasterCache, attribute_value,
+    discover_with_selector_cached, legacy_raster_size, normalized_device_scale, rasterise,
+    svg_geometry,
 };
 use crate::css::computed::ComputedStyle;
 use crate::css::properties::{LengthPercentage, LengthUnit, Size, TypedPropertyValue};
@@ -344,6 +345,18 @@ impl RasterPlan {
         current_color: impl Fn(NodeId) -> Color,
         device_scale: f32,
     ) -> Discovery {
+        Self::discover_with_previous(dom, styles, base, limits, current_color, device_scale, None)
+    }
+
+    pub(crate) fn discover_with_previous(
+        dom: &Dom,
+        styles: &BTreeMap<NodeId, ComputedStyle>,
+        base: Option<&ImageResources>,
+        limits: ImageLimits,
+        current_color: impl Fn(NodeId) -> Color,
+        device_scale: f32,
+        previous: Option<&SvgRasterCache>,
+    ) -> Discovery {
         #[cfg(test)]
         if FORCE_LEGACY.with(std::cell::Cell::get) {
             return Discovery::Ready(super::discover_inline_svgs_with_colors_at_scale(
@@ -358,22 +371,29 @@ impl RasterPlan {
         let mut pending = BTreeMap::new();
         let stage_timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
         let mut rejections = BTreeMap::<&'static str, usize>::new();
-        let ready = discover_with_selector(dom, limits, current_color, scale, |owner, element| {
-            let ordinal = order.len();
-            order.insert(owner, ordinal);
-            match eligible(dom, owner, element, styles, limits, scale) {
-                Ok(deferred) => {
-                    pending.insert(owner, deferred);
-                    false
-                }
-                Err(reason) => {
-                    if stage_timing {
-                        *rejections.entry(reason).or_default() += 1;
+        let ready = discover_with_selector_cached(
+            dom,
+            limits,
+            current_color,
+            scale,
+            |owner, element| {
+                let ordinal = order.len();
+                order.insert(owner, ordinal);
+                match eligible(dom, owner, element, styles, limits, scale) {
+                    Ok(deferred) => {
+                        pending.insert(owner, deferred);
+                        false
                     }
-                    true
+                    Err(reason) => {
+                        if stage_timing {
+                            *rejections.entry(reason).or_default() += 1;
+                        }
+                        true
+                    }
                 }
-            }
-        });
+            },
+            previous,
+        );
         if stage_timing {
             eprintln!(
                 "stage inline-svg-plan: roots={} eligible={} legacy_rasters={} legacy_diagnostics={} rejected={rejections:?}",

@@ -802,6 +802,15 @@ impl DecodedImage {
         self.pixels.get()?.as_slice().get(index).copied()
     }
 
+    // Check only immutable SVG backing identity. In particular, never read
+    // or materialize a planar or otherwise lazily decoded image here.
+    pub(crate) fn shares_svg_pixels_with(&self, other: &Self) -> bool {
+        self.intrinsic_size() == other.intrinsic_size()
+            && matches!((self.pixels.get(), other.pixels.get()),
+                (Some(PackedPixels::SharedSvg(a)), Some(PackedPixels::SharedSvg(b)))
+                    if Arc::ptr_eq(a, b))
+    }
+
     #[must_use]
     pub fn decoded_bytes(&self) -> usize {
         // Reserve potential readback storage as well as the shared source

@@ -39,6 +39,7 @@ use render_core::document::{
 use render_core::dom::{NodeId, NodeKind};
 use render_core::event_loop::TaskId;
 use render_core::html::{HtmlDecodeOptions, decode_html_bytes};
+use render_core::image::inline_svg::SvgRasterCache;
 use render_core::image::{
     ImageLimits, ImageResourceKey, ImageResources, ImageSelectionContext, ImageSource,
 };
@@ -296,6 +297,7 @@ struct HeadlessSession {
     style_sheets: ExternalStyleSheets,
     attempted_styles: HashSet<ExternalStyleSheetKey>,
     images: ImageResources,
+    svg_cache: SvgRasterCache,
     attempted_images: HashSet<ImageResourceKey>,
     started_scripts: HashSet<NodeId>,
     import_map: ImportMap,
@@ -414,6 +416,7 @@ impl HeadlessSession {
             style_sheets: ExternalStyleSheets::default(),
             attempted_styles: HashSet::new(),
             images: ImageResources::default(),
+            svg_cache: SvgRasterCache::default(),
             attempted_images: HashSet::new(),
             started_scripts: HashSet::new(),
             import_map: ImportMap::default(),
@@ -722,6 +725,7 @@ impl HeadlessSession {
         self.style_sheets = ExternalStyleSheets::default();
         self.attempted_styles.clear();
         self.images = ImageResources::default();
+        self.svg_cache.clear();
         self.attempted_images.clear();
         self.started_scripts.clear();
         self.scroll_x = 0.0;
@@ -1473,6 +1477,11 @@ impl HeadlessSession {
     }
 
     fn render(&mut self) -> Result<(), String> {
+        // A deadline-expired best-effort final frame must not read or publish
+        // the previous preparation cache.
+        if self.expired() {
+            self.svg_cache.clear();
+        }
         let (_, canvas_images) = self.page.publish_render_resources();
         let mut render_images = self.images.clone();
         render_images
@@ -1507,19 +1516,21 @@ impl HeadlessSession {
                 glyph_masks: self.fonts.as_ref(),
                 font_face_installer: Some(&installer),
             };
-            self.page
-                .document()
-                .render_with_interaction_and_transitions_and_frames(
-                    options,
-                    backends,
-                    &self.base_url,
-                    &self.style_sheets,
-                    &render_images,
-                    &InteractionState::default(),
-                    &mut self.transitions,
-                    &frame_documents,
-                )
+            self.page.document().render_with_svg_cache(
+                options,
+                backends,
+                &self.base_url,
+                &self.style_sheets,
+                &render_images,
+                &InteractionState::default(),
+                &mut self.transitions,
+                &frame_documents,
+                &mut self.svg_cache,
+            )
         };
+        if self.expired() {
+            self.svg_cache.clear();
+        }
         self.debug_compositor_report(&options, &output.display.list);
         let revision = output.revision.as_u64();
         let metrics = render_core::document::element_metrics_from_layout(&output.layout.fragments);
@@ -2252,4 +2263,83 @@ fn json_string(value: &str) -> String {
     }
     escaped.push('"');
     escaped
+}
+
+#[cfg(test)]
+mod svg_cache_tests {
+    use super::*;
+
+    #[test]
+    fn headless_svg_cache_navigation_and_deadline_discard_previous_snapshot() {
+        let path =
+            std::env::temp_dir().join(format!("render-svg-cache-{}.html", std::process::id()));
+        let html = "<svg width='24' height='24'><rect width='24' height='24'/></svg>";
+        std::fs::write(&path, html).unwrap();
+        let url = Url::from_file_path(&path).expect("file URL");
+        let mut session = HeadlessSession::new(HeadlessOptions {
+            url: url.clone(),
+            viewport_width: 64,
+            viewport_height: 64,
+            proxy: Some("http://127.0.0.1:1".to_owned()),
+            ..HeadlessOptions::default()
+        })
+        .unwrap();
+        session.svg_cache = SvgRasterCache::with_budget_bytes(16 * 1024 * 1024);
+        session.render().unwrap();
+        assert_eq!(session.svg_cache.entry_count(), 1);
+        assert!(session.svg_cache.retained_bytes() > 0);
+        session.deadline = Instant::now();
+        session.render().unwrap();
+        assert_eq!(session.svg_cache.entry_count(), 0);
+        assert_eq!(session.svg_cache.retained_bytes(), 0);
+        session.deadline = Instant::now() + Duration::from_secs(5);
+        session.render().unwrap();
+        assert_eq!(session.svg_cache.entry_count(), 1);
+        session.reset_document(html, url);
+        assert_eq!(session.svg_cache.entry_count(), 0);
+        assert_eq!(session.svg_cache.retained_bytes(), 0);
+        assert_eq!(session.svg_cache.budget_bytes(), 16 * 1024 * 1024);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "actual isolated generic capacity benchmark requires a provided local file and output"]
+    fn actual_headless_svg_cache_capacity_fixture() {
+        let input = std::path::PathBuf::from(
+            std::env::var_os("RENDER_SVG_CACHE_TEST_FILE").expect("local fixture"),
+        );
+        let output = std::path::PathBuf::from(
+            std::env::var_os("RENDER_SVG_CACHE_TEST_OUTPUT").expect("local output"),
+        );
+        let budget: usize = std::env::var("RENDER_SVG_CACHE_TEST_MIB")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!([0, 16, 32, 64].contains(&budget));
+        let dpr: f32 = std::env::var("RENDER_SVG_CACHE_TEST_DPR")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!([1.0, 2.0].contains(&dpr));
+        let url = Url::from_file_path(input.canonicalize().expect("local fixture file"))
+            .expect("file URL");
+        let mut session = HeadlessSession::new(HeadlessOptions {
+            url,
+            viewport_width: 320,
+            viewport_height: 320,
+            device_scale: dpr,
+            proxy: Some("http://127.0.0.1:1".to_owned()),
+            ..HeadlessOptions::default()
+        })
+        .expect("actual headless session");
+        session.svg_cache = SvgRasterCache::with_budget_bytes(budget * 1024 * 1024);
+        let report = session.run().expect("actual headless cache render");
+        assert_eq!(report.health.ready_state, "complete");
+        assert!(!report.health.timed_out);
+        assert_eq!(report.health.images_loaded, 1);
+        assert_eq!(report.health.images_failed, 0);
+        assert_eq!(report.health.scripts_executed, 0);
+        write_surface_png(&report.surface, &output).expect("actual screenshot");
+        println!("svg_cache_capacity_health: {}", report.health_json());
+    }
 }
