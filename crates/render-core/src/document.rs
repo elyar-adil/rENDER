@@ -5639,7 +5639,7 @@ mod tests {
         // Two owners put warnings on either side of the independent clean icons.
         let with_warnings = |html: String| {
             let before = r#"<svg id="missing-first" width="24" height="24" viewBox="0 0 24 24" style="left:0;top:160px"><use href="icons.svg#missing"/></svg>"#;
-            let after = r#"<svg id="missing-last" width="24" height="24" viewBox="0 0 24 24" style="left:32px;top:160px"><use href="#undefined"/></svg>"#;
+            let after = r##"<svg id="missing-last" width="24" height="24" viewBox="0 0 24 24" style="left:32px;top:160px"><use href="#undefined"/></svg>"##;
             format!(
                 "{}{after}",
                 html.replace("</style>", &format!("</style>{before}"))
