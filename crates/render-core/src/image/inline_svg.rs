@@ -75,6 +75,8 @@ use super::{
 };
 use crate::paint::Color;
 
+pub(crate) mod used_size;
+
 /// The `xlink` namespace URI, for the one attribute this module reads by
 /// namespace.
 const XLINK_NAMESPACE: Option<&str> = Some("http://www.w3.org/1999/xlink");
@@ -259,11 +261,19 @@ pub fn discover_inline_svgs_with_colors_at_scale(
     current_color: impl Fn(NodeId) -> Color,
     device_scale: f32,
 ) -> InlineSvgDiscovery {
-    let device_scale = if device_scale.is_finite() && device_scale > 0.0 {
-        device_scale
-    } else {
-        1.0
-    };
+    discover_with_selector(dom, limits, current_color, device_scale, |_, _| true)
+}
+
+// The selector is internal: a deferred owner has metadata supplied by the
+// document's layout provider and is decoded after its box is known.
+fn discover_with_selector(
+    dom: &Dom,
+    limits: ImageLimits,
+    current_color: impl Fn(NodeId) -> Color,
+    device_scale: f32,
+    mut should_decode: impl FnMut(NodeId, &ElementData) -> bool,
+) -> InlineSvgDiscovery {
+    let device_scale = normalized_device_scale(device_scale);
     let selection_context = ImageSelectionContext::default();
     let mut resources = Vec::new();
     let mut diagnostics = Vec::new();
@@ -292,7 +302,7 @@ pub fn discover_inline_svgs_with_colors_at_scale(
             continue;
         };
 
-        if is_svg_root(element) {
+        if is_svg_root(element) && should_decode(node_id, element) {
             let color = current_color(node_id);
             match rasterise(
                 dom,
@@ -302,6 +312,7 @@ pub fn discover_inline_svgs_with_colors_at_scale(
                 limits,
                 selection_context,
                 device_scale,
+                None,
             ) {
                 Ok((raster, warnings)) => {
                     resources.push(raster);
@@ -357,6 +368,10 @@ fn is_html_integration_point(element: &ElementData) -> bool {
         && SVG_HTML_INTEGRATION_POINTS.contains(&element.local_name.as_str())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the optional physical target is independent of legacy geometry, device scale, and decode budget"
+)]
 fn rasterise(
     dom: &Dom,
     owner: NodeId,
@@ -365,6 +380,7 @@ fn rasterise(
     limits: ImageLimits,
     selection_context: ImageSelectionContext,
     device_scale: f32,
+    target: Option<(u32, u32)>,
 ) -> Result<(InlineSvgRaster, Vec<InlineSvgDiagnostic>), InlineSvgDiagnostic> {
     let source = serialize_html_node(dom, owner);
     if source.len() > limits.max_encoded_bytes {
@@ -378,10 +394,8 @@ fn rasterise(
             ),
         });
     }
-    let (width, height) = svg_geometry(element).raster_size();
-    let scale = device_scale.max(1.0);
-    let width = (width as f32 * scale).round().clamp(1.0, u32::MAX as f32) as u32;
-    let height = (height as f32 * scale).round().clamp(1.0, u32::MAX as f32) as u32;
+    let scale = normalized_device_scale(device_scale).max(1.0);
+    let (width, height) = target.unwrap_or_else(|| legacy_raster_size(element, scale));
     let (image, filter_diagnostics) = svg::decode_svg_viewport_with_diagnostics(
         source.as_bytes(),
         width,
@@ -394,7 +408,11 @@ fn rasterise(
         code: InlineSvgDiagnosticCode::DecodeFailed,
         message: format!("inline SVG did not rasterise: {error}"),
     })?;
-    let identity = raster_identity(&source, current_color, scale);
+    let mut identity = raster_identity(&source, current_color, scale);
+    if target.is_some() && (width, height) != legacy_raster_size(element, scale) {
+        use std::fmt::Write as _;
+        write!(identity, "\u{0}{width}x{height}").expect("writing to a string is infallible");
+    }
     Ok((
         InlineSvgRaster {
             owner,
@@ -442,6 +460,26 @@ fn rasterise(
             })
             .collect(),
     ))
+}
+
+fn normalized_device_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn legacy_raster_size(element: &ElementData, scale: f32) -> (u32, u32) {
+    let (width, height) = svg_geometry(element).raster_size();
+    (
+        (width as f32 * scale.max(1.0))
+            .round()
+            .clamp(1.0, u32::MAX as f32) as u32,
+        (height as f32 * scale.max(1.0))
+            .round()
+            .clamp(1.0, u32::MAX as f32) as u32,
+    )
 }
 
 /// What decides an inline `svg`'s pixels: its serialised markup and the colour
