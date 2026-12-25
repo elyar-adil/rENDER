@@ -309,23 +309,26 @@ impl GpuPresenter {
         if self.rgba.len() != expected {
             return Err("GPU upload buffer and surface sizes differ".to_owned());
         }
-        let start = usize::try_from(origin_y)
-            .map_err(|_| "the GPU upload origin does not fit in memory".to_owned())?
-            .checked_mul(row_bytes)
-            .and_then(|offset| offset.checked_add(usize::try_from(origin_x).ok()?.checked_mul(4)?))
-            .ok_or_else(|| "the GPU upload origin overflows memory".to_owned())?;
-        let height = usize::try_from(height)
-            .map_err(|_| "the GPU upload height does not fit in memory".to_owned())?;
-        let end = start
-            .checked_add(
-                row_bytes
-                    .checked_mul(height)
-                    .ok_or_else(|| "the GPU upload region overflows memory".to_owned())?,
-            )
-            .ok_or_else(|| "the GPU upload region overflows memory".to_owned())?;
-        let Some(data) = self.rgba.get(start..end) else {
-            return Err("the GPU upload region lies outside the frame".to_owned());
+        let Some(span) = upload_span(self.width, self.height, origin_x, origin_y, width, height)?
+        else {
+            return Ok(());
         };
+        let data = self
+            .rgba
+            .get(span)
+            .ok_or_else(|| "the GPU upload region lies outside the frame".to_owned())?;
+        if self.trace_presentations {
+            eprintln!(
+                "render-browser GPU upload: full={} region={}x{} logical_bytes={} staging_bytes={}",
+                origin_x == 0 && origin_y == 0 && width == self.width && height == self.height,
+                width,
+                height,
+                u64::from(width)
+                    .saturating_mul(u64::from(height))
+                    .saturating_mul(4),
+                data.len(),
+            );
+        }
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -343,15 +346,11 @@ impl GpuPresenter {
                 bytes_per_row: Some(u32::try_from(row_bytes).map_err(|_| {
                     "the GPU row stride does not fit in a texture copy layout".to_owned()
                 })?),
-                rows_per_image: Some(
-                    u32::try_from(height)
-                        .map_err(|_| "the GPU row count does not fit in u32".to_owned())?,
-                ),
+                rows_per_image: Some(height),
             },
             wgpu::Extent3d {
                 width,
-                height: u32::try_from(height)
-                    .map_err(|_| "the GPU row count does not fit in u32".to_owned())?,
+                height,
                 depth_or_array_layers: 1,
             },
         );
@@ -441,6 +440,44 @@ fn rgba_row_bytes(width: u32) -> Result<usize, String> {
     unpadded
         .checked_next_multiple_of(COPY_BYTES_PER_ROW_ALIGNMENT)
         .ok_or_else(|| "the GPU frame row stride overflows".to_owned())
+}
+
+/// The minimum staging span for a nonempty texture update: full stride
+/// between rows, but only the requested pixels of the final row. Including
+/// a full final row would read past the padded frame at a nonzero x origin
+/// touching the bottom edge. The GPU layout still uses the original stride.
+fn upload_span(
+    frame_width: u32,
+    frame_height: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<Option<std::ops::Range<usize>>, String> {
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    if x.checked_add(width).is_none_or(|right| right > frame_width)
+        || y.checked_add(height)
+            .is_none_or(|bottom| bottom > frame_height)
+    {
+        return Err("the GPU upload region lies outside the frame".to_owned());
+    }
+    let stride = rgba_row_bytes(frame_width)?;
+    let to_usize = |value: u32| usize::try_from(value).ok();
+    let span = (|| {
+        let start = to_usize(y)?
+            .checked_mul(stride)?
+            .checked_add(to_usize(x)?.checked_mul(4)?)?;
+        let size = to_usize(height - 1)?
+            .checked_mul(stride)?
+            .checked_add(to_usize(width)?.checked_mul(4)?)?;
+        let end = start.checked_add(size)?;
+        let frame_end = to_usize(frame_height)?.checked_mul(stride)?;
+        (end <= frame_end).then_some(start..end)
+    })();
+    span.map(Some)
+        .ok_or_else(|| "the GPU upload region overflows memory".to_owned())
 }
 
 fn channel(pixel: u32, shift: u32) -> u8 {
@@ -816,7 +853,10 @@ fn write_page_rgba(
 mod tests {
     use render_core::paint::{Color, Surface};
 
-    use super::{COPY_BYTES_PER_ROW_ALIGNMENT, SHADER, fill_rgba, rgba_row_bytes, write_page_rgba};
+    use super::{
+        COPY_BYTES_PER_ROW_ALIGNMENT, SHADER, fill_rgba, rgba_row_bytes, upload_span,
+        write_page_rgba,
+    };
 
     /// The shader is validated by naga during module creation in the live
     /// path; this cheap test catches an accidental edit before a GPU run.
@@ -835,6 +875,169 @@ mod tests {
         assert_eq!(rgba_row_bytes(64), Ok(COPY_BYTES_PER_ROW_ALIGNMENT));
         assert_eq!(rgba_row_bytes(65), Ok(COPY_BYTES_PER_ROW_ALIGNMENT * 2));
         assert_eq!(rgba_row_bytes(0), Ok(0));
+    }
+
+    #[test]
+    fn upload_spans_allow_bottom_edge_and_padded_rows() {
+        assert_eq!(upload_span(64, 2, 1, 1, 63, 1), Ok(Some(260..512)));
+        assert_eq!(upload_span(65, 3, 64, 2, 1, 1), Ok(Some(1280..1284)));
+        assert_eq!(upload_span(65, 3, 1, 1, 64, 2), Ok(Some(516..1284)));
+        assert_eq!(upload_span(65, 3, 0, 0, 65, 3), Ok(Some(0..1284)));
+        assert_eq!(upload_span(65, 3, 0, 0, 0, 3), Ok(None));
+        assert_eq!(upload_span(65, 3, 0, 0, 65, 0), Ok(None));
+        assert!(upload_span(65, 3, 64, 2, 2, 1).is_err());
+        assert!(upload_span(65, 3, 1, 2, 1, 2).is_err());
+        assert!(upload_span(u32::MAX, 3, u32::MAX, 0, 1, 1).is_err());
+        assert!(upload_span(65, u32::MAX, 0, u32::MAX, 1, 1).is_err());
+        assert!(upload_span(u32::MAX, u32::MAX, 0, 0, u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn upload_span_replays_exact_pixels_without_final_row_padding() {
+        let mut rgba = Vec::new();
+        let frame = (0..195).map(|pixel| pixel * 257).collect::<Vec<_>>();
+        fill_rgba(&frame, 65, 3, &mut rgba).unwrap();
+        let stride = rgba_row_bytes(65).unwrap();
+        for (x, y, width, height) in [(1, 0, 5, 2), (1, 1, 64, 2), (64, 2, 1, 1), (0, 0, 65, 3)] {
+            let span = upload_span(65, 3, x, y, width, height).unwrap().unwrap();
+            let data = &rgba[span];
+            let bytes = usize::try_from(width).unwrap() * 4;
+            let rows = usize::try_from(height).unwrap();
+            for row in 0..rows {
+                let original =
+                    (usize::try_from(y).unwrap() + row) * stride + usize::try_from(x).unwrap() * 4;
+                assert_eq!(
+                    &data[row * stride..row * stride + bytes],
+                    &rgba[original..original + bytes],
+                );
+            }
+            assert_eq!(data.len(), (rows - 1) * stride + bytes);
+        }
+    }
+
+    /// Runs only on a runner explicitly selected for graphics validation.
+    /// An absent device is a failed validation, not a successful skipped copy.
+    #[test]
+    #[ignore = "requires an actual wgpu adapter"]
+    fn offscreen_partial_texture_upload_preserves_every_pixel() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .expect("GPU_VALIDATION_UNAVAILABLE: no compatible wgpu adapter");
+        let info = adapter.get_info();
+        eprintln!(
+            "GPU_VALIDATION_ADAPTER name={} backend={:?} type={:?}",
+            info.name, info.backend, info.device_type
+        );
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("GPU_VALIDATION_UNAVAILABLE: no usable wgpu device");
+        let width = 65;
+        let height = 3;
+        let stride = u32::try_from(rgba_row_bytes(width).unwrap()).unwrap();
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("partial texture transfer validation"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let base = (0..width * height)
+            .map(|pixel| pixel * 257)
+            .collect::<Vec<_>>();
+        let updated = base
+            .iter()
+            .map(|pixel| pixel ^ 0x00ff_ffff)
+            .collect::<Vec<_>>();
+        let mut base_rgba = Vec::new();
+        let mut updated_rgba = Vec::new();
+        fill_rgba(&base, width, height, &mut base_rgba).unwrap();
+        fill_rgba(&updated, width, height, &mut updated_rgba).unwrap();
+        let copy = |x, y| wgpu::TexelCopyTextureInfo {
+            texture: &texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d { x, y, z: 0 },
+            aspect: wgpu::TextureAspect::All,
+        };
+        let layout = |rows| wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(stride),
+            rows_per_image: Some(rows),
+        };
+        // Establish the previous full frame through the old safe upload.
+        queue.write_texture(copy(0, 0), &base_rgba, layout(height), extent);
+        // Nonzero x, multiple padded rows, bottom edge; includes the last pixel.
+        let span = upload_span(width, height, 1, 1, 64, 2).unwrap().unwrap();
+        queue.write_texture(
+            copy(1, 1),
+            &updated_rgba[span],
+            layout(2),
+            wgpu::Extent3d {
+                width: 64,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+        );
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("partial texture transfer readback"),
+            size: u64::from(stride) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("partial texture transfer readback"),
+        });
+        encoder.copy_texture_to_buffer(
+            copy(0, 0),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: layout(height),
+            },
+            extent,
+        );
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |result| {
+            tx.send(result).expect("readback result receiver");
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("poll GPU readback");
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("readback callback")
+            .expect("map GPU readback");
+        let actual = slice.get_mapped_range();
+        let stride = usize::try_from(stride).unwrap();
+        for y in 0..usize::try_from(height).unwrap() {
+            for x in 0..usize::try_from(width).unwrap() {
+                let offset = y * stride + x * 4;
+                let expected = if x > 0 && y > 0 {
+                    &updated_rgba
+                } else {
+                    &base_rgba
+                };
+                assert_eq!(&actual[offset..offset + 4], &expected[offset..offset + 4]);
+            }
+        }
+        drop(actual);
+        readback.unmap();
+        eprintln!("GPU_VALIDATION_PASS all 195 pixels match, including unchanged edges");
     }
 
     /// The upload must reorder the compositor's ARGB words into RGBA bytes,
