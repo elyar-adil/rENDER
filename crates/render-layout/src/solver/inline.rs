@@ -2368,14 +2368,18 @@ impl<'a> Solver<'a> {
         let intrinsic = if is_frame {
             None
         } else {
-            self.images
-                .and_then(|images| images.intrinsic_size_for_node(source))
-                .map(|(width, height)| {
-                    (
-                        image_dimension_to_f32(width),
-                        image_dimension_to_f32(height),
-                    )
+            self.images.and_then(|images| {
+                images.logical_intrinsic_size_for_node(source).or_else(|| {
+                    images
+                        .intrinsic_size_for_node(source)
+                        .map(|(width, height)| {
+                            (
+                                image_dimension_to_f32(width),
+                                image_dimension_to_f32(height),
+                            )
+                        })
                 })
+            })
         };
         if is_svg && intrinsic.is_none() {
             return None;

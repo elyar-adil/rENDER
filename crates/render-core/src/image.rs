@@ -594,11 +594,14 @@ pub struct DecodedImage {
     pixels: OnceLock<Vec<Color>>,
     planar: Option<Arc<render_js::video::decoder::PlanarVideoFrame>>,
     video_frame: bool,
+    /// Inline SVG only: CSS geometry before rounding and device-scale rasterisation.
+    inline_svg_layout_size: Option<(f32, f32)>,
 }
 
 impl PartialEq for DecodedImage {
     fn eq(&self, other: &Self) -> bool {
         self.intrinsic_size() == other.intrinsic_size()
+            && self.inline_svg_layout_size == other.inline_svg_layout_size
             && match (&self.planar, &other.planar) {
                 (Some(a), Some(b)) if a == b => true,
                 _ => match (self.pixels.get(), other.pixels.get()) {
@@ -635,6 +638,7 @@ impl DecodedImage {
             pixels: OnceLock::from(pixels),
             planar: None,
             video_frame: false,
+            inline_svg_layout_size: None,
         })
     }
 
@@ -667,6 +671,7 @@ impl DecodedImage {
             pixels: OnceLock::from(pixels),
             planar: None,
             video_frame: false,
+            inline_svg_layout_size: None,
         })
     }
 
@@ -682,6 +687,7 @@ impl DecodedImage {
             pixels: OnceLock::new(),
             planar: Some(frame),
             video_frame: true,
+            inline_svg_layout_size: None,
         }
     }
 
@@ -723,6 +729,18 @@ impl DecodedImage {
     #[must_use]
     pub const fn intrinsic_size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Logical CSS size only for inline SVG; ordinary image dimensions and
+    /// paint sampling continue to use the decoded bitmap's pixel dimensions.
+    pub(crate) fn set_inline_svg_layout_size(&mut self, size: (f32, f32)) {
+        if size.0.is_finite() && size.0 >= 0.0 && size.1.is_finite() && size.1 >= 0.0 {
+            self.inline_svg_layout_size = Some(size);
+        }
+    }
+
+    pub(crate) const fn inline_svg_layout_size(&self) -> Option<(f32, f32)> {
+        self.inline_svg_layout_size
     }
 
     #[must_use]

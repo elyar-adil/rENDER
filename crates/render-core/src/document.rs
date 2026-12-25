@@ -32,7 +32,6 @@ use crate::font_face::{FontFaceSheet, FontFaceSource, parse_font_faces};
 use crate::html::{HtmlParseError, QuirksMode, parse_document_with_scripting, serialize_html_node};
 use crate::image::inline_svg::{
     InlineSvgDiagnostic, InlineSvgDiscovery, discover_inline_svgs_with_colors_at_scale,
-    svg_geometry,
 };
 use crate::image::{ImageLimits, ImageResources};
 use crate::layout::{
@@ -393,7 +392,8 @@ details > summary:first-of-type { display: list-item; }
    `width` and `height` on an `svg` element are presentation attributes for the
    CSS properties of the same name (SVG 2 §4.2), so the element is sized by its
    own geometry attributes rather than by its contents; the presentational-hint
-   path below supplies them, falling back to the `viewBox` extent.
+   path below supplies only authored dimensions. The `viewBox` supplies
+   intrinsic geometry, not an independent specified CSS width or height.
 
    `display: inline-block` is this engine's choice and not a quotation. The
    initial value of `display` is `inline`, and a character-level inline box has
@@ -536,9 +536,8 @@ fn ua_style_sheet(
 ///
 /// An `svg` element's `width`/`height` join them, for the same reason: SVG 2
 /// §4.2 defines every presentation attribute by reference to its corresponding
-/// CSS property, and an `svg` element's size comes from those two attributes
-/// and its `viewBox` rather than from layout, which cannot measure foreign
-/// content.
+/// CSS property. A missing axis stays auto; the replaced-element sizing path
+/// can use the intrinsic SVG dimensions and aspect ratio.
 ///
 /// In a quirks-mode document this is also where §15.3.9's margin-collapsing
 /// rules live, because their conditions are stated over the DOM rather than
@@ -732,15 +731,21 @@ fn presentational_hint_declarations(
         }
     }
 
-    // An `svg` element is sized by its own geometry attributes. The resolution
-    // is shared with the rasteriser so the box and the pixels agree.
+    // SVG geometry attributes participate in the CSS cascade. Do not turn
+    // the viewBox into explicit CSS sizes: a specified width with an auto
+    // height (or vice versa) must use intrinsic aspect ratio. Percentages and
+    // relative lengths resolve in the normal layout context, not in the
+    // rasteriser's standalone viewport.
     if element.namespace == Namespace::Svg && element.local_name == "svg" {
-        let geometry = svg_geometry(element);
-        if let Some(width) = geometry.used_width() {
-            hints.push(declaration("width", format!("{width}px")));
-        }
-        if let Some(height) = geometry.used_height() {
-            hints.push(declaration("height", format!("{height}px")));
+        for axis in ["width", "height"] {
+            if let Some(raw) = attribute(axis) {
+                let value = raw
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite())
+                    .map_or_else(|| raw.to_owned(), |number| format!("{number}px"));
+                hints.push(declaration(axis, value));
+            }
         }
     }
 
@@ -6672,6 +6677,74 @@ mod tests {
             "an auto-width svg did not take its intrinsic size"
         );
         assert_eq!(centre_pixel(&output, logo), Some(Color::rgb(0, 0, 255)));
+    }
+
+    #[test]
+    fn inline_svg_authored_axis_uses_intrinsic_ratio_at_each_device_scale() {
+        let document = Document::parse(
+            r#"<!doctype html><style>
+               body{margin:0;font-size:16px}
+               svg{display:block}
+               #w{width:24px}
+               #h{height:24px}
+               #both{width:16px;height:20px}
+               #relative{height:16px}
+               #small{width:1px}
+               #bound{width:44px;height:44px;display:flex;align-items:center;justify-content:center}
+               #max{max-width:36px;max-height:36px}
+               </style>
+               <svg id=w viewBox="0 0 512 512"></svg>
+               <svg id=h viewBox="0 0 512 512"></svg>
+               <svg id=both viewBox="0 0 512 512"></svg>
+               <svg id=one width=80 viewBox="0 0 512 128"></svg>
+               <svg id=relative width="2em" viewBox="0 0 24 24"></svg>
+               <svg id=small viewBox="0 0 512 128"></svg>
+               <div id=bound><svg id=percent width="100%" height="100%" viewBox="0 0 24 24"></svg></div>
+               <svg id=max viewBox="0 0 512 512"></svg>
+               <svg id=viewbox viewBox="0 0 20 10"></svg>
+               <svg id=bare></svg>
+               <svg id=explicit width=32 height=20></svg>
+               <svg id=zero width=0 height=12></svg>
+               <svg id=invalid width=oops height=12 viewBox="0 0 24 12"></svg>
+               <svg id=badview viewBox="0,0"></svg>"#,
+        );
+        for device_scale in [1.0, 2.0] {
+            let output = document.render_reference(DocumentRenderOptions {
+                device_scale,
+                ..DocumentRenderOptions::default()
+            });
+            for (selector, expected) in [
+                ("#w", (24.0, 24.0)),
+                ("#h", (24.0, 24.0)),
+                ("#both", (16.0, 20.0)),
+                ("#one", (80.0, 20.0)),
+                ("#relative", (32.0, 16.0)),
+                ("#small", (1.0, 0.25)),
+                ("#percent", (44.0, 44.0)),
+                ("#max", (36.0, 36.0)),
+                ("#viewbox", (20.0, 10.0)),
+                ("#bare", (300.0, 150.0)),
+                ("#explicit", (32.0, 20.0)),
+                ("#zero", (0.0, 12.0)),
+                ("#invalid", (24.0, 12.0)),
+                ("#badview", (300.0, 150.0)),
+            ] {
+                let target = target_id(document.dom(), selector);
+                let actual = output
+                    .layout
+                    .fragments
+                    .iter()
+                    .find_map(|fragment| match &fragment.kind {
+                        FragmentKind::Box(geometry) if fragment.source == Some(target) => Some((
+                            geometry.content_rect.size.width,
+                            geometry.content_rect.size.height,
+                        )),
+                        _ => None,
+                    })
+                    .expect("SVG lays out a box");
+                assert_eq!(actual, expected, "{selector} at DPR {device_scale}");
+            }
+        }
     }
 
     /// With no `width`, `height` or `viewBox`, an inline `svg` has no size of

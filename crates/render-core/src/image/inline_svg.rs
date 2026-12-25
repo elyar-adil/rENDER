@@ -378,11 +378,13 @@ fn rasterise(
             ),
         });
     }
-    let (width, height) = svg_geometry(element).raster_size();
+    let geometry = svg_geometry(element);
+    let logical_size = geometry.logical_size();
+    let (width, height) = geometry.raster_size();
     let scale = device_scale.max(1.0);
     let width = (width as f32 * scale).round().clamp(1.0, u32::MAX as f32) as u32;
     let height = (height as f32 * scale).round().clamp(1.0, u32::MAX as f32) as u32;
-    let (image, filter_diagnostics) = svg::decode_svg_viewport_with_diagnostics(
+    let (mut image, filter_diagnostics) = svg::decode_svg_viewport_with_diagnostics(
         source.as_bytes(),
         width,
         height,
@@ -394,6 +396,7 @@ fn rasterise(
         code: InlineSvgDiagnosticCode::DecodeFailed,
         message: format!("inline SVG did not rasterise: {error}"),
     })?;
+    image.set_inline_svg_layout_size(logical_size);
     let identity = raster_identity(&source, current_color, scale);
     Ok((
         InlineSvgRaster {
@@ -500,41 +503,65 @@ pub struct SvgGeometry {
 }
 
 impl SvgGeometry {
-    /// The width the element's box takes, in CSS pixels.
-    ///
-    /// SVG 2 leaves the initial value of `width` at the property's initial
-    /// value, which a browser resolves against the containing block. This
-    /// engine resolves a missing or percentage `width` to the `viewBox` extent
-    /// instead. That is a deliberate difference, and it is the safe direction:
-    /// an unsized icon under the browser rule becomes a block as wide as its
-    /// container, and no real page writes one.
+    /// The absolute geometry available before layout. Relative or missing
+    /// attributes do not become specified CSS properties. A single absolute
+    /// dimension and a positive viewBox supply the complementary intrinsic
+    /// dimension, independent of device pixel ratio.
+    fn intrinsic_axis(
+        explicit: Option<f32>,
+        other: Option<f32>,
+        axis: Option<f32>,
+        other_axis: Option<f32>,
+    ) -> Option<f32> {
+        fn nonnegative(value: f32) -> Option<f32> {
+            (value.is_finite() && value >= 0.0).then_some(value)
+        }
+        explicit.and_then(nonnegative).or_else(|| {
+            let axis = axis.and_then(positive)?;
+            let inferred = other
+                .and_then(nonnegative)
+                .zip(other_axis.and_then(positive))
+                .and_then(|(value, other_axis)| nonnegative(value / other_axis * axis));
+            inferred.or(Some(axis))
+        })
+    }
+
+    /// Intrinsic width in CSS pixels, when known (not a CSS specified width).
     #[must_use]
     pub fn used_width(self) -> Option<f32> {
-        self.width
-            .or_else(|| self.view_box.and_then(|view| positive(view.2)))
+        Self::intrinsic_axis(
+            self.width,
+            self.height,
+            self.view_box.map(|v| v.2),
+            self.view_box.map(|v| v.3),
+        )
     }
 
-    /// The height the element's box takes, in CSS pixels. See
-    /// [`Self::used_width`] for the `auto` difference.
+    /// Intrinsic height in CSS pixels, when known.
     #[must_use]
     pub fn used_height(self) -> Option<f32> {
-        self.height
-            .or_else(|| self.view_box.and_then(|view| positive(view.3)))
+        Self::intrinsic_axis(
+            self.height,
+            self.width,
+            self.view_box.map(|v| v.3),
+            self.view_box.map(|v| v.2),
+        )
     }
 
-    /// The device-pixel size to raster at.
-    ///
-    /// A percentage or missing dimension has no device-pixel size before
-    /// layout runs, so the `viewBox` extent is used, and the SVG default
-    /// viewport (300x150) when there is no `viewBox` either. Paint then fits
-    /// the raster to the element's content box through `object-fit`, so the
-    /// box decides the on-screen size and this only decides the resolution.
+    /// Layout geometry in CSS pixels, distinct from the rounded scaled raster.
+    #[must_use]
+    pub fn logical_size(self) -> (f32, f32) {
+        (
+            self.used_width().unwrap_or(300.0),
+            self.used_height().unwrap_or(150.0),
+        )
+    }
+
+    /// The base raster size; the device scale is applied separately. A valid
+    /// zero CSS dimension still needs a nonempty backing image for decoding.
     #[must_use]
     pub fn raster_size(self) -> (u32, u32) {
-        let fallback_width = self.view_box.map_or(300.0, |view| view.2);
-        let fallback_height = self.view_box.map_or(150.0, |view| view.3);
-        let width = self.used_width().unwrap_or(fallback_width);
-        let height = self.used_height().unwrap_or(fallback_height);
+        let (width, height) = self.logical_size();
         (
             width.round().clamp(1.0, u32::MAX as f32) as u32,
             height.round().clamp(1.0, u32::MAX as f32) as u32,
@@ -596,12 +623,16 @@ fn svg_length(raw: &str) -> Option<f32> {
 
 fn parse_view_box(element: &ElementData) -> Option<(f32, f32, f32, f32)> {
     let raw = attribute_value(element, "viewBox")?;
-    let numbers: Vec<f32> = raw
+    let mut numbers = raw
         .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|part| !part.is_empty())
-        .filter_map(svg_length)
-        .collect();
-    (numbers.len() == 4).then_some((numbers[0], numbers[1], numbers[2], numbers[3]))
+        .filter(|part| !part.is_empty());
+    let view = (
+        svg_length(numbers.next()?)?,
+        svg_length(numbers.next()?)?,
+        positive(svg_length(numbers.next()?)?)?,
+        positive(svg_length(numbers.next()?)?)?,
+    );
+    numbers.next().is_none().then_some(view)
 }
 
 /// The `href` of a namespaced reference such as `<use xlink:href="#icon">`.
@@ -933,6 +964,14 @@ mod tests {
             (48, 48),
             "device-size raster for a 2x display"
         );
+        assert_eq!(
+            one.resources[0].image.inline_svg_layout_size(),
+            Some((24.0, 24.0))
+        );
+        assert_eq!(
+            two.resources[0].image.inline_svg_layout_size(),
+            Some((24.0, 24.0))
+        );
         assert_ne!(
             one.resources[0].key.source_snapshot, two.resources[0].key.source_snapshot,
             "a different device scale needs a different raster identity"
@@ -1195,7 +1234,7 @@ mod tests {
              <svg id=viewbox-only viewBox='0 0 10 4'></svg>\
              <svg id=percent width='100%' height='50%' viewBox='0 0 30 20'></svg>\
              <svg id=em width='2em' height='16px' viewBox='0 0 30 20'></svg>\
-             <svg id=bare></svg>",
+             <svg id=one width='80' viewBox='0 0 512 128'></svg>             <svg id=zero width='0' viewBox='0 0 512 128'></svg>             <svg id=badview viewBox='0 0 invalid 10'></svg>             <svg id=bare></svg>",
         );
         let geometry = |selector: &str| {
             let node = select_all(
@@ -1223,12 +1262,17 @@ mod tests {
         // A `px` length is a user unit; a font-relative one is not a count of
         // user units and is rejected rather than read as its number.
         assert_eq!(geometry("#em").used_height(), Some(16.0));
-        assert_eq!(geometry("#em").used_width(), Some(30.0));
+        assert_eq!(geometry("#em").used_width(), Some(24.0));
         // With neither, the raster falls back to the SVG default viewport.
         assert_eq!(geometry("#bare").raster_size(), (300, 150));
         // The box and the raster read the same two attributes.
         assert_eq!(geometry("#explicit").raster_size(), (24, 16));
         assert_eq!(geometry("#viewbox-only").raster_size(), (10, 4));
+        assert_eq!(geometry("#one").logical_size(), (80.0, 20.0));
+        assert_eq!(geometry("#one").raster_size(), (80, 20));
+        assert_eq!(geometry("#zero").logical_size(), (0.0, 0.0));
+        assert_eq!(geometry("#zero").raster_size(), (1, 1));
+        assert_eq!(geometry("#badview").logical_size(), (300.0, 150.0));
     }
 
     /// The node budget is reported, so a truncated pass never looks complete.
