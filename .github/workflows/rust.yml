@@ -33,10 +33,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1^{tree})" = "9d60c2d85055c71e5a06778b7581f4197716a7b8"
-          test "$(git rev-parse HEAD^1^1)" = "0892482d92e28517f900326f5df31eb26b1067a2"
-          test "$(git diff --name-only HEAD^1 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
-          test "$(git diff --name-only HEAD^1^1 HEAD^1 | sort)" = "$(printf '%s\n' crates/render-core/src/paint/raster.rs crates/render-core/src/paint/raster/opaque_row_tests.rs tools/gfx/row_alpha_page_probe.py)"
+          test "$(git rev-parse HEAD^1)" = "03ee5df1ec659431bd85023773ad0b492d376d43"
+          test "$(git rev-parse HEAD^2^{tree})" = "07a9ac180d29e5c53869db0d78238e36c83612c7"
+          test "$(git rev-parse HEAD^2^1)" = "0892482d92e28517f900326f5df31eb26b1067a2"
+          test "$(git diff --name-only HEAD^2 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
+          test "$(git diff --name-only HEAD^2^1 HEAD^2 | sort)" = "$(printf '%s\n' crates/render-core/src/paint/raster.rs crates/render-core/src/paint/raster/opaque_row_tests.rs tools/gfx/row_alpha_page_probe.py)"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.101.0
@@ -79,22 +80,73 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/gfx-row-alpha-release-target"
           old="$(mktemp -d "$RUNNER_TEMP/gfx-row-alpha-old.XXXXXXXX")"
+          new="$(mktemp -d "$RUNNER_TEMP/gfx-row-alpha-new.XXXXXXXX")"
+          old_target="$(mktemp -d "$RUNNER_TEMP/gfx-row-alpha-old-target.XXXXXXXX")"
+          new_target="$(mktemp -d "$RUNNER_TEMP/gfx-row-alpha-new-target.XXXXXXXX")"
           bin="$(mktemp -d "$RUNNER_TEMP/gfx-row-alpha-bin.XXXXXXXX")"
+          candidate="$(git rev-parse HEAD^2)"
           git worktree add --detach "$old" 0892482d92e28517f900326f5df31eb26b1067a2
+          git worktree add --detach "$new" "$candidate"
           test "$(git -C "$old" rev-parse HEAD)" = "0892482d92e28517f900326f5df31eb26b1067a2"
           test "$(git -C "$old" rev-parse HEAD^{tree})" = "732081e81480e295c0f3673bd2b737f1fed94a42"
-          cmp "$old/Cargo.lock" "$GITHUB_WORKSPACE/Cargo.lock"
-          (cd "$old" && timeout 840 cargo build --locked --release -p render-browser --bin render-headless --bin render-perf) 2>&1 | tee "$RUNNER_TEMP/gfx-row-alpha-old-build.log"
-          cp "$CARGO_TARGET_DIR/release/render-headless" "$bin/old-headless"
-          cp "$CARGO_TARGET_DIR/release/render-perf" "$bin/old-perf"
-          timeout 840 cargo build --locked --release -p render-browser --bin render-headless --bin render-perf 2>&1 | tee "$RUNNER_TEMP/gfx-row-alpha-new-build.log"
-          cp "$CARGO_TARGET_DIR/release/render-headless" "$bin/new-headless"
-          cp "$CARGO_TARGET_DIR/release/render-perf" "$bin/new-perf"
+          test "$(git -C "$new" rev-parse HEAD)" = "$candidate"
+          test "$(git -C "$new" rev-parse HEAD^{tree})" = "07a9ac180d29e5c53869db0d78238e36c83612c7"
+          cmp "$old/Cargo.lock" "$new/Cargo.lock"
+          cargo --version
+          rustc -vV
+          test -z "$(ls -A "$old_target")"
+          test -z "$(ls -A "$new_target")"
+          test "$old_target" != "$new_target"
+          for backend in old new; do
+            if [[ "$backend" == old ]]; then src="$old"; target="$old_target"; else src="$new"; target="$new_target"; fi
+            out="$RUNNER_TEMP/gfx-row-alpha-$backend-build.jsonl"
+            err="$RUNNER_TEMP/gfx-row-alpha-$backend-build.stderr"
+            if ! (cd "$src" && CARGO_TARGET_DIR="$target" timeout 840 cargo build --locked --release -p render-browser --bin render-headless --bin render-perf --message-format=json-render-diagnostics) > "$out" 2> "$err"; then
+              cat "$err"
+              exit 1
+            fi
+            cat "$err"
+            python3 - "$out" "$src" "$target" "$bin" "$backend" <<'PYTHON'
+          import hashlib, json, shutil, sys
+          from pathlib import Path
+          log, source, target, deliver, backend = sys.argv[1:]
+          source, target, deliver = (Path(path).resolve() for path in (source, target, deliver))
+          browser = source / "crates/render-browser/Cargo.toml"
+          core = source / "crates/render-core/Cargo.toml"
+          binaries = {}
+          core_compiled = False
+          finished = False
+          for line in Path(log).read_text().splitlines():
+              obj = json.loads(line)
+              if obj.get("reason") == "build-finished":
+                  finished = obj["success"] is True
+              if obj.get("reason") != "compiler-artifact":
+                  continue
+              manifest = Path(obj["manifest_path"]).resolve()
+              name = obj["target"]["name"]
+              if manifest == core and "lib" in obj["target"]["kind"]:
+                  assert obj["fresh"] is False and obj["profile"]["opt_level"] == "3", obj
+                  assert all(Path(f).resolve().is_relative_to(target) for f in obj["filenames"]), obj
+                  core_compiled = True
+                  print(f"OPAQUE_ROW_FRESH_CORE backend={backend} manifest={manifest}")
+              if name in {"render-headless", "render-perf"} and "bin" in obj["target"]["kind"] and obj.get("executable"):
+                  assert manifest == browser and obj["fresh"] is False and obj["profile"]["opt_level"] == "3", obj
+                  exe = Path(obj["executable"]).resolve()
+                  assert exe.is_file() and exe.is_relative_to(target) and name not in binaries, obj
+                  binaries[name] = exe
+          assert finished and core_compiled and set(binaries) == {"render-headless", "render-perf"}, binaries
+          for name, exe in sorted(binaries.items()):
+              destination = deliver / f"{backend}-{name.removeprefix('render-')}"
+              shutil.copy2(exe, destination)
+              with destination.open("rb") as file:
+                  digest = hashlib.file_digest(file, "sha256").hexdigest()
+              print(f"OPAQUE_ROW_FRESH_BINARY backend={backend} target={name} manifest={browser} sha256={digest}")
+          PYTHON
+          done
           sha256sum "$bin"/*
-          ! cmp -s "$bin/old-headless" "$bin/new-headless"
-          ! cmp -s "$bin/old-perf" "$bin/new-perf"
+          if cmp -s "$bin/old-headless" "$bin/new-headless"; then echo 'ERROR headless binaries unexpectedly identical'; exit 1; fi
+          if cmp -s "$bin/old-perf" "$bin/new-perf"; then echo 'ERROR perf binaries unexpectedly identical'; exit 1; fi
           printf 'RENDER_ROW_ALPHA_BIN_DIR=%s\n' "$bin" >> "$GITHUB_ENV"
       - name: Paired actual neutral headless and retained scroll page A/B benchmark
         if: always() && steps.binaries.outcome == 'success'

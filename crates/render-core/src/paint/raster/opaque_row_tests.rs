@@ -86,7 +86,6 @@ fn reference_fill_rect(
     true
 }
 
-
 #[test]
 fn full_coverage_opaque_integer_matches_actual_float_blend_exhaustively() {
     let mut count = 0u32;
@@ -116,7 +115,10 @@ fn mixed_alpha_rows_preserve_every_rgba_and_transparent_fallback() {
         let src = Color::rgba(27, 191, 99, alpha);
         let mut row = original.clone();
         FullCoverageAlpha::new(src).paint_row(&mut row);
-        let expected: Vec<_> = original.iter().map(|&pixel| blend(pixel, src, 1.0)).collect();
+        let expected: Vec<_> = original
+            .iter()
+            .map(|&pixel| blend(pixel, src, 1.0))
+            .collect();
         assert_eq!(row, expected);
     }
     eprintln!("OPAQUE_ROW_MIXED_PASS 131072 exact mixed alpha pixels");
@@ -128,7 +130,10 @@ struct CancelAfter {
 }
 impl CancelAfter {
     fn new(limit: usize) -> Self {
-        Self { calls: AtomicUsize::new(0), limit }
+        Self {
+            calls: AtomicUsize::new(0),
+            limit,
+        }
     }
 }
 impl RasterControl for CancelAfter {
@@ -154,10 +159,19 @@ fn full_coverage_rows_clips_and_cancellation_match_legacy_path() {
     let mut rounded_clip = ClipRegion::rect(bounds);
     rounded_clip.shapes[0] = ClipShape::RoundedRect {
         rect: bounds,
-        radii: CornerRadii { top_left: 4.5, top_right: 7.0, bottom_right: 3.0, bottom_left: 5.5 },
+        radii: CornerRadii {
+            top_left: 4.5,
+            top_right: 7.0,
+            bottom_right: 3.0,
+            bottom_left: 5.5,
+        },
     };
     let variants = [None, Some(rect_clip), Some(rounded_clip)];
-    let rects = [PhysicalRect::new(0.0, 0.0, 41.0, 29.0), PhysicalRect::new(3.5, 4.25, 25.75, 15.5), PhysicalRect::new(38.25, 25.0, 7.0, 7.0)];
+    let rects = [
+        PhysicalRect::new(0.0, 0.0, 41.0, 29.0),
+        PhysicalRect::new(3.5, 4.25, 25.75, 15.5),
+        PhysicalRect::new(38.25, 25.0, 7.0, 7.0),
+    ];
     for clip in &variants {
         for rect in rects {
             for alpha in [0, 1, 63, 127, 128, 254, 255] {
@@ -165,7 +179,10 @@ fn full_coverage_rows_clips_and_cancellation_match_legacy_path() {
                 let mut old = patterned_surface();
                 let mut new = old.clone();
                 for _ in 0..3 {
-                    assert_eq!(reference_fill_rect(&mut old, rect, color, clip.as_ref(), None), fill_rect(&mut new, rect, color, clip.as_ref(), None));
+                    assert_eq!(
+                        reference_fill_rect(&mut old, rect, color, clip.as_ref(), None),
+                        fill_rect(&mut new, rect, color, clip.as_ref(), None)
+                    );
                     assert_eq!(old, new);
                 }
                 // Compare the actual partial surface and exact number/order of
@@ -175,12 +192,26 @@ fn full_coverage_rows_clips_and_cancellation_match_legacy_path() {
                     let mut new = old.clone();
                     let old_cancel = CancelAfter::new(limit);
                     let new_cancel = CancelAfter::new(limit);
-                    assert_eq!(reference_fill_rect(&mut old, rect, color, clip.as_ref(), Some(&old_cancel)), fill_rect(&mut new, rect, color, clip.as_ref(), Some(&new_cancel)));
-                    assert_eq!(old_cancel.calls.load(Ordering::Relaxed), new_cancel.calls.load(Ordering::Relaxed));
+                    assert_eq!(
+                        reference_fill_rect(
+                            &mut old,
+                            rect,
+                            color,
+                            clip.as_ref(),
+                            Some(&old_cancel)
+                        ),
+                        fill_rect(&mut new, rect, color, clip.as_ref(), Some(&new_cancel))
+                    );
+                    assert_eq!(
+                        old_cancel.calls.load(Ordering::Relaxed),
+                        new_cancel.calls.load(Ordering::Relaxed)
+                    );
                     assert_eq!(old, new);
                 }
             }
         }
     }
-    eprintln!("OPAQUE_ROW_CLIP_CANCEL_PASS exact legacy pixels and cancellation for mixed destinations, clipped/fractional/rounded geometry and repeated paint");
+    eprintln!(
+        "OPAQUE_ROW_CLIP_CANCEL_PASS exact legacy pixels and cancellation for mixed destinations, clipped/fractional/rounded geometry and repeated paint"
+    );
 }
