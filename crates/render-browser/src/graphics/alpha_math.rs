@@ -61,8 +61,7 @@ mod tests {
     use crate::graphics::tests::{item, list};
     use render_core::layout::PhysicalRect;
     use render_core::paint::{
-        ClipShape, CornerRadii, CpuRasterizer, ImagePaint, ImageResourceId, NoGlyphMasks,
-        PaintCoordinateSpace,
+        ClipShape, CpuRasterizer, ImagePaint, ImageResourceId, NoGlyphMasks, PaintCoordinateSpace,
     };
 
     /// Copy the existing render-core blend formula for one channel exactly
@@ -191,12 +190,17 @@ mod tests {
             &list(4.0, 4.0, vec![solid.clone(), viewport]),
             Color::WHITE
         ));
+        #[allow(
+            clippy::default_trait_access,
+            reason = "the CornerRadii type is not re-exported by render-core"
+        )]
+        let rounded_clip = DisplayCommand::PushClip(ClipShape::RoundedRect {
+            rect,
+            radii: Default::default(),
+        });
         for command in [
             DisplayCommand::PushClip(ClipShape::Rect(rect)),
-            DisplayCommand::PushClip(ClipShape::RoundedRect {
-                rect,
-                radii: CornerRadii::default(),
-            }),
+            rounded_clip,
             DisplayCommand::PopClip,
             DisplayCommand::Image(ImagePaint {
                 resource: ImageResourceId(1),
