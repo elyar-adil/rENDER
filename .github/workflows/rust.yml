@@ -506,10 +506,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^^)" = 4070ef407d8c610e7fca3233e374a803c951284f
-          test "$(git rev-parse "$(git rev-parse HEAD^)^{tree}")" = db4ddeb878908874906196568923b61f4c44b474
-          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/rust.yml' ':!.github/workflows/perf.yml'
-          test "$(git diff --name-only HEAD^ HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
+          test "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 3
+          test "$(git rev-parse HEAD^1)" = b6b6211a33bb9a31ae8f7673dc26bb74a158a51c
+          test "$(git rev-parse HEAD^2^)" = 4070ef407d8c610e7fca3233e374a803c951284f
+          test "$(git rev-parse "$(git rev-parse HEAD^2)^{tree}")" = 9b2cd25a81cc949ac2413972b90d2d71b835f903
+          git diff --exit-code HEAD^2 HEAD -- . ':!.github/workflows/rust.yml' ':!.github/workflows/perf.yml'
+          test "$(git diff --name-only HEAD^2 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
           rustc --version --verbose
           rustc --version | grep -F 'rustc 1.101.0 (4fe83d837'
           cargo --version | grep -F 'cargo 1.101.0 (6b5fa4792'
@@ -535,7 +537,7 @@ jobs:
               ("standalone", "tests/real_site_tasks/Cargo.lock", "0.6.4", 177),
           ]:
               previous = tomllib.loads(subprocess.check_output(
-                  ["git", "show", f"HEAD^^:{lock}"], text=True
+                  ["git", "show", f"HEAD^2^:{lock}"], text=True
               ))
               current = tomllib.loads(pathlib.Path(lock).read_text())
               def index(doc):

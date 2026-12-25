@@ -199,12 +199,27 @@ fn http10_response_without_body_must_close() {
             StatusCode::NO_CONTENT
         };
         let scenario = Scenario::builder()
-            .request(Request::builder().method(method).uri("https://a.test").body(()).unwrap())
-            .response(Response::builder().version(Version::HTTP_10).status(status).body(()).unwrap())
+            .request(
+                Request::builder()
+                    .method(method)
+                    .uri("https://a.test")
+                    .body(())
+                    .unwrap(),
+            )
+            .response(
+                Response::builder()
+                    .version(Version::HTTP_10)
+                    .status(status)
+                    .body(())
+                    .unwrap(),
+            )
             .build();
         let call = scenario.to_cleanup();
         assert!(call.must_close_connection());
-        assert_eq!(call.close_reason(), Some("server sent HTTP/1.0 without keep-alive"));
+        assert_eq!(
+            call.close_reason(),
+            Some("server sent HTTP/1.0 without keep-alive")
+        );
     }
 }
 
@@ -229,7 +244,13 @@ fn http10_zero_length_redirect_must_not_reuse_connection() {
 fn http10_keepalive_does_not_override_close_delimited_body() {
     let scenario = Scenario::builder()
         .get("https://a.test")
-        .response(Response::builder().version(Version::HTTP_10).header("connection", "keep-alive").body(()).unwrap())
+        .response(
+            Response::builder()
+                .version(Version::HTTP_10)
+                .header("connection", "keep-alive")
+                .body(())
+                .unwrap(),
+        )
         .build();
     assert!(scenario.to_cleanup().must_close_connection());
 }
@@ -257,5 +278,9 @@ fn informational_response_does_not_set_the_final_persistence_disposition() {
     );
     let (_, response) = call.try_response(&final_response, false).unwrap();
     assert!(response.is_some());
-    assert!(call.inner().close_reason.contains(&CloseReason::Http10DefaultClose));
+    assert!(
+        call.inner()
+            .close_reason
+            .contains(&CloseReason::Http10DefaultClose)
+    );
 }
