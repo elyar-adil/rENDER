@@ -5974,19 +5974,60 @@ mod tests {
     };
 
     fn assert_surface_bytes_eq(actual: &Surface, expected: &Surface, context: &str) {
-        assert_eq!((actual.width(), actual.height()), (expected.width(), expected.height()), "{context}");
-        let mismatch = actual.pixels().iter().zip(expected.pixels()).position(|(left, right)| left != right);
-        assert!(mismatch.is_none(), "{context}: first raw RGBA pixel difference at {mismatch:?}");
+        assert_eq!(
+            (actual.width(), actual.height()),
+            (expected.width(), expected.height()),
+            "{context}"
+        );
+        let mismatch = actual
+            .pixels()
+            .iter()
+            .zip(expected.pixels())
+            .position(|(left, right)| left != right);
+        assert!(
+            mismatch.is_none(),
+            "{context}: first raw RGBA pixel difference at {mismatch:?}"
+        );
     }
 
     #[test]
     fn sparse_filter_work_preserves_transparent_rgb_and_every_pixel() {
-        use super::{FilterWorkRegion, apply_filter_effect, apply_filter_effect_full, filter_work_region};
+        use super::{
+            FilterWorkRegion, apply_filter_effect, apply_filter_effect_full, filter_work_region,
+        };
         use crate::paint::display_list::{FilterEffect, FilterOperation};
         let effects = [
-            FilterEffect { operations: vec![FilterOperation::Blur(1.75)] },
-            FilterEffect { operations: vec![FilterOperation::DropShadow { offset_x: -7.4, offset_y: 4.6, blur: 2.2, color: Color::rgba(24, 66, 180, 137) }] },
-            FilterEffect { operations: vec![FilterOperation::Brightness(1.15), FilterOperation::DropShadow { offset_x: 8.5, offset_y: -6.5, blur: 1.3, color: Color::rgba(32, 120, 60, 211) }, FilterOperation::Grayscale(0.45), FilterOperation::Blur(2.3), FilterOperation::DropShadow { offset_x: -5.0, offset_y: 7.0, blur: 0.0, color: Color::rgba(160, 0, 90, 99) }, FilterOperation::Saturate(1.4)] },
+            FilterEffect {
+                operations: vec![FilterOperation::Blur(1.75)],
+            },
+            FilterEffect {
+                operations: vec![FilterOperation::DropShadow {
+                    offset_x: -7.4,
+                    offset_y: 4.6,
+                    blur: 2.2,
+                    color: Color::rgba(24, 66, 180, 137),
+                }],
+            },
+            FilterEffect {
+                operations: vec![
+                    FilterOperation::Brightness(1.15),
+                    FilterOperation::DropShadow {
+                        offset_x: 8.5,
+                        offset_y: -6.5,
+                        blur: 1.3,
+                        color: Color::rgba(32, 120, 60, 211),
+                    },
+                    FilterOperation::Grayscale(0.45),
+                    FilterOperation::Blur(2.3),
+                    FilterOperation::DropShadow {
+                        offset_x: -5.0,
+                        offset_y: 7.0,
+                        blur: 0.0,
+                        color: Color::rgba(160, 0, 90, 99),
+                    },
+                    FilterOperation::Saturate(1.4),
+                ],
+            },
         ];
         // Center, both clipped edges and a corner. The hidden RGB pixel is
         // part of the exact input, even though it contributes no visible alpha.
@@ -5995,7 +6036,11 @@ mod tests {
             for row in y..y + 9 {
                 for col in x..x + 9 {
                     let index = original.index(col, row).unwrap();
-                    original.pixels[index] = if (col + row) % 3 == 0 { Color::rgba(215, 38, 76, 77) } else { Color::rgba(43, 158, 221, 255) };
+                    original.pixels[index] = if (col + row) % 3 == 0 {
+                        Color::rgba(215, 38, 76, 77)
+                    } else {
+                        Color::rgba(43, 158, 221, 255)
+                    };
                 }
             }
             let hidden = original.index(x + 2, y + 2).unwrap();
@@ -6006,28 +6051,54 @@ mod tests {
                 original.pixels[isolated] = Color::rgba(222, 51, 77, 0);
             }
             for effect in &effects {
-                assert!(matches!(filter_work_region(&original, effect), FilterWorkRegion::Crop { .. }));
+                assert!(matches!(
+                    filter_work_region(&original, effect),
+                    FilterWorkRegion::Crop { .. }
+                ));
                 let mut expected = original.clone();
                 apply_filter_effect_full(&mut expected, effect);
                 let mut actual = original.clone();
                 apply_filter_effect(&mut actual, effect);
-                assert_surface_bytes_eq(&actual, &expected, &format!("effect={effect:?}, origin=({x},{y})"));
+                assert_surface_bytes_eq(
+                    &actual,
+                    &expected,
+                    &format!("effect={effect:?}, origin=({x},{y})"),
+                );
             }
         }
     }
 
     #[test]
     fn filter_work_handles_empty_and_full_fallback_without_approximating() {
-        use super::{FilterWorkRegion, apply_filter_effect, apply_filter_effect_full, filter_work_region};
+        use super::{
+            FilterWorkRegion, apply_filter_effect, apply_filter_effect_full, filter_work_region,
+        };
         use crate::paint::display_list::{FilterEffect, FilterOperation};
-        let effect = FilterEffect { operations: vec![FilterOperation::Blur(3.3), FilterOperation::DropShadow { offset_x: 0.0, offset_y: -2.0, blur: 1.0, color: Color::rgba(20, 80, 140, 180) }] };
+        let effect = FilterEffect {
+            operations: vec![
+                FilterOperation::Blur(3.3),
+                FilterOperation::DropShadow {
+                    offset_x: 0.0,
+                    offset_y: -2.0,
+                    blur: 1.0,
+                    color: Color::rgba(20, 80, 140, 180),
+                },
+            ],
+        };
         let empty = Surface::new(128, 96, Color::TRANSPARENT);
         assert_eq!(filter_work_region(&empty, &effect), FilterWorkRegion::Empty);
         let mut hidden_only = empty.clone();
         let index = hidden_only.index(10, 20).unwrap();
         hidden_only.pixels[index] = Color::rgba(204, 9, 75, 0);
-        assert!(matches!(filter_work_region(&hidden_only, &effect), FilterWorkRegion::Crop { .. }));
-        for original in [empty, hidden_only, Surface::new(128, 96, Color::rgba(45, 65, 190, 140))] {
+        assert!(matches!(
+            filter_work_region(&hidden_only, &effect),
+            FilterWorkRegion::Crop { .. }
+        ));
+        for original in [
+            empty,
+            hidden_only,
+            Surface::new(128, 96, Color::rgba(45, 65, 190, 140)),
+        ] {
             let mut expected = original.clone();
             apply_filter_effect_full(&mut expected, &effect);
             let mut actual = original;
@@ -6036,7 +6107,9 @@ mod tests {
         }
         let full = Surface::new(128, 96, Color::WHITE);
         assert_eq!(filter_work_region(&full, &effect), FilterWorkRegion::Full);
-        let invalid = FilterEffect { operations: vec![FilterOperation::Blur(f32::NAN)] };
+        let invalid = FilterEffect {
+            operations: vec![FilterOperation::Blur(f32::NAN)],
+        };
         assert_eq!(filter_work_region(&full, &invalid), FilterWorkRegion::Full);
     }
 
@@ -6051,16 +6124,42 @@ mod tests {
                 original.pixels[index] = Color::rgba(160, 30, 200, 140);
             }
         }
-        let filter = FilterEffect { operations: vec![FilterOperation::Blur(2.5), FilterOperation::DropShadow { offset_x: 3.75, offset_y: -2.25, blur: 0.7, color: Color::rgba(0, 100, 190, 210) }] };
+        let filter = FilterEffect {
+            operations: vec![
+                FilterOperation::Blur(2.5),
+                FilterOperation::DropShadow {
+                    offset_x: 3.75,
+                    offset_y: -2.25,
+                    blur: 0.7,
+                    color: Color::rgba(0, 100, 190, 210),
+                },
+            ],
+        };
         let tile = PhysicalRect::new(42.25, 30.5, 19.75, 13.5);
         let mask = MaskLayer {
             image: MaskImage::Linear(LinearGradient {
-                rect: tile, start: tile.origin,
-                end: PhysicalPoint { x: tile.right(), y: tile.bottom() },
-                stops: vec![GradientStop { offset: 0.0, color: Color::TRANSPARENT }, GradientStop { offset: 1.0, color: Color::WHITE }],
+                rect: tile,
+                start: tile.origin,
+                end: PhysicalPoint {
+                    x: tile.right(),
+                    y: tile.bottom(),
+                },
+                stops: vec![
+                    GradientStop {
+                        offset: 0.0,
+                        color: Color::TRANSPARENT,
+                    },
+                    GradientStop {
+                        offset: 1.0,
+                        color: Color::WHITE,
+                    },
+                ],
                 repeating: false,
             }),
-            tile, clip: PhysicalRect::new(30.5, 24.25, 85.5, 60.25), repeat_x: true, repeat_y: true,
+            tile,
+            clip: PhysicalRect::new(30.5, 24.25, 85.5, 60.25),
+            repeat_x: true,
+            repeat_y: true,
         };
         let offset = PhysicalPoint { x: -0.75, y: 1.25 };
         let mut expected = original.clone();
@@ -6075,7 +6174,7 @@ mod tests {
     fn filter_fixture(name: &str) -> String {
         use std::fmt::Write;
 
-        let style = r#"<!doctype html><style>
+        let style = r"<!doctype html><style>
             *{box-sizing:border-box} html,body{margin:0}
             body{background:#f5f6fa}
             .stage{position:relative;width:100%;height:600px;overflow:hidden}
@@ -6098,7 +6197,7 @@ mod tests {
                 #c5d1e4,#f8eee7);filter:blur(6px)}
             .back{backdrop-filter:blur(8px);position:absolute;left:20px;top:20px;
                 width:190px;height:80px;background:#fff7}
-            </style><div class=stage>"#;
+            </style><div class=stage>";
         let mut html = String::from(style);
         match name {
             "sparse" | "ordinary" => {
@@ -6178,7 +6277,10 @@ mod tests {
         let (expected, _, reference_count) = render_filter_fixture("sparse", viewport, dpr, true);
         let (actual, _, crop_count) = render_filter_fixture("sparse", viewport, dpr, false);
         assert_eq!(reference_count, 0);
-        assert!(crop_count > 0, "fixture did not exercise the cropped effect path");
+        assert!(
+            crop_count > 0,
+            "fixture did not exercise the cropped effect path"
+        );
         assert_surface_bytes_eq(&actual, &expected, "fractional DPR document");
         // Backdrop-filter parsing/painting is not a capability claim; this
         // control only ensures that the optimization does not change pixels.
@@ -6192,10 +6294,16 @@ mod tests {
     /// after timing. The paired driver hashes the full bytes independently.
     #[test]
     #[ignore = "explicit paired release filter profile; ordinary correctness tests run above"]
-    #[allow(clippy::assertions_on_constants, reason = "only a release binary may profile")]
+    #[allow(
+        clippy::assertions_on_constants,
+        reason = "only a release binary may profile"
+    )]
     fn filter_work_release_benchmark_arm() {
         use std::io::Write;
-        assert!(!cfg!(debug_assertions), "benchmark must use the optimized release profile");
+        assert!(
+            !cfg!(debug_assertions),
+            "benchmark must use the optimized release profile"
+        );
         let fixture = std::env::var("RENDER_FILTER_BENCH_FIXTURE").expect("fixture");
         let dpr = match std::env::var("RENDER_FILTER_BENCH_DPR").as_deref() {
             Ok("1") => 1.0,
@@ -6224,10 +6332,16 @@ mod tests {
         let file = std::fs::File::create(output_path).expect("create raw RGBA");
         let mut writer = std::io::BufWriter::new(file);
         for pixel in surface.pixels() {
-            writer.write_all(&[pixel.red, pixel.green, pixel.blue, pixel.alpha]).expect("write raw RGBA");
+            writer
+                .write_all(&[pixel.red, pixel.green, pixel.blue, pixel.alpha])
+                .expect("write raw RGBA");
         }
         writer.flush().expect("flush raw RGBA");
-        println!("filter-bench raster_us={raster_us} total_us={elapsed} crop_count={crop_count} width={} height={}", surface.width(), surface.height());
+        println!(
+            "filter-bench raster_us={raster_us} total_us={elapsed} crop_count={crop_count} width={} height={}",
+            surface.width(),
+            surface.height()
+        );
     }
 
     #[derive(Clone, Copy, Debug)]

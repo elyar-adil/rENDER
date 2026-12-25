@@ -499,10 +499,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p validation-evidence
-          git rev-parse HEAD HEAD^{tree} HEAD^ HEAD^^{tree} | tee validation-evidence/source.txt
-          test "$(git rev-parse HEAD^^{tree})" = 820278373d1b8bff8976ba1720e9a5f2703a60d6
-          test "$(git diff --name-only HEAD^ HEAD)" = $'.github/workflows/perf.yml\n.github/workflows/rust.yml'
-          git diff HEAD^ HEAD --check
+          git rev-parse HEAD HEAD^{tree} HEAD^1 HEAD^2 HEAD^2^{tree} | tee validation-evidence/source.txt
+          test "$(git rev-parse HEAD^1)" = 3e306dcc08de50c8ccd8975ff26a2bc8f991e8e7
+          test "$(git rev-parse HEAD^2^{tree})" = ac074d1e87289b4e672d986bc36ee376eb161876
+          test "$(git diff --name-only HEAD^2 HEAD)" = $'.github/workflows/perf.yml\n.github/workflows/rust.yml'
+          git diff HEAD^2 HEAD --check
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.101.0'
