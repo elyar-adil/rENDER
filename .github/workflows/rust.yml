@@ -10,7 +10,85 @@ env:
   CARGO_TARGET_DIR: target
 
 jobs:
+  gfx-row-uniform-threshold-validation:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/gfx-row-uniform-threshold'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "3"
+      CARGO_PROFILE_DEV_OPT_LEVEL: "3"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact reviewed test-only source and validation-only child
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1^{tree})" = "db1aa27a5965cc741676e6d297fb447ca2dc2129"
+          test "$(git rev-parse HEAD^1^1)" = "8f05822b0967bd98b088cd6db7a61c2df4c01775"
+          test "$(git diff --name-only HEAD^1 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          components: clippy, rustfmt
+      - name: Install existing render-core test build inputs
+        id: inputs
+        run: |
+          set -euo pipefail
+          rustc --version | grep -E '^rustc 1\.101\.0 '
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+          lscpu
+      - name: Existing production alpha-row exact oracle plus uniform proof controls
+        id: pure
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p render-core --lib opaque_row_tests:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/row-alpha-oracle.log"
+          grep -F 'OPAQUE_ROW_EXHAUSTIVE_PASS 16777216 actual legacy floating blend combinations' "$RUNNER_TEMP/row-alpha-oracle.log"
+          grep -F 'OPAQUE_ROW_MIXED_PASS 131072 exact mixed alpha pixels' "$RUNNER_TEMP/row-alpha-oracle.log"
+          grep -F 'OPAQUE_ROW_CLIP_CANCEL_PASS exact legacy pixels and cancellation' "$RUNNER_TEMP/row-alpha-oracle.log"
+          grep -F 'test result: ok. 3 passed; 0 failed;' "$RUNNER_TEMP/row-alpha-oracle.log"
+          cargo test --locked -p render-core --lib row_uniform_threshold_tests:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/row-uniform-oracle.log"
+          grep -F 'ROW_UNIFORM_PROOF_PASS 1016400 exact actual float pixels, hidden mismatch/alpha fallback, 5 thresholds' "$RUNNER_TEMP/row-uniform-oracle.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 1 ignored;' "$RUNNER_TEMP/row-uniform-oracle.log"
+      - name: Actual optimized representative same-host threshold comparison
+        if: always() && steps.pure.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p render-core --lib paint::raster::row_uniform_threshold_tests::bounded_uniform_threshold_comparison -- --ignored --exact --nocapture 2>&1 | tee "$RUNNER_TEMP/row-uniform-threshold-bench.log"
+          grep -E 'Finished.*test.*\[optimized\]' "$RUNNER_TEMP/row-uniform-threshold-bench.log"
+          grep -F 'ROW_UNIFORM_THRESHOLD_PASS eight widths, six patterns, baseline and five thresholds, 6048 exact timed row-set samples; no live dispatch' "$RUNNER_TEMP/row-uniform-threshold-bench.log"
+          test "$(grep -c '^ROW_UNIFORM_THRESHOLD width=' "$RUNNER_TEMP/row-uniform-threshold-bench.log")" = 288
+          test "$(grep -c '^ROW_UNIFORM_THRESHOLD_SAMPLE ' "$RUNNER_TEMP/row-uniform-threshold-bench.log")" = 6048
+          grep -F 'test result: ok. 1 passed; 0 failed;' "$RUNNER_TEMP/row-uniform-threshold-bench.log"
+      - name: Full render-core regression and site neutrality
+        if: always() && steps.pure.outcome == 'success'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p render-core --lib
+          python tools/check_site_neutrality_test.py
+          python tools/check_site_neutrality.py
+      - name: Formatting
+        if: always() && steps.inputs.outcome == 'success'
+        run: cargo fmt --all --check
+      - name: Strict render-core lint
+        if: always() && steps.inputs.outcome == 'success'
+        run: cargo clippy --locked -p render-core --lib --tests -- -D warnings
+
   rust-core:
+    if: github.ref != 'refs/heads/validation/gfx-row-uniform-threshold'
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +169,7 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
+    if: github.ref != 'refs/heads/validation/gfx-row-uniform-threshold'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -158,6 +237,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
+    if: github.ref != 'refs/heads/validation/gfx-row-uniform-threshold'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -233,7 +313,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always()
+    if: always() && github.ref != 'refs/heads/validation/gfx-row-uniform-threshold'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -288,6 +368,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
+    if: github.ref != 'refs/heads/validation/gfx-row-uniform-threshold'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
