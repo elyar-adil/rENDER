@@ -651,7 +651,7 @@ fn decode_viewport(
         &mut raster,
         &mut diagnostics,
     );
-    let image = DecodedImage::from_pixels(width, height, raster.pixels)?;
+    let image = DecodedImage::from_svg_pixels(width, height, raster.pixels)?;
     Ok((image, diagnostics))
 }
 
