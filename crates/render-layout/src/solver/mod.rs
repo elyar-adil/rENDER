@@ -237,6 +237,14 @@ pub trait ImageResourceProvider: Sync {
     /// Intrinsic pixel size of the decoded image currently loaded for `node`.
     #[must_use]
     fn intrinsic_size_for_node(&self, node: NodeId) -> Option<(u32, u32)>;
+
+    /// Natural aspect ratio (width / height) for a ratio-only outer SVG
+    /// whose normal-flow block layout is supported by the embedder. This is
+    /// CSS geometry metadata, not the pixel size of the decoded raster.
+    #[must_use]
+    fn natural_svg_block_ratios(&self) -> Option<&BTreeMap<NodeId, f32>> {
+        None
+    }
 }
 
 /// The deterministic, font-free measurer the reference path measures with.
@@ -445,6 +453,7 @@ fn run_reference_layout(
         options,
         text_measurer,
         images,
+        svg_block_ratios: images.and_then(ImageResourceProvider::natural_svg_block_ratios),
         containers,
         fragments: Vec::new(),
         inline_bidi: BTreeMap::new(),
@@ -549,6 +558,9 @@ struct Solver<'a> {
     options: LayoutOptions,
     text_measurer: &'a dyn TextMeasurer,
     images: Option<&'a dyn ImageResourceProvider>,
+    // Read once per layout: pages without scoped SVG metadata do not perform
+    // an extra virtual call or map lookup for every ordinary block.
+    svg_block_ratios: Option<&'a BTreeMap<NodeId, f32>>,
     /// Query containers measured by a previous style/layout pass. Container
     /// units resolve against these; `None` is the first pass, where §5.1's
     /// small-viewport fallback applies.
