@@ -91,7 +91,7 @@ fn plane(r: &mut impl Read, n: usize) -> R<Vec<u8>> {
     Ok(data)
 }
 fn pixels(w: u32, h: u32) -> R<usize> {
-    if w == 0 || h == 0 || w > 4096 || h > 4096 || w % 2 != 0 || h % 2 != 0 {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
         return Err(error("invalid AV1 picture dimensions"));
     }
     let count = w

@@ -3885,6 +3885,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::float_cmp,
+        reason = "CSSOM must exactly preserve integral layout metrics and the stored scroll extents"
+    )]
     fn layout_only_cssom_snapshot_matches_the_full_document_layout() {
         let document = Document::parse(
             r#"<!doctype html>

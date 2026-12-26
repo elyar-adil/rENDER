@@ -97,8 +97,8 @@ fn av1_result_bytes(track: &WebmTrack) -> Result<usize, VideoError> {
         || track.height == 0
         || track.width > 4096
         || track.height > 4096
-        || track.width % 2 != 0
-        || track.height % 2 != 0
+        || !track.width.is_multiple_of(2)
+        || !track.height.is_multiple_of(2)
     {
         return Err(VideoError::Decode("AV1 invalid frame shape".into()));
     }
