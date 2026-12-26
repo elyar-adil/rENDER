@@ -2018,8 +2018,8 @@ fn second_document_source() -> PageSource {
     }
 }
 
-/// A platform sink used by the app tests to prove the compositor worker calls
-/// presentation directly while the render worker is blocked.
+/// A platform sink used to prove the app accepts and presents scroll frames
+/// while the independent full render worker is blocked.
 struct RecordingPresenter {
     base: Vec<u32>,
     width: u32,
@@ -2101,7 +2101,7 @@ fn a_scroll_frame_composites_while_the_render_worker_is_blocked() {
     install_recording_presenter(&presenter, Arc::clone(&presents), 800, 600);
     app.presenter = Arc::clone(&presenter);
     app.compositor_worker = Some(
-        render_browser::compositor::start_compositor_worker(Arc::clone(&fonts), presenter, || {})
+        render_browser::compositor::start_compositor_worker(Arc::clone(&fonts), || {})
             .expect("compositor worker starts"),
     );
     {
@@ -2110,6 +2110,12 @@ fn a_scroll_frame_composites_while_the_render_worker_is_blocked() {
         page.compositor = Some(simple_compositor());
         page.scroll.update_metrics(2_000.0, 600.0);
     }
+
+    let chrome_height = app.layout.as_ref().expect("layout").chrome_height;
+    app.frame_size = WindowSize::new(
+        RENDER_TEST_VIEWPORT.width,
+        RENDER_TEST_VIEWPORT.height + chrome_height,
+    );
 
     // Hold the render worker inside a full frame.
     app.schedule_page_render(tab, RENDER_TEST_VIEWPORT, false);
@@ -2146,7 +2152,7 @@ fn a_scroll_frame_composites_while_the_render_worker_is_blocked() {
         "the committed compositor frame clears its expected identity"
     );
     let presents = presents.lock().expect("present log");
-    assert_eq!(presents.len(), 1, "the worker presented exactly one page");
+    assert_eq!(presents.len(), 1, "the app presented exactly one accepted page");
     assert_eq!(
         presents[0],
         (0, app.layout.as_ref().expect("layout").chrome_height),
@@ -2172,14 +2178,12 @@ fn newer_compositor_offset_does_not_lose_an_inflight_style_frame() {
         Arc::clone(&fonts),
     );
     app.compositor_worker = Some(
-        render_browser::compositor::start_compositor_worker(
-            fonts,
-            render_browser::compositor::shared_presenter(),
-            || {},
-        )
+        render_browser::compositor::start_compositor_worker(fonts, || {})
         .unwrap(),
     );
     let viewport = RENDER_TEST_VIEWPORT;
+    let chrome_height = app.layout.as_ref().expect("layout").chrome_height;
+    app.frame_size = WindowSize::new(viewport.width, viewport.height + chrome_height);
     {
         let page = app.pages.get_mut(&tab).unwrap();
         page.viewport = viewport;
@@ -5624,11 +5628,7 @@ fn a_hover_change_during_scroll_keeps_the_composited_frame() {
     let (mut app, tab) =
         headless_app_with_render_worker("<main>scroll</main>", worker, Arc::clone(&fonts));
     app.compositor_worker = Some(
-        render_browser::compositor::start_compositor_worker(
-            fonts,
-            render_browser::compositor::shared_presenter(),
-            || {},
-        )
+        render_browser::compositor::start_compositor_worker(fonts, || {})
         .expect("compositor worker starts"),
     );
     let chrome_height = app.layout.as_ref().expect("chrome layout").chrome_height;
@@ -5707,3 +5707,6 @@ fn switching_appearance_invalidates_the_retained_page_raster() {
         "the old raster was painted with the previous palette"
     );
 }
+
+#[path = "scroll_accepted_app_tests.rs"]
+mod scroll_accepted_app_tests;

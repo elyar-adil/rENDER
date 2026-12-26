@@ -8,9 +8,9 @@
 //! full render, which is exactly the coupling this module removes.
 //!
 //! The worker deliberately knows nothing about winit or a native surface. It
-//! returns a CPU [`Surface`] and hands it to an installed [`PlatformPresenter`],
-//! which may copy it to softbuffer or upload it to a wgpu swapchain. Layout is
-//! never re-entered from this path.
+//! returns a CPU [`Surface`]; only the browser shell may present a frame after
+//! accepting its current active-page identity. Layout is never re-entered from
+//! this path.
 //!
 //! One worker is created per browser process. Root segments, affine layers and
 //! the band cache are shared through `Arc<CompositorCache>`; the cache's own
@@ -28,7 +28,7 @@ use crate::worker::{
     RenderCancellation, RenderJob, RenderWorker, RenderWorkerOptions, RenderWorkerStartError,
 };
 
-/// A platform surface the compositor can write into directly.
+/// A platform surface the shell can present an accepted page frame into.
 ///
 /// The browser shell implements this over its native window buffer. The trait
 /// deliberately uses only CPU frame data and a [`Surface`], so the compositor
@@ -87,11 +87,10 @@ pub trait PlatformPresenter: Send {
     ) -> Result<Duration, String>;
 }
 
-/// A handle shared by the browser shell and the compositor worker.
+/// The platform presenter slot owned by the browser shell.
 ///
-/// The slot is installed after the window exists and emptied when the window is
-/// destroyed. The compositor worker can therefore start before the window and
-/// still present scroll frames directly once the platform surface is ready.
+/// Installed after the window exists and emptied when it is destroyed. The
+/// compositor worker never holds a presenter handle.
 pub type SharedPresenter = Arc<Mutex<Option<Box<dyn PlatformPresenter>>>>;
 
 #[must_use]
@@ -111,9 +110,6 @@ pub struct CompositorScroll {
     pub images: ImageResources,
     pub content_height: f32,
     pub viewport_height: f32,
-    /// Top-left corner of the page region in the window buffer. The browser
-    /// chrome occupies the rows above it.
-    pub page_origin: (u32, u32),
 }
 
 /// One completed scroll frame.
@@ -122,9 +118,6 @@ pub struct CompositorFrame {
     pub surface: Surface,
     /// Time spent inside the compositor worker for this frame.
     pub render_time: Duration,
-    /// Time spent in the platform present call, when the worker presented
-    /// directly. `None` means the shell still has to present the surface.
-    pub present_time: Option<Duration>,
     /// Thread that executed the frame. Used by the independent-thread test and
     /// useful in frame logs.
     pub worker_thread: std::thread::ThreadId,
@@ -145,7 +138,6 @@ pub type CompositorWorker = RenderWorker<CompositorScroll, CompositorFrame>;
 /// Returns the render worker's configuration or spawn error.
 pub fn start_compositor_worker<W>(
     fonts: Arc<SystemFontBackend>,
-    presenter: SharedPresenter,
     wake: W,
 ) -> Result<CompositorWorker, RenderWorkerStartError>
 where
@@ -167,7 +159,6 @@ where
                 images,
                 content_height,
                 viewport_height,
-                page_origin,
             } = job.payload;
             // The retained cache is a physical-pixel scene; the identity's
             // scroll offset stays in CSS pixels like every other page metric.
@@ -187,12 +178,12 @@ where
                 Some(&control),
             );
             cancellation.check()?;
+            #[cfg(test)]
+            tests::scroll_accepted_after_check(job.identity.tab_id);
             let render_time = started.elapsed();
-            let present_time = present_page(&presenter, &output.surface, page_origin);
             Ok(CompositorFrame {
                 surface: output.surface,
                 render_time,
-                present_time,
                 worker_thread: std::thread::current().id(),
                 content_height,
                 viewport_height,
@@ -204,10 +195,11 @@ where
 
 /// Presents a page surface through the installed platform sink.
 ///
-/// A missing sink, or a platform error, is not a frame failure: the surface is
-/// still returned to the shell, which can use its ordinary redraw path. That
-/// keeps a headless test and a temporary surface loss from breaking scrolling.
-fn present_page(
+/// Call only after the shell accepts a current active-page frame. A missing
+/// sink, a platform error or an unavailable drawable returns `None`, so the
+/// shell can use its ordinary redraw path.
+#[must_use]
+pub fn present_page(
     presenter: &SharedPresenter,
     page: &Surface,
     origin: (u32, u32),
@@ -410,7 +402,7 @@ mod tests {
             .expect("the base window frame is presentable");
         let (sender, receiver) = mpsc::channel();
         let worker =
-            start_compositor_worker(Arc::clone(&fonts), Arc::clone(&presenter), move || {
+            start_compositor_worker(Arc::clone(&fonts), move || {
                 let _ = sender.send(());
             })
             .expect("the compositor worker starts");
@@ -428,7 +420,6 @@ mod tests {
                         images: ImageResources::default(),
                         content_height: 160.0,
                         viewport_height: 60.0,
-                        page_origin: (0, 10),
                     },
                 })
                 .expect("the worker accepts a scroll job");
@@ -450,10 +441,12 @@ mod tests {
                 frame.worker_thread, caller,
                 "the frame must not be composed on the caller's thread"
             );
-            assert!(
-                frame.present_time.is_some(),
-                "the worker must present through the platform sink"
+            assert_eq!(
+                presents.lock().expect("present log").len(),
+                usize::try_from(generation - 1).expect("small fixture"),
+                "the worker must never present before the caller accepts the frame"
             );
+            assert!(super::present_page(&presenter, &frame.surface, (0, 10)).is_some());
             assert_eq!(frame.surface.width(), 80);
             assert_eq!(frame.surface.height(), 60);
             assert_eq!(frame.surface.pixel(5, 5), Some(Color::WHITE));
@@ -472,6 +465,78 @@ mod tests {
         assert!(
             worst < Duration::from_secs(2),
             "a 80x60 scroll frame took {worst:?}"
+        );
+        worker.shutdown();
+    }
+
+    const SCROLL_ACCEPTED_TAB: u64 = 0x5c00_011;
+    type CancellationProbe = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    static SCROLL_ACCEPTED_GATE: Mutex<Option<CancellationProbe>> = Mutex::new(None);
+
+    // Test-only deterministic rendezvous after the actual cancellation check.
+    pub(super) fn scroll_accepted_after_check(tab_id: u64) {
+        if tab_id != SCROLL_ACCEPTED_TAB {
+            return;
+        }
+        let gate = SCROLL_ACCEPTED_GATE.lock().expect("probe gate").take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).expect("probe waiter");
+            release
+                .recv_timeout(Duration::from_secs(10))
+                .expect("probe released");
+        }
+    }
+
+    #[test]
+    fn cancel_after_check_never_presents_or_publishes() {
+        let fonts = Arc::new(SystemFontBackend::load().expect("system fonts"));
+        let presenter = shared_presenter();
+        let presents = Arc::new(Mutex::new(Vec::new()));
+        install_presenter(&presenter, Arc::clone(&presents));
+        presenter
+            .lock()
+            .expect("presenter slot")
+            .as_mut()
+            .unwrap()
+            .present_full(&vec![0x00ff_ffff; 80 * 70], 80, 70)
+            .unwrap();
+        let (entered_sender, entered_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+        *SCROLL_ACCEPTED_GATE.lock().expect("probe gate") =
+            Some((entered_sender, release_receiver));
+        let worker = start_compositor_worker(fonts, || {}).expect("worker starts");
+        let mut job_identity = identity(1, 40.0);
+        job_identity.tab_id = SCROLL_ACCEPTED_TAB;
+        worker
+            .submit(RenderJob {
+                identity: job_identity,
+                source_snapshot: Arc::from("neutral-cancel-probe"),
+                payload: CompositorScroll {
+                    compositor: compositor(),
+                    images: ImageResources::default(),
+                    content_height: 160.0,
+                    viewport_height: 60.0,
+                },
+            })
+            .expect("worker accepts");
+        entered_receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("after cancellation check");
+        assert!(presents.lock().unwrap().is_empty());
+        worker.cancel_tab(SCROLL_ACCEPTED_TAB);
+        release_sender.send(()).expect("release cancellation probe");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut accepted = 0;
+        while worker.is_tab_busy(SCROLL_ACCEPTED_TAB) {
+            accepted += worker.drain_latest().len();
+            assert!(Instant::now() < deadline, "worker did not settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let count = presents.lock().expect("present log").len();
+        assert_eq!(count, 0, "cancelled work must never reach the sink");
+        assert_eq!(accepted, 0, "cancelled work must never publish a completion");
+        eprintln!(
+            "SCROLL_ACCEPTED_CANCEL_AFTER_CHECK tab={SCROLL_ACCEPTED_TAB} cancelled=true presented={count} accepted={accepted}"
         );
         worker.shutdown();
     }

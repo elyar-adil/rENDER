@@ -127,19 +127,18 @@ fn browser_main() -> Result<(), String> {
     let render_worker = start_render_worker(Arc::clone(&fonts), event_loop.create_proxy())
         .map_err(|error| error.to_string())?;
     let presenter = shared_presenter();
-    let compositor_worker =
-        match start_compositor_worker(Arc::clone(&fonts), Arc::clone(&presenter), {
-            let proxy = event_loop.create_proxy();
-            move || {
-                let _event_loop_closed = proxy.send_event(UserEvent::CompositorReady);
-            }
-        }) {
-            Ok(worker) => Some(worker),
-            Err(error) => {
-                eprintln!("render-browser dedicated compositor disabled: {error}");
-                None
-            }
-        };
+    let compositor_worker = match start_compositor_worker(Arc::clone(&fonts), {
+        let proxy = event_loop.create_proxy();
+        move || {
+            let _event_loop_closed = proxy.send_event(UserEvent::CompositorReady);
+        }
+    }) {
+        Ok(worker) => Some(worker),
+        Err(error) => {
+            eprintln!("render-browser dedicated compositor disabled: {error}");
+            None
+        }
+    };
     let mut app = BrowserApp::new(
         initial,
         fonts,
