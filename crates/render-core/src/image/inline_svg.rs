@@ -305,6 +305,22 @@ struct CachedSvg {
     selection_context: ImageSelectionContext,
 }
 
+/// Content-free outcome of the existing all-ready cache admission checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CacheStageReason {
+    DiscoveryDiagnostics,
+    InstallDiagnostics,
+    Disabled,
+    NoResources,
+    MissingImages,
+    MissingOwner,
+    KeyMismatch,
+    BackingMismatch,
+    TableBudget,
+    NoAdmittedEntries,
+    Staged,
+}
+
 /// Explicit caller-owned, per-document cache of fully ready clean legacy SVG
 /// rasters. No DOM, owner, resource id, global or thread-local state is retained.
 /// The caller must discard it on navigation. The total accounted old+new
@@ -358,6 +374,18 @@ impl SvgRasterCache {
         self.budget_skipped = 0;
     }
 
+    pub(crate) fn print_staged_admission(&self) {
+        eprintln!(
+            "stage inline-svg-cache-staged-admission: entries={} retained_bytes={} duplicates={} source_limit={} entry_limit={} budget_limit={}",
+            self.entry_count(),
+            self.retained_bytes(),
+            self.duplicates,
+            self.source_skipped,
+            self.entry_skipped,
+            self.budget_skipped,
+        );
+    }
+
     pub(crate) fn print_admission(&self) {
         eprintln!(
             "stage inline-svg-cache-admission: duplicates={} source_limit={} entry_limit={} budget_limit={}",
@@ -388,6 +416,7 @@ impl SvgRasterCache {
     // Called only after the original all-ready path has installed its owner
     // resources. A global warning, missing or changed resource, or budget
     // refusal prevents the whole snapshot from becoming reusable.
+    #[cfg(test)]
     pub(crate) fn stage_ready(
         &self,
         discovery: &InlineSvgDiscovery,
@@ -395,35 +424,50 @@ impl SvgRasterCache {
         diagnostics: &[InlineSvgDiagnostic],
         device_scale: f32,
     ) -> Option<Self> {
-        if !discovery.diagnostics.is_empty() || !diagnostics.is_empty() {
-            return None;
+        self.stage_ready_with_reason(discovery, images, diagnostics, device_scale)
+            .0
+    }
+
+    pub(crate) fn stage_ready_with_reason(
+        &self,
+        discovery: &InlineSvgDiscovery,
+        images: Option<&ImageResources>,
+        diagnostics: &[InlineSvgDiagnostic],
+        device_scale: f32,
+    ) -> (Option<Self>, CacheStageReason) {
+        if !discovery.diagnostics.is_empty() {
+            return (None, CacheStageReason::DiscoveryDiagnostics);
+        }
+        if !diagnostics.is_empty() {
+            return (None, CacheStageReason::InstallDiagnostics);
         }
         let mut next = Self::with_budget_bytes(self.budget);
         if self.budget == 0 {
-            return Some(next);
+            return (Some(next), CacheStageReason::Disabled);
         }
         let Some(images) = images else {
-            return discovery.resources.is_empty().then_some(next);
+            return if discovery.resources.is_empty() {
+                (Some(next), CacheStageReason::NoResources)
+            } else {
+                (None, CacheStageReason::MissingImages)
+            };
         };
-        for raster in &discovery.resources {
-            let loaded = images.get_for_node_url(raster.owner, &raster.key.requested_url)?;
-            if loaded.key != raster.key || !loaded.image.shares_svg_pixels_with(&raster.image) {
-                return None;
-            }
+        if let Some(reason) = Self::installed_resource_mismatch(discovery, images) {
+            return (None, reason);
         }
         let snapshot_cap = self.budget / 2;
         let table_bytes = MAX_PREVIOUS_CACHE_ENTRIES * std::mem::size_of::<CachedSvg>()
             + std::mem::size_of::<Self>();
         if table_bytes > snapshot_cap {
             next.budget_skipped = discovery.resources.len();
-            return Some(next);
+            return (Some(next), CacheStageReason::TableBudget);
         }
         next.entries = Vec::with_capacity(MAX_PREVIOUS_CACHE_ENTRIES);
         next.retained_bytes = next.entries.capacity() * std::mem::size_of::<CachedSvg>()
             + std::mem::size_of::<Self>();
         if next.retained_bytes > snapshot_cap {
             next.clear();
-            return Some(next);
+            return (Some(next), CacheStageReason::TableBudget);
         }
         for raster in &discovery.resources {
             let identity = &raster.key.source_snapshot;
@@ -476,13 +520,34 @@ impl SvgRasterCache {
                 selection_context: raster.key.selection_context,
             });
         }
-        if next.entries.is_empty() {
+        let reason = if next.entries.is_empty() {
             next.entries = Vec::new();
             next.retained_bytes = 0;
+            CacheStageReason::NoAdmittedEntries
         } else {
             next.device_scale_bits = Some(normalized_device_scale(device_scale).to_bits());
+            CacheStageReason::Staged
+        };
+        (Some(next), reason)
+    }
+
+    fn installed_resource_mismatch(
+        discovery: &InlineSvgDiscovery,
+        images: &ImageResources,
+    ) -> Option<CacheStageReason> {
+        for raster in &discovery.resources {
+            let Some(loaded) = images.get_for_node_url(raster.owner, &raster.key.requested_url)
+            else {
+                return Some(CacheStageReason::MissingOwner);
+            };
+            if loaded.key != raster.key {
+                return Some(CacheStageReason::KeyMismatch);
+            }
+            if !loaded.image.shares_svg_pixels_with(&raster.image) {
+                return Some(CacheStageReason::BackingMismatch);
+            }
         }
-        Some(next)
+        None
     }
 }
 
@@ -1473,6 +1538,90 @@ mod tests {
                 .stage_ready(&failed, None, &failed.diagnostics, 1.0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn previous_cache_stage_reason_distinguishes_install_identity_and_backing() {
+        use super::CacheStageReason;
+        let dom = parse("<svg width='16' height='16'><rect width='16' height='16'/></svg>");
+        let limits = ImageLimits::default();
+        let discovery = discover_inline_svgs(&dom, limits);
+        let cache = super::SvgRasterCache::with_budget_bytes(16 * 1024 * 1024);
+        let (none, reason) = cache.stage_ready_with_reason(&discovery, None, &[], 1.0);
+        assert!(none.is_none());
+        assert_eq!(reason, CacheStageReason::MissingImages);
+        let (none, reason) =
+            cache.stage_ready_with_reason(&discovery, Some(&ImageResources::default()), &[], 1.0);
+        assert!(none.is_none());
+        assert_eq!(reason, CacheStageReason::MissingOwner);
+        let mut images = ImageResources::default();
+        let (_, diagnostics) = discovery.install(&mut images, limits);
+        let (ready, reason) =
+            cache.stage_ready_with_reason(&discovery, Some(&images), &diagnostics, 1.0);
+        assert_eq!(reason, CacheStageReason::Staged);
+        assert_eq!(ready.unwrap().entry_count(), 1);
+        let raster = &discovery.resources[0];
+        let mut wrong_key = ImageResources::default();
+        let mut key = raster.key.clone();
+        key.selection_context.viewport_width += 1;
+        wrong_key.insert(key, raster.image.clone(), limits).unwrap();
+        let (none, reason) = cache.stage_ready_with_reason(&discovery, Some(&wrong_key), &[], 1.0);
+        assert!(none.is_none());
+        assert_eq!(reason, CacheStageReason::KeyMismatch);
+        let mut wrong_backing = ImageResources::default();
+        let owned = crate::image::DecodedImage::from_pixels(16, 16, raster.image.pixels().to_vec())
+            .unwrap();
+        wrong_backing
+            .insert(raster.key.clone(), owned, limits)
+            .unwrap();
+        let (none, reason) =
+            cache.stage_ready_with_reason(&discovery, Some(&wrong_backing), &[], 1.0);
+        assert!(none.is_none());
+        assert_eq!(reason, CacheStageReason::BackingMismatch);
+        let store = [super::InlineSvgDiagnostic {
+            node: Some(raster.owner),
+            code: super::InlineSvgDiagnosticCode::StoreLimit,
+            message: "generic test store refusal".to_owned(),
+        }];
+        let (none, reason) = cache.stage_ready_with_reason(&discovery, Some(&images), &store, 1.0);
+        assert!(none.is_none());
+        assert_eq!(reason, CacheStageReason::InstallDiagnostics);
+    }
+
+    #[test]
+    fn previous_cache_stage_reason_distinguishes_warning_and_disabled_or_budgeted_snapshot() {
+        use super::CacheStageReason;
+        let limits = ImageLimits::default();
+        let dom = parse("<svg width='16' height='16'><rect width='16' height='16'/></svg>");
+        let discovery = discover_inline_svgs(&dom, limits);
+        let mut images = ImageResources::default();
+        let (_, diagnostics) = discovery.install(&mut images, limits);
+        let zero = super::SvgRasterCache::default();
+        let (next, reason) =
+            zero.stage_ready_with_reason(&discovery, Some(&images), &diagnostics, 1.0);
+        assert_eq!(reason, CacheStageReason::Disabled);
+        assert_eq!(next.unwrap().entry_count(), 0);
+        let small = super::SvgRasterCache::with_budget_bytes(1);
+        let (next, reason) =
+            small.stage_ready_with_reason(&discovery, Some(&images), &diagnostics, 1.0);
+        assert_eq!(reason, CacheStageReason::TableBudget);
+        assert_eq!(next.unwrap().entry_count(), 0);
+        let warning_dom = parse(
+            "<svg width='8' height='8'><defs><filter id='f'><feImage/></filter></defs><rect width='8' height='8' filter='url(#f)'/></svg>",
+        );
+        let warning = discover_inline_svgs(&warning_dom, limits);
+        let mut warning_images = ImageResources::default();
+        let (_, warning_diagnostics) = warning.install(&mut warning_images, limits);
+        assert_eq!(warning.diagnostics.len(), 1);
+        assert_eq!(warning_diagnostics, []);
+        let (none, reason) = zero.stage_ready_with_reason(
+            &warning,
+            Some(&warning_images),
+            &warning_diagnostics,
+            1.0,
+        );
+        assert!(none.is_none());
+        assert_eq!(reason, CacheStageReason::DiscoveryDiagnostics);
     }
 
     #[test]

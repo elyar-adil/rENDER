@@ -725,6 +725,9 @@ impl HeadlessSession {
         self.style_sheets = ExternalStyleSheets::default();
         self.attempted_styles.clear();
         self.images = ImageResources::default();
+        if std::env::var_os("RENDER_STAGE_TIMING").is_some() {
+            eprintln!("stage inline-svg-cache-headless-clear: reason=Navigation");
+        }
         self.svg_cache.clear();
         self.attempted_images.clear();
         self.started_scripts.clear();
@@ -1480,6 +1483,9 @@ impl HeadlessSession {
         // A deadline-expired best-effort final frame must not read or publish
         // the previous preparation cache.
         if self.expired() {
+            if std::env::var_os("RENDER_STAGE_TIMING").is_some() {
+                eprintln!("stage inline-svg-cache-headless-clear: reason=DeadlineBefore");
+            }
             self.svg_cache.clear();
         }
         let (_, canvas_images) = self.page.publish_render_resources();
@@ -1529,6 +1535,9 @@ impl HeadlessSession {
             )
         };
         if self.expired() {
+            if std::env::var_os("RENDER_STAGE_TIMING").is_some() {
+                eprintln!("stage inline-svg-cache-headless-clear: reason=DeadlineAfter");
+            }
             self.svg_cache.clear();
         }
         self.debug_compositor_report(&options, &output.display.list);

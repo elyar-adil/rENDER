@@ -32,20 +32,20 @@ use crate::font_face::{FontFaceSheet, FontFaceSource, parse_font_faces};
 use crate::html::{HtmlParseError, QuirksMode, parse_document_with_scripting, serialize_html_node};
 use crate::image::inline_svg::used_size::{Discovery as SvgDiscovery, RasterPlan};
 use crate::image::inline_svg::{
-    InlineSvgDiagnostic, InlineSvgDiscovery, SvgRasterCache,
+    InlineSvgDiagnostic, InlineSvgDiagnosticCode, InlineSvgDiscovery, SvgRasterCache,
     discover_inline_svgs_with_colors_at_scale, svg_geometry,
 };
 use crate::image::{ImageLimits, ImageResources};
 use crate::layout::{
     FormattingDiagnostic, FormattingLimits, FormattingTree, FragmentKind, LayoutDiagnostic,
-    LayoutOptions, LayoutOutput, PhysicalPoint, PhysicalRect, TextMeasurer,
+    LayoutDiagnosticCode, LayoutOptions, LayoutOutput, PhysicalPoint, PhysicalRect, TextMeasurer,
     build_formatting_tree_from_root, layout_formatting_tree_with_images_and_containers,
 };
 use crate::paint::{
     ClipFillRule, ClipPathResolver, ClipShape, Color, CpuRasterOutput, CpuRasterizer,
-    DisplayListBuildOutput, DisplayListBuilderOptions, DisplayListDiagnostic, GlyphMaskProvider,
-    RasterDiagnostic, SystemPalette, TextShaper,
-    build_display_list_with_images_clip_paths_and_containers,
+    DisplayListBuildOutput, DisplayListBuilderOptions, DisplayListDiagnostic,
+    DisplayListDiagnosticCode, GlyphMaskProvider, RasterDiagnostic, RasterDiagnosticCode,
+    SystemPalette, TextShaper, build_display_list_with_images_clip_paths_and_containers,
 };
 
 /// The HTML user-agent style sheet.
@@ -2087,6 +2087,61 @@ fn rendered_elements(
     rendered
 }
 
+// Only static fieldless diagnostic code labels and aggregate counts go to
+// stage logs. Owner IDs, fragment/items, values and messages are never used.
+fn cache_guard_counts(labels: impl Iterator<Item = &'static str>) -> BTreeMap<&'static str, usize> {
+    let mut counts = BTreeMap::new();
+    for label in labels {
+        *counts.entry(label).or_default() += 1;
+    }
+    counts
+}
+
+fn layout_guard_label(code: LayoutDiagnosticCode) -> &'static str {
+    match code {
+        LayoutDiagnosticCode::FragmentLimit => "FragmentLimit",
+        LayoutDiagnosticCode::DepthLimit => "DepthLimit",
+        LayoutDiagnosticCode::InlineTextLimit => "InlineTextLimit",
+        LayoutDiagnosticCode::GridTrackLimit => "GridTrackLimit",
+        LayoutDiagnosticCode::MissingFormattingNode => "MissingFormattingNode",
+        LayoutDiagnosticCode::MissingComputedStyle => "MissingComputedStyle",
+        LayoutDiagnosticCode::UnresolvedUsedValue => "UnresolvedUsedValue",
+        LayoutDiagnosticCode::IntrinsicSizingNotImplemented => "IntrinsicSizingNotImplemented",
+        LayoutDiagnosticCode::FormattingContextNotImplemented => "FormattingContextNotImplemented",
+        LayoutDiagnosticCode::PositioningNotImplemented => "PositioningNotImplemented",
+    }
+}
+
+fn inline_svg_guard_label(code: InlineSvgDiagnosticCode) -> &'static str {
+    match code {
+        InlineSvgDiagnosticCode::NodeLimit => "NodeLimit",
+        InlineSvgDiagnosticCode::EncodedBytesLimit => "EncodedBytesLimit",
+        InlineSvgDiagnosticCode::DecodeFailed => "DecodeFailed",
+        InlineSvgDiagnosticCode::UnsupportedFilter => "UnsupportedFilter",
+        InlineSvgDiagnosticCode::UnsupportedReference => "UnsupportedReference",
+        InlineSvgDiagnosticCode::UnsupportedAttribute => "UnsupportedAttribute",
+        InlineSvgDiagnosticCode::StoreLimit => "StoreLimit",
+    }
+}
+
+fn display_guard_label(code: DisplayListDiagnosticCode) -> &'static str {
+    match code {
+        DisplayListDiagnosticCode::ItemLimit => "ItemLimit",
+        DisplayListDiagnosticCode::GlyphLimit => "GlyphLimit",
+        DisplayListDiagnosticCode::MissingFragment => "MissingFragment",
+        DisplayListDiagnosticCode::MissingStyle => "MissingStyle",
+    }
+}
+
+fn raster_guard_label(code: RasterDiagnosticCode) -> &'static str {
+    match code {
+        RasterDiagnosticCode::UnsupportedCommand => "UnsupportedCommand",
+        RasterDiagnosticCode::UnsupportedBorderStyle => "UnsupportedBorderStyle",
+        RasterDiagnosticCode::MissingGlyph => "MissingGlyph",
+        RasterDiagnosticCode::UnbalancedState => "UnbalancedState",
+    }
+}
+
 struct PreparedLayout {
     ua_sheet: StyleSheet,
     collected: CollectedStyleSheets,
@@ -2445,20 +2500,57 @@ fn prepare_layout_with_svg_cache(
             Some(match_context.containers.as_ref()),
         );
         let layout_elapsed = layout_started.elapsed();
+        if stage_timing && previous_cache.is_some() {
+            let layout_codes = cache_guard_counts(
+                layout
+                    .diagnostics
+                    .iter()
+                    .map(|d| layout_guard_label(d.code)),
+            );
+            let discovery_codes = cache_guard_counts(
+                discovery
+                    .diagnostics
+                    .iter()
+                    .map(|d| inline_svg_guard_label(d.code)),
+            );
+            let store_codes = cache_guard_counts(
+                diagnostics
+                    .iter()
+                    .skip(discovery.diagnostics.len())
+                    .map(|d| inline_svg_guard_label(d.code)),
+            );
+            eprintln!(
+                "stage inline-svg-cache-prepare-guard: may_stage={may_stage} layout_codes={layout_codes:?} discovery_codes={discovery_codes:?} store_codes={store_codes:?}",
+            );
+        }
         let next_svg_cache = if may_stage
             && layout.diagnostics.is_empty()
             && let Some(previous) = previous_cache
         {
             let cache_started = std::time::Instant::now();
-            let next = previous.stage_ready(
+            let (next, reason) = previous.stage_ready_with_reason(
                 &discovery,
                 images.as_ref(),
                 &diagnostics,
                 options.device_scale,
             );
             svg_elapsed += cache_started.elapsed();
+            if stage_timing {
+                eprintln!("stage inline-svg-cache-stage-result: reason={reason:?}");
+                if let Some(candidate) = &next {
+                    candidate.print_staged_admission();
+                }
+            }
             next
         } else {
+            if stage_timing && previous_cache.is_some() {
+                let reason = if may_stage {
+                    "LayoutDiagnostics"
+                } else {
+                    "RetryLegacy"
+                };
+                eprintln!("stage inline-svg-cache-stage-result: reason={reason}");
+            }
             None
         };
         (
@@ -2488,6 +2580,9 @@ fn prepare_layout_with_svg_cache(
             result
         }
         SvgDiscovery::Deferred(plan) => {
+            if stage_timing && previous_cache.is_some() {
+                eprintln!("stage inline-svg-cache-stage-result: reason=DeferredPlan");
+            }
             let layout = layout_formatting_tree_with_images_and_containers(
                 dom,
                 &formatting,
@@ -2692,6 +2787,30 @@ fn render_dom_with_svg_cache(
     );
     stages.raster = stage_micros(stage_elapsed("raster", &mut stage_mark));
     if let Some(cache) = cache {
+        if stage_timing {
+            let display_codes = cache_guard_counts(
+                display
+                    .diagnostics
+                    .iter()
+                    .map(|d| display_guard_label(d.code)),
+            );
+            let raster_codes = cache_guard_counts(
+                raster
+                    .diagnostics
+                    .iter()
+                    .map(|d| raster_guard_label(d.code)),
+            );
+            eprintln!(
+                "stage inline-svg-cache-final-guard: candidate_present={} candidate_entries={} candidate_retained_bytes={} display_codes={display_codes:?} raster_codes={raster_codes:?}",
+                next_svg_cache.is_some(),
+                next_svg_cache
+                    .as_ref()
+                    .map_or(0, SvgRasterCache::entry_count),
+                next_svg_cache
+                    .as_ref()
+                    .map_or(0, SvgRasterCache::retained_bytes),
+            );
+        }
         let committed = if display.diagnostics.is_empty()
             && raster.diagnostics.is_empty()
             && let Some(next) = next_svg_cache
@@ -3635,6 +3754,98 @@ mod tests {
     use crate::layout::{FragmentKind, PhysicalPoint, PhysicalSize};
     use crate::paint::{Color, DisplayCommand};
     use url::Url;
+
+    #[test]
+    fn svg_cache_global_publication_guards_remain_fail_closed_for_unrelated_diagnostics() {
+        fn render_case(
+            html: &str,
+            options: DocumentRenderOptions,
+        ) -> (
+            super::DocumentRenderOutput,
+            crate::image::inline_svg::SvgRasterCache,
+        ) {
+            let document = Document::parse(html);
+            let backends = DocumentBackends {
+                text_measurer: &crate::layout::SimpleTextMeasurer,
+                text_shaper: &crate::paint::ReferenceTextShaper,
+                glyph_masks: &crate::paint::NoGlyphMasks,
+                font_face_installer: None,
+            };
+            let mut cache =
+                crate::image::inline_svg::SvgRasterCache::with_budget_bytes(16 * 1024 * 1024);
+            let output = document.render_with_svg_cache(
+                options,
+                backends,
+                &Url::parse("http://127.0.0.1:1/").unwrap(),
+                &ExternalStyleSheets::default(),
+                &ImageResources::default(),
+                &InteractionState::default(),
+                &mut TransitionState::default(),
+                &super::FrameDocuments::new(),
+                &mut cache,
+            );
+            (output, cache)
+        }
+        let clean =
+            "<!doctype html><svg width='16' height='16'><rect width='16' height='16'/></svg>";
+        let (output, cache) = render_case(clean, DocumentRenderOptions::default());
+        assert_eq!(output.layout.diagnostics, []);
+        assert_eq!(output.display.diagnostics, []);
+        assert_eq!(output.raster.diagnostics, []);
+        assert_eq!(cache.entry_count(), 1);
+
+        let mut options = DocumentRenderOptions::default();
+        options.layout.limits.max_fragments = 1;
+        let (output, cache) = render_case(clean, options);
+        assert!(
+            output
+                .layout
+                .diagnostics
+                .iter()
+                .any(|d| d.code == crate::layout::LayoutDiagnosticCode::FragmentLimit)
+        );
+        assert_eq!(cache.entry_count(), 0);
+
+        let mut options = DocumentRenderOptions::default();
+        options.display_list.limits.max_items = 0;
+        let (output, cache) = render_case(clean, options);
+        assert_eq!(output.layout.diagnostics, []);
+        assert!(
+            output
+                .display
+                .diagnostics
+                .iter()
+                .any(|d| d.code == crate::paint::DisplayListDiagnosticCode::ItemLimit)
+        );
+        assert_eq!(cache.entry_count(), 0);
+
+        // The clean SVG is unrelated to text lacking a glyph mask. The
+        // existing conservative final whole-document gate must still reject.
+        let (output, cache) = render_case(
+            &format!("{clean}<p>Generic unrelated label</p>"),
+            DocumentRenderOptions::default(),
+        );
+        assert_eq!(output.diagnostics.inline_svg, []);
+        assert_eq!(output.layout.diagnostics, []);
+        assert_eq!(output.display.diagnostics, []);
+        assert!(
+            output
+                .raster
+                .diagnostics
+                .iter()
+                .any(|d| d.code == crate::paint::RasterDiagnosticCode::MissingGlyph)
+        );
+        assert_eq!(cache.entry_count(), 0);
+
+        let (output, cache) = render_case(
+            &format!(
+                "{clean}<svg width='8' height='8'><defs><filter id='f'><feImage/></filter></defs><rect width='8' height='8' filter='url(#f)'/></svg>"
+            ),
+            DocumentRenderOptions::default(),
+        );
+        assert_eq!(output.diagnostics.inline_svg.len(), 1);
+        assert_eq!(cache.entry_count(), 0);
+    }
 
     #[test]
     fn layout_only_cssom_snapshot_matches_the_full_document_layout() {
