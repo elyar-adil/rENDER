@@ -1,0 +1,132 @@
+name: Neutral intrinsic sizing refusal diagnostics
+on:
+  push:
+    branches: [validation/intrinsic-sizing-refusal-diagnostics]
+permissions:
+  contents: read
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target-intrinsic-sizing-refusal
+  CARGO_TERM_COLOR: always
+jobs:
+  validated:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/intrinsic-sizing-refusal-diagnostics'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Verify exact observation-only source and unchanged document/cache/lock
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^^{tree})" = 69b2a236c596c4be21c9a6e33db8443dcb5abf3b
+          test "$(git rev-parse HEAD^^)" = f4d38935f43ecc94efec2439da341131b7584014
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/mod.rs)" = 98dc84d44bdfec4eed2c7548a85da0aea2a9b13d
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/resolve.rs)" = 59d5049564dddd1c10dd1180ad41d7ab2edfc8ea
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/tests.rs)" = af3ac6747816d931cef8c37ca3b0384159cad36e
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 2caaade3dc73753270fba2f8fddf027819936b89
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 43f9b2f832b12e41895fee66b35d26134b5b3c0d
+          test "$(git rev-parse HEAD:crates/render-core/src/paint/raster.rs)" = dc9e454b25d091edd284120e8608957578d56b84
+          test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: intrinsic-sizing-refusal-diagnostics
+      - name: Actual release observation parity unit and complete selected engines
+        run: |
+          set -euo pipefail
+          mkdir -p intrinsic-sizing-evidence
+          cargo test --locked --release -p render-layout --lib -- --nocapture | tee intrinsic-sizing-evidence/layout.log
+          cargo test --locked --release -p render-css --lib | tee intrinsic-sizing-evidence/css.log
+          cargo test --locked --release -p render-core --lib | tee intrinsic-sizing-evidence/core.log
+          cargo test --locked --release -p render-browser --test wpt_reftests | tee intrinsic-sizing-evidence/wpt-engine.log
+      - name: Exact independent old and new release binaries
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p render-browser --bin render-headless
+          install -m 0755 "$CARGO_TARGET_DIR/release/render-headless" "$RUNNER_TEMP/intrinsic-candidate"
+          git worktree add --detach "$RUNNER_TEMP/intrinsic-base" f4d38935f43ecc94efec2439da341131b7584014
+          test "$(git -C "$RUNNER_TEMP/intrinsic-base" rev-parse HEAD)" = f4d38935f43ecc94efec2439da341131b7584014
+          CARGO_TARGET_DIR="$RUNNER_TEMP/intrinsic-base-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/intrinsic-base/Cargo.toml" -p render-browser --bin render-headless
+          install -m 0755 "$RUNNER_TEMP/intrinsic-base-target/release/render-headless" "$RUNNER_TEMP/intrinsic-base-headless"
+          test "$(sha256sum "$RUNNER_TEMP/intrinsic-base-headless" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/intrinsic-candidate" | cut -d' ' -f1)"
+          git -C "$RUNNER_TEMP/intrinsic-base" diff --exit-code -- Cargo.lock
+      - name: Actual neutral D1 D2 stage-only categories, exact old/new raw health geometry and independent offline Chromium
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/intrinsic-reference"
+          "$RUNNER_TEMP/intrinsic-reference/bin/pip" install playwright pillow
+          "$RUNNER_TEMP/intrinsic-reference/bin/python" tools/intrinsic_sizing_refusal_validation.py --base "$RUNNER_TEMP/intrinsic-base-headless" --candidate "$RUNNER_TEMP/intrinsic-candidate" --out intrinsic-sizing-evidence/neutral
+      - name: Fetch exact official CSS Sizing pin and named static manifest
+        run: |
+          set -euo pipefail
+          revision=c7fdee80f3f17b4e9813964916afdfd57ace863f
+          root="$RUNNER_TEMP/wpt"
+          mkdir "$root"
+          git -C "$root" init
+          git -C "$root" remote add origin https://github.com/web-platform-tests/wpt.git
+          git -C "$root" config remote.origin.promisor true
+          git -C "$root" config remote.origin.partialclonefilter blob:none
+          git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
+          git -C "$root" sparse-checkout init --cone
+          git -C "$root" sparse-checkout set css/css-sizing svg css/reference css/support common resources fonts
+          git -C "$root" checkout --detach FETCH_HEAD
+          test "$(git -C "$root" rev-parse HEAD)" = "$revision"
+          printf '%s' "$revision" > "$root/.render-revision"
+          "$RUNNER_TEMP/intrinsic-reference/bin/python" tools/intrinsic_sizing_named_actual_wpt.py manifest "$root" intrinsic-sizing-evidence/targets.tsv intrinsic-sizing-evidence/controls.tsv
+      - name: Actual exact official 11 target reftests and separate positive control, unchanged raw/status/health
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/intrinsic-reference/bin/python"
+          for group in targets controls; do
+            "$py" tools/intrinsic_sizing_named_actual_wpt.py measure "$RUNNER_TEMP/intrinsic-base-headless" "$RUNNER_TEMP/wpt" "intrinsic-sizing-evidence/$group.tsv" "intrinsic-sizing-evidence/base-$group" --group "$group"
+            "$py" tools/intrinsic_sizing_named_actual_wpt.py measure "$RUNNER_TEMP/intrinsic-candidate" "$RUNNER_TEMP/wpt" "intrinsic-sizing-evidence/$group.tsv" "intrinsic-sizing-evidence/candidate-$group" --group "$group"
+            "$py" tools/intrinsic_sizing_named_actual_wpt.py compare "intrinsic-sizing-evidence/base-$group/result.json" "intrinsic-sizing-evidence/candidate-$group/result.json" --group "$group"
+          done
+          mkdir -p intrinsic-sizing-executable
+          install -m 0755 "$RUNNER_TEMP/intrinsic-candidate" intrinsic-sizing-executable/render-headless
+          (cd intrinsic-sizing-executable && sha256sum render-headless > SHA256SUMS)
+          git rev-parse HEAD > intrinsic-sizing-executable/child-commit.txt
+          git rev-parse HEAD^ > intrinsic-sizing-executable/source-commit.txt
+          git rev-parse HEAD^^{tree} > intrinsic-sizing-executable/source-tree.txt
+          "$py" - <<'PYTHON'
+          import json
+          from pathlib import Path
+          r=json.loads(Path('intrinsic-sizing-evidence/neutral/summary.json').read_text())
+          assert r['binary_sha256']['candidate']==Path('intrinsic-sizing-executable/SHA256SUMS').read_text().split()[0]
+          PYTHON
+      - name: Formatting
+        if: always()
+        run: cargo fmt --all --check
+      - name: Strict lint
+        if: always()
+        run: cargo clippy --locked -p render-layout -p render-core --all-targets -- -D warnings
+      - name: Site neutrality and lock
+        if: always()
+        run: |
+          python tools/check_site_neutrality_test.py
+          python tools/check_site_neutrality.py
+          git diff --exit-code -- Cargo.lock
+      - name: Generic actual diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: intrinsic-sizing-refusal-diagnostics-${{ github.run_id }}
+          path: intrinsic-sizing-evidence
+          if-no-files-found: error
+          retention-days: 7
+      - name: Exact generic-validated headless executable and source provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: intrinsic-sizing-headless-${{ github.run_id }}
+          path: intrinsic-sizing-executable
+          if-no-files-found: error
+          retention-days: 7
