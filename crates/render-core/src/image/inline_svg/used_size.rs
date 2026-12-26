@@ -37,6 +37,326 @@ pub(crate) struct UsedSizeStats {
     pub actual_pixels: u64,
 }
 
+// Stage diagnostics only. Never use these categories to select or skip a
+// raster: absence of a reachable box is not a visibility determination.
+const MAX_FIXED_SIZE_DIAGNOSTIC_OWNERS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AxisKind {
+    Missing,
+    Auto,
+    IntrinsicKeyword,
+    ZeroOrNonpositive,
+    Pixels,
+    PhysicalNonPx,
+    Percentage,
+    Calculation,
+    FontRelative,
+    ViewportRelative,
+    ContainerRelative,
+}
+
+fn axis_kind(value: Option<&TypedPropertyValue>) -> AxisKind {
+    let Some(TypedPropertyValue::Size(size)) = value else {
+        return AxisKind::Missing;
+    };
+    match size {
+        Size::Auto => AxisKind::Auto,
+        Size::LengthPercentage(LengthPercentage::Zero) => AxisKind::ZeroOrNonpositive,
+        Size::LengthPercentage(LengthPercentage::Percentage(value)) => {
+            if value.is_finite() && *value > 0.0 {
+                AxisKind::Percentage
+            } else {
+                AxisKind::ZeroOrNonpositive
+            }
+        }
+        Size::LengthPercentage(LengthPercentage::Calculation(_)) => AxisKind::Calculation,
+        Size::LengthPercentage(LengthPercentage::Length(length)) => {
+            if !length.value.is_finite() || length.value <= 0.0 {
+                return AxisKind::ZeroOrNonpositive;
+            }
+            match length.unit {
+                LengthUnit::Px => AxisKind::Pixels,
+                LengthUnit::Cm
+                | LengthUnit::Mm
+                | LengthUnit::Q
+                | LengthUnit::In
+                | LengthUnit::Pt
+                | LengthUnit::Pc => AxisKind::PhysicalNonPx,
+                LengthUnit::Em
+                | LengthUnit::Ex
+                | LengthUnit::Cap
+                | LengthUnit::Ch
+                | LengthUnit::Ic
+                | LengthUnit::Rem
+                | LengthUnit::Lh
+                | LengthUnit::Rlh => AxisKind::FontRelative,
+                LengthUnit::Cqw
+                | LengthUnit::Cqh
+                | LengthUnit::Cqi
+                | LengthUnit::Cqb
+                | LengthUnit::Cqmin
+                | LengthUnit::Cqmax => AxisKind::ContainerRelative,
+                LengthUnit::Vw
+                | LengthUnit::Vh
+                | LengthUnit::Vi
+                | LengthUnit::Vb
+                | LengthUnit::Vmin
+                | LengthUnit::Vmax
+                | LengthUnit::Svw
+                | LengthUnit::Svh
+                | LengthUnit::Svi
+                | LengthUnit::Svb
+                | LengthUnit::Svmin
+                | LengthUnit::Svmax
+                | LengthUnit::Lvw
+                | LengthUnit::Lvh
+                | LengthUnit::Lvi
+                | LengthUnit::Lvb
+                | LengthUnit::Lvmin
+                | LengthUnit::Lvmax
+                | LengthUnit::Dvw
+                | LengthUnit::Dvh
+                | LengthUnit::Dvi
+                | LengthUnit::Dvb
+                | LengthUnit::Dvmin
+                | LengthUnit::Dvmax => AxisKind::ViewportRelative,
+            }
+        }
+        Size::MinContent | Size::MaxContent | Size::Stretch | Size::FitContent(_) => {
+            AxisKind::IntrinsicKeyword
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct AxisSignature {
+    width: AxisKind,
+    height: AxisKind,
+    width_hint: bool,
+    height_hint: bool,
+}
+
+fn axis_signature(style: &ComputedStyle) -> AxisSignature {
+    AxisSignature {
+        width: axis_kind(style.typed("width")),
+        height: axis_kind(style.typed("height")),
+        width_hint: style.dimension_has_presentational_hint("width"),
+        height_hint: style.dimension_has_presentational_hint("height"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum BoxStatus {
+    NoReachableBox,
+    AmbiguousBoxes,
+    InvalidOrNonpositive,
+    Positive,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Check {
+    Unknown,
+    No,
+    Yes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ContentGeometry {
+    status: BoxStatus,
+    device_aligned: Check,
+    viewbox_aspect: Check,
+    legacy_aspect: Check,
+    theoretical_fourfold_pixel_saving: Check,
+}
+
+impl ContentGeometry {
+    fn status(status: BoxStatus) -> Self {
+        Self {
+            status,
+            device_aligned: Check::Unknown,
+            viewbox_aspect: Check::Unknown,
+            legacy_aspect: Check::Unknown,
+            theoretical_fourfold_pixel_saving: Check::Unknown,
+        }
+    }
+}
+
+fn check(value: bool) -> Check {
+    if value { Check::Yes } else { Check::No }
+}
+
+fn content_geometry(
+    rect: PhysicalRect,
+    scale: f32,
+    viewbox: Option<(f32, f32)>,
+    legacy: Option<(u32, u32)>,
+) -> ContentGeometry {
+    if ![
+        rect.origin.x,
+        rect.origin.y,
+        rect.size.width,
+        rect.size.height,
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+        || rect.size.width <= 0.0
+        || rect.size.height <= 0.0
+    {
+        return ContentGeometry::status(BoxStatus::InvalidOrNonpositive);
+    }
+    let (x, y, w, h) = (
+        rect.origin.x * scale,
+        rect.origin.y * scale,
+        rect.size.width * scale,
+        rect.size.height * scale,
+    );
+    let aligned = [x, y, w, h]
+        .into_iter()
+        .all(|value| value.is_finite() && value.fract() == 0.0)
+        && w >= 1.0
+        && h >= 1.0;
+    let mut result = ContentGeometry::status(BoxStatus::Positive);
+    result.device_aligned = check(aligned);
+    if let Some((vw, vh)) = viewbox {
+        result.viewbox_aspect = check(
+            f64::from(rect.size.width) * f64::from(vh)
+                == f64::from(rect.size.height) * f64::from(vw),
+        );
+    }
+    if let Some((lw, lh)) = legacy {
+        result.legacy_aspect = check(
+            f64::from(rect.size.width) * f64::from(lh)
+                == f64::from(rect.size.height) * f64::from(lw),
+        );
+        // This is pixel-count arithmetic only. It says nothing about the
+        // other necessary eligibility, identity, clip, transform or budget checks.
+        if aligned {
+            result.theoretical_fourfold_pixel_saving =
+                check(f64::from(w) * f64::from(h) * 4.0 <= f64::from(lw) * f64::from(lh));
+        }
+    }
+    result
+}
+
+#[derive(Default)]
+pub(crate) struct FixedSizeDiagnostics {
+    signatures: BTreeMap<AxisSignature, usize>,
+    owners: BTreeMap<NodeId, AxisSignature>,
+    omitted: usize,
+}
+
+impl FixedSizeDiagnostics {
+    fn record(&mut self, owner: NodeId, style: &ComputedStyle) {
+        let signature = axis_signature(style);
+        *self.signatures.entry(signature).or_default() += 1;
+        if self.owners.len() < MAX_FIXED_SIZE_DIAGNOSTIC_OWNERS {
+            self.owners.insert(owner, signature);
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    fn geometry_counts(
+        &self,
+        dom: &Dom,
+        layout: &LayoutOutput,
+        device_scale: f32,
+        scroll_offset: PhysicalPoint,
+    ) -> BTreeMap<(AxisSignature, ContentGeometry), usize> {
+        if self.owners.is_empty() {
+            return BTreeMap::new();
+        }
+        let scale = normalized_device_scale(device_scale);
+        let scroll = layout.fragments.clamp_scroll_offset(scroll_offset);
+        let mut boxes = BTreeMap::<NodeId, Option<PhysicalRect>>::new();
+        for fragment in layout.fragments.reachable_fragments() {
+            if let (Some(owner), FragmentKind::Box(geometry)) = (fragment.source, &fragment.kind)
+                && self.owners.contains_key(&owner)
+            {
+                let mut content = geometry.content_rect;
+                content.origin.x -= scroll.x;
+                content.origin.y -= scroll.y;
+                boxes
+                    .entry(owner)
+                    .and_modify(|rect| *rect = None)
+                    .or_insert(Some(content));
+            }
+        }
+        let mut counts = BTreeMap::new();
+        for (&owner, &signature) in &self.owners {
+            let geometry = match boxes.get(&owner) {
+                None => ContentGeometry::status(BoxStatus::NoReachableBox),
+                Some(None) => ContentGeometry::status(BoxStatus::AmbiguousBoxes),
+                Some(Some(rect)) => {
+                    // Only parse an unambiguous four-number viewBox for these
+                    // comparison metrics. Unknown remains unknown.
+                    let viewbox = dom
+                        .node(owner)
+                        .and_then(|node| super::node_element(node.kind()))
+                        .and_then(|element| {
+                            let raw = attribute_value(element, "viewBox")?;
+                            let mut numbers = raw
+                                .split(|c: char| c == ',' || c.is_whitespace())
+                                .filter(|token| !token.is_empty())
+                                .map(str::parse::<f32>);
+                            let parsed = [
+                                numbers.next()?.ok()?,
+                                numbers.next()?.ok()?,
+                                numbers.next()?.ok()?,
+                                numbers.next()?.ok()?,
+                            ];
+                            if numbers.next().is_some()
+                                || parsed.iter().any(|v| !v.is_finite())
+                                || parsed[2] <= 0.0
+                                || parsed[3] <= 0.0
+                            {
+                                return None;
+                            }
+                            let legacy_view = svg_geometry(element).view_box?;
+                            if [legacy_view.0, legacy_view.1, legacy_view.2, legacy_view.3]
+                                != parsed
+                            {
+                                return None;
+                            }
+                            Some(((parsed[2], parsed[3]), legacy_raster_size(element, scale)))
+                        });
+                    content_geometry(
+                        *rect,
+                        scale,
+                        viewbox.map(|(view, _)| view),
+                        viewbox.map(|(_, legacy)| legacy),
+                    )
+                }
+            };
+            *counts.entry((signature, geometry)).or_default() += 1;
+        }
+        counts
+    }
+
+    /// Only aggregate typed labels and counts. IDs, raw styles, geometry
+    /// coordinates, source markup and URLs are never emitted.
+    pub(crate) fn report(
+        &self,
+        dom: &Dom,
+        layout: &LayoutOutput,
+        device_scale: f32,
+        scroll_offset: PhysicalPoint,
+    ) {
+        let counts = self.geometry_counts(dom, layout, device_scale, scroll_offset);
+        eprintln!(
+            "stage inline-svg-fixed-size-types: total={} signatures={:?}",
+            self.signatures.values().sum::<usize>(),
+            self.signatures,
+        );
+        eprintln!(
+            "stage inline-svg-fixed-size-content: sampled={} omitted={} categories={counts:?}",
+            self.owners.len(),
+            self.omitted,
+        );
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static FORCE_LEGACY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -336,6 +656,7 @@ fn physical_target(
 }
 
 impl RasterPlan {
+    #[cfg(test)]
     pub(crate) fn discover(
         dom: &Dom,
         styles: &BTreeMap<NodeId, ComputedStyle>,
@@ -343,6 +664,26 @@ impl RasterPlan {
         limits: ImageLimits,
         current_color: impl Fn(NodeId) -> Color,
         device_scale: f32,
+    ) -> Discovery {
+        Self::discover_with_size_diagnostics(
+            dom,
+            styles,
+            base,
+            limits,
+            current_color,
+            device_scale,
+            None,
+        )
+    }
+
+    pub(crate) fn discover_with_size_diagnostics(
+        dom: &Dom,
+        styles: &BTreeMap<NodeId, ComputedStyle>,
+        base: Option<&ImageResources>,
+        limits: ImageLimits,
+        current_color: impl Fn(NodeId) -> Color,
+        device_scale: f32,
+        mut fixed_size_diagnostics: Option<&mut FixedSizeDiagnostics>,
     ) -> Discovery {
         #[cfg(test)]
         if FORCE_LEGACY.with(std::cell::Cell::get) {
@@ -369,6 +710,12 @@ impl RasterPlan {
                 Err(reason) => {
                     if stage_timing {
                         *rejections.entry(reason).or_default() += 1;
+                    }
+                    if let Some(report) = fixed_size_diagnostics.as_deref_mut()
+                        && reason == "fixed_size"
+                        && let Some(style) = styles.get(&owner)
+                    {
+                        report.record(owner, style);
                     }
                     true
                 }
@@ -554,5 +901,148 @@ impl RasterPlan {
             .resources
             .sort_by_key(|raster| self.order[&raster.owner]);
         Some((self.ready, stats))
+    }
+}
+
+#[cfg(test)]
+mod fixed_size_diagnostic_tests {
+    use super::*;
+    use crate::css::properties::parse_typed_property;
+    use crate::document::{Document, DocumentRenderOptions};
+
+    #[test]
+    fn fixed_size_axis_categories_are_typed_and_bounded() {
+        for (css, expected) in [
+            ("auto", AxisKind::Auto),
+            ("min-content", AxisKind::IntrinsicKeyword),
+            ("0", AxisKind::ZeroOrNonpositive),
+            ("12px", AxisKind::Pixels),
+            ("2cm", AxisKind::PhysicalNonPx),
+            ("50%", AxisKind::Percentage),
+            ("calc(2em + 3px)", AxisKind::Calculation),
+            ("2em", AxisKind::FontRelative),
+            ("2rem", AxisKind::FontRelative),
+            ("2dvw", AxisKind::ViewportRelative),
+            ("2cqw", AxisKind::ContainerRelative),
+        ] {
+            let value = parse_typed_property("width", css).unwrap().unwrap();
+            assert_eq!(axis_kind(Some(&value)), expected, "{css}");
+        }
+        assert_eq!(axis_kind(None), AxisKind::Missing);
+        let style = ComputedStyle::default();
+        let mut report = FixedSizeDiagnostics::default();
+        for owner in 0..=MAX_FIXED_SIZE_DIAGNOSTIC_OWNERS {
+            report.record(NodeId::from_u64(u64::try_from(owner).unwrap()), &style);
+        }
+        assert_eq!(report.owners.len(), MAX_FIXED_SIZE_DIAGNOSTIC_OWNERS);
+        assert_eq!(report.omitted, 1);
+        assert_eq!(
+            report.signatures.values().sum::<usize>(),
+            MAX_FIXED_SIZE_DIAGNOSTIC_OWNERS + 1
+        );
+    }
+
+    #[test]
+    fn fixed_size_content_categories_are_dpr_sensitive_and_not_eligibility() {
+        let rect = PhysicalRect::new(0.5, 1.0, 24.0, 16.0);
+        let first = content_geometry(rect, 1.0, Some((240.0, 160.0)), Some((240, 160)));
+        assert_eq!(first.status, BoxStatus::Positive);
+        assert_eq!(first.device_aligned, Check::No);
+        assert_eq!(first.viewbox_aspect, Check::Yes);
+        assert_eq!(first.legacy_aspect, Check::Yes);
+        assert_eq!(first.theoretical_fourfold_pixel_saving, Check::Unknown);
+        let second = content_geometry(rect, 2.0, Some((240.0, 160.0)), Some((480, 320)));
+        assert_eq!(second.device_aligned, Check::Yes);
+        assert_eq!(second.theoretical_fourfold_pixel_saving, Check::Yes);
+        let mismatch = content_geometry(rect, 2.0, Some((240.0, 100.0)), Some((480, 200)));
+        assert_eq!(mismatch.viewbox_aspect, Check::No);
+        assert_eq!(mismatch.legacy_aspect, Check::No);
+        // Pixel savings alone cannot establish eligibility.
+        assert_eq!(mismatch.theoretical_fourfold_pixel_saving, Check::Yes);
+        assert_eq!(
+            content_geometry(PhysicalRect::new(0.0, 0.0, 0.0, 24.0), 1.0, None, None).status,
+            BoxStatus::InvalidOrNonpositive,
+        );
+    }
+
+    #[test]
+    fn fixed_size_report_observes_actual_final_boxes_without_changing_discovery() {
+        let doc = Document::parse(
+            r#"<!doctype html><style>body{margin:0}section{width:120px}svg{display:block}</style>
+            <section><svg viewBox="0 0 240 160" style="width:50%;height:auto"><path d="M0 0H240V160H0Z"/></svg></section>
+            <svg viewBox="0 0 240 160" style="display:none;width:auto;height:auto"><path d="M0 0H240V160H0Z"/></svg>
+            <svg viewBox="0 0 96 64" style="width:2em;height:auto"><path d="M0 0H96V64H0Z"/></svg>
+            <svg viewBox="0 0 96 64" style="width:auto"><path d="M0 0H96V64H0Z"/></svg>"#,
+        );
+        for scale in [1.0, 2.0] {
+            let output = doc.render_reference(DocumentRenderOptions {
+                device_scale: scale,
+                ..DocumentRenderOptions::default()
+            });
+            let limits = ImageLimits::default();
+            let before = RasterPlan::discover(
+                doc.dom(),
+                &output.styles,
+                None,
+                limits,
+                |_| Color::BLACK,
+                scale,
+            );
+            let mut report = FixedSizeDiagnostics::default();
+            let after = RasterPlan::discover_with_size_diagnostics(
+                doc.dom(),
+                &output.styles,
+                None,
+                limits,
+                |_| Color::BLACK,
+                scale,
+                Some(&mut report),
+            );
+            let (Discovery::Ready(before), Discovery::Ready(after)) = (before, after) else {
+                panic!("generic fixed-size rejection fixture must remain wholly legacy");
+            };
+            assert_eq!(before, after);
+            assert_eq!(after.resources.len(), 4);
+            assert_eq!(report.signatures.values().sum::<usize>(), 4);
+            assert_eq!(report.owners.len(), 4);
+            assert_eq!(report.omitted, 0);
+            assert_eq!(
+                report.signatures.get(&AxisSignature {
+                    width: AxisKind::Percentage,
+                    height: AxisKind::Auto,
+                    width_hint: false,
+                    height_hint: false,
+                }),
+                Some(&1),
+            );
+            assert_eq!(
+                report.signatures.get(&AxisSignature {
+                    width: AxisKind::Auto,
+                    height: AxisKind::Pixels,
+                    width_hint: false,
+                    height_hint: true,
+                }),
+                Some(&1),
+            );
+            let counts =
+                report.geometry_counts(doc.dom(), &output.layout, scale, PhysicalPoint::default());
+            assert_eq!(counts.values().sum::<usize>(), 4);
+            assert_eq!(
+                counts
+                    .iter()
+                    .filter(|((_, geometry), _)| geometry.status == BoxStatus::NoReachableBox)
+                    .map(|(_, count)| count)
+                    .sum::<usize>(),
+                1
+            );
+            assert_eq!(
+                counts
+                    .iter()
+                    .filter(|((_, geometry), _)| geometry.status == BoxStatus::Positive)
+                    .map(|(_, count)| count)
+                    .sum::<usize>(),
+                3
+            );
+        }
     }
 }
