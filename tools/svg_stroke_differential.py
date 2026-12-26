@@ -75,13 +75,37 @@ def fixture(size,count,mode,owners=1,unique=False):
  for i in range(owners):parts.append(f'<div id="cell{i}" class="cell">'+svg(size,count,mode,i+1 if unique else 0)+'</div>')
  parts.append('</main>')
  return ''.join(parts)
-def quiet():
- start=time.monotonic()
+def cpu_stat(assigned):
+ # Per-CPU Linux tick counters (guest fields are already in user/nice).
+ # Read only cores assigned to this job; fail closed on missing counters.
+ out={}
+ for line in Path('/proc/stat').read_text().splitlines():
+  fields=line.split();name=fields[0] if fields else ''
+  if name.startswith('cpu') and name[3:].isdigit() and int(name[3:]) in assigned:
+   ticks=tuple(map(int,fields[1:9]));assert len(ticks)==8
+   out[int(name[3:])]=ticks
+ assert out.keys()==assigned,(tuple(sorted(assigned)),tuple(sorted(out)))
+ return out
+
+def quiet(evidence):
+ start=time.monotonic();assigned=set(os.sched_getaffinity(0));assert assigned
+ attempts=[]
  while True:
-  load=os.getloadavg()
-  if load[0]<=0.5*len(os.sched_getaffinity(0)) and load[1]<=0.5*len(os.sched_getaffinity(0)):return load
-  if time.monotonic()-start>60:raise RuntimeError('nonquiet host, stop without retry')
-  time.sleep(.5)
+  before=cpu_stat(assigned);time.sleep(.4);after=cpu_stat(assigned)
+  cores=[]
+  for cpu in sorted(assigned):
+   delta=[y-x for x,y in zip(before[cpu],after[cpu])]
+   assert all(t>=0 for t in delta),(cpu,delta)
+   total=sum(delta);assert total>0,(cpu,delta)
+   # Treat iowait as busy too, rather than admitting a resource-contended host.
+   busy=total-delta[3];steal=delta[7]
+   cores.append({'cpu':cpu,'ticks':delta,'total':total,'busy':busy,'steal':steal,'busy_fraction':busy/total,'steal_fraction':steal/total})
+  total=sum(x['total'] for x in cores);busy=sum(x['busy'] for x in cores)/total;steal=sum(x['steal'] for x in cores)/total
+  sample={'load_avg':list(os.getloadavg()),'assigned_cores':len(cores),'cores':cores,'busy_fraction':busy,'steal_fraction':steal,'max_core_busy':max(x['busy_fraction'] for x in cores),'max_core_steal':max(x['steal_fraction'] for x in cores)}
+  sample['quiet']=busy<=0.25 and sample['max_core_busy']<=0.50 and steal<=0.05 and sample['max_core_steal']<=0.05
+  attempts.append(sample);evidence.write_text(json.dumps(attempts,indent=2))
+  if sample['quiet']:return sample
+  if time.monotonic()-start>60:raise RuntimeError('instantaneous assigned CPU/steal not quiet, stop without retry')
 def pixels(a,b):
  d=ImageChops.difference(a,b);m=d.getchannel(0)
  for c in range(1,4):m=ImageChops.lighter(m,d.getchannel(c))
@@ -105,7 +129,7 @@ def observe(binary,case,d,index,root,deadline):
  env=dict(os.environ)
  for key in ('HTTP_PROXY','HTTPS_PROXY','ALL_PROXY','NO_PROXY','http_proxy','https_proxy','all_proxy','no_proxy','RENDER_RASTER_PROFILE','RENDER_STAGE_TIMING'):env.pop(key,None)
  env['RENDER_STAGE_TIMING']='1'
- load=quiet();png=p/'actual.png'
+ load=quiet(p/'quiet.json');png=p/'actual.png'
  cmd=['/usr/bin/prlimit','--as=1073741824','--cpu=10','--',str(binary),'--url',f.as_uri(),'--proxy','http://127.0.0.1:1','--out',str(png),'--width',str(width),'--height',str(height),'--dpr',str(d),'--wait-ms','10000','--print-health']
  usage=run_wait4(cmd,env,p/'stdout',p/'stderr',15)
  assert usage['returncode']==0 and not usage['timed_out'] and usage['peak_rss_kib']<=MAX_RSS_KIB,(name,d,index,'resource/process cap',usage)

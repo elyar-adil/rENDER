@@ -6374,8 +6374,8 @@ fn flush_number(number: &mut String, tokens: &mut Vec<PathToken>) {
 #[cfg(test)]
 mod bounded_stroke_tests {
     use super::{
-        ClipStack, Color, Raster, Segment, StrokeBounds, STROKE_MAX_SEGMENTS,
-        STROKE_SAFE_COORD, bounded_stroke_spans, push_device_rect_clip,
+        ClipStack, Color, Raster, STROKE_MAX_SEGMENTS, STROKE_SAFE_COORD, Segment, StrokeBounds,
+        bounded_stroke_spans, push_device_rect_clip,
     };
     use std::cell::RefCell;
 
@@ -6405,7 +6405,13 @@ mod bounded_stroke_tests {
         raster
     }
 
-    fn exact_stroke(segments: &[Segment], radius: f32, opacity: f32, clip: bool, accelerated: bool) {
+    fn exact_stroke(
+        segments: &[Segment],
+        radius: f32,
+        opacity: f32,
+        clip: bool,
+        accelerated: bool,
+    ) {
         let mut old = scene(clip);
         let mut new = scene(clip);
         let old_calls = RefCell::new(Vec::new());
@@ -6511,19 +6517,26 @@ mod bounded_stroke_tests {
             first_y: 0,
             last_y: 95,
         };
-        assert!(bounded_stroke_spans(
-            &vec![((0.0, 0.0), (1.0, 1.0)); STROKE_MAX_SEGMENTS + 1],
-            bounds,
-            1.0,
-        )
-        .is_none());
+        assert!(
+            bounded_stroke_spans(
+                &vec![((0.0, 0.0), (1.0, 1.0)); STROKE_MAX_SEGMENTS + 1],
+                bounds,
+                1.0,
+            )
+            .is_none()
+        );
         assert!(bounded_stroke_spans(&segments, bounds, STROKE_SAFE_COORD + 1.0).is_none());
-        assert!(bounded_stroke_spans(
-            &sparse_segments(73),
-            StrokeBounds { last_x: STROKE_SAFE_COORD as i64, ..bounds },
-            1.0,
-        )
-        .is_none());
+        assert!(
+            bounded_stroke_spans(
+                &sparse_segments(73),
+                StrokeBounds {
+                    last_x: STROKE_SAFE_COORD as i64,
+                    ..bounds
+                },
+                1.0,
+            )
+            .is_none()
+        );
     }
 }
 
