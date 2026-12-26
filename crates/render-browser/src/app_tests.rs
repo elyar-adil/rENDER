@@ -4071,6 +4071,102 @@ fn hover_invalidation_keeps_actual_state_and_rejects_stale_rule_summary() {
 }
 
 #[test]
+fn active_invalidation_updates_chain_and_fails_closed_for_stale_or_dynamic_rules() {
+    let (mut app, tab) = headless_app_with(
+        "<!doctype html><style id=sheet>div:hover {color:red}</style><div id=parent><div id=child>text</div></div>",
+    );
+    let page = app.pages.get_mut(&tab).unwrap();
+    let (parent, child) = {
+        let dom = page.page.document().dom();
+        (find_id(dom, "parent"), find_id(dom, "child"))
+    };
+    let viewport = WindowSize::new(800, 600);
+    let mut identity = test_render_identity(tab, page.document_serial, 1, viewport, 0.0);
+    identity.dom_revision = page.page.document().dom().revision().as_u64();
+    identity.external_styles_generation = page.external_styles_generation;
+    page.requested_viewport = viewport;
+    page.committed_render = Some(identity);
+    page.styles_resolved = true;
+    let output = page
+        .page
+        .document()
+        .render_reference(DocumentRenderOptions::default());
+    assert!(!output.hover_dependencies.active_may_affect());
+    page.hover_dependencies = Some((identity, output.hover_dependencies));
+
+    // No parsed stylesheet can observe active, not an excuse to omit actual
+    // state. Hover retains its original separate dependency behavior.
+    assert!(!page.set_active(Some(child)));
+    assert!(page.interaction.active.contains(&child));
+    assert!(page.interaction.active.contains(&parent));
+    assert!(page.set_hovered(Some(child)));
+    assert!(!page.set_active(None));
+    assert!(page.interaction.active.is_empty());
+
+    page.render_dirty = true;
+    assert!(page.set_active(Some(child)));
+    page.render_dirty = false;
+    page.expected_render = Some(identity);
+    assert!(page.set_active(None));
+    page.expected_render = None;
+    page.expected_compositor = Some(identity);
+    assert!(page.set_active(Some(child)));
+    page.expected_compositor = None;
+    page.styles_resolved = false;
+    assert!(page.set_active(None));
+    page.styles_resolved = true;
+    page.external_styles_generation += 1;
+    assert!(page.set_active(Some(child)));
+    page.external_styles_generation = identity.external_styles_generation;
+    page.requested_viewport = WindowSize::new(801, 600);
+    assert!(page.set_active(None));
+    page.requested_viewport = viewport;
+
+    // Active state survives the optimized press while a script inserts an
+    // active rule. The DOM revision invalidates the old absence proof.
+    assert!(!page.set_active(Some(child)));
+    page.page
+        .queue_script(
+            "document.getElementById('sheet').sheet.insertRule('div:active { color: blue }', 0)",
+        )
+        .unwrap();
+    assert!(page.run_page_turns().0);
+    assert!(page.interaction.active.contains(&child));
+    assert_ne!(
+        page.page.document().dom().revision().as_u64(),
+        identity.dom_revision
+    );
+    assert!(page.set_active(None));
+    identity.dom_revision = page.page.document().dom().revision().as_u64();
+    page.committed_render = Some(identity);
+    let output = page
+        .page
+        .document()
+        .render_reference(DocumentRenderOptions::default());
+    assert!(output.hover_dependencies.active_may_affect());
+    page.hover_dependencies = Some((identity, output.hover_dependencies));
+    assert!(page.set_active(Some(child)));
+    assert!(page.set_active(None));
+
+    // Removing the rule only unlocks the fast path after a fresh summary.
+    page.page
+        .queue_script("document.getElementById('sheet').sheet.deleteRule(0)")
+        .unwrap();
+    assert!(page.run_page_turns().0);
+    assert!(page.set_active(Some(child)));
+    identity.dom_revision = page.page.document().dom().revision().as_u64();
+    page.committed_render = Some(identity);
+    let output = page
+        .page
+        .document()
+        .render_reference(DocumentRenderOptions::default());
+    assert!(!output.hover_dependencies.active_may_affect());
+    page.hover_dependencies = Some((identity, output.hover_dependencies));
+    assert!(!page.set_active(None));
+    assert!(page.interaction.active.is_empty());
+}
+
+#[test]
 fn a_full_frame_payload_carries_all_host_interaction_state() {
     let fonts = Arc::new(SystemFontBackend::load().expect("system fonts load"));
     let (render_worker, started, log, gate) = gated_render_worker();
