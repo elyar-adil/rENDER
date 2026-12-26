@@ -273,6 +273,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
