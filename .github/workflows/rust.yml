@@ -513,7 +513,7 @@ jobs:
           set -euo pipefail
           git rev-parse HEAD
           git rev-parse HEAD^{tree}
-          test "$(git rev-parse HEAD^^)" = b92dc3c7cade77bfedc1c186eefec984201cbea6
+          test "$(git rev-parse HEAD^2^)" = b92dc3c7cade77bfedc1c186eefec984201cbea6
           test "$(git hash-object crates/render-browser/src/stale_scene_pair_tests.rs)" = 3fb1051d5c4c2701cea8996715bef249e490d3c4
           test ! -e "$CARGO_TARGET_DIR"
           cargo test --locked --release -p render-browser --lib compositor::fractional_tests:: -- --nocapture --test-threads=1 2>&1 | tee fractional-worker.log

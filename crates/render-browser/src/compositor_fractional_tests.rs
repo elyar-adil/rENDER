@@ -44,15 +44,21 @@ fn pages() -> [(&'static str, String); 3] {
     [
         (
             "fixed_sticky",
-            format!("<!doctype html><style>{css}</style><header id=fixed><button id=fixed-button>Fixed</button></header><main><section id=feed><div style='height:40px'></div><header id=sticky><button id=sticky-button>Sticky</button></header>{rows}</section></main>"),
+            format!(
+                "<!doctype html><style>{css}</style><header id=fixed><button id=fixed-button>Fixed</button></header><main><section id=feed><div style='height:40px'></div><header id=sticky><button id=sticky-button>Sticky</button></header>{rows}</section></main>"
+            ),
         ),
         (
             "nested_static",
-            format!("<!doctype html><style>{css}</style><main><div id=nest><div class=nested-row id=nested-red style='background:#c81919'></div><div class=nested-row style='background:#19b432'></div><div class=nested-row id=nested-blue style='background:#2341d2'></div><div class=nested-row style='background:#e6c819'></div><div class=nested-row style='background:#8c3caa'></div></div>{rows}</main>"),
+            format!(
+                "<!doctype html><style>{css}</style><main><div id=nest><div class=nested-row id=nested-red style='background:#c81919'></div><div class=nested-row style='background:#19b432'></div><div class=nested-row id=nested-blue style='background:#2341d2'></div><div class=nested-row style='background:#e6c819'></div><div class=nested-row style='background:#8c3caa'></div></div>{rows}</main>"
+            ),
         ),
         (
             "gradient_image",
-            format!("<!doctype html><style>{css}</style><main><section id=gradient style='height:310px;margin:10px 18px;background:linear-gradient(37deg,#1a73b4,#cadff1)'><img id=authored-image src='{IMAGE_URL}' width=180 height=180 style='margin:22px 24px'></section>{rows}</main>"),
+            format!(
+                "<!doctype html><style>{css}</style><main><section id=gradient style='height:310px;margin:10px 18px;background:linear-gradient(37deg,#1a73b4,#cadff1)'><img id=authored-image src='{IMAGE_URL}' width=180 height=180 style='margin:22px 24px'></section>{rows}</main>"
+            ),
         ),
     ]
 }
@@ -71,9 +77,7 @@ fn image_resources(document: &Document, dpr: f32) -> ImageResources {
     let mut resources = ImageResources::default();
     if let Some(owner) = image {
         let pixels = (0_u8..16)
-            .flat_map(|y| {
-                (0_u8..16).map(move |x| Color::rgb(32 + x * 11, 48 + y * 9, 150))
-            })
+            .flat_map(|y| (0_u8..16).map(move |x| Color::rgb(32 + x * 11, 48 + y * 9, 150)))
             .collect();
         let dpr_milli = match dpr.to_bits() {
             bits if bits == 1.0_f32.to_bits() => 1000,
@@ -520,7 +524,10 @@ fn actual_fractional_worker_matrix_matches_full_raw_reference() {
     assert_eq!(fractional_count + matrix_integer_count, 144);
     assert_eq!(control_generation, 72);
     assert_eq!(integer_old.len(), 72);
-    assert!(old_failures > 0, "original fractional mismatch actually reproduced");
+    assert!(
+        old_failures > 0,
+        "original fractional mismatch actually reproduced"
+    );
     let (old_median, old_p95) = quantiles(&mut integer_old);
     let (new_median, new_p95) = quantiles(&mut integer_new);
     // Old direct band work and new worker render time exclude scheduler wait.
@@ -550,7 +557,12 @@ fn invalid_physical_offsets_and_missing_exact_scene_fail_closed() {
         .enumerate()
     {
         let generation = u64::try_from(index + 1).expect("small fixture");
-        submit(&worker, &scene, identity(&scene, 38, generation, 2.0, y), true);
+        submit(
+            &worker,
+            &scene,
+            identity(&scene, 38, generation, 2.0, y),
+            true,
+        );
         assert!(matches!(
             completion(&worker, 38, generation).result,
             Err(RenderFailure::Task(_))
@@ -597,7 +609,12 @@ fn actual_fractional_cpu_raster_cancellation_does_not_publish() {
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     *RASTER_GATE.lock().expect("raster gate") = Some((entered_tx, release_rx));
-    submit(&worker, &scene, identity(&scene, CANCEL_TAB, 1, 1.0, 16.25), true);
+    submit(
+        &worker,
+        &scene,
+        identity(&scene, CANCEL_TAB, 1, 1.0, 16.25),
+        true,
+    );
     entered_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("actual CPU RasterControl check");
