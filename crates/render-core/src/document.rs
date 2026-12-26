@@ -7587,7 +7587,10 @@ mod tests {
             };
             let initial = document.render_reference(options);
             assert_eq!(
-                initial.styles[&native].typed("appearance").unwrap().to_css(),
+                initial.styles[&native]
+                    .typed("appearance")
+                    .unwrap()
+                    .to_css(),
                 "auto"
             );
             assert_eq!(
@@ -7595,7 +7598,10 @@ mod tests {
                 "none"
             );
             assert_eq!(
-                initial.styles[&accent].typed("accent-color").unwrap().to_css(),
+                initial.styles[&accent]
+                    .typed("accent-color")
+                    .unwrap()
+                    .to_css(),
                 "rgb(212, 60, 33)"
             );
             let crop = |output: &DocumentRenderOutput, x| {

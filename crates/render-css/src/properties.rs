@@ -5518,8 +5518,16 @@ mod tests {
             parse("accent-color", "currentColor").to_css(),
             "currentcolor"
         );
-        assert!(parse_typed_property("appearance", "bogus").unwrap().is_err());
-        assert!(parse_typed_property("accent-color", "auto red").unwrap().is_err());
+        assert!(
+            parse_typed_property("appearance", "bogus")
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            parse_typed_property("accent-color", "auto red")
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[test]

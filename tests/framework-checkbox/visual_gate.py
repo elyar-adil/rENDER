@@ -182,7 +182,7 @@ def capture(driver,stage,o,events):
          'transformSamples':[page_pixel(image,o,435,46),page_pixel(image,o,455,54)]}
 
 def collect_visual(engine,origin):
- folder=OUT/engine;driver=None;steps=[]
+ folder=OUT/engine;driver=None;steps=[];initial_presentation=None
  try:
   driver=Native('visual',origin,folder) if engine=='render' else Chrome('visual',origin,folder)
   o=driver.setup()
@@ -190,7 +190,34 @@ def collect_visual(engine,origin):
   assert o['controls']['indeterminate'][:3]==[False,False,True]
   assert o['controls']['disabled'][0] and o['controls']['denied'][0] and o['controls']['legend'][0]
   assert o['styles']['none'][0]=='none' and o['styles']['custom'][0]=='none'
-  steps.append(capture(driver,'initial',o,[]))
+  # Preserve both the first observed presentation and an independently
+  # settled initial frame. No input, DOM write, marker, or expected-pixel wait
+  # is performed here. The fixed 600 ms settling also applies if the first
+  # image already looks correct; the mandatory visual assertions still use
+  # the settled initial and do not choose an image by its colors.
+  observations,events,errors=driver.read()
+  assert not errors and not events,(errors,events)
+  first=observations[-1]
+  assert first['controls']==o['controls'] and first['boxes']==o['boxes'] and first['viewport']==o['viewport']
+  started=time.monotonic()
+  immediate=capture(driver,'initial-immediate',first,[])
+  first_elapsed=(time.monotonic()-started)*1000
+  initial_presentation={'immediate':immediate,'settled':None,'immediate_capture_elapsed_ms':first_elapsed,'fixed_settle_ms':600}
+  time.sleep(.60)
+  observations,events,errors=driver.read()
+  assert not errors and not events,(errors,events)
+  settled=observations[-1]
+  assert settled['controls']==first['controls'] and settled['boxes']==first['boxes'] and settled['viewport']==first['viewport']
+  initial=capture(driver,'initial',settled,[])
+  settled_elapsed=(time.monotonic()-started)*1000
+  observations,events,errors=driver.read()
+  assert not errors and not events,(errors,events)
+  latest=observations[-1]
+  assert latest['controls']==first['controls'] and latest['boxes']==first['boxes'] and latest['viewport']==first['viewport']
+  initial_presentation.update({'settled':initial,'settled_capture_elapsed_ms':settled_elapsed,
+                               'no_interaction':True,'same_dom_geometry':True,
+                               'mixed_pixel_changed_without_input':immediate['rois']['indeterminate']['sha256']!=initial['rois']['indeterminate']['sha256']})
+  steps.append(initial)
   for stage,id,checked,indeterminate in STEPS:
    oo,ee,err=driver.read()
    assert not err,err
@@ -210,9 +237,9 @@ def collect_visual(engine,origin):
    oo,ee,err=driver.read();assert not err,err
    if id in ('disabled','denied'):assert not any(x[1]==id for x in ee[n:]),ee[n:]
    steps.append(capture(driver,stage,oo[-1],ee[n:]))
-  report={'engine':engine,'status':'observed','steps':steps}
+  report={'engine':engine,'status':'observed','steps':steps,'initial_presentation':initial_presentation}
  except Exception as exc:
-  traceback.print_exc();report={'engine':engine,'status':'setup-or-observation-failure','error':repr(exc),'steps':steps}
+  traceback.print_exc();report={'engine':engine,'status':'setup-or-observation-failure','error':repr(exc),'steps':steps,'initial_presentation':initial_presentation}
  finally:
   if driver is not None:
    try:driver.close()

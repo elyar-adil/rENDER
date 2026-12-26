@@ -19,10 +19,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^^)" = ba1ecbaaa6389204913deed8ca8d2f4fbf6281bb
-          test "$(git rev-parse 'HEAD^1^{tree}')" = 21422dad0971da323411438f5622020a9ca62b31
-          test "$(git diff --name-only HEAD^1 HEAD)" = "$(printf '%s\n' .github/workflows/validation-framework-checkbox.yml tests/framework-checkbox/build.sh tests/framework-checkbox/gate.py tests/framework-checkbox/package-lock.json tests/framework-checkbox/package.json tests/framework-checkbox/serve.py tests/framework-checkbox/src/react.jsx tests/framework-checkbox/src/vue.js tests/framework-checkbox/visual_gate.py tests/framework-checkbox/web/app.css tests/framework-checkbox/web/observe.js tests/framework-checkbox/web/plain.html tests/framework-checkbox/web/visual.html tests/framework-checkbox/wpt_synthetic_click.py tests/framework-core-router/build.sh tests/framework-core-router/native_gate.py tests/framework-core-router/package-lock.json tests/framework-core-router/package.json tests/framework-core-router/serve.py tests/framework-core-router/src/react-core.jsx tests/framework-core-router/src/react-router.jsx tests/framework-core-router/src/vue-core.js tests/framework-core-router/src/vue-router.js tests/framework-core-router/web/app.css tests/framework-core-router/web/observe.js)"
-          test "$(git diff --name-only HEAD^1 HEAD)" = "$(git diff --diff-filter=A --name-only HEAD^1 HEAD)"
+          test "$(git rev-parse HEAD^1)" = 3f07578923bf818b3c87ceb05ec868919659bcaa
+          test "$(git rev-parse HEAD^2^)" = ba1ecbaaa6389204913deed8ca8d2f4fbf6281bb
+          test "$(git rev-parse 'HEAD^2^{tree}')" = c1b9c74793c3528a17ba345207ac1c167d58c7e1
+          test "$(git diff --name-only HEAD^2 HEAD)" = "$(printf '%s\n' .github/workflows/validation-framework-checkbox.yml tests/framework-checkbox/build.sh tests/framework-checkbox/gate.py tests/framework-checkbox/package-lock.json tests/framework-checkbox/package.json tests/framework-checkbox/serve.py tests/framework-checkbox/src/react.jsx tests/framework-checkbox/src/vue.js tests/framework-checkbox/visual_gate.py tests/framework-checkbox/web/app.css tests/framework-checkbox/web/observe.js tests/framework-checkbox/web/plain.html tests/framework-checkbox/web/visual.html tests/framework-checkbox/wpt_synthetic_click.py tests/framework-core-router/build.sh tests/framework-core-router/native_gate.py tests/framework-core-router/package-lock.json tests/framework-core-router/package.json tests/framework-core-router/serve.py tests/framework-core-router/src/react-core.jsx tests/framework-core-router/src/react-router.jsx tests/framework-core-router/src/vue-core.js tests/framework-core-router/src/vue-router.js tests/framework-core-router/web/app.css tests/framework-core-router/web/observe.js)"
+          test "$(git diff --name-only HEAD^2 HEAD)" = "$(git diff --diff-filter=A --name-only HEAD^2 HEAD)"
   format-review:
     needs: guard
     runs-on: ubuntu-24.04

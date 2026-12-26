@@ -62,9 +62,10 @@ impl CheckboxVisual {
             Color::rgb(0, 104, 215)
         };
         let accent = match style.typed("accent-color") {
-            Some(TypedPropertyValue::AccentColor(AccentColor::Color(color))) => {
-                over_opaque(palette.resolve(color.clone(), current_color), palette.canvas)
-            }
+            Some(TypedPropertyValue::AccentColor(AccentColor::Color(color))) => over_opaque(
+                palette.resolve(color.clone(), current_color),
+                palette.canvas,
+            ),
             _ => default_accent,
         };
         let outline = if palette.dark {
@@ -210,10 +211,8 @@ impl CheckboxVisual {
 fn over_opaque(accent: Color, canvas: Color) -> Color {
     fn component(foreground: u8, background: u8, alpha: u8) -> u8 {
         let alpha = u16::from(alpha);
-        let value = (u16::from(foreground) * alpha
-            + u16::from(background) * (255 - alpha)
-            + 127)
-            / 255;
+        let value =
+            (u16::from(foreground) * alpha + u16::from(background) * (255 - alpha) + 127) / 255;
         u8::try_from(value).unwrap_or(255)
     }
     Color::rgb(
