@@ -14,4 +14,7 @@
  document.addEventListener('DOMContentLoaded',()=>{later('dom-ready');new MutationObserver(()=>later('mutation')).observe(document.getElementById('app'),{subtree:true,childList:true,attributes:true,characterData:true});});
  for(const type of ['pointerdown','mousedown','pointerup','mouseup','click','dblclick','input','compositionstart','compositionend'])document.addEventListener(type,e=>{console.log('FRAMEWORK_EVENT '+JSON.stringify({type,id:e.target&&e.target.id,trusted:e.isTrusted,detail:e.detail??null,button:e.button??null,shift:e.shiftKey??false,data:e.data??null}));later(type)},true);
  window.addEventListener('resize',()=>later('resize'));window.addEventListener('scroll',()=>later('scroll'));window.addEventListener('popstate',()=>later('popstate'));
+ // Read-only viewport/state polling for the native test readiness race.
+ // This does not manufacture a resize event or change any original acceptance assertion.
+ setInterval(()=>snap('heartbeat'),250);
 })();

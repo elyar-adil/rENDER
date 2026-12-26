@@ -726,6 +726,19 @@ impl Dom {
             .is_some_and(|state| state.indeterminate)
     }
 
+    /// HTML input cloning steps copy live state to the new detached input.
+    /// The clean/dirty distinction and indeterminateness are preserved without
+    /// manufacturing attribute mutations on the clone.
+    pub fn copy_input_checked_state_for_clone(&mut self, source: NodeId, copy: NodeId) {
+        if self.is_html_input(source)
+            && self.is_html_input(copy)
+            && self.parent(copy).is_none()
+            && let Some(state) = self.input_checked_states.get(&source).copied()
+        {
+            self.input_checked_states.insert(copy, state);
+        }
+    }
+
     /// Set live checkbox checkedness and its dirty flag, without editing attributes.
     pub fn set_checkbox_checked(&mut self, node: NodeId, checked: bool) {
         if !self.is_checkbox(node) {

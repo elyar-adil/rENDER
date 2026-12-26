@@ -216,14 +216,33 @@ impl JsRuntime {
     /// Native callers can override them with the actual pointer data.
     pub(in crate::runtime) fn initialize_click_properties(&mut self, event: ObjectId) {
         for name in [
-            "screenX", "screenY", "clientX", "clientY", "pageX", "pageY", "offsetX", "offsetY",
-            "x", "y", "movementX", "movementY", "button", "buttons", "detail", "pressure",
-            "tangentialPressure", "tiltX", "tiltY", "twist",
+            "screenX",
+            "screenY",
+            "clientX",
+            "clientY",
+            "pageX",
+            "pageY",
+            "offsetX",
+            "offsetY",
+            "x",
+            "y",
+            "movementX",
+            "movementY",
+            "button",
+            "buttons",
+            "detail",
+            "pressure",
+            "tangentialPressure",
+            "tiltX",
+            "tiltY",
+            "twist",
         ] {
-            self.realm.set_property(event, name.to_owned(), JsValue::Number(0.0));
+            self.realm
+                .set_property(event, name.to_owned(), JsValue::Number(0.0));
         }
         for name in ["ctrlKey", "shiftKey", "altKey", "metaKey", "isPrimary"] {
-            self.realm.set_property(event, name.to_owned(), JsValue::Boolean(false));
+            self.realm
+                .set_property(event, name.to_owned(), JsValue::Boolean(false));
         }
         for (name, value) in [
             ("pointerId", JsValue::Number(-1.0)),

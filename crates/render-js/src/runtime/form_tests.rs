@@ -258,7 +258,9 @@ fn an_html_collection_names_its_items_by_id_and_name() {
 #[test]
 fn input_checked_webidl_accessors_are_inherited_and_own_overrides_work() {
     assert_eq!(
-        run(PAGE, r"
+        run(
+            PAGE,
+            r"
             var c = document.createElement('input'); c.type = 'checkbox';
             var d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
             log.push(typeof d.get, typeof d.set, d.enumerable, d.configurable);
@@ -273,7 +275,8 @@ fn input_checked_webidl_accessors_are_inherited_and_own_overrides_work() {
             log.push(c.checked, c.defaultChecked, c.hasAttribute('checked'), c.matches(':checked'));
             var cloned = c.cloneNode();
             log.push(cloned.checked, cloned.defaultChecked);
-        "),
+        "
+        ),
         "function,function,true,true,false,setter,true,false,false,TypeError,setter,false,true,true,false,false,true"
     );
 }
@@ -281,7 +284,9 @@ fn input_checked_webidl_accessors_are_inherited_and_own_overrides_work() {
 #[test]
 fn live_checkbox_state_invalidates_selectors_without_author_mutation_records() {
     assert_eq!(
-        run(PAGE, r"
+        run(
+            PAGE,
+            r"
             var c = document.createElement('input'); c.type = 'checkbox';
             document.body.appendChild(c);
             var observer = new MutationObserver(function() {});
@@ -290,23 +295,77 @@ fn live_checkbox_state_invalidates_selectors_without_author_mutation_records() {
             log.push(c.matches(':checked'), observer.takeRecords().length);
             c.defaultChecked = true;
             log.push(c.matches(':checked'), observer.takeRecords().length);
+            c.indeterminate = false;
+            log.push(c.matches(':checked'), observer.takeRecords().length);
             c.checked = false;
             log.push(c.matches(':checked'), c.hasAttribute('checked'), observer.takeRecords().length);
-        "),
-        "true,0,true,1,false,true,0"
+        "
+        ),
+        "false,0,false,1,true,0,false,true,0"
     );
 }
 
 #[test]
 fn legacy_radio_attribute_behavior_is_unchanged() {
     assert_eq!(
-        run(PAGE, r"
+        run(
+            PAGE,
+            r"
             var radio = document.forms.f1.radio[0];
             radio.checked = true;
             log.push(radio.checked, radio.getAttribute('checked'), radio.defaultChecked);
             radio.checked = false;
             log.push(radio.checked, radio.hasAttribute('checked'), radio.defaultChecked);
-        "),
+        "
+        ),
         "true,true,true,false,false,false"
+    );
+}
+
+#[test]
+fn same_turn_mutation_observers_do_not_receive_pre_observe_or_live_state_records() {
+    assert_eq!(
+        run(
+            PAGE,
+            r"
+            var c = document.createElement('input'); c.type = 'checkbox';
+            var older = new MutationObserver(function() {});
+            var newer = new MutationObserver(function() {});
+            older.observe(c, {attributes:true});
+            c.setAttribute('data-before', 'one');
+            c.checked = true; c.indeterminate = true;
+            newer.observe(c, {attributes:true});
+            log.push(older.takeRecords().map(r => r.attributeName).join(';'));
+            log.push(newer.takeRecords().length);
+            c.defaultChecked = true;
+            c.checked = false; c.indeterminate = false;
+            log.push(older.takeRecords().map(r => r.attributeName).join(';'));
+            log.push(newer.takeRecords().map(r => r.attributeName).join(';'));
+            older.disconnect(); newer.disconnect();
+        "
+        ),
+        "data-before,0,checked,checked"
+    );
+}
+
+#[test]
+fn clone_and_import_preserve_dirty_checkedness_and_indeterminateness() {
+    assert_eq!(
+        run(
+            PAGE,
+            r"
+            var c = document.createElement('input'); c.type = 'checkbox';
+            c.defaultChecked = true; c.checked = false; c.indeterminate = true;
+            var clone = c.cloneNode(), imp = document.importNode(c, false);
+            log.push(clone.checked, clone.defaultChecked, clone.indeterminate);
+            log.push(imp.checked, imp.defaultChecked, imp.indeterminate);
+            c.checked = true; clone.defaultChecked = false;
+            log.push(c.checked, clone.checked, clone.defaultChecked, imp.checked);
+            var clean = document.createElement('input'); clean.type = 'checkbox';
+            var cleanClone = clean.cloneNode(); cleanClone.defaultChecked = true;
+            log.push(cleanClone.checked);
+        "
+        ),
+        "false,true,true,false,true,true,true,false,false,false,true"
     );
 }

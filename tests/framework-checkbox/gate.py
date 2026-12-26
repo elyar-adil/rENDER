@@ -212,7 +212,10 @@ def check_reference(reports):
  assert edges['nested'][1:]==[False,True] and ['redispatch','InvalidStateError'] in edges['nested'][0],edges
  assert edges['disabled'][1] is True and [e[0] for e in edges['disabled'][0]]==['click','input','change'],edges
  assert edges['detached'][1] is True and [e[0] for e in edges['detached'][0]]==['click'],edges
- assert edges['dirty'][:3]==[[True,0],[True,['checked']],[False,True,0]],edges
+ assert edges['canceledDirty']==[False,True,False,False],edges
+ assert edges['dirty']==[[False,0],[False,['checked']],[False,True,0],[False,True,True],[False,True,True]],edges
+ assert edges['checkedAfterClear']==[True,0],edges
+ assert edges['observerTiming']==[['data-before'],[],['checked'],['checked']],edges
  assert edges['descriptor']==['function','function',True,True,True,1,True],edges
  assert edges['brand']==[False,True] and edges['fieldset']==[True,False],edges
  for kind in ['react','vue']:

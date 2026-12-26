@@ -232,7 +232,9 @@ impl JsRuntime {
             | NativeFunction::InputIndeterminateSet => {
                 let node = self.require_node(receiver)?;
                 if !dom.is_html_input(node) {
-                    return Err(JsError::type_error("incompatible HTMLInputElement receiver"));
+                    return Err(JsError::type_error(
+                        "incompatible HTMLInputElement receiver",
+                    ));
                 }
                 let value = arguments.first().is_some_and(JsValue::is_truthy);
                 match function {
@@ -1050,13 +1052,7 @@ pub(in crate::runtime) fn node_attribute_property(property: &str) -> Option<&str
 pub(in crate::runtime) fn node_boolean_property(property: &str) -> bool {
     matches!(
         property,
-        "disabled"
-            | "selected"
-            | "readOnly"
-            | "required"
-            | "multiple"
-            | "autofocus"
-            | "autoFocus"
+        "disabled" | "selected" | "readOnly" | "required" | "multiple" | "autofocus" | "autoFocus"
     )
 }
 
@@ -1495,6 +1491,7 @@ impl JsRuntime {
                 for (name, value) in attributes {
                     dom.set_attribute(copy, name, value)?;
                 }
+                dom.copy_input_checked_state_for_clone(node, copy);
                 copy
             }
             CloneSource::Text(data) => {
