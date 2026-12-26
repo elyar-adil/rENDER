@@ -4802,12 +4802,29 @@ fn apply_filter_effect(surface: &mut Surface, effect: &FilterEffect) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // The unchanged full-loop behavior is kept only for exact A/B tests.
+    static REFERENCE_COLOR_FILTERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn apply_filter_effect_full(surface: &mut Surface, effect: &FilterEffect) {
+    // A canonical zero RGBA pixel stays exactly zero under these three
+    // component-wise operations, including saturating NaN/overflow casts.
+    // Never skip alpha-zero pixels carrying hidden RGB: their raw channels
+    // still have to be transformed in operation order.
+    #[cfg(test)]
+    let skip_transparent = !REFERENCE_COLOR_FILTERS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let skip_transparent = true;
     for operation in &effect.operations {
         match operation {
             FilterOperation::Blur(sigma) => blur_surface(surface, *sigma),
             FilterOperation::Brightness(amount) => {
                 for pixel in surface.pixels_mut() {
+                    if skip_transparent && *pixel == Color::TRANSPARENT {
+                        continue;
+                    }
                     let scale =
                         |channel: u8| -> u8 { clamped_rounded_u8(f32::from(channel) * amount) };
                     *pixel = Color::rgba(
@@ -4821,6 +4838,9 @@ fn apply_filter_effect_full(surface: &mut Surface, effect: &FilterEffect) {
             FilterOperation::Grayscale(amount) => {
                 let amount = amount.clamp(0.0, 1.0);
                 for pixel in surface.pixels_mut() {
+                    if skip_transparent && *pixel == Color::TRANSPARENT {
+                        continue;
+                    }
                     let red = f32::from(pixel.red);
                     let green = f32::from(pixel.green);
                     let blue = f32::from(pixel.blue);
@@ -4836,6 +4856,9 @@ fn apply_filter_effect_full(surface: &mut Surface, effect: &FilterEffect) {
             FilterOperation::Saturate(amount) => {
                 let saturation = amount.max(0.0);
                 for pixel in surface.pixels_mut() {
+                    if skip_transparent && *pixel == Color::TRANSPARENT {
+                        continue;
+                    }
                     let red = f32::from(pixel.red);
                     let green = f32::from(pixel.green);
                     let blue = f32::from(pixel.blue);
@@ -6154,6 +6177,8 @@ fn intersection(first: Option<PhysicalRect>, second: PhysicalRect) -> Option<Phy
     (right > left && bottom > top).then(|| PhysicalRect::new(left, top, right - left, bottom - top))
 }
 
+#[cfg(test)]
+mod color_filter_sparse_tests;
 #[cfg(test)]
 mod gradient_clip_interior_tests;
 #[cfg(test)]
