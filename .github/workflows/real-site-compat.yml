@@ -1,0 +1,36 @@
+name: Real-site compatibility gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-real-site:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install renderer dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core \
+            fonts-liberation fonts-noto-cjk
+
+      - name: Check fixture markup contract
+        run: python3 tests/test_real_site_capabilities.py
+
+      - name: Check engine layout and resource contract
+        run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --test real_site_capabilities
+
+      - name: Produce render-diff report
+        run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --test render_diff -- --nocapture
+
