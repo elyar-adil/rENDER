@@ -295,6 +295,7 @@ def main():
     parser=argparse.ArgumentParser()
     for key in ("headless","perf","native","out"):
         parser.add_argument("--"+key,type=Path,required=True)
+    parser.add_argument("--native-diagnostics-only",action="store_true")
     args=parser.parse_args()
     for p in (args.headless,args.perf,args.native,args.out):
         require(p.is_absolute() and p.exists(), f"missing absolute input {p}")
@@ -353,15 +354,20 @@ def main():
         emit("UX_PROVENANCE",fixtures=EXPECTED_PAGES,assets=EXPECTED_IMAGES,
              binary_sha256={name:hashlib.file_digest(path.open("rb"),"sha256").hexdigest()
                             for name,path in (("headless",args.headless),("perf",args.perf),("native",args.native))})
-        control_urls={name:f"http://127.0.0.1:{server.server_port}/{name}.html" for name in controls}
-        script_control_suite(args.headless,control_urls,output)
-        cold_suite(args.headless,urls,output)
-        warm_suite(args.perf,page_paths,output)
-        optional_perf(args.perf,output)
         from native import run_native
-        run_native(args.native,urls,output)
-        emit("UX_COMPLETE",cold_pages=4,dprs=[1,2],cold_repeats=COLD_REPEATS,
-             native_pages=2,raw_headless_and_native_exact=True)
+        if args.native_diagnostics_only:
+            emit("UX_NATIVE_DIAGNOSTIC_SCOPE",scope="focused same-state restoration diagnostic; no repeated headless timing")
+            run_native(args.native,urls,output)
+            emit("UX_NATIVE_DIAGNOSTIC_COMPLETE",native_pages=2,raw_native_exact=True)
+        else:
+            control_urls={name:f"http://127.0.0.1:{server.server_port}/{name}.html" for name in controls}
+            script_control_suite(args.headless,control_urls,output)
+            cold_suite(args.headless,urls,output)
+            warm_suite(args.perf,page_paths,output)
+            optional_perf(args.perf,output)
+            run_native(args.native,urls,output)
+            emit("UX_COMPLETE",cold_pages=4,dprs=[1,2],cold_repeats=COLD_REPEATS,
+                 native_pages=2,raw_headless_and_native_exact=True)
     finally:
         server.shutdown()
         server.server_close()

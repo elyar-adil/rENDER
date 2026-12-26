@@ -1,4 +1,4 @@
-name: Exact production mixed UX baseline
+name: Exact production native restoration diagnostic
 on:
   push:
     branches: [validation/mixed-ux-baseline]
@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - name: Verify exact production parent and baseline-only overlay
         run: |
@@ -24,17 +24,21 @@ jobs:
           base=3b2c9cf260e230212618d1b8fb866a333eb92fea
           test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          runtime=3d11439c492ec70444a6fbdd0ef8fe9575fc26bc
           correction=d3a7b0c17c66ed5ebe39cee5992d0afb29fa30a2
           previous=ed5f91a5816abb889329bb84b1dbb3aa28fecb49
-          test "$(git rev-parse HEAD~1)" = "$correction"
-          test "$(git rev-parse HEAD~2)" = "$previous"
-          test "$(git rev-parse HEAD~3)" = "$base"
+          test "$(git rev-parse HEAD~1)" = "$runtime"
+          test "$(git rev-parse HEAD~2)" = "$correction"
+          test "$(git rev-parse HEAD~3)" = "$previous"
+          test "$(git rev-parse HEAD~4)" = "$base"
+          test "$(git rev-parse "${runtime}^{tree}")" = 0e19c3c7a42353fa97d9711f8bae0840308a1b14
           test "$(git rev-parse "${correction}^{tree}")" = 1449b2d0ec159b100967ab9ffdebb851811b0e23
           test "$(git rev-parse "${previous}^{tree}")" = fb31dea30487860a60216e875a003fc305d52304
           test "$(git rev-parse "${base}^{tree}")" = b4c17143ac852563558fc849a199813cea6b04ba
           test "$(git diff --name-only "$base" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validate-mixed-ux-baseline.yml tools/gfx/mixed_ux_baseline/fixtures.py tools/gfx/mixed_ux_baseline/native.py tools/gfx/mixed_ux_baseline/run.py | LC_ALL=C sort)"
-          test "$(git diff --name-only "$previous" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/validate-mixed-ux-baseline.yml tools/gfx/mixed_ux_baseline/fixtures.py tools/gfx/mixed_ux_baseline/run.py | LC_ALL=C sort)"
-          test "$(git diff --name-only "$correction" HEAD)" = .github/workflows/validate-mixed-ux-baseline.yml
+          test "$(git diff --name-only "$previous" "$correction" | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/validate-mixed-ux-baseline.yml tools/gfx/mixed_ux_baseline/fixtures.py tools/gfx/mixed_ux_baseline/run.py | LC_ALL=C sort)"
+          test "$(git diff --name-only "$correction" "$runtime")" = .github/workflows/validate-mixed-ux-baseline.yml
+          test "$(git diff --name-only "$runtime" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/validate-mixed-ux-baseline.yml tools/gfx/mixed_ux_baseline/native.py tools/gfx/mixed_ux_baseline/run.py | LC_ALL=C sort)"
           mkdir -p "$RUNNER_TEMP/mixed-ux-results"
           printf 'base=%s\nbase_tree=%s\noverlay=%s\n' "$base" "$(git rev-parse "${base}^{tree}")" "$GITHUB_SHA" > "$RUNNER_TEMP/mixed-ux-results/provenance.txt"
       - uses: dtolnay/rust-toolchain@stable
@@ -117,27 +121,24 @@ jobs:
                   print(f'{key}={binaries[name]["path"]}',file=env)
           PYTHON
           test -z "$(git -C "$source" status --porcelain --untracked-files=all)"
-      - name: Actual cold and warm rendering, separate profiling, native Xvfb interaction
+      - name: Actual focused native restoration diagnostic with exact source and artifact identity
         run: |
           set -euo pipefail
-          # Xvfb is intentionally an ordinary nonroot display; no security
-          # setting changes and no private profile, site credentials or assets.
-          timeout 2400 xvfb-run -a -s "-screen 0 1600x1000x24 -dpi 96 -nolisten tcp" /usr/bin/python3 tools/gfx/mixed_ux_baseline/run.py --headless "$UX_HEADLESS" --perf "$UX_PERF" --native "$UX_NATIVE" --out "$RUNNER_TEMP/mixed-ux-results" 2>&1 | tee "$RUNNER_TEMP/mixed-ux-results/run.log"
-          grep -F 'UX_COMPLETE ' "$RUNNER_TEMP/mixed-ux-results/run.log"
-          test "$(grep -c '^UX_SCRIPT_CONTROL_PASS ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 4
-          test "$(grep -c '^UX_SCRIPT_MARKER ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 8
-          test "$(grep -c '^UX_INLINE_COUNTER_LIMITATION ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 1
-          test "$(grep -c '^UX_MIXED_SCRIPT_SEMANTIC ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 32
-          test "$(grep -c '^UX_COLD_SUMMARY ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 8
-          test "$(grep -c '^UX_COLD_SAMPLE ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 56
-          test "$(grep -c '^UX_DIAGNOSTIC ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 8
-          test "$(grep -c '^UX_WARM_STATIC_DOCUMENT ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 4
+          echo "901ec5ac1d48987e79c6aead61ebe2c7882734e37c0e543788b1cc3e0bdd1fae  $UX_HEADLESS" | sha256sum -c -
+          echo "f134c7502be673a86afa978881f895638db072b26faebfc547025bb1f9427742  $UX_PERF" | sha256sum -c -
+          echo "c934f10155db700ffcb24058307219b83f3580d21b86a8412104127c8829b980  $UX_NATIVE" | sha256sum -c -
+          # Same actual native binary; no repeated headless/perf measurements.
+          # Save full raw captures even on mismatch. Exact restoration remains mandatory.
+          timeout 2400 xvfb-run -a -s "-screen 0 1600x1000x24 -dpi 96 -nolisten tcp" /usr/bin/python3 tools/gfx/mixed_ux_baseline/run.py --headless "$UX_HEADLESS" --perf "$UX_PERF" --native "$UX_NATIVE" --out "$RUNNER_TEMP/mixed-ux-results" --native-diagnostics-only 2>&1 | tee "$RUNNER_TEMP/mixed-ux-results/run.log"
+          grep -F 'UX_NATIVE_DIAGNOSTIC_COMPLETE ' "$RUNNER_TEMP/mixed-ux-results/run.log"
+          test "$(grep -c '^UX_NATIVE_INPUT_BASELINE ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 6
+          test "$(grep -c '^UX_NATIVE_RESTORE_COMPARE ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 6
           test "$(grep -c '^UX_NATIVE_PASS ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 6
           test "$(grep -c '^UX_NATIVE_SUMMARY ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 2
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mixed-ux-baseline-exact-production
+          name: mixed-ux-native-restoration-diagnostic
           path: ${{ runner.temp }}/mixed-ux-results
           if-no-files-found: error
           retention-days: 14

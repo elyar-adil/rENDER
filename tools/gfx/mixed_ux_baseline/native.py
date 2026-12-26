@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import time
 
-from PIL import Image
+from PIL import Image, ImageChops
 from Xlib import X, display as xdisplay
 from Xlib.ext import xtest
 from Xlib.error import XError
@@ -121,6 +121,66 @@ def stable_digest(window, origin, deadline, exclude_top=0):
     raise RuntimeError("native content did not settle to repeatable pixels")
 
 
+
+def state_record(display, window):
+    g=window.get_geometry()
+    pointer=window.query_pointer()
+    focus=display.get_input_focus().focus
+    return {"geometry":[g.x,g.y,g.width,g.height,g.border_width],
+            "pointer":[pointer.root_x,pointer.root_y,pointer.win_x,pointer.win_y,pointer.mask],
+            "focus":int(getattr(focus,"id",focus))}
+
+
+def full_snapshot(window, origin, scratch, name, sample, phase):
+    # Return the exact image that was stable on three consecutive captures,
+    # and preserve its lossless bytes before any assertion can fail.
+    deadline=time.monotonic()+8
+    last=None
+    same=0
+    while time.monotonic()<deadline:
+        g=window.get_geometry()
+        image=capture(window,0,origin,g.width,g.height-origin)
+        raw=image.tobytes()
+        fingerprint=(image.width,image.height,hashlib.sha256(raw).hexdigest())
+        same=same+1 if fingerprint==last else 0
+        if same>=2:
+            path=scratch/f"{name}-{sample}-native-{phase}"
+            image.save(path.with_suffix(".png"))
+            path.with_suffix(".rgb").write_bytes(raw)
+            emit("UX_NATIVE_CAPTURE",fixture=name,sample=sample,phase=phase,
+                 dimensions=[image.width,image.height],rgb_sha256=fingerprint[2])
+            return image,fingerprint
+        last=fingerprint
+        time.sleep(.05)
+    raise RuntimeError(f"native content did not settle: {phase}")
+
+
+def pixel_diff(before, after):
+    if before.size!=after.size:
+        return {"same_dimensions":False,"before":list(before.size),"after":list(after.size)}
+    difference=ImageChops.difference(before,after)
+    channels=difference.split()
+    mask=ImageChops.lighter(ImageChops.lighter(channels[0],channels[1]),channels[2]).point(lambda v:255 if v else 0)
+    w,h=before.size
+    return {"same_dimensions":True,"bbox":mask.getbbox(),"pixels":mask.histogram()[255],
+            "top80":mask.crop((0,0,w,min(80,h))).histogram()[255],
+            "body":mask.crop((0,min(80,h),w,h)).histogram()[255],
+            "right32":mask.crop((max(w-32,0),0,w,h)).histogram()[255]}
+
+
+def normalize_before_baseline(display, window, x, y):
+    g=window.get_geometry()
+    # Only this disposable Xvfb window is affected. Ordinary native focus
+    # and pointer events occur before measuring any click latency.
+    window.set_input_focus(X.RevertToParent,X.CurrentTime)
+    xtest.fake_input(display,X.MotionNotify,x=g.x+g.border_width+x,y=g.y+g.border_width+y)
+    display.sync()
+    time.sleep(.5)
+    state=state_record(display,window)
+    require(state["focus"]==window.id and state["pointer"][2:4]==[x,y] and state["pointer"][4]==0,
+            f"unable to establish clean native input state: {state}")
+    return state
+
 def send_button(display, window, x, y, button):
     g = window.get_geometry()
     # Xvfb runs with no window manager. The eligible window is a direct root
@@ -188,7 +248,15 @@ def native_pass(binary: Path, url: str, scratch: Path, name: str, sample: int):
                         "native marker edges not exact")
                 require(pixel(window, marker_x, marker_y_) == READY, "ready action pixel")
                 require(pixel(window, status_x, marker_y_) == READY, "ready secondary pixel")
-                initial = stable_digest(window, origin, time.monotonic()+8)
+                raw_start_state=state_record(display,window)
+                raw_start_image,raw_start_digest=full_snapshot(window,origin,scratch,name,sample,"before-normalization")
+                baseline_state=normalize_before_baseline(display,window,marker_x,marker_y_)
+                initial_image,initial=full_snapshot(window,origin,scratch,name,sample,"initial")
+                require(state_record(display,window)==baseline_state,"initial capture input state changed")
+                emit("UX_NATIVE_INPUT_BASELINE",fixture=name,sample=sample,before=raw_start_state,
+                     baseline=baseline_state,normalization_diff=pixel_diff(raw_start_image,initial_image))
+                require(pixel(window,marker_x,marker_y_)==READY and pixel(window,status_x,marker_y_)==READY,
+                        "normalization changed ready markers")
                 initial_body = stable_digest(window, origin, time.monotonic()+8, exclude_top=80)
                 expanded_body = None
                 calibrated = []
@@ -209,6 +277,10 @@ def native_pass(binary: Path, url: str, scratch: Path, name: str, sample: int):
                     # Outside the timing window, independently prove the normal
                     # body pixels below both fixed markers really reflowed.
                     body = stable_digest(window, origin, time.monotonic()+8, exclude_top=80)
+                    if i==0 or i==CLICKS-1 or (expected==READY and body!=initial_body) or (expected==ACTIVE and expanded_body not in (None,body)):
+                        click_image,_=full_snapshot(window,origin,scratch,name,sample,f"click-{i+1}")
+                        emit("UX_NATIVE_CLICK_CAPTURE",fixture=name,sample=sample,click=i+1,
+                             state=state_record(display,window),diff=pixel_diff(initial_image,click_image))
                     if expected == ACTIVE:
                         require(body != initial_body, "expanded body did not visibly change")
                         if expanded_body is None:
@@ -216,7 +288,16 @@ def native_pass(binary: Path, url: str, scratch: Path, name: str, sample: int):
                         require(body == expanded_body, "expanded body pixels were not repeatable")
                     else:
                         require(body == initial_body, "collapsed body pixels did not restore")
-                after_clicks = stable_digest(window, origin, time.monotonic()+8)
+                final_state=state_record(display,window)
+                after_image,after_clicks=full_snapshot(window,origin,scratch,name,sample,"after-clicks")
+                verified_final_state=state_record(display,window)
+                emit("UX_NATIVE_RESTORE_COMPARE",fixture=name,sample=sample,
+                     baseline_state=baseline_state,final_state=final_state,verified_final_state=verified_final_state,
+                     raw_before_vs_after=pixel_diff(raw_start_image,after_image),
+                     same_state_diff=pixel_diff(initial_image,after_image),
+                     before_normalization_sha=raw_start_digest[2],initial_sha=initial[2],after_sha=after_clicks[2])
+                require(final_state==baseline_state and verified_final_state==baseline_state,
+                        "even click sequence changed native pointer/focus/geometry state")
                 require(after_clicks == initial, "even click sequence did not restore exact content")
                 rail_y = origin+RAIL_SAMPLE_Y
                 rail = pixel(window, RAIL_X, rail_y)
