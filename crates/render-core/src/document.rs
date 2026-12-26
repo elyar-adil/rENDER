@@ -6467,7 +6467,7 @@ mod tests {
                     (geometry.size.height - expected.1).abs() < 0.001,
                     "{parent_width} {css} {view} DPR {scale}: {geometry:?}"
                 );
-                assert!(output.diagnostics.inline_svg.is_empty());
+                assert_eq!(output.diagnostics.inline_svg, []);
                 assert_eq!(output.stage_timings.inline_svg_used_size_icons, 0);
                 assert_eq!(
                     output.raster.surface.pixel(8 * scale, 8 * scale),

@@ -26,9 +26,9 @@ jobs:
           components: clippy, rustfmt
       - name: Verify exact ratio block source with unchanged cascade and raster guards
         run: |
-          test "$(git rev-parse HEAD^2^{tree})" = d6c3349c21606cf9a2e0a14900c7071b728fb42b
+          test "$(git rev-parse HEAD^2^{tree})" = 912b7950e84d7332a13b7d174afe2a0c7153658c
           test "$(git rev-parse HEAD^2^)" = a0815f8465f22d665e5c5c7d77850af6040e0139
-          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 5a570a0d20f49c32aba67ad16c451b42452d432d
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 90ca0621a777eadc4c0f9db6573c6d61859c5563
           test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 90c5cd01b4a3300a542137f0bc4942e49a2403a0
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/mod.rs)" = 835cd4ed66f59a20ce1b4840fe517f25e5255693
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/block.rs)" = d8b8a16e8039f39cb0ad3f2a178530bd472e039a
