@@ -6399,7 +6399,7 @@ mod tests {
     #[test]
     fn attribute_sized_inline_legacy_mapping_stays_stretched_without_used_viewport() {
         let svg = br#"<svg width="80" height="40" viewBox="0 0 20 20"><rect width="20" height="20" fill="black"/></svg>"#;
-        let (image, diagnostics) = decode_svg_legacy_inline_viewport_with_diagnostics(
+        let (image, diagnostics) = super::decode_svg_legacy_inline_viewport_with_diagnostics(
             svg,
             80,
             40,
@@ -6414,7 +6414,7 @@ mod tests {
         // Keep the former origin mapping too: correcting it here without
         // knowing the CSS viewport would make the two inline paths diverge.
         let shifted = br#"<svg width="80" height="40" viewBox="5 7 20 20"><rect x="5" y="7" width="20" height="20" fill="black"/></svg>"#;
-        let (legacy, _) = decode_svg_legacy_inline_viewport_with_diagnostics(
+        let (legacy, _) = super::decode_svg_legacy_inline_viewport_with_diagnostics(
             shifted,
             80,
             40,

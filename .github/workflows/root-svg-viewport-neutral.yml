@@ -25,13 +25,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = af664fa80c921779f02163cb294951e7b000b7c6
+          test "$(git rev-parse HEAD^1)" = 0f10259c3ab75e1c2cc59fd7f037af21dbaebb9b
           test "$(git rev-parse HEAD^2^)" = 3b2c9cf260e230212618d1b8fb866a333eb92fea
-          test "$(git rev-parse HEAD^2:)" = 98187003bcee1ba5054932fba203dad21e775500
+          test "$(git rev-parse HEAD^2:)" = fb228f3f0eb1431ad1d278eb5f15ab3a13de6978
           test "$(git diff --name-only HEAD^2^ HEAD^2)" = "$(printf '%s\n' crates/render-core/src/image/inline_svg.rs crates/render-core/src/image/svg.rs)"
           test "$(git diff --name-only HEAD^2 HEAD)" = .github/workflows/root-svg-viewport-neutral.yml
-          test "$(git diff --name-only HEAD^1 HEAD)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/root-svg-viewport-neutral.yml .github/workflows/rust.yml crates/render-core/src/image/inline_svg.rs crates/render-core/src/image/svg.rs)"
-          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 5f74c579419eb57e23cbd19b606abe89f19c39b4
+          test "$(git diff --name-only HEAD^1 HEAD)" = "$(printf '%s\n' .github/workflows/root-svg-viewport-neutral.yml crates/render-core/src/image/svg.rs)"
+          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 2a3775a07277c4c0fb662faf90aa3e6f0f0efc0e
           test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = 874aaf36e9dcee28edbd6a7267fbabd78e08d400
           test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 43f9b2f832b12e41895fee66b35d26134b5b3c0d
           test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
