@@ -25,13 +25,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1)" = 0f10259c3ab75e1c2cc59fd7f037af21dbaebb9b
+          test "$(git rev-parse HEAD^1)" = 85ae19c6b8c19be66d239f48cff4d8e5ec957fcd
           test "$(git rev-parse HEAD^2^)" = 3b2c9cf260e230212618d1b8fb866a333eb92fea
-          test "$(git rev-parse HEAD^2:)" = fb228f3f0eb1431ad1d278eb5f15ab3a13de6978
+          test "$(git rev-parse HEAD^2:)" = dd5ee5db4d59cd7df1a681ca306dc076d704337a
           test "$(git diff --name-only HEAD^2^ HEAD^2)" = "$(printf '%s\n' crates/render-core/src/image/inline_svg.rs crates/render-core/src/image/svg.rs)"
           test "$(git diff --name-only HEAD^2 HEAD)" = .github/workflows/root-svg-viewport-neutral.yml
           test "$(git diff --name-only HEAD^1 HEAD)" = "$(printf '%s\n' .github/workflows/root-svg-viewport-neutral.yml crates/render-core/src/image/svg.rs)"
-          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 2a3775a07277c4c0fb662faf90aa3e6f0f0efc0e
+          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = c348af21946a64d1b39da71c4559a54448d35aab
           test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = 874aaf36e9dcee28edbd6a7267fbabd78e08d400
           test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 43f9b2f832b12e41895fee66b35d26134b5b3c0d
           test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
@@ -271,12 +271,31 @@ jobs:
           test "$(git -C "$root" rev-parse HEAD)" = "$revision"
           cat > "$RUNNER_TEMP/root-svg-neutral/root-svg-wpt-differential.py" <<'WPT'
           """Exact non-fuzzy differential for 18 pinned official SVG IMG object-fit pairs."""
-          import json,pathlib,re,subprocess,sys
+          import json,pathlib,re,subprocess,sys,threading,http.server,urllib.parse
           from PIL import Image,ImageChops
           from html.parser import HTMLParser
           suite=pathlib.Path(sys.argv[1]).resolve()
           old=pathlib.Path(sys.argv[2]).resolve();new=pathlib.Path(sys.argv[3]).resolve()
           out=pathlib.Path(sys.argv[4]);out.mkdir(parents=True)
+          requests=[]
+          class LocalWpt(http.server.SimpleHTTPRequestHandler):
+              def do_GET(self):
+                  route=urllib.parse.urlsplit(self.path).path
+                  if not route.startswith(("/css/css-images/","/css/reference/","/css/support/","/common/","/resources/")):
+                      self.send_error(404);return
+                  target=pathlib.Path(self.translate_path(self.path)).resolve()
+                  if not target.is_relative_to(suite) or not target.is_file():
+                      self.send_error(404);return
+                  super().do_GET()
+              def list_directory(self,path):
+                  self.send_error(404);return None
+              def end_headers(self):
+                  self.send_header("Connection","close");super().end_headers()
+              def log_request(self,code="-",size="-"):
+                  requests.append({"path":self.path,"status":int(code) if str(code).isdigit() else str(code)})
+          server=http.server.ThreadingHTTPServer(("127.0.0.1",0),lambda *a,**kw:LocalWpt(*a,directory=str(suite),**kw))
+          thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+          origin=f"http://127.0.0.1:{server.server_port}"
           class Match(HTMLParser):
               def __init__(self):super().__init__();self.ref=[];self.fuzzy=False
               def handle_starttag(self,tag,attrs):
@@ -284,35 +303,44 @@ jobs:
                   if tag=="link" and a.get("rel")=="match":self.ref.append(a["href"])
                   if tag=="meta" and a.get("name")=="fuzzy":self.fuzzy=True
           def capture(binary,source,path):
-              p=subprocess.run([str(binary),"--url",str(source),"--out",str(path),"--width","800","--height","600","--dpr","1","--wait-ms","10000","--print-health"],capture_output=True,text=True,timeout=60)
+              url=origin+"/"+urllib.parse.quote(source.relative_to(suite).as_posix())
+              before=len(requests)
+              p=subprocess.run([str(binary),"--url",url,"--proxy","direct","--out",str(path),"--width","800","--height","600","--dpr","1","--wait-ms","10000","--print-health"],capture_output=True,text=True,timeout=60)
               path.with_suffix(".log").write_text(p.stderr)
               assert p.returncode==0,(source,p.stderr)
               h=json.loads(p.stdout);path.with_suffix(".json").write_text(json.dumps(h,indent=2)+"\n")
               assert h["ready_state"]=="complete" and not h["timed_out"] and h["images_failed"]==0,(source,h)
               assert h["surface"]=={"width":800,"height":600},h
               assert h["images_loaded"]>0,(source,h)
+              assert h["url"]==url and h["final_url"]==url and h["navigations"]==0,(source,h)
+              actual=requests[before:];path.with_suffix(".requests.json").write_text(json.dumps(actual,indent=2)+"\n")
+              assert any(x["status"]==200 and urllib.parse.urlsplit(x["path"]).path.endswith(".svg") for x in actual),(source,actual)
           def diffs(a,b):
               a=Image.open(a).convert("RGB");b=Image.open(b).convert("RGB")
               assert a.size==b.size==(800,600)
               d=ImageChops.difference(a,b);m=ImageChops.lighter(ImageChops.lighter(d.getchannel(0),d.getchannel(1)),d.getchannel(2))
               return 800*600-m.histogram()[0]
           result=[];regressions=[]
-          for fit in ("contain","cover","fill"):
-              for i in range(1,7):
-                  name=f"object-fit-{fit}-svg-{i:03}i"
-                  test=suite/"css/css-images"/(name+".html")
-                  parser=Match();parser.feed(test.read_text())
-                  assert not parser.fuzzy and len(parser.ref)==1,(test,parser.ref,parser.fuzzy)
-                  ref=(test.parent/parser.ref[0]).resolve();assert ref.parent==test.parent and ref.is_file()
-                  row={"case":str(test.relative_to(suite)),"reference":str(ref.relative_to(suite))}
-                  for label,binary in (("old",old),("new",new)):
-                      t=out/f"{name}-{label}-test.png";r=out/f"{name}-{label}-ref.png"
-                      capture(binary,test,t);capture(binary,ref,r)
-                      row[label+"_diff"]=diffs(t,r);row[label+"_pass"]=row[label+"_diff"]==0
-                  row["reference_changed_pixels"]=diffs(out/f"{name}-old-ref.png",out/f"{name}-new-ref.png")
-                  if row["old_pass"] and not row["new_pass"]:regressions.append(name+": pass to fail")
-                  if not row["reference_changed_pixels"] and row["new_diff"]>row["old_diff"]:regressions.append(name+": raw worsening with unchanged reference")
-                  result.append(row);print("OFFICIAL_SVG_IMG",json.dumps(row,sort_keys=True))
+          try:
+              for fit in ("contain","cover","fill"):
+                  for i in range(1,7):
+                      name=f"object-fit-{fit}-svg-{i:03}i"
+                      test=suite/"css/css-images"/(name+".html")
+                      parser=Match();parser.feed(test.read_text())
+                      assert not parser.fuzzy and len(parser.ref)==1,(test,parser.ref,parser.fuzzy)
+                      ref=(test.parent/parser.ref[0]).resolve();assert ref.parent==test.parent and ref.is_file()
+                      row={"case":str(test.relative_to(suite)),"reference":str(ref.relative_to(suite))}
+                      for label,binary in (("old",old),("new",new)):
+                          t=out/f"{name}-{label}-test.png";r=out/f"{name}-{label}-ref.png"
+                          capture(binary,test,t);capture(binary,ref,r)
+                          row[label+"_diff"]=diffs(t,r);row[label+"_pass"]=row[label+"_diff"]==0
+                      row["reference_changed_pixels"]=diffs(out/f"{name}-old-ref.png",out/f"{name}-new-ref.png")
+                      if row["old_pass"] and not row["new_pass"]:regressions.append(name+": pass to fail")
+                      if not row["reference_changed_pixels"] and row["new_diff"]>row["old_diff"]:regressions.append(name+": raw worsening with unchanged reference")
+                      result.append(row);print("OFFICIAL_SVG_IMG",json.dumps(row,sort_keys=True))
+          finally:
+              server.shutdown();server.server_close();thread.join(timeout=5)
+              (out/"server-requests.json").write_text(json.dumps(requests,indent=2)+"\n")
           (out/"comparison.json").write_text(json.dumps({"pin":"c7fdee80f3f17b4e9813964916afdfd57ace863f","rows":result,"regressions":regressions},indent=2)+"\n")
           assert len(result)==18 and not regressions,regressions
           print("OFFICIAL_SVG_IMG_SUMMARY",sum(r["old_pass"] for r in result),"->",sum(r["new_pass"] for r in result),"of",len(result),"no regression")

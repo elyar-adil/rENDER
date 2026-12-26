@@ -6407,7 +6407,7 @@ mod tests {
             ImageLimits::default(),
         )
         .expect("decodes");
-        assert!(diagnostics.is_empty());
+        assert_eq!(diagnostics, []);
         assert_eq!(image.pixel(0, 0), Some(Color::BLACK));
         assert_eq!(image.pixel(79, 39), Some(Color::BLACK));
 
