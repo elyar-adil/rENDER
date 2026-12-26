@@ -1,5 +1,6 @@
 //! Display-list construction, incremental diffing, and CPU reference painting.
 
+mod checkbox;
 mod color;
 mod compositor;
 pub(crate) mod coverage;

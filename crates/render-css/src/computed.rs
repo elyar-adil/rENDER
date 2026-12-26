@@ -104,6 +104,7 @@ impl PropertyRegistry {
         for (name, initial) in [
             ("color", "canvastext"),
             ("color-scheme", "normal"),
+            ("accent-color", "auto"),
             ("direction", "ltr"),
             ("font-family", "system-ui"),
             ("font-size", "medium"),
@@ -147,6 +148,7 @@ impl PropertyRegistry {
         }
         for (name, initial) in [
             ("content", "normal"),
+            ("appearance", "none"),
             ("clip-path", "none"),
             ("filter", "none"),
             ("mask-image", "none"),
@@ -3108,6 +3110,38 @@ mod tests {
     fn target_id(dom: &render_dom::Dom, selector: &str) -> render_dom::NodeId {
         let selector = parse_selector_list(selector).expect("valid test selector");
         select_all(dom, dom.document(), &selector, &MatchContext::default())[0]
+    }
+
+    #[test]
+    fn checkbox_appearance_is_noninherited_and_accent_color_is_inherited() {
+        let output = parse_document(
+            "<!doctype html><div id=parent><input id=child type=checkbox><input id=auto type=checkbox></div>",
+        );
+        let sheet = parse_stylesheet(
+            "#parent { appearance:checkbox; accent-color:#123456 } \
+             #auto { appearance:auto; accent-color:auto }",
+        );
+        let styles = compute_document_styles(
+            &output.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let parent = &styles[&target_id(&output.dom, "#parent")];
+        let child = &styles[&target_id(&output.dom, "#child")];
+        let auto = &styles[&target_id(&output.dom, "#auto")];
+        assert_eq!(parent.typed("appearance").unwrap().to_css(), "checkbox");
+        assert_eq!(child.typed("appearance").unwrap().to_css(), "none");
+        assert_eq!(
+            child.typed("accent-color").unwrap().to_css(),
+            "rgb(18, 52, 86)"
+        );
+        assert_eq!(auto.typed("appearance").unwrap().to_css(), "auto");
+        assert_eq!(auto.typed("accent-color").unwrap().to_css(), "auto");
     }
 
     #[test]

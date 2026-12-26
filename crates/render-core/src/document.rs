@@ -235,7 +235,7 @@ caption { text-align: center; }
    inputs, buttons and selects, and the native field/button borders and
    padding. The B arm (transparent background, 0 padding, 1px currentColor
    border, border-box everywhere) belongs to authors who write
-   `appearance: base`; this engine has no `appearance` property and no base
+   `appearance: base`; this engine implements checkbox appearance but no base
    widget painting, so it does not mix those values into the UA defaults.
 
    Chromium paints `2px inset` on text fields and `2px outset` on buttons.
@@ -320,6 +320,9 @@ input[type="checkbox" i], input[type="radio" i] {
   width: 13px;
   height: 13px;
 }
+/* Only the checkbox native widget is implemented; appearance:none opts
+   out and leaves the existing ordinary CSS box available to authors. */
+input[type="checkbox" i] { appearance: auto; }
 input[type="radio" i] { border-radius: 50%; }
 /* Chromium's `input[type=button|submit|reset]` and `button` rule: border-box,
    1px 6px padding, a 2px ButtonBorder ring and ButtonFace fill. The flex
@@ -7583,6 +7586,144 @@ mod tests {
         assert_eq!(
             end.transition_events[0].kind,
             render_css::transition::TransitionEventKind::End
+        );
+    }
+
+    fn checkbox_test_pixels(
+        surface: &crate::paint::Surface,
+        x: u32,
+        y: u32,
+        side: u32,
+    ) -> Vec<Color> {
+        let mut pixels = Vec::new();
+        for row in y..y + side {
+            for column in x..x + side {
+                pixels.push(surface.pixel(column, row).expect("checkbox pixel"));
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn checkbox_paint_tracks_live_states_and_preserves_author_boxes_at_two_scales() {
+        for (device_scale, scale) in [(1.0, 1_u32), (2.0, 2)] {
+            let mut document = Document::parse(
+                r"<!doctype html><style>
+                html,body { margin:0;background:white }
+                input { display:block;position:absolute;top:10px;width:28px;height:28px;margin:0 }
+                #native { left:10px }
+                #group { accent-color:#d43c21 }
+                #accent { left:50px }
+                #none { left:90px;appearance:none;border:0;background:#112233 }
+                #custom { left:130px;appearance:none;border:0;background:#112233 }
+                #custom:checked { background:lime }
+                #disabled { left:170px }
+                #legend { left:210px }
+                #denied { left:250px }
+                fieldset { border:0;margin:0;padding:0 }
+                #unrelated { position:absolute;left:290px;top:10px;width:28px;height:28px;background:#123456 }
+                </style><input id=native type=checkbox>
+                <div id=group><input id=accent type=checkbox checked></div>
+                <input id=none type=checkbox><input id=custom type=checkbox>
+                <input id=disabled type=checkbox checked disabled>
+                <fieldset disabled><legend><input id=legend type=checkbox checked></legend>
+                <input id=denied type=checkbox checked></fieldset><div id=unrelated></div>",
+            );
+            let native = target_id(document.dom(), "#native");
+            let none = target_id(document.dom(), "#none");
+            let custom = target_id(document.dom(), "#custom");
+            let accent = target_id(document.dom(), "#accent");
+            let options = DocumentRenderOptions {
+                device_scale,
+                ..DocumentRenderOptions::default()
+            };
+            let initial = document.render_reference(options);
+            assert_eq!(
+                initial.styles[&native]
+                    .typed("appearance")
+                    .unwrap()
+                    .to_css(),
+                "auto"
+            );
+            assert_eq!(
+                initial.styles[&none].typed("appearance").unwrap().to_css(),
+                "none"
+            );
+            assert_eq!(
+                initial.styles[&accent]
+                    .typed("accent-color")
+                    .unwrap()
+                    .to_css(),
+                "rgb(212, 60, 33)"
+            );
+            let crop = |output: &DocumentRenderOutput, x| {
+                checkbox_test_pixels(&output.raster.surface, x * scale, 10 * scale, 28 * scale)
+            };
+            let initial_native = crop(&initial, 10);
+            let initial_none = crop(&initial, 90);
+            let initial_custom = crop(&initial, 130);
+            let unrelated = crop(&initial, 290);
+            assert!(crop(&initial, 50).contains(&Color::rgb(212, 60, 33)));
+            assert_eq!(crop(&initial, 170), crop(&initial, 250));
+            assert_ne!(crop(&initial, 170), crop(&initial, 210));
+            assert_eq!(
+                initial.raster.surface.pixel(100 * scale, 20 * scale),
+                Some(Color::rgb(17, 34, 51))
+            );
+
+            document.dom_mut().set_checkbox_checked(native, true);
+            document.dom_mut().set_checkbox_checked(none, true);
+            document.dom_mut().set_checkbox_checked(custom, true);
+            let checked = document.render_reference(options);
+            let native_checked = crop(&checked, 10);
+            assert_ne!(native_checked, initial_native);
+            assert!(native_checked.contains(&Color::rgb(0, 104, 215)));
+            assert!(native_checked.contains(&Color::WHITE));
+            assert_eq!(crop(&checked, 90), initial_none);
+            assert_ne!(crop(&checked, 130), initial_custom);
+            assert_eq!(
+                checked.raster.surface.pixel(140 * scale, 20 * scale),
+                Some(Color::rgb(0, 255, 0))
+            );
+            assert_eq!(crop(&checked, 290), unrelated);
+
+            document.dom_mut().set_input_indeterminate(native, true);
+            document.dom_mut().set_input_indeterminate(custom, true);
+            let indeterminate = document.render_reference(options);
+            assert_ne!(crop(&indeterminate, 10), native_checked);
+            assert_ne!(crop(&indeterminate, 10), initial_native);
+            assert_eq!(crop(&indeterminate, 130), initial_custom);
+            document.dom_mut().set_input_indeterminate(native, false);
+            let restored_check = document.render_reference(options);
+            assert_eq!(crop(&restored_check, 10), native_checked);
+            document.dom_mut().set_checkbox_checked(native, false);
+            let restored = document.render_reference(options);
+            assert_eq!(crop(&restored, 10), initial_native);
+            assert_eq!(crop(&restored, 90), initial_none);
+            assert_eq!(crop(&restored, 290), unrelated);
+        }
+    }
+
+    #[test]
+    fn checkbox_widget_respects_transform_clip_opacity_and_dark_scheme() {
+        let document = Document::parse(
+            r"<!doctype html><style>
+            html,body{margin:0;background:white}
+            #box{position:absolute;left:10px;top:10px;margin:0;width:28px;height:28px;
+                 transform:translateX(40px);clip-path:inset(0 50% 0 0);opacity:0.5}
+            #dark{position:absolute;left:100px;top:10px;margin:0;width:28px;height:28px;
+                  color-scheme:dark}
+            </style><input id=box type=checkbox checked><input id=dark type=checkbox checked>",
+        );
+        let output = document.render_reference(DocumentRenderOptions::default());
+        assert_eq!(output.raster.surface.pixel(20, 20), Some(Color::WHITE));
+        let tinted = output.raster.surface.pixel(55, 17).unwrap();
+        assert_ne!(tinted, Color::WHITE);
+        assert_ne!(tinted, Color::rgb(0, 104, 215));
+        assert_eq!(output.raster.surface.pixel(72, 20), Some(Color::WHITE));
+        assert!(
+            checkbox_test_pixels(&output.raster.surface, 100, 10, 28)
+                .contains(&Color::rgb(99, 161, 255))
         );
     }
 

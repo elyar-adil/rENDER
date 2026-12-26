@@ -1,0 +1,64 @@
+<!doctype html><html><head><meta charset="utf-8"><title>visual checkbox fixture</title><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html,body{margin:0;background:white;color:black;font-family:Arial,sans-serif}
+[data-widget]{display:block;position:absolute;top:40px;width:28px;height:28px;margin:0}
+#native{left:10px}
+#disabled{left:50px}
+#indeterminate{left:90px}
+#group{accent-color:#d43c21}
+#accent{left:130px}
+#none{left:170px;appearance:none;border:0;padding:0;background:#112233}
+#custom{left:210px;appearance:none;border:0;padding:0;background:#112233}
+#custom:checked{background:lime}
+fieldset{border:0;padding:0;margin:0}
+#legend{left:250px}
+#denied{left:290px}
+#dark{left:330px;color-scheme:dark}
+#transformed{left:390px;transform:translateX(40px);clip-path:inset(0 50% 0 0);opacity:0.5}
+#unrelated{left:490px;background:#123456}
+#direct-accent{left:530px;accent-color:#1e7d42}
+#pale{left:570px;accent-color:white}
+#restore{position:absolute;left:10px;top:100px;width:180px;height:40px}
+</style></head><body>
+<input id="native" type="checkbox" data-widget>
+<input id="disabled" type="checkbox" data-widget checked disabled>
+<input id="indeterminate" type="checkbox" data-widget>
+<div id="group"><input id="accent" type="checkbox" data-widget checked></div>
+<input id="none" type="checkbox" data-widget>
+<input id="custom" type="checkbox" data-widget>
+<fieldset disabled><legend><input id="legend" type="checkbox" data-widget checked></legend><input id="denied" type="checkbox" data-widget checked></fieldset>
+<input id="dark" type="checkbox" data-widget checked>
+<input id="transformed" type="checkbox" data-widget checked>
+<div id="unrelated" data-widget></div>
+<input id="direct-accent" type="checkbox" data-widget checked>
+<input id="pale" type="checkbox" data-widget checked>
+<button id="restore">Restore indeterminate</button>
+<script>
+const get=id=>document.getElementById(id);
+get('indeterminate').indeterminate=true;
+get('restore').onclick=()=>{const c=get('indeterminate');c.checked=false;c.indeterminate=true};
+(function(){
+ const observations=[],events=[];let seq=0;
+ window.visualObserver={observations,events};
+ function snap(){
+  const controls={},boxes={},styles={};
+  for(const e of document.querySelectorAll('[data-widget], #restore')){
+   const r=e.getBoundingClientRect();boxes[e.id]=[r.x,r.y,r.width,r.height];
+   if(e.nodeName==='INPUT'){
+    controls[e.id]=[e.checked,e.defaultChecked,e.indeterminate,e.disabled];
+    const style=getComputedStyle(e);styles[e.id]=[style.getPropertyValue('appearance'),style.getPropertyValue('accent-color')];
+   }
+  }
+  const result={seq:++seq,controls,boxes,styles,viewport:[innerWidth,innerHeight,devicePixelRatio]};
+  observations.push(result);console.log('WIDGET_OBSERVATION '+JSON.stringify(result));
+ }
+ for(const t of ['click','input','change'])document.addEventListener(t,e=>{
+  if(!e.target||!(e.target.hasAttribute('data-widget')||e.target.id==='restore'))return;
+  const data=[e.type,e.target.id,e.isTrusted];events.push(data);console.log('WIDGET_EVENT '+JSON.stringify(data));
+ },true);
+ window.addEventListener('error',e=>console.log('WIDGET_ERROR '+String(e.message)));
+ window.addEventListener('unhandledrejection',e=>console.log('WIDGET_ERROR '+String(e.reason)));
+ document.addEventListener('DOMContentLoaded',snap);
+ setInterval(snap,250);
+})();
+</script></body></html>

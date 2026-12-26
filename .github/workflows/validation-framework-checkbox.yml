@@ -1,0 +1,173 @@
+name: Validate native checkbox visual painting
+on:
+  push:
+    branches: [validation/framework-checkbox-paint]
+permissions:
+  contents: read
+jobs:
+  guard:
+    if: github.ref == 'refs/heads/validation/framework-checkbox-paint'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact reviewed production source and overlay-only child
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = 5b3720ba92cc59dcce2f8362f863b3f70e713008
+          test "$(git rev-parse HEAD^2^)" = b2f6526db0575bebe11b044d0bde88a268e0387b
+          test "$(git rev-parse 'HEAD^2^{tree}')" = 27a90a5cb1c121dffc186b8b44cb5a31ebf39100
+          test "$(git diff --name-only HEAD^2 HEAD)" = "$(printf '%s\n' .github/workflows/validation-framework-checkbox.yml tests/framework-checkbox/build.sh tests/framework-checkbox/gate.py tests/framework-checkbox/package-lock.json tests/framework-checkbox/package.json tests/framework-checkbox/serve.py tests/framework-checkbox/src/react.jsx tests/framework-checkbox/src/vue.js tests/framework-checkbox/visual_gate.py tests/framework-checkbox/web/app.css tests/framework-checkbox/web/observe.js tests/framework-checkbox/web/plain.html tests/framework-checkbox/web/visual.html tests/framework-checkbox/wpt_synthetic_click.py tests/framework-core-router/build.sh tests/framework-core-router/native_gate.py tests/framework-core-router/package-lock.json tests/framework-core-router/package.json tests/framework-core-router/serve.py tests/framework-core-router/src/react-core.jsx tests/framework-core-router/src/react-router.jsx tests/framework-core-router/src/vue-core.js tests/framework-core-router/src/vue-router.js tests/framework-core-router/web/app.css tests/framework-core-router/web/observe.js)"
+          test "$(git diff --name-only HEAD^2 HEAD)" = "$(git diff --diff-filter=A --name-only HEAD^2 HEAD)"
+  format-review:
+    needs: guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Exact formatting gate, preserve correction diff on failure
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! cargo fmt --all --check > rustfmt.log 2>&1; then
+            cat rustfmt.log
+            cargo fmt --all
+            git diff --binary > rustfmt.patch
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: checkbox-rustfmt-failure
+          path: |
+            rustfmt.log
+            rustfmt.patch
+          if-no-files-found: error
+  focused:
+    needs: guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: framework-checkbox-baseline
+          cache-on-failure: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Existing native and actual Chromium dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb x11-utils libxtst6 imagemagick
+          pkg-config --atleast-version=1.3.0 dav1d
+          python -m pip install websockets==15.0.1
+      - name: Build exact candidate and independent pinned framework apps
+        id: build
+        run: |
+          cargo build --locked --release -p render-browser --bin render-browser --bin render-headless
+          for fixture in framework-checkbox framework-core-router; do
+            test "$(sha256sum tests/$fixture/package-lock.json | cut -d ' ' -f1)" = d9d8e7f573229ff34c631e700480fb0aab0981724329d8362f948d3e7bc760bf
+            sh tests/$fixture/build.sh
+          done
+      - name: Exact actual checkbox differential including additional DOM edges
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHROME="$(command -v google-chrome || command -v chromium)"
+          test -x "$CHROME"
+          "$CHROME" --version
+          sha256sum target/release/render-browser
+          xvfb-run -a -s '-screen 0 1280x1024x24' python tests/framework-checkbox/gate.py --browser target/release/render-browser --chrome "$CHROME" --out framework-checkbox-fix
+      - name: Actual native checkbox visual and framework crops DPR1
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHROME="$(command -v google-chrome || command -v chromium)"
+          test -x "$CHROME"
+          xvfb-run -a -s '-screen 0 2560x2048x24' python tests/framework-checkbox/visual_gate.py --browser target/release/render-browser --chrome "$CHROME" --out checkbox-paint-dpr1 --dpr 1 --behavior-results framework-checkbox-fix
+      - name: Actual native checkbox visual DPR2
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHROME="$(command -v google-chrome || command -v chromium)"
+          test -x "$CHROME"
+          xvfb-run -a -s '-screen 0 2560x2048x24' python tests/framework-checkbox/visual_gate.py --browser target/release/render-browser --chrome "$CHROME" --out checkbox-paint-dpr2 --dpr 2
+      - name: Existing actual native React and Vue core 16-stage gate
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1280x1024x24' python tests/framework-core-router/native_gate.py --browser target/release/render-browser --kind core --out framework-core
+          python - <<'PY'
+          import json
+          data=json.load(open('framework-core/summary.json'))
+          assert {r['framework'] for r in data['reports']}=={'react','vue'}
+          for r in data['reports']:
+              assert not r['failures'] and not r['errors']
+              assert [s['step'] for s in r['steps']]==['initial','increment-1','increment-2','reorder','input','fetch','scroll','back-top']
+          PY
+      - name: Existing actual native React and Vue router 8-stage gate
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run -a -s '-screen 0 1280x1024x24' python tests/framework-core-router/native_gate.py --browser target/release/render-browser --kind router --out framework-router
+          python - <<'PY'
+          import json
+          data=json.load(open('framework-router/summary.json'))
+          assert {r['framework'] for r in data['reports']}=={'react','vue'}
+          for r in data['reports']:
+              assert not r['failures'] and not r['errors']
+              assert [s['step'] for s in r['steps']]==['initial','detail','back','forward']
+          PY
+      - name: Official pinned synthetic click WPT must pass unmodified assertion
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=c7fdee80f3f17b4e9813964916afdfd57ace863f
+          root="$RUNNER_TEMP/wpt-checkbox"
+          mkdir "$root"
+          git -C "$root" init
+          git -C "$root" remote add origin https://github.com/web-platform-tests/wpt.git
+          git -C "$root" config remote.origin.promisor true
+          git -C "$root" config remote.origin.partialclonefilter blob:none
+          git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
+          git -C "$root" sparse-checkout init --cone
+          git -C "$root" sparse-checkout set uievents/interface resources
+          git -C "$root" checkout --detach FETCH_HEAD
+          test "$(git -C "$root" rev-parse HEAD)" = "$revision"
+          python tests/framework-checkbox/wpt_synthetic_click.py --wpt-root "$root" --binary target/release/render-headless --out official-click
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: checkbox-paint-actual-results
+          path: |
+            framework-checkbox-fix/
+            checkbox-paint-dpr1/
+            checkbox-paint-dpr2/
+            framework-core/
+            framework-router/
+            official-click/
+          if-no-files-found: warn
+
