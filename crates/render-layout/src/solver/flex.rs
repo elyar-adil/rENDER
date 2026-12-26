@@ -69,17 +69,22 @@ fn fixed_flex_edge(style: &ComputedStyle, property: &str) -> Option<f32> {
     use render_css::properties::{BorderStyle, BorderWidth};
     match style.typed(property) {
         Some(TypedPropertyValue::Margin(AutoLengthPercentage::Auto)) | None => Some(0.0),
-        Some(TypedPropertyValue::Margin(AutoLengthPercentage::LengthPercentage(value))
-        | TypedPropertyValue::Padding(value)) => fixed_nonnegative_px(value),
+        Some(
+            TypedPropertyValue::Margin(AutoLengthPercentage::LengthPercentage(value))
+            | TypedPropertyValue::Padding(value),
+        ) => fixed_nonnegative_px(value),
         Some(TypedPropertyValue::BorderWidth(width)) => {
             let style_property = if property == "border-left-width" {
                 "border-left-style"
             } else {
                 "border-right-style"
             };
-            if matches!(style.typed(style_property),
-                None | Some(TypedPropertyValue::BorderStyle(BorderStyle::None | BorderStyle::Hidden)))
-            {
+            if matches!(
+                style.typed(style_property),
+                None | Some(TypedPropertyValue::BorderStyle(
+                    BorderStyle::None | BorderStyle::Hidden
+                ))
+            ) {
                 return Some(0.0);
             }
             match width {
@@ -96,14 +101,16 @@ fn fixed_flex_edge(style: &ComputedStyle, property: &str) -> Option<f32> {
 fn fixed_flex_min_max(style: &ComputedStyle) -> Option<(f32, f32)> {
     let min = match style.typed("min-width") {
         None | Some(TypedPropertyValue::Size(Size::Auto)) => 0.0,
-        Some(TypedPropertyValue::Size(Size::LengthPercentage(value))) =>
-            fixed_nonnegative_px(value)?,
+        Some(TypedPropertyValue::Size(Size::LengthPercentage(value))) => {
+            fixed_nonnegative_px(value)?
+        }
         _ => return None,
     };
     let max = match style.typed("max-width") {
         None | Some(TypedPropertyValue::MaxSize(MaxSize::None)) => f32::INFINITY,
-        Some(TypedPropertyValue::MaxSize(MaxSize::Size(Size::LengthPercentage(value)))) =>
-            fixed_nonnegative_px(value)?,
+        Some(TypedPropertyValue::MaxSize(MaxSize::Size(Size::LengthPercentage(value)))) => {
+            fixed_nonnegative_px(value)?
+        }
         _ => return None,
     };
     Some((min, max.max(min)))
@@ -114,8 +121,7 @@ fn fixed_flex_horizontal_extras(style: &ComputedStyle) -> Option<(f32, f32)> {
         + fixed_flex_edge(style, "padding-right")?
         + fixed_flex_edge(style, "border-left-width")?
         + fixed_flex_edge(style, "border-right-width")?;
-    let margin = fixed_flex_edge(style, "margin-left")?
-        + fixed_flex_edge(style, "margin-right")?;
+    let margin = fixed_flex_edge(style, "margin-left")? + fixed_flex_edge(style, "margin-right")?;
     (non_margin.is_finite() && margin.is_finite()).then_some((non_margin, margin))
 }
 
@@ -123,10 +129,27 @@ fn plain_fixed_flex_style(style: &ComputedStyle) -> bool {
     use render_css::properties::{AspectRatio, Float, Position};
     crate::solver::resolve::position(Some(style)) == Position::Static
         && !is_rtl(Some(style))
-        && style.get("writing-mode").is_none_or(|value| value.css_text() == "horizontal-tb")
-        && ["inline-size", "min-inline-size", "max-inline-size", "block-size", "min-block-size", "max-block-size"].into_iter().all(|name| !style.specified(name))
-        && matches!(style.typed("float"), None | Some(TypedPropertyValue::Float(Float::None)))
-        && matches!(style.typed("aspect-ratio"), None | Some(TypedPropertyValue::AspectRatio(AspectRatio::Auto)))
+        && style
+            .get("writing-mode")
+            .is_none_or(|value| value.css_text() == "horizontal-tb")
+        && [
+            "inline-size",
+            "min-inline-size",
+            "max-inline-size",
+            "block-size",
+            "min-block-size",
+            "max-block-size",
+        ]
+        .into_iter()
+        .all(|name| !style.specified(name))
+        && matches!(
+            style.typed("float"),
+            None | Some(TypedPropertyValue::Float(Float::None))
+        )
+        && matches!(
+            style.typed("aspect-ratio"),
+            None | Some(TypedPropertyValue::AspectRatio(AspectRatio::Auto))
+        )
         && !crate::solver::block::has_size_containment(Some(style))
         && !crate::solver::block::has_inline_size_containment(Some(style))
 }
@@ -134,8 +157,17 @@ fn plain_fixed_flex_style(style: &ComputedStyle) -> bool {
 fn fixed_nowrap_flex(style: &ComputedStyle) -> bool {
     use render_css::properties::{Display, DisplayInside};
     plain_fixed_flex_style(style)
-        && matches!(style.typed("display"), Some(TypedPropertyValue::Display(Display::Normal { inside: DisplayInside::Flex, .. })))
-        && matches!(style.typed("flex-wrap"), None | Some(TypedPropertyValue::FlexWrap(FlexWrap::NoWrap)))
+        && matches!(
+            style.typed("display"),
+            Some(TypedPropertyValue::Display(Display::Normal {
+                inside: DisplayInside::Flex,
+                ..
+            }))
+        )
+        && matches!(
+            style.typed("flex-wrap"),
+            None | Some(TypedPropertyValue::FlexWrap(FlexWrap::NoWrap))
+        )
 }
 
 fn plain_html_structural(node: &render_dom::Node) -> bool {
@@ -153,7 +185,14 @@ fn plain_html_leaf(node: &render_dom::Node) -> bool {
 fn fixed_flex_leaf_outer(style: &ComputedStyle) -> Option<f32> {
     use render_css::properties::{Display, DisplayInside};
     if !plain_fixed_flex_style(style)
-        || !matches!(style.typed("display"), Some(TypedPropertyValue::Display(Display::Normal { inside: DisplayInside::Flow | DisplayInside::FlowRoot, list_item: false, .. })))
+        || !matches!(
+            style.typed("display"),
+            Some(TypedPropertyValue::Display(Display::Normal {
+                inside: DisplayInside::Flow | DisplayInside::FlowRoot,
+                list_item: false,
+                ..
+            }))
+        )
         || !Solver::flex_basis_is_auto(Some(style))
     {
         return None;
@@ -165,7 +204,10 @@ fn fixed_flex_leaf_outer(style: &ComputedStyle) -> Option<f32> {
     let (min, max) = fixed_flex_min_max(style)?;
     let (non_margin, margin) = fixed_flex_horizontal_extras(style)?;
     let preferred = preferred.clamp(min, max);
-    let outer = if matches!(style.typed("box-sizing"), Some(TypedPropertyValue::BoxSizing(BoxSizing::BorderBox))) {
+    let outer = if matches!(
+        style.typed("box-sizing"),
+        Some(TypedPropertyValue::BoxSizing(BoxSizing::BorderBox))
+    ) {
         preferred.max(non_margin)
     } else {
         preferred + non_margin
@@ -185,7 +227,10 @@ impl Solver<'_> {
         source: Option<NodeId>,
     ) -> Option<f32> {
         if let Some(style) = style
-            && matches!(style.typed("width"), Some(TypedPropertyValue::Size(Size::MaxContent)))
+            && matches!(
+                style.typed("width"),
+                Some(TypedPropertyValue::Size(Size::MaxContent))
+            )
             && let Some(width) = self.fixed_nested_flex_max_content(node, style, source)
         {
             return Some(width);
@@ -203,8 +248,14 @@ impl Solver<'_> {
         let entry = self.formatting.get(node)?;
         if entry.source != Some(source)
             || entry.style_source != Some(source)
-            || !matches!(entry.kind, FormattingNodeKind::BlockContainer { context: FormattingContextKind::Flex }
-                | FormattingNodeKind::AtomicInline { context: FormattingContextKind::Flex })
+            || !matches!(
+                entry.kind,
+                FormattingNodeKind::BlockContainer {
+                    context: FormattingContextKind::Flex
+                } | FormattingNodeKind::AtomicInline {
+                    context: FormattingContextKind::Flex
+                }
+            )
             || !fixed_nowrap_flex(style)
             || !Self::flex_basis_is_auto(Some(style))
             || entry.children.is_empty()
@@ -227,9 +278,9 @@ impl Solver<'_> {
         for _ in 0..64 {
             let Some(current) = ancestor else { break };
             if self.styles.get(&current).is_some_and(|ancestor_style| {
-                ancestor_style.get("writing-mode").is_some_and(|value| {
-                    value.css_text() != "horizontal-tb"
-                })
+                ancestor_style
+                    .get("writing-mode")
+                    .is_some_and(|value| value.css_text() != "horizontal-tb")
             }) {
                 return None;
             }
@@ -238,11 +289,17 @@ impl Solver<'_> {
         if ancestor.is_some() {
             return None;
         }
-        let row = !matches!(style.typed("flex-direction"),
-            Some(TypedPropertyValue::FlexDirection(FlexDirection::Column | FlexDirection::ColumnReverse)));
+        let row = !matches!(
+            style.typed("flex-direction"),
+            Some(TypedPropertyValue::FlexDirection(
+                FlexDirection::Column | FlexDirection::ColumnReverse
+            ))
+        );
         let gap = |property| match style.typed(property) {
             None | Some(TypedPropertyValue::Gap(render_css::properties::Gap::Normal)) => Some(0.0),
-            Some(TypedPropertyValue::Gap(render_css::properties::Gap::LengthPercentage(value))) => fixed_nonnegative_px(value),
+            Some(TypedPropertyValue::Gap(render_css::properties::Gap::LengthPercentage(value))) => {
+                fixed_nonnegative_px(value)
+            }
             _ => None,
         };
         let horizontal_gap = gap("column-gap")?;
@@ -253,8 +310,14 @@ impl Solver<'_> {
             let child_source = child.source?;
             if child.style_source != Some(child_source)
                 || !child.children.is_empty()
-                || !matches!(child.kind, FormattingNodeKind::BlockContainer { context: FormattingContextKind::Block }
-                    | FormattingNodeKind::AtomicInline { context: FormattingContextKind::Block })
+                || !matches!(
+                    child.kind,
+                    FormattingNodeKind::BlockContainer {
+                        context: FormattingContextKind::Block
+                    } | FormattingNodeKind::AtomicInline {
+                        context: FormattingContextKind::Block
+                    }
+                )
             {
                 return None;
             }
@@ -263,12 +326,19 @@ impl Solver<'_> {
                 return None;
             }
             let contribution = fixed_flex_leaf_outer(self.styles.get(&child_source)?)?;
-            width = if row { width + contribution } else { width.max(contribution) };
+            width = if row {
+                width + contribution
+            } else {
+                width.max(contribution)
+            };
         }
         if row {
             width += horizontal_gap * count_as_f32(entry.children.len().saturating_sub(1));
         }
-        if matches!(style.typed("box-sizing"), Some(TypedPropertyValue::BoxSizing(BoxSizing::BorderBox))) {
+        if matches!(
+            style.typed("box-sizing"),
+            Some(TypedPropertyValue::BoxSizing(BoxSizing::BorderBox))
+        ) {
             width += non_margin;
         }
         width.is_finite().then_some(width)
@@ -1511,7 +1581,8 @@ impl Solver<'_> {
             } else {
                 self.options.viewport.width
             };
-            let css_width = self.resolve_node_width(node, style.as_ref(), Some(width_basis), source);
+            let css_width =
+                self.resolve_node_width(node, style.as_ref(), Some(width_basis), source);
             let css_height = self.resolve_size(
                 style.as_ref(),
                 "height",
@@ -1719,7 +1790,12 @@ impl Solver<'_> {
         let specified = if horizontal {
             self.resolve_node_width(node, style.as_ref(), percentage_suggestion, entry.source)
         } else {
-            self.resolve_size_against(style.as_ref(), property, percentage_suggestion, entry.source)
+            self.resolve_size_against(
+                style.as_ref(),
+                property,
+                percentage_suggestion,
+                entry.source,
+            )
         };
         match specified {
             // The specified size suggestion is an outer size under
@@ -1938,8 +2014,8 @@ fn aligned_cross_offset(
 
 #[cfg(test)]
 mod fixed_nested_max_content_tests {
-    use crate::solver::tests::{find, fragment, pipeline};
     use crate::solver::LayoutDiagnosticCode;
+    use crate::solver::tests::{find, fragment, pipeline};
 
     #[test]
     fn nested_fixed_flex_max_content_row_and_column_are_resolved() {
@@ -1951,8 +2027,13 @@ mod fixed_nested_max_content_tests {
         for (selector, expected) in [("#row", 82.0), ("#column", 44.0)] {
             let owner = find(&parsed.dom, selector);
             assert!((fragment(&layout, owner).rect.size.width - expected).abs() < 0.001);
-            assert!(!layout.diagnostics.iter().any(|diagnostic| diagnostic.node == Some(owner)
-                && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented));
+            assert!(
+                !layout
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.node == Some(owner)
+                        && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented)
+            );
         }
     }
 
@@ -1965,8 +2046,13 @@ mod fixed_nested_max_content_tests {
         );
         for selector in ["#percent", "#text", "#wrap"] {
             let owner = find(&parsed.dom, selector);
-            assert!(layout.diagnostics.iter().any(|diagnostic| diagnostic.node == Some(owner)
-                && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented));
+            assert!(
+                layout
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.node == Some(owner)
+                        && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented)
+            );
         }
     }
 }

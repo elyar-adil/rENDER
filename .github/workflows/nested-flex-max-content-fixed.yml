@@ -23,10 +23,10 @@ jobs:
       - name: Verify exact scoped width source and unchanged intrinsic diagnostic/cache/style/lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^2^{tree})" = eac89a0eb339285cdd6793ea6cf13c5d93832e78
+          test "$(git rev-parse HEAD^2^{tree})" = 69d6cb24d611ce9bba04a0e5de12c53cd4e29ed8
           test "$(git rev-parse HEAD^2^)" = 9a71597d6d58b9014d2f6a58ae4689c73357cbdb
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/block.rs)" = 811ab235102d0f126c85e41e3d36ff9d807cc3cf
-          test "$(git rev-parse HEAD:crates/render-layout/src/solver/flex.rs)" = c4e48f8cd48086dac9ddfc12bef267d5b1c1432a
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/flex.rs)" = db472c8861ee2eedf0ee2108831ca829b98c67d3
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/inline.rs)" = 3a367097f24966bf0264b9fd2529982e1ec2eac2
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/mod.rs)" = 98dc84d44bdfec4eed2c7548a85da0aea2a9b13d
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/resolve.rs)" = 59d5049564dddd1c10dd1180ad41d7ab2edfc8ea
