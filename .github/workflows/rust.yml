@@ -2,6 +2,8 @@ name: Rust Core
 
 on:
   push:
+    branches-ignore: ['validation/official-news-visible-journey']
+    tags: ['**']
   pull_request:
 
 env:
