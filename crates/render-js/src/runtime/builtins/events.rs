@@ -212,7 +212,7 @@ impl JsRuntime {
         }
     }
 
-    /// PointerEvent fields for a click not originating from a physical pointer.
+    /// `PointerEvent` fields for a click not originating from a physical pointer.
     /// Native callers can override them with the actual pointer data.
     pub(in crate::runtime) fn initialize_click_properties(&mut self, event: ObjectId) {
         for name in [
@@ -256,7 +256,7 @@ impl JsRuntime {
         }
     }
 
-    /// HTML click(): disabled controls and recursive click() calls do nothing.
+    /// HTML `click()`: disabled controls and recursive `click()` calls do nothing.
     pub(in crate::runtime) fn synthetic_click(
         &mut self,
         dom: &mut Dom,
