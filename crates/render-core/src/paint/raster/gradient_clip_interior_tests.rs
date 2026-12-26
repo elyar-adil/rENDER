@@ -408,7 +408,6 @@ fn reference_conic_gradient(
     true
 }
 
-
 #[test]
 fn conic_interior_matches_frozen_angle_color_coverage_and_cancel() {
     let rect = PhysicalRect::new(2.3, 3.75, 76.5, 36.25);
@@ -475,33 +474,7 @@ fn conic_interior_matches_frozen_angle_color_coverage_and_cancel() {
                             eligible += 1;
                         }
                         for limit in [0, 1, 17, 80] {
-                            let mut old = patterned();
-                            let mut new = old.clone();
-                            let before = new.pixels().as_ptr();
-                            let old_cancel = CancelAfter::new(limit);
-                            let new_cancel = CancelAfter::new(limit);
-                            assert_eq!(
-                                reference_conic_gradient(
-                                    &mut old,
-                                    &conic,
-                                    offset,
-                                    *clip,
-                                    Some(&old_cancel)
-                                ),
-                                paint_conic_gradient(
-                                    &mut new,
-                                    &conic,
-                                    offset,
-                                    *clip,
-                                    Some(&new_cancel)
-                                )
-                            );
-                            assert_eq!(old, new);
-                            assert_eq!(new.pixels().as_ptr(), before);
-                            assert_eq!(
-                                old_cancel.calls.load(Ordering::Relaxed),
-                                new_cancel.calls.load(Ordering::Relaxed)
-                            );
+                            assert_conic_surface_case(&conic, offset, *clip, limit);
                             count += 1;
                         }
                     }
@@ -513,5 +486,28 @@ fn conic_interior_matches_frozen_angle_color_coverage_and_cancel() {
     assert_eq!(eligible, 216);
     eprintln!(
         "CONIC_INTERIOR_EXACT_PASS {count} frozen old conic surfaces/offsets/clips/cancel; {eligible} eligible draw variants; exact Color and pointer"
+    );
+}
+
+fn assert_conic_surface_case(
+    conic: &ConicGradient,
+    offset: PhysicalPoint,
+    clip: Option<&ClipRegion>,
+    limit: usize,
+) {
+    let mut old = patterned();
+    let mut new = old.clone();
+    let before = new.pixels().as_ptr();
+    let old_cancel = CancelAfter::new(limit);
+    let new_cancel = CancelAfter::new(limit);
+    assert_eq!(
+        reference_conic_gradient(&mut old, conic, offset, clip, Some(&old_cancel)),
+        dispatch_conic_gradient(&mut new, conic, offset, clip, Some(&new_cancel))
+    );
+    assert_eq!(old, new);
+    assert_eq!(new.pixels().as_ptr(), before);
+    assert_eq!(
+        old_cancel.calls.load(Ordering::Relaxed),
+        new_cancel.calls.load(Ordering::Relaxed)
     );
 }
