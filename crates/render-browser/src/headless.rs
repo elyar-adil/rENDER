@@ -1534,7 +1534,9 @@ impl HeadlessSession {
             &output.styles,
             &output.layout.fragments,
         );
-        let _ = self.page.publish_render_metrics_with_projection(revision, metrics, projection);
+        let _ = self
+            .page
+            .publish_render_metrics_with_projection(revision, metrics, projection);
         let _ = self.page.publish_computed_styles(revision, &output.styles);
         self.page.queue_pending_runtime_microtasks();
         self.computed_styles = output.styles.clone();

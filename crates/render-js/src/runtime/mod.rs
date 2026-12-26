@@ -1270,7 +1270,10 @@ impl JsRuntime {
                 metrics: projection.project(self.viewport),
             });
         }
-        self.projected_geometry.as_ref()?.metrics.get(&node.as_u64())
+        self.projected_geometry
+            .as_ref()?
+            .metrics
+            .get(&node.as_u64())
     }
 
     /// A clean geometry read is just a revision comparison. Forced layout

@@ -508,7 +508,7 @@ jobs:
         run: |
           set -euo pipefail
           base=ba1ecbaaa6389204913deed8ca8d2f4fbf6281bb
-          candidate="$(git rev-parse HEAD^)"
+          candidate="$(git rev-parse HEAD^2)"
           test "$(git rev-parse "$candidate^")" = "$base"
           git diff --name-only "$base" "$candidate" | sort > "$RUNNER_TEMP/pinned-source-paths"
           printf '%s\n' crates/render-browser/src/app.rs crates/render-browser/src/app_tests.rs crates/render-browser/src/geometry.rs crates/render-browser/src/headless.rs crates/render-browser/src/render_worker.rs crates/render-core/src/document.rs crates/render-core/src/page.rs crates/render-core/src/paint/display_list.rs crates/render-core/src/paint/mod.rs crates/render-core/src/paint/viewport_projection.rs crates/render-js/src/lib.rs crates/render-js/src/runtime/builtins/dom.rs crates/render-js/src/runtime/builtins/global_fns.rs crates/render-js/src/runtime/mod.rs crates/render-js/src/runtime/tests.rs crates/render-js/src/runtime/types.rs | sort > "$RUNNER_TEMP/pinned-source-expected"
@@ -524,7 +524,7 @@ jobs:
         run: |
           set -euo pipefail
           base=ba1ecbaaa6389204913deed8ca8d2f4fbf6281bb
-          candidate="$(git rev-parse HEAD^)"
+          candidate="$(git rev-parse HEAD^2)"
           rustc --version --verbose
           for mode in old candidate; do
             source="$RUNNER_TEMP/pinned-$mode-source"

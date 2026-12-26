@@ -2146,8 +2146,11 @@ impl Page {
             &snapshot.styles,
             &snapshot.layout.fragments,
         );
-        self.runtime
-            .install_element_metrics_with_projection(snapshot.revision, metrics, projection);
+        self.runtime.install_element_metrics_with_projection(
+            snapshot.revision,
+            metrics,
+            projection,
+        );
         self.runtime
             .install_computed_styles(snapshot.revision, &snapshot.styles);
     }
