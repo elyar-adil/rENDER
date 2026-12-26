@@ -127,3 +127,20 @@ def pages(directory: Path) -> dict[str, bytes]:
         "mixed_news": mixed_page("news"),
         "mixed_dashboard": mixed_page("dashboard"),
     }
+
+
+def script_controls() -> tuple[dict[str, bytes], bytes]:
+    # Minimal independently authored controls. Neither CSS nor initial HTML
+    # contains the executed marker color or data-state before the script runs.
+    prefix = ("<!doctype html><meta charset='utf-8'><style>"
+              "html,body{margin:0;background:#f5f7fb}"
+              "#probe{position:absolute;left:24px;top:16px;width:64px;height:48px;background:#e1e5eb}"
+              "</style><div id='probe'></div>")
+    inline = ("document.getElementById('probe').setAttribute('style','background:#1279d3');"
+              "document.getElementById('probe').setAttribute('data-state','inline-executed');")
+    external = ("document.getElementById('probe').setAttribute('style','background:#a74bd6');"
+                "document.getElementById('probe').setAttribute('data-state','external-executed');")
+    return {
+        "probe_inline": (prefix+"<script>"+inline+"</script>").encode("utf-8"),
+        "probe_external": (prefix+"<script src='/probe-external.js'></script>").encode("utf-8"),
+    }, external.encode("utf-8")

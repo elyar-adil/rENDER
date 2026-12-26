@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import http.server
+from html.parser import HTMLParser
 import json
 import math
 import os
@@ -22,7 +23,7 @@ import threading
 import time
 
 from PIL import Image
-from fixtures import pages, png_thumb
+from fixtures import pages, png_thumb, script_controls
 
 EXPECTED_PAGES = {
     "generated_feed": "66bc8a7ab3e5ff5f98fae073616944679018560d80aa17f3c96559a3509df0a4",
@@ -40,6 +41,11 @@ EXPECTED_IMAGES = [
     "1430a04018d32608cee9ae8d125f3b802e20e15ae40b516a0a80af9591ac1197",
     "5bfca07b25ce7260a73cb742a680e394fed544fbbd906e73d9386717afc31800",
 ]
+EXPECTED_SCRIPT_CONTROLS = {
+    "probe_inline": "196a3357587a24a50d16a0f5aac68f789735142a34b04a24f6b9e4277fbe99ae",
+    "probe_external": "0267b9a20c8b253cfdaf97173ee3eb7a2bd542e9ccadf955cf2920a14f50c046",
+}
+EXPECTED_EXTERNAL_SCRIPT = "21a3a0e0dd1c39005dd2e60fb8e5c723446c95422c756741a903f079e658210f"
 WIDTH, HEIGHT = 1180, 780
 COLD_REPEATS = 7
 
@@ -83,12 +89,67 @@ def raw_png(path):
         return image.width, image.height, digest(image.tobytes())
 
 
+
+class MarkerParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.markers = {}
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        id_ = values.get("id")
+        if id_ in {"probe", "action", "status", "cards"}:
+            require(id_ not in self.markers, f"duplicate DOM marker {id_}")
+            self.markers[id_] = values
+
+
+def prove_script_semantics(name, health, png, dom, dpr):
+    parser = MarkerParser()
+    parser.feed(dom)
+    parser.close()
+    require(health["scripts_queued"] == 1 and health["scripts_failed"] == 0
+            and health["scripts_threw"] == 0, f"script queue/error contract: {name}")
+    # The existing exact production counter counts external script origins
+    # only. Preserve that observed distinction, without mistaking inline
+    # counter zero for nonexecution. Pixel and serialized DOM proof is stronger.
+    external = name == "probe_external"
+    require(health["scripts_executed"] == int(external),
+            f"unexpected historical script telemetry: {name}")
+    color = (167,75,214,255) if external else (18,121,211,255)
+    css = "#a74bd6" if external else "#1279d3"
+    if name.startswith("mixed_"):
+        require(parser.markers.get("action",{}).get("data-state") == "collapsed",
+                f"mixed action serialized JS state missing: {name}")
+        require(parser.markers.get("cards",{}).get("class") == "cards",
+                f"mixed collapsed body class missing: {name}")
+        ids = (("action",56,40),("status",108,40))
+    else:
+        expected = "external-executed" if external else "inline-executed"
+        require(parser.markers.get("probe",{}).get("data-state") == expected,
+                f"minimal serialized JS state missing: {name}")
+        ids = (("probe",56,40),)
+    with Image.open(png) as image:
+        for id_,x,y in ids:
+            attrs=parser.markers.get(id_,{})
+            require(css in attrs.get("style","").replace(" ","").lower(),
+                    f"JS-only serialized style missing: {name}/{id_}")
+            require(image.getpixel((x*dpr,y*dpr)) == color,
+                    f"JS-only rendered marker missing: {name}/{id_}")
+    emit("UX_MIXED_SCRIPT_SEMANTIC" if name.startswith("mixed_") else "UX_SCRIPT_MARKER",
+         fixture=name,dpr=dpr,queued=health["scripts_queued"],
+         external_only_executed_counter=health["scripts_executed"],
+         serialized_markers=parser.markers,marker_rgba=color)
+
 def headless(binary, url, path, dpr, diagnostic=False):
     rss_path = path.with_suffix(".rss")
     args = ["/usr/bin/time", "-f", "%M", "-o", str(rss_path), str(binary), "--url", url,
             "--out", str(path), "--width", str(WIDTH), "--height", str(HEIGHT),
             "--dpr", str(dpr),
             "--wait-ms", "30000", "--print-health"]
+    name=path.stem.split("-dpr")[0]
+    semantic=name.startswith(("mixed_","probe_"))
+    dom_path=path.with_suffix(".dom.html")
+    if semantic:
+        args.extend(["--dump-dom",str(dom_path)])
     with tempfile.TemporaryDirectory(prefix="headless-profile-", dir=path.parent) as home:
         started = time.perf_counter_ns()
         result = subprocess.run(args, env=env_for(home, diagnostic), capture_output=True,
@@ -109,7 +170,12 @@ def headless(binary, url, path, dpr, diagnostic=False):
             f"script failure {path.name}")
     require(health["images_failed"] == 0, f"image failure {path.name}")
     pixels = raw_png(path)
-    return stable,pixels,elapsed,process_ns,int(rss_path.read_text().strip()),result.stderr.decode(errors="replace")
+    dom_digest=None
+    if semantic:
+        dom=dom_path.read_text(encoding="utf-8")
+        prove_script_semantics(name,health,path,dom,dpr)
+        dom_digest=digest(dom.encode("utf-8"))
+    return stable,pixels,dom_digest,elapsed,process_ns,int(rss_path.read_text().strip()),result.stderr.decode(errors="replace")
 
 
 def cold_suite(binary, urls, folder):
@@ -119,23 +185,24 @@ def cold_suite(binary, urls, folder):
             elapsed,proc,rss = [],[],[]
             for sample in range(COLD_REPEATS):
                 path=folder/f"{name}-dpr{dpr}-{sample}.png"
-                health,pixels,ready,process_ns,memory,_=headless(binary,url,path,dpr)
-                state = (health,pixels)
+                health,pixels,dom_digest,ready,process_ns,memory,_=headless(binary,url,path,dpr)
+                state = (health,pixels,dom_digest)
                 if reference is None:
                     reference=state
                     require(health["dom_elements"]>0 and health["display_items"]>0,"empty page")
                     if name.startswith("mixed_"):
-                        require(health["images_loaded"]>=8 and health["scripts_executed"]>=1,
-                                f"mixed page assets or script not activated: {health}")
+                        require(health["images_loaded"]>=8 and dom_digest is not None,
+                                f"mixed page assets/serialized JS state not activated: {name}")
                 else:
                     require(reference==state, f"raw pixels/health/geometry changed {path.name}")
                     path.unlink()
                 elapsed.append(ready);proc.append(process_ns);rss.append(memory)
                 emit("UX_COLD_SAMPLE", fixture=name,dpr=dpr,sample=sample,
-                     ready_ms=ready,process_ns=process_ns,peak_rss_kib=memory,rgba_sha256=pixels[2])
+                     ready_ms=ready,process_ns=process_ns,peak_rss_kib=memory,rgba_sha256=pixels[2],dom_sha256=dom_digest,
+                     process_includes_dom_dump=dom_digest is not None)
             diagnostic=folder/f"{name}-dpr{dpr}-diagnostic.png"
-            h,p,_,_,_,stderr=headless(binary,url,diagnostic,dpr,True)
-            require((h,p)==reference, f"diagnostic behavior changed {name}/{dpr}")
+            h,p,dom_digest,_,_,_,stderr=headless(binary,url,diagnostic,dpr,True)
+            require((h,p,dom_digest)==reference, f"diagnostic behavior changed {name}/{dpr}")
             diagnostic.unlink()
             stages=[line for line in stderr.splitlines() if line.startswith("stage ")]
             require(stages and any("stage display:" in line for line in stages),
@@ -148,10 +215,31 @@ def cold_suite(binary, urls, folder):
                  retained_fallback=fallback)
             emit("UX_COLD_SUMMARY",fixture=name,dpr=dpr,ready_ms=dist(elapsed),
                  process_ns=dist(proc),rss_kib=dist(rss),decoded_pixels=reference[1],
-                 raw_health_geometry_exact=True,
+                 raw_health_geometry_exact=True,serialized_dom_sha256=reference[2],
+                 process_includes_dom_dump=reference[2] is not None,
                  health_counts={k:v for k,v in reference[0].items() if k!="geometry"},
                  geometry_count=len(reference[0]["geometry"]))
 
+
+
+def script_control_suite(binary, urls, folder):
+    # Two exact repeated renderings at each DPR for each minimal source.
+    for name in ("probe_inline","probe_external"):
+        for dpr in (1,2):
+            reference=None
+            for sample in range(2):
+                path=folder/f"{name}-dpr{dpr}-{sample}.png"
+                health,pixels,dom_digest,*_=headless(binary,urls[name],path,dpr)
+                current=(health,pixels,dom_digest)
+                require(reference is None or reference==current,
+                        f"minimal script semantic control changed: {name}/{dpr}")
+                reference=current
+            emit("UX_SCRIPT_CONTROL_PASS",fixture=name,dpr=dpr,repeats=2,
+                 script_queued=reference[0]["scripts_queued"],
+                 historical_executed_counter=reference[0]["scripts_executed"],
+                 raw_pixels=reference[1],serialized_dom_sha256=reference[2])
+    emit("UX_INLINE_COUNTER_LIMITATION",actual="headless scripts_executed counts external origins only",
+         original_mixed_failure_preserved=True,semantic_inline_execution_proven=True)
 
 def warm_suite(binary, page_paths, folder):
     for name,page in page_paths.items():
@@ -223,7 +311,16 @@ def main():
         target.write_bytes(body)
         page_paths[name]=target
         payloads[f"/{name}.html"]=("text/html; charset=utf-8",body)
+    controls, external_script=script_controls()
+    require({name:digest(body) for name,body in controls.items()}==EXPECTED_SCRIPT_CONTROLS,
+            "minimal script fixture hashes")
+    require(digest(external_script)==EXPECTED_EXTERNAL_SCRIPT,"external script hash")
+    payloads.update({f"/{k}.html":("text/html; charset=utf-8",v) for k,v in controls.items()})
+    payloads["/probe-external.js"]=("application/javascript; charset=utf-8",external_script)
     payloads.update({k:("image/png",v) for k,v in assets.items()})
+    for name,body in controls.items():
+        (output/f"{name}.html").write_bytes(body)
+    (output/"probe-external.js").write_bytes(external_script)
     counts={}
     lock=threading.Lock()
 
@@ -256,6 +353,8 @@ def main():
         emit("UX_PROVENANCE",fixtures=EXPECTED_PAGES,assets=EXPECTED_IMAGES,
              binary_sha256={name:hashlib.file_digest(path.open("rb"),"sha256").hexdigest()
                             for name,path in (("headless",args.headless),("perf",args.perf),("native",args.native))})
+        control_urls={name:f"http://127.0.0.1:{server.server_port}/{name}.html" for name in controls}
+        script_control_suite(args.headless,control_urls,output)
         cold_suite(args.headless,urls,output)
         warm_suite(args.perf,page_paths,output)
         optional_perf(args.perf,output)
