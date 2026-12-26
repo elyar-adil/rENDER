@@ -237,6 +237,7 @@ fn main() {
                 source_snapshot: Arc::from("benchmark"),
                 payload: CompositorScroll {
                     compositor: Arc::clone(&compositor),
+                    exact_scene: None,
                     images: ImageResources::default(),
                     content_height: 12_000.0,
                     viewport_height: VIEWPORT.height,
