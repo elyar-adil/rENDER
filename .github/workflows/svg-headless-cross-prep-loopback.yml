@@ -1,0 +1,121 @@
+name: Neutral exact localhost SVG cache test adapter validation
+on:
+  push:
+    branches: [validation/svg-headless-cross-prep-loopback]
+permissions:
+  contents: read
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target-svg-cross-prep-loopback
+  CARGO_TERM_COLOR: always
+jobs:
+  validated:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/svg-headless-cross-prep-loopback'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Verify exact test adapter and unchanged validated caller-cache source
+        run: |
+          test "$(git rev-parse HEAD^^{tree})" = 11e59042d4bcd5bef9a0275dea36df393e9ab111
+          test "$(git rev-parse HEAD^^)" = d06b4ab22ad70bdc04c7597e203323f80c988401
+          test "$(git rev-parse HEAD:crates/render-core/src/image.rs)" = 6132db1bf755a36939aa17a8fe2880fbe401715d
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = f42e9bff5dc0a7d5d7eda5e8b91a70708f25b715
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 594e46f1147a9eeee37dc5f1caafbd6addd724d6
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 23a59757ca074513fa5376451460e2dbdf3f45f7
+          test "$(git rev-parse HEAD:crates/render-browser/src/headless.rs)" = c1fefa120781fd05123000ec680db1ff206fefe1
+          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 60f73ac2d76620bfea4cc82d21adeac882b5225c
+          test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk time
+          pkg-config --atleast-version=1.3.0 dav1d
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: svg-headless-cross-prep-loopback
+      - name: Actual release cache identity, limits, shared backing and navigation/deadline tests
+        run: |
+          set -euo pipefail
+          mkdir -p svg-loopback-evidence
+          cargo test --locked --release -p render-core --lib -- --nocapture | tee svg-loopback-evidence/core.log
+          cargo test --locked --release -p render-layout --lib | tee svg-loopback-evidence/layout.log
+          cargo test --locked --release -p render-browser --lib -- --nocapture | tee svg-loopback-evidence/browser.log
+          cargo test --locked --release -p render-browser --test wpt_reftests | tee svg-loopback-evidence/wpt-reftest-engine.log
+      - name: Actual exact release test adapter and default-disabled production binary
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p render-browser --lib --no-run --message-format=json > "$RUNNER_TEMP/svg-cache-test-artifacts.jsonl"
+          python - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+          temp=Path(os.environ["RUNNER_TEMP"])
+          artifacts=[json.loads(line) for line in (temp/"svg-cache-test-artifacts.jsonl").read_text().splitlines()]
+          executables={obj["executable"] for obj in artifacts if obj.get("reason")=="compiler-artifact" and obj.get("target",{}).get("name")=="render_browser" and obj.get("profile",{}).get("test") and obj.get("executable")}
+          assert len(executables)==1,executables
+          shutil.copy2(executables.pop(),temp/"svg-cache-capacity-test")
+          PY
+          chmod 0755 "$RUNNER_TEMP/svg-cache-capacity-test"
+          cargo build --locked --release -p render-browser --bin render-headless
+          install -m 0755 "$CARGO_TARGET_DIR/release/render-headless" "$RUNNER_TEMP/svg-candidate-headless"
+          test "$(sha256sum "$RUNNER_TEMP/svg-cache-capacity-test" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/svg-candidate-headless" | cut -d' ' -f1)"
+          mkdir -p svg-loopback-executable
+          install -m 0755 "$RUNNER_TEMP/svg-cache-capacity-test" svg-loopback-executable/render-browser-loopback-test
+          (
+            cd svg-loopback-executable
+            sha256sum render-browser-loopback-test > SHA256SUMS
+          )
+          git rev-parse HEAD > svg-loopback-executable/child-commit.txt
+          git rev-parse HEAD^ > svg-loopback-executable/source-commit.txt
+          git rev-parse HEAD^^{tree} > svg-loopback-executable/source-tree.txt
+          git rev-parse HEAD:crates/render-browser/src/headless.rs > svg-loopback-executable/headless-source-blob.txt
+          sha256sum "$RUNNER_TEMP/svg-candidate-headless" > svg-loopback-evidence/production-headless-sha256.txt
+      - name: Actual generic closed proxy active canaries and local HTTP 0/64 ABBA
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/svg-cache-reference"
+          "$RUNNER_TEMP/svg-cache-reference/bin/pip" install playwright pillow
+          "$RUNNER_TEMP/svg-cache-reference/bin/python" tools/svg_cache_loopback_validation.py --test-binary svg-loopback-executable/render-browser-loopback-test --production-binary "$RUNNER_TEMP/svg-candidate-headless" --out svg-loopback-evidence/loopback
+          git rev-parse HEAD > svg-loopback-evidence/child-commit.txt
+          cp svg-loopback-executable/SHA256SUMS svg-loopback-evidence/test-executable-sha256.txt
+          (cd svg-loopback-executable && sha256sum -c SHA256SUMS)
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          proof=json.loads(Path("svg-loopback-evidence/loopback/summary.json").read_text())
+          expected=Path("svg-loopback-executable/SHA256SUMS").read_text().split()[0]
+          assert proof["test_sha256"] == expected
+          PYTHON
+      - name: Formatting
+        if: always()
+        run: cargo fmt --all --check
+      - name: Strict lint
+        if: always()
+        run: cargo clippy --locked -p render-core -p render-browser --all-targets -- -D warnings
+      - name: Site neutrality and lock
+        if: always()
+        run: |
+          python tools/check_site_neutrality_test.py
+          python tools/check_site_neutrality.py
+          git diff --exit-code -- Cargo.lock
+      - name: Generic actual localhost canary capacity and strict evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-headless-cross-prep-loopback-${{ github.run_id }}
+          path: svg-loopback-evidence/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Exact generic-validated executable and source provenance
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-headless-loopback-test-${{ github.run_id }}
+          path: svg-loopback-executable/
+          retention-days: 7
+          if-no-files-found: error
