@@ -44,13 +44,28 @@ def bool_eq(a,b):return abs(a-b)<.01
 def reference_semantics(items):
  start=last(items,"api-start"); caps=start["extra"]
  assert caps["scrollTo"]==caps["scroll"]==caps["scrollBy"]=="function" and caps["elementTopGetter"] and caps["elementTopSetter"] and not caps["nodeTopOwn"],caps
+ assert caps["toLength"]==caps["byLength"]==0,caps
  expected={"options":(70,90),"relative":(70,135),"numeric":(30,50),"omitted-axis":(30,100),"no-args":(30,100),"nonfinite":(0,0),"dictionary-getters":(25,40),"setter-negative":(0,0),"api-final":(0,80)}
  for label,(x,y) in expected.items():
   a=last(items,label)
   assert a["port"]["left"]==x and a["port"]["top"]==y and a["root"]==[0,0,0,0],(label,a)
   if label!="setter-negative":assert a["extra"]["ok"],(label,a)
+ settled={x["extra"]["operation"]:x["extra"] for x in items if x["label"]=="SETTLED"}
+ def outcome(label):
+  immediate=last(items,label)["extra"]
+  if immediate["ok"] and immediate.get("then"):
+   assert label in settled,("missing actual reference Promise settlement",label,settled)
+   return {"immediate":immediate,"settlement":settled[label]}
+  return {"immediate":immediate,"settlement":None}
  for label in ["bad-behavior","wrong-receiver"]:
-  a=last(items,label);assert not a["extra"]["ok"] and a["extra"]["error"]["name"]=="TypeError",(label,a)
+  a=outcome(label);result=a["settlement"] if a["settlement"] is not None else a["immediate"]
+  assert not result["ok"] and result["error"]["name"]=="TypeError",(label,a)
+ for label in ["options","relative","numeric","omitted-axis","no-args","nonfinite","dictionary-getters","detached","hidden-api","clip-api","api-final"]:
+  a=outcome(label)
+  assert a["immediate"]["ok"] and (a["settlement"] is None or a["settlement"]["ok"]),(label,a)
+ single=outcome("one-number");assert last(items,"one-number")["port"]["left"]==30 and last(items,"one-number")["port"]["top"]==100
+ result=single["settlement"] if single["settlement"] is not None else single["immediate"]
+ if not result["ok"]:assert result["error"]["name"]=="TypeError",single
  clamp=last(items,"setter-clamp")["port"]
  assert clamp["left"]==clamp["scroll"][0]-clamp["client"][0] and clamp["top"]==clamp["scroll"][1]-clamp["client"][1],clamp
  assert last(items,"hidden-api")["hidden"]["top"]==70 and last(items,"hidden-api")["hidden"]["left"]==30
@@ -58,8 +73,8 @@ def reference_semantics(items):
  assert last(items,"detached-metrics")["extra"]["top"]==last(items,"detached-metrics")["extra"]["left"]==0
  assert last(items,"getter-order")["extra"]==["behavior","left","top"]
  # Actual reference observed return/overload shape is recorded, not inferred.
- return {"caps":caps,"one_number":last(items,"one-number")["extra"],
-         "returns":{k:last(items,k)["extra"] for k in ["options","relative","numeric","no-args","detached","bad-behavior","wrong-receiver"]},
+ return {"caps":caps,"one_number":single,
+         "returns":{k:outcome(k) for k in ["options","relative","numeric","no-args","detached","bad-behavior","wrong-receiver"]},
          "getter_order":last(items,"getter-order")["extra"]}
 
 def chrome_visible(binary,server,out,root=False):
@@ -78,6 +93,8 @@ def chrome_visible(binary,server,out,root=False):
    page.wait_for_function("window.__nestedRecords && window.__nestedRecords.length>0")
    stages={}
    def capture(name):
+    if name=="api" and not root:
+     page.wait_for_function("""() => {const r=window.__nestedRecords;return r.filter(x=>x.extra&&x.extra.then===true).every(x=>r.some(y=>y.label==='SETTLED'&&y.extra.operation===x.label))}""",timeout=10000)
     page.wait_for_timeout(460)
     img=out/(name+".png");page.screenshot(path=str(img))
     values=page.evaluate("window.__nestedRecords")
@@ -207,6 +224,7 @@ def scale_controls(chrome,headless,server,out):
     context.route("**/*",lambda r:r.continue_() if r.request.url.startswith(server.origin+"/") else r.abort("blockedbyclient"))
     page=context.new_page();page.goto(url,wait_until="load")
     page.wait_for_function("window.__nestedRecords && window.__nestedRecords.some(x=>x.label==='AUTO_DONE')")
+    page.wait_for_function("""() => {const r=window.__nestedRecords;return r.filter(x=>x.extra&&x.extra.then===true).every(x=>r.some(y=>y.label==='SETTLED'&&y.extra.operation===x.label))}""",timeout=10000)
     cr=page.evaluate("window.__nestedRecords");ref=reference_semantics(cr)
     cp=out/("chrome-"+tag+".png");page.screenshot(path=str(cp));assert rgb(cp,PROBES["port"],dpr)==BLUE
     rp=out/("render-"+tag+".png");dom=out/("render-"+tag+".html")

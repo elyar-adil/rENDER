@@ -40,7 +40,18 @@ function snap(label,extra){
  records.push(v);console.log("NESTED_RECORD "+JSON.stringify(v));return v;
 }
 function errorText(e){return {name:e&&e.name||null,message:e&&e.message||null}}
-function step(label,fn){var detail;try{var ret=fn();detail={ok:true,returnType:typeof ret,then:ret!=null&&typeof ret.then==="function"}}catch(e){detail={ok:false,error:errorText(e)}}return snap(label,detail)}
+function step(label,fn){
+ var detail,ret;try{ret=fn();detail={ok:true,returnType:typeof ret,then:ret!=null&&typeof ret.then==="function"}}catch(e){detail={ok:false,error:errorText(e)}}
+ var immediate=snap(label,detail); // always sample same-turn state before settling
+ if(detail.ok&&detail.then){
+  ret.then(function(value){var result={operation:label,ok:true,valueType:typeof value};
+   if(value===null||typeof value==="boolean"||typeof value==="number"||typeof value==="string")result.value=value;
+   if(value&&typeof value==="object"&&typeof value.interrupted==="boolean")result.interrupted=value.interrupted;
+   snap("SETTLED",result);
+  },function(e){snap("SETTLED",{operation:label,ok:false,error:errorText(e)})});
+ }
+ return immediate;
+}
 function caps(){
  var ep=Element.prototype,np=Node.prototype,d=Object.getOwnPropertyDescriptor(ep,"scrollTop"),n=Object.getOwnPropertyDescriptor(np,"scrollTop");
  return {scrollTo:typeof p.scrollTo,scroll:typeof p.scroll,scrollBy:typeof p.scrollBy,
@@ -79,5 +90,5 @@ el("api").addEventListener("click",api);el("reset").addEventListener("click",res
 document.addEventListener("scroll",function(e){if(e.target===document)snap("EVENT",{target:"document",bubbles:e.bubbles,cancelable:e.cancelable,isTrusted:e.isTrusted})});
 ["red","blue","green","violet","gray","yellow","abs","sticky","innerA","innerB","innerC","innerD","outside","fixed"].forEach(function(id){el(id).addEventListener("click",function(e){snap("CLICK",{target:id,isTrusted:e.isTrusted})})});
 snap("READY",caps());window.__nestedRecords=records;
-if(location.search.indexOf("auto=1")>=0){setTimeout(function(){api();snap("AUTO_DONE");var out=document.createElement("script");out.type="application/json";out.id="nested-reports";out.textContent=JSON.stringify(records);document.body.appendChild(out)},60)}
+if(location.search.indexOf("auto=1")>=0){setTimeout(function(){api();setTimeout(function(){snap("AUTO_DONE");var out=document.createElement("script");out.type="application/json";out.id="nested-reports";out.textContent=JSON.stringify(records);document.body.appendChild(out)},300)},60)}
 </script>

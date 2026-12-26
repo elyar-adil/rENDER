@@ -12,19 +12,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Exact source and overlay integrity
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = b2f6526db0575bebe11b044d0bde88a268e0387b
-          test "$(git rev-parse HEAD^\^{tree})" = c842c8238f22315588837aea499205671e100786
+          base=b2f6526db0575bebe11b044d0bde88a268e0387b
+          test "$(git rev-parse HEAD^1)" = 6bb359f361236aa4d6d8e89cf962d502ea834895
+          test "$(git rev-parse HEAD^2^)" = "$base"
+          test "$(git rev-parse "$base^{tree}")" = c842c8238f22315588837aea499205671e100786
+          test "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'HEAD^2^{tree}')"
           test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
           printf '%s\n' .github/workflows/nested-scroll-neutral-baseline.yml .github/workflows/perf.yml .github/workflows/rust.yml tools/nested-scroll-baseline.py tools/nested-scroll-fixture.html tools/nested-scroll-root.html tools/news-journey-manifest.json tools/news-journey.py | sort > "$RUNNER_TEMP/news-expected"
-          git diff --name-only HEAD^ HEAD | sort > "$RUNNER_TEMP/news-actual"
+          git diff --name-only "$base" HEAD | sort > "$RUNNER_TEMP/news-actual"
           diff -u "$RUNNER_TEMP/news-expected" "$RUNNER_TEMP/news-actual"
-          git diff --exit-code HEAD^ HEAD -- crates Cargo.toml Cargo.lock site
+          printf '%s\n' .github/workflows/nested-scroll-neutral-baseline.yml tools/nested-scroll-baseline.py tools/nested-scroll-fixture.html | sort > "$RUNNER_TEMP/news-corrected"
+          git diff --name-only HEAD^1 HEAD | sort > "$RUNNER_TEMP/news-delta"
+          diff -u "$RUNNER_TEMP/news-corrected" "$RUNNER_TEMP/news-delta"
+          git diff --exit-code "$base" HEAD -- crates Cargo.toml Cargo.lock site
           test "$(git rev-parse HEAD:tools/news-journey.py)" = 4c2d03b2182800c41ca41b8f57edd39c27f0b18c
           test "$(git rev-parse HEAD:tools/news-journey-manifest.json)" = d23358888b4b6f4637fa39a1707d449831fa1678
       - uses: dtolnay/rust-toolchain@stable
