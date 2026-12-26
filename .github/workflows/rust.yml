@@ -11,6 +11,7 @@ env:
 
 jobs:
   rust-core:
+    if: github.ref != 'refs/heads/validation/gfx-pinned-cssom-baseline'
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +92,7 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
+    if: github.ref != 'refs/heads/validation/gfx-pinned-cssom-baseline'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -158,6 +160,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
+    if: github.ref != 'refs/heads/validation/gfx-pinned-cssom-baseline'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -233,7 +236,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always()
+    if: always() && github.ref != 'refs/heads/validation/gfx-pinned-cssom-baseline'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -288,6 +291,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
+    if: github.ref != 'refs/heads/validation/gfx-pinned-cssom-baseline'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
@@ -473,3 +477,109 @@ jobs:
             ${{ runner.temp }}/wpt-css-flexbox-abspos-results.log
             ${{ runner.temp }}/wpt-flex-static-position-results.log
           if-no-files-found: error
+
+  gfx-pinned-cssom-baseline:
+    if: github.ref == 'refs/heads/validation/gfx-pinned-cssom-baseline'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install existing Linux native/font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Verify existing installed Chrome without downloads
+        run: |
+          set -euo pipefail
+          chrome="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser)"
+          test -n "$chrome" && test -x "$chrome"
+          "$chrome" --version
+          printf 'PINNED_CHROME=%s\n' "$chrome" >> "$GITHUB_ENV"
+      - name: Build exact unmodified current source
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/pinned-cssom-target
+        run: |
+          set -euo pipefail
+          base=7d703c2fdd0a34208419c24592daed7d3677059b
+          test "$(git rev-parse HEAD^^)" = "$base"
+          git rev-parse HEAD^{tree}
+          git diff --name-only "$base" HEAD | sort > "$RUNNER_TEMP/pinned-paths"
+          printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml tools/gfx/pinned/fixtures.py tools/gfx/pinned/run_pinned_baseline.py | sort > "$RUNNER_TEMP/pinned-expected"
+          cmp "$RUNNER_TEMP/pinned-paths" "$RUNNER_TEMP/pinned-expected"
+          sha256sum tools/gfx/pinned/fixtures.py tools/gfx/pinned/run_pinned_baseline.py
+          source="$RUNNER_TEMP/pinned-exact-source"
+          git worktree add --detach "$source" "$base"
+          test "$(git -C "$source" rev-parse HEAD)" = "$base"
+          test -z "$(git -C "$source" status --porcelain)"
+          sha256sum "$source/Cargo.lock"
+          rustc --version --verbose
+          test ! -e "$CARGO_TARGET_DIR"
+          (cd "$source"; cargo build --locked --release -p render-browser --bin render-headless)
+          test -z "$(git -C "$source" status --porcelain)"
+          sha256sum "$CARGO_TARGET_DIR/release/render-headless"
+      - name: Actual neutral pinned CSSOM and nested diagnostic baseline
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/pinned-cssom-target
+        run: |
+          set -euo pipefail
+          python3 tools/gfx/pinned/run_pinned_baseline.py --mode render --binary "$CARGO_TARGET_DIR/release/render-headless" --work-dir "$RUNNER_TEMP" | tee pinned-baseline.log
+          test "$(grep -c '^PINNED_CASE ' pinned-baseline.log)" = 18
+          test "$(grep -c '^PINNED_NESTED_UNSUPPORTED ' pinned-baseline.log)" = 3
+          grep -E '^PINNED_BASELINE_COMPLETE cases=18 observed_steps=63 nested_diagnostics=3 fixed_defects=[1-9][0-9]*$' pinned-baseline.log
+      - name: Independent actual installed Chrome reference and exact fixture pairing
+        run: |
+          set -euo pipefail
+          python3 tools/gfx/pinned/run_pinned_baseline.py --mode chromium --binary "$PINNED_CHROME" --work-dir "$RUNNER_TEMP" | tee pinned-chrome.log
+          test "$(grep -c '^PINNED_CASE ' pinned-chrome.log)" = 18
+          test "$(grep -c '^PINNED_NESTED_UNSUPPORTED ' pinned-chrome.log)" = 3
+          grep -F 'PINNED_BASELINE_COMPLETE cases=18 observed_steps=63 nested_diagnostics=3 fixed_defects=0' pinned-chrome.log
+          python3 - <<'PY' | tee pinned-comparison.log
+          import json
+          from pathlib import Path
+          def read(path,prefix):
+              rows=[json.loads(line[len(prefix):]) for line in Path(path).read_text().splitlines() if line.startswith(prefix)]
+              return {(row["dpr"],row.get("prefix",0)):row for row in rows}
+          r=read("pinned-baseline.log","PINNED_CASE ")
+          c=read("pinned-chrome.log","PINNED_CASE ")
+          assert len(r)==len(c)==18 and r.keys()==c.keys()
+          mismatches=0
+          for key in sorted(r):
+              a,b=r[key],c[key]
+              assert a["fixture_sha256"]==b["fixture_sha256"]
+              assert len(a["steps"])==len(b["steps"])==key[1]
+              step=a["steps"][-1]; ref=b["steps"][-1]
+              assert step["y"]==ref["y"]
+              diffs={node:{"render":value,"chrome":ref["rects"][node]}
+                     for node,value in step["rects"].items() if value!=ref["rects"][node]}
+              mismatches+=len(diffs)
+              print("PINNED_COMPARISON "+json.dumps({"dpr":key[0],"prefix":key[1],"rect_diffs":diffs,
+                    "hit_differences":sum(x!=y for x,y in zip(step["hits"],ref["hits"])),
+                    "sample_pixel_differences":sum(x!=y for x,y in zip(a["paint"]["samples"],b["paint"]["samples"]))}))
+          nr=read("pinned-baseline.log","PINNED_NESTED_UNSUPPORTED ")
+          nc=read("pinned-chrome.log","PINNED_NESTED_UNSUPPORTED ")
+          assert len(nr)==len(nc)==3 and nr.keys()==nc.keys()
+          for key in sorted(nr):
+              assert nr[key]["fixture_sha256"]==nc[key]["fixture_sha256"]
+              print("PINNED_NESTED_COMPARISON "+json.dumps({"dpr":key[0],"render":nr[key]["after"],"chrome":nc[key]["after"],
+                    "sample_render":nr[key]["paint"]["samples"][-1],"sample_chrome":nc[key]["paint"]["samples"][-1]}))
+          assert mismatches>0
+          print("PINNED_INDEPENDENT_REFERENCE_COMPLETE exact_fixture_pairs=21 rect_mismatch_nodes="+str(mismatches))
+          PY
+      - name: Upload generic pinned baseline observations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pinned-cssom-baseline-${{ github.run_id }}
+          path: |
+            pinned-baseline.log
+            pinned-chrome.log
+            pinned-comparison.log
+          if-no-files-found: ignore
+          retention-days: 14
