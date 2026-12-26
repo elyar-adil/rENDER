@@ -1,0 +1,82 @@
+name: Neutral mixed ordinary page SVG stroke measurement
+on:
+  push:
+    branches: [validation/svg-stroke-ordinary-page]
+permissions:
+  contents: read
+jobs:
+  measure:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/svg-stroke-ordinary-page'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Guard exact source-only trees and overlay
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 5e5b39fbe6ff73b58574305774e01db9da7040fe
+          test "$(git rev-parse HEAD^^)" = b2f6526db0575bebe11b044d0bde88a268e0387b
+          test "$(git rev-parse HEAD^^{tree})" = 011e827ad285541df0353e6fad7ef427f33aab1a
+          test "$(git rev-parse HEAD^^^{tree})" = c842c8238f22315588837aea499205671e100786
+          test "$(git diff --name-only HEAD^^ HEAD^)" = crates/render-core/src/image/svg.rs
+          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = dfa5235d6cac03a56123f3127ae17cc65951efb4
+          test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
+          git diff --exit-code HEAD^ HEAD -- crates Cargo.toml Cargo.lock
+      - name: Native dependencies and independent harness
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk util-linux
+          pkg-config --atleast-version=1.3.0 dav1d
+          python -m venv "$RUNNER_TEMP/mixed-python"
+          "$RUNNER_TEMP/mixed-python/bin/pip" install pillow
+      - name: Separate exact whole-tree old and new release builds
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/mixed-base" b2f6526db0575bebe11b044d0bde88a268e0387b
+          git worktree add --detach "$RUNNER_TEMP/mixed-candidate" 5e5b39fbe6ff73b58574305774e01db9da7040fe
+          for arm in base candidate; do
+            CARGO_TARGET_DIR="$RUNNER_TEMP/mixed-$arm-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/mixed-$arm/Cargo.toml" -p render-browser --bin render-headless
+            install -m 0755 "$RUNNER_TEMP/mixed-$arm-target/release/render-headless" "$RUNNER_TEMP/mixed-$arm-headless"
+            git -C "$RUNNER_TEMP/mixed-$arm" diff --exit-code HEAD -- crates Cargo.toml Cargo.lock
+          done
+          test "$(sha256sum "$RUNNER_TEMP/mixed-base-headless" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/mixed-candidate-headless" | cut -d' ' -f1)"
+      - name: Actual quiet ABBA BAAB fresh and settled mixed page D1 D2
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/mixed-python/bin/python" tools/ordinary_mixed_svg_benchmark.py --old "$RUNNER_TEMP/mixed-base-headless" --new "$RUNNER_TEMP/mixed-candidate-headless" --base-dir "$RUNNER_TEMP/mixed-base" --candidate-dir "$RUNNER_TEMP/mixed-candidate" --out ordinary-mixed-evidence
+      - name: Exact binary provenance after measurement only (not a product gate)
+        run: |
+          set -euo pipefail
+          mkdir ordinary-mixed-executables
+          for arm in base candidate; do
+            install -m 0755 "$RUNNER_TEMP/mixed-$arm-headless" "ordinary-mixed-executables/$arm-render-headless"
+            git -C "$RUNNER_TEMP/mixed-$arm" rev-parse HEAD > "ordinary-mixed-executables/$arm-source-commit.txt"
+            git -C "$RUNNER_TEMP/mixed-$arm" rev-parse HEAD^{tree} > "ordinary-mixed-executables/$arm-source-tree.txt"
+          done
+          (cd ordinary-mixed-executables && sha256sum base-render-headless candidate-render-headless > SHA256SUMS)
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          p=json.loads(Path('ordinary-mixed-evidence/summary.json').read_text())
+          sums={r.split()[1]:r.split()[0] for r in Path('ordinary-mixed-executables/SHA256SUMS').read_text().splitlines()}
+          assert len(p['rows'])==48 and len(p['groups'])==6 and all(v['raw_exact'] for v in p['groups'])
+          assert p['binaries']=={'A':sums['base-render-headless'],'B':sums['candidate-render-headless']}
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: neutral-ordinary-mixed-evidence-${{ github.run_id }}
+          path: ordinary-mixed-evidence
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: neutral-ordinary-mixed-measurement-only-exes-${{ github.run_id }}
+          path: ordinary-mixed-executables
+          if-no-files-found: error
+          retention-days: 7
