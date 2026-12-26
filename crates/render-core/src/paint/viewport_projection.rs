@@ -229,38 +229,7 @@ mod tests {
         let sticky = by_id("sticky");
         let sticky_child = by_id("sticky-child");
         let transformed = by_id("transformed");
-        let sticky_fragment = output
-            .layout
-            .fragments
-            .reachable_fragments()
-            .find(|fragment| {
-                matches!(fragment.kind, FragmentKind::Box(_))
-                    && fragment.source.is_some_and(|node| node.as_u64() == sticky)
-            })
-            .unwrap();
-        let constraint = output
-            .layout
-            .fragments
-            .sticky_constraint(sticky_fragment.id)
-            .unwrap();
-        let offscreen = PhysicalPoint { x: 0.0, y: 600.0 };
-        let paint = super::super::sticky::sticky_displacement(
-            constraint,
-            PhysicalPoint::default(),
-            offscreen,
-        );
-        assert_eq!(
-            paint.y.to_bits(),
-            0.0_f32.to_bits(),
-            "paint cull is unchanged"
-        );
-        let geometry =
-            sticky_geometry_displacement(constraint, PhysicalPoint::default(), offscreen);
-        assert_eq!(
-            geometry.y.to_bits(),
-            320.0_f32.to_bits(),
-            "CSSOM reports the constrained release"
-        );
+        assert_offscreen_release(&output.layout.fragments, sticky);
         for (y, expected_sticky) in [
             (0.0_f32, 130.0_f32),
             (80.0, 50.0),
@@ -288,6 +257,35 @@ mod tests {
             assert!(!projected.contains_key(&transformed));
             assert_eq!(metrics[&sticky].border.y.to_bits(), 130.0_f32.to_bits());
         }
+    }
+
+    fn assert_offscreen_release(fragments: &FragmentTree, sticky: u64) {
+        let sticky_fragment = fragments
+            .reachable_fragments()
+            .find(|fragment| {
+                matches!(fragment.kind, FragmentKind::Box(_))
+                    && fragment.source.is_some_and(|node| node.as_u64() == sticky)
+            })
+            .unwrap();
+        let constraint = fragments.sticky_constraint(sticky_fragment.id).unwrap();
+        let offscreen = PhysicalPoint { x: 0.0, y: 600.0 };
+        let paint = super::super::sticky::sticky_displacement(
+            constraint,
+            PhysicalPoint::default(),
+            offscreen,
+        );
+        assert_eq!(
+            paint.y.to_bits(),
+            0.0_f32.to_bits(),
+            "paint cull is unchanged"
+        );
+        let geometry =
+            sticky_geometry_displacement(constraint, PhysicalPoint::default(), offscreen);
+        assert_eq!(
+            geometry.y.to_bits(),
+            320.0_f32.to_bits(),
+            "CSSOM reports the constrained release"
+        );
     }
 
     #[test]
