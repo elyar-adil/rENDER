@@ -120,7 +120,7 @@ pub use types::{
     ConsoleLevel, ConsoleMessage, DocumentReadyState, ElementMetrics, ElementRect,
     FetchCredentials, FetchOutcome, FormSubmissionRequest, GeometryHost, GeometrySnapshot,
     HistoryRequest, JsMicrotask, NavigationRequest, PendingFetch, ScrollRequest, TimerEntry,
-    TimerHandler, TimerKind, TimerRequest,
+    TimerHandler, TimerKind, TimerRequest, ViewportGeometryProjection,
 };
 
 /// Whether a history change may point `new` at the document URL `current`.
@@ -136,6 +136,12 @@ fn same_history_origin(new: &Url, current: &Url) -> bool {
         (url::Origin::Tuple(..), url::Origin::Tuple(..)) => new.origin() == current.origin(),
         _ => new.scheme() == "file",
     }
+}
+
+#[derive(Debug)]
+struct ProjectedGeometryCache {
+    origin: (u32, u32),
+    metrics: BTreeMap<u64, ElementMetrics>,
 }
 
 /// A realm-owning interpreter instance. DOM wrappers retain stable `NodeId`
@@ -383,6 +389,8 @@ pub struct JsRuntime {
     element_geometry: BTreeMap<u64, ElementRect>,
     element_metrics: BTreeMap<u64, ElementMetrics>,
     element_geometry_revision: Option<DomRevision>,
+    viewport_geometry_projection: Option<std::sync::Arc<dyn ViewportGeometryProjection>>,
+    projected_geometry: Option<ProjectedGeometryCache>,
     geometry_host: Option<Box<dyn GeometryHost>>,
     /// Computed styles from the latest render the embedding committed, keyed
     /// by DOM node. `getComputedStyle` serves these values; an element that is
@@ -629,6 +637,8 @@ impl JsRuntime {
             element_geometry: BTreeMap::new(),
             element_metrics: BTreeMap::new(),
             element_geometry_revision: None,
+            viewport_geometry_projection: None,
+            projected_geometry: None,
             geometry_host: None,
             computed_styles: BTreeMap::new(),
             computed_styles_revision: dom.revision(),
@@ -1190,7 +1200,7 @@ impl JsRuntime {
     pub fn install_element_geometry(&mut self, geometry: BTreeMap<u64, ElementRect>) {
         self.element_geometry = geometry;
         self.element_metrics.clear();
-        self.element_geometry_revision = None;
+        self.invalidate_element_geometry();
         self.queue_intersection_observers();
         self.queue_resize_observers();
     }
@@ -1204,6 +1214,8 @@ impl JsRuntime {
     /// Invalidate layout for non-DOM changes such as loaded CSS or fonts.
     pub fn invalidate_element_geometry(&mut self) {
         self.element_geometry_revision = None;
+        self.viewport_geometry_projection = None;
+        self.projected_geometry = None;
     }
 
     /// Publish the exact metrics from a committed layout revision.
@@ -1212,7 +1224,17 @@ impl JsRuntime {
         revision: DomRevision,
         metrics: BTreeMap<u64, ElementMetrics>,
     ) {
-        self.replace_element_metrics(revision, metrics);
+        self.install_element_metrics_with_projection(revision, metrics, None);
+    }
+
+    /// Publish a matching immutable projection for only viewport-relative geometry reads.
+    pub fn install_element_metrics_with_projection(
+        &mut self,
+        revision: DomRevision,
+        metrics: BTreeMap<u64, ElementMetrics>,
+        projection: Option<std::sync::Arc<dyn ViewportGeometryProjection>>,
+    ) {
+        self.replace_element_metrics(revision, metrics, projection);
         self.queue_intersection_observers();
         self.queue_resize_observers();
     }
@@ -1221,6 +1243,7 @@ impl JsRuntime {
         &mut self,
         revision: DomRevision,
         metrics: BTreeMap<u64, ElementMetrics>,
+        projection: Option<std::sync::Arc<dyn ViewportGeometryProjection>>,
     ) {
         self.element_geometry = metrics
             .iter()
@@ -1228,6 +1251,29 @@ impl JsRuntime {
             .collect();
         self.element_metrics = metrics;
         self.element_geometry_revision = Some(revision);
+        self.viewport_geometry_projection = projection;
+        self.projected_geometry = None;
+    }
+
+    /// A scroll changes placement, not layout. Resolve only the affected boxes
+    /// on demand, once per exact viewport origin for this published revision.
+    fn projected_element_metrics(&mut self, node: NodeId) -> Option<&ElementMetrics> {
+        let projection = self.viewport_geometry_projection.as_ref()?;
+        let key = (self.viewport.x.to_bits(), self.viewport.y.to_bits());
+        if self
+            .projected_geometry
+            .as_ref()
+            .is_none_or(|cached| cached.origin != key)
+        {
+            self.projected_geometry = Some(ProjectedGeometryCache {
+                origin: key,
+                metrics: projection.project(self.viewport),
+            });
+        }
+        self.projected_geometry
+            .as_ref()?
+            .metrics
+            .get(&node.as_u64())
     }
 
     /// A clean geometry read is just a revision comparison. Forced layout
@@ -1237,9 +1283,11 @@ impl JsRuntime {
         if self.element_geometry_revision == Some(revision) {
             return;
         }
+        self.viewport_geometry_projection = None;
+        self.projected_geometry = None;
         if let Some(host) = self.geometry_host.as_mut() {
             let snapshot = host.layout(dom, self.viewport, self.device_pixel_ratio);
-            self.replace_element_metrics(revision, snapshot.metrics);
+            self.replace_element_metrics(revision, snapshot.metrics, snapshot.projection);
             // Both maps come from the same forced style+layout snapshot. An
             // offsetParent read must not combine fresh boxes with stale styles.
             self.computed_styles = snapshot.styles;

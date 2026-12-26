@@ -126,6 +126,7 @@ pub(super) struct PageRenderFrame {
     pub(super) hover_dependencies: Option<HoverDependencies>,
     pub(super) geometry: Option<BTreeMap<u64, ElementRect>>,
     pub(super) geometry_metrics: Option<BTreeMap<u64, render_core::js::ElementMetrics>>,
+    pub(super) geometry_projection: Option<Arc<dyn render_core::js::ViewportGeometryProjection>>,
     pub(super) geometry_fonts: Option<Arc<DocumentFontLoader>>,
     pub(super) document_revision: u64,
     /// Updated transition state, returned on a full render.
@@ -341,6 +342,12 @@ pub(super) fn process_page_render(
             let viewport_height = output.layout.fragments.viewport.height;
             let geometry_metrics =
                 render_core::document::element_metrics_from_layout(&output.layout.fragments);
+            let geometry_projection = render_core::document::viewport_geometry_projection(
+                document.dom(),
+                &output.formatting,
+                &output.styles,
+                &output.layout.fragments,
+            );
             let geometry = geometry_metrics
                 .iter()
                 .map(|(&node, metrics)| (node, metrics.border))
@@ -475,6 +482,7 @@ pub(super) fn process_page_render(
                 hover_dependencies: Some(output.hover_dependencies),
                 geometry: Some(geometry),
                 geometry_metrics: Some(geometry_metrics),
+                geometry_projection,
                 geometry_fonts: Some(Arc::new(font_loader.fork_document_table())),
                 document_revision: output.revision.as_u64(),
                 transition_state: Some(transition_state),
@@ -524,6 +532,7 @@ pub(super) fn process_page_render(
                 hover_dependencies: None,
                 geometry: None,
                 geometry_metrics: None,
+                geometry_projection: None,
                 geometry_fonts: None,
                 document_revision: job.identity.dom_revision,
                 transition_state: None,

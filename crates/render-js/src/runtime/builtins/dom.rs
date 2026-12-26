@@ -1241,6 +1241,12 @@ impl JsRuntime {
     }
 
     pub(in crate::runtime) fn element_rect_value(&mut self, node: NodeId) -> JsValue {
+        if let Some(rect) = self
+            .projected_element_metrics(node)
+            .map(|metrics| metrics.border)
+        {
+            return self.rect_value(rect);
+        }
         let Some(mut rect) = self.element_geometry.get(&node.as_u64()).copied() else {
             return self.rect_value(ElementRect::default());
         };

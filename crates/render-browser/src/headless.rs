@@ -1528,7 +1528,15 @@ impl HeadlessSession {
             .map(|(&node, metrics)| (node, metrics.border))
             .collect();
         self.refresh_geometry_context();
-        let _ = self.page.publish_render_metrics(revision, metrics);
+        let projection = render_core::document::viewport_geometry_projection(
+            self.page.document().dom(),
+            &output.formatting,
+            &output.styles,
+            &output.layout.fragments,
+        );
+        let _ = self
+            .page
+            .publish_render_metrics_with_projection(revision, metrics, projection);
         let _ = self.page.publish_computed_styles(revision, &output.styles);
         self.page.queue_pending_runtime_microtasks();
         self.computed_styles = output.styles.clone();
