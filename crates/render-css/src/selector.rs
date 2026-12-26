@@ -1302,22 +1302,49 @@ pub fn select_all(
     context: &MatchContext,
 ) -> Vec<NodeId> {
     let mut result = Vec::new();
-    collect_matches(dom, root, selectors, context, &mut result);
+    walk_matches(dom, root, selectors, context, |node| {
+        result.push(node);
+        false
+    });
     result
 }
 
-fn collect_matches(
+/// Return the first matching descendant in tree order, stopping at that match.
+#[must_use]
+pub fn select_first(
     dom: &Dom,
     root: NodeId,
     selectors: &SelectorList,
     context: &MatchContext,
-    result: &mut Vec<NodeId>,
-) {
-    for child in dom.children(root).unwrap_or_default() {
-        if is_element(dom, *child) && matches_selector_list(dom, *child, selectors, context) {
-            result.push(*child);
+) -> Option<NodeId> {
+    walk_matches(dom, root, selectors, context, |_| true)
+}
+
+fn walk_matches(
+    dom: &Dom,
+    root: NodeId,
+    selectors: &SelectorList,
+    context: &MatchContext,
+    mut stop: impl FnMut(NodeId) -> bool,
+) -> Option<NodeId> {
+    // Save only pending sibling slices. A wide list needs no traversal stack.
+    let mut pending = Vec::new();
+    let mut children = dom.children(root)?;
+    loop {
+        let Some((&child, rest)) = children.split_first() else {
+            children = pending.pop()?;
+            continue;
+        };
+        children = rest;
+        if matches_selector_list(dom, child, selectors, context) && stop(child) {
+            return Some(child);
         }
-        collect_matches(dom, *child, selectors, context, result);
+        if let Some(nested) = dom.children(child).filter(|nodes| !nodes.is_empty()) {
+            if !rest.is_empty() {
+                pending.push(rest);
+            }
+            children = nested;
+        }
     }
 }
 
@@ -2631,32 +2658,55 @@ fn matches_pseudo(
                     _ => true,
                 })
         }
-        PseudoClass::FirstChild => {
-            element_index(dom, element, None, context).is_some_and(|(index, _)| index == 1)
+        PseudoClass::FirstChild
+        | PseudoClass::LastChild
+        | PseudoClass::OnlyChild
+        | PseudoClass::FirstOfType
+        | PseudoClass::LastOfType
+        | PseudoClass::OnlyOfType => {
+            let of_type = matches!(
+                pseudo,
+                PseudoClass::FirstOfType | PseudoClass::LastOfType | PseudoClass::OnlyOfType
+            );
+            let mut siblings = element_siblings(dom, &element, of_type.then_some(data));
+            match pseudo {
+                PseudoClass::LastChild | PseudoClass::LastOfType => {
+                    siblings.next_back() == Some(element)
+                }
+                PseudoClass::OnlyChild | PseudoClass::OnlyOfType => {
+                    siblings.next() == Some(element) && siblings.next().is_none()
+                }
+                _ => siblings.next() == Some(element),
+            }
         }
-        PseudoClass::LastChild => {
-            element_index(dom, element, None, context).is_some_and(|(index, count)| index == count)
+        PseudoClass::NthChild(expression)
+        | PseudoClass::NthLastChild(expression)
+        | PseudoClass::NthOfType(expression)
+        | PseudoClass::NthLastOfType(expression) => {
+            let of_type = matches!(
+                pseudo,
+                PseudoClass::NthOfType(_) | PseudoClass::NthLastOfType(_)
+            );
+            let reverse = matches!(
+                pseudo,
+                PseudoClass::NthLastChild(_) | PseudoClass::NthLastOfType(_)
+            );
+            let siblings = element_siblings(dom, &element, of_type.then_some(data));
+            let element_context = element_match_context(context);
+            let mut filtered = siblings.filter(|candidate| {
+                expression.of.as_ref().is_none_or(|list| {
+                    matches_selector_list(dom, *candidate, list, &element_context)
+                })
+            });
+            let index = if reverse {
+                filtered.rev().position(|id| id == element)
+            } else {
+                filtered.position(|id| id == element)
+            };
+            index
+                .and_then(|i| i32::try_from(i + 1).ok())
+                .is_some_and(|i| matches_an_plus_b(expression, i))
         }
-        PseudoClass::OnlyChild => element_index(dom, element, None, context) == Some((1, 1)),
-        PseudoClass::FirstOfType => {
-            type_index(dom, element, false).is_some_and(|(index, _)| index == 1)
-        }
-        PseudoClass::LastOfType => {
-            type_index(dom, element, false).is_some_and(|(index, count)| index == count)
-        }
-        PseudoClass::OnlyOfType => type_index(dom, element, false) == Some((1, 1)),
-        PseudoClass::NthChild(expression) => {
-            element_index(dom, element, expression.of.as_ref(), context)
-                .is_some_and(|(index, _)| matches_an_plus_b(expression, index))
-        }
-        PseudoClass::NthLastChild(expression) => {
-            element_index(dom, element, expression.of.as_ref(), context)
-                .is_some_and(|(index, count)| matches_an_plus_b(expression, count - index + 1))
-        }
-        PseudoClass::NthOfType(expression) => type_index(dom, element, false)
-            .is_some_and(|(index, _)| matches_an_plus_b(expression, index)),
-        PseudoClass::NthLastOfType(expression) => type_index(dom, element, false)
-            .is_some_and(|(index, count)| matches_an_plus_b(expression, count - index + 1)),
         PseudoClass::Is(list) | PseudoClass::Where(list) => {
             matches_nested_selector_list(dom, element, list, context)
         }
@@ -2674,12 +2724,8 @@ fn matches_pseudo(
         PseudoClass::Visited => context.visited_links.contains(&element),
         PseudoClass::Enabled => is_form_control(data) && !is_disabled(dom, element, data),
         PseudoClass::Disabled => is_disabled(dom, element, data),
-        PseudoClass::Required => {
-            is_required_capable(data) && attribute_value(data, "required").is_some()
-        }
-        PseudoClass::Optional => {
-            is_required_capable(data) && attribute_value(data, "required").is_none()
-        }
+        PseudoClass::Required => is_required_capable(data) && has_required_state(data),
+        PseudoClass::Optional => is_required_capable(data) && !has_required_state(data),
         PseudoClass::Checked => {
             (data.local_name == "input"
                 && dom.input_checked(element)
@@ -2843,63 +2889,34 @@ fn matches_relative_at(
     }
 }
 
-fn element_index(
-    dom: &Dom,
-    element: NodeId,
-    filter: Option<&SelectorList>,
-    context: &MatchContext,
-) -> Option<(i32, i32)> {
-    let parent = dom.parent(element)?;
-    let element_context = element_match_context(context);
-    let siblings: Vec<_> = dom
-        .children(parent)?
+/// Selectors 4 counts inclusive siblings. A detached element is a singleton.
+/// Iterate from either edge without materializing a sibling vector per subject.
+fn element_siblings<'a>(
+    dom: &'a Dom,
+    element: &'a NodeId,
+    of_type: Option<&'a ElementData>,
+) -> impl DoubleEndedIterator<Item = NodeId> + 'a {
+    dom.parent(*element)
+        .and_then(|parent| dom.children(parent))
+        .unwrap_or_else(|| std::slice::from_ref(element))
         .iter()
         .copied()
-        .filter(|candidate| {
-            is_element(dom, *candidate)
-                && filter.is_none_or(|selectors| {
-                    matches_selector_list(dom, *candidate, selectors, &element_context)
+        .filter(move |candidate| {
+            element_data(dom, *candidate).is_some_and(|other| {
+                of_type.is_none_or(|data| {
+                    other.namespace == data.namespace && other.local_name == data.local_name
                 })
-        })
-        .collect();
-    let index = siblings
-        .iter()
-        .position(|candidate| *candidate == element)?;
-    Some((
-        i32::try_from(index + 1).ok()?,
-        i32::try_from(siblings.len()).ok()?,
-    ))
-}
-
-fn type_index(dom: &Dom, element: NodeId, _from_end: bool) -> Option<(i32, i32)> {
-    let parent = dom.parent(element)?;
-    let data = element_data(dom, element)?;
-    let siblings: Vec<_> = dom
-        .children(parent)?
-        .iter()
-        .copied()
-        .filter(|candidate| {
-            element_data(dom, *candidate).is_some_and(|candidate_data| {
-                candidate_data.namespace == data.namespace
-                    && candidate_data.local_name == data.local_name
             })
         })
-        .collect();
-    let index = siblings
-        .iter()
-        .position(|candidate| *candidate == element)?;
-    Some((
-        i32::try_from(index + 1).ok()?,
-        i32::try_from(siblings.len()).ok()?,
-    ))
 }
 
 fn matches_an_plus_b(expression: &NthExpression, index: i32) -> bool {
     if expression.a == 0 {
         return index == expression.b;
     }
-    let difference = index - expression.b;
-    difference % expression.a == 0 && difference / expression.a >= 0
+    let difference = i64::from(index) - i64::from(expression.b);
+    let step = i64::from(expression.a);
+    difference % step == 0 && difference / step >= 0
 }
 
 fn element_data(dom: &Dom, node: NodeId) -> Option<&ElementData> {
@@ -3019,7 +3036,20 @@ fn is_form_control(data: &ElementData) -> bool {
 /// Form controls that participate in the `:required`/`:optional` state.
 /// The `required` content attribute is only meaningful for these controls.
 fn is_required_capable(data: &ElementData) -> bool {
-    matches!(data.local_name.as_str(), "input" | "select" | "textarea")
+    data.namespace == Namespace::Html
+        && matches!(data.local_name.as_str(), "input" | "select" | "textarea")
+}
+
+fn has_required_state(data: &ElementData) -> bool {
+    attribute_value(data, "required").is_some()
+        && !(data.local_name == "input"
+            && attribute_value(data, "type").is_some_and(|kind| {
+                [
+                    "hidden", "button", "reset", "submit", "image", "range", "color",
+                ]
+                .iter()
+                .any(|ignored| kind.eq_ignore_ascii_case(ignored))
+            }))
 }
 
 fn is_disabled(dom: &Dom, element: NodeId, data: &ElementData) -> bool {
@@ -3380,6 +3410,26 @@ mod tests {
         assert_eq!(query(html, ":optional"), vec!["opt", "ta"]);
         assert!(query(html, "button:required").is_empty());
         assert!(query(html, "div:optional").is_empty());
+    }
+
+    #[test]
+    fn structural_selectors_skip_non_elements_and_count_filtered_siblings() {
+        let html = "<!doctype html><main> text <!-- before --><i id=a class=x></i><b id=b></b><i id=c></i> <i id=d class=x></i><!-- after --> </main>";
+        assert_eq!(query(html, "main > :first-child"), ["a"]);
+        assert_eq!(query(html, "main > :last-child"), ["d"]);
+        assert_eq!(query(html, "main > :only-of-type"), ["b"]);
+        assert_eq!(query(html, "main > :nth-last-child(2 of .x)"), ["a"]);
+        assert_eq!(query(html, "main > :nth-of-type(2)"), ["c"]);
+        assert_eq!(query(html, "main > :nth-last-of-type(3)"), ["a"]);
+        assert_eq!(query(html, "main > :nth-child(odd of .x)"), ["a"]);
+        assert_eq!(query(html, "main > :nth-child(2n-2147483647)"), ["a", "c"]);
+    }
+
+    #[test]
+    fn required_ignores_inapplicable_input_types() {
+        let html = "<!doctype html><input type=Hidden id=h required><input type=range required id=r><input type=button required id=b><input type=other id=t required>";
+        assert_eq!(query(html, ":required"), ["t"]);
+        assert_eq!(query(html, ":optional"), ["h", "r", "b"]);
     }
 
     #[test]

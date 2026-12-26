@@ -1062,6 +1062,7 @@ pub(crate) enum NativeFunction {
     RemoveNode,
     Contains,
     Matches,
+    Closest,
     Click,
     /// `HTMLElement.prototype.focus` and `blur` (HTML §6.6.4).
     Focus,
@@ -5805,7 +5806,6 @@ impl Realm {
                 ("removeChild", NativeFunction::RemoveChild),
                 ("insertBefore", NativeFunction::InsertBefore),
                 ("contains", NativeFunction::Contains),
-                ("matches", NativeFunction::Matches),
                 ("querySelector", NativeFunction::QuerySelector),
                 ("querySelectorAll", NativeFunction::QuerySelectorAll),
                 ("addEventListener", NativeFunction::AddEventListener),
@@ -5961,6 +5961,8 @@ impl Realm {
             function_prototype,
             element,
             &[
+                ("matches", NativeFunction::Matches),
+                ("closest", NativeFunction::Closest),
                 ("attachShadow", NativeFunction::AttachShadow),
                 ("setAttribute", NativeFunction::SetAttribute),
                 ("getAttribute", NativeFunction::GetAttribute),

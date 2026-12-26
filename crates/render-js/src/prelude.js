@@ -465,12 +465,6 @@
   });
 
   // Element (§4.9).
-  define(elementPrototype, 'closest', function closest(selector) {
-    for (var node = this; node && node.nodeType === 1; node = node.parentNode) {
-      if (node.matches(selector)) return node;
-    }
-    return null;
-  });
   define(elementPrototype, 'toggleAttribute', function toggleAttribute(name, force) {
     var present = this.hasAttribute(name);
     if (present && force !== true) {

@@ -34,9 +34,30 @@ use render_css::selector::MatchContext;
 use render_css::selector::matches_selector_list;
 use render_css::selector::parse_selector_list;
 use render_css::selector::select_all;
+use render_css::selector::select_first;
 use render_dom::Dom;
 use render_dom::NodeId;
 use render_dom::NodeKind;
+
+fn query_context(dom: &Dom, root: NodeId) -> MatchContext {
+    // Documents use their document element. A fragment has no element scope.
+    let scope = if matches!(
+        dom.node(root).map(render_dom::Node::kind),
+        Some(NodeKind::Document)
+    ) {
+        dom.children(root)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .find(|id| is_element_node(dom, *id))
+    } else {
+        Some(root)
+    };
+    MatchContext {
+        scope,
+        ..MatchContext::default()
+    }
+}
 
 impl JsRuntime {
     pub(in crate::runtime) fn dispatch_dom_native(
@@ -164,10 +185,7 @@ impl JsRuntime {
                 let root = self.query_root(receiver)?;
                 let selector = required_argument(arguments, 0, "querySelector")?.to_js_string();
                 let selectors = self.parse_selectors(&(selector).to_lossy(), "querySelector")?;
-                match select_all(dom, root, &selectors, &MatchContext::default())
-                    .into_iter()
-                    .next()
-                {
+                match select_first(dom, root, &selectors, &query_context(dom, root)) {
                     Some(node) => self.wrap_node(dom, node),
                     None => Ok(JsValue::Null),
                 }
@@ -177,7 +195,7 @@ impl JsRuntime {
                 let selector = required_argument(arguments, 0, "querySelectorAll")?.to_js_string();
                 let selectors = self.parse_selectors(&(selector).to_lossy(), "querySelectorAll")?;
                 // A static NodeList: the matches at this moment, never updated.
-                let nodes = select_all(dom, root, &selectors, &MatchContext::default());
+                let nodes = select_all(dom, root, &selectors, &query_context(dom, root));
                 self.ensure_heap_capacity(1)?;
                 Ok(JsValue::Object(self.realm.static_node_list_wrapper(nodes)))
             }
@@ -758,16 +776,27 @@ impl JsRuntime {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(JsValue::Object(self.create_array_from_values(&values)?))
             }
-            NativeFunction::Matches => {
-                let node = self.require_node(receiver)?;
-                let selector = required_argument(arguments, 0, "matches")?.to_js_string();
-                let selectors = self.parse_selectors(&(selector).to_lossy(), "matches")?;
-                Ok(JsValue::Boolean(matches_selector_list(
-                    dom,
-                    node,
-                    &selectors,
-                    &MatchContext::default(),
-                )))
+            NativeFunction::Matches | NativeFunction::Closest => {
+                let node = self.require_element(dom, receiver)?;
+                let closest = function == NativeFunction::Closest;
+                let method = if closest { "closest" } else { "matches" };
+                let selector = required_argument(arguments, 0, method)?.to_js_string();
+                let selectors = self.parse_selectors(&selector.to_lossy(), method)?;
+                let context = query_context(dom, node);
+                if !closest {
+                    return Ok(JsValue::Boolean(matches_selector_list(
+                        dom, node, &selectors, &context,
+                    )));
+                }
+                // All ancestors match against the original receiver's scope.
+                let mut current = Some(node);
+                while let Some(candidate) = current {
+                    if matches_selector_list(dom, candidate, &selectors, &context) {
+                        return self.wrap_node(dom, candidate);
+                    }
+                    current = dom.parent(candidate).filter(|id| is_element_node(dom, *id));
+                }
+                Ok(JsValue::Null)
             }
             NativeFunction::Focus => {
                 let node = self.require_node(receiver)?;

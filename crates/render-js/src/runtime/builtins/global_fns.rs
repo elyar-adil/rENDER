@@ -1308,8 +1308,8 @@ impl JsRuntime {
             | NativeFunction::JsonIsRawJson => {
                 self.dispatch_json_native(dom, function, receiver, arguments)
             }
-            NativeFunction::Matches => {
-                self.dispatch_dom_native(dom, NativeFunction::Matches, receiver, arguments)
+            NativeFunction::Matches | NativeFunction::Closest => {
+                self.dispatch_dom_native(dom, function, receiver, arguments)
             }
             NativeFunction::MathOp(_) | NativeFunction::NumberOp(_) => {
                 self.dispatch_math_native(dom, function, receiver, arguments)

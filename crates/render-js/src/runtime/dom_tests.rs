@@ -451,6 +451,36 @@ fn node_list_and_html_collection_iterate_and_index_like_arrays() {
 }
 
 #[test]
+fn scoped_queries_keep_tree_order_and_the_original_receiver() {
+    assert_eq!(
+        eval(
+            r"var list = $('list'), one = $('one');
+            var initial = list.querySelectorAll(':scope > li');
+            var first = list.querySelector('#three, :scope > .item');
+            list.appendChild(one);
+            [first.id, initial[0].id, list.querySelector(':scope > :first-child').id,
+             list.querySelector(':scope') === null, one.matches(':scope'),
+             one.closest('ul').id, one.closest('ul:scope') === null,
+             document.querySelector(':scope') === document.documentElement].join()"
+        ),
+        "one,one,two,true,true,list,true,true"
+    );
+}
+
+#[test]
+fn detached_elements_have_singleton_sibling_positions() {
+    assert_eq!(
+        eval(
+            r"var n = document.createElement('i');
+              [n.matches(':only-child:first-child:last-child:only-of-type'),
+               n.matches(':nth-child(1):nth-last-of-type(1)'),
+               n.matches(':nth-child(1 of .other)')].join()"
+        ),
+        "true,true,false"
+    );
+}
+
+#[test]
 fn query_selector_all_returns_a_static_node_list() {
     assert_eq!(
         eval(
