@@ -23,12 +23,13 @@ jobs:
       - name: Verify exact source ancestry, single product source, unchanged lock
         run: |
           set -euo pipefail
-          source=$(git rev-parse HEAD^)
-          test "$(git rev-parse "$source^{tree}")" = bc696897d3f252262f94b878bf4166e99e40552a
+          test "$(git rev-parse HEAD^)" = bb61e4505712045136c47a193480bbeada065f20
+          source=$(git rev-parse HEAD^2)
+          test "$(git rev-parse "$source^{tree}")" = 705590f59159ecd460e7459b7617ac1e111f6558
           test "$(git rev-parse "$source^")" = 3b2c9cf260e230212618d1b8fb866a333eb92fea
           test "$(git rev-parse "$source^^{tree}")" = b4c17143ac852563558fc849a199813cea6b04ba
           test "$(git diff --name-only "$source^" "$source")" = crates/render-layout/src/solver/flex.rs
-          test "$(git rev-parse HEAD:crates/render-layout/src/solver/flex.rs)" = 06eb003aab30cfca78129636744e9636dbb18157
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/flex.rs)" = ba187ad8bb48009a274af633392618f014c00238
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/mod.rs)" = 98dc84d44bdfec4eed2c7548a85da0aea2a9b13d
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/resolve.rs)" = 59d5049564dddd1c10dd1180ad41d7ab2edfc8ea
           test "$(git rev-parse HEAD:crates/render-core/src/paint/raster.rs)" = 8631308d7c4b3dc8699b709bd43ccdf4bf63b493
@@ -61,7 +62,7 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/nested-flex-base-target/release/render-headless" "$RUNNER_TEMP/nested-flex-base-headless"
           test "$(sha256sum "$RUNNER_TEMP/nested-flex-base-headless" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/nested-flex-candidate" | cut -d' ' -f1)"
           git -C "$RUNNER_TEMP/nested-flex-base" diff --exit-code -- Cargo.lock
-      - name: Actual Chromium 39 previous + 15 additional + 34 prior neutral controls D1/D2
+      - name: Actual Chromium 39 previous + 19 additional + 34 prior neutral controls D1/D2
         run: |
           set -euo pipefail
           python -m venv "$RUNNER_TEMP/nested-flex-reference"
@@ -113,8 +114,8 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/nested-flex-candidate" nested-flex-executable/render-headless
           (cd nested-flex-executable && sha256sum render-headless > SHA256SUMS)
           git rev-parse HEAD > nested-flex-executable/child-commit.txt
-          git rev-parse HEAD^ > nested-flex-executable/source-commit.txt
-          git rev-parse HEAD^^{tree} > nested-flex-executable/source-tree.txt
+          git rev-parse HEAD^2 > nested-flex-executable/source-commit.txt
+          git rev-parse HEAD^2^{tree} > nested-flex-executable/source-tree.txt
           "$RUNNER_TEMP/nested-flex-reference/bin/python" - <<'PYTHON'
           import json
           from pathlib import Path

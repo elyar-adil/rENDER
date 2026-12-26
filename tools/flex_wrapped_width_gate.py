@@ -24,7 +24,11 @@ EXTRA=[
  ("auto_content_box","padding:4px;border:2px solid #222","width:83px","","","","fixed","target"),
  ("auto_margin","margin:0 5px","width:83px","","","","fixed","target"),
  ("zero_gap","column-gap:0;row-gap:0","width:88px","","","","fixed","target"),
- ("fixed_clamp","max-width:45px","width:83px","","","","fixed","target"),
+ ("fixed_clamp","max-width:45px","width:83px","","","","fixed","excluded"),
+ ("cap_equal_widest","max-width:52px","width:100px","","","","fixed","target"),
+ ("cap_above_widest","max-width:58px","width:100px","","","","fixed","target"),
+ ("border_cap_equal_widest","box-sizing:border-box;padding:4px;border:2px solid #222;max-width:64px","width:110px","","","","fixed","target"),
+ ("border_cap_below_widest","box-sizing:border-box;padding:4px;border:2px solid #222;max-width:63px","width:110px","","","","fixed","excluded"),
  ("positive_min","min-width:64px","width:83px","","","","fixed","target"),
  ("leaf_clamp","","width:79px","min-width:56px","max-width:42px","","fixed","target"),
  ("overflow_auto","overflow:auto","width:71px","","","","fixed","excluded"),
@@ -65,7 +69,7 @@ def gate_group(label,caselist,targets,old,new,out,d,browser,legacy=False,scope=N
  if scope=="supported":
   if not all(x>0 for x in report_count(a["reports"])):failures.append("missing baseline refusals")
   if any(report_count(b["reports"])):failures.append("candidate supported refusals")
- elif scope=="excluded":
+ elif scope in ("excluded","known-clamp"):
   if a["reports"]!=b["reports"]:failures.append("excluded diagnostic order/count")
   if a["geometry"]!=b["geometry"]:failures.append("excluded geometry")
   if image_bytes(ap/"actual.png")!=image_bytes(bp/"actual.png"):failures.append("excluded raw pixels")
@@ -81,6 +85,7 @@ def gate_group(label,caselist,targets,old,new,out,d,browser,legacy=False,scope=N
   exact=all(wrap.same(b["geometry"].get(k),cb[k]) for k in keys)
   row={"name":name,"scope":"target" if name in targets else "control","old_owner":a["geometry"].get("inner_"+name),"new_owner":b["geometry"].get("inner_"+name),"chromium_owner":cb["inner_"+name],"old_diff":old_diff,"new_diff":new_diff,"new_all_geometry_exact":exact}
   rows.append(row)
+  if scope=="known-clamp" and (old_diff<=0 or old_diff!=new_diff or not all(report_count(b["reports"]))):failures.append(("known unsupported mismatch or diagnostics unexpectedly lost",row))
   if name in targets:
    if not exact or new_diff!=0:failures.append(("target mismatch",row))
   else:
@@ -91,13 +96,14 @@ def gate_group(label,caselist,targets,old,new,out,d,browser,legacy=False,scope=N
 def main():
  p=argparse.ArgumentParser();p.add_argument("--old",type=Path,required=True);p.add_argument("--new",type=Path,required=True);p.add_argument("--out",type=Path,required=True);x=p.parse_args()
  old,new=x.old.resolve(),x.new.resolve();assert wrap.sha(old)!=wrap.sha(new)
- assert len(ORIGINAL)==39 and len(prior.CASES)==34 and len(EXTRA)==15
+ assert len(ORIGINAL)==39 and len(prior.CASES)==34 and len(EXTRA)==19
  groups=[("original",ORIGINAL,SUPPORTED,False,None),
  ("original-supported",[c for c in ORIGINAL if c[0] in SUPPORTED],SUPPORTED,False,"supported"),
  ("original-excluded",[c for c in ORIGINAL if c[0] not in SUPPORTED],set(),False,"excluded"),
  ("new",EXTRA,{c[0] for c in EXTRA if c[-1]=="target"},False,None),
  ("new-supported",[c for c in EXTRA if c[-1]=="target"],{c[0] for c in EXTRA if c[-1]=="target"},False,"supported"),
  ("new-excluded",[c for c in EXTRA if c[-1]=="excluded"],set(),False,"excluded"),
+ ("known-clamped-overflow",[c for c in EXTRA if c[0]=="fixed_clamp"],set(),False,"known-clamp"),
  ("prior34",prior.CASES,{"owner_wrap"},True,None),
  ("prior-wrap",[c for c in prior.CASES if c[0]=="owner_wrap"],{"owner_wrap"},True,"supported"),
  ("prior-other33",[c for c in prior.CASES if c[0]!="owner_wrap"],set(),True,"excluded")]

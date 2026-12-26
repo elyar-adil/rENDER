@@ -275,7 +275,7 @@ impl Solver<'_> {
                 style.typed("flex-wrap"),
                 Some(TypedPropertyValue::FlexWrap(FlexWrap::Wrap))
             );
-        if (!fixed_nowrap_flex(style) && !wrapped_row) || (minimum && !wrapped_row) {
+        if (minimum || !fixed_nowrap_flex(style)) && !wrapped_row {
             return None;
         }
         if entry.source != Some(source)
@@ -312,9 +312,21 @@ impl Solver<'_> {
         };
         let horizontal_gap = gap("column-gap")?;
         gap("row-gap")?;
+        let border_box = matches!(
+            style.typed("box-sizing"),
+            Some(TypedPropertyValue::BoxSizing(BoxSizing::BorderBox))
+        );
+        let constraints_extra = if border_box { non_margin } else { 0.0 };
+        let max_content_box = (max - constraints_extra).max(0.0);
         let mut width = 0.0_f32;
         for child in &entry.children {
             let contribution = self.fixed_nested_flex_child_outer(*child, source, wrapped_row)?;
+            // The fixed-line subset does not yet prove flexing a child whose
+            // outer contribution exceeds the owner's effective maximum width.
+            // Keep both intrinsic queries on the diagnosed fallback in that case.
+            if wrapped_row && contribution > max_content_box {
+                return None;
+            }
             // A multi-line row's min-content main size is its largest
             // fixed child contribution, not its unlimited-line preferred size.
             width = if row && !minimum {
@@ -326,19 +338,11 @@ impl Solver<'_> {
         if row && !minimum {
             width += horizontal_gap * count_as_f32(entry.children.len().saturating_sub(1));
         }
-        let border_box = matches!(
-            style.typed("box-sizing"),
-            Some(TypedPropertyValue::BoxSizing(BoxSizing::BorderBox))
-        );
         if minimum {
             // Intrinsic callers consume a content-box size; outer extras are
             // added once by flex_main_outer_bounds. Width:min/max constraints
             // use the author's box-sizing convention.
-            let constraints_extra = if border_box { non_margin } else { 0.0 };
-            width = width.clamp(
-                (min - constraints_extra).max(0.0),
-                (max - constraints_extra).max(0.0),
-            );
+            width = width.clamp((min - constraints_extra).max(0.0), max_content_box);
         } else if border_box {
             width += non_margin;
         }
@@ -2155,11 +2159,11 @@ mod fixed_nested_max_content_tests {
     #[test]
     fn nested_fixed_flex_max_content_exclusions_keep_diagnostics() {
         let (parsed, _, layout) = pipeline(
-            "<main><section id='percent'><div></div></section><section id='text'><div>abc def</div></section><section id='wrap'><div></div></section></main>",
-            "main{display:flex;width:400px} section{display:flex;width:max-content} section div{width:40px;height:20px} #percent div{width:50%} #wrap{flex-wrap:wrap-reverse}",
+            "<main><section id='percent'><div></div></section><section id='text'><div>abc def</div></section><section id='wrap'><div></div></section><section id='clamped'><div></div></section></main>",
+            "main{display:flex;width:400px} section{display:flex;width:max-content} section div{width:40px;height:20px} #percent div{width:50%} #wrap{flex-wrap:wrap-reverse} #clamped{flex-wrap:wrap;max-width:30px}",
             500.0,
         );
-        for selector in ["#percent", "#text", "#wrap"] {
+        for selector in ["#percent", "#text", "#wrap", "#clamped"] {
             let owner = find(&parsed.dom, selector);
             assert!(
                 layout
