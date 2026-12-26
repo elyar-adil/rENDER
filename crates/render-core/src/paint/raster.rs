@@ -1394,7 +1394,7 @@ impl<'a> RasterState<'a> {
                 paint_radial_gradient(surface, gradient, offset, clip.as_ref(), control)
             }
             DisplayCommand::ConicGradient(gradient) => {
-                paint_conic_gradient(surface, gradient, offset, clip.as_ref(), control)
+                dispatch_conic_gradient(surface, gradient, offset, clip.as_ref(), control)
             }
             _ => true,
         };
@@ -3906,6 +3906,52 @@ impl GradientClipInterior {
         }
         true
     }
+
+    #[inline(never)]
+    fn paint_conic(
+        self,
+        surface: &mut Surface,
+        gradient: &ConicGradient,
+        (left, right, top, bottom): (u32, u32, u32, u32),
+        center: PhysicalPoint,
+        clip: Option<&ClipRegion>,
+        control: Option<&dyn RasterControl>,
+    ) -> bool {
+        // The same exact clip-interior proof as the linear-gradient path.
+        // Conic angle, stops, interpolation and blending remain identical.
+        for y in top..bottom {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
+            for x in left..right {
+                let coverage = if self.covers(x, y) {
+                    1.0
+                } else {
+                    pixel_coverage(clip, None, x, y)
+                };
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let progress = conic_progress(
+                    center,
+                    gradient.from_angle,
+                    u32_to_f32(x) + 0.5,
+                    u32_to_f32(y) + 0.5,
+                );
+                let color = gradient_color_at(&gradient.stops, progress, gradient.repeating);
+                if let Some(index) = surface.index(x, y) {
+                    surface.pixels[index] = blend(surface.pixels[index], color, coverage);
+                }
+            }
+        }
+        if raster_profile_enabled() {
+            let columns = (left..right).filter(|&x| self.covers_x(x)).count();
+            let rows = (top..bottom).filter(|&y| self.covers_y(y)).count();
+            let proven = columns.saturating_mul(rows);
+            eprintln!("render-raster conic-interior eligible=true proven_cells={proven}");
+        }
+        true
+    }
 }
 
 fn paint_linear_gradient(
@@ -4005,6 +4051,41 @@ fn paint_radial_gradient(
         }
     }
     true
+}
+
+#[inline(never)]
+fn dispatch_conic_gradient(
+    surface: &mut Surface,
+    gradient: &ConicGradient,
+    offset: PhysicalPoint,
+    clip: Option<&ClipRegion>,
+    control: Option<&dyn RasterControl>,
+) -> bool {
+    let rect = translate_rect(gradient.rect, offset);
+    let Some(visible) = intersection(Some(rect), clip.map_or(rect, |c| c.rect)) else {
+        return true;
+    };
+    let rect_clip = clip.and_then(RectCellClip::of);
+    if let Some(interior) = GradientClipInterior::new(clip, rect_clip) {
+        let center = translate_point(gradient.center, offset);
+        let left = floor_to_u32(visible.origin.x);
+        let top = floor_to_u32(visible.origin.y);
+        let right = ceil_to_u32(visible.right().min(u32_to_f32(surface.width)));
+        let bottom = ceil_to_u32(visible.bottom().min(u32_to_f32(surface.height)));
+        return interior.paint_conic(
+            surface,
+            gradient,
+            (left, right, top, bottom),
+            center,
+            clip,
+            control,
+        );
+    }
+    let painted = paint_conic_gradient(surface, gradient, offset, clip, control);
+    if painted && raster_profile_enabled() {
+        eprintln!("render-raster conic-interior eligible=false proven_cells=0");
+    }
+    painted
 }
 
 fn paint_conic_gradient(

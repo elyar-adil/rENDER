@@ -366,3 +366,148 @@ fn gradient_interior_rejects_every_unsupported_or_unsafe_clip() {
         "GRADIENT_INTERIOR_REJECT_PASS exact unsupported shapes, nonfinite/invalid geometry, huge cells and exclusive far edge"
     );
 }
+
+fn reference_conic_gradient(
+    surface: &mut Surface,
+    gradient: &ConicGradient,
+    offset: PhysicalPoint,
+    clip: Option<&ClipRegion>,
+    control: Option<&dyn RasterControl>,
+) -> bool {
+    let rect = translate_rect(gradient.rect, offset);
+    let Some(visible) = intersection(Some(rect), clip.map_or(rect, |c| c.rect)) else {
+        return true;
+    };
+    let center = translate_point(gradient.center, offset);
+    let left = floor_to_u32(visible.origin.x);
+    let top = floor_to_u32(visible.origin.y);
+    let right = ceil_to_u32(visible.right().min(u32_to_f32(surface.width)));
+    let bottom = ceil_to_u32(visible.bottom().min(u32_to_f32(surface.height)));
+    let rect_clip = clip.and_then(RectCellClip::of);
+    for y in top..bottom {
+        if control.is_some_and(RasterControl::is_cancelled) {
+            return false;
+        }
+        for x in left..right {
+            let coverage = pixel_coverage(clip, rect_clip, x, y);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let progress = conic_progress(
+                center,
+                gradient.from_angle,
+                u32_to_f32(x) + 0.5,
+                u32_to_f32(y) + 0.5,
+            );
+            let color = gradient_color_at(&gradient.stops, progress, gradient.repeating);
+            if let Some(index) = surface.index(x, y) {
+                surface.pixels[index] = blend(surface.pixels[index], color, coverage);
+            }
+        }
+    }
+    true
+}
+
+#[test]
+fn conic_interior_matches_frozen_angle_color_coverage_and_cancel() {
+    let rect = PhysicalRect::new(2.3, 3.75, 76.5, 36.25);
+    let rect_clip = ClipRegion::rect(rect);
+    let mut rounded_clip = rect_clip;
+    rounded_clip.shapes[0] = ClipShape::RoundedRect {
+        rect,
+        radii: CornerRadii {
+            top_left: 6.5,
+            top_right: 2.5,
+            bottom_left: 5.25,
+            bottom_right: 9.75,
+        },
+    };
+    let mixed_clip = combine_clip(
+        Some(&rounded_clip),
+        &ClipRegion::rect(PhysicalRect::new(5.5, 4.25, 69.75, 35.0)),
+    )
+    .unwrap();
+    let (multi_rounded, polygon, circle, ellipse) = further_clips(&rounded_clip);
+    let clips = [
+        None,
+        Some(&rect_clip),
+        Some(&rounded_clip),
+        Some(&mixed_clip),
+        Some(&multi_rounded),
+        Some(&polygon),
+        Some(&circle),
+        Some(&ellipse),
+    ];
+    let positions = [
+        (point(40.5, 20.5), 0.0),
+        (point(-0.0, 0.0), -0.0),
+        (point(40.5, 20.5), -std::f32::consts::TAU),
+        (point(20.25, 19.75), 0.25),
+        (point(51.125, 9.5), 725.0_f32.to_radians()),
+        (point(-4.0, 18.5), -12.5),
+        (point(84.5, 48.5), std::f32::consts::PI),
+        (point(38.5, -2.25), -std::f32::consts::FRAC_PI_2),
+        (point(31.25, 20.5), f32::NAN),
+    ];
+    let mut count = 0;
+    let mut eligible = 0;
+    for (center, from_angle) in positions {
+        for repeating in [false, true] {
+            let mut conic = ConicGradient {
+                rect: PhysicalRect::new(-1.5, -2.25, 82.5, 45.75),
+                center,
+                from_angle,
+                stops: gradient(point(0.0, 0.0), point(80.0, 0.0), repeating).stops,
+                repeating,
+            };
+            for stop_case in 0..3 {
+                if stop_case == 1 {
+                    conic.stops.truncate(2);
+                    conic.stops[1].offset = -0.0;
+                } else if stop_case == 2 {
+                    conic.stops.truncate(1);
+                }
+                for offset in [point(0.0, 0.0), point(0.25, -0.75)] {
+                    for clip in &clips {
+                        let reduced = clip.and_then(RectCellClip::of);
+                        if GradientClipInterior::new(*clip, reduced).is_some() {
+                            eligible += 1;
+                        }
+                        for limit in [0, 1, 17, 80] {
+                            assert_conic_surface_case(&conic, offset, *clip, limit);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(count, 3456);
+    assert_eq!(eligible, 216);
+    eprintln!(
+        "CONIC_INTERIOR_EXACT_PASS {count} frozen old conic surfaces/offsets/clips/cancel; {eligible} eligible draw variants; exact Color and pointer"
+    );
+}
+
+fn assert_conic_surface_case(
+    conic: &ConicGradient,
+    offset: PhysicalPoint,
+    clip: Option<&ClipRegion>,
+    limit: usize,
+) {
+    let mut old = patterned();
+    let mut new = old.clone();
+    let before = new.pixels().as_ptr();
+    let old_cancel = CancelAfter::new(limit);
+    let new_cancel = CancelAfter::new(limit);
+    assert_eq!(
+        reference_conic_gradient(&mut old, conic, offset, clip, Some(&old_cancel)),
+        dispatch_conic_gradient(&mut new, conic, offset, clip, Some(&new_cancel))
+    );
+    assert_eq!(old, new);
+    assert_eq!(new.pixels().as_ptr(), before);
+    assert_eq!(
+        old_cancel.calls.load(Ordering::Relaxed),
+        new_cancel.calls.load(Ordering::Relaxed)
+    );
+}
