@@ -6,8 +6,8 @@
 //! A simulated render worker is blocked for 500 ms, then the benchmark submits
 //! 120 sequential scroll jobs to the dedicated compositor worker. If the two
 //! shared a queue, zero frames would complete before the block ends. The JSON
-//! result reports how many frames landed during the block and the per-frame
-//! compositor latency.
+//! result reports how many frames the caller accepted and presented during
+//! the block and the per-frame latency, using an in-process memory sink.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -22,7 +22,8 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 use render_browser::compositor::{
-    CompositorScroll, PlatformPresenter, SharedPresenter, shared_presenter, start_compositor_worker,
+    CompositorScroll, PlatformPresenter, SharedPresenter, present_page, shared_presenter,
+    start_compositor_worker,
 };
 use render_browser::font_backend::SystemFontBackend;
 use render_browser::worker::{RenderIdentity, RenderJob, RenderOffset, RenderViewport};
@@ -202,7 +203,7 @@ fn main() {
         .expect("presenter installed")
         .present_full(&vec![0x00ff_ffff; 800 * 600], 800, 600)
         .expect("the base window frame is presentable");
-    let worker = start_compositor_worker(Arc::clone(&fonts), Arc::clone(&sink), move || {
+    let worker = start_compositor_worker(Arc::clone(&fonts), move || {
         let _ = sender.send(());
     })
     .expect("the compositor worker starts");
@@ -229,39 +230,40 @@ fn main() {
     let mut frames_during_block = 0_usize;
     for frame in 0..FRAMES {
         let started = Instant::now();
+        let expected = identity(frame as u64 + 1, frame as f32 * SCROLL_STEP);
         worker
             .submit(RenderJob {
-                identity: identity(frame as u64 + 1, frame as f32 * SCROLL_STEP),
+                identity: expected,
                 source_snapshot: Arc::from("benchmark"),
                 payload: CompositorScroll {
                     compositor: Arc::clone(&compositor),
                     images: ImageResources::default(),
                     content_height: 12_000.0,
                     viewport_height: VIEWPORT.height,
-                    page_origin: (0, 60),
                 },
             })
             .expect("the compositor worker accepts a scroll job");
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut completed_frame = None;
-        while completed_frame.is_none() {
+        let completed_frame = loop {
             assert!(
                 Instant::now() < deadline,
                 "scroll frame {frame} never completed"
             );
             if receiver.recv_timeout(Duration::from_millis(50)).is_ok() {
-                for completed in worker.drain_latest() {
-                    if let Ok(result) = completed.result {
-                        completed_frame = Some(result);
-                    }
+                let mut completions = worker.drain_latest();
+                if let Some(completed) = completions.pop() {
+                    assert!(completions.is_empty(), "unexpected extra scroll completion");
+                    assert_eq!(completed.identity, expected, "wrong scroll identity");
+                    break completed.result.expect("scroll frame raster succeeds");
                 }
             }
-        }
+        };
+        // Only the caller presents the exact completed sequential request.
+        let present_time = present_page(&sink, &completed_frame.surface, (0, 60))
+            .expect("accepted memory surface is presented");
+        present_durations.push(present_time);
         let completed_at = Instant::now();
-        if let Some(present_time) = completed_frame.expect("a frame was produced").present_time {
-            present_durations.push(present_time);
-        }
-        latencies.push(started.elapsed());
+        latencies.push(completed_at.duration_since(started));
         if completed_at <= block_end {
             frames_during_block += 1;
         }
@@ -278,6 +280,11 @@ fn main() {
     let worst = latencies[FRAMES - 1].as_secs_f64() * 1_000_000.0;
     present_durations.sort_unstable();
     let presented = present_durations.len();
+    assert_eq!(presented, FRAMES, "every accepted scroll must be presented");
+    assert!(
+        frames_during_block > 0,
+        "scroll must progress during the block"
+    );
     let mean_present = present_durations
         .iter()
         .copied()
