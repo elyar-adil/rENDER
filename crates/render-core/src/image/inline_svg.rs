@@ -522,7 +522,10 @@ fn rasterise_impl(
         // decode, and the normal store applies the same logical byte limits.
         (old.image.clone(), Vec::new())
     } else {
-        svg::decode_svg_viewport_with_diagnostics(
+        // Both existing inline paths must keep the same mapping: the
+        // attribute-sized fallback may be scaled to a different CSS viewport,
+        // and the deferred raster must remain equivalent to that fallback.
+        svg::decode_svg_legacy_inline_viewport_with_diagnostics(
             source.as_bytes(),
             width,
             height,
