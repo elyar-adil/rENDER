@@ -3853,7 +3853,7 @@ fn native_deferred_default_keeps_press_target_and_current_scroll() {
     assert!(log.starts_with("pointerdown:child:outer:"));
     assert!(!log.contains("|click:"));
     let page = app.pages.get(&tab).unwrap();
-    assert_eq!(page.scroll.offset_y(), 200.0);
+    assert_eq!(page.scroll.offset_y().to_bits(), 200.0_f32.to_bits());
     assert_eq!(
         page.interaction.focused,
         Some(find_id(page.page.document().dom(), "child"))

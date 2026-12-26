@@ -344,7 +344,7 @@ fn sample(
     );
 
     // Alternate measurement order so neither path is always the second call.
-    let (old, old_us, frame) = if index % 2 == 0 {
+    let (old, old_us, frame) = if index.is_multiple_of(2) {
         let (old, old_us) = old_frame(scene, physical, fonts);
         (old, old_us, worker_frame(worker, scene, expected))
     } else {
@@ -425,7 +425,7 @@ fn integer_control(
         x: 0.0,
         y: expected.scroll_offset.y * expected.device_scale,
     };
-    assert_eq!(physical.y.fract(), 0.0);
+    assert_eq!(physical.y.fract().abs().to_bits(), 0.0_f32.to_bits());
     let full = CpuRasterizer
         .rasterize_request(
             RasterRequest::new(&scene.scene, scene.options.raster_background, fonts)
@@ -434,7 +434,7 @@ fn integer_control(
             &NoRasterCancellation,
         )
         .expect("integer full reference");
-    let (old, old_us, frame) = if index % 2 == 0 {
+    let (old, old_us, frame) = if index.is_multiple_of(2) {
         let (old, old_us) = old_frame(scene, physical, fonts);
         (old, old_us, worker_frame(worker, scene, expected))
     } else {
