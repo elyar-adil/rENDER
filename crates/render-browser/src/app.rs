@@ -864,6 +864,10 @@ impl BrowserApp {
                         .as_ref()
                         .expect("retained compositor was checked"),
                 ),
+                exact_scene: page
+                    .paint_scene
+                    .as_ref()
+                    .map(|scene| (Arc::clone(scene), page.raster_background)),
                 images: page.images.clone(),
                 content_height: page.scroll.content_height(),
                 viewport_height: page.scroll.viewport_height(),
