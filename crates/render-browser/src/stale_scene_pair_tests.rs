@@ -247,7 +247,10 @@ fn actual_full_scene_pair_replacement_is_atomic() {
     let (mismatch, actual, expected) = reference_mismatch(&fixture);
     let fallback = committed_observation(&fixture);
     assert!(!fallback.full && !fallback.scene && !fallback.bands);
-    assert_eq!(fallback.identity.dom_revision, unsupported.identity.dom_revision);
+    assert_eq!(
+        fallback.identity.dom_revision,
+        unsupported.identity.dom_revision
+    );
     assert!(Arc::ptr_eq(&s2, &scene(&fixture)));
     assert!(fixture.app.pages[&fixture.tab].compositor.is_none());
     assert!(!old_cache_retained, "old bands must not remain reachable");

@@ -513,7 +513,7 @@ jobs:
           set -euo pipefail
           git rev-parse HEAD
           git rev-parse HEAD^{tree}
-          test "$(git rev-parse HEAD^^)" = 62ecba0c19ebf05f6da12953486bc97ac92e5e77
+          test "$(git rev-parse HEAD^2^)" = 62ecba0c19ebf05f6da12953486bc97ac92e5e77
           test "$(git hash-object crates/render-browser/src/compositor.rs)" = 5bea415a5b68a3fa3c0c1f71c7bccbd1d884e14a
           test ! -e "$CARGO_TARGET_DIR"
           cargo test --locked --release -p render-browser --bin render-browser stale_scene_pair_tests::actual_full_scene_pair_replacement_is_atomic -- --nocapture --test-threads=1 2>&1 | tee scene-pair-fix.log
