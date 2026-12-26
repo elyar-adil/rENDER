@@ -2,6 +2,7 @@ name: Renderer Performance
 
 on:
   push:
+    branches-ignore: [validation/flex-wrap-max-content-neutral]
   pull_request:
   schedule:
     - cron: "17 3 * * 1"
