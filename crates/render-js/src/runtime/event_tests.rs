@@ -768,3 +768,84 @@ fn module_entry_sees_and_replaces_the_parsed_body_onload() {
         "function,replacement,after"
     );
 }
+
+#[test]
+fn real_checkbox_click_preactivates_before_capture_and_emits_trusted_events() {
+    assert_eq!(
+        run(r"
+            var c = document.createElement('input'); c.type = 'checkbox'; inner.appendChild(c);
+            for (var t of ['click','input','change']) {
+                inner.addEventListener(t, function(e) {
+                    log.push(e.type + ':' + c.checked + ':' + e.isTrusted + ':' + e.composed + ':' + e.cancelable);
+                }, true);
+            }
+            c.click();
+            log.push(c.checked, c.defaultChecked, c.hasAttribute('checked'));
+        "),
+        "click:true:false:true:true,input:true:true:true:false,change:true:true:false:false,true,false,false"
+    );
+}
+
+#[test]
+fn checkbox_cancel_and_nested_dispatch_restore_the_dispatch_specific_state() {
+    assert_eq!(
+        run(r"
+            var c = document.createElement('input'); c.type = 'checkbox'; inner.appendChild(c);
+            c.indeterminate = true;
+            var depth = 0;
+            c.addEventListener('click', function(e) {
+                log.push('click:' + depth + ':' + c.checked + ':' + c.indeterminate);
+                if (!depth) {
+                    depth = 1;
+                    c.click();
+                    try { c.dispatchEvent(e); } catch (error) { log.push(error.name); }
+                    c.dispatchEvent(new MouseEvent('click', {cancelable:true}));
+                    log.push('restored:' + c.checked);
+                    e.preventDefault();
+                } else {
+                    e.preventDefault();
+                }
+            });
+            c.addEventListener('input', function() { log.push('input'); });
+            c.addEventListener('change', function() { log.push('change'); });
+            c.click();
+            log.push(c.checked, c.indeterminate);
+        "),
+        "click:0:true:false,InvalidStateError,click:1:false:false,restored:true,false,true"
+    );
+}
+
+#[test]
+fn checkbox_dispatch_distinguishes_disabled_detached_and_generic_events() {
+    assert_eq!(
+        run(r"
+            var c = document.createElement('input'); c.type = 'checkbox'; c.disabled = true;
+            inner.appendChild(c);
+            for (var t of ['click','input','change']) {
+                c.addEventListener(t, function(e) { log.push(e.type + ':' + c.checked); });
+            }
+            c.click();
+            c.dispatchEvent(new MouseEvent('click'));
+            c.dispatchEvent(new Event('click'));
+            c.remove(); c.disabled = false; c.click();
+            log.push(c.checked);
+        "),
+        "click:true,input:true,change:true,click:true,click:false,false"
+    );
+}
+
+#[test]
+fn checkbox_brand_is_not_a_mutable_prototype() {
+    assert_eq!(
+        run(r"
+            var c = document.createElement('input'); c.type = 'checkbox'; inner.appendChild(c);
+            var fake = new Event('click');
+            Object.setPrototypeOf(fake, MouseEvent.prototype);
+            c.dispatchEvent(fake); log.push(c.checked);
+            var real = new MouseEvent('click');
+            Object.setPrototypeOf(real, Event.prototype);
+            c.dispatchEvent(real); log.push(c.checked);
+        "),
+        "false,true"
+    );
+}

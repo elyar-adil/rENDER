@@ -49,7 +49,7 @@ impl JsRuntime {
             NativeFunction::ResizeUnobserve => self.resize_unobserve(receiver, arguments),
             NativeFunction::ResizeDisconnect => self.resize_disconnect(receiver),
             NativeFunction::ResizeTakeRecords => self.resize_take_records(dom, receiver),
-            NativeFunction::MutationObserve => self.mutation_observe(receiver, arguments),
+            NativeFunction::MutationObserve => self.mutation_observe(dom, receiver, arguments),
             NativeFunction::MutationDisconnect => self.mutation_disconnect(receiver),
             NativeFunction::MutationTakeRecords => self.mutation_take_records(dom, receiver),
             NativeFunction::WindowMatchMedia => self.window_match_media(arguments),
@@ -509,6 +509,7 @@ impl JsRuntime {
 
     pub(in crate::runtime) fn mutation_observe(
         &mut self,
+        dom: &Dom,
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
@@ -529,6 +530,14 @@ impl JsRuntime {
             attributes: enabled("attributes"),
             character_data: enabled("characterData"),
         };
+        // Flush earlier records against the watches that existed when they
+        // were produced, before adding a new watch in this same script turn.
+        if matches!(
+            self.realm.host_ref(receiver),
+            Some(ObjectHost::MutationObserver { .. })
+        ) {
+            self.queue_mutation_deliveries(dom);
+        }
         let Some(ObjectHost::MutationObserver { targets, .. }) = self.realm.host_mut(receiver)
         else {
             return Err(JsError::type_error(
@@ -566,6 +575,14 @@ impl JsRuntime {
         dom: &Dom,
         receiver: ObjectId,
     ) -> Result<JsValue, JsError> {
+        // takeRecords() reads the current queue, including mutations already
+        // performed in this script before the microtask checkpoint.
+        if matches!(
+            self.realm.host_ref(receiver),
+            Some(ObjectHost::MutationObserver { .. })
+        ) {
+            self.queue_mutation_deliveries(dom);
+        }
         let Some(ObjectHost::MutationObserver { queued, .. }) = self.realm.host_mut(receiver)
         else {
             return Err(JsError::type_error(
@@ -583,7 +600,7 @@ impl JsRuntime {
     /// Copy journal records newer than the last seen revision into every
     /// registered observer's queue, then schedule one delivery microtask per
     /// observer with pending records.
-    pub(in crate::runtime) fn queue_mutation_deliveries(&mut self, dom: &mut Dom) {
+    pub(in crate::runtime) fn queue_mutation_deliveries(&mut self, dom: &Dom) {
         if self.mutation_observers.is_empty() {
             self.mutation_seen_revision = dom.revision();
             return;
@@ -614,9 +631,10 @@ impl JsRuntime {
                         MutationKind::ChildList { .. } => watch.child_list,
                         MutationKind::Attribute { .. } => watch.attributes,
                         MutationKind::CharacterData { .. } => watch.character_data,
-                        // A shadow root queues no record (DOM §4.2.2): it is
-                        // only a rendering invalidation.
-                        MutationKind::ShadowRootAttached { .. } => false,
+                        // Shadow attachment and live form state queue no authored
+                        // record: they are only rendering invalidations.
+                        MutationKind::ShadowRootAttached { .. }
+                        | MutationKind::InputStateChanged { .. } => false,
                     };
                     if relevant && matches {
                         delivered.push(record.clone());
@@ -682,7 +700,7 @@ impl JsRuntime {
         let (type_name, target, attribute_name, added, removed) = match kind {
             // Never queued for script: `queue_mutation_deliveries` filters it out,
             // so this record never reaches a converted value.
-            MutationKind::ShadowRootAttached { .. } => {
+            MutationKind::ShadowRootAttached { .. } | MutationKind::InputStateChanged { .. } => {
                 return Ok(JsValue::Null);
             }
             MutationKind::ChildList {

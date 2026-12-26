@@ -977,7 +977,13 @@ impl JsRuntime {
             | NativeFunction::ControlForm
             | NativeFunction::DocumentForms
             | NativeFunction::RadioNodeListValue
-            | NativeFunction::RadioNodeListSetValue => {
+            | NativeFunction::RadioNodeListSetValue
+            | NativeFunction::InputCheckedGet
+            | NativeFunction::InputCheckedSet
+            | NativeFunction::InputDefaultCheckedGet
+            | NativeFunction::InputDefaultCheckedSet
+            | NativeFunction::InputIndeterminateGet
+            | NativeFunction::InputIndeterminateSet => {
                 self.dispatch_dom_native(dom, function, receiver, arguments)
             }
             NativeFunction::Range(op) => self.range_native(dom, op, receiver, arguments),
@@ -1213,7 +1219,8 @@ impl JsRuntime {
             | NativeFunction::EventInitEvent
             | NativeFunction::EventStopPropagation
             | NativeFunction::EventStopImmediatePropagation
-            | NativeFunction::EventComposedPath => {
+            | NativeFunction::EventComposedPath
+            | NativeFunction::MarkMouseEvent => {
                 self.dispatch_events_native(dom, function, receiver, arguments)
             }
             NativeFunction::GetAttribute

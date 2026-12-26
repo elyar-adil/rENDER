@@ -17,12 +17,13 @@ use crate::JsError;
 use crate::JsValue;
 use crate::ObjectId;
 use crate::runtime::JsRuntime;
+use crate::runtime::builtins::dom_exception::DomExceptionName;
 use crate::runtime::convert::required_argument;
 use crate::runtime::types::{EventFlags, Listener, ListenerKind, PathEntry, Stop};
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
 use render_dom::Dom;
-use render_dom::NodeId;
+use render_dom::{NodeId, NodeKind};
 
 /// The event types whose listeners are passive by default on the window, the
 /// document, its root element and its body (DOM §2.10 "default passive value").
@@ -47,6 +48,18 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         match function {
+            NativeFunction::MarkMouseEvent => {
+                let event = Self::require_object(required_argument(arguments, 0, "MouseEvent")?)?;
+                if let Some(ObjectHost::Event {
+                    mouse_activation, ..
+                }) = self.realm.host_mut(event)
+                {
+                    *mouse_activation = true;
+                    Ok(JsValue::Undefined)
+                } else {
+                    Err(JsError::type_error("incompatible event receiver"))
+                }
+            }
             NativeFunction::EventPreventDefault => Ok(self.event_prevent_default(receiver)),
             NativeFunction::EventGetCancelBubble => {
                 Ok(JsValue::Boolean(self.event_stop_propagation(receiver)))
@@ -158,6 +171,13 @@ impl JsRuntime {
         self.ensure_heap_capacity(1)?;
         let event = self.realm.create_object(prototype);
         self.set_event_host(event);
+        if matches!(interface, "MouseEvent" | "PointerEvent" | "WheelEvent")
+            && let Some(ObjectHost::Event {
+                mouse_activation, ..
+            }) = self.realm.host_mut(event)
+        {
+            *mouse_activation = true;
+        }
         for (name, value) in [
             ("type", JsValue::String((event_type.to_owned()).into())),
             ("bubbles", JsValue::Boolean(bubbles)),
@@ -187,8 +207,73 @@ impl JsRuntime {
             *host = ObjectHost::Event {
                 canceled: false,
                 stop_propagation: false,
+                mouse_activation: false,
             };
         }
+    }
+
+    /// PointerEvent fields for a click not originating from a physical pointer.
+    /// Native callers can override them with the actual pointer data.
+    pub(in crate::runtime) fn initialize_click_properties(&mut self, event: ObjectId) {
+        for name in [
+            "screenX",
+            "screenY",
+            "clientX",
+            "clientY",
+            "pageX",
+            "pageY",
+            "offsetX",
+            "offsetY",
+            "x",
+            "y",
+            "movementX",
+            "movementY",
+            "button",
+            "buttons",
+            "detail",
+            "pressure",
+            "tangentialPressure",
+            "tiltX",
+            "tiltY",
+            "twist",
+        ] {
+            self.realm
+                .set_property(event, name.to_owned(), JsValue::Number(0.0));
+        }
+        for name in ["ctrlKey", "shiftKey", "altKey", "metaKey", "isPrimary"] {
+            self.realm
+                .set_property(event, name.to_owned(), JsValue::Boolean(false));
+        }
+        for (name, value) in [
+            ("pointerId", JsValue::Number(-1.0)),
+            ("width", JsValue::Number(1.0)),
+            ("height", JsValue::Number(1.0)),
+            ("pointerType", JsValue::String(String::new().into())),
+            ("relatedTarget", JsValue::Null),
+            ("view", JsValue::Object(self.realm.global_object())),
+        ] {
+            self.realm.set_property(event, name.to_owned(), value);
+        }
+    }
+
+    /// HTML click(): disabled controls and recursive click() calls do nothing.
+    pub(in crate::runtime) fn synthetic_click(
+        &mut self,
+        dom: &mut Dom,
+        target: NodeId,
+    ) -> Result<(), JsError> {
+        if dom.is_disabled_form_control(target) || !self.click_in_progress.insert(target) {
+            return Ok(());
+        }
+        let result = (|| {
+            let event =
+                self.create_event_object_of("PointerEvent", "click", true, true, true, false)?;
+            self.initialize_click_properties(event);
+            self.dispatch_prepared_event(dom, target, event, "click", true)
+                .map(|_| ())
+        })();
+        self.click_in_progress.remove(&target);
+        result
     }
 
     /// The node an event's `relatedTarget` names, or `None` when it names none,
@@ -234,6 +319,7 @@ impl JsRuntime {
         if let Some(ObjectHost::Event {
             canceled,
             stop_propagation,
+            ..
         }) = self.realm.host_mut(event)
         {
             update(canceled, stop_propagation);
@@ -452,6 +538,16 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let target = self.event_target_node(receiver)?;
         let event = Self::require_object(required_argument(arguments, 0, "dispatchEvent")?)?;
+        if self.event_flags.contains_key(&event) {
+            return Err(self.dom_exception(
+                DomExceptionName::InvalidState,
+                "event is already being dispatched",
+            ));
+        }
+        if matches!(self.realm.host_ref(event), Some(ObjectHost::Event { .. })) {
+            self.realm
+                .set_property(event, "isTrusted".to_owned(), JsValue::Boolean(false));
+        }
         let event_type = self
             .realm
             .get_property(event, "type")
@@ -864,6 +960,12 @@ impl JsRuntime {
         bubbles: bool,
         page_load: Option<crate::RealmId>,
     ) -> Result<bool, JsError> {
+        if self.event_flags.contains_key(&event) {
+            return Err(self.dom_exception(
+                DomExceptionName::InvalidState,
+                "event is already being dispatched",
+            ));
+        }
         // An uncaught error's event is an `ErrorEvent`. The flag is taken here, so
         // a later dispatch of the same object is not mistaken for it.
         let error_event = self
@@ -953,6 +1055,27 @@ impl JsRuntime {
             },
         );
 
+        // DOM dispatch runs legacy pre-activation before capture. Only a real
+        // MouseEvent (including PointerEvent), not a generic Event named click,
+        // is an activation event. The saved state belongs to this dispatch.
+        let checkbox_state = (!path.is_empty()
+            && event_type == "click"
+            && dom.is_checkbox(target)
+            && matches!(
+                self.realm.host_ref(event),
+                Some(ObjectHost::Event {
+                    mouse_activation: true,
+                    ..
+                })
+            ))
+        .then(|| {
+            let checked = dom.input_checked(target);
+            let indeterminate = dom.input_indeterminate(target);
+            dom.set_checkbox_checked(target, !checked);
+            dom.set_input_indeterminate(target, false);
+            (checked, indeterminate)
+        });
+
         let stopped = |runtime: &Self| runtime.event_stop_propagation(event);
 
         let result = (|| -> Result<(), JsError> {
@@ -998,8 +1121,27 @@ impl JsRuntime {
             .set_property(event, "currentTarget".to_owned(), JsValue::Null);
         self.realm
             .set_property(event, "eventPhase".to_owned(), JsValue::Number(0.0));
+        let canceled = self.event_canceled(event);
+        if let Some((checked, indeterminate)) = checkbox_state
+            && dom.is_checkbox(target)
+        {
+            if canceled || result.is_err() {
+                dom.set_checkbox_checked(target, checked);
+                dom.set_input_indeterminate(target, indeterminate);
+            } else if dom
+                .node(dom.shadow_including_root(target))
+                .is_some_and(|node| matches!(node.kind(), NodeKind::Document))
+            {
+                // Input's activation behavior fires trusted input then change.
+                // Do not reset the execution budget or leave the outer dispatch.
+                for (kind, composed) in [("input", true), ("change", false)] {
+                    let event = self.create_event_object(kind, true, false, composed, true)?;
+                    self.dispatch_prepared_event(dom, target, event, kind, true)?;
+                }
+            }
+        }
         result?;
-        Ok(!self.event_canceled(event))
+        Ok(!canceled)
     }
 
     pub(in crate::runtime) fn event_prevent_default(&mut self, receiver: ObjectId) -> JsValue {

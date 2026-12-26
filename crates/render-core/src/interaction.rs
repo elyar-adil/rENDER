@@ -840,7 +840,8 @@ fn append_control_field(dom: &Dom, node: NodeId, submitter: NodeId, fields: &mut
             match input_type.as_str() {
                 "button" | "reset" | "file" | "image" => return,
                 "submit" if node != submitter => return,
-                "checkbox" | "radio" if !has_attribute(dom, node, "checked") => return,
+                "checkbox" if !dom.input_checked(node) => return,
+                "radio" if !has_attribute(dom, node, "checked") => return,
                 "checkbox" | "radio" => dom
                     .attribute(node, "value")
                     .ok()
@@ -1303,6 +1304,32 @@ mod tests {
                 "{input_type} is not a free text field yet"
             );
         }
+    }
+
+    #[test]
+    fn form_submission_uses_live_checkbox_state_and_preserves_radio_default() {
+        let mut parsed = parse_document(
+            "<!doctype html><form action='/submit' method=get>\
+             <input id=first type=checkbox name=a checked>\
+             <input id=second type=checkbox name=b value=live>\
+             <input type=radio name=c value=radio checked>\
+             <button id=submit>Go</button></form>",
+        );
+        let first = by_id(&parsed.dom, "first");
+        let second = by_id(&parsed.dom, "second");
+        let submitter = by_id(&parsed.dom, "submit");
+        parsed.dom.set_checkbox_checked(first, false);
+        parsed.dom.set_checkbox_checked(second, true);
+        let plan = plan_form_submission(
+            &parsed.dom,
+            submitter,
+            &url::Url::parse("https://example.test/").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.target.as_str(),
+            "https://example.test/submit?b=live&c=radio"
+        );
     }
 
     #[test]

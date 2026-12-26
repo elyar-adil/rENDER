@@ -39,7 +39,7 @@ use render_dom::Dom;
 use render_dom::DomError;
 use render_dom::DomRevision;
 use render_dom::NodeId;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 pub(crate) use types::{BindingRead, Environment};
 use url::Url;
@@ -256,6 +256,7 @@ pub struct JsRuntime {
     media_source_constructed: bool,
     /// Per-event dispatch state, present only while the event is dispatched.
     event_flags: BTreeMap<ObjectId, types::EventFlags>,
+    click_in_progress: BTreeSet<NodeId>,
     event_handlers: BTreeMap<NodeId, BTreeMap<String, ObjectId>>,
     /// The document base URL that reflected URL attributes resolve against,
     /// keyed by the DOM revision it was computed at (see `reflect.rs`).
@@ -559,6 +560,7 @@ impl JsRuntime {
             media_source_observed_revision: None,
             media_source_constructed: false,
             event_flags: BTreeMap::new(),
+            click_in_progress: BTreeSet::new(),
             event_handlers: BTreeMap::new(),
             reflection_base_cache: None,
             global_bindings: vec![types::GlobalBindingMap::default()],
@@ -1424,19 +1426,18 @@ impl JsRuntime {
         // Native input uses the appropriate interface and inherited
         // prototype, unlike a script's generic Event constructor.
         let interface = match event_type {
-            "pointermove" | "pointerdown" | "pointerup" => "PointerEvent",
-            "click"
-                if extra_properties
-                    .iter()
-                    .any(|(name, _)| *name == "pointerId") =>
-            {
-                "PointerEvent"
-            }
+            "pointermove" | "pointerdown" | "pointerup" | "click" => "PointerEvent",
             "mousemove" | "mousedown" | "mouseup" | "dblclick" => "MouseEvent",
             _ => "Event",
         };
+        if event_type == "click" && dom.is_disabled_form_control(target) {
+            return Ok(false);
+        }
         let event = self
             .create_event_object_of(interface, event_type, bubbles, cancelable, composed, true)?;
+        if event_type == "click" {
+            self.initialize_click_properties(event);
+        }
         if interface != "Event" {
             self.realm.set_property(
                 event,

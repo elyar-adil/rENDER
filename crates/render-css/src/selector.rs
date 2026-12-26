@@ -2583,7 +2583,9 @@ fn matches_pseudo(
         PseudoClass::Enabled => is_form_control(data) && !is_disabled(dom, element, data),
         PseudoClass::Disabled => is_disabled(dom, element, data),
         PseudoClass::Checked => {
-            (data.local_name == "input" && attribute_value(data, "checked").is_some())
+            (data.local_name == "input"
+                && dom.input_checked(element)
+                && (!dom.is_checkbox(element) || !dom.input_indeterminate(element)))
                 || (data.local_name == "option" && attribute_value(data, "selected").is_some())
         }
         PseudoClass::PlaceholderShown => {
