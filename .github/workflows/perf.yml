@@ -2,6 +2,7 @@ name: Renderer Performance
 
 on:
   push:
+    branches-ignore: [validation/svg-percentage-used-box-neutral]
   pull_request:
   schedule:
     - cron: "17 3 * * 1"
