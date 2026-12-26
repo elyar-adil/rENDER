@@ -281,7 +281,10 @@ fn main() {
     present_durations.sort_unstable();
     let presented = present_durations.len();
     assert_eq!(presented, FRAMES, "every accepted scroll must be presented");
-    assert!(frames_during_block > 0, "scroll must progress during the block");
+    assert!(
+        frames_during_block > 0,
+        "scroll must progress during the block"
+    );
     let mean_present = present_durations
         .iter()
         .copied()

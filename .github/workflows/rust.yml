@@ -503,6 +503,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
           pkg-config --atleast-version=1.3.0 dav1d
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/scroll-accepted-lint
+        run: |
+          set -euo pipefail
+          test ! -e "$CARGO_TARGET_DIR"
+          cargo clippy --locked -p render-browser -p render-core --all-targets -- -D warnings
       - name: Build exact old and candidate headless release in independent targets
         run: |
           set -euo pipefail
@@ -603,9 +612,3 @@ jobs:
             scroll-core-all.log
           if-no-files-found: ignore
           retention-days: 14
-      - name: Formatting
-        run: cargo fmt --all --check
-      - name: Clippy
-        env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/scroll-accepted-new
-        run: cargo clippy --locked -p render-browser -p render-core --all-targets -- -D warnings
