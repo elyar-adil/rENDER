@@ -7,6 +7,7 @@ use crate::fragment::FragmentKind;
 use crate::geometry::EdgeSizes;
 use crate::geometry::PhysicalRect;
 use crate::solver::AutoEdge;
+use crate::solver::IntrinsicSizingRefusal;
 use crate::solver::LayoutDiagnostic;
 use crate::solver::LayoutDiagnosticCode;
 use crate::solver::Solver;
@@ -16,6 +17,10 @@ use render_css::properties::BorderStyle;
 use render_css::properties::BorderWidth;
 use render_css::properties::BoxSizing;
 use render_css::properties::Direction;
+use render_css::properties::Display;
+use render_css::properties::DisplayBox;
+use render_css::properties::DisplayInside;
+use render_css::properties::DisplayOutside;
 use render_css::properties::Gap;
 use render_css::properties::LengthPercentage;
 use render_css::properties::LengthResolutionContext;
@@ -25,6 +30,45 @@ use render_css::properties::Position;
 use render_css::properties::Size;
 use render_css::properties::TypedPropertyValue;
 use render_dom::NodeId;
+
+// These are the owner's and its DOM parent's typed display categories, not
+// guessed formatting ancestry or raw display text. Anonymous boxes and
+// missing/unsupported styles remain explicitly Unknown.
+fn intrinsic_display_category(style: Option<&ComputedStyle>) -> &'static str {
+    match style.and_then(|style| style.typed("display")) {
+        Some(TypedPropertyValue::Display(Display::Normal {
+            outside: DisplayOutside::Block,
+            inside: DisplayInside::Flow,
+            ..
+        })) => "BlockFlow",
+        Some(TypedPropertyValue::Display(Display::Normal {
+            outside: DisplayOutside::Inline,
+            inside: DisplayInside::Flow,
+            ..
+        })) => "InlineFlow",
+        Some(TypedPropertyValue::Display(Display::Normal {
+            inside: DisplayInside::FlowRoot,
+            ..
+        })) => "FlowRoot",
+        Some(TypedPropertyValue::Display(Display::Normal {
+            inside: DisplayInside::Flex,
+            ..
+        })) => "Flex",
+        Some(TypedPropertyValue::Display(Display::Normal {
+            inside: DisplayInside::Grid,
+            ..
+        })) => "Grid",
+        Some(TypedPropertyValue::Display(Display::Normal {
+            inside: DisplayInside::Table,
+            ..
+        })) => "Table",
+        Some(TypedPropertyValue::Display(Display::Internal(_))) => "Internal",
+        Some(TypedPropertyValue::Display(Display::Box(DisplayBox::None))) => "None",
+        Some(TypedPropertyValue::Display(Display::Box(DisplayBox::Contents))) => "Contents",
+        Some(TypedPropertyValue::Display(_)) => "Other",
+        _ => "Unknown",
+    }
+}
 
 pub(crate) fn position(style: Option<&ComputedStyle>) -> Position {
     render_css::positioning::position(style)
@@ -428,8 +472,11 @@ impl Solver<'_> {
                 )
             }
             Some(TypedPropertyValue::Size(
-                Size::MinContent | Size::MaxContent | Size::FitContent(_) | Size::Stretch,
+                size @ (Size::MinContent | Size::MaxContent | Size::FitContent(_) | Size::Stretch),
             )) => {
+                if self.intrinsic_sizing_refusals.is_some() {
+                    self.record_intrinsic_sizing_refusal(style, property, basis, node, size);
+                }
                 self.diagnostics.push(LayoutDiagnostic {
                     node,
                     code: LayoutDiagnosticCode::IntrinsicSizingNotImplemented,
@@ -438,6 +485,45 @@ impl Solver<'_> {
                 None
             }
             _ => None,
+        }
+    }
+
+    fn record_intrinsic_sizing_refusal(
+        &mut self,
+        style: Option<&ComputedStyle>,
+        property: &str,
+        basis: Option<f32>,
+        node: Option<NodeId>,
+        size: &Size,
+    ) {
+        let parent_style = node
+            .and_then(|node| self.dom.node(node))
+            .and_then(render_dom::Node::parent)
+            .and_then(|parent| self.styles.get(&parent));
+        let property = match property {
+            "width" => "Width",
+            "height" => "Height",
+            "min-width" => "MinWidth",
+            "min-height" => "MinHeight",
+            _ => "Other",
+        };
+        let keyword = match size {
+            Size::MinContent => "MinContent",
+            Size::MaxContent => "MaxContent",
+            Size::FitContent(None) => "FitContentKeyword",
+            Size::FitContent(Some(_)) => "FitContentFunction",
+            Size::Stretch => "Stretch",
+            _ => "Other",
+        };
+        let key = IntrinsicSizingRefusal {
+            property,
+            keyword,
+            definite_basis: basis.is_some(),
+            owner_display: intrinsic_display_category(style),
+            parent_display: intrinsic_display_category(parent_style),
+        };
+        if let Some(counts) = &mut self.intrinsic_sizing_refusals {
+            *counts.entry(key).or_default() += 1;
         }
     }
 

@@ -346,6 +346,16 @@ pub struct LayoutOutput {
     pub diagnostics: Vec<LayoutDiagnostic>,
 }
 
+// Stage-only bounded categories; no node identity or authored value is stored.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct IntrinsicSizingRefusal {
+    property: &'static str,
+    keyword: &'static str,
+    definite_basis: bool,
+    owner_display: &'static str,
+    parent_display: &'static str,
+}
+
 /// Resolve a formatting tree into immutable fragments for the same DOM
 /// revision. This is the deterministic reference path; optimized schedulers
 /// may execute independent work units concurrently and must produce equivalent
@@ -437,6 +447,19 @@ pub fn layout_formatting_tree_with_images_and_containers<I: ImageResourceProvide
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_INTRINSIC_SIZING_OBSERVATION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+fn intrinsic_sizing_observation_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = TEST_INTRINSIC_SIZING_OBSERVATION.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    std::env::var_os("RENDER_STAGE_TIMING").is_some()
+}
+
 fn run_reference_layout(
     dom: &Dom,
     formatting: &FormattingTree,
@@ -458,6 +481,7 @@ fn run_reference_layout(
         fragments: Vec::new(),
         inline_bidi: BTreeMap::new(),
         diagnostics: Vec::new(),
+        intrinsic_sizing_refusals: intrinsic_sizing_observation_enabled().then(BTreeMap::new),
         inline_characters: 0,
         fragment_limit_reported: false,
         table_columns: BTreeMap::new(),
@@ -537,6 +561,7 @@ fn run_reference_layout(
             solver.flex_intrinsic_hits, solver.flex_intrinsic_misses
         );
     }
+    solver.report_intrinsic_sizing_refusals();
     let fragments = FragmentTree::new(
         formatting.dom_revision,
         options.viewport,
@@ -572,6 +597,7 @@ struct Solver<'a> {
     /// and never appear here.
     inline_bidi: BTreeMap<FragmentId, InlineBidiPlacement>,
     diagnostics: Vec<LayoutDiagnostic>,
+    intrinsic_sizing_refusals: Option<BTreeMap<IntrinsicSizingRefusal, usize>>,
     inline_characters: usize,
     fragment_limit_reported: bool,
     /// The column widths and used content width the table algorithm resolved
@@ -874,6 +900,20 @@ struct PreviousUnit<'a> {
 }
 
 impl Solver<'_> {
+    fn report_intrinsic_sizing_refusals(&self) {
+        if let Some(counts) = &self.intrinsic_sizing_refusals {
+            let diagnostic_count = self
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented)
+                .count();
+            let recorded = counts.values().sum::<usize>();
+            eprintln!(
+                "stage layout-intrinsic-sizing-refusals: diagnostics={diagnostic_count} recorded={recorded} categories={counts:?}"
+            );
+        }
+    }
+
     fn remove_fragment_subtree(&mut self, root: FragmentId) {
         let root = usize::try_from(root.as_u32()).unwrap_or(self.fragments.len());
         if root < self.fragments.len() {

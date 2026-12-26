@@ -70,6 +70,42 @@ pub(super) fn fragment(layout: &crate::solver::LayoutOutput, source: NodeId) -> 
 }
 
 #[test]
+fn intrinsic_sizing_observation_preserves_layout_and_ordered_diagnostics() {
+    let (parsed, styles, _) = pipeline(
+        "<!doctype html><main><div id='a'>one</div><div id='b'>two</div><div id='c'>three</div><div id='d'>four</div><div id='e'>five</div></main>",
+        "html, body, main, div { display:block } #a {width:min-content} #b {width:max-content} #c {width:fit-content} #d {width:fit-content(50px)} #e {width:stretch}",
+        400.0,
+    );
+    let formatting = build_formatting_tree(&parsed.dom, &styles, &FormattingLimits::default());
+    let render = |enabled| {
+        super::TEST_INTRINSIC_SIZING_OBSERVATION.with(|flag| {
+            let original = flag.replace(Some(enabled));
+            let output = layout_formatting_tree(
+                &parsed.dom,
+                &formatting,
+                &styles,
+                LayoutOptions::default(),
+                &SimpleTextMeasurer,
+            );
+            flag.set(original);
+            output
+        })
+    };
+    let off = render(false);
+    let on = render(true);
+    assert_eq!(off, on);
+    assert!(
+        off.diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented
+            })
+            .count()
+            >= 5
+    );
+}
+
+#[test]
 fn inline_text_uses_computed_font_size_and_line_height() {
     let (_, _, layout) = pipeline(
         "<!doctype html><body><p id='large'>hello</p></body>",
