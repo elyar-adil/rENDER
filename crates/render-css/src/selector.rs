@@ -658,6 +658,8 @@ enum PseudoClass {
     Visited,
     Enabled,
     Disabled,
+    Required,
+    Optional,
     Checked,
     PlaceholderShown,
     Focus,
@@ -731,6 +733,8 @@ impl PseudoClass {
             | Self::Visited
             | Self::Enabled
             | Self::Disabled
+            | Self::Required
+            | Self::Optional
             | Self::Checked
             | Self::PlaceholderShown
             | Self::Focus
@@ -1701,6 +1705,8 @@ impl<'a> Parser<'a> {
             ("visited", None) => Ok(PseudoClass::Visited),
             ("enabled", None) => Ok(PseudoClass::Enabled),
             ("disabled", None) => Ok(PseudoClass::Disabled),
+            ("required", None) => Ok(PseudoClass::Required),
+            ("optional", None) => Ok(PseudoClass::Optional),
             ("checked", None) => Ok(PseudoClass::Checked),
             ("placeholder-shown", None) => Ok(PseudoClass::PlaceholderShown),
             ("focus", None) => Ok(PseudoClass::Focus),
@@ -2668,6 +2674,12 @@ fn matches_pseudo(
         PseudoClass::Visited => context.visited_links.contains(&element),
         PseudoClass::Enabled => is_form_control(data) && !is_disabled(dom, element, data),
         PseudoClass::Disabled => is_disabled(dom, element, data),
+        PseudoClass::Required => {
+            is_required_capable(data) && attribute_value(data, "required").is_some()
+        }
+        PseudoClass::Optional => {
+            is_required_capable(data) && attribute_value(data, "required").is_none()
+        }
         PseudoClass::Checked => {
             (data.local_name == "input"
                 && dom.input_checked(element)
@@ -3002,6 +3014,12 @@ fn is_form_control(data: &ElementData) -> bool {
         data.local_name.as_str(),
         "button" | "fieldset" | "input" | "optgroup" | "option" | "select" | "textarea"
     )
+}
+
+/// Form controls that participate in the `:required`/`:optional` state.
+/// The `required` content attribute is only meaningful for these controls.
+fn is_required_capable(data: &ElementData) -> bool {
+    matches!(data.local_name.as_str(), "input" | "select" | "textarea")
 }
 
 fn is_disabled(dom: &Dom, element: NodeId, data: &ElementData) -> bool {
@@ -3353,6 +3371,15 @@ mod tests {
                 types: 1
             }
         );
+    }
+
+    #[test]
+    fn required_and_optional_match_only_form_controls() {
+        let html = "<!doctype html><form><input id=req required><input id=opt><select id=sel required><option></option></select><textarea id=ta></textarea><button id=button required></button><div id=div></div></form>";
+        assert_eq!(query(html, ":required"), vec!["req", "sel"]);
+        assert_eq!(query(html, ":optional"), vec!["opt", "ta"]);
+        assert!(query(html, "button:required").is_empty());
+        assert!(query(html, "div:optional").is_empty());
     }
 
     #[test]
