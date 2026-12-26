@@ -2342,4 +2342,63 @@ mod svg_cache_tests {
         write_surface_png(&report.surface, &output).expect("actual screenshot");
         println!("svg_cache_capacity_health: {}", report.health_json());
     }
+
+    /// Test-only HTTP fixture through an explicitly bound loopback proxy.
+    /// Both origin and proxy are numeric ports on the constant 127.0.0.1
+    /// address; no URL, host, username, password or arbitrary route is read.
+    /// The separately tested proxy must reject every other CONNECT authority.
+    #[test]
+    #[ignore = "isolated localhost fixture and deny-forward proxy required"]
+    fn actual_headless_svg_cache_loopback_fixture() {
+        fn value<T: std::str::FromStr>(name: &str) -> T {
+            std::env::var(name)
+                .expect("required loopback test setting")
+                .parse()
+                .ok()
+                .expect("valid bounded loopback test setting")
+        }
+        let origin_port: u16 = value("RENDER_SVG_CACHE_LOOPBACK_ORIGIN_PORT");
+        let proxy_port: u16 = value("RENDER_SVG_CACHE_LOOPBACK_PROXY_PORT");
+        assert_ne!(origin_port, 0);
+        assert_ne!(proxy_port, 0);
+        assert_ne!(origin_port, proxy_port);
+        let width: u32 = value("RENDER_SVG_CACHE_LOOPBACK_WIDTH");
+        let height: u32 = value("RENDER_SVG_CACHE_LOOPBACK_HEIGHT");
+        let dpr: u32 = value("RENDER_SVG_CACHE_LOOPBACK_DPR");
+        assert!((1..=4096).contains(&width) && (1..=4096).contains(&height));
+        assert!([1, 2].contains(&dpr));
+        assert!(u64::from(width) * u64::from(height) * u64::from(dpr).pow(2) <= 16_000_000);
+        let wait_ms: u64 = value("RENDER_SVG_CACHE_LOOPBACK_WAIT_MS");
+        assert!((100..=20_000).contains(&wait_ms));
+        let budget: usize = value("RENDER_SVG_CACHE_LOOPBACK_MIB");
+        assert!([0, 64].contains(&budget));
+        let output = std::path::PathBuf::from(
+            std::env::var_os("RENDER_SVG_CACHE_LOOPBACK_OUTPUT").expect("local output"),
+        );
+        let url = Url::parse(&format!("http://127.0.0.1:{origin_port}/"))
+            .expect("constant numeric loopback URL");
+        let mut session = HeadlessSession::new(HeadlessOptions {
+            url: url.clone(),
+            viewport_width: width,
+            viewport_height: height,
+            device_scale: if dpr == 1 { 1.0 } else { 2.0 },
+            wait: Duration::from_millis(wait_ms),
+            proxy: Some(format!("http://127.0.0.1:{proxy_port}")),
+            dump_dom: false,
+        })
+        .expect("actual loopback headless session");
+        session.svg_cache = SvgRasterCache::with_budget_bytes(budget * 1024 * 1024);
+        let report = session.run().expect("actual loopback cache render");
+        assert_eq!(report.health.url, url);
+        assert_eq!(report.health.final_url, url);
+        assert_eq!(report.health.ready_state, "complete");
+        assert!(!report.health.timed_out);
+        assert_eq!(report.health.scripts_queued, 0);
+        assert_eq!(report.health.scripts_executed, 0);
+        assert_eq!(report.health.scripts_failed, 0);
+        assert_eq!(report.health.scripts_threw, 0);
+        assert_eq!(report.health.navigations, 0);
+        write_surface_png(&report.surface, &output).expect("actual local screenshot");
+        println!("svg_cache_loopback_health: {}", report.health_json());
+    }
 }
