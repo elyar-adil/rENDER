@@ -2637,20 +2637,7 @@ impl<'a> Builder<'a> {
     /// fixed positioning containing block (CSS Position 3 §2.1), in which case
     /// the box scrolls with the document instead of staying viewport-attached.
     fn fixed_is_viewport(&self, source: Option<NodeId>) -> bool {
-        let Some(dom) = self.dom else {
-            return true;
-        };
-        let Some(source) = source else {
-            return true;
-        };
-        let mut ancestor = dom.parent(source);
-        while let Some(node) = ancestor {
-            if establishes_fixed_containing_block(self.styles.get(&node)) {
-                return false;
-            }
-            ancestor = dom.parent(node);
-        }
-        true
+        fixed_is_viewport(self.dom, self.styles, source)
     }
 
     fn style_for(&mut self, fragment: &Fragment) -> Option<&'a ComputedStyle> {
@@ -4587,7 +4574,7 @@ fn background_position_axis(
     resolve_clip_length(token, free_space, font_size, viewport)
 }
 
-fn fragment_coordinate_space(
+pub(crate) fn fragment_coordinate_space(
     style: Option<&ComputedStyle>,
     parent: PaintCoordinateSpace,
     fixed_relative_to_viewport: bool,
@@ -4598,6 +4585,26 @@ fn fragment_coordinate_space(
         }
         _ => parent,
     }
+}
+
+/// Shared with CSSOM projection so transformed/contained fixed descendants
+/// follow the same coordinate space as paint.
+pub(crate) fn fixed_is_viewport(
+    dom: Option<&Dom>,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    source: Option<NodeId>,
+) -> bool {
+    let (Some(dom), Some(source)) = (dom, source) else {
+        return true;
+    };
+    let mut ancestor = dom.parent(source);
+    while let Some(node) = ancestor {
+        if establishes_fixed_containing_block(styles.get(&node)) {
+            return false;
+        }
+        ancestor = dom.parent(node);
+    }
+    true
 }
 
 /// Whether a fixed positioned box still resolves against the viewport.

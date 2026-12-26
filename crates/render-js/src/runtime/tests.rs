@@ -2350,6 +2350,7 @@ fn offset_geometry_uses_first_fragment_and_fresh_offset_parent_styles() {
                 height: 10.0,
             });
             crate::GeometrySnapshot {
+                projection: None,
                 metrics: BTreeMap::from([
                     (self.body.as_u64(), metrics_at(8.0, 8.0, 0.0, 0.0)),
                     (self.parent.as_u64(), metrics_at(20.0, 30.0, 5.0, 7.0)),
@@ -2419,6 +2420,7 @@ fn geometry_host_reads_once_per_dirty_dom_revision() {
             self.calls.set(call);
             let width = (call * 100) as f32;
             crate::GeometrySnapshot {
+                projection: None,
                 metrics: BTreeMap::from([(
                     self.node.as_u64(),
                     crate::ElementMetrics {
@@ -9839,4 +9841,55 @@ fn get_computed_style_reads_the_installed_cascade_snapshot() {
         "flex|12px|20px|3px|12px|red",
         "the committed cascade snapshot is visible to script"
     );
+}
+
+#[test]
+fn cssom_viewport_projection_is_cached_by_exact_origin_and_revision() {
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    #[derive(Debug)]
+    struct Projection { node: u64, calls: Arc<AtomicUsize> }
+    impl crate::ViewportGeometryProjection for Projection {
+        fn project(&self, viewport: ElementRect) -> BTreeMap<u64, crate::ElementMetrics> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut metrics = crate::ElementMetrics {
+                border: ElementRect { x: 5.0, y: viewport.y + 1.0, width: 10.0, height: 10.0 },
+                ..crate::ElementMetrics::default()
+            };
+            metrics.add_border_fragment(ElementRect { x: 6.0, y: viewport.y + 21.0, width: 4.0, height: 5.0 });
+            BTreeMap::from([(self.node, metrics)])
+        }
+    }
+    let mut parsed = parse_document("<!doctype html><p id=p>x</p><div id=empty></div>");
+    let body = crate::runtime::builtins::dom::find_body_node(&parsed.dom, parsed.dom.document()).unwrap();
+    let node = parsed.dom.children(body).unwrap()[0];
+    let calls = Arc::new(AtomicUsize::new(0));
+    let base = crate::ElementMetrics {
+        border: ElementRect { x: 5.0, y: 100.0, width: 10.0, height: 10.0 },
+        client_height: 8.0,
+        scroll_height: 20.0,
+        ..crate::ElementMetrics::default()
+    };
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime.install_viewport(640.0, 480.0, 0.0, 20.0);
+    runtime.install_element_metrics_with_projection(parsed.dom.revision(),
+        BTreeMap::from([(node.as_u64(), base.clone())]),
+        Some(Arc::new(Projection { node: node.as_u64(), calls: Arc::clone(&calls) })));
+    let query = "var p=document.getElementById('p'), r=p.getBoundingClientRect(), c=p.getClientRects(); [r.top,c.length,c[1].top,p.clientHeight,p.scrollHeight,document.getElementById('empty').getClientRects().length].join(',')";
+    assert_eq!(runtime.execute(&mut parsed.dom, query).unwrap().value,
+        JsValue::String("21,2,41,8,20,0".into()));
+    assert_eq!(runtime.execute(&mut parsed.dom, query).unwrap().value,
+        JsValue::String("21,2,41,8,20,0".into()));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    runtime.install_viewport(640.0, 480.0, 0.0, 20.25);
+    assert_eq!(runtime.execute(&mut parsed.dom, query).unwrap().value,
+        JsValue::String("21.25,2,41.25,8,20,0".into()));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    runtime.execute(&mut parsed.dom, "p.setAttribute('data-mutated','yes')").unwrap();
+    let stale = runtime.execute(&mut parsed.dom, "[p.getBoundingClientRect().top,p.getClientRects().length].join(',')").unwrap();
+    assert_eq!(stale.value, JsValue::String("79.75,1".into()));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    runtime.install_element_metrics(parsed.dom.revision(), BTreeMap::from([(node.as_u64(), base)]));
+    let outcome = runtime.execute(&mut parsed.dom, "[p.getBoundingClientRect().top,p.getClientRects().length].join(',')").unwrap();
+    assert_eq!(outcome.value, JsValue::String("79.75,1".into()));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
