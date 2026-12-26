@@ -19,7 +19,7 @@ jobs:
         run: |
           set -euo pipefail
           base=b2f6526db0575bebe11b044d0bde88a268e0387b
-          test "$(git rev-parse HEAD^1)" = 6bb359f361236aa4d6d8e89cf962d502ea834895
+          test "$(git rev-parse HEAD^1)" = 55bea9faa098f076572054ae773a2dd4aa7f1b37
           test "$(git rev-parse HEAD^2^)" = "$base"
           test "$(git rev-parse "$base^{tree}")" = c842c8238f22315588837aea499205671e100786
           test "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse 'HEAD^2^{tree}')"
@@ -27,7 +27,7 @@ jobs:
           printf '%s\n' .github/workflows/nested-scroll-neutral-baseline.yml .github/workflows/perf.yml .github/workflows/rust.yml tools/nested-scroll-baseline.py tools/nested-scroll-fixture.html tools/nested-scroll-root.html tools/news-journey-manifest.json tools/news-journey.py | sort > "$RUNNER_TEMP/news-expected"
           git diff --name-only "$base" HEAD | sort > "$RUNNER_TEMP/news-actual"
           diff -u "$RUNNER_TEMP/news-expected" "$RUNNER_TEMP/news-actual"
-          printf '%s\n' .github/workflows/nested-scroll-neutral-baseline.yml tools/nested-scroll-baseline.py tools/nested-scroll-fixture.html | sort > "$RUNNER_TEMP/news-corrected"
+          printf '%s\n' .github/workflows/nested-scroll-neutral-baseline.yml tools/nested-scroll-baseline.py | sort > "$RUNNER_TEMP/news-corrected"
           git diff --name-only HEAD^1 HEAD | sort > "$RUNNER_TEMP/news-delta"
           diff -u "$RUNNER_TEMP/news-corrected" "$RUNNER_TEMP/news-delta"
           git diff --exit-code "$base" HEAD -- crates Cargo.toml Cargo.lock site

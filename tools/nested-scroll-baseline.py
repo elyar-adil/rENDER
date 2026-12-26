@@ -110,9 +110,14 @@ def chrome_visible(binary,server,out,root=False):
     assert last(values,"ROOT_API")["root"]==[0,200]
     assert rgb(out/"api.png",(100,130))==BLUE
     page.mouse.click(100,130);v=capture("api-click");assert last(v,"CLICK")["extra"]["target"]=="blue"
-    page.mouse.move(100,130);page.mouse.wheel(0,80);click("inspect");v=capture("wheel")
+    page.mouse.move(100,130);page.mouse.wheel(0,80)
+    # Real physical wheel is asynchronous; wait read-only for the measured
+    # root offset to change, without injecting a synthetic scroll.
+    page.wait_for_function("window.scrollY!==200",timeout=5000)
+    click("inspect");v=capture("wheel")
     assert last(v,"INSPECT")["root"]==[0,280]
-    assert any(x["label"]=="EVENT" and x["extra"]["target"]=="document" for x in v)
+    assert rgb(out/"wheel.png",(100,130))==(32,192,64)
+    assert any(x["label"]=="EVENT" and x["extra"]["target"]=="document" and x["extra"]["isTrusted"] and x["root"]==[0,280] for x in v)
     semantic={"root_wheel":last(v,"INSPECT")["root"]}
    else:
     semantic=reference_semantics(values)
