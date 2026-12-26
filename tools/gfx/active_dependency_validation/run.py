@@ -13,7 +13,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 import threading
 from fixtures import pages,png_thumb
-from controls import controls,control_pass,EXTERNAL_CSS
+from controls import controls,EXTERNAL_CSS
+from observations import control_pass,OBSERVER
 from native import native_pass,emit,require,distribution,NATIVE_STARTS,DIAGNOSTIC_STARTS,CLICKS,WHEEL_STEPS
 
 EXPECTED_PAGES={
@@ -111,9 +112,11 @@ def main():
     positive=controls()
     require({n:sha(v) for n,v in positive.items()}==EXPECTED_POSITIVE and sha(EXTERNAL_CSS)==EXPECTED_EXTERNAL,"positive fixture exact hashes")
     require(all(b"http://" not in v and b"https://" not in v for v in positive.values()),"positive locality")
-    payloads.update({f"/{n}.html":("text/html; charset=utf-8",v) for n,v in positive.items()})
+    payloads.update({f"/{n}.html":("text/html; charset=utf-8",v+OBSERVER) for n,v in positive.items()})
     payloads["/active-control.css"]=("text/css",EXTERNAL_CSS)
-    for n,v in positive.items():(out/(n+".html")).write_bytes(v)
+    for n,v in positive.items():
+        (out/(n+"-original.html")).write_bytes(v)
+        (out/(n+".html")).write_bytes(v+OBSERVER)
     (out/"active-control.css").write_bytes(EXTERNAL_CSS)
     for n,v in bodies.items():(out/(n+".html")).write_bytes(v)
     counts={};lock=threading.Lock()
@@ -132,7 +135,7 @@ def main():
     urls={n:f"http://127.0.0.1:{server.server_port}/{n}.html" for n in (*bodies,*positive)}
     canonical={};all_results={}
     try:
-        emit("UX_GENERATION_PROVENANCE",binary_sha256=hashes,fixtures=EXPECTED_PAGES,assets=EXPECTED_IMAGES,visible_reference_sha256=sha(reference.read_bytes()),positive=EXPECTED_POSITIVE,external_css=EXPECTED_EXTERNAL)
+        emit("UX_GENERATION_PROVENANCE",binary_sha256=hashes,fixtures=EXPECTED_PAGES,assets=EXPECTED_IMAGES,visible_reference_sha256=sha(reference.read_bytes()),positive=EXPECTED_POSITIVE,external_css=EXPECTED_EXTERNAL,observer_sha256=sha(OBSERVER),observed_positive={n:sha(v+OBSERVER) for n,v in positive.items()})
         for name in ("mixed_news","mixed_dashboard"):
             for dpr in (1,2):
                 expected=None
@@ -178,6 +181,9 @@ def main():
             after=control_pass(bins["candidate"],urls[name],out/"controls"/"candidate",name)
             require(before==after,f"held/dynamic/cancel/drag exact raw mismatch {name}")
             emit("UX_ACTIVE_CONTROL_EXACT",fixture=name,exact=True)
+            if name=="shadow_uncertain":
+                shadow=control_pass(bins["trace"],urls[name],out/"controls"/"trace",name,trace=True)
+                require(shadow==before,"shadow trace changed raw or semantic control state")
         require(counts.get("/active-control.css",0)==2,"actual delayed stylesheet did not load exactly per arm")
         # Temporary trace-only candidate, no headline timing inference.
         for name in ("mixed_news","mixed_dashboard"):
@@ -198,7 +204,7 @@ def main():
             checks.append((f"{name}-all-visible-assets-median",a,b,b<=max(a*1.10,a+50.0)))
         for name,a,b,passed in checks:emit("UX_ACTIVE_PERF_GATE",metric=name,baseline_ms=a,candidate_ms=b,passed=passed)
         require(all(x[3] for x in checks),"native performance threshold failed")
-        emit("UX_ACTIVE_DEPENDENCY_COMPLETE",headlines=4,traces=2,raw_correctness_exact=True,controls=len(positive),performance_gates=len(checks))
+        emit("UX_ACTIVE_DEPENDENCY_COMPLETE",headlines=4,traces=2,raw_correctness_exact=True,controls=len(positive),performance_gates=len(checks),explicit_baseline_gaps=["stale-computed-style-at-click","matches-active-false","shadow-host-active-not-painted"],shadow_conservative_fallback=True)
     finally:
         server.shutdown();server.server_close();thread.join()
         (out/"loopback-requests.json").write_text(json.dumps(counts,sort_keys=True))

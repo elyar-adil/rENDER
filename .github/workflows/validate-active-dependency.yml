@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 4
+          fetch-depth: 6
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -25,9 +25,11 @@ jobs:
       - name: Exact source-only candidate strict format, lint, neutrality and workspace tests
         run: |
           set -euo pipefail
-          candidate="$(git rev-parse HEAD^2^)"
-          test "$(git rev-parse HEAD^1)" = 72447a23519945caf89515a78fb25a70c2ab627e
-          test "$(git rev-parse HEAD^2^^)" = 7d703c2fdd0a34208419c24592daed7d3677059b
+          candidate=2ed0d206f5611e847d850009df22a5b39a30be5b
+          test "$(git rev-parse HEAD^1)" = bba483b49853488159c150dd8ee02a6d09db60d0
+          test "$(git rev-parse HEAD^1^2)" = d1eba6bf948b29f7e696189ad159bad072df8071
+          test "$(git rev-parse HEAD^1^2^1)" = "$candidate"
+          test "$(git rev-parse HEAD^1^2^1^1)" = 7d703c2fdd0a34208419c24592daed7d3677059b
           test "$(git rev-parse "$candidate^{tree}")" = 90559051e93d893cad00fa3f7787b62698342c3a
           source="$(mktemp -d "$RUNNER_TEMP/active-strict-source.XXXXXXXX")"
           git worktree add --detach "$source" "$candidate"
@@ -53,25 +55,27 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 4
+          fetch-depth: 6
           persist-credentials: false
       - name: Verify exact baseline, source candidate, trace descendant and validator-only overlay
         run: |
           set -euo pipefail
           baseline=7d703c2fdd0a34208419c24592daed7d3677059b
-          candidate="$(git rev-parse HEAD^2^)"
-          trace="$(git rev-parse HEAD^2)"
+          candidate=2ed0d206f5611e847d850009df22a5b39a30be5b
+          trace=d1eba6bf948b29f7e696189ad159bad072df8071
           test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^1)" = 72447a23519945caf89515a78fb25a70c2ab627e
-          test "$(git rev-parse HEAD^2^^)" = "$baseline"
+          test "$(git rev-parse HEAD^1)" = bba483b49853488159c150dd8ee02a6d09db60d0
+          test "$(git rev-parse HEAD^1^2)" = d1eba6bf948b29f7e696189ad159bad072df8071
+          test "$(git rev-parse HEAD^1^2^1)" = "$candidate"
+          test "$(git rev-parse HEAD^1^2^1^1)" = "$baseline"
           test "$(git rev-parse "$baseline^{tree}")" = fda95369f26365eb662f0fac7cc5d9f290a059cf
           test "$(git rev-parse "$candidate^{tree}")" = 90559051e93d893cad00fa3f7787b62698342c3a
           test "$(git rev-parse "$trace^{tree}")" = 09f8033fbf2ab96214b9212ffe7b64bb7e200e81
           test "$(git diff --name-only "$baseline" "$candidate" | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-browser/src/app_tests.rs crates/render-browser/src/page_state.rs crates/render-core/src/document.rs crates/render-css/src/selector.rs | LC_ALL=C sort)"
           test "$(git diff --name-only "$candidate" "$trace" | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-browser/src/app.rs crates/render-browser/src/app/native_input.rs crates/render-browser/src/click_trace.rs crates/render-browser/src/main.rs crates/render-browser/src/page_state.rs crates/render-browser/src/render_worker.rs | LC_ALL=C sort)"
-          test "$(git diff --name-only "$trace" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validate-active-dependency.yml tools/gfx/active_dependency_validation/asset_reference.json tools/gfx/active_dependency_validation/controls.py tools/gfx/active_dependency_validation/fixtures.py tools/gfx/active_dependency_validation/native.py tools/gfx/active_dependency_validation/run.py | LC_ALL=C sort)"
-          test "$(git diff --name-only HEAD^1 HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/validate-active-dependency.yml crates/render-css/src/selector.rs | LC_ALL=C sort)"
+          test "$(git diff --name-only "$trace" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validate-active-dependency.yml tools/gfx/active_dependency_validation/asset_reference.json tools/gfx/active_dependency_validation/controls.py tools/gfx/active_dependency_validation/fixtures.py tools/gfx/active_dependency_validation/native.py tools/gfx/active_dependency_validation/observations.py tools/gfx/active_dependency_validation/run.py | LC_ALL=C sort)"
+          test "$(git diff --name-only HEAD^1 HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/validate-active-dependency.yml tools/gfx/active_dependency_validation/observations.py tools/gfx/active_dependency_validation/run.py | LC_ALL=C sort)"
           mkdir "$RUNNER_TEMP/active-dependency"
           printf 'baseline=%s\ncandidate=%s\ntrace=%s\noverlay=%s\n' "$baseline" "$candidate" "$trace" "$GITHUB_SHA" > "$RUNNER_TEMP/active-dependency/provenance.txt"
       - uses: dtolnay/rust-toolchain@stable
@@ -94,8 +98,8 @@ jobs:
           set -euo pipefail
           output="$RUNNER_TEMP/active-dependency"
           baseline=7d703c2fdd0a34208419c24592daed7d3677059b
-          candidate="$(git rev-parse HEAD^2^)"
-          trace="$(git rev-parse HEAD^2)"
+          candidate=2ed0d206f5611e847d850009df22a5b39a30be5b
+          trace=d1eba6bf948b29f7e696189ad159bad072df8071
           for arm in baseline candidate trace; do
             case "$arm" in
               baseline) base="$baseline"; tree=fda95369f26365eb662f0fac7cc5d9f290a059cf ;;
@@ -159,6 +163,8 @@ jobs:
           test "$(grep -c '^UX_NATIVE_PASS ' "$RUNNER_TEMP/active-dependency/run.log")" = 18
           test "$(grep -c '^UX_ACTIVE_CONTROL_EXACT ' "$RUNNER_TEMP/active-dependency/run.log")" = 8
           test "$(grep -c '^UX_ACTIVE_CONTROL_PASS ' "$RUNNER_TEMP/active-dependency/run.log")" = 16
+          test "$(grep -c '^UX_ACTIVE_CONTROL_TRACE_PASS ' "$RUNNER_TEMP/active-dependency/run.log")" = 1
+          test "$(grep -c '^UX_SHADOW_CONSERVATIVE_FALLBACK ' "$RUNNER_TEMP/active-dependency/run.log")" = 1
           test "$(grep -c '^UX_CLICK_STAGE_BATCH ' "$RUNNER_TEMP/active-dependency/run.log")" = 72
           test "$(grep -c '^UX_CLICK_GENERATION_TRACE ' "$RUNNER_TEMP/active-dependency/run.log")" = 72
           test "$(grep -c '^UX_ACTIVE_PERF_GATE ' "$RUNNER_TEMP/active-dependency/run.log")" = 8
