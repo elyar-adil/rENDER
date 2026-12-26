@@ -1,0 +1,17 @@
+<!doctype html><meta charset=utf-8><title>Neutral Root Scroll</title>
+<style>
+html,body{margin:0;background:white;font:16px sans-serif}body{height:1200px}
+#toolbar{position:fixed;top:0;left:0;width:800px;height:60px;background:#e0e0e0;z-index:2;padding:10px}
+button{width:110px;height:35px}
+#red{height:200px;background:#e02020}#blue{height:200px;background:#2040e0}#green{height:200px;background:#20c040}
+</style>
+<div id=toolbar><button id=api>Root API</button><button id=inspect>Inspect</button></div>
+<div id=red></div><div id=blue></div><div id=green></div>
+<script>
+var records=[];function snap(label,extra){var r=document.getElementById("blue").getBoundingClientRect();var o={label:label,root:[window.scrollX,window.scrollY],blue:[r.x,r.y,r.width,r.height],extra:extra||null};records.push(o);console.log("NESTED_RECORD "+JSON.stringify(o))}
+document.getElementById("api").addEventListener("click",function(){window.scrollTo(0,200);snap("ROOT_API")});
+document.getElementById("inspect").addEventListener("click",function(){snap("INSPECT")});
+["red","blue","green"].forEach(function(id){document.getElementById(id).addEventListener("click",function(e){snap("CLICK",{target:id,isTrusted:e.isTrusted})})});
+document.addEventListener("scroll",function(e){snap("EVENT",{target:"document",isTrusted:e.isTrusted})});
+snap("READY");window.__nestedRecords=records;
+</script>
