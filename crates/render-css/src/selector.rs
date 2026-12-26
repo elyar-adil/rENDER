@@ -3055,7 +3055,7 @@ mod tests {
     use render_html::parse_document;
 
     use super::{
-        MatchContext, Specificity, matches_selector_list, matching_specificity,
+        HoverDependencies, MatchContext, Specificity, matches_selector_list, matching_specificity,
         parse_nested_selector_list, parse_selector_list, select_all,
     };
 

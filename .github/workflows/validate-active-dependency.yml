@@ -26,9 +26,9 @@ jobs:
         run: |
           set -euo pipefail
           candidate="$(git rev-parse HEAD^2^)"
-          test "$(git rev-parse HEAD^1)" = 1f2cc62d8cdea7ea3b659758da98b55c325e190f
+          test "$(git rev-parse HEAD^1)" = 72447a23519945caf89515a78fb25a70c2ab627e
           test "$(git rev-parse HEAD^2^^)" = 7d703c2fdd0a34208419c24592daed7d3677059b
-          test "$(git rev-parse "$candidate^{tree}")" = d05c67c3cf767193b585d3c399dca8330ea46a9f
+          test "$(git rev-parse "$candidate^{tree}")" = 90559051e93d893cad00fa3f7787b62698342c3a
           source="$(mktemp -d "$RUNNER_TEMP/active-strict-source.XXXXXXXX")"
           git worktree add --detach "$source" "$candidate"
           test -z "$(git -C "$source" status --porcelain --untracked-files=all)"
@@ -63,15 +63,15 @@ jobs:
           trace="$(git rev-parse HEAD^2)"
           test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^1)" = 1f2cc62d8cdea7ea3b659758da98b55c325e190f
+          test "$(git rev-parse HEAD^1)" = 72447a23519945caf89515a78fb25a70c2ab627e
           test "$(git rev-parse HEAD^2^^)" = "$baseline"
           test "$(git rev-parse "$baseline^{tree}")" = fda95369f26365eb662f0fac7cc5d9f290a059cf
-          test "$(git rev-parse "$candidate^{tree}")" = d05c67c3cf767193b585d3c399dca8330ea46a9f
-          test "$(git rev-parse "$trace^{tree}")" = d83e9ae9fdb7355ef75c58b9986ea8503fb4b650
+          test "$(git rev-parse "$candidate^{tree}")" = 90559051e93d893cad00fa3f7787b62698342c3a
+          test "$(git rev-parse "$trace^{tree}")" = 09f8033fbf2ab96214b9212ffe7b64bb7e200e81
           test "$(git diff --name-only "$baseline" "$candidate" | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-browser/src/app_tests.rs crates/render-browser/src/page_state.rs crates/render-core/src/document.rs crates/render-css/src/selector.rs | LC_ALL=C sort)"
           test "$(git diff --name-only "$candidate" "$trace" | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-browser/src/app.rs crates/render-browser/src/app/native_input.rs crates/render-browser/src/click_trace.rs crates/render-browser/src/main.rs crates/render-browser/src/page_state.rs crates/render-browser/src/render_worker.rs | LC_ALL=C sort)"
           test "$(git diff --name-only "$trace" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validate-active-dependency.yml tools/gfx/active_dependency_validation/asset_reference.json tools/gfx/active_dependency_validation/controls.py tools/gfx/active_dependency_validation/fixtures.py tools/gfx/active_dependency_validation/native.py tools/gfx/active_dependency_validation/run.py | LC_ALL=C sort)"
-          test "$(git diff --name-only HEAD^1 HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/validate-active-dependency.yml crates/render-browser/src/app_tests.rs crates/render-browser/src/page_state.rs crates/render-core/src/document.rs | LC_ALL=C sort)"
+          test "$(git diff --name-only HEAD^1 HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/validate-active-dependency.yml crates/render-css/src/selector.rs | LC_ALL=C sort)"
           mkdir "$RUNNER_TEMP/active-dependency"
           printf 'baseline=%s\ncandidate=%s\ntrace=%s\noverlay=%s\n' "$baseline" "$candidate" "$trace" "$GITHUB_SHA" > "$RUNNER_TEMP/active-dependency/provenance.txt"
       - uses: dtolnay/rust-toolchain@stable
@@ -99,8 +99,8 @@ jobs:
           for arm in baseline candidate trace; do
             case "$arm" in
               baseline) base="$baseline"; tree=fda95369f26365eb662f0fac7cc5d9f290a059cf ;;
-              candidate) base="$candidate"; tree=d05c67c3cf767193b585d3c399dca8330ea46a9f ;;
-              trace) base="$trace"; tree=d83e9ae9fdb7355ef75c58b9986ea8503fb4b650 ;;
+              candidate) base="$candidate"; tree=90559051e93d893cad00fa3f7787b62698342c3a ;;
+              trace) base="$trace"; tree=09f8033fbf2ab96214b9212ffe7b64bb7e200e81 ;;
             esac
             source="$(mktemp -d "$RUNNER_TEMP/native-click-source-$arm.XXXXXXXX")"
             target="$(mktemp -d "$RUNNER_TEMP/native-click-target-$arm.XXXXXXXX")"
