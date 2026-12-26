@@ -5150,28 +5150,48 @@ fn blur_axis(
         *weight /= total;
     }
     let mut output = vec![[0.0_f32; 4]; source.len()];
-    for y in 0..height as i32 {
-        for x in 0..width as i32 {
-            let mut sum = [0.0_f32; 4];
-            for (index, offset) in (-radius..=radius).enumerate() {
-                let (sample_x, sample_y) = if horizontal {
-                    (x + offset, y)
-                } else {
-                    (x, y + offset)
-                };
-                if sample_x < 0
-                    || sample_y < 0
-                    || sample_x >= width as i32
-                    || sample_y >= height as i32
+    let width = width as i32;
+    let height = height as i32;
+    if horizontal {
+        for y in 0..height {
+            let row = y as usize * width as usize;
+            for x in 0..width {
+                let first = (x - radius).max(0);
+                let end = (x + radius + 1).min(width);
+                let first_weight = (first - x + radius) as usize;
+                let count = (end - first) as usize;
+                let mut sum = [0.0_f32; 4];
+                // Keep the exact ascending kernel order and float operations.
+                // Only taps that the original bounds check discarded are absent.
+                for (pixel, weight) in source[row + first as usize..row + end as usize]
+                    .iter()
+                    .zip(&weights[first_weight..first_weight + count])
                 {
-                    continue;
+                    for channel in 0..4 {
+                        sum[channel] += pixel[channel] * *weight;
+                    }
                 }
-                let pixel = source[sample_y as usize * width as usize + sample_x as usize];
-                for channel in 0..4 {
-                    sum[channel] += pixel[channel] * weights[index];
-                }
+                output[row + x as usize] = sum;
             }
-            output[y as usize * width as usize + x as usize] = sum;
+        }
+    } else {
+        for y in 0..height {
+            let row = y as usize * width as usize;
+            let first = (y - radius).max(0);
+            let end = (y + radius + 1).min(height);
+            let first_weight = (first - y + radius) as usize;
+            let count = (end - first) as usize;
+            let clipped_weights = &weights[first_weight..first_weight + count];
+            for x in 0..width {
+                let mut sum = [0.0_f32; 4];
+                for (sample_y, weight) in (first..end).zip(clipped_weights) {
+                    let pixel = source[sample_y as usize * width as usize + x as usize];
+                    for channel in 0..4 {
+                        sum[channel] += pixel[channel] * *weight;
+                    }
+                }
+                output[row + x as usize] = sum;
+            }
         }
     }
     output
@@ -6177,6 +6197,8 @@ fn intersection(first: Option<PhysicalRect>, second: PhysicalRect) -> Option<Phy
     (right > left && bottom > top).then(|| PhysicalRect::new(left, top, right - left, bottom - top))
 }
 
+#[cfg(test)]
+mod blur_axis_clipped_tests;
 #[cfg(test)]
 mod color_filter_sparse_tests;
 #[cfg(test)]
