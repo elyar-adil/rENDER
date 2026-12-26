@@ -776,6 +776,16 @@ impl Page {
         revision: u64,
         metrics: BTreeMap<u64, ElementMetrics>,
     ) -> bool {
+        self.publish_render_metrics_with_projection(revision, metrics, None)
+    }
+
+    /// Publish document metrics and the matching viewport projection atomically.
+    pub fn publish_render_metrics_with_projection(
+        &mut self,
+        revision: u64,
+        metrics: BTreeMap<u64, ElementMetrics>,
+        projection: Option<std::sync::Arc<dyn render_js::ViewportGeometryProjection>>,
+    ) -> bool {
         if self.document.dom().revision().as_u64() != revision {
             return false;
         }
@@ -783,8 +793,11 @@ impl Page {
             .iter()
             .map(|(&node, metrics)| (node, metrics.border))
             .collect();
-        self.runtime
-            .install_element_metrics(self.document.dom().revision(), metrics);
+        self.runtime.install_element_metrics_with_projection(
+            self.document.dom().revision(),
+            metrics,
+            projection,
+        );
         self.queue_pending_runtime_microtasks();
         true
     }
@@ -2127,8 +2140,17 @@ impl Page {
             .iter()
             .map(|(&node, metrics)| (node, metrics.border))
             .collect();
-        self.runtime
-            .install_element_metrics(snapshot.revision, metrics);
+        let projection = crate::document::viewport_geometry_projection(
+            self.document.dom(),
+            &snapshot.formatting,
+            &snapshot.styles,
+            &snapshot.layout.fragments,
+        );
+        self.runtime.install_element_metrics_with_projection(
+            snapshot.revision,
+            metrics,
+            projection,
+        );
         self.runtime
             .install_computed_styles(snapshot.revision, &snapshot.styles);
     }

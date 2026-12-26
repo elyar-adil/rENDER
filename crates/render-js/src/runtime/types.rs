@@ -961,10 +961,17 @@ impl ElementMetrics {
     }
 }
 
+/// A scroll-dependent CSSOM projection of affected element border fragments.
+/// The embedding owns the immutable layout metadata and exact paint placement.
+pub trait ViewportGeometryProjection: std::fmt::Debug + Send + Sync {
+    fn project(&self, viewport: ElementRect) -> BTreeMap<u64, ElementMetrics>;
+}
+
 /// Geometry and computed styles from one fresh style+layout revision.
 #[derive(Clone, Debug, Default)]
 pub struct GeometrySnapshot {
     pub metrics: BTreeMap<u64, ElementMetrics>,
+    pub projection: Option<std::sync::Arc<dyn ViewportGeometryProjection>>,
     pub styles: BTreeMap<NodeId, render_css::computed::ComputedStyle>,
 }
 
