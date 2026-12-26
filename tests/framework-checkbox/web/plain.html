@@ -1,0 +1,89 @@
+<!doctype html><html><head><meta charset="utf-8"><title>plain checkbox fixture</title><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/app.css"><script src="/observe.js"></script></head><body><main id="panel" data-framework="plain" data-mounted="true">
+<h1>Checkbox activation fixture</h1>
+<div><input id="plain" data-checkbox type="checkbox">Plain</div>
+<div><input id="canceled" data-checkbox type="checkbox">Canceled</div>
+<div><input id="disabled" data-checkbox type="checkbox" disabled>Disabled</div>
+<div><input id="dirty" data-checkbox type="checkbox" checked>Dirty/default</div>
+<button id="synthetic">Programmatic activation</button><button id="mouse">MouseEvent activation</button><button id="generic">Generic control</button>
+<button id="cancel-synthetic">Canceled synthetic</button><button id="disabled-synthetic">Disabled synthetic</button>
+<button id="dirty-action">Change checked property and default</button><button id="edges-action">Activation edge cases</button><output id="dirty-proof"></output>
+</main>
+<script>
+const get=id=>document.getElementById(id);
+get('canceled').addEventListener('click',e=>e.preventDefault());
+get('synthetic').onclick=()=>get('plain').click();
+get('mouse').onclick=()=>get('plain').dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,composed:true}));
+get('generic').onclick=()=>get('plain').dispatchEvent(new Event('click',{bubbles:true,cancelable:true,composed:true}));
+get('cancel-synthetic').onclick=()=>get('canceled').click();
+get('disabled-synthetic').onclick=()=>get('disabled').click();
+get('dirty-action').onclick=()=>{
+ const c=get('dirty'), states=[];
+ const read=()=>[c.checked,c.defaultChecked===undefined?null:c.defaultChecked,c.hasAttribute('checked')];
+ states.push(read());c.checked=false;states.push(read());
+ c.removeAttribute('checked');states.push(read());c.setAttribute('checked','');states.push(read());
+ c.defaultChecked=false;states.push(read());c.checked=true;states.push(read());
+ get('dirty-proof').textContent=JSON.stringify(states);
+};
+get('edges-action').onclick=()=>{
+ const proof={};
+ const make=(connected=true)=>{
+  const c=document.createElement('input');c.type='checkbox';
+  if(connected)document.body.appendChild(c);
+  return c;
+ };
+ const track=(c,arr)=>{
+  for(const type of ['click','input','change'])c.addEventListener(type,e=>{
+   arr.push([type,c.checked,c.indeterminate,e.isTrusted,e.composed,e.defaultPrevented]);
+  });
+ };
+ const nested=make(), order=[];let depth=0;
+ nested.indeterminate=true;track(nested,order);
+ nested.addEventListener('click',e=>{
+  if(!depth){
+   depth=1;nested.click();
+   try{nested.dispatchEvent(e)}catch(err){order.push(['redispatch',err.name])}
+   nested.dispatchEvent(new MouseEvent('click',{cancelable:true}));
+   order.push(['restored',nested.checked,nested.indeterminate]);
+  }
+  e.preventDefault();
+ });
+ nested.click();proof.nested=[order,nested.checked,nested.indeterminate];
+ nested.defaultChecked=true;proof.canceledDirty=[nested.checked,nested.defaultChecked];
+ nested.defaultChecked=false;proof.canceledDirty.push(nested.checked,nested.defaultChecked);
+ const disabled=make(), disabledEvents=[];disabled.disabled=true;track(disabled,disabledEvents);
+ disabled.click();
+ disabled.dispatchEvent(new MouseEvent('click',{cancelable:true,bubbles:true}));
+ proof.disabled=[disabledEvents,disabled.checked];
+ const detached=make(false), detachedEvents=[];track(detached,detachedEvents);detached.click();
+ proof.detached=[detachedEvents,detached.checked];
+ const state=make(), observer=new MutationObserver(()=>{});
+ observer.observe(state,{attributes:true});
+ state.checked=true;state.indeterminate=true;
+ const stateA=[state.matches(':checked'),observer.takeRecords().length];
+ state.defaultChecked=true;
+ const stateB=[state.matches(':checked'),observer.takeRecords().map(r=>r.attributeName)];
+ state.checked=false;
+ const stateC=[state.matches(':checked'),state.defaultChecked,observer.takeRecords().length];
+ const cloned=state.cloneNode();
+ proof.dirty=[stateA,stateB,stateC,[cloned.checked,cloned.defaultChecked,cloned.indeterminate]];
+ observer.disconnect();
+ const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'checked'), own=make();
+ let writes=0;
+ Object.defineProperty(own,'checked',{configurable:true,get(){return d.get.call(this)},set(v){writes++;d.set.call(this,v)}});
+ own.checked=true;let rejected=false;
+ try{d.get.call(document.body)}catch(e){rejected=e.name==='TypeError'}
+ proof.descriptor=[typeof d.get,typeof d.set,d.enumerable,d.configurable,own.checked,writes,rejected];
+ const genuine=make(), fake=new Event('click');
+ Object.setPrototypeOf(fake,MouseEvent.prototype);genuine.dispatchEvent(fake);
+ const stage=genuine.checked;
+ const actual=new MouseEvent('click');
+ Object.setPrototypeOf(actual,Event.prototype);genuine.dispatchEvent(actual);
+ proof.brand=[stage,genuine.checked];
+ const fieldset=document.createElement('fieldset');fieldset.disabled=true;document.body.appendChild(fieldset);
+ const legend=document.createElement('legend');fieldset.appendChild(legend);
+ const allowed=make(false), denied=make(false);legend.appendChild(allowed);fieldset.appendChild(denied);
+ allowed.click();denied.click();proof.fieldset=[allowed.checked,denied.checked];
+ for(const n of [nested,disabled,state,own,genuine,fieldset])n.remove();
+ get('dirty-proof').textContent=JSON.stringify(proof);
+};
+</script></body></html>
