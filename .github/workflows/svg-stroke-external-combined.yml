@@ -23,7 +23,7 @@ jobs:
       - name: Exact source and unchanged cache eligibility viewport and lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 1bfe7fa6000b98a497d10156ce2d313930ebf4c3
+          test "$(git rev-parse HEAD^)" = f3c6ef5939c51fcf783d97d8c526f499e5cb9154
           source=$(git rev-parse HEAD^2)
           test "$(git rev-parse "$source^{tree}")" = 011e827ad285541df0353e6fad7ef427f33aab1a
           test "$(git rev-parse "$source^")" = b2f6526db0575bebe11b044d0bde88a268e0387b

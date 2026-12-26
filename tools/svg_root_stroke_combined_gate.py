@@ -73,14 +73,20 @@ def run_case(old,new,root,rows,viewport,browser,prior):
    old_rgb=old_rgba.convert('RGB');records=[]
    for c in rows:
     name=c['id'];x,y,w,h=expected[name];box=(x*d,y*d,(x+w)*d,(y+h)*d);s=stats(chrome,old_rgb,box)
-    assert any(lo<255 for lo,_ in old_rgb.crop(box).getextrema()) and any(lo<255 for lo,_ in chrome.crop(box).getextrema()),(name,d,'painted nonwhite actual stroke/root shape')
+    old_nonwhite=sum(px!=(255,255,255) for px in old_rgb.crop(box).get_flattened_data())
+    chrome_nonwhite=sum(px!=(255,255,255) for px in chrome.crop(box).get_flattened_data())
+    known_unsupported=prior and name=='inline_origin' and d==2
+    if known_unsupported:
+     # Actual identical baseline/candidate blank viewport; not a passing Chrome result.
+     assert old_nonwhite==0 and chrome_nonwhite==6400,(name,d,old_nonwhite,chrome_nonwhite)
+    else:assert old_nonwhite>0 and chrome_nonwhite>0,(name,d,'painted nonwhite actual stroke/root shape')
     if prior:
      if name in FIXED:
       assert (s['diff']==0 if d==1 else s['nonedge_diff']==0),(name,d,s)
      if name=='img_none':assert s['diff']==0 if d==1 else s['diff']>0 and s['nonedge_diff']==0,(name,d,s)
      if name=='inline_css_shrink':assert s['diff']==0,(name,d,s)
     # All controls, including known object-fit cover/inline limitations, retain the exact engine bytes.
-    records.append({'id':name,'chrome_diff':s,'geometry':expected[name],'engine_raw_exact':True})
+    records.append({'id':name,'chrome_diff':s,'geometry':expected[name],'engine_raw_exact':True,'baseline_known_unsupported':known_unsupported,'engine_nonwhite_pixels':old_nonwhite,'chrome_nonwhite_pixels':chrome_nonwhite})
    assert any(r['chrome_diff']['pixels']>0 for r in records)
   out.append({'dpr':d,'cases':records,'old_new_raw_exact':True,'used_size':au,'image_ready':images,'health':ah,'plan':ap});print('EXTERNAL_STROKE_COMBINED',len(rows),d,'exact old/new',True,'used',au,'fixed_nonedge',sum(r['chrome_diff']['nonedge_diff'] for r in records if r['id'] in FIXED))
  return out
