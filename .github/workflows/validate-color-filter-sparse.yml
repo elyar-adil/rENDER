@@ -20,20 +20,24 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify exact production base, source-only candidate and validation overlay
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^^)" = f4d38935f43ecc94efec2439da341131b7584014
-          test "$(git rev-parse HEAD^^^{tree})" = 7e5bf09e8bef669e132a0cce5fd649b26cbd9845
-          test "$(git rev-parse HEAD^^{tree})" = 527890c25eee2641f9eba0fe03f8d22206b6bbf2
-          test "$(git rev-parse HEAD^:crates/render-core/src/paint/raster.rs)" = cf52c30fcffdba0dbcaaca9e5ef7c119ff54956e
-          test "$(git rev-parse HEAD^:crates/render-core/src/paint/raster/color_filter_sparse_tests.rs)" = 466d6fb527b5218829018596f112e80299d692a6
-          test "$(git diff --name-only HEAD^^ HEAD^ | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-core/src/paint/raster.rs crates/render-core/src/paint/raster/color_filter_sparse_tests.rs | LC_ALL=C sort)"
-          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validate-color-filter-sparse.yml tools/gfx/color_filter_ab/effects_fixtures.py tools/gfx/color_filter_ab/fixtures.py tools/gfx/color_filter_ab/run_ab.py | LC_ALL=C sort)"
+          test "$(git rev-parse HEAD^)" = c96f8cd7b8e8d28ddd254f20dbb72ed90fa075a6
+          test "$(git rev-parse HEAD^^)" = 5a87f5f3292efa82f68cbf772cf67a96aca30df8
+          test "$(git rev-parse HEAD^^^)" = f4d38935f43ecc94efec2439da341131b7584014
+          test "$(git rev-parse HEAD^^^^{tree})" = 7e5bf09e8bef669e132a0cce5fd649b26cbd9845
+          test "$(git rev-parse HEAD^^^{tree})" = 527890c25eee2641f9eba0fe03f8d22206b6bbf2
+          test "$(git rev-parse HEAD^^{tree})" = f33fad44d3c4f21b76b8313911d098ac9df23e94
+          test "$(git rev-parse HEAD^^:crates/render-core/src/paint/raster.rs)" = cf52c30fcffdba0dbcaaca9e5ef7c119ff54956e
+          test "$(git rev-parse HEAD^^:crates/render-core/src/paint/raster/color_filter_sparse_tests.rs)" = 466d6fb527b5218829018596f112e80299d692a6
+          test "$(git diff --name-only HEAD^^^ HEAD^^ | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-core/src/paint/raster.rs crates/render-core/src/paint/raster/color_filter_sparse_tests.rs | LC_ALL=C sort)"
+          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/validate-color-filter-sparse.yml tools/gfx/color_filter_ab/fixtures.py tools/gfx/color_filter_ab/html_errors_probe.rs tools/gfx/color_filter_ab/run_ab.py | LC_ALL=C sort)"
+          test "$(git diff --name-only HEAD^^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validate-color-filter-sparse.yml tools/gfx/color_filter_ab/effects_fixtures.py tools/gfx/color_filter_ab/fixtures.py tools/gfx/color_filter_ab/html_errors_probe.rs tools/gfx/color_filter_ab/run_ab.py | LC_ALL=C sort)"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.101.0
@@ -54,7 +58,7 @@ jobs:
           set -euo pipefail
           test_src="$(mktemp -d "$RUNNER_TEMP/color-source-test.XXXXXXXX")"
           test_target="$(mktemp -d "$RUNNER_TEMP/color-test-target.XXXXXXXX")"
-          candidate="$(git rev-parse HEAD^)"
+          candidate="$(git rev-parse HEAD^^)"
           git worktree add --detach "$test_src" "$candidate"
           test "$(git -C "$test_src" rev-parse HEAD^{tree})" = 527890c25eee2641f9eba0fe03f8d22206b6bbf2
           (
@@ -80,7 +84,23 @@ jobs:
           old_target="$(mktemp -d "$RUNNER_TEMP/color-old-target.XXXXXXXX")"
           new_target="$(mktemp -d "$RUNNER_TEMP/color-new-target.XXXXXXXX")"
           bin="$(mktemp -d "$RUNNER_TEMP/color-bin.XXXXXXXX")"
-          candidate="$(git rev-parse HEAD^)"
+          fixture_dir="$(mktemp -d "$RUNNER_TEMP/color-parser-fixtures.XXXXXXXX")"
+          PYTHONPATH="$GITHUB_WORKSPACE/tools/gfx/color_filter_ab" python3 - "$fixture_dir" <<'PYTHON'
+          import hashlib, json, sys
+          from pathlib import Path
+          from fixtures import fixture_pages
+          from run_ab import EXPECTED_MASK_HASHES
+          directory = Path(sys.argv[1])
+          pages = fixture_pages()
+          hashes = {}
+          for name, expected in EXPECTED_MASK_HASHES.items():
+              body = pages[name]
+              hashes[name] = hashlib.sha256(body).hexdigest()
+              assert hashes[name] == expected
+              (directory / (name + ".html")).write_bytes(body)
+          (directory / "hashes.json").write_text(json.dumps(hashes))
+          PYTHON
+          candidate="$(git rev-parse HEAD^^)"
           git worktree add --detach "$old" f4d38935f43ecc94efec2439da341131b7584014
           git worktree add --detach "$new" "$candidate"
           test "$(git -C "$old" rev-parse HEAD)" = f4d38935f43ecc94efec2439da341131b7584014
@@ -138,9 +158,65 @@ jobs:
                   digest = hashlib.file_digest(file, "sha256").hexdigest()
               print(f"COLOR_FRESH_BINARY backend={backend} target={name} manifest={browser} sha256={digest}")
           PYTHON
+            # The two real release binaries above were already compiled and
+            # copied from the exact, unmodified source worktree. Add this
+            # validation-only example afterwards, solely to obtain ordered
+            # Document::html_errors codes and byte offsets from actual Rust.
+            probe="$src/crates/render-core/examples/color_filter_html_errors_probe.rs"
+            test ! -e "$probe"
+            mkdir -p "$(dirname "$probe")"
+            cp "$GITHUB_WORKSPACE/tools/gfx/color_filter_ab/html_errors_probe.rs" "$probe"
+            probe_log="$RUNNER_TEMP/color-$backend-parser.jsonl"
+            probe_err="$RUNNER_TEMP/color-$backend-parser.stderr"
+            if ! (cd "$src" && CARGO_TARGET_DIR="$target" timeout 480 cargo build --locked --release -p render-core --example color_filter_html_errors_probe --message-format=json-render-diagnostics) > "$probe_log" 2> "$probe_err"; then
+              cat "$probe_err"
+              exit 1
+            fi
+            python3 - "$probe_log" "$src" "$target" "$fixture_dir" "$bin" "$backend" <<'PYTHON'
+          import hashlib, json, subprocess, sys
+          from pathlib import Path
+          log, source, target, fixture_dir, deliver, backend = sys.argv[1:]
+          source, target, fixture_dir, deliver = (Path(x).resolve() for x in (source, target, fixture_dir, deliver))
+          core = source / "crates/render-core/Cargo.toml"
+          exe, finished = None, False
+          for line in Path(log).read_text().splitlines():
+              obj = json.loads(line)
+              if obj.get("reason") == "build-finished":
+                  finished = obj["success"] is True
+              if obj.get("reason") != "compiler-artifact":
+                  continue
+              if obj["target"]["name"] == "color_filter_html_errors_probe" and "example" in obj["target"]["kind"]:
+                  assert Path(obj["manifest_path"]).resolve() == core and obj["fresh"] is False
+                  assert obj["profile"]["opt_level"] == "3" and obj.get("executable"), obj
+                  exe = Path(obj["executable"]).resolve()
+                  assert exe.is_file() and exe.is_relative_to(target)
+          assert finished and exe is not None, "actual parser probe missing"
+          with exe.open("rb") as f:
+              sha = hashlib.file_digest(f, "sha256").hexdigest()
+          run = subprocess.run([str(exe), str(fixture_dir/"effects_mask_sparse.html"), str(fixture_dir/"effects_mask_sparse_valid.html")],
+                               capture_output=True, text=True, timeout=20, check=True)
+          report = json.loads(run.stdout)
+          (deliver / (backend + "-parser.json")).write_text(json.dumps(report, separators=(",", ":")))
+          print(f"COLOR_ACTUAL_PARSER_PROBE backend={backend} sha256={sha} {json.dumps(report,separators=(',',':'))}")
+          PYTHON
+            rm -- "$probe"
+            test -z "$(git -C "$src" status --porcelain --untracked-files=all)"
             test "$target" != "$RUNNER_TEMP"
             rm -rf -- "$target"
           done
+          python3 - "$bin" "$fixture_dir" <<'PYTHON'
+          import json, sys
+          from pathlib import Path
+          directory, fixtures = map(Path, sys.argv[1:])
+          old = json.loads((directory/"old-parser.json").read_text())
+          new = json.loads((directory/"new-parser.json").read_text())
+          hashes = json.loads((fixtures/"hashes.json").read_text())
+          assert old == new and len(old) == 2
+          assert [entry["fixture"] for entry in old] == ["effects_mask_sparse", "effects_mask_sparse_valid"]
+          assert [len(entry["errors"]) for entry in old] == [28, 0]
+          (directory/"parser-proof.json").write_text(json.dumps({"fixture_sha256":hashes,"old":old,"new":new},separators=(",",":")))
+          print("COLOR_PARSER_OLD_NEW_EXACT historical=28 valid=0 ordered codes and offsets")
+          PYTHON
           sha256sum "$bin"/*
           if cmp -s "$bin/old-headless" "$bin/new-headless"; then echo 'ERROR identical headless executables'; exit 1; fi
           if cmp -s "$bin/old-perf" "$bin/new-perf"; then echo 'ERROR identical perf executables'; exit 1; fi
@@ -149,7 +225,9 @@ jobs:
         run: |
           set -euo pipefail
           work="$(mktemp -d "$RUNNER_TEMP/color-ab.XXXXXXXX")"
-          timeout 1850 python3 tools/gfx/color_filter_ab/run_ab.py --baseline-headless "$RENDER_COLOR_BIN_DIR/old-headless" --candidate-headless "$RENDER_COLOR_BIN_DIR/new-headless" --baseline-perf "$RENDER_COLOR_BIN_DIR/old-perf" --candidate-perf "$RENDER_COLOR_BIN_DIR/new-perf" --work-dir "$work" 2>&1 | tee "$RUNNER_TEMP/color-filter-page.log"
-          grep -F 'COLOR_COMPLETE fixtures=9 cold=252 profiles=36 warm=36 gate_failures=0' "$RUNNER_TEMP/color-filter-page.log"
+          timeout 1850 python3 tools/gfx/color_filter_ab/run_ab.py --baseline-headless "$RENDER_COLOR_BIN_DIR/old-headless" --candidate-headless "$RENDER_COLOR_BIN_DIR/new-headless" --baseline-perf "$RENDER_COLOR_BIN_DIR/old-perf" --candidate-perf "$RENDER_COLOR_BIN_DIR/new-perf" --work-dir "$work" --parser-proof "$RENDER_COLOR_BIN_DIR/parser-proof.json" 2>&1 | tee "$RUNNER_TEMP/color-filter-page.log"
+          grep -F 'COLOR_COMPLETE fixtures=10 cold=280 profiles=40 warm=40 gate_failures=0' "$RUNNER_TEMP/color-filter-page.log"
+          grep -F 'COLOR_HTML_ERROR_TYPES_EXACT fixture=effects_mask_sparse count=28' "$RUNNER_TEMP/color-filter-page.log"
+          grep -F 'COLOR_HTML_ERROR_TYPES_EXACT fixture=effects_mask_sparse_valid count=0' "$RUNNER_TEMP/color-filter-page.log"
           grep -F 'COLOR_FILTER_REAL_AB_PASS' "$RUNNER_TEMP/color-filter-page.log"
-          test "$(grep -c '^COLOR_PAGE_EXACT ' "$RUNNER_TEMP/color-filter-page.log")" = 18
+          test "$(grep -c '^COLOR_PAGE_EXACT ' "$RUNNER_TEMP/color-filter-page.log")" = 20

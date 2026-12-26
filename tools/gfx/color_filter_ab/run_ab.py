@@ -163,6 +163,12 @@ POSITIVE = "effects_color_sparse"
 REGRESSION_LIMIT = 1.03
 POSITIVE_RATIO = 2 / 3
 WARM_BLOCKS = 2
+MALFORMED_MASK = "effects_mask_sparse"
+VALID_MASK = "effects_mask_sparse_valid"
+EXPECTED_MASK_HASHES = {
+    MALFORMED_MASK: "0525dfda2f64b68380830d09217bddb25568bf0f4299a5f7ad8f34f4326d2670",
+    VALID_MASK: "c82d92464a7214613b130c054a5d61602327e47f13c861f57e6a6c395e6edae3",
+}
 
 
 def ratio(candidate, baseline):
@@ -214,8 +220,16 @@ def compare_perf_shape(report, reference, fixture, backend):
             "actual render-perf contract")
     item = report["results"][0]
     shape = {k: item[k] for k in ("fixture", "source_bytes", "output")}
-    require(shape["output"]["diagnostics"] == 0 and shape["output"]["html_errors"] == 0,
-            f"unexpected warm diagnostics {fixture}/{backend}")
+    # The exact historical malformed fixture had 28 HTML tokenizer errors
+    # in the independently observed baseline, but zero render diagnostics.
+    # The actual old/new compiled Document parser outputs must already have
+    # matched ordered error codes and offsets before this benchmark starts.
+    # No other fixture, including the separate valid mask, may have errors.
+    expected_html_errors = 28 if fixture == MALFORMED_MASK else 0
+    require(shape["output"]["diagnostics"] == 0 and shape["output"]["html_errors"] == expected_html_errors,
+            f"unexpected warm diagnostics {fixture}/{backend}: {shape['output']}")
+    if fixture == MALFORMED_MASK:
+        print(f"COLOR_WARM_HTML_LIMITATION fixture={fixture} backend={backend} html_errors=28 diagnostics=0; historical malformed control, not full mask support", flush=True)
     if reference is not None:
         require(shape == reference, f"warm geometry/diagnostics mismatch {fixture}/{backend}")
     return shape, {
@@ -299,6 +313,8 @@ def paired_pages(args, server, work, pages, deadline):
                      "--scroll-steps", 4, "--width", WIDTH, "--height", HEIGHT],
                     deadline, work / f"{name}-{backend}-{block}-perf.rss")
                 value = json.loads(report.stdout)
+                # Preserve the observed report even when an exact gate fails.
+                print(f"COLOR_WARM_RAW fixture={name} backend={backend} block={block} {json.dumps(value,separators=(',',':'))}", flush=True)
                 shape, measures = compare_perf_shape(value, shape_ref, name, backend)
                 shape_ref = shape
                 for key, metric in measures.items():
@@ -316,12 +332,35 @@ def paired_pages(args, server, work, pages, deadline):
     print("COLOR_FILTER_REAL_AB_PASS all decoded RGBA/health/geometry/diagnostics exact; actual release binaries, separate diagnostic profiles, strict gates", flush=True)
 
 
+def verify_parser_proof(path, pages):
+    proof = json.loads(path.read_text())
+    require(set(proof) == {"fixture_sha256", "old", "new"}, "missing actual parser proof")
+    require(proof["fixture_sha256"] == EXPECTED_MASK_HASHES, "mask proof fixture hashes")
+    for name, expected in EXPECTED_MASK_HASHES.items():
+        require(hashlib.sha256(pages[name]).hexdigest() == expected, "mask fixture bytes changed")
+    old, new = proof["old"], proof["new"]
+    require(isinstance(old, list) and len(old) == 2 and old == new,
+            "ordered actual old/new HTML parser code/offset evidence differs or unavailable")
+    observed = {item["fixture"]: item for item in old}
+    require(set(observed) == {MALFORMED_MASK, VALID_MASK}, "actual parser fixture scope")
+    for name, expected_count in ((MALFORMED_MASK, 28), (VALID_MASK, 0)):
+        item = observed[name]
+        require(item["source_bytes"] == len(pages[name]) and len(item["errors"]) == expected_count,
+                f"unexpected actual historical/valid parser error count {name}")
+        require(all(isinstance(e, dict) and set(e) == {"code", "offset"}
+                    and isinstance(e["code"], str) and bool(e["code"])
+                    and isinstance(e["offset"], int) and 0 <= e["offset"] <= item["source_bytes"]
+                    for e in item["errors"]), "incomplete actual parser code/offset evidence")
+        print(f"COLOR_HTML_ERROR_TYPES_EXACT fixture={name} count={expected_count} {json.dumps(item['errors'],separators=(',',':'))}", flush=True)
+    print("COLOR_HISTORICAL_MASK_LIMITATION original malformed control retained; valid mask control tested separately; no raster-mask support claim from local render-perf", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
-    for name in ("baseline-headless", "candidate-headless", "baseline-perf", "candidate-perf", "work-dir"):
+    for name in ("baseline-headless", "candidate-headless", "baseline-perf", "candidate-perf", "work-dir", "parser-proof"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args()
-    for p in (args.baseline_headless, args.candidate_headless, args.baseline_perf, args.candidate_perf, args.work_dir):
+    for p in (args.baseline_headless, args.candidate_headless, args.baseline_perf, args.candidate_perf, args.work_dir, args.parser_proof):
         require(p.is_absolute() and p.exists(), f"invalid absolute input {p}")
     require(hashlib.file_digest(args.baseline_headless.open("rb"), "sha256").digest()
             != hashlib.file_digest(args.candidate_headless.open("rb"), "sha256").digest(), "headless binary not distinct")
@@ -329,9 +368,10 @@ def main():
             != hashlib.file_digest(args.candidate_perf.open("rb"), "sha256").digest(), "perf binary not distinct")
     selftest_png_decoder()
     pages = fixture_pages()
-    require(len(pages) == 9 and hashlib.sha256(pages[POSITIVE]).hexdigest()
+    require(len(pages) == 10 and hashlib.sha256(pages[POSITIVE]).hexdigest()
             == "e6ae55f7d862f9b9ab771722831ae03b5403704f110e9b902f6f66492abf9786", "exact neutral hotspot fixture")
     require(all(isinstance(body, bytes) and b"http://" not in body and b"https://" not in body for body in pages.values()), "fixture locality")
+    verify_parser_proof(args.parser_proof, pages)
     payloads = {f"/{name}.html": body for name, body in pages.items()}
 
     class Handler(http.server.BaseHTTPRequestHandler):

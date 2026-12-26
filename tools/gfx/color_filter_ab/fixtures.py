@@ -1,4 +1,6 @@
 """Independent generic controls plus the exact earlier neutral color hotspot."""
+import re
+
 from effects_fixtures import fixture_pages as effects_pages
 
 
@@ -40,6 +42,16 @@ def mixed() -> bytes:
 
 def fixture_pages() -> dict[str, bytes]:
     previous = effects_pages()
+    malformed = previous["effects_mask_sparse.html"]
+    # Keep the exact historical malformed control, and provide a separate
+    # equally authored valid one. A quoted CSS URL inside the single-quoted
+    # HTML style attribute caused the historical HTML tokenizer errors.
+    valid, replacements = re.subn(
+        rb"url\('((?:data:image/png;base64,)[A-Za-z0-9+/=]+)'\)",
+        rb"url(\1)",
+        malformed,
+    )
+    assert replacements == 4
     return {
         "effects_color_sparse": previous["effects_color_sparse.html"],
         "color_dense_chain": dense("brightness(1.17) grayscale(.25) saturate(1.35)"),
@@ -49,5 +61,6 @@ def fixture_pages() -> dict[str, bytes]:
         "color_mixed_spatial": mixed(),
         "effects_opacity_control": previous["effects_opacity_control.html"],
         "effects_blur_sparse": previous["effects_blur_sparse.html"],
-        "effects_mask_sparse": previous["effects_mask_sparse.html"],
+        "effects_mask_sparse": malformed,
+        "effects_mask_sparse_valid": valid,
     }
