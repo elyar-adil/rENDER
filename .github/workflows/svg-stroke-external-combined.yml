@@ -23,7 +23,8 @@ jobs:
       - name: Exact source and unchanged cache eligibility viewport and lock
         run: |
           set -euo pipefail
-          source=$(git rev-parse HEAD^)
+          test "$(git rev-parse HEAD^)" = 1bfe7fa6000b98a497d10156ce2d313930ebf4c3
+          source=$(git rev-parse HEAD^2)
           test "$(git rev-parse "$source^{tree}")" = 011e827ad285541df0353e6fad7ef427f33aab1a
           test "$(git rev-parse "$source^")" = b2f6526db0575bebe11b044d0bde88a268e0387b
           test "$(git rev-parse "$source^^{tree}")" = c842c8238f22315588837aea499205671e100786
@@ -106,7 +107,7 @@ jobs:
         run: |
           set -euo pipefail
           py="$RUNNER_TEMP/stroke-reference/bin/python"
-          for group in svgstroke objectfit controls; do
+          for group in svgstroke controls objectfit; do
             "$py" tools/svg_stroke_named_actual_wpt.py measure "$RUNNER_TEMP/stroke-base-headless" "$RUNNER_TEMP/wpt" "stroke-evidence/$group.tsv" "stroke-evidence/base-$group" --group "$group"
             "$py" tools/svg_stroke_named_actual_wpt.py measure "$RUNNER_TEMP/stroke-candidate" "$RUNNER_TEMP/wpt" "stroke-evidence/$group.tsv" "stroke-evidence/candidate-$group" --group "$group"
             "$py" tools/svg_stroke_named_actual_wpt.py compare "stroke-evidence/base-$group/result.json" "stroke-evidence/candidate-$group/result.json" --group "$group"
@@ -143,15 +144,21 @@ jobs:
           set -euo pipefail
           mkdir -p stroke-executable
           install -m 0755 "$RUNNER_TEMP/stroke-candidate" stroke-executable/render-headless
-          (cd stroke-executable && sha256sum render-headless > SHA256SUMS)
+          install -m 0755 "$RUNNER_TEMP/stroke-base-headless" stroke-executable/baseline-render-headless
+          (cd stroke-executable && sha256sum render-headless baseline-render-headless > SHA256SUMS)
+          git -C "$RUNNER_TEMP/stroke-base" rev-parse HEAD > stroke-executable/baseline-source-commit.txt
+          git -C "$RUNNER_TEMP/stroke-base" rev-parse HEAD^{tree} > stroke-executable/baseline-source-tree.txt
           git rev-parse HEAD > stroke-executable/child-commit.txt
-          git rev-parse HEAD^ > stroke-executable/source-commit.txt
-          git rev-parse HEAD^^{tree} > stroke-executable/source-tree.txt
+          git rev-parse HEAD^2 > stroke-executable/source-commit.txt
+          git rev-parse HEAD^2^{tree} > stroke-executable/source-tree.txt
           "$RUNNER_TEMP/stroke-reference/bin/python" - <<'PYTHON'
           import json
           from pathlib import Path
           p=json.loads(Path('stroke-evidence/differential/summary.json').read_text())
-          assert p['binary_sha256']['B']==Path('stroke-executable/SHA256SUMS').read_text().split()[0]
+          sums={r.split()[1]:r.split()[0] for r in Path('stroke-executable/SHA256SUMS').read_text().splitlines()}
+          assert p['binary_sha256']['B']==sums['render-headless'] and p['binary_sha256']['A']==sums['baseline-render-headless']
+          assert Path('stroke-executable/baseline-source-commit.txt').read_text().strip()=='b2f6526db0575bebe11b044d0bde88a268e0387b'
+          assert Path('stroke-executable/baseline-source-tree.txt').read_text().strip()=='c842c8238f22315588837aea499205671e100786' 
           assert len(p['rows'])==184 and len(p['groups'])==56 and not p['failures']
           r=json.loads(Path('stroke-evidence/root-combined/comparison.json').read_text())
           assert r['new_sha256']==p['binary_sha256']['B'] and r['old_sha256']==p['binary_sha256']['A']

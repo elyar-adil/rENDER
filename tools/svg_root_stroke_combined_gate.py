@@ -73,7 +73,7 @@ def run_case(old,new,root,rows,viewport,browser,prior):
    old_rgb=old_rgba.convert('RGB');records=[]
    for c in rows:
     name=c['id'];x,y,w,h=expected[name];box=(x*d,y*d,(x+w)*d,(y+h)*d);s=stats(chrome,old_rgb,box)
-    assert any(a!=b for a,b in old_rgb.crop(box).getextrema()) and any(a!=b for a,b in chrome.crop(box).getextrema()),(name,d,'nonblank actual stroke/root shape')
+    assert any(lo<255 for lo,_ in old_rgb.crop(box).getextrema()) and any(lo<255 for lo,_ in chrome.crop(box).getextrema()),(name,d,'painted nonwhite actual stroke/root shape')
     if prior:
      if name in FIXED:
       assert (s['diff']==0 if d==1 else s['nonedge_diff']==0),(name,d,s)

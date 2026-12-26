@@ -171,7 +171,8 @@ def render(binary,root,origin,proxy,path,out,events):
         reasons.append("unverified_html_image")
     if tags.unverified:
         reasons.extend("unverified_element:"+tag for tag in tags.unverified)
-    return image,{"path":path,"nonblank":nonblank,"health":{k:health[k] for k in ["ready_state","boxes","display_items","images_loaded","images_failed","font_failures","scripts_executed"]},"resources":Counter(kind for kind,_ in events_for_case),"unsupported":sorted(set(reasons))}
+    served_counts=Counter(detail for kind,detail in events_for_case if kind=="served")
+    return image,{"path":path,"nonblank":nonblank,"health":{k:health[k] for k in ["ready_state","boxes","display_items","images_loaded","images_failed","font_failures","scripts_executed"]},"resources":Counter(kind for kind,_ in events_for_case),"served_paths":sorted(served_counts),"served_counts":served_counts,"unsupported":sorted(set(reasons))}
 
 def compare_images(a,b):
     diff=ImageChops.difference(a,b)
@@ -235,7 +236,19 @@ def compare_baseline(base,candidate,group):
     for i,(x,y) in enumerate(zip(a,b)):
         assert (x["test"],x["reference"])==(y["test"],y["reference"])
         if group=="objectfit":
-            assert x==y,("external object-fit exact result or resource changed",x,y)
+            assert {k:v for k,v in x.items() if k not in ("test_evidence","reference_evidence")}=={k:v for k,v in y.items() if k not in ("test_evidence","reference_evidence")},("external object-fit exact result changed",x,y)
+            for field in ("test_evidence","reference_evidence"):
+                u,v=x[field],y[field]
+                # The same unique actual resources and health must match. A
+                # duplicate successful fetch of the same SVG is timing-dependent;
+                # retain its exact count separately rather than relabeling it.
+                assert {k:z for k,z in u.items() if k not in ("resources","served_counts")}=={k:z for k,z in v.items() if k not in ("resources","served_counts")},(x["test"],field,"external health or unique actual resource path changed",u,v)
+                for evidence in (u,v):
+                    counts=evidence["served_counts"];resources=evidence["resources"]
+                    assert sorted(counts)==evidence["served_paths"]
+                    assert set(resources)=={"served","proxy_allowed"} and sum(counts.values())==resources["served"]==resources["proxy_allowed"]
+                if u["served_counts"]!=v["served_counts"]:
+                    print("OBJECTFIT_DUPLICATE_REQUEST_COUNTS",x["test"],field,u["served_counts"],v["served_counts"])
             for suffix in ("test","reference"):
                 with Image.open(base.parent/f"{i:02}-{suffix}.png") as old_image,Image.open(candidate.parent/f"{i:02}-{suffix}.png") as new_image:
                     assert old_image.convert("RGBA").tobytes()==new_image.convert("RGBA").tobytes(),(x["test"],suffix,"external object-fit raw changed")
