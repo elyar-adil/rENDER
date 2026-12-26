@@ -2217,6 +2217,53 @@ impl JsRuntime {
             NativeFunction::ConsoleWarn => ConsoleLevel::Warn,
             _ => return Err(JsError::type_error("incompatible console method receiver")),
         };
+        // Validation-only bounded observation for independently public fixtures.
+        // Never execute a getter, coercion or JS function, and preserve console
+        // conversion and buffered output exactly. This overlay is not shipped.
+        if matches!(function, NativeFunction::ConsoleError)
+            && std::env::var_os("RENDER_NEWS_ERROR_DIAGNOSTIC").is_some()
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static OBSERVED: AtomicUsize = AtomicUsize::new(0);
+            fn own_text(object: &crate::value::JsObject, key: &str) -> Option<String> {
+                let slot = object.own_property(key)?;
+                if slot.is_accessor() {
+                    return None;
+                }
+                let JsValue::String(text) = &slot.value else {
+                    return None;
+                };
+                Some(String::from_utf16_lossy(&text.units()[..text.len().min(512)]))
+            }
+            for value in arguments.iter().take(4) {
+                let JsValue::Object(id) = value else {
+                    continue;
+                };
+                if OBSERVED
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                        (n < 24).then_some(n + 1)
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                let Some(object) = self.realm.object(*id) else {
+                    continue;
+                };
+                let proto_name = object
+                    .prototype()
+                    .and_then(|proto| self.realm.object(proto))
+                    .and_then(|proto| own_text(proto, "name"));
+                eprintln!(
+                    "[news-error-diagnostic] error_instance={} own_name={:?} own_message={:?} own_stack={:?} prototype_name={:?}",
+                    matches!(&object.host, ObjectHost::ErrorInstance),
+                    own_text(object, "name"),
+                    own_text(object, "message"),
+                    own_text(object, "stack"),
+                    proto_name
+                );
+            }
+        }
         let text = arguments
             .iter()
             .map(|value| value.to_js_string().to_lossy())
