@@ -1,0 +1,124 @@
+name: Exact production mixed UX baseline
+on:
+  push:
+    branches: [validation/mixed-ux-baseline]
+permissions:
+  contents: read
+jobs:
+  mixed-ux-baseline:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/mixed-ux-baseline'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact production parent and baseline-only overlay
+        run: |
+          set -euo pipefail
+          base=3b2c9cf260e230212618d1b8fb866a333eb92fea
+          test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD~1)" = "$base"
+          test "$(git rev-parse "${base}^{tree}")" = b4c17143ac852563558fc849a199813cea6b04ba
+          test "$(git diff --name-only "$base" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validate-mixed-ux-baseline.yml tools/gfx/mixed_ux_baseline/fixtures.py tools/gfx/mixed_ux_baseline/native.py tools/gfx/mixed_ux_baseline/run.py | LC_ALL=C sort)"
+          mkdir -p "$RUNNER_TEMP/mixed-ux-results"
+          printf 'base=%s\nbase_tree=%s\noverlay=%s\n' "$base" "$(git rev-parse "${base}^{tree}")" "$GITHUB_SHA" > "$RUNNER_TEMP/mixed-ux-results/provenance.txt"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+      - name: Install ordinary browser build and disposable Xvfb dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth python3-pil python3-xlib time
+          pkg-config --atleast-version=1.3.0 dav1d
+          {
+            uname -a
+            lscpu
+            rustc -vV
+            cargo --version
+            dpkg-query -W pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth python3-pil python3-xlib time
+          } | tee -a "$RUNNER_TEMP/mixed-ux-results/provenance.txt"
+      - name: Compile unmodified exact production release binaries in a fresh target
+        run: |
+          set -euo pipefail
+          base=3b2c9cf260e230212618d1b8fb866a333eb92fea
+          source="$(mktemp -d "$RUNNER_TEMP/mixed-ux-source.XXXXXXXX")"
+          target="$(mktemp -d "$RUNNER_TEMP/mixed-ux-target.XXXXXXXX")"
+          git worktree add --detach "$source" "$base"
+          test "$(git -C "$source" rev-parse HEAD)" = "$base"
+          test "$(git -C "$source" rev-parse HEAD^{tree})" = b4c17143ac852563558fc849a199813cea6b04ba
+          test -z "$(git -C "$source" status --porcelain --untracked-files=all)"
+          test -z "$(ls -A "$target")"
+          cmp "$source/Cargo.lock" "$GITHUB_WORKSPACE/Cargo.lock"
+          sha256sum "$source/Cargo.lock" >> "$RUNNER_TEMP/mixed-ux-results/provenance.txt"
+          output="$RUNNER_TEMP/mixed-ux-results/build.jsonl"
+          errors="$RUNNER_TEMP/mixed-ux-results/build.stderr"
+          if ! (cd "$source" && CARGO_TARGET_DIR="$target" timeout 1200 cargo build --locked --release -p render-browser --bin render-headless --bin render-perf --bin render-browser --message-format=json-render-diagnostics) > "$output" 2> "$errors"; then
+            cat "$errors"
+            exit 1
+          fi
+          cat "$errors"
+          python3 - "$output" "$source" "$target" "$RUNNER_TEMP/mixed-ux-results" <<'PYTHON'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          log, source, target, out = map(lambda p: Path(p).resolve(), sys.argv[1:])
+          browser = source / "crates/render-browser/Cargo.toml"
+          core = source / "crates/render-core/Cargo.toml"
+          names = {"render-headless", "render-perf", "render-browser"}
+          binaries = {}
+          core_fresh = False
+          finished = False
+          for line in log.read_text().splitlines():
+              obj = json.loads(line)
+              if obj.get("reason") == "build-finished":
+                  finished = obj["success"] is True
+              if obj.get("reason") != "compiler-artifact":
+                  continue
+              manifest = Path(obj["manifest_path"]).resolve()
+              name = obj["target"]["name"]
+              if manifest == core and "lib" in obj["target"]["kind"]:
+                  assert obj["fresh"] is False and obj["profile"]["opt_level"] == "3", obj
+                  assert all(Path(f).resolve().is_relative_to(target) for f in obj["filenames"])
+                  core_fresh = True
+              if name in names and "bin" in obj["target"]["kind"] and obj.get("executable"):
+                  assert manifest == browser and obj["fresh"] is False and obj["profile"]["opt_level"] == "3", obj
+                  exe = Path(obj["executable"]).resolve()
+                  assert exe.is_relative_to(target) and exe.is_file() and name not in binaries
+                  with exe.open("rb") as file:
+                      sha = hashlib.file_digest(file, "sha256").hexdigest()
+                  binaries[name] = {"path":str(exe),"sha256":sha}
+                  print(f"UX_FRESH_BINARY target={name} sha256={sha} manifest={manifest}")
+          assert finished and core_fresh and set(binaries)==names
+          (out/"binaries.json").write_text(json.dumps(binaries,separators=(",",":")))
+          with open(os.environ["GITHUB_ENV"],"a") as env:
+              for name,key in [("render-headless","UX_HEADLESS"),("render-perf","UX_PERF"),("render-browser","UX_NATIVE")]:
+                  print(f'{key}={binaries[name]["path"]}',file=env)
+          PYTHON
+          test -z "$(git -C "$source" status --porcelain --untracked-files=all)"
+      - name: Actual cold and warm rendering, separate profiling, native Xvfb interaction
+        run: |
+          set -euo pipefail
+          # Xvfb is intentionally an ordinary nonroot display; no security
+          # setting changes and no private profile, site credentials or assets.
+          timeout 2400 xvfb-run -a -s "-screen 0 1600x1000x24 -dpi 96 -nolisten tcp" /usr/bin/python3 tools/gfx/mixed_ux_baseline/run.py --headless "$UX_HEADLESS" --perf "$UX_PERF" --native "$UX_NATIVE" --out "$RUNNER_TEMP/mixed-ux-results" 2>&1 | tee "$RUNNER_TEMP/mixed-ux-results/run.log"
+          grep -F 'UX_COMPLETE ' "$RUNNER_TEMP/mixed-ux-results/run.log"
+          test "$(grep -c '^UX_COLD_SUMMARY ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 8
+          test "$(grep -c '^UX_COLD_SAMPLE ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 56
+          test "$(grep -c '^UX_DIAGNOSTIC ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 8
+          test "$(grep -c '^UX_WARM_STATIC_DOCUMENT ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 4
+          test "$(grep -c '^UX_NATIVE_PASS ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 6
+          test "$(grep -c '^UX_NATIVE_SUMMARY ' "$RUNNER_TEMP/mixed-ux-results/run.log")" = 2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mixed-ux-baseline-exact-production
+          path: ${{ runner.temp }}/mixed-ux-results
+          if-no-files-found: error
+          retention-days: 14
