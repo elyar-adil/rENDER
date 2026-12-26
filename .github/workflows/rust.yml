@@ -11,7 +11,6 @@ env:
 
 jobs:
   rust-core:
-    if: github.ref != 'refs/heads/validation/active-dependency-current'
     strategy:
       fail-fast: false
       matrix:
@@ -131,7 +130,6 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
-    if: github.ref != 'refs/heads/validation/active-dependency-current'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -199,7 +197,6 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
-    if: github.ref != 'refs/heads/validation/active-dependency-current'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -275,7 +272,6 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always() && github.ref != 'refs/heads/validation/active-dependency-current'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -330,7 +326,6 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
-    if: github.ref != 'refs/heads/validation/active-dependency-current'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
@@ -516,3 +511,144 @@ jobs:
             ${{ runner.temp }}/wpt-css-flexbox-abspos-results.log
             ${{ runner.temp }}/wpt-flex-static-position-results.log
           if-no-files-found: error
+
+  gfx-pinned-cssom-projection:
+    if: github.ref == 'refs/heads/validation/gfx-pinned-cssom-projection'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Install existing Linux native/font dependencies and verify installed Chrome
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+          chrome="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser)"
+          test -n "$chrome" && test -x "$chrome"
+          "$chrome" --version
+          printf 'PINNED_CHROME=%s\n' "$chrome" >> "$GITHUB_ENV"
+      - name: Exact candidate source provenance and early strict checks
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/pinned-projection-lint
+        run: |
+          set -euo pipefail
+          base=ba1ecbaaa6389204913deed8ca8d2f4fbf6281bb
+          candidate="$(git rev-parse HEAD^2)"
+          test "$(git rev-parse "$candidate^")" = "$base"
+          git diff --name-only "$base" "$candidate" | sort > "$RUNNER_TEMP/pinned-source-paths"
+          printf '%s\n' crates/render-browser/src/app.rs crates/render-browser/src/app_tests.rs crates/render-browser/src/geometry.rs crates/render-browser/src/headless.rs crates/render-browser/src/render_worker.rs crates/render-core/src/document.rs crates/render-core/src/page.rs crates/render-core/src/paint/display_list.rs crates/render-core/src/paint/mod.rs crates/render-core/src/paint/sticky.rs crates/render-core/src/paint/viewport_projection.rs crates/render-js/src/lib.rs crates/render-js/src/runtime/builtins/dom.rs crates/render-js/src/runtime/builtins/global_fns.rs crates/render-js/src/runtime/mod.rs crates/render-js/src/runtime/tests.rs crates/render-js/src/runtime/types.rs crates/render-layout/src/lib.rs crates/render-layout/src/sticky.rs | sort > "$RUNNER_TEMP/pinned-source-expected"
+          cmp "$RUNNER_TEMP/pinned-source-paths" "$RUNNER_TEMP/pinned-source-expected"
+          git diff --name-only "$candidate" HEAD | sort > "$RUNNER_TEMP/pinned-overlay-paths"
+          printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml tools/gfx/pinned/fixtures.py tools/gfx/pinned/run_pinned_baseline.py | sort > "$RUNNER_TEMP/pinned-overlay-expected"
+          cmp "$RUNNER_TEMP/pinned-overlay-paths" "$RUNNER_TEMP/pinned-overlay-expected"
+          sha256sum tools/gfx/pinned/fixtures.py tools/gfx/pinned/run_pinned_baseline.py
+          git diff --exit-code "$base" "$candidate" -- Cargo.lock
+          cargo fmt --all --check
+          cargo clippy --locked -p render-js -p render-layout -p render-core -p render-browser --all-targets -- -D warnings
+      - name: Separate fresh old and candidate release binaries
+        run: |
+          set -euo pipefail
+          base=ba1ecbaaa6389204913deed8ca8d2f4fbf6281bb
+          candidate="$(git rev-parse HEAD^2)"
+          rustc --version --verbose
+          for mode in old candidate; do
+            source="$RUNNER_TEMP/pinned-$mode-source"
+            target="$RUNNER_TEMP/pinned-$mode-target"
+            commit="$base"
+            if test "$mode" = candidate; then commit="$candidate"; fi
+            git worktree add --detach "$source" "$commit"
+            test "$(git -C "$source" rev-parse HEAD)" = "$commit"
+            test -z "$(git -C "$source" status --porcelain)"
+            sha256sum "$source/Cargo.lock"
+            test ! -e "$target"
+            (cd "$source"; CARGO_TARGET_DIR="$target" cargo build --locked --release -p render-browser --bin render-headless)
+            test -z "$(git -C "$source" status --porcelain)"
+            sha256sum "$target/release/render-headless"
+          done
+          if cmp -s "$RUNNER_TEMP/pinned-old-target/release/render-headless" "$RUNNER_TEMP/pinned-candidate-target/release/render-headless"; then
+            echo "Old and candidate binaries unexpectedly identical"; exit 1
+          fi
+      - name: Actual candidate projection and exact old/new/Chrome controls
+        run: |
+          set -euo pipefail
+          python3 tools/gfx/pinned/run_pinned_baseline.py --mode render --binary "$RUNNER_TEMP/pinned-old-target/release/render-headless" --work-dir "$RUNNER_TEMP" | tee pinned-old.log
+          python3 tools/gfx/pinned/run_pinned_baseline.py --mode candidate --binary "$RUNNER_TEMP/pinned-candidate-target/release/render-headless" --work-dir "$RUNNER_TEMP" | tee pinned-candidate.log
+          python3 tools/gfx/pinned/run_pinned_baseline.py --mode chromium --binary "$PINNED_CHROME" --work-dir "$RUNNER_TEMP" | tee pinned-chrome.log
+          python3 - <<'PY' | tee pinned-result.log
+          import json
+          from pathlib import Path
+          def load(name,prefix):
+              rows=[json.loads(line[len(prefix):]) for line in Path(name).read_text().splitlines() if line.startswith(prefix)]
+              return {(row["dpr"],row.get("prefix",0)):row for row in rows}
+          def triple(prefix,n):
+              a,b,c=[load("pinned-"+m+".log",prefix) for m in ("old","candidate","chrome")]
+              assert len(a)==len(b)==len(c)==n and a.keys()==b.keys()==c.keys()
+              for k in sorted(a):
+                  assert a[k]["fixture_sha256"]==b[k]["fixture_sha256"]==c[k]["fixture_sha256"]
+                  yield a[k],b[k],c[k]
+          old_errors=0
+          total=0
+          def health(row):
+              result=dict(row["health"])
+              result.pop("elapsed_ms",None)
+              from urllib.parse import urlsplit
+              for key in ("url","final_url"):
+                  parsed=urlsplit(result[key])
+                  assert parsed.scheme=="http" and parsed.hostname=="127.0.0.1"
+                  result[key]=parsed.path
+              return result
+          for a,b,c in triple("PINNED_CASE ",18):
+              assert a["paint"]==b["paint"] and health(a)==health(b)
+              assert len(a["steps"])==len(b["steps"])==len(c["steps"])
+              for old,new,ref in zip(a["steps"],b["steps"],c["steps"]):
+                  assert old["y"]==new["y"]==ref["y"]
+                  assert old["hits"]==new["hits"]
+                  for node in new["rects"]:
+                      old_errors+=old["rects"][node]!=ref["rects"][node]
+                      assert new["rects"][node]==ref["rects"][node], (a["dpr"],new["y"],node,new["rects"][node],ref["rects"][node])
+                      total+=1
+          assert old_errors>0
+          for a,b,c in triple("PINNED_NESTED_UNSUPPORTED ",3):
+              assert a["before"]==b["before"] and a["after"]==b["after"]
+              assert a["paint"]==b["paint"] and health(a)==health(b)
+          for a,b,c in triple("PINNED_DYNAMIC ",3):
+              assert a["paint"]==b["paint"] and health(a)==health(b)
+              for name in ("before","absolute","restored","hidden"):
+                  old,new,ref=[row["observations"][name] for row in (a,b,c)]
+                  assert old["offset"]==new["offset"] and old["root_y"]==new["root_y"]
+                  assert {k:v for k,v in new.items() if k!="offset"}=={k:v for k,v in ref.items() if k!="offset"}
+          print(f"PINNED_PROJECTION_VERIFIED old_rect_errors={old_errors} candidate_exact_node_reads={total} paint_hit_health_unchanged=true nested_unchanged=true dynamic_exact=true")
+          PY
+      - name: Actual runtime projection cache and exact core/browser tests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/pinned-candidate-target
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pinned-candidate-source"
+          cargo test --locked --release -p render-js --lib cssom_viewport_projection_is_cached_by_exact_origin_and_revision
+          cargo test --locked --release -p render-core --lib viewport_projection::tests::
+          cargo test --locked --release -p render-layout --lib
+          cargo test --locked --release -p render-js --lib
+          cargo test --locked --release -p render-core --lib
+          cargo test --locked --release -p render-browser --lib --bin render-browser
+      - name: Upload generic pinned projection proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pinned-projection-${{ github.run_id }}
+          path: |
+            pinned-old.log
+            pinned-candidate.log
+            pinned-chrome.log
+            pinned-result.log
+          if-no-files-found: ignore
+          retention-days: 14

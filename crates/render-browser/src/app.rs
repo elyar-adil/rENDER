@@ -1368,9 +1368,11 @@ impl BrowserApp {
                 }
             }
             if let Some(metrics) = frame.geometry_metrics {
-                let _published = page
-                    .page
-                    .publish_render_metrics(frame.document_revision, metrics);
+                let _published = page.page.publish_render_metrics_with_projection(
+                    frame.document_revision,
+                    metrics,
+                    frame.geometry_projection,
+                );
             } else if let Some(geometry) = frame.geometry {
                 let _published = page
                     .page

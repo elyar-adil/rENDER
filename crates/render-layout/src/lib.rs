@@ -39,7 +39,9 @@ pub use solver::{
     is_word_separator, layout_formatting_tree, layout_formatting_tree_with_containers,
     layout_formatting_tree_with_images, layout_formatting_tree_with_images_and_containers,
 };
-pub use sticky::{StickyConstraint, StickyInsets, sticky_offset, sticky_view_rect};
+pub use sticky::{
+    StickyConstraint, StickyInsets, sticky_geometry_offset, sticky_offset, sticky_view_rect,
+};
 pub use tree::{
     FormattingContextKind, FormattingDiagnostic, FormattingDiagnosticCode, FormattingLimits,
     FormattingNode, FormattingNodeId, FormattingNodeKind, FormattingTree, FormattingWorkUnit,
