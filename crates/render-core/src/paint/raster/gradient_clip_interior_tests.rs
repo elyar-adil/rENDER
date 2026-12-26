@@ -242,7 +242,6 @@ fn further_clips(rounded: &ClipRegion) -> (ClipRegion, ClipRegion, ClipRegion, C
     (multi_rounded, polygon, circle, ellipse)
 }
 
-
 fn make_pair(rect: PhysicalRect, radius: f32, two_rounded: bool) -> ClipRegion {
     let mut clip = ClipRegion::rect(rect);
     clip.shapes[0] = ClipShape::RoundedRect {

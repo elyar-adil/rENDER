@@ -3778,6 +3778,7 @@ struct GradientClipInterior {
 }
 
 impl GradientClipInterior {
+    #[inline(never)]
     fn new(clip: Option<&ClipRegion>, rect_clip: Option<RectCellClip>) -> Option<Self> {
         let clip = clip?;
         // Pure rect and single rounded clips already have direct reductions.
@@ -3829,7 +3830,10 @@ impl GradientClipInterior {
             let top = rect.origin.y + margin;
             let right = rect.right() - margin;
             let bottom = rect.bottom() - margin;
-            if ![left, top, right, bottom].iter().all(|value| value.is_finite()) {
+            if ![left, top, right, bottom]
+                .iter()
+                .all(|value| value.is_finite())
+            {
                 return None;
             }
             bounds.left = bounds.left.max(left);
@@ -3860,6 +3864,48 @@ impl GradientClipInterior {
     fn covers(self, x: u32, y: u32) -> bool {
         self.covers_x(x) && self.covers_y(y)
     }
+
+    #[inline(never)]
+    fn paint(
+        self,
+        surface: &mut Surface,
+        gradient: &LinearGradient,
+        (left, right, top, bottom): (u32, u32, u32, u32),
+        (start, direction_x, direction_y, length_squared): (PhysicalPoint, f32, f32, f32),
+        clip: Option<&ClipRegion>,
+        control: Option<&dyn RasterControl>,
+    ) -> bool {
+        // Entered only when the original RectCellClip reduction was absent.
+        for y in top..bottom {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
+            for x in left..right {
+                let coverage = if self.covers(x, y) {
+                    1.0
+                } else {
+                    pixel_coverage(clip, None, x, y)
+                };
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let point_x = u32_to_f32(x) + 0.5 - start.x;
+                let point_y = u32_to_f32(y) + 0.5 - start.y;
+                let progress = (point_x * direction_x + point_y * direction_y) / length_squared;
+                let color = gradient_color_at(&gradient.stops, progress, gradient.repeating);
+                if let Some(index) = surface.index(x, y) {
+                    surface.pixels[index] = blend(surface.pixels[index], color, coverage);
+                }
+            }
+        }
+        if raster_profile_enabled() {
+            let columns = (left..right).filter(|&x| self.covers_x(x)).count();
+            let rows = (top..bottom).filter(|&y| self.covers_y(y)).count();
+            let proven = columns.saturating_mul(rows);
+            eprintln!("render-raster gradient-interior eligible=true proven_cells={proven}");
+        }
+        true
+    }
 }
 
 fn paint_linear_gradient(
@@ -3886,17 +3932,22 @@ fn paint_linear_gradient(
     let right = ceil_to_u32(visible.right().min(u32_to_f32(surface.width)));
     let bottom = ceil_to_u32(visible.bottom().min(u32_to_f32(surface.height)));
     let rect_clip = clip.and_then(RectCellClip::of);
-    let interior = GradientClipInterior::new(clip, rect_clip);
+    if let Some(interior) = GradientClipInterior::new(clip, rect_clip) {
+        return interior.paint(
+            surface,
+            gradient,
+            (left, right, top, bottom),
+            (start, direction_x, direction_y, length_squared),
+            clip,
+            control,
+        );
+    }
     for y in top..bottom {
         if control.is_some_and(RasterControl::is_cancelled) {
             return false;
         }
         for x in left..right {
-            let coverage = if interior.is_some_and(|bounds| bounds.covers(x, y)) {
-                1.0
-            } else {
-                pixel_coverage(clip, rect_clip, x, y)
-            };
+            let coverage = pixel_coverage(clip, rect_clip, x, y);
             if coverage <= 0.0 {
                 continue;
             }
@@ -3910,12 +3961,7 @@ fn paint_linear_gradient(
         }
     }
     if raster_profile_enabled() {
-        let (eligible, proven) = interior.map_or((false, 0), |bounds| {
-            let columns = (left..right).filter(|&x| bounds.covers_x(x)).count();
-            let rows = (top..bottom).filter(|&y| bounds.covers_y(y)).count();
-            (true, columns.saturating_mul(rows))
-        });
-        eprintln!("render-raster gradient-interior eligible={eligible} proven_cells={proven}");
+        eprintln!("render-raster gradient-interior eligible=false proven_cells=0");
     }
     true
 }

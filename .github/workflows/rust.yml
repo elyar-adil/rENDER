@@ -33,10 +33,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^1^{tree})" = "650232d62aa0b967776d38b1b605ae06fed966f0"
-          test "$(git rev-parse HEAD^1^1)" = "a0815f8465f22d665e5c5c7d77850af6040e0139"
-          test "$(git diff --name-only HEAD^1 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
-          test "$(git diff --name-only HEAD^1^1 HEAD^1 | sort)" = "$(printf '%s\n' crates/render-core/src/paint/raster.rs crates/render-core/src/paint/raster/gradient_clip_interior_tests.rs tools/gfx/gradient_interior_page_probe.py)"
+          test "$(git rev-parse HEAD^1)" = "7863fed23061afe128f9517518185dea15ef1eda"
+          test "$(git rev-parse HEAD^2^{tree})" = "3905f097bd92241910b58fd56a58ef15005591b9"
+          test "$(git rev-parse HEAD^2^1)" = "a0815f8465f22d665e5c5c7d77850af6040e0139"
+          test "$(git diff --name-only HEAD^2 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
+          test "$(git diff --name-only HEAD^2^1 HEAD^2 | sort)" = "$(printf '%s\n' crates/render-core/src/paint/raster.rs crates/render-core/src/paint/raster/gradient_clip_interior_tests.rs tools/gfx/gradient_interior_page_probe.py)"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.101.0
@@ -89,13 +90,13 @@ jobs:
           old_target="$(mktemp -d "$RUNNER_TEMP/gfx-row-alpha-old-target.XXXXXXXX")"
           new_target="$(mktemp -d "$RUNNER_TEMP/gfx-row-alpha-new-target.XXXXXXXX")"
           bin="$(mktemp -d "$RUNNER_TEMP/gfx-row-alpha-bin.XXXXXXXX")"
-          candidate="$(git rev-parse HEAD^1)"
+          candidate="$(git rev-parse HEAD^2)"
           git worktree add --detach "$old" a0815f8465f22d665e5c5c7d77850af6040e0139
           git worktree add --detach "$new" "$candidate"
           test "$(git -C "$old" rev-parse HEAD)" = "a0815f8465f22d665e5c5c7d77850af6040e0139"
           test "$(git -C "$old" rev-parse HEAD^{tree})" = "f5bc5e3d5a89cc11e02bad1f904db58e75ca17aa"
           test "$(git -C "$new" rev-parse HEAD)" = "$candidate"
-          test "$(git -C "$new" rev-parse HEAD^{tree})" = "650232d62aa0b967776d38b1b605ae06fed966f0"
+          test "$(git -C "$new" rev-parse HEAD^{tree})" = "3905f097bd92241910b58fd56a58ef15005591b9"
           cmp "$old/Cargo.lock" "$new/Cargo.lock"
           cargo --version
           rustc -vV
