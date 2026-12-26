@@ -874,6 +874,10 @@ impl PageState {
                         });
                     !fresh || dependencies.active_may_affect()
                 });
+        crate::click_trace::mark("active_chain", format_args!(
+            "document={} revision={} old={} new={} invalidate={could_affect_style}",
+            self.document_serial, self.page.document().dom().revision().as_u64(),
+            self.interaction.active.len(), active.len()));
         self.interaction.active = active;
         could_affect_style
     }
@@ -1364,6 +1368,9 @@ impl PageState {
         }
         let result = result?;
         self.native_input_task = None;
+        crate::click_trace::mark("input_result", format_args!(
+            "document={} revision={} task={} allowed={result}", self.document_serial,
+            self.page.document().dom().revision().as_u64(), task.as_u64()));
         Some(result)
     }
 
@@ -1479,6 +1486,9 @@ impl PageState {
         let canvas_changed = self.page.publish_canvas_changes();
         let changed = revision_after != revision_before || canvas_changed || scroll_changed;
         if changed {
+            crate::click_trace::mark("page_turn_mutation", format_args!(
+                "document={} revision_before={} revision_after={} canvas={} scroll={}",
+                self.document_serial, revision_before, revision_after, canvas_changed, scroll_changed));
             // Timers, event handlers and fetch callbacks may append scripts
             // long after the initial document scan completed.
             self.scripts_resolved = false;
