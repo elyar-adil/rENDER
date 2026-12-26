@@ -77,7 +77,46 @@ jobs:
         run: python tools/check_site_neutrality.py
 
       - name: Test workspace
+        if: runner.os != 'Linux'
         run: cargo test --workspace --locked
+
+      # The Linux debug suite contains a real fractional worker timing gate.
+      # Run every unchanged test serially to avoid concurrent test contention,
+      # then require the same complete matrix in a separate release harness.
+      # The original median/p95 thresholds and all correctness tests stay intact.
+      - name: Test complete workspace serially (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/core-fractional-timing"
+          mkdir -p "$evidence"
+          timeout 2400 cargo test --workspace --locked -- --test-threads=1 --show-output 2>&1 | tee "$evidence/debug-workspace.log"
+          test "$(grep -cF 'FRACTIONAL_WORKER fixture=' "$evidence/debug-workspace.log")" = 144
+          test "$(grep -cF 'FRACTIONAL_INTEGER_CONTROL ' "$evidence/debug-workspace.log")" = 72
+          test "$(grep -cF 'FRACTIONAL_WORKER_COMPLETE ' "$evidence/debug-workspace.log")" = 1
+
+      - name: Isolate unchanged release fractional timing gate (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/core-fractional-timing"
+          target="$(mktemp -d "$RUNNER_TEMP/core-fractional-release.XXXXXXXX")"
+          test -z "$(ls -A "$target")"
+          CARGO_BUILD_JOBS=2 CARGO_TARGET_DIR="$target" timeout 1800 cargo test --locked --release -p render-browser --lib compositor::fractional_tests::actual_fractional_worker_matrix_matches_full_raw_reference -- --exact --nocapture --test-threads=1 2>&1 | tee "$evidence/release-fractional.log"
+          test "$(grep -cF 'FRACTIONAL_WORKER fixture=' "$evidence/release-fractional.log")" = 144
+          test "$(grep -cF 'FRACTIONAL_INTEGER_CONTROL ' "$evidence/release-fractional.log")" = 72
+          test "$(grep -cF 'FRACTIONAL_WORKER_COMPLETE ' "$evidence/release-fractional.log")" = 1
+
+      - name: Preserve raw Linux fractional timing and workspace evidence
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-fractional-timing-linux
+          path: ${{ runner.temp }}/core-fractional-timing
+          if-no-files-found: warn
+          retention-days: 14
 
       # The real-site acceptance harness is a committed standalone crate outside
       # the workspace. Run it on every Linux job; a missing manifest or lockfile
