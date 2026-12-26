@@ -49,7 +49,231 @@ const fn physical_start(reverse: bool) -> f32 {
     if reverse { 1.0 } else { 0.0 }
 }
 
+// Narrow, side-effect-free proof for fixed empty flex-item contributions.
+// Do not traverse the normal intrinsic solver: that would re-enter width
+// resolution on the same owner and duplicate diagnostics.
+fn fixed_nonnegative_px(value: &render_css::properties::LengthPercentage) -> Option<f32> {
+    use render_css::properties::{LengthPercentage, LengthUnit};
+    match value {
+        LengthPercentage::Zero => Some(0.0),
+        LengthPercentage::Length(length)
+            if length.unit == LengthUnit::Px && length.value.is_finite() && length.value >= 0.0 =>
+        {
+            Some(length.value)
+        }
+        _ => None,
+    }
+}
+
+fn fixed_flex_edge(style: &ComputedStyle, property: &str) -> Option<f32> {
+    use render_css::properties::{BorderStyle, BorderWidth};
+    match style.typed(property) {
+        Some(TypedPropertyValue::Margin(AutoLengthPercentage::Auto)) | None => Some(0.0),
+        Some(TypedPropertyValue::Margin(AutoLengthPercentage::LengthPercentage(value))
+        | TypedPropertyValue::Padding(value)) => fixed_nonnegative_px(value),
+        Some(TypedPropertyValue::BorderWidth(width)) => {
+            let style_property = if property == "border-left-width" {
+                "border-left-style"
+            } else {
+                "border-right-style"
+            };
+            if matches!(style.typed(style_property),
+                None | Some(TypedPropertyValue::BorderStyle(BorderStyle::None | BorderStyle::Hidden)))
+            {
+                return Some(0.0);
+            }
+            match width {
+                BorderWidth::Thin => Some(1.0),
+                BorderWidth::Medium => Some(3.0),
+                BorderWidth::Thick => Some(5.0),
+                BorderWidth::Length(value) => fixed_nonnegative_px(value),
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fixed_flex_min_max(style: &ComputedStyle) -> Option<(f32, f32)> {
+    let min = match style.typed("min-width") {
+        None | Some(TypedPropertyValue::Size(Size::Auto)) => 0.0,
+        Some(TypedPropertyValue::Size(Size::LengthPercentage(value))) =>
+            fixed_nonnegative_px(value)?,
+        _ => return None,
+    };
+    let max = match style.typed("max-width") {
+        None | Some(TypedPropertyValue::MaxSize(MaxSize::None)) => f32::INFINITY,
+        Some(TypedPropertyValue::MaxSize(MaxSize::Size(Size::LengthPercentage(value)))) =>
+            fixed_nonnegative_px(value)?,
+        _ => return None,
+    };
+    Some((min, max.max(min)))
+}
+
+fn fixed_flex_horizontal_extras(style: &ComputedStyle) -> Option<(f32, f32)> {
+    let non_margin = fixed_flex_edge(style, "padding-left")?
+        + fixed_flex_edge(style, "padding-right")?
+        + fixed_flex_edge(style, "border-left-width")?
+        + fixed_flex_edge(style, "border-right-width")?;
+    let margin = fixed_flex_edge(style, "margin-left")?
+        + fixed_flex_edge(style, "margin-right")?;
+    (non_margin.is_finite() && margin.is_finite()).then_some((non_margin, margin))
+}
+
+fn plain_fixed_flex_style(style: &ComputedStyle) -> bool {
+    use render_css::properties::{AspectRatio, Float, Position};
+    crate::solver::resolve::position(Some(style)) == Position::Static
+        && !is_rtl(Some(style))
+        && style.get("writing-mode").is_none_or(|value| value.css_text() == "horizontal-tb")
+        && ["inline-size", "min-inline-size", "max-inline-size", "block-size", "min-block-size", "max-block-size"].into_iter().all(|name| !style.specified(name))
+        && matches!(style.typed("float"), None | Some(TypedPropertyValue::Float(Float::None)))
+        && matches!(style.typed("aspect-ratio"), None | Some(TypedPropertyValue::AspectRatio(AspectRatio::Auto)))
+        && !crate::solver::block::has_size_containment(Some(style))
+        && !crate::solver::block::has_inline_size_containment(Some(style))
+}
+
+fn fixed_nowrap_flex(style: &ComputedStyle) -> bool {
+    use render_css::properties::{Display, DisplayInside};
+    plain_fixed_flex_style(style)
+        && matches!(style.typed("display"), Some(TypedPropertyValue::Display(Display::Normal { inside: DisplayInside::Flex, .. })))
+        && matches!(style.typed("flex-wrap"), None | Some(TypedPropertyValue::FlexWrap(FlexWrap::NoWrap)))
+}
+
+fn plain_html_structural(node: &render_dom::Node) -> bool {
+    // Plain structural elements only; never substitute this proof for a
+    // replaced element, widget or generated content.
+    matches!(node.kind(), render_dom::NodeKind::Element(element)
+        if element.namespace == render_dom::Namespace::Html
+            && matches!(element.local_name.as_str(), "div" | "span" | "section" | "article" | "main" | "header" | "footer" | "nav"))
+}
+
+fn plain_html_leaf(node: &render_dom::Node) -> bool {
+    plain_html_structural(node) && node.children().is_empty()
+}
+
+fn fixed_flex_leaf_outer(style: &ComputedStyle) -> Option<f32> {
+    use render_css::properties::{Display, DisplayInside};
+    if !plain_fixed_flex_style(style)
+        || !matches!(style.typed("display"), Some(TypedPropertyValue::Display(Display::Normal { inside: DisplayInside::Flow | DisplayInside::FlowRoot, list_item: false, .. })))
+        || !Solver::flex_basis_is_auto(Some(style))
+    {
+        return None;
+    }
+    let Some(TypedPropertyValue::Size(Size::LengthPercentage(value))) = style.typed("width") else {
+        return None;
+    };
+    let preferred = fixed_nonnegative_px(value)?;
+    let (min, max) = fixed_flex_min_max(style)?;
+    let (non_margin, margin) = fixed_flex_horizontal_extras(style)?;
+    let preferred = preferred.clamp(min, max);
+    let outer = if matches!(style.typed("box-sizing"), Some(TypedPropertyValue::BoxSizing(BoxSizing::BorderBox))) {
+        preferred.max(non_margin)
+    } else {
+        preferred + non_margin
+    } + margin;
+    outer.is_finite().then_some(outer)
+}
+
 impl Solver<'_> {
+    /// Resolve the supported fixed-leaf nested-flex subset of width:max-content.
+    /// The proof returns the size in the same box convention as the normal
+    /// width resolver; caller constraints and flex distribution stay intact.
+    pub(super) fn resolve_node_width(
+        &mut self,
+        node: FormattingNodeId,
+        style: Option<&ComputedStyle>,
+        basis: Option<f32>,
+        source: Option<NodeId>,
+    ) -> Option<f32> {
+        if let Some(style) = style
+            && matches!(style.typed("width"), Some(TypedPropertyValue::Size(Size::MaxContent)))
+            && let Some(width) = self.fixed_nested_flex_max_content(node, style, source)
+        {
+            return Some(width);
+        }
+        self.resolve_size_against(style, "width", basis, source)
+    }
+
+    fn fixed_nested_flex_max_content(
+        &self,
+        node: FormattingNodeId,
+        style: &ComputedStyle,
+        source: Option<NodeId>,
+    ) -> Option<f32> {
+        let source = source?;
+        let entry = self.formatting.get(node)?;
+        if entry.source != Some(source)
+            || entry.style_source != Some(source)
+            || !matches!(entry.kind, FormattingNodeKind::BlockContainer { context: FormattingContextKind::Flex }
+                | FormattingNodeKind::AtomicInline { context: FormattingContextKind::Flex })
+            || !fixed_nowrap_flex(style)
+            || !Self::flex_basis_is_auto(Some(style))
+            || entry.children.is_empty()
+            || entry.children.len() > 64
+        {
+            return None;
+        }
+        fixed_flex_min_max(style)?;
+        let (non_margin, _) = fixed_flex_horizontal_extras(style)?;
+        let owner = self.dom.node(source)?;
+        let parent_source = owner.parent()?;
+        let parent = self.dom.node(parent_source)?;
+        if !plain_html_structural(owner)
+            || !plain_html_structural(parent)
+            || !fixed_nowrap_flex(self.styles.get(&parent_source)?)
+        {
+            return None;
+        }
+        let mut ancestor = Some(parent_source);
+        for _ in 0..64 {
+            let Some(current) = ancestor else { break };
+            if self.styles.get(&current).is_some_and(|ancestor_style| {
+                ancestor_style.get("writing-mode").is_some_and(|value| {
+                    value.css_text() != "horizontal-tb"
+                })
+            }) {
+                return None;
+            }
+            ancestor = self.dom.parent(current);
+        }
+        if ancestor.is_some() {
+            return None;
+        }
+        let row = !matches!(style.typed("flex-direction"),
+            Some(TypedPropertyValue::FlexDirection(FlexDirection::Column | FlexDirection::ColumnReverse)));
+        let gap = |property| match style.typed(property) {
+            None | Some(TypedPropertyValue::Gap(render_css::properties::Gap::Normal)) => Some(0.0),
+            Some(TypedPropertyValue::Gap(render_css::properties::Gap::LengthPercentage(value))) => fixed_nonnegative_px(value),
+            _ => None,
+        };
+        let horizontal_gap = gap("column-gap")?;
+        gap("row-gap")?;
+        let mut width = 0.0_f32;
+        for child in &entry.children {
+            let child = self.formatting.get(*child)?;
+            let child_source = child.source?;
+            if child.style_source != Some(child_source)
+                || !child.children.is_empty()
+                || !matches!(child.kind, FormattingNodeKind::BlockContainer { context: FormattingContextKind::Block }
+                    | FormattingNodeKind::AtomicInline { context: FormattingContextKind::Block })
+            {
+                return None;
+            }
+            let dom_child = self.dom.node(child_source)?;
+            if dom_child.parent() != Some(source) || !plain_html_leaf(dom_child) {
+                return None;
+            }
+            let contribution = fixed_flex_leaf_outer(self.styles.get(&child_source)?)?;
+            width = if row { width + contribution } else { width.max(contribution) };
+        }
+        if row {
+            width += horizontal_gap * count_as_f32(entry.children.len().saturating_sub(1));
+        }
+        if matches!(style.typed("box-sizing"), Some(TypedPropertyValue::BoxSizing(BoxSizing::BorderBox))) {
+            width += non_margin;
+        }
+        width.is_finite().then_some(width)
+    }
+
     /// Flexbox §4.1: an absolutely positioned child has its main-axis static
     /// position as if it were the sole flex item, with auto margins zero;
     /// cross-axis alignment uses the full container content box and align-self.
@@ -1166,7 +1390,12 @@ impl Solver<'_> {
             }
             Some(TypedPropertyValue::FlexBasis(FlexBasis::Auto)) | None => {
                 let property = if horizontal { "width" } else { "height" };
-                match self.resolve_size_against(style, property, basis_value, source) {
+                let specified = if horizontal {
+                    self.resolve_node_width(node, style, basis_value, source)
+                } else {
+                    self.resolve_size_against(style, property, basis_value, source)
+                };
+                match specified {
                     Some(specified) => {
                         self.flex_basis_content_box(style, specified, horizontal, basis, source)
                     }
@@ -1282,7 +1511,7 @@ impl Solver<'_> {
             } else {
                 self.options.viewport.width
             };
-            let css_width = self.resolve_size(style.as_ref(), "width", width_basis, source);
+            let css_width = self.resolve_node_width(node, style.as_ref(), Some(width_basis), source);
             let css_height = self.resolve_size(
                 style.as_ref(),
                 "height",
@@ -1487,12 +1716,12 @@ impl Solver<'_> {
         // inside a 520px column. A definite (non-percentage) size still caps
         // both measurements, so §4.5's "however wide its contents are" holds.
         let percentage_suggestion = (minimum && horizontal).then_some(basis);
-        match self.resolve_size_against(
-            style.as_ref(),
-            property,
-            percentage_suggestion,
-            entry.source,
-        ) {
+        let specified = if horizontal {
+            self.resolve_node_width(node, style.as_ref(), percentage_suggestion, entry.source)
+        } else {
+            self.resolve_size_against(style.as_ref(), property, percentage_suggestion, entry.source)
+        };
+        match specified {
             // The specified size suggestion is an outer size under
             // `box-sizing: border-box`; this function returns a content size,
             // and the caller adds the padding and border back. Returning the
@@ -1632,7 +1861,7 @@ impl Solver<'_> {
                 style.and_then(|style| style.typed("box-sizing")),
                 Some(TypedPropertyValue::BoxSizing(BoxSizing::BorderBox))
             );
-            match self.resolve_size(style, "width", available, source) {
+            match self.resolve_node_width(node, style, Some(available), source) {
                 // A specified width is already the outer size under
                 // `box-sizing: border-box`; adding the padding and border a
                 // second time turns a 100%-wide item into 100% + extras.
@@ -1704,5 +1933,40 @@ fn aligned_cross_offset(
         (true, true) => free / 2.0,
         (true, false) => free,
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod fixed_nested_max_content_tests {
+    use crate::solver::tests::{find, fragment, pipeline};
+    use crate::solver::LayoutDiagnosticCode;
+
+    #[test]
+    fn nested_fixed_flex_max_content_row_and_column_are_resolved() {
+        let (parsed, _, layout) = pipeline(
+            "<main><section id='row'><div></div><div></div></section><section id='column'><div></div><div></div></section></main>",
+            "main{display:flex;width:400px;align-items:start} section{display:flex;width:max-content;flex-shrink:0;column-gap:6px} #column{flex-direction:column} section div{width:32px;height:20px} section div:last-child{width:44px}",
+            500.0,
+        );
+        for (selector, expected) in [("#row", 82.0), ("#column", 44.0)] {
+            let owner = find(&parsed.dom, selector);
+            assert!((fragment(&layout, owner).rect.size.width - expected).abs() < 0.001);
+            assert!(!layout.diagnostics.iter().any(|diagnostic| diagnostic.node == Some(owner)
+                && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented));
+        }
+    }
+
+    #[test]
+    fn nested_fixed_flex_max_content_exclusions_keep_diagnostics() {
+        let (parsed, _, layout) = pipeline(
+            "<main><section id='percent'><div></div></section><section id='text'><div>abc def</div></section><section id='wrap'><div></div></section></main>",
+            "main{display:flex;width:400px} section{display:flex;width:max-content} section div{width:40px;height:20px} #percent div{width:50%} #wrap{flex-wrap:wrap}",
+            500.0,
+        );
+        for selector in ["#percent", "#text", "#wrap"] {
+            let owner = find(&parsed.dom, selector);
+            assert!(layout.diagnostics.iter().any(|diagnostic| diagnostic.node == Some(owner)
+                && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented));
+        }
     }
 }
