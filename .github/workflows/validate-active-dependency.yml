@@ -1,0 +1,195 @@
+name: Exact current active dependency native UX gate
+on:
+  push:
+    branches: [validation/active-dependency-current]
+permissions:
+  contents: read
+jobs:
+  strict-source:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/active-dependency-current'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          components: clippy, rustfmt
+      - name: Exact source-only candidate strict format, lint, neutrality and workspace tests
+        run: |
+          set -euo pipefail
+          candidate=8892e2617c27b2c48308169c6d5a54f310a86f65
+          test "$(git rev-parse HEAD^1)" = e19babd353e942d633b0cf84fa14a150cee22b47
+          test "$(git rev-parse HEAD^1^1)" = "$candidate"
+          test "$(git rev-parse HEAD^1^1^1)" = 39fa8fe491eba340fc192f0222035317c744b80c
+          test "$(git rev-parse "$candidate^{tree}")" = 02d549d6bd6e684c062adff67adbdcc8e4350bc4
+          source="$(mktemp -d "$RUNNER_TEMP/active-strict-source.XXXXXXXX")"
+          git worktree add --detach "$source" "$candidate"
+          test -z "$(git -C "$source" status --porcelain --untracked-files=all)"
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          cd "$source"
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          python3 tools/check_site_neutrality_test.py
+          python3 tools/check_site_neutrality.py
+          evidence="$RUNNER_TEMP/active-strict-timing"
+          mkdir "$evidence"
+          # All original workspace tests run, unchanged. Serialize the debug
+          # harness to avoid unrelated tests competing with timing assertions.
+          cargo test --workspace --locked -- --test-threads=1 --show-output 2>&1 | tee "$evidence/debug-workspace.log"
+          test "$(grep -cF 'FRACTIONAL_WORKER fixture=' "$evidence/debug-workspace.log")" = 144
+          test "$(grep -cF 'FRACTIONAL_INTEGER_CONTROL ' "$evidence/debug-workspace.log")" = 72
+          test "$(grep -cF 'FRACTIONAL_WORKER_COMPLETE ' "$evidence/debug-workspace.log")" = 1
+          # Repeat the unchanged fractional test in isolated optimized mode.
+          # No test/threshold change, no skipped test and no concurrent test.
+          target="$(mktemp -d "$RUNNER_TEMP/active-fractional-release.XXXXXXXX")"
+          test -z "$(ls -A "$target")"
+          CARGO_TARGET_DIR="$target" cargo test --locked --release -p render-browser --lib compositor::fractional_tests::actual_fractional_worker_matrix_matches_full_raw_reference -- --exact --nocapture --test-threads=1 2>&1 | tee "$evidence/release-fractional.log"
+          test "$(grep -cF 'FRACTIONAL_WORKER fixture=' "$evidence/release-fractional.log")" = 144
+          test "$(grep -cF 'FRACTIONAL_INTEGER_CONTROL ' "$evidence/release-fractional.log")" = 72
+          test "$(grep -cF 'FRACTIONAL_WORKER_COMPLETE ' "$evidence/release-fractional.log")" = 1
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: active-strict-timing-exact
+          path: ${{ runner.temp }}/active-strict-timing
+          if-no-files-found: warn
+          retention-days: 14
+  active-dependency:
+    needs: strict-source
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/active-dependency-current'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify exact baseline, source candidate, trace descendant and validator-only overlay
+        run: |
+          set -euo pipefail
+          baseline=39fa8fe491eba340fc192f0222035317c744b80c
+          candidate=8892e2617c27b2c48308169c6d5a54f310a86f65
+          trace=e19babd353e942d633b0cf84fa14a150cee22b47
+          test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^1)" = e19babd353e942d633b0cf84fa14a150cee22b47
+          test "$(git rev-parse HEAD^1^1)" = "$candidate"
+          test "$(git rev-parse HEAD^1^1^1)" = "$baseline"
+          test "$(git rev-parse "$baseline^{tree}")" = b080ca339698cb5359f2f05f840d5840c0e844de
+          test "$(git rev-parse "$candidate^{tree}")" = 02d549d6bd6e684c062adff67adbdcc8e4350bc4
+          test "$(git rev-parse "$trace^{tree}")" = fe0bb5fcf64e845f57e630800a1c91b73c9748ed
+          test "$(git diff --name-only "$baseline" "$candidate" | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-browser/src/app_tests.rs crates/render-browser/src/page_state.rs crates/render-core/src/document.rs crates/render-css/src/selector.rs | LC_ALL=C sort)"
+          test "$(git diff --name-only "$candidate" "$trace" | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-browser/src/app.rs crates/render-browser/src/app/native_input.rs crates/render-browser/src/click_trace.rs crates/render-browser/src/main.rs crates/render-browser/src/page_state.rs crates/render-browser/src/render_worker.rs | LC_ALL=C sort)"
+          test "$(git diff --name-only "$trace" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validate-active-dependency.yml tools/gfx/active_dependency_validation/asset_reference.json tools/gfx/active_dependency_validation/controls.py tools/gfx/active_dependency_validation/fixtures.py tools/gfx/active_dependency_validation/native.py tools/gfx/active_dependency_validation/observations.py tools/gfx/active_dependency_validation/run.py | LC_ALL=C sort)"
+          mkdir "$RUNNER_TEMP/active-dependency"
+          printf 'baseline=%s\ncandidate=%s\ntrace=%s\noverlay=%s\n' "$baseline" "$candidate" "$trace" "$GITHUB_SHA" > "$RUNNER_TEMP/active-dependency/provenance.txt"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+      - name: Install existing desktop X11 runtime and ordinary build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          packages=(pkg-config libdav1d-dev xvfb xauth libx11-6 libxcb1
+            libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxinerama1
+            libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1
+            libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk python3-pil python3-xlib)
+          sudo apt-get install -y "${packages[@]}"
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'import ctypes; ctypes.CDLL("libxkbcommon-x11.so.0"); print("UX_X11_RUNTIME_LOAD_OK")'
+          { uname -a; lscpu; rustc -vV; cargo --version; dpkg-query -W "${packages[@]}"; } >> "$RUNNER_TEMP/active-dependency/provenance.txt"
+      - name: Build separate exact baseline, candidate and temporary trace release binaries
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/active-dependency"
+          baseline=39fa8fe491eba340fc192f0222035317c744b80c
+          candidate=8892e2617c27b2c48308169c6d5a54f310a86f65
+          trace=e19babd353e942d633b0cf84fa14a150cee22b47
+          for arm in baseline candidate trace; do
+            case "$arm" in
+              baseline) base="$baseline"; tree=b080ca339698cb5359f2f05f840d5840c0e844de ;;
+              candidate) base="$candidate"; tree=02d549d6bd6e684c062adff67adbdcc8e4350bc4 ;;
+              trace) base="$trace"; tree=fe0bb5fcf64e845f57e630800a1c91b73c9748ed ;;
+            esac
+            source="$(mktemp -d "$RUNNER_TEMP/native-click-source-$arm.XXXXXXXX")"
+            target="$(mktemp -d "$RUNNER_TEMP/native-click-target-$arm.XXXXXXXX")"
+            git worktree add --detach "$source" "$base"
+            test "$(git -C "$source" rev-parse HEAD)" = "$base"
+            test "$(git -C "$source" rev-parse HEAD^{tree})" = "$tree"
+            test -z "$(git -C "$source" status --porcelain --untracked-files=all)"
+            test -z "$(ls -A "$target")"
+            cmp "$source/Cargo.lock" "$GITHUB_WORKSPACE/Cargo.lock"
+            sha256sum "$source/Cargo.lock" >> "$output/provenance.txt"
+            if ! (cd "$source" && CARGO_TARGET_DIR="$target" timeout 1200 cargo build --locked --release -p render-browser --bin render-browser --bin render-headless --message-format=json-render-diagnostics) > "$output/$arm-build.jsonl" 2> "$output/$arm-build.stderr"; then
+              cat "$output/$arm-build.stderr"
+              exit 1
+            fi
+            cat "$output/$arm-build.stderr"
+            python3 - "$output/$arm-build.jsonl" "$source" "$target" "$output/$arm-binary.json" "$arm" "$base" "$tree" <<'PYTHON'
+          import hashlib,json,os,sys
+          from pathlib import Path
+          log,source,target,out=map(lambda p:Path(p).resolve(),sys.argv[1:5])
+          arm,commit_sha,tree_sha=sys.argv[5:8]
+          core_fresh=False;finished=False;binaries={}
+          for line in log.read_text().splitlines():
+              obj=json.loads(line)
+              if obj.get("reason")=="build-finished":finished=obj["success"] is True
+              if obj.get("reason")!="compiler-artifact":continue
+              manifest=Path(obj["manifest_path"]).resolve()
+              if manifest==source/"crates/render-core/Cargo.toml" and "lib" in obj["target"]["kind"]:
+                  assert obj["fresh"] is False and obj["profile"]["opt_level"]=="3"
+                  assert all(Path(f).resolve().is_relative_to(target) for f in obj["filenames"])
+                  core_fresh=True
+              if manifest==source/"crates/render-browser/Cargo.toml" and obj["target"]["name"] in ("render-browser","render-headless") and "bin" in obj["target"]["kind"] and obj.get("executable"):
+                  name=obj["target"]["name"];assert name not in binaries and obj["fresh"] is False and obj["profile"]["opt_level"]=="3"
+                  exe=Path(obj["executable"]).resolve();assert exe.is_relative_to(target) and exe.is_file()
+                  with exe.open("rb") as stream:sha=hashlib.file_digest(stream,"sha256").hexdigest()
+                  binaries[name]={"path":str(exe),"sha256":sha}
+                  print(f"UX_GENERATION_FRESH_BINARY arm={arm} binary={name} sha256={sha} target={target}")
+          assert finished and core_fresh and set(binaries)=={"render-browser","render-headless"}
+          out.write_text(json.dumps({"arm":arm,"commit_sha":commit_sha,"tree_sha":tree_sha,"source":str(source),"target":str(target),"binaries":binaries}))
+          with open(os.environ["GITHUB_ENV"],"a") as env:
+              print(f'UX_{arm.upper()}={binaries["render-browser"]["path"]}',file=env)
+              print(f'UX_{arm.upper()}_HEADLESS={binaries["render-headless"]["path"]}',file=env)
+          PYTHON
+            test -z "$(git -C "$source" status --porcelain --untracked-files=all)"
+          done
+      - name: Actual paired uninstrumented A/B, positive held input controls, separate single-generation trace
+        run: |
+          set -euo pipefail
+          test "$UX_BASELINE" != "$UX_CANDIDATE" && test "$UX_CANDIDATE" != "$UX_TRACE"
+          timeout 3600 xvfb-run -a -s "-screen 0 1600x1000x24 -dpi 96 -nolisten tcp" /usr/bin/python3 tools/gfx/active_dependency_validation/run.py --baseline "$UX_BASELINE" --candidate "$UX_CANDIDATE" --trace "$UX_TRACE" --baseline-headless "$UX_BASELINE_HEADLESS" --candidate-headless "$UX_CANDIDATE_HEADLESS" --trace-headless "$UX_TRACE_HEADLESS" --out "$RUNNER_TEMP/active-dependency" 2>&1 | tee "$RUNNER_TEMP/active-dependency/run.log"
+          grep -F 'UX_ACTIVE_DEPENDENCY_COMPLETE ' "$RUNNER_TEMP/active-dependency/run.log"
+          test "$(grep -c '^UX_GENERATION_HEADLESS_EXACT ' "$RUNNER_TEMP/active-dependency/run.log")" = 4
+          test "$(grep -c '^UX_ACTIVE_DEPENDENCY_SUMMARY ' "$RUNNER_TEMP/active-dependency/run.log")" = 6
+          test "$(grep -c '^UX_ASSETS_READY ' "$RUNNER_TEMP/active-dependency/run.log")" = 18
+          test "$(grep -c '^UX_NATIVE_RESTORE_COMPARE ' "$RUNNER_TEMP/active-dependency/run.log")" = 18
+          test "$(grep -c '^UX_NATIVE_PASS ' "$RUNNER_TEMP/active-dependency/run.log")" = 18
+          test "$(grep -c '^UX_ACTIVE_CONTROL_EXACT ' "$RUNNER_TEMP/active-dependency/run.log")" = 8
+          test "$(grep -c '^UX_ACTIVE_CONTROL_PASS ' "$RUNNER_TEMP/active-dependency/run.log")" = 16
+          test "$(grep -c '^UX_ACTIVE_CONTROL_TRACE_PASS ' "$RUNNER_TEMP/active-dependency/run.log")" = 1
+          test "$(grep -c '^UX_SHADOW_CONSERVATIVE_FALLBACK ' "$RUNNER_TEMP/active-dependency/run.log")" = 1
+          test "$(grep -c '^UX_CLICK_STAGE_BATCH ' "$RUNNER_TEMP/active-dependency/run.log")" = 72
+          test "$(grep -c '^UX_CLICK_GENERATION_TRACE ' "$RUNNER_TEMP/active-dependency/run.log")" = 72
+          test "$(grep -c '^UX_ACTIVE_PERF_GATE ' "$RUNNER_TEMP/active-dependency/run.log")" = 8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: active-dependency-native-exact
+          path: ${{ runner.temp }}/active-dependency
+          if-no-files-found: error
+          retention-days: 14
