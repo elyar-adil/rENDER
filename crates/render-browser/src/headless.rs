@@ -1606,7 +1606,10 @@ impl HeadlessSession {
         scaled: &render_core::paint::DisplayList,
     ) {
         let scene = render_core::paint::PaintScene::from_display_list(scaled.clone());
-        for step in [0.0_f32, 200.0, 600.0] {
+        for (index, step) in [0.0_f32, 16.25, 16.5, 200.0, 600.0, 200.0, 0.0]
+            .into_iter()
+            .enumerate()
+        {
             let origin = render_core::layout::PhysicalPoint {
                 x: 0.0,
                 y: step * options.device_scale,
@@ -1614,6 +1617,7 @@ impl HeadlessSession {
             let composited_started = std::time::Instant::now();
             let composited = cache.render(origin, self.fonts.as_ref(), Some(&self.images), None);
             let composited_micros = composited_started.elapsed().as_micros();
+            let full_started = std::time::Instant::now();
             let full = render_core::paint::CpuRasterizer
                 .rasterize_request(
                     render_core::paint::RasterRequest::new(
@@ -1626,8 +1630,11 @@ impl HeadlessSession {
                     &render_core::paint::NoRasterCancellation,
                 )
                 .expect("the debug comparison is not cancelled");
+            let full_micros = full_started.elapsed().as_micros();
+            let band_stats = cache.stats();
             let width = composited.surface.width() as usize;
             let mut mismatched = 0_usize;
+            let mut mismatched_exact = 0_usize;
             let mut bounds: Option<(u32, u32, u32, u32)> = None;
             let mut samples = Vec::new();
             let mut max_delta = 0_u8;
@@ -1645,6 +1652,9 @@ impl HeadlessSession {
                     .max()
                     .unwrap_or(0);
                 max_delta = max_delta.max(delta);
+                if delta != 0 {
+                    mismatched_exact += 1;
+                }
                 if delta <= 1 {
                     continue;
                 }
@@ -1664,14 +1674,21 @@ impl HeadlessSession {
             eprintln!(
                 "render-headless compositor scroll={step} mismatched_pixels={mismatched} max_channel_delta={max_delta} composited_us={composited_micros} bounds={bounds:?} samples={samples:?}"
             );
+            eprintln!(
+                "render-headless scroll-baseline index={index} offset_css={step} compositor_us={composited_micros} full_us={full_micros} mismatched_exact={mismatched_exact} max_delta={max_delta} bands_total={}",
+                band_stats.bands_rasterized
+            );
             if let Ok(directory) = std::env::var("RENDER_DEBUG_COMPOSITOR_DUMP") {
                 let base = std::path::Path::new(&directory);
                 let _ = std::fs::create_dir_all(base);
                 let _ = write_surface_png(
                     &composited.surface,
-                    &base.join(format!("composited-{step}.png")),
+                    &base.join(format!("baseline-composite-{index}.png")),
                 );
-                let _ = write_surface_png(&full.surface, &base.join(format!("full-{step}.png")));
+                let _ = write_surface_png(
+                    &full.surface,
+                    &base.join(format!("baseline-full-{index}.png")),
+                );
             }
         }
     }
