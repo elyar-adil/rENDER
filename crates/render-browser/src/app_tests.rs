@@ -5707,3 +5707,6 @@ fn switching_appearance_invalidates_the_retained_page_raster() {
         "the old raster was painted with the previous palette"
     );
 }
+
+#[path = "scroll_baseline_app_tests.rs"]
+mod scroll_baseline_app_tests;

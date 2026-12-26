@@ -187,6 +187,8 @@ where
                 Some(&control),
             );
             cancellation.check()?;
+            #[cfg(test)]
+            tests::scroll_baseline_after_check(job.identity.tab_id);
             let render_time = started.elapsed();
             let present_time = present_page(&presenter, &output.surface, page_origin);
             Ok(CompositorFrame {
@@ -473,6 +475,63 @@ mod tests {
             worst < Duration::from_secs(2),
             "a 80x60 scroll frame took {worst:?}"
         );
+        worker.shutdown();
+    }
+
+    const SCROLL_BASELINE_TAB: u64 = 0x5c00_011;
+    type CancellationProbe = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    static SCROLL_BASELINE_GATE: Mutex<Option<CancellationProbe>> = Mutex::new(None);
+
+    // Test-only deterministic rendezvous after the actual cancellation check.
+    pub(super) fn scroll_baseline_after_check(tab_id: u64) {
+        if tab_id != SCROLL_BASELINE_TAB {
+            return;
+        }
+        let gate = SCROLL_BASELINE_GATE.lock().expect("probe gate").take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).expect("probe waiter");
+            release.recv_timeout(Duration::from_secs(10)).expect("probe released");
+        }
+    }
+
+    #[test]
+    fn recording_presenter_observes_cancel_after_check() {
+        let fonts = Arc::new(SystemFontBackend::load().expect("system fonts"));
+        let presenter = shared_presenter();
+        let presents = Arc::new(Mutex::new(Vec::new()));
+        install_presenter(&presenter, Arc::clone(&presents));
+        presenter.lock().expect("presenter slot").as_mut().unwrap()
+            .present_full(&vec![0x00ff_ffff; 80 * 70], 80, 70).unwrap();
+        let (entered_sender, entered_receiver) = mpsc::channel();
+        let (release_sender, release_receiver) = mpsc::channel();
+        *SCROLL_BASELINE_GATE.lock().expect("probe gate") = Some((entered_sender, release_receiver));
+        let worker = start_compositor_worker(fonts, presenter, || {}).expect("worker starts");
+        let mut job_identity = identity(1, 40.0);
+        job_identity.tab_id = SCROLL_BASELINE_TAB;
+        worker.submit(RenderJob {
+            identity: job_identity,
+            source_snapshot: Arc::from("neutral-cancel-probe"),
+            payload: CompositorScroll {
+                compositor: compositor(),
+                images: ImageResources::default(),
+                content_height: 160.0,
+                viewport_height: 60.0,
+                page_origin: (0, 10),
+            },
+        }).expect("worker accepts");
+        entered_receiver.recv_timeout(Duration::from_secs(10)).expect("after cancellation check");
+        assert!(presents.lock().unwrap().is_empty());
+        worker.cancel_tab(SCROLL_BASELINE_TAB);
+        release_sender.send(()).expect("release cancellation probe");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut accepted = 0;
+        while worker.is_tab_busy(SCROLL_BASELINE_TAB) {
+            accepted += worker.drain_latest().len();
+            assert!(Instant::now() < deadline, "worker did not settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let count = presents.lock().expect("present log").len();
+        eprintln!("SCROLL_BASELINE_CANCEL_AFTER_CHECK tab={SCROLL_BASELINE_TAB} cancelled=true presented={count} accepted={accepted}");
         worker.shutdown();
     }
 }
