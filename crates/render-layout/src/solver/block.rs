@@ -457,7 +457,7 @@ impl Solver<'_> {
             _ => BoxSizing::ContentBox,
         };
 
-        let css_width = self.resolve_size(style, "width", basis, node.source);
+        let css_width = self.resolve_node_width(node_id, style, Some(basis), node.source);
         // CSS 2 §10.5: against an indefinite containing height a percentage
         // height computes to `auto`; it must never resolve against the
         // tentative 0 used value of a content-sized parent.
