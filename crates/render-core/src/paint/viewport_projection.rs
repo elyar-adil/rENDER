@@ -5,7 +5,7 @@ use std::sync::Arc;
 use render_js::{ElementMetrics, ElementRect, ViewportGeometryProjection};
 
 use super::display_list::{PaintCoordinateSpace, fixed_is_viewport, fragment_coordinate_space};
-use super::sticky::sticky_displacement;
+use super::sticky::sticky_geometry_displacement;
 use crate::css::computed::ComputedStyle;
 use crate::css::properties::{Position, TypedPropertyValue};
 use crate::dom::{Dom, NodeId};
@@ -48,7 +48,7 @@ impl ViewportGeometryProjection for Projection {
             let inherited = step
                 .parent
                 .map_or(PhysicalPoint::default(), |index| displacements[index]);
-            let own = sticky_displacement(&step.constraint, inherited, origin);
+            let own = sticky_geometry_displacement(&step.constraint, inherited, origin);
             displacements.push(PhysicalPoint {
                 x: inherited.x + own.x,
                 y: inherited.y + own.y,
@@ -229,6 +229,38 @@ mod tests {
         let sticky = by_id("sticky");
         let sticky_child = by_id("sticky-child");
         let transformed = by_id("transformed");
+        let sticky_fragment = output
+            .layout
+            .fragments
+            .reachable_fragments()
+            .find(|fragment| {
+                matches!(fragment.kind, FragmentKind::Box(_))
+                    && fragment.source.is_some_and(|node| node.as_u64() == sticky)
+            })
+            .unwrap();
+        let constraint = output
+            .layout
+            .fragments
+            .sticky_constraint(sticky_fragment.id)
+            .unwrap();
+        let offscreen = PhysicalPoint { x: 0.0, y: 600.0 };
+        let paint = super::super::sticky::sticky_displacement(
+            constraint,
+            PhysicalPoint::default(),
+            offscreen,
+        );
+        assert_eq!(
+            paint.y.to_bits(),
+            0.0_f32.to_bits(),
+            "paint cull is unchanged"
+        );
+        let geometry =
+            sticky_geometry_displacement(constraint, PhysicalPoint::default(), offscreen);
+        assert_eq!(
+            geometry.y.to_bits(),
+            320.0_f32.to_bits(),
+            "CSSOM reports the constrained release"
+        );
         for (y, expected_sticky) in [
             (0.0_f32, 130.0_f32),
             (80.0, 50.0),

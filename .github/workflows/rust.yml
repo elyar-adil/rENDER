@@ -511,7 +511,7 @@ jobs:
           candidate="$(git rev-parse HEAD^2)"
           test "$(git rev-parse "$candidate^")" = "$base"
           git diff --name-only "$base" "$candidate" | sort > "$RUNNER_TEMP/pinned-source-paths"
-          printf '%s\n' crates/render-browser/src/app.rs crates/render-browser/src/app_tests.rs crates/render-browser/src/geometry.rs crates/render-browser/src/headless.rs crates/render-browser/src/render_worker.rs crates/render-core/src/document.rs crates/render-core/src/page.rs crates/render-core/src/paint/display_list.rs crates/render-core/src/paint/mod.rs crates/render-core/src/paint/viewport_projection.rs crates/render-js/src/lib.rs crates/render-js/src/runtime/builtins/dom.rs crates/render-js/src/runtime/builtins/global_fns.rs crates/render-js/src/runtime/mod.rs crates/render-js/src/runtime/tests.rs crates/render-js/src/runtime/types.rs | sort > "$RUNNER_TEMP/pinned-source-expected"
+          printf '%s\n' crates/render-browser/src/app.rs crates/render-browser/src/app_tests.rs crates/render-browser/src/geometry.rs crates/render-browser/src/headless.rs crates/render-browser/src/render_worker.rs crates/render-core/src/document.rs crates/render-core/src/page.rs crates/render-core/src/paint/display_list.rs crates/render-core/src/paint/mod.rs crates/render-core/src/paint/sticky.rs crates/render-core/src/paint/viewport_projection.rs crates/render-js/src/lib.rs crates/render-js/src/runtime/builtins/dom.rs crates/render-js/src/runtime/builtins/global_fns.rs crates/render-js/src/runtime/mod.rs crates/render-js/src/runtime/tests.rs crates/render-js/src/runtime/types.rs crates/render-layout/src/lib.rs crates/render-layout/src/sticky.rs | sort > "$RUNNER_TEMP/pinned-source-expected"
           cmp "$RUNNER_TEMP/pinned-source-paths" "$RUNNER_TEMP/pinned-source-expected"
           git diff --name-only "$candidate" HEAD | sort > "$RUNNER_TEMP/pinned-overlay-paths"
           printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml tools/gfx/pinned/fixtures.py tools/gfx/pinned/run_pinned_baseline.py | sort > "$RUNNER_TEMP/pinned-overlay-expected"
@@ -519,7 +519,7 @@ jobs:
           sha256sum tools/gfx/pinned/fixtures.py tools/gfx/pinned/run_pinned_baseline.py
           git diff --exit-code "$base" "$candidate" -- Cargo.lock
           cargo fmt --all --check
-          cargo clippy --locked -p render-js -p render-core -p render-browser --all-targets -- -D warnings
+          cargo clippy --locked -p render-js -p render-layout -p render-core -p render-browser --all-targets -- -D warnings
       - name: Separate fresh old and candidate release binaries
         run: |
           set -euo pipefail
@@ -602,6 +602,7 @@ jobs:
           cd "$RUNNER_TEMP/pinned-candidate-source"
           cargo test --locked --release -p render-js --lib cssom_viewport_projection_is_cached_by_exact_origin_and_revision
           cargo test --locked --release -p render-core --lib viewport_projection::tests::
+          cargo test --locked --release -p render-layout --lib
           cargo test --locked --release -p render-js --lib
           cargo test --locked --release -p render-core --lib
           cargo test --locked --release -p render-browser --lib --bin render-browser

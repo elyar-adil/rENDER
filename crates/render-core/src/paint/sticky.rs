@@ -9,7 +9,8 @@
 use std::collections::BTreeMap;
 
 use crate::layout::{
-    FragmentId, FragmentTree, PhysicalPoint, PhysicalRect, StickyConstraint, sticky_offset,
+    FragmentId, FragmentTree, PhysicalPoint, PhysicalRect, StickyConstraint, sticky_geometry_offset,
+    sticky_offset,
 };
 
 /// The displacement of one sticky box.
@@ -25,6 +26,24 @@ pub(crate) fn sticky_displacement(
     placed_by: PhysicalPoint,
     viewport_origin: PhysicalPoint,
 ) -> PhysicalPoint {
+    sticky_displacement_impl::<false>(constraint, placed_by, viewport_origin)
+}
+
+/// CSSOM geometry cannot discard the clamped displacement of an invisible box.
+#[must_use]
+pub(crate) fn sticky_geometry_displacement(
+    constraint: &StickyConstraint,
+    placed_by: PhysicalPoint,
+    viewport_origin: PhysicalPoint,
+) -> PhysicalPoint {
+    sticky_displacement_impl::<true>(constraint, placed_by, viewport_origin)
+}
+
+fn sticky_displacement_impl<const GEOMETRY: bool>(
+    constraint: &StickyConstraint,
+    placed_by: PhysicalPoint,
+    viewport_origin: PhysicalPoint,
+) -> PhysicalPoint {
     let placed = StickyConstraint {
         margin_rect: translate(constraint.margin_rect, placed_by),
         containing_block: translate(constraint.containing_block, placed_by),
@@ -34,7 +53,11 @@ pub(crate) fn sticky_displacement(
         None => viewport_origin,
         Some(_) => PhysicalPoint::default(),
     };
-    sticky_offset(&placed, scroll)
+    if GEOMETRY {
+        sticky_geometry_offset(&placed, scroll)
+    } else {
+        sticky_offset(&placed, scroll)
+    }
 }
 
 /// The cumulative displacement of every fragment that a sticky box moves,

@@ -106,10 +106,28 @@ pub fn sticky_view_rect(
 /// box's fragment rectangle to get the position to paint it at.
 #[must_use]
 pub fn sticky_offset(constraint: &StickyConstraint, scroll_offset: PhysicalPoint) -> PhysicalPoint {
+    sticky_offset_impl::<true>(constraint, scroll_offset)
+}
+
+/// The same constrained placement for CSSOM geometry, including a box whose
+/// containing block has left the viewport. Paint may cull that invisible
+/// displacement, but a client rectangle must still report its clamped position.
+#[must_use]
+pub fn sticky_geometry_offset(
+    constraint: &StickyConstraint,
+    scroll_offset: PhysicalPoint,
+) -> PhysicalPoint {
+    sticky_offset_impl::<false>(constraint, scroll_offset)
+}
+
+fn sticky_offset_impl<const CULL_OFFSCREEN: bool>(
+    constraint: &StickyConstraint,
+    scroll_offset: PhysicalPoint,
+) -> PhysicalPoint {
     let view = sticky_view_rect(constraint, scroll_offset);
     let box_rect = constraint.margin_rect;
     PhysicalPoint {
-        x: axis_offset(
+        x: axis_offset::<CULL_OFFSCREEN>(
             &constraint.insets,
             true,
             box_rect.origin.x,
@@ -119,7 +137,7 @@ pub fn sticky_offset(constraint: &StickyConstraint, scroll_offset: PhysicalPoint
             constraint.containing_block.origin.x,
             constraint.containing_block.right(),
         ),
-        y: axis_offset(
+        y: axis_offset::<CULL_OFFSCREEN>(
             &constraint.insets,
             false,
             box_rect.origin.y,
@@ -134,19 +152,20 @@ pub fn sticky_offset(constraint: &StickyConstraint, scroll_offset: PhysicalPoint
 
 /// One axis of §4.1.
 ///
-/// A box is only displaced while its containing block is at least partly inside
-/// the sticky view rectangle. That is what keeps a sticky element in a parent
-/// that has been scrolled past, or one that is further down the page than the
+/// With paint culling, a box is only displaced while its containing block is
+/// at least partly inside the sticky view rectangle. That is what keeps a
+/// sticky element in a parent that has been scrolled past, or one that is further down the page than the
 /// scrollport reaches, from being dragged into view instead of scrolling away
 /// with its parent. It costs nothing at the edges of that range: the box is off
 /// the scrollport both before the containing block enters it and after it
-/// leaves, so the displacement never becomes visible in one step.
+/// leaves, so the displacement never becomes visible in one step. Geometry
+/// does not use this cull: the offscreen constrained box remains observable.
 ///
 /// Each inset then constrains its own edge, and the containing block bounds how
 /// far the box may travel on that axis. A box that cannot satisfy both edges of
 /// its containing block is left where layout put it.
 #[allow(clippy::too_many_arguments)]
-fn axis_offset(
+fn axis_offset<const CULL_OFFSCREEN: bool>(
     insets: &StickyInsets,
     horizontal: bool,
     box_start: f32,
@@ -156,7 +175,7 @@ fn axis_offset(
     block_start: f32,
     block_end: f32,
 ) -> f32 {
-    if block_end <= view_start || block_start >= view_end {
+    if CULL_OFFSCREEN && (block_end <= view_start || block_start >= view_end) {
         return 0.0;
     }
     let inward = match (insets.start(horizontal), insets.end(horizontal)) {
