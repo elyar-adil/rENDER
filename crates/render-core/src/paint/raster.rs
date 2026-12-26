@@ -5,7 +5,7 @@
     clippy::cast_sign_loss
 )]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -51,7 +51,9 @@ struct ScaledImageEntry {
 #[derive(Default)]
 struct ScaledImageCache {
     entries: HashMap<ScaledImageKey, ScaledImageEntry>,
-    order: Vec<ScaledImageKey>,
+    /// FIFO eviction order. `VecDeque` keeps eviction O(1) when a busy page
+    /// cycles through many image sizes.
+    order: VecDeque<ScaledImageKey>,
     pixels: usize,
 }
 
@@ -74,7 +76,8 @@ struct PlanarScaleEntry {
 #[derive(Default)]
 struct PlanarScaleCache {
     entries: HashMap<ScaledImageKey, PlanarScaleEntry>,
-    order: Vec<ScaledImageKey>,
+    /// FIFO eviction order. Avoid shifting every key on each eviction.
+    order: VecDeque<ScaledImageKey>,
     pixels: usize,
 }
 const MAX_PLANAR_SCALE_ENTRIES: usize = 4;
@@ -243,12 +246,14 @@ fn scaled_planar_surface(
         if cache.order.is_empty() {
             break;
         }
-        let old = cache.order.remove(0);
+        let Some(old) = cache.order.pop_front() else {
+            break;
+        };
         if let Some(entry) = cache.entries.remove(&old) {
             cache.pixels = cache.pixels.saturating_sub(entry.pixels);
         }
     }
-    cache.order.push(key);
+    cache.order.push_back(key);
     cache.pixels = cache.pixels.saturating_add(pixels);
     cache.entries.insert(
         key,
@@ -361,15 +366,14 @@ fn scaled_image_surface(
     while cache.entries.len() >= MAX_SCALED_IMAGE_ENTRIES
         || cache.pixels.saturating_add(retained_pixels) > MAX_SCALED_IMAGE_PIXELS
     {
-        let Some(evicted) = cache.order.first().copied() else {
+        let Some(evicted) = cache.order.pop_front() else {
             break;
         };
-        cache.order.remove(0);
         if let Some(entry) = cache.entries.remove(&evicted) {
             cache.pixels = cache.pixels.saturating_sub(entry.pixels);
         }
     }
-    cache.order.push(key);
+    cache.order.push_back(key);
     cache.pixels = cache.pixels.saturating_add(retained_pixels);
     cache.entries.insert(
         key,
