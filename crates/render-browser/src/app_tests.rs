@@ -5398,6 +5398,9 @@ fn a_post_form_sends_its_urlencoded_body_and_commits_the_response() {
 
     let received = origin.join().expect("origin thread");
     assert_eq!(received.request_line, "POST /login?next=/home HTTP/1.1");
+    assert_eq!(received.header("sec-fetch-mode"), Some("navigate"));
+    assert_eq!(received.header("sec-fetch-dest"), Some("document"));
+    assert_eq!(received.header("sec-fetch-site"), None);
     assert_eq!(
         received.header("content-type"),
         Some("application/x-www-form-urlencoded")

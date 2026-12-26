@@ -259,7 +259,7 @@ pub struct FetchRequest {
     pub url: Url,
     /// Request method, defaulting to [`HttpMethod::Get`].
     pub method: HttpMethod,
-    /// Extra request headers sent on every hop, verbatim. `Content-Length` is
+    /// Extra headers. Fetch metadata is restricted to trustworthy hops. `Content-Length` is
     /// derived from `body` automatically; see [`RESERVED_HEADERS`] for the
     /// headers a caller must not set.
     pub headers: Vec<(String, String)>,
@@ -331,7 +331,7 @@ impl FetchRequest {
         self
     }
 
-    /// Adds a custom request header sent on every hop. A header of the same
+    /// Adds a custom request header. A header of the same
     /// name set here replaces the transport-managed equivalents (`Accept`,
     /// `Range`, conditional validators); reserved headers
     /// ([`RESERVED_HEADERS`]) are rejected when the request is issued.
@@ -339,6 +339,39 @@ impl FetchRequest {
     pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.headers.push((name.into(), value.into()));
         self
+    }
+
+    /// Decorate a top-level document request before cache lookup. The caller
+    /// may be following a link or submitting a form, so the initiator cannot
+    /// be inferred here. Omit Sec-Fetch-Site until that context is available.
+    #[must_use]
+    pub fn for_document_navigation(mut self) -> Self {
+        for (name, value) in [
+            ("Upgrade-Insecure-Requests", "1"),
+            ("Sec-Fetch-Mode", "navigate"),
+            ("Sec-Fetch-Dest", "document"),
+        ] {
+            if !self
+                .headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case(name))
+            {
+                self.headers.push((name.to_owned(), value.to_owned()));
+            }
+        }
+        self
+    }
+
+    fn headers_for_hop(&self, url: &Url) -> Vec<(String, String)> {
+        let mut headers = self.headers.clone();
+        if url.scheme() != "https" && !is_loopback_target(url) {
+            headers.retain(|(name, _)| {
+                !name
+                    .get(..10)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sec-fetch-"))
+            });
+        }
+        headers
     }
 
     /// Attaches a request body. Rejected at fetch time for methods where
@@ -2156,7 +2189,7 @@ impl HttpTransport {
 
             // Custom headers first so the transport-managed fields below
             // cannot duplicate them; a caller-supplied name wins.
-            let mut hop_headers = request.headers.clone();
+            let mut hop_headers = request.headers_for_hop(&current_url);
             {
                 let mut managed = |name: &str, value: String| {
                     if !hop_headers
@@ -3042,6 +3075,32 @@ mod tests {
         // A failure raised before any I/O has no phase to blame.
         assert_eq!(FetchError::Dns.phase(), None);
         assert_eq!(FetchError::Dns.into_inner(), FetchError::Dns);
+    }
+
+    #[test]
+    fn navigation_metadata_is_scoped_to_trustworthy_document_hops() {
+        let secure = Url::parse("https://example.test/").unwrap();
+        let insecure = Url::parse("http://example.test/").unwrap();
+        let local = Url::parse("http://[::1]:8000/").unwrap();
+        let request = FetchRequest::post(secure.clone())
+            .with_header("sec-fetch-dest", "document")
+            .for_document_navigation()
+            .for_document_navigation();
+        assert_eq!(
+            request.headers,
+            vec![
+                ("sec-fetch-dest".into(), "document".into()),
+                ("Upgrade-Insecure-Requests".into(), "1".into()),
+                ("Sec-Fetch-Mode".into(), "navigate".into()),
+            ]
+        );
+        assert_eq!(
+            request.headers_for_hop(&insecure),
+            vec![("Upgrade-Insecure-Requests".into(), "1".into())]
+        );
+        assert_eq!(request.headers_for_hop(&secure), request.headers);
+        assert_eq!(request.headers_for_hop(&local), request.headers);
+        assert!(FetchRequest::get(secure).headers_for_hop(&local).is_empty());
     }
 
     #[test]

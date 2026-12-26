@@ -1990,6 +1990,7 @@ fn load_document(
     match url.scheme() {
         "http" | "https" => {
             let mut request = FetchRequest::new(load.method, url.clone())
+                .for_document_navigation()
                 .with_accept("text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1");
             if let Some(body) = &load.body {
                 request = request
