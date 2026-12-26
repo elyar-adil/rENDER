@@ -20,20 +20,27 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify exact production base, source-only candidate and validation overlay
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^^)" = ef7fde7f497a1908a6eee1ad53ecbb7f0d3db2ff
-          test "$(git rev-parse HEAD^^{tree})" = 5e9f4ff8271dbf769dd1fed2a629fd6a8c6839a1
-          test "$(git rev-parse HEAD^{tree})" = fcf4e90f3d43522ed73e978267700beb7056b851
-          test "$(git rev-parse HEAD^:crates/render-core/src/paint/raster.rs)" = 894febf8e49603b73ea0d37f6d40301d53df6f07
-          test "$(git rev-parse HEAD^:crates/render-core/src/paint/raster/blur_axis_clipped_tests.rs)" = b94de3e76822d6a5589a87dad0ec1e438f33d4cf
-          test "$(git diff --name-only HEAD^^ HEAD^ | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-core/src/paint/raster.rs crates/render-core/src/paint/raster/blur_axis_clipped_tests.rs | LC_ALL=C sort)"
-          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validate-blur-axis-clipped.yml tools/gfx/blur_axis_ab/effects_fixtures.py tools/gfx/blur_axis_ab/fixtures.py tools/gfx/blur_axis_ab/html_errors_probe.rs tools/gfx/blur_axis_ab/run_ab.py | LC_ALL=C sort)"
+          previous=440c15c5e5f6a963ef0ca525808a5fbe65121e54
+          source=6b58177eff0b52ac925c55501e5debf5957f8adf
+          base=ef7fde7f497a1908a6eee1ad53ecbb7f0d3db2ff
+          test "$(git rev-parse HEAD~1)" = "$previous"
+          test "$(git rev-parse HEAD~2)" = "$source"
+          test "$(git rev-parse HEAD~3)" = "$base"
+          test "$(git rev-parse "${previous}^{tree}")" = 83d4d3cf4f3ecc629bb620911d2822ab23257a8b
+          test "$(git rev-parse "${source}^{tree}")" = fcf4e90f3d43522ed73e978267700beb7056b851
+          test "$(git rev-parse "${base}^{tree}")" = 5e9f4ff8271dbf769dd1fed2a629fd6a8c6839a1
+          test "$(git rev-parse "$source:crates/render-core/src/paint/raster.rs")" = 894febf8e49603b73ea0d37f6d40301d53df6f07
+          test "$(git rev-parse "$source:crates/render-core/src/paint/raster/blur_axis_clipped_tests.rs")" = b94de3e76822d6a5589a87dad0ec1e438f33d4cf
+          test "$(git diff --name-only "$base" "$source" | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-core/src/paint/raster.rs crates/render-core/src/paint/raster/blur_axis_clipped_tests.rs | LC_ALL=C sort)"
+          test "$(git diff --name-only "$source" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validate-blur-axis-clipped.yml tools/gfx/blur_axis_ab/effects_fixtures.py tools/gfx/blur_axis_ab/fixtures.py tools/gfx/blur_axis_ab/html_errors_probe.rs tools/gfx/blur_axis_ab/run_ab.py | LC_ALL=C sort)"
+          test "$(git diff --name-only "$previous" HEAD)" = .github/workflows/validate-blur-axis-clipped.yml
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.101.0
@@ -54,7 +61,7 @@ jobs:
           set -euo pipefail
           test_src="$(mktemp -d "$RUNNER_TEMP/color-source-test.XXXXXXXX")"
           test_target="$(mktemp -d "$RUNNER_TEMP/color-test-target.XXXXXXXX")"
-          candidate="$(git rev-parse HEAD^)"
+          candidate=6b58177eff0b52ac925c55501e5debf5957f8adf
           git worktree add --detach "$test_src" "$candidate"
           test "$(git -C "$test_src" rev-parse HEAD^{tree})" = fcf4e90f3d43522ed73e978267700beb7056b851
           (
@@ -96,7 +103,7 @@ jobs:
               (directory / (name + ".html")).write_bytes(body)
           (directory / "hashes.json").write_text(json.dumps(hashes))
           PYTHON
-          candidate="$(git rev-parse HEAD^)"
+          candidate=6b58177eff0b52ac925c55501e5debf5957f8adf
           git worktree add --detach "$old" ef7fde7f497a1908a6eee1ad53ecbb7f0d3db2ff
           git worktree add --detach "$new" "$candidate"
           test "$(git -C "$old" rev-parse HEAD)" = ef7fde7f497a1908a6eee1ad53ecbb7f0d3db2ff
