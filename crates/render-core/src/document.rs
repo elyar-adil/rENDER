@@ -7556,7 +7556,7 @@ mod tests {
     fn checkbox_paint_tracks_live_states_and_preserves_author_boxes_at_two_scales() {
         for (device_scale, scale) in [(1.0, 1_u32), (2.0, 2)] {
             let mut document = Document::parse(
-                r#"<!doctype html><style>
+                r"<!doctype html><style>
                 html,body { margin:0;background:white }
                 input { display:block;position:absolute;top:10px;width:28px;height:28px;margin:0 }
                 #native { left:10px }
@@ -7575,7 +7575,7 @@ mod tests {
                 <input id=none type=checkbox><input id=custom type=checkbox>
                 <input id=disabled type=checkbox checked disabled>
                 <fieldset disabled><legend><input id=legend type=checkbox checked></legend>
-                <input id=denied type=checkbox checked></fieldset><div id=unrelated></div>"#,
+                <input id=denied type=checkbox checked></fieldset><div id=unrelated></div>",
             );
             let native = target_id(document.dom(), "#native");
             let none = target_id(document.dom(), "#none");
@@ -7655,13 +7655,13 @@ mod tests {
     #[test]
     fn checkbox_widget_respects_transform_clip_opacity_and_dark_scheme() {
         let document = Document::parse(
-            r#"<!doctype html><style>
+            r"<!doctype html><style>
             html,body{margin:0;background:white}
             #box{position:absolute;left:10px;top:10px;margin:0;width:28px;height:28px;
                  transform:translateX(40px);clip-path:inset(0 50% 0 0);opacity:0.5}
             #dark{position:absolute;left:100px;top:10px;margin:0;width:28px;height:28px;
                   color-scheme:dark}
-            </style><input id=box type=checkbox checked><input id=dark type=checkbox checked>"#,
+            </style><input id=box type=checkbox checked><input id=dark type=checkbox checked>",
         );
         let output = document.render_reference(DocumentRenderOptions::default());
         assert_eq!(output.raster.surface.pixel(20, 20), Some(Color::WHITE));

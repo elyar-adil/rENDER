@@ -154,6 +154,15 @@ impl CheckboxVisual {
                 radii,
             }),
         );
+        self.paint_mark(rect, side, &mut emit);
+    }
+
+    fn paint_mark(
+        self,
+        rect: PhysicalRect,
+        side: f32,
+        emit: &mut impl FnMut(PaintPhase, PhysicalRect, DisplayCommand),
+    ) {
         match self.mark {
             Mark::None => {}
             Mark::Indeterminate => {
