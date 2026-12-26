@@ -907,6 +907,12 @@ impl Containment {
     }
 }
 
+// CSS UI 4 §7.2, the checkbox-relevant subset of appearance.
+keyword_enum!(Appearance {
+    None => "none",
+    Auto => "auto",
+    Checkbox => "checkbox",
+});
 keyword_enum!(ObjectFit {
     Fill => "fill",
     Contain => "contain",
@@ -1452,6 +1458,23 @@ pub enum CssColor {
     Alpha(Box<super::color::AlphaColor>),
 }
 
+/// CSS UI 4 §7.1: the inherited accent color or the UA's default.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AccentColor {
+    Auto,
+    Color(CssColor),
+}
+
+impl AccentColor {
+    #[must_use]
+    pub fn to_css(&self) -> String {
+        match self {
+            Self::Auto => "auto".to_owned(),
+            Self::Color(color) => color.to_css(),
+        }
+    }
+}
+
 impl CssColor {
     #[must_use]
     pub fn to_css(&self) -> String {
@@ -1585,6 +1608,8 @@ pub enum TypedPropertyValue {
     TextDecorationStyle(TextDecorationStyle),
     TextDecorationThickness(TextDecorationThickness),
     Color(CssColor),
+    Appearance(Appearance),
+    AccentColor(AccentColor),
     BackgroundImage(String),
     BackgroundRepeat(String),
     BackgroundPosition(String),
@@ -1650,6 +1675,8 @@ impl TypedPropertyValue {
             Self::TextDecorationStyle(_) => "text-decoration-style",
             Self::TextDecorationThickness(_) => "text-decoration-thickness",
             Self::Color(_) => "color",
+            Self::Appearance(_) => "appearance",
+            Self::AccentColor(_) => "accent-color",
             Self::BackgroundImage(_) => "background-image",
             Self::BackgroundRepeat(_) => "background-repeat",
             Self::BackgroundPosition(_) => "background-position",
@@ -1716,6 +1743,8 @@ impl TypedPropertyValue {
             Self::TextDecorationStyle(value) => value.as_str().to_owned(),
             Self::TextDecorationThickness(value) => value.to_css(),
             Self::Color(value) => value.to_css(),
+            Self::Appearance(value) => value.as_str().to_owned(),
+            Self::AccentColor(value) => value.to_css(),
             Self::BackgroundImage(value)
             | Self::BackgroundRepeat(value)
             | Self::BackgroundPosition(value)
@@ -1997,6 +2026,8 @@ fn serialize_grid_tracks(tracks: &[GridTrack]) -> String {
 pub const DECLARED_GRAMMARS: &[&str] = &[
     "display",
     "color",
+    "appearance",
+    "accent-color",
     "background-color",
     "background-image",
     "background-repeat",
@@ -2263,6 +2294,18 @@ fn parse_property<'i>(
         | "border-block-start-color"
         | "border-block-end-color"
         | "text-decoration-color" => parse_color(input).map(TypedPropertyValue::Color),
+        "appearance" => parse_keyword(input, Appearance::parse).map(TypedPropertyValue::Appearance),
+        "accent-color" => {
+            let accent = if input
+                .try_parse(|candidate| candidate.expect_ident_matching("auto"))
+                .is_ok()
+            {
+                AccentColor::Auto
+            } else {
+                AccentColor::Color(parse_color(input)?)
+            };
+            Ok(TypedPropertyValue::AccentColor(accent))
+        }
         "display" => parse_display(input).map(TypedPropertyValue::Display),
         "position" => parse_keyword(input, Position::parse).map(TypedPropertyValue::Position),
         "float" => parse_keyword(input, Float::parse).map(TypedPropertyValue::Float),
@@ -5461,6 +5504,29 @@ mod tests {
         assert_eq!(
             parse("width", "fit-content(calc(50% - 1px))").to_css(),
             "fit-content(calc(50% - 1px))"
+        );
+    }
+
+    #[test]
+    fn parses_checkbox_appearance_and_accent_color() {
+        assert_eq!(parse("appearance", "none").to_css(), "none");
+        assert_eq!(parse("appearance", "AUTO").to_css(), "auto");
+        assert_eq!(parse("appearance", "checkbox").to_css(), "checkbox");
+        assert_eq!(parse("accent-color", "auto").to_css(), "auto");
+        assert_eq!(parse("accent-color", "#123456").to_css(), "rgb(18, 52, 86)");
+        assert_eq!(
+            parse("accent-color", "currentColor").to_css(),
+            "currentcolor"
+        );
+        assert!(
+            parse_typed_property("appearance", "bogus")
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            parse_typed_property("accent-color", "auto red")
+                .unwrap()
+                .is_err()
         );
     }
 

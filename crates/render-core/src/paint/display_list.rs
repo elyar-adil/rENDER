@@ -19,6 +19,7 @@ use crate::layout::{
     is_word_separator, nominal_face,
 };
 
+use super::checkbox::CheckboxVisual;
 use super::color::{Color, SystemPalette};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1708,6 +1709,15 @@ impl<'a> Builder<'a> {
                 coordinate_space,
                 DisplayCommand::BoxShadow(shadow),
             );
+        }
+        if let (Some(dom), Some(node), Some(style)) = (self.dom, fragment.source, style)
+            && let Some(visual) = CheckboxVisual::from_dom(dom, node, style, palette, current_color)
+        {
+            visual.paint(geometry.border_rect(), |phase, bounds, command| {
+                self.push(fragment, phase, bounds, coordinate_space, command);
+            });
+            self.paint_list_marker(fragment, geometry, style, current_color, coordinate_space);
+            return;
         }
         let rounded_background = has_corner_radius(radii);
         if rounded_background {
