@@ -865,10 +865,12 @@ impl PageState {
                         && self.committed_render.is_some_and(|committed| {
                             committed.document_serial == identity.document_serial
                                 && committed.dom_revision == identity.dom_revision
-                                && committed.external_styles_generation == identity.external_styles_generation
+                                && committed.external_styles_generation
+                                    == identity.external_styles_generation
                                 && committed.viewport == identity.viewport
                                 && committed.dark_mode == identity.dark_mode
-                                && committed.device_scale.to_bits() == identity.device_scale.to_bits()
+                                && committed.device_scale.to_bits()
+                                    == identity.device_scale.to_bits()
                         });
                     !fresh || dependencies.active_may_affect()
                 });

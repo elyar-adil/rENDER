@@ -4126,7 +4126,9 @@ fn active_invalidation_updates_chain_and_fails_closed_for_stale_or_dynamic_rules
     // active rule. The DOM revision invalidates the old absence proof.
     assert!(!page.set_active(Some(child)));
     page.page
-        .queue_script("document.getElementById('sheet').sheet.insertRule('div:active { color: blue }', 0)")
+        .queue_script(
+            "document.getElementById('sheet').sheet.insertRule('div:active { color: blue }', 0)",
+        )
         .unwrap();
     assert!(page.run_page_turns().0);
     assert!(page.interaction.active.contains(&child));

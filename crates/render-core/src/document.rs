@@ -3852,9 +3852,8 @@ mod tests {
             let output = document.render_reference(DocumentRenderOptions::default());
             assert!(output.hover_dependencies.active_may_affect(), "{css}");
         }
-        let document = Document::parse(
-            "<!doctype html><style>div:hover { color: red }</style><div>x</div>",
-        );
+        let document =
+            Document::parse("<!doctype html><style>div:hover { color: red }</style><div>x</div>");
         assert!(
             !document
                 .render_reference(DocumentRenderOptions::default())
