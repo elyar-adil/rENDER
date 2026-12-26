@@ -34,7 +34,7 @@ pub use runtime::{
     ElementMetrics, ElementRect, FetchCredentials, FetchOutcome, FormSubmissionRequest,
     GeometryHost, GeometrySnapshot, HistoryRequest, JsMicrotask, JsRuntime, ModuleLoader,
     NavigationRequest, PendingFetch, PendingModuleLoad, ScrollRequest, TimerEntry, TimerHandler,
-    TimerKind, TimerRequest,
+    TimerKind, TimerRequest, ViewportGeometryProjection,
 };
 pub use value::{JsObject, JsSymbol, JsValue, ObjectId, PropertyDescriptor, Realm, RealmId};
 

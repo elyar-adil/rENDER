@@ -137,6 +137,7 @@ impl GeometryHost for GeometryHandle {
         }
         GeometrySnapshot {
             metrics,
+            projection: layout.projection,
             styles: layout.styles,
         }
     }

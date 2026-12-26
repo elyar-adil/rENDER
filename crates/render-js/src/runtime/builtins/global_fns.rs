@@ -335,6 +335,17 @@ impl JsRuntime {
             NativeFunction::GetClientRects => {
                 let node = self.require_node(receiver)?;
                 self.ensure_element_geometry(dom);
+                if let Some(metrics) = self.projected_element_metrics(node) {
+                    let borders = metrics
+                        .fragmented_borders
+                        .clone()
+                        .unwrap_or_else(|| vec![metrics.border]);
+                    let rects = borders
+                        .into_iter()
+                        .map(|rect| self.rect_value(rect))
+                        .collect::<Vec<_>>();
+                    return Ok(JsValue::Object(self.create_array_from_values(&rects)?));
+                }
                 let borders = self
                     .element_metrics
                     .get(&node.as_u64())

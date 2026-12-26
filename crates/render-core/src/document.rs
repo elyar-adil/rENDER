@@ -2724,11 +2724,23 @@ pub fn element_metrics_from_layout(
     result
 }
 
+/// Build the exact paint-relative CSSOM projection, leaving document-space metrics intact.
+#[must_use]
+pub fn viewport_geometry_projection(
+    dom: &Dom,
+    formatting: &FormattingTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    fragments: &crate::layout::FragmentTree,
+) -> Option<std::sync::Arc<dyn render_js::ViewportGeometryProjection>> {
+    crate::paint::viewport_projection::build(dom, formatting, styles, fragments)
+}
+
 /// The style map is moved out of the same preparation used for the layout;
 /// CSSOM View offset geometry must not recompute styles or use a prior frame.
 pub struct CssomLayoutSnapshot {
     pub layout: LayoutOutput,
     pub styles: BTreeMap<NodeId, ComputedStyle>,
+    pub projection: Option<std::sync::Arc<dyn render_js::ViewportGeometryProjection>>,
 }
 
 /// A synchronous layout snapshot for script geometry APIs, without display-list
@@ -2767,9 +2779,16 @@ pub fn layout_document_geometry(
         },
         transitions,
     );
+    let projection = viewport_geometry_projection(
+        dom,
+        &prepared.formatting,
+        &prepared.styles,
+        &prepared.layout.fragments,
+    );
     CssomLayoutSnapshot {
         layout: prepared.layout,
         styles: prepared.styles,
+        projection,
     }
 }
 
