@@ -1238,10 +1238,12 @@ impl BrowserApp {
                 page.display_list = Some(display_list);
             }
             if let Some(paint_scene) = frame.paint_scene {
+                // A full paint scene owns its optional retained band cache.
+                // If the new scene cannot be composited, do not keep the old
+                // scene's bands. Raster-only results carry neither and keep
+                // the already accepted pair.
                 page.paint_scene = Some(paint_scene);
-            }
-            if let Some(compositor) = frame.compositor {
-                page.compositor = Some(compositor);
+                page.compositor = frame.compositor;
             }
             if let Some(geometry) = frame.geometry.clone() {
                 page.geometry = geometry;
