@@ -217,6 +217,30 @@ const PAGE_DRAG_THRESHOLD_CSS_PX: f32 = 2.0;
 /// command queue is full. The two crates share the wording by contract.
 const NETWORK_QUEUE_FULL_MESSAGE: &str = "network worker queue is full";
 
+/// Adds the Fetch Metadata headers used for a top-level document navigation.
+///
+/// Chromium sends these headers for address-bar, link and form navigations.
+/// Keeping them at the browser-shell boundary avoids accidentally attaching
+/// navigation-only metadata to script, image or stylesheet requests.
+fn navigation_request(request: FetchRequest) -> FetchRequest {
+    let mut request = request;
+    for (name, value) in [
+        ("Sec-Fetch-Site", "none"),
+        ("Sec-Fetch-Mode", "navigate"),
+        ("Sec-Fetch-Dest", "document"),
+        ("Upgrade-Insecure-Requests", "1"),
+    ] {
+        if !request
+            .headers
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        {
+            request = request.with_header(name, value);
+        }
+    }
+    request
+}
+
 /// A `fetch()` or XHR transfer the shell carries out for a page.
 pub(super) struct PendingPageFetch {
     tab: TabId,
@@ -2675,8 +2699,9 @@ impl BrowserApp {
     }
 
     pub(super) fn start_network_navigation(&mut self, id: TabId, url: Url) {
-        let request =
-            FetchRequest::get(url.clone()).with_accept("text/html,text/plain;q=0.8,*/*;q=0.1");
+        let request = navigation_request(
+            FetchRequest::get(url.clone()).with_accept("text/html,text/plain;q=0.8,*/*;q=0.1"),
+        );
         let request = self.cookies.decorate_request(request);
         let handle = self.submit_cached_fetch(request);
         self.begin_network_navigation(id, url, handle);
@@ -2704,7 +2729,7 @@ impl BrowserApp {
             );
             return;
         }
-        let request = FetchRequest::new(HttpMethod::Post, url.clone())
+        let request = navigation_request(FetchRequest::new(HttpMethod::Post, url.clone()))
             .with_header("Content-Type", "application/x-www-form-urlencoded")
             .with_body(body)
             .with_accept("text/html,text/plain;q=0.8,*/*;q=0.1");
@@ -7545,6 +7570,47 @@ pub(super) fn css_content_viewport(
 pub(super) fn finite_f32(value: f64) -> f32 {
     debug_assert!(value.is_finite());
     value as f32
+}
+
+#[cfg(test)]
+mod navigation_request_tests {
+    use super::navigation_request;
+    use render_net::{FetchRequest, Url};
+
+    #[test]
+    fn adds_fetch_metadata_for_top_level_documents() {
+        let request = navigation_request(FetchRequest::get(
+            Url::parse("https://example.test/").expect("URL"),
+        ));
+        assert_eq!(
+            request.headers,
+            vec![
+                ("Sec-Fetch-Site".to_owned(), "none".to_owned()),
+                ("Sec-Fetch-Mode".to_owned(), "navigate".to_owned()),
+                ("Sec-Fetch-Dest".to_owned(), "document".to_owned()),
+                ("Upgrade-Insecure-Requests".to_owned(), "1".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn caller_headers_are_preserved_without_duplicate_metadata() {
+        let request = navigation_request(
+            FetchRequest::get(Url::parse("https://example.test/").expect("URL"))
+                .with_header("Sec-Fetch-Dest", "document")
+                .with_header("X-Test", "ok"),
+        );
+        assert_eq!(
+            request
+                .headers
+                .iter()
+                .filter(|(name, _)| name.eq_ignore_ascii_case("sec-fetch-dest"))
+                .count(),
+            1,
+            "navigation metadata should not duplicate a caller-provided header"
+        );
+        assert!(request.headers.iter().any(|(name, value)| name == "X-Test" && value == "ok"));
+    }
 }
 
 pub(super) const fn theme_from_winit(theme: Theme) -> ChromeTheme {
