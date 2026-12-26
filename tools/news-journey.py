@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
 import subprocess as sp
 import sys
 import threading
@@ -88,6 +89,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def deny(self, code=403):
+        self.close_connection = True
         self.server.record(self.command, self.path, self.headers.get("Host"), code)
         self.send_response(code)
         self.send_header("Content-Length", "0")
@@ -95,7 +97,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_CONNECT(self):
-        self.deny()
+        # ureq uses CONNECT for explicit HTTP proxies, including for HTTP
+        # loopback URLs. This is NOT a forwarding tunnel. Only the exact
+        # existing literal loopback authority is accepted, and the next
+        # request is parsed here by the same strict immutable allowlist.
+        # No outbound socket, DNS, alternate authority, TLS or nested CONNECT.
+        if (getattr(self, "local_connect", False)
+                or self.path != self.server.host
+                or self.headers.get("Host") != self.server.host
+                or self.headers.get("Transfer-Encoding") is not None
+                or self.headers.get("Content-Length") not in (None, "0")):
+            return self.deny()
+        self.local_connect = True
+        self.server.record(self.command, self.path, self.headers.get("Host"), 200)
+        self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        self.wfile.flush()
+        self.connection.settimeout(5)
+        self.close_connection = False
 
     def do_POST(self):
         self.deny(405)
@@ -116,7 +134,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             target = urlsplit(self.path)
         except ValueError:
             return self.deny()
-        if (self.headers.get("Host") != self.server.host or target.query
+        if (self.headers.get("Transfer-Encoding") is not None
+                or self.headers.get("Content-Length") not in (None, "0")
+                or self.headers.get("Host") != self.server.host or target.query
                 or target.fragment or target.username or target.password):
             return self.deny()
         if target.scheme or target.netloc:
@@ -127,6 +147,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         raw = self.server.files.get(target.path)
         if raw is None:
             return self.deny(404)
+        self.close_connection = True
         self.server.record(self.command, self.path, self.headers.get("Host"), 200)
         self.send_response(200)
         self.send_header("Content-Type", MIME[Path(target.path).suffix])
@@ -164,7 +185,33 @@ def canary(server):
             assert result.getheader("Location") is None
         finally:
             connection.close()
-    print("Closed origin/proxy canaries PASS", len(checks), flush=True)
+    # Same-connection CONNECT parsing, tested over actual local TCP; no
+    # upstream socket exists in the server. After CONNECT, allow only exact
+    # local known static bytes. Wrong hosts/paths/nested CONNECT remain denied.
+    inside = [
+        ("GET", path, server.host, 200),
+        ("GET", "/unlisted.css", server.host, 404),
+        ("GET", "http://deny.invalid/style.css", "deny.invalid", 403),
+        ("GET", path, "deny.invalid", 403),
+        ("CONNECT", server.host, server.host, 403),
+    ]
+    for method, target, host, expected in inside:
+        with socket.create_connection(("127.0.0.1", server.server_port), timeout=5) as connection:
+            connection.sendall(f"CONNECT {server.host} HTTP/1.1\r\nHost: {server.host}\r\n\r\n".encode())
+            accepted = b""
+            while not accepted.endswith(b"\r\n\r\n"):
+                chunk = connection.recv(1)
+                assert chunk and len(accepted) < 512, accepted
+                accepted += chunk
+            assert accepted == b"HTTP/1.1 200 Connection Established\r\n\r\n", accepted
+            connection.sendall(f"{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode())
+            result = http.client.HTTPResponse(connection)
+            result.begin()
+            assert result.status == expected, (method, target, result.status)
+            raw = result.read()
+            assert raw == (server.files[path] if expected == 200 else b"")
+            assert result.getheader("Location") is None
+    print("Closed origin/proxy canaries PASS", len(checks)+len(inside), flush=True)
 
 
 def verify_http_bytes(server):
@@ -194,9 +241,10 @@ def ocr(path):
     words = []
     lines = {}
     for x in csv.DictReader(io.StringIO(raw), delimiter="\t"):
-        if not x["text"].strip() or float(x["conf"]) < 35:
+        word = (x.get("text") or "").strip()
+        if not word or float(x["conf"]) < 35:
             continue
-        item = {"text": x["text"], "x": int(x["left"]), "y": int(x["top"]),
+        item = {"text": word, "x": int(x["left"]), "y": int(x["top"]),
                 "w": int(x["width"]), "h": int(x["height"]), "confidence": float(x["conf"])}
         words.append(item)
         key = tuple(x[k] for k in ("page_num", "block_num", "par_num", "line_num"))
@@ -373,7 +421,7 @@ def actual_chrome(binary, url, app, target, out):
 
 def actual_native(binary, url, app, target, out, reference):
     from PIL import Image, ImageChops, ImageStat
-    profile = out/"native-profile"
+    profile = (out/"native-profile").resolve()
     profile.mkdir()
     (profile/"proxy.txt").write_text("# rENDER proxy v1\n" + target + "\n")
     env = {**os.environ, "RENDER_PROFILE_DIR": str(profile), "RENDER_DEBUG_FRAME": "1",
@@ -393,6 +441,7 @@ def actual_native(binary, url, app, target, out, reference):
                 except AssertionError:
                     time.sleep(.5)
             assert xid, "native browser window not found"
+            assert "saved HTTP proxy applied" in (out/"native.log").read_text(errors="replace"), "native explicit proxy not confirmed"
             cmd("xdotool", "windowmove", xid, 0, 0)
             cmd("xdotool", "windowsize", xid, WIDTH, HEIGHT+CHROME_HEIGHT)
             cmd("xdotool", "windowfocus", "--sync", xid)
@@ -452,7 +501,6 @@ def actual_native(binary, url, app, target, out, reference):
                 # parity: readable landmark placement + coarse scene similarity.
                 assert result["dx"]<=80 and result["dy"]<=80 and result["coarse_rgb_mean_abs"]<=.12, ("visual mismatch",name,result)
             first = capture("home", LANDMARKS["home"][0], timeout=90)
-            assert "saved HTTP proxy applied" in (out/"native.log").read_text(errors="replace"), "native explicit proxy not confirmed"
             assert reference.get("passed"), "independent Chrome trajectory unverified; native initial frame only"
             report["start_address"] = address()
             assert report["start_address"] == reference["pages"]["home"]["url"], report["start_address"]
