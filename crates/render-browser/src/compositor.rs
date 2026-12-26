@@ -401,11 +401,10 @@ mod tests {
             .present_full(&vec![0x00ff_ffff; 80 * 70], 80, 70)
             .expect("the base window frame is presentable");
         let (sender, receiver) = mpsc::channel();
-        let worker =
-            start_compositor_worker(Arc::clone(&fonts), move || {
-                let _ = sender.send(());
-            })
-            .expect("the compositor worker starts");
+        let worker = start_compositor_worker(Arc::clone(&fonts), move || {
+            let _ = sender.send(());
+        })
+        .expect("the compositor worker starts");
         let cache = compositor();
         let caller = std::thread::current().id();
         let mut worst = Duration::ZERO;
@@ -534,7 +533,10 @@ mod tests {
         }
         let count = presents.lock().expect("present log").len();
         assert_eq!(count, 0, "cancelled work must never reach the sink");
-        assert_eq!(accepted, 0, "cancelled work must never publish a completion");
+        assert_eq!(
+            accepted, 0,
+            "cancelled work must never publish a completion"
+        );
         eprintln!(
             "SCROLL_ACCEPTED_CANCEL_AFTER_CHECK tab={SCROLL_ACCEPTED_TAB} cancelled=true presented={count} accepted={accepted}"
         );

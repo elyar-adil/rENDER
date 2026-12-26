@@ -191,7 +191,10 @@ fn intermediate_scroll_never_replaces_latest_requested_frame() {
         "intermediate must never be presented"
     );
     assert_eq!(
-        next.expect("latest job scheduled").scroll_offset.y.to_bits(),
+        next.expect("latest job scheduled")
+            .scroll_offset
+            .y
+            .to_bits(),
         latest.to_bits()
     );
     wait_for(|| {
@@ -246,15 +249,16 @@ fn navigation_drops_completed_old_document_without_presentation() {
     drop(guard);
     wait_for(|| {
         app.poll_compositor_worker();
-        !app
-            .compositor_worker
+        !app.compositor_worker
             .as_ref()
             .expect("worker")
             .is_tab_busy(tab.as_u64())
     });
     assert_eq!(app.pages[&tab].frame, new_frame);
     assert!(presents.lock().expect("log").is_empty());
-    eprintln!("SCROLL_ACCEPTED_NAVIGATION old_document={old_document} new_document={new_document} presentations=0");
+    eprintln!(
+        "SCROLL_ACCEPTED_NAVIGATION old_document={old_document} new_document={new_document} presentations=0"
+    );
 }
 
 #[test]

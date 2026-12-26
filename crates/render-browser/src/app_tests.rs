@@ -2152,7 +2152,11 @@ fn a_scroll_frame_composites_while_the_render_worker_is_blocked() {
         "the committed compositor frame clears its expected identity"
     );
     let presents = presents.lock().expect("present log");
-    assert_eq!(presents.len(), 1, "the app presented exactly one accepted page");
+    assert_eq!(
+        presents.len(),
+        1,
+        "the app presented exactly one accepted page"
+    );
     assert_eq!(
         presents[0],
         (0, app.layout.as_ref().expect("layout").chrome_height),
@@ -2177,10 +2181,8 @@ fn newer_compositor_offset_does_not_lose_an_inflight_style_frame() {
         worker,
         Arc::clone(&fonts),
     );
-    app.compositor_worker = Some(
-        render_browser::compositor::start_compositor_worker(fonts, || {})
-        .unwrap(),
-    );
+    app.compositor_worker =
+        Some(render_browser::compositor::start_compositor_worker(fonts, || {}).unwrap());
     let viewport = RENDER_TEST_VIEWPORT;
     let chrome_height = app.layout.as_ref().expect("layout").chrome_height;
     app.frame_size = WindowSize::new(viewport.width, viewport.height + chrome_height);
@@ -5629,7 +5631,7 @@ fn a_hover_change_during_scroll_keeps_the_composited_frame() {
         headless_app_with_render_worker("<main>scroll</main>", worker, Arc::clone(&fonts));
     app.compositor_worker = Some(
         render_browser::compositor::start_compositor_worker(fonts, || {})
-        .expect("compositor worker starts"),
+            .expect("compositor worker starts"),
     );
     let chrome_height = app.layout.as_ref().expect("chrome layout").chrome_height;
     app.cursor = Point {

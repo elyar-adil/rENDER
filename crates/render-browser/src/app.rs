@@ -1038,7 +1038,8 @@ impl BrowserApp {
             Ok(frame)
                 if current
                     && frame.content_height.to_bits() == page.scroll.content_height().to_bits()
-                    && frame.viewport_height.to_bits() == page.scroll.viewport_height().to_bits() =>
+                    && frame.viewport_height.to_bits()
+                        == page.scroll.viewport_height().to_bits() =>
             {
                 frame
             }
