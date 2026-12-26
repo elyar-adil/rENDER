@@ -30,7 +30,9 @@ use crate::css::transition::{
 use crate::dom::{Dom, DomRevision, ElementData, Namespace, Node, NodeId, NodeKind};
 use crate::font_face::{FontFaceSheet, FontFaceSource, parse_font_faces};
 use crate::html::{HtmlParseError, QuirksMode, parse_document_with_scripting, serialize_html_node};
-use crate::image::inline_svg::used_size::{Discovery as SvgDiscovery, RasterPlan};
+use crate::image::inline_svg::used_size::{
+    Discovery as SvgDiscovery, FixedSizeDiagnostics, RasterPlan,
+};
 use crate::image::inline_svg::{
     InlineSvgDiagnostic, InlineSvgDiscovery, discover_inline_svgs_with_colors_at_scale,
     svg_geometry,
@@ -2336,13 +2338,15 @@ fn prepare_layout(
     // other image resource.
     let limits = ImageLimits::default();
     let color = |node| computed_text_color(&styles, node);
-    let discovery = RasterPlan::discover(
+    let mut fixed_size_diagnostics = stage_timing.then(FixedSizeDiagnostics::default);
+    let discovery = RasterPlan::discover_with_size_diagnostics(
         dom,
         &styles,
         environment.images,
         limits,
         color,
         options.device_scale,
+        fixed_size_diagnostics.as_mut(),
     );
     let discovery_time = stage_elapsed("inline-svg-discovery", &mut stage_mark);
     let formatting =
@@ -2435,6 +2439,9 @@ fn prepare_layout(
     };
     stages.inline_svg = stage_micros(svg_time);
     stages.layout = stage_micros(layout_time);
+    if let Some(report) = fixed_size_diagnostics {
+        report.report(dom, &layout, options.device_scale, options.scroll_offset);
+    }
     if stage_timing {
         eprintln!("stage inline-svg: {svg_time:?}");
         eprintln!("stage layout: {layout_time:?}");
