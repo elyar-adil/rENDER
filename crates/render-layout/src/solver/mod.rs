@@ -960,10 +960,12 @@ impl Solver<'_> {
             );
             let targeted = counts
                 .iter()
-                .filter(|(key, _)| key.property == "Width"
-                    && key.keyword == "MaxContent"
-                    && key.owner_display == "Flex"
-                    && key.parent_display == "Flex")
+                .filter(|(key, _)| {
+                    key.property == "Width"
+                        && key.keyword == "MaxContent"
+                        && key.owner_display == "Flex"
+                        && key.parent_display == "Flex"
+                })
                 .map(|(_, count)| *count)
                 .sum::<usize>();
             let classified = observations.fixed_flex.values().sum::<usize>();

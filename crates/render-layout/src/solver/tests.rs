@@ -132,12 +132,20 @@ fn fixed_flex_scope_observation_preserves_ordered_diagnostics_and_geometry() {
     assert_eq!(off, on);
     for selector in ["#text", "#percent"] {
         let source = find(&parsed.dom, selector);
-        assert!(off.diagnostics.iter().any(|diagnostic| diagnostic.node == Some(source)
-            && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented));
+        assert!(
+            off.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.node == Some(source)
+                    && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented)
+        );
     }
     let fixed = find(&parsed.dom, "#fixed");
-    assert!(!off.diagnostics.iter().any(|diagnostic| diagnostic.node == Some(fixed)
-        && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented));
+    assert!(
+        !off.diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.node == Some(fixed)
+                && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented)
+    );
 }
 
 #[test]

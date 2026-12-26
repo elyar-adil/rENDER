@@ -23,12 +23,12 @@ jobs:
       - name: Verify exact diagnostics-only source and unchanged production layout/cache/graphics/lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^^{tree})" = 090ee7c593f08a0500744cebeb018239b7637875
-          test "$(git rev-parse HEAD^^)" = 4f6ccf02f89a30378677081a0ce17ec48685ec67
-          test "$(git rev-parse HEAD:crates/render-layout/src/solver/mod.rs)" = d12d64e3c7dac0c0f829c3da81fcec6c6a178308
+          test "$(git rev-parse HEAD^2^{tree})" = b55a0013b8e7b512fde5d29c683bb8c6bfa7634f
+          test "$(git rev-parse HEAD^2^)" = 4f6ccf02f89a30378677081a0ce17ec48685ec67
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/mod.rs)" = 1bf841883da4daca035cb67a7af3736d92ec513c
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/resolve.rs)" = 148887dda14c908d54c275eda6fdb0031e3d176a
-          test "$(git rev-parse HEAD:crates/render-layout/src/solver/flex.rs)" = aca949d1453e40068638e3e9e157c6643339c7cd
-          test "$(git rev-parse HEAD:crates/render-layout/src/solver/tests.rs)" = 5d676608b44c0ed75521283065c916358e81210e
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/flex.rs)" = 8d7b9a92c49e4c3bc619ebec778040c2c9324abd
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/tests.rs)" = 1459e9a5a00375725b5cf1d39cea53a87cb5d278
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/block.rs)" = 811ab235102d0f126c85e41e3d36ff9d807cc3cf
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/inline.rs)" = 3a367097f24966bf0264b9fd2529982e1ec2eac2
           test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 2caaade3dc73753270fba2f8fddf027819936b89
@@ -43,6 +43,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: fixed-flex-scope-observation
+      - name: Formatting
+        id: formatting
+        if: always()
+        run: cargo fmt --all --check
+      - name: Strict lint
+        id: strict_lint
+        if: always()
+        run: cargo clippy --locked -p render-layout -p render-core --all-targets -- -D warnings
       - name: Actual release observer on-off ordered diagnostic and full engines
         run: |
           set -euo pipefail
@@ -107,18 +115,12 @@ jobs:
               assert a==b
           PYTHON
       - name: Full existing CSS Display Grid Flexbox WPT no-regression
-        if: always()
+        if: always() && steps.formatting.outcome == 'success' && steps.strict_lint.outcome == 'success'
         run: |
           set -euo pipefail
           for suite in css-display css-grid-alignment css-flexbox-abspos; do
             RENDER_WPT_ROOT="$RUNNER_TEMP/wpt" RENDER_WPT_MANIFEST="$PWD/fixed-scope-evidence/css-$suite.tsv" RENDER_WPT_BASELINE="$PWD/crates/render-browser/tests/wpt-$suite-baseline.tsv" cargo test --locked --release -p render-browser --test wpt_reftests -- --ignored --exact official_wpt_reftests --nocapture | tee "fixed-scope-evidence/$suite.log"
           done
-      - name: Formatting
-        if: always()
-        run: cargo fmt --all --check
-      - name: Strict lint
-        if: always()
-        run: cargo clippy --locked -p render-layout -p render-core --all-targets -- -D warnings
       - name: Site neutrality and lock
         if: always()
         run: |
@@ -140,8 +142,8 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/fixed-scope-candidate" fixed-scope-executable/render-headless
           (cd fixed-scope-executable && sha256sum render-headless > SHA256SUMS)
           git rev-parse HEAD > fixed-scope-executable/child-commit.txt
-          git rev-parse HEAD^ > fixed-scope-executable/source-commit.txt
-          git rev-parse HEAD^^{tree} > fixed-scope-executable/source-tree.txt
+          git rev-parse HEAD^2 > fixed-scope-executable/source-commit.txt
+          git rev-parse HEAD^2^{tree} > fixed-scope-executable/source-tree.txt
           python - <<'PYTHON'
           import json
           from pathlib import Path

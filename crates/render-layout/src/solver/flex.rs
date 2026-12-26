@@ -379,7 +379,10 @@ impl Solver<'_> {
         let Some(entry) = owner else {
             return R::MissingFormatting;
         };
-        if self.fixed_nested_flex_max_content(entry.id, style, Some(source)).is_some() {
+        if self
+            .fixed_nested_flex_max_content(entry.id, style, Some(source))
+            .is_some()
+        {
             // A valid proof and a real diagnostic means the caller did not
             // take the node-aware width route; don't mistake it for content.
             return R::WouldPassUnrouted;
@@ -408,8 +411,11 @@ impl Solver<'_> {
         if entry.style_source != Some(source)
             || !matches!(
                 entry.kind,
-                FormattingNodeKind::BlockContainer { context: FormattingContextKind::Flex }
-                | FormattingNodeKind::AtomicInline { context: FormattingContextKind::Flex }
+                FormattingNodeKind::BlockContainer {
+                    context: FormattingContextKind::Flex
+                } | FormattingNodeKind::AtomicInline {
+                    context: FormattingContextKind::Flex
+                }
             )
         {
             return Some(R::OwnerContextOrIdentity);
@@ -444,14 +450,20 @@ impl Solver<'_> {
         if !plain_html_structural(owner) || !plain_html_structural(parent) {
             return Some(R::OwnerOrParentStructure);
         }
-        if !self.styles.get(&parent_source).is_some_and(fixed_nowrap_flex) {
+        if !self
+            .styles
+            .get(&parent_source)
+            .is_some_and(fixed_nowrap_flex)
+        {
             return Some(R::ParentPhysicalOrWrap);
         }
         let mut ancestor = Some(parent_source);
         for _ in 0..64 {
             let Some(current) = ancestor else { break };
             if self.styles.get(&current).is_some_and(|ancestor_style| {
-                ancestor_style.get("writing-mode").is_some_and(|value| value.css_text() != "horizontal-tb")
+                ancestor_style
+                    .get("writing-mode")
+                    .is_some_and(|value| value.css_text() != "horizontal-tb")
             }) {
                 return Some(R::AncestorWritingOrDepth);
             }
@@ -460,14 +472,16 @@ impl Solver<'_> {
         if ancestor.is_some() {
             return Some(R::AncestorWritingOrDepth);
         }
-        if ["column-gap", "row-gap"].into_iter().any(|property| {
-            match style.typed(property) {
+        if ["column-gap", "row-gap"]
+            .into_iter()
+            .any(|property| match style.typed(property) {
                 None | Some(TypedPropertyValue::Gap(render_css::properties::Gap::Normal)) => false,
-                Some(TypedPropertyValue::Gap(render_css::properties::Gap::LengthPercentage(value))) =>
-                    fixed_nonnegative_px(value).is_none(),
+                Some(TypedPropertyValue::Gap(render_css::properties::Gap::LengthPercentage(
+                    value,
+                ))) => fixed_nonnegative_px(value).is_none(),
                 _ => true,
-            }
-        }) {
+            })
+        {
             return Some(R::OwnerGap);
         }
         None
@@ -487,12 +501,21 @@ impl Solver<'_> {
             return Some(R::ChildAnonymousOrIdentity);
         }
         match child.kind {
-            FormattingNodeKind::BlockContainer { context: FormattingContextKind::Flex }
-            | FormattingNodeKind::AtomicInline { context: FormattingContextKind::Flex } => return Some(R::ChildNestedFlex),
-            FormattingNodeKind::BlockContainer { context: FormattingContextKind::Block }
-            | FormattingNodeKind::AtomicInline { context: FormattingContextKind::Block } => {}
-            FormattingNodeKind::BlockContainer { .. } | FormattingNodeKind::AtomicInline { .. } =>
-                return Some(R::ChildNestedOtherContext),
+            FormattingNodeKind::BlockContainer {
+                context: FormattingContextKind::Flex,
+            }
+            | FormattingNodeKind::AtomicInline {
+                context: FormattingContextKind::Flex,
+            } => return Some(R::ChildNestedFlex),
+            FormattingNodeKind::BlockContainer {
+                context: FormattingContextKind::Block,
+            }
+            | FormattingNodeKind::AtomicInline {
+                context: FormattingContextKind::Block,
+            } => {}
+            FormattingNodeKind::BlockContainer { .. } | FormattingNodeKind::AtomicInline { .. } => {
+                return Some(R::ChildNestedOtherContext);
+            }
             _ => return Some(R::ChildAnonymousOrIdentity),
         }
         if !child.children.is_empty() {
@@ -510,12 +533,16 @@ impl Solver<'_> {
         let Some(style) = self.styles.get(&source) else {
             return Some(R::ChildAnonymousOrIdentity);
         };
-        if !plain_fixed_flex_style(style) || !matches!(
-            style.typed("display"),
-            Some(TypedPropertyValue::Display(Display::Normal {
-                inside: DisplayInside::Flow | DisplayInside::FlowRoot, list_item: false, ..
-            }))
-        ) {
+        if !plain_fixed_flex_style(style)
+            || !matches!(
+                style.typed("display"),
+                Some(TypedPropertyValue::Display(Display::Normal {
+                    inside: DisplayInside::Flow | DisplayInside::FlowRoot,
+                    list_item: false,
+                    ..
+                }))
+            )
+        {
             return Some(R::ChildPhysicalOrDisplay);
         }
         if !Self::flex_basis_is_auto(Some(style)) {
@@ -562,7 +589,9 @@ impl Solver<'_> {
             };
             // Do not inspect the text itself or retain a tag/attribute.
             text |= matches!(child.kind, FormattingNodeKind::Text(_));
-            replaced |= child.source.and_then(|source| self.dom.node(source))
+            replaced |= child
+                .source
+                .and_then(|source| self.dom.node(source))
                 .is_some_and(fixed_scope_replaced_or_foreign);
             if visited + pending.len() + child.children.len() > LIMIT {
                 return R::ChildContentLimit;
