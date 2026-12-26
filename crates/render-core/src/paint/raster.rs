@@ -1614,6 +1614,8 @@ impl<'a> RasterState<'a> {
         {
             self.paint_text_shadow(item, shadow, run, glyphs, offset);
         }
+        let clip = self.current_clip();
+        let control = self.control;
         for glyph in &run.glyphs {
             let Some(mask) = glyphs.shared_mask(run.font, glyph.glyph, run.font_size) else {
                 self.diagnostics.push(RasterDiagnostic {
@@ -1623,8 +1625,6 @@ impl<'a> RasterState<'a> {
                 });
                 continue;
             };
-            let clip = self.current_clip();
-            let control = self.control;
             if !paint_glyph(
                 self.current_surface(),
                 mask.as_ref(),
@@ -4281,6 +4281,15 @@ fn average_channel(sum: u64, count: usize, reciprocal: Option<u64>) -> u8 {
     u8::try_from(average).unwrap_or(0)
 }
 
+// Intersect in mask coordinates, preserving the original row stride. Ink can
+// extend outside the run's logical bounds, especially for negative bearings.
+fn visible_mask_axis(origin: i32, size: u32, limit: u32) -> std::ops::Range<usize> {
+    let start = -i64::from(origin);
+    let end = start + i64::from(limit);
+    let index = |n: i64| usize::try_from(n.clamp(0, i64::from(size))).unwrap_or(0);
+    index(start)..index(end)
+}
+
 fn paint_glyph(
     surface: &mut Surface,
     mask: &GlyphMask,
@@ -4289,24 +4298,26 @@ fn paint_glyph(
     clip: Option<&ClipRegion>,
     control: Option<&dyn RasterControl>,
 ) -> bool {
-    // The glyph origin, mask offsets, and row strides are constant for the
-    // whole run; hoisting them removes the per-pixel checked arithmetic.
     let Some(base_x) = rounded_i32(position.x).checked_add(mask.left) else {
         return true;
     };
     let Some(base_y) = rounded_i32(position.y).checked_sub(mask.top) else {
         return true;
     };
+    let rows = visible_mask_axis(base_y, mask.height, surface.height);
+    let columns = visible_mask_axis(base_x, mask.width, surface.width);
+    if rows.is_empty() || columns.is_empty() || color.alpha == 0 {
+        return !control.is_some_and(RasterControl::is_cancelled);
+    }
     let mask_width = usize::try_from(mask.width).unwrap_or(usize::MAX / 2);
-    let mask_height = usize::try_from(mask.height).unwrap_or(0);
     let rect_clip = clip.and_then(RectCellClip::of);
-    for y in 0..mask_height {
+    for y in rows {
         if control.is_some_and(RasterControl::is_cancelled) {
             return false;
         }
         let row_offset = y.checked_mul(mask_width);
         let target_y = i32::try_from(y).ok().and_then(|y| base_y.checked_add(y));
-        for x in 0..mask_width {
+        for x in columns.clone() {
             let Some(index) = row_offset.and_then(|offset| offset.checked_add(x)) else {
                 continue;
             };
@@ -4316,7 +4327,7 @@ fn paint_glyph(
             // A blank mask cell cannot change the destination; skipping it
             // before resolving the target avoids the blend for the majority
             // of a glyph mask, whose box is mostly empty.
-            if coverage == 0 || color.alpha == 0 {
+            if coverage == 0 {
                 continue;
             }
             let Some(target_x) = i32::try_from(x).ok().and_then(|x| base_x.checked_add(x)) else {
@@ -6980,6 +6991,57 @@ mod tests {
         assert_eq!(output.surface.pixel(3, 3), Some(Color::rgb(255, 0, 255)));
         assert_eq!(output.surface.pixel(4, 4), Some(Color::rgb(255, 0, 255)));
         assert_eq!(output.surface.pixel(5, 4), Some(Color::WHITE));
+    }
+
+    #[test]
+    fn glyph_mask_cropping_preserves_bearings_stride_and_coverage() {
+        let mask = GlyphMask {
+            width: 4,
+            height: 3,
+            left: -2,
+            top: 1,
+            coverage: vec![0, 55, 133, 255, 255, 90, 35, 0, 123, 200, 255, 128],
+        };
+        let paint = |surface: &mut Surface, x: f32, y: f32| {
+            assert!(super::paint_glyph(
+                surface,
+                &mask,
+                PhysicalPoint { x, y },
+                Color::BLACK,
+                None,
+                None
+            ));
+        };
+        let mut reference = Surface::new(16, 16, Color::WHITE);
+        paint(&mut reference, 8.0, 8.0);
+        for x in -3_i16..=6 {
+            for y in -3_i16..=6 {
+                let mut surface = Surface::new(4, 4, Color::WHITE);
+                paint(&mut surface, f32::from(x) + 0.25, f32::from(y) - 0.25);
+                for row in 0..4 {
+                    for col in 0..4 {
+                        assert_eq!(
+                            surface.pixel(col, row),
+                            reference.pixel(
+                                col + u32::try_from(8 - x).unwrap(),
+                                row + u32::try_from(8 - y).unwrap(),
+                            ),
+                            "glyph at {x},{y}, pixel {col},{row}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(!super::paint_glyph(
+            &mut reference,
+            &mask,
+            PhysicalPoint { x: 1.0, y: -100.0 },
+            Color::BLACK,
+            None,
+            Some(&Cancelled)
+        ));
+        assert!(super::visible_mask_axis(i32::MIN, 4, 10).is_empty());
+        assert!(super::visible_mask_axis(i32::MAX, 4, 10).is_empty());
     }
 
     #[test]
