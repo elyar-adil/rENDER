@@ -23,10 +23,10 @@ jobs:
       - name: Verify exact scoped width source and unchanged intrinsic diagnostic/cache/style/lock
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^^{tree})" = 3f07c6176cf53b3f5d40e8d7656c86e3467180f3
-          test "$(git rev-parse HEAD^^)" = 9a71597d6d58b9014d2f6a58ae4689c73357cbdb
+          test "$(git rev-parse HEAD^2^{tree})" = eac89a0eb339285cdd6793ea6cf13c5d93832e78
+          test "$(git rev-parse HEAD^2^)" = 9a71597d6d58b9014d2f6a58ae4689c73357cbdb
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/block.rs)" = 811ab235102d0f126c85e41e3d36ff9d807cc3cf
-          test "$(git rev-parse HEAD:crates/render-layout/src/solver/flex.rs)" = 2cee157d325c8b00bc3f5fff4433a81fadde44e3
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/flex.rs)" = c4e48f8cd48086dac9ddfc12bef267d5b1c1432a
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/inline.rs)" = 3a367097f24966bf0264b9fd2529982e1ec2eac2
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/mod.rs)" = 98dc84d44bdfec4eed2c7548a85da0aea2a9b13d
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/resolve.rs)" = 59d5049564dddd1c10dd1180ad41d7ab2edfc8ea
@@ -114,8 +114,8 @@ jobs:
           install -m 0755 "$RUNNER_TEMP/nested-flex-candidate" nested-flex-executable/render-headless
           (cd nested-flex-executable && sha256sum render-headless > SHA256SUMS)
           git rev-parse HEAD > nested-flex-executable/child-commit.txt
-          git rev-parse HEAD^ > nested-flex-executable/source-commit.txt
-          git rev-parse HEAD^^{tree} > nested-flex-executable/source-tree.txt
+          git rev-parse HEAD^2 > nested-flex-executable/source-commit.txt
+          git rev-parse HEAD^2^{tree} > nested-flex-executable/source-tree.txt
           "$RUNNER_TEMP/nested-flex-reference/bin/python" - <<'PYTHON'
           import json
           from pathlib import Path
