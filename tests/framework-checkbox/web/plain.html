@@ -1,0 +1,27 @@
+<!doctype html><html><head><meta charset="utf-8"><title>plain checkbox fixture</title><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/app.css"><script src="/observe.js"></script></head><body><main id="panel" data-framework="plain" data-mounted="true">
+<h1>Checkbox activation fixture</h1>
+<div><input id="plain" data-checkbox type="checkbox">Plain</div>
+<div><input id="canceled" data-checkbox type="checkbox">Canceled</div>
+<div><input id="disabled" data-checkbox type="checkbox" disabled>Disabled</div>
+<div><input id="dirty" data-checkbox type="checkbox" checked>Dirty/default</div>
+<button id="synthetic">Programmatic activation</button><button id="mouse">MouseEvent activation</button><button id="generic">Generic control</button>
+<button id="cancel-synthetic">Canceled synthetic</button><button id="disabled-synthetic">Disabled synthetic</button>
+<button id="dirty-action">Change checked property and default</button><output id="dirty-proof"></output>
+</main>
+<script>
+const get=id=>document.getElementById(id);
+get('canceled').addEventListener('click',e=>e.preventDefault());
+get('synthetic').onclick=()=>get('plain').click();
+get('mouse').onclick=()=>get('plain').dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,composed:true}));
+get('generic').onclick=()=>get('plain').dispatchEvent(new Event('click',{bubbles:true,cancelable:true,composed:true}));
+get('cancel-synthetic').onclick=()=>get('canceled').click();
+get('disabled-synthetic').onclick=()=>get('disabled').click();
+get('dirty-action').onclick=()=>{
+ const c=get('dirty'), states=[];
+ const read=()=>[c.checked,c.defaultChecked===undefined?null:c.defaultChecked,c.hasAttribute('checked')];
+ states.push(read());c.checked=false;states.push(read());
+ c.removeAttribute('checked');states.push(read());c.setAttribute('checked','');states.push(read());
+ c.defaultChecked=false;states.push(read());c.checked=true;states.push(read());
+ get('dirty-proof').textContent=JSON.stringify(states);
+};
+</script></body></html>

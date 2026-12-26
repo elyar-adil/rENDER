@@ -1,0 +1,61 @@
+name: Validate real framework checkbox activation baseline
+on:
+  push:
+    branches: [validation/framework-checkbox-baseline]
+permissions:
+  contents: read
+jobs:
+  baseline:
+    if: github.ref == 'refs/heads/validation/framework-checkbox-baseline'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify frozen production parent and fixture-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 3b2c9cf260e230212618d1b8fb866a333eb92fea
+          test "$(git rev-parse 'HEAD^^{tree}')" = b4c17143ac852563558fc849a199813cea6b04ba
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validation-framework-checkbox.yml tests/framework-checkbox/build.sh tests/framework-checkbox/gate.py tests/framework-checkbox/package-lock.json tests/framework-checkbox/package.json tests/framework-checkbox/serve.py tests/framework-checkbox/src/react.jsx tests/framework-checkbox/src/vue.js tests/framework-checkbox/web/app.css tests/framework-checkbox/web/observe.js tests/framework-checkbox/web/plain.html)"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: framework-checkbox-baseline
+          cache-on-failure: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install existing native build and XTest dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb x11-utils libxtst6 imagemagick
+          pkg-config --atleast-version=1.3.0 dav1d
+          python -m pip install websockets==15.0.1
+      - name: Build exact real native rENDER and independently pinned framework apps
+        run: |
+          cargo build --locked --release -p render-browser --bin render-browser
+          test "$(sha256sum tests/framework-checkbox/package-lock.json | cut -d ' ' -f1)" = d9d8e7f573229ff34c631e700480fb0aab0981724329d8362f948d3e7bc760bf
+          sh tests/framework-checkbox/build.sh
+      - name: Differential checkbox contract (baseline behavior mismatch is failure)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CHROME="$(command -v google-chrome || command -v chromium)"
+          test -x "$CHROME"
+          "$CHROME" --version
+          sha256sum target/release/render-browser
+          xvfb-run -a -s '-screen 0 1280x1024x24' python tests/framework-checkbox/gate.py --browser target/release/render-browser --chrome "$CHROME" --out framework-checkbox-baseline
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: framework-checkbox-baseline
+          path: framework-checkbox-baseline/
+          if-no-files-found: warn
