@@ -5712,3 +5712,6 @@ fn switching_appearance_invalidates_the_retained_page_raster() {
 
 #[path = "scroll_accepted_app_tests.rs"]
 mod scroll_accepted_app_tests;
+
+#[path = "stale_scene_pair_tests.rs"]
+mod stale_scene_pair_tests;
