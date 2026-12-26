@@ -30,7 +30,9 @@ use crate::css::transition::{
 use crate::dom::{Dom, DomRevision, ElementData, Namespace, Node, NodeId, NodeKind};
 use crate::font_face::{FontFaceSheet, FontFaceSource, parse_font_faces};
 use crate::html::{HtmlParseError, QuirksMode, parse_document_with_scripting, serialize_html_node};
-use crate::image::inline_svg::used_size::{Discovery as SvgDiscovery, FixedSizeDiagnostics, RasterPlan};
+use crate::image::inline_svg::used_size::{
+    Discovery as SvgDiscovery, FixedSizeDiagnostics, RasterPlan,
+};
 use crate::image::inline_svg::{
     InlineSvgDiagnostic, InlineSvgDiscovery, discover_inline_svgs_with_colors_at_scale,
     svg_geometry,

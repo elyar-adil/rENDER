@@ -22,10 +22,10 @@ jobs:
           components: clippy, rustfmt
       - name: Verify exact diagnostic-only source and unchanged CSS raster and layout
         run: |
-          test "$(git rev-parse HEAD^^{tree})" = 2c06b8b0287ed28fa2cc553f5379faeff2932c75
-          test "$(git rev-parse HEAD^^)" = a0815f8465f22d665e5c5c7d77850af6040e0139
-          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = e1df0e7046ade1f3c1dda3c9e775ababf83b06f4
-          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 4b2c941ba7589e07e38c3f6a8e13ad79e084aa2f
+          test "$(git rev-parse HEAD^2^{tree})" = bb90d97a0d2f330922dde5aafdc1e7c56dc606cc
+          test "$(git rev-parse HEAD^2^)" = a0815f8465f22d665e5c5c7d77850af6040e0139
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = cf503b405481a644ebfaa71b3740c14117b5cb4c
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = dc114fce788b58a12fefb1e5d59fe55a2b0c7ef9
           test "$(git rev-parse HEAD:crates/render-css/src/computed.rs)" = 0fabe9ba6320086c63e2af544950359a4e9aadcb
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/inline.rs)" = 856596c4603770a957ea9bec42897d38b3adaace
           test "$(git rev-parse HEAD:crates/render-layout/src/solver/block.rs)" = 73062fa2506c46c296208f9a9df77e9208f91890
