@@ -1,0 +1,5 @@
+html,body{margin:0;padding:0;background:#fff;color:#111;font-family:Arial,sans-serif;font-size:16px}
+main{display:block;width:640px;margin:16px;padding:12px}h1{font-size:22px;margin:0 0 12px}
+input[type=checkbox]{display:inline-block;width:28px;height:28px;margin:4px 8px 4px 0;vertical-align:middle}
+#panel>div{height:38px}button{display:block;width:240px;height:36px;margin:4px 0;padding:4px}
+output{display:block;min-height:22px;margin:2px 0 4px;color:#222}

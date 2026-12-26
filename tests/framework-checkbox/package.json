@@ -1,0 +1,1 @@
+{"name":"render-offline-framework-acceptance","version":"0.1.0","private":true,"type":"module","dependencies":{"react":"19.3.1","react-dom":"19.3.1","react-router-dom":"7.18.8","vue":"3.5.48","vue-router":"5.7.7"},"devDependencies":{"esbuild":"0.28.2"}}
