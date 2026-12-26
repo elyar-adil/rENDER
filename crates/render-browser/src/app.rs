@@ -83,6 +83,7 @@ use render_browser::compositor::CompositorScroll;
 use render_browser::compositor::CompositorWorker;
 use render_browser::compositor::PlatformPresenter;
 use render_browser::compositor::SharedPresenter;
+use render_browser::compositor::present_page;
 use render_browser::editor::AddressCommand;
 use render_browser::editor::AddressEditor;
 use render_browser::editor::Clipboard;
@@ -318,8 +319,8 @@ pub(super) struct BrowserApp {
     pub(super) clipboard: Box<dyn Clipboard>,
     pub(super) window: Option<Arc<Window>>,
     pub(super) context: Option<Context<Arc<Window>>>,
-    /// Platform sink shared with the compositor worker. The worker presents
-    /// scroll frames directly through it after the window is initialized.
+    /// Platform sink used by the app event thread after accepting a current
+    /// active-page frame. Raster workers never receive this handle.
     pub(super) presenter: SharedPresenter,
     pub(super) layout: Option<ChromeLayout>,
     pub(super) frame: Vec<u32>,
@@ -866,12 +867,6 @@ impl BrowserApp {
                 images: page.images.clone(),
                 content_height: page.scroll.content_height(),
                 viewport_height: page.scroll.viewport_height(),
-                page_origin: (
-                    0,
-                    self.layout
-                        .as_ref()
-                        .map_or(0, |layout| layout.chrome_height),
-                ),
             };
             let source_snapshot = Arc::from(page.navigation.committed().html.as_str());
             page.expected_compositor = Some(identity);
@@ -969,67 +964,104 @@ impl BrowserApp {
         }
     }
 
+    /// Submit the newest active-page scroll after consuming an older result.
+    fn resubmit_compositor_scroll(&mut self, id: TabId) {
+        if id != self.tabs.active_id() {
+            return;
+        }
+        if let Some(layout) = &self.layout {
+            let viewport =
+                css_content_viewport(self.frame_size, layout.chrome_height, layout.scale);
+            self.schedule_page_render(id, viewport, true);
+        }
+    }
+
+    /// A retained raster may update its own cache only while the expected
+    /// identity still describes that page. In particular, a provisional shift
+    /// already showing a newer scroll position must never be overwritten by
+    /// the intermediate result. The app event thread owns all these fields.
+    fn compositor_identity_current(&self, id: TabId, identity: RenderIdentity) -> bool {
+        let Some(page) = self.pages.get(&id) else {
+            return false;
+        };
+        let viewport = WindowSize::new(identity.viewport.width, identity.viewport.height);
+        let current_page = identity.tab_id == id.as_u64()
+            && identity.document_serial == page.document_serial
+            && identity.dom_revision == page.dom_revision
+            && identity.external_styles_generation == page.external_styles_generation
+            && identity.dark_mode == (self.theme == ChromeTheme::Dark)
+            && page.viewport == viewport
+            && page.requested_viewport == viewport
+            && identity.scroll_offset.x.to_bits() == 0.0_f32.to_bits()
+            && identity.scroll_offset.y.to_bits() == page.scroll.offset_y().to_bits();
+        current_page
+            && (id != self.tabs.active_id()
+                || self.layout.as_ref().is_some_and(|layout| {
+                    css_content_viewport(self.frame_size, layout.chrome_height, layout.scale)
+                        == viewport
+                        && layout.scale.max(f32::EPSILON).to_bits()
+                            == identity.device_scale.to_bits()
+                }))
+    }
+
     /// Commits a scroll frame produced by the dedicated compositor.
     ///
-    /// The only page state this touches is the presentable surface, its
-    /// dimensions and the scroll metrics. Layout, computed styles, the display
-    /// list and the retained layer tree are all owned by the full-render path,
-    /// so a scroll cannot block behind or invalidate them.
+    /// Raster work stays independent of the full render worker. Presentation
+    /// is deliberately on the app event thread, after the exact current
+    /// active-page identity is accepted. A cancelled, inactive, or superseded
+    /// worker result cannot reach the platform sink before this gate.
     fn commit_compositor_frame(&mut self, completed: CompletedRender<CompositorFrame>) {
+        let identity = completed.identity;
         let Some(id) = self
             .pages
             .keys()
             .copied()
-            .find(|id| id.as_u64() == completed.identity.tab_id)
+            .find(|id| id.as_u64() == identity.tab_id)
         else {
             return;
         };
-        let frame = match completed.result {
-            Ok(frame) => frame,
-            Err(error) => {
-                if self
-                    .pages
-                    .get(&id)
-                    .is_some_and(|page| page.expected_compositor == Some(completed.identity))
-                {
-                    eprintln!("render-browser scroll composite failed: {error}");
-                }
-                let mut resubmit = false;
-                if let Some(page) = self.pages.get_mut(&id)
-                    && page.expected_compositor == Some(completed.identity)
-                {
-                    page.expected_compositor = None;
-                    resubmit = page.compositor_dirty;
-                }
-                if resubmit && id == self.tabs.active_id() {
-                    let viewport = self.layout.as_ref().map(|layout| {
-                        css_content_viewport(self.frame_size, layout.chrome_height, layout.scale)
-                    });
-                    if let Some(viewport) = viewport {
-                        self.schedule_page_render(id, viewport, true);
-                    }
-                }
-                return;
-            }
-        };
-        let Some(page) = self.pages.get_mut(&id) else {
-            return;
-        };
-        if page.expected_compositor != Some(completed.identity) {
+        if self.pages[&id].expected_compositor != Some(identity) {
             if env::var_os("RENDER_DEBUG_FRAME").is_some() {
                 eprintln!(
                     "render-browser discarding superseded composited frame page={} generation={}",
-                    completed.identity.tab_id, completed.identity.generation
+                    identity.tab_id, identity.generation
                 );
             }
             return;
         }
+        let current = self.compositor_identity_current(id, identity);
+        let active = id == self.tabs.active_id();
+        let page = self.pages.get_mut(&id).expect("page identity was checked");
         page.expected_compositor = None;
+        let dirty = page.compositor_dirty;
+        let frame = match completed.result {
+            Ok(frame)
+                if current
+                    && frame.content_height.to_bits() == page.scroll.content_height().to_bits()
+                    && frame.viewport_height.to_bits()
+                        == page.scroll.viewport_height().to_bits() =>
+            {
+                frame
+            }
+            Ok(_) => {
+                if env::var_os("RENDER_DEBUG_FRAME").is_some() {
+                    eprintln!(
+                        "render-browser discarding stale composited scroll page={} generation={}",
+                        identity.tab_id, identity.generation
+                    );
+                }
+                self.resubmit_compositor_scroll(id);
+                return;
+            }
+            Err(error) => {
+                eprintln!("render-browser scroll composite failed: {error}");
+                if dirty || !current {
+                    self.resubmit_compositor_scroll(id);
+                }
+                return;
+            }
+        };
         page.surface_size = WindowSize::new(frame.surface.width(), frame.surface.height());
-        page.viewport = WindowSize::new(
-            completed.identity.viewport.width,
-            completed.identity.viewport.height,
-        );
         page.frame = surface_to_softbuffer(&frame.surface);
         page.page.runtime_mut().install_viewport(
             page.viewport.width as f32,
@@ -1039,26 +1071,32 @@ impl BrowserApp {
         );
         page.scroll
             .update_metrics(frame.content_height, frame.viewport_height);
-        let needs_resubmit = page.compositor_dirty
-            || page.scroll.offset_y().to_bits() != completed.identity.scroll_offset.y.to_bits();
-        let render_time = frame.render_time;
-        let present_time = frame.present_time;
-        let active = id == self.tabs.active_id();
+        // The metrics and scroll offset were checked before replacing any
+        // page state. A coalesced request that returned to the same offset
+        // may still repaint; it does not invalidate these accepted pixels.
+        let needs_resubmit = dirty;
+        let can_present = active && !page.has_page_selection();
+        let present_time = if can_present {
+            self.layout.as_ref().and_then(|layout| {
+                present_page(&self.presenter, &frame.surface, (0, layout.chrome_height))
+            })
+        } else {
+            None
+        };
         if env::var_os("RENDER_DEBUG_FRAME").is_some() {
             eprintln!(
                 "render-browser composited scroll page={} generation={} render_time_us={} present_time_us={:?}",
-                completed.identity.tab_id,
-                completed.identity.generation,
-                render_time.as_micros(),
+                identity.tab_id,
+                identity.generation,
+                frame.render_time.as_micros(),
                 present_time.map(|time| time.as_micros())
             );
         }
         if active {
             if present_time.is_some() {
-                // A direct platform present already put the new scroll frame
-                // on screen. The CPU frame is refreshed lazily by the next
-                // chrome repaint (or by `present`), so composing it here would
-                // add a second full-window pass for pixels the window shows.
+                // The accepted page was presented without touching chrome.
+                // Refresh the CPU window lazily as before, avoiding a second
+                // full-window pass for pixels already shown by the platform.
                 self.cpu_frame_stale = true;
             } else {
                 if let Some(size) = self.window.as_ref().map(|window| window.inner_size()) {
@@ -1067,16 +1105,9 @@ impl BrowserApp {
                 }
                 self.request_redraw();
             }
-        } else {
-            self.repaint_chrome();
         }
-        if needs_resubmit && active {
-            let viewport = self.layout.as_ref().map(|layout| {
-                css_content_viewport(self.frame_size, layout.chrome_height, layout.scale)
-            });
-            if let Some(viewport) = viewport {
-                self.schedule_page_render(id, viewport, true);
-            }
+        if needs_resubmit {
+            self.resubmit_compositor_scroll(id);
         }
     }
 
