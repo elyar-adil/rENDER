@@ -26,7 +26,9 @@ impl PlatformPresenter for ScrollSink {
     }
 }
 
-fn striped_cache(viewport: WindowSize<u32>) -> Arc<CompositorCache> {
+fn striped_scene(
+    viewport: WindowSize<u32>,
+) -> (Arc<render_core::paint::PaintScene>, Arc<CompositorCache>) {
     let size = render_core::layout::PhysicalSize {
         width: viewport.width as f32,
         height: viewport.height as f32,
@@ -57,17 +59,19 @@ fn striped_cache(viewport: WindowSize<u32>) -> Arc<CompositorCache> {
         }
     })
     .collect();
-    Arc::new(
-        CompositorCache::from_display_list(
-            Arc::new(DisplayList::from_items(
-                render_core::dom::DomRevision::default(),
-                size,
-                items,
-            )),
-            Color::WHITE,
-        )
-        .expect("striped scene compositable"),
-    )
+    let display = Arc::new(DisplayList::from_items(
+        render_core::dom::DomRevision::default(),
+        size,
+        items,
+    ));
+    let scene = Arc::new(render_core::paint::PaintScene::from_shared_display_list(
+        Arc::clone(&display),
+    ));
+    let cache = Arc::new(
+        CompositorCache::from_display_list(display, Color::WHITE)
+            .expect("striped scene compositable"),
+    );
+    (scene, cache)
 }
 
 struct Fixture {
@@ -93,11 +97,13 @@ fn fixture() -> Fixture {
     );
     let layout = app.layout.as_ref().expect("layout");
     let viewport = css_content_viewport(app.frame_size, layout.chrome_height, layout.scale);
-    let cache = striped_cache(viewport);
+    let (scene, cache) = striped_scene(viewport);
     let page = app.pages.get_mut(&tab).expect("fixture tab");
     page.viewport = viewport;
     page.surface_size = viewport;
     page.frame = vec![0x00ab_cdef; viewport.width as usize * viewport.height as usize];
+    page.raster_background = Color::WHITE;
+    page.paint_scene = Some(scene);
     page.compositor = Some(Arc::clone(&cache));
     page.scroll.update_metrics(2_000.0, viewport.height as f32);
     assert!(page.scroll.scroll_by(40.0));
@@ -302,6 +308,77 @@ fn twenty_accepted_scrolls_preserve_exact_latest_pixels_and_measure_latency() {
         );
     }
     assert_eq!(presents.lock().expect("log").len(), 20);
+}
+
+#[test]
+fn latest_fractional_scroll_is_accepted_with_exact_pixels() {
+    let Fixture {
+        mut app,
+        tab,
+        viewport,
+        cache,
+        presents,
+        ..
+    } = fixture();
+    let presenter = Arc::clone(&app.presenter);
+    let guard = presenter.lock().expect("blocked presenter");
+    app.schedule_page_render(tab, viewport, true);
+    wait_for(|| cache.stats().frames == 1);
+    let first = app.pages[&tab].expected_compositor.expect("first identity");
+    assert!(app.pages.get_mut(&tab).unwrap().scroll.scroll_by(100.25));
+    app.schedule_page_render(tab, viewport, true);
+    let latest = app.pages[&tab].scroll.offset_y();
+    assert_eq!(latest.to_bits(), 140.25_f32.to_bits());
+    let existing = app.pages[&tab].frame.clone();
+    drop(guard);
+    wait_for(|| {
+        app.poll_compositor_worker();
+        app.pages[&tab].expected_compositor != Some(first)
+    });
+    assert_eq!(app.pages[&tab].frame, existing);
+    assert!(presents.lock().expect("present log").is_empty());
+    assert_eq!(
+        app.pages[&tab]
+            .expected_compositor
+            .expect("latest job")
+            .scroll_offset
+            .y
+            .to_bits(),
+        latest.to_bits()
+    );
+    wait_for(|| {
+        app.poll_compositor_worker();
+        app.pages[&tab].expected_compositor.is_none()
+    });
+    assert_eq!(
+        cache.stats().frames,
+        1,
+        "fractional exact replay must not mutate bands"
+    );
+    let page = &app.pages[&tab];
+    let full = render_core::paint::CpuRasterizer
+        .rasterize_request(
+            render_core::paint::RasterRequest::new(
+                page.paint_scene.as_ref().expect("accepted scene"),
+                page.raster_background,
+                app.fonts.as_ref(),
+            )
+            .with_images(&page.images)
+            .with_viewport_origin(PhysicalPoint { x: 0.0, y: latest }),
+            &render_core::paint::NoRasterCancellation,
+        )
+        .expect("independent current-scene full raster");
+    let expected = surface_to_softbuffer(&full.surface);
+    assert_eq!(page.frame, expected);
+    assert_eq!(
+        presents.lock().expect("present log").as_slice(),
+        &[(tab.as_u64(), expected[0])]
+    );
+    assert!(app.cpu_frame_stale);
+    eprintln!(
+        "FRACTIONAL_APP_ACCEPTED latest={latest} old_rejected=true band_frames=1 exact_pixels={} presentations=1",
+        expected.len()
+    );
 }
 
 #[test]

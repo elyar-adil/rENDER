@@ -21,11 +21,15 @@ use std::time::{Duration, Instant};
 
 use render_core::image::ImageResources;
 use render_core::layout::PhysicalPoint;
-use render_core::paint::{CompositorCache, GlyphMaskProvider, RasterControl, Surface};
+use render_core::paint::{
+    Color, CompositorCache, CpuRasterizer, GlyphMaskProvider, PaintScene, RasterControl,
+    RasterRequest, Surface,
+};
 
 use crate::font_backend::SystemFontBackend;
 use crate::worker::{
-    RenderCancellation, RenderJob, RenderWorker, RenderWorkerOptions, RenderWorkerStartError,
+    RenderCancellation, RenderFailure, RenderJob, RenderWorker, RenderWorkerOptions,
+    RenderWorkerStartError,
 };
 
 /// A platform surface the shell can present an accepted page frame into.
@@ -107,6 +111,9 @@ pub fn shared_presenter() -> SharedPresenter {
 #[derive(Clone, Debug)]
 pub struct CompositorScroll {
     pub compositor: Arc<CompositorCache>,
+    /// The same accepted physical paint scene and background as these bands.
+    /// Only needed when a fractional physical scroll cannot replay bands exactly.
+    pub exact_scene: Option<(Arc<PaintScene>, Color)>,
     pub images: ImageResources,
     pub content_height: f32,
     pub viewport_height: f32,
@@ -116,6 +123,8 @@ pub struct CompositorScroll {
 #[derive(Debug)]
 pub struct CompositorFrame {
     pub surface: Surface,
+    #[cfg(test)]
+    diagnostics: Vec<render_core::paint::RasterDiagnostic>,
     /// Time spent inside the compositor worker for this frame.
     pub render_time: Duration,
     /// Thread that executed the frame. Used by the independent-thread test and
@@ -153,9 +162,14 @@ where
         },
         move |job: RenderJob<CompositorScroll>, cancellation: &RenderCancellation| {
             let started = Instant::now();
-            let control = WorkerRasterControl { cancellation };
+            let control = WorkerRasterControl {
+                cancellation,
+                #[cfg(test)]
+                probe_tab: job.identity.tab_id,
+            };
             let CompositorScroll {
                 compositor,
+                exact_scene,
                 images,
                 content_height,
                 viewport_height,
@@ -168,21 +182,47 @@ where
                 } else {
                     1.0
                 };
-            let output = compositor.render(
-                PhysicalPoint {
-                    x: job.identity.scroll_offset.x * device_scale,
-                    y: job.identity.scroll_offset.y * device_scale,
-                },
-                fonts.as_ref() as &dyn GlyphMaskProvider,
-                Some(&images),
-                Some(&control),
-            );
+            let origin = PhysicalPoint {
+                x: job.identity.scroll_offset.x * device_scale,
+                y: job.identity.scroll_offset.y * device_scale,
+            };
+            if !origin.x.is_finite() || !origin.y.is_finite() {
+                return Err(RenderFailure::Task(
+                    "non-finite physical scroll offset".to_owned(),
+                ));
+            }
+            let output = if origin.x.fract() != 0.0 || origin.y.fract() != 0.0 {
+                // Bands are anchored to whole physical pixels. Resampling them
+                // at a fractional offset changes glyph, clip and edge coverage.
+                // Replay the already accepted physical scene on the exact CPU
+                // grid, on this same dedicated worker, without revisiting layout.
+                let (scene, background) = exact_scene.as_ref().ok_or_else(|| {
+                    RenderFailure::Task("fractional scroll has no accepted paint scene".to_owned())
+                })?;
+                CpuRasterizer
+                    .rasterize_request(
+                        RasterRequest::new(scene, *background, fonts.as_ref())
+                            .with_images(&images)
+                            .with_viewport_origin(origin),
+                        &control,
+                    )
+                    .map_err(|_| RenderFailure::Cancelled)?
+            } else {
+                compositor.render(
+                    origin,
+                    fonts.as_ref() as &dyn GlyphMaskProvider,
+                    Some(&images),
+                    Some(&control),
+                )
+            };
             cancellation.check()?;
             #[cfg(test)]
             tests::scroll_accepted_after_check(job.identity.tab_id);
             let render_time = started.elapsed();
             Ok(CompositorFrame {
                 surface: output.surface,
+                #[cfg(test)]
+                diagnostics: output.diagnostics,
                 render_time,
                 worker_thread: std::thread::current().id(),
                 content_height,
@@ -214,10 +254,14 @@ pub fn present_page(
 
 struct WorkerRasterControl<'a> {
     cancellation: &'a RenderCancellation,
+    #[cfg(test)]
+    probe_tab: u64,
 }
 
 impl RasterControl for WorkerRasterControl<'_> {
     fn is_cancelled(&self) -> bool {
+        #[cfg(test)]
+        fractional_tests::before_raster_cancel_check(self.probe_tab);
         self.cancellation.is_cancelled()
     }
 }
@@ -416,6 +460,7 @@ mod tests {
                     source_snapshot: Arc::from("fixture"),
                     payload: CompositorScroll {
                         compositor: Arc::clone(&cache),
+                        exact_scene: None,
                         images: ImageResources::default(),
                         content_height: 160.0,
                         viewport_height: 60.0,
@@ -512,6 +557,7 @@ mod tests {
                 source_snapshot: Arc::from("neutral-cancel-probe"),
                 payload: CompositorScroll {
                     compositor: compositor(),
+                    exact_scene: None,
                     images: ImageResources::default(),
                     content_height: 160.0,
                     viewport_height: 60.0,
@@ -543,3 +589,7 @@ mod tests {
         worker.shutdown();
     }
 }
+
+#[cfg(test)]
+#[path = "compositor_fractional_tests.rs"]
+mod fractional_tests;
