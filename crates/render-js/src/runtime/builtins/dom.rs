@@ -38,6 +38,7 @@ use render_css::selector::select_first;
 use render_dom::Dom;
 use render_dom::NodeId;
 use render_dom::NodeKind;
+use std::rc::Rc;
 
 fn query_context(dom: &Dom, root: NodeId) -> MatchContext {
     // Documents use their document element. A fragment has no element scope.
@@ -183,8 +184,7 @@ impl JsRuntime {
             }
             NativeFunction::QuerySelector => {
                 let root = self.query_root(receiver)?;
-                let selector = required_argument(arguments, 0, "querySelector")?.to_js_string();
-                let selectors = self.parse_selectors(&(selector).to_lossy(), "querySelector")?;
+                let selectors = self.parse_selectors(dom, arguments, "querySelector")?;
                 match select_first(dom, root, &selectors, &query_context(dom, root)) {
                     Some(node) => self.wrap_node(dom, node),
                     None => Ok(JsValue::Null),
@@ -192,8 +192,7 @@ impl JsRuntime {
             }
             NativeFunction::QuerySelectorAll => {
                 let root = self.query_root(receiver)?;
-                let selector = required_argument(arguments, 0, "querySelectorAll")?.to_js_string();
-                let selectors = self.parse_selectors(&(selector).to_lossy(), "querySelectorAll")?;
+                let selectors = self.parse_selectors(dom, arguments, "querySelectorAll")?;
                 // A static NodeList: the matches at this moment, never updated.
                 let nodes = select_all(dom, root, &selectors, &query_context(dom, root));
                 self.ensure_heap_capacity(1)?;
@@ -780,8 +779,7 @@ impl JsRuntime {
                 let node = self.require_element(dom, receiver)?;
                 let closest = function == NativeFunction::Closest;
                 let method = if closest { "closest" } else { "matches" };
-                let selector = required_argument(arguments, 0, method)?.to_js_string();
-                let selectors = self.parse_selectors(&selector.to_lossy(), method)?;
+                let selectors = self.parse_selectors(dom, arguments, method)?;
                 let context = query_context(dom, node);
                 if !closest {
                     return Ok(JsValue::Boolean(matches_selector_list(
@@ -1655,31 +1653,35 @@ impl JsRuntime {
         Ok(())
     }
 
-    /// The DOM Standard's "parse a selector" step, shared by every API that
-    /// takes one.
-    ///
-    /// Selectors §"parse a selector" is a single step that either yields a
-    /// selector list or fails, and each API that calls it says what to do on
-    /// failure: `querySelector`/`querySelectorAll`/`matches`/`closest`/
-    /// `getElementsByTagName` all say "throw a `SyntaxError` `DOMException`".
-    /// One helper rather than five keeps them from drifting, and it is also the
-    /// only way to get `e.name === "SyntaxError"` and
-    /// `e instanceof DOMException` to agree: `WebIDL` §2.8.1 warns that this
-    /// `SyntaxError` is "used to report parsing errors in web APIs, for example
-    /// when parsing selectors, while the JavaScript `SyntaxError` is reserved for
-    /// the JavaScript parser", so `instanceof SyntaxError` must be **false** here
-    /// even though the name says `SyntaxError`.
-    pub(in crate::runtime) fn parse_selectors(
+    /// Convert the argument on every call, including cache hits. Web IDL
+    /// string conversion can run page code and change the DOM or throw.
+    fn parse_selectors(
         &mut self,
-        selector: &str,
+        dom: &mut Dom,
+        arguments: &[JsValue],
         function: &str,
-    ) -> Result<render_css::selector::SelectorList, JsError> {
-        parse_selector_list(selector).map_err(|error| {
+    ) -> Result<Rc<render_css::selector::SelectorList>, JsError> {
+        const MAX_ENTRIES: usize = 64;
+        const MAX_UNITS: usize = 256;
+        let key = self.to_string_value(dom, required_argument(arguments, 0, function)?)?;
+        let cacheable = key.len() <= MAX_UNITS;
+        if cacheable && let Some(list) = self.selector_cache.get(&key) {
+            return Ok(Rc::clone(list));
+        }
+        let selector = key.to_lossy();
+        let list = Rc::new(parse_selector_list(&selector).map_err(|error| {
             self.dom_exception(
                 DomExceptionName::Syntax,
                 format!("{function}: {selector:?} is not a valid selector: {error}"),
             )
-        })
+        })?);
+        if cacheable {
+            if self.selector_cache.len() >= MAX_ENTRIES {
+                self.selector_cache.clear();
+            }
+            self.selector_cache.insert(key, Rc::clone(&list));
+        }
+        Ok(list)
     }
 
     pub(in crate::runtime) fn query_root(&self, object: ObjectId) -> Result<NodeId, JsError> {

@@ -311,6 +311,8 @@ pub struct JsRuntime {
     /// Compiled patterns by `(source, flags)`, so a regex literal evaluated
     /// again (in a loop, or a function called repeatedly) is not compiled again.
     regex_cache: std::collections::HashMap<(String, String), std::rc::Rc<crate::regex::Compiled>>,
+    /// Syntax only. Matches and scope belong to the current DOM operation.
+    selector_cache: std::collections::HashMap<JsString, Rc<render_css::selector::SelectorList>>,
     console_messages: Vec<ConsoleMessage>,
     /// Window listeners by event type, one map per realm, indexed by
     /// [`RealmId`]: a browsing context's `window` is not the page's.
@@ -595,6 +597,7 @@ impl JsRuntime {
             next_module_load_id: 1,
             regexes: Vec::new(),
             regex_cache: std::collections::HashMap::new(),
+            selector_cache: std::collections::HashMap::new(),
             console_messages: Vec::new(),
             window_event_handlers: vec![BTreeMap::new()],
             body_load_content: vec![None],

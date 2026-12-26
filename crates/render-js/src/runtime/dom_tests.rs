@@ -468,6 +468,46 @@ fn scoped_queries_keep_tree_order_and_the_original_receiver() {
 }
 
 #[test]
+fn repeated_selector_calls_convert_arguments_and_read_the_live_tree() {
+    assert_eq!(
+        eval(
+            r"var calls = 0, list = $('list');
+            var arg = { toString: function () {
+                calls++;
+                if (calls === 2) list.appendChild($('one'));
+                if (calls === 4) throw new Error('conversion');
+                return '.item';
+            }};
+            var first = list.querySelector(arg);
+            var second = list.querySelector(arg);
+            var same = second.matches(arg);
+            var error = '';
+            try { first.closest(arg); } catch (e) { error = e.message; }
+            [first.id, second.id, same, calls, error].join()"
+        ),
+        "one,two,true,4,conversion"
+    );
+}
+
+#[test]
+fn selector_cache_bounds_source_size_and_entry_count() {
+    let mut dom = parse_document(PAGE).dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime
+        .execute(
+            &mut dom,
+            "for (var i=0; i<200; i++) document.querySelector('.item' + i);",
+        )
+        .unwrap();
+    let count = runtime.selector_cache.len();
+    assert!((1..=64).contains(&count));
+    runtime
+        .execute(&mut dom, "document.querySelector('.' + 'a'.repeat(512))")
+        .unwrap();
+    assert_eq!(runtime.selector_cache.len(), count);
+}
+
+#[test]
 fn detached_elements_have_singleton_sibling_positions() {
     assert_eq!(
         eval(
