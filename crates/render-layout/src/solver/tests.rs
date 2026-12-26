@@ -106,6 +106,41 @@ fn intrinsic_sizing_observation_preserves_layout_and_ordered_diagnostics() {
 }
 
 #[test]
+fn fixed_flex_scope_observation_preserves_ordered_diagnostics_and_geometry() {
+    let (parsed, styles, _) = pipeline(
+        "<!doctype html><main><section id='text'><div>abc def</div></section><section id='percent'><div></div></section><section id='fixed'><div></div></section></main>",
+        "main{display:flex;width:400px} section{display:flex;width:max-content} section div{width:40px;height:20px} #percent div{width:50%}",
+        400.0,
+    );
+    let formatting = build_formatting_tree(&parsed.dom, &styles, &FormattingLimits::default());
+    let render = |enabled| {
+        super::TEST_INTRINSIC_SIZING_OBSERVATION.with(|flag| {
+            let original = flag.replace(Some(enabled));
+            let output = layout_formatting_tree(
+                &parsed.dom,
+                &formatting,
+                &styles,
+                LayoutOptions::default(),
+                &SimpleTextMeasurer,
+            );
+            flag.set(original);
+            output
+        })
+    };
+    let off = render(false);
+    let on = render(true);
+    assert_eq!(off, on);
+    for selector in ["#text", "#percent"] {
+        let source = find(&parsed.dom, selector);
+        assert!(off.diagnostics.iter().any(|diagnostic| diagnostic.node == Some(source)
+            && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented));
+    }
+    let fixed = find(&parsed.dom, "#fixed");
+    assert!(!off.diagnostics.iter().any(|diagnostic| diagnostic.node == Some(fixed)
+        && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented));
+}
+
+#[test]
 fn inline_text_uses_computed_font_size_and_line_height() {
     let (_, _, layout) = pipeline(
         "<!doctype html><body><p id='large'>hello</p></body>",

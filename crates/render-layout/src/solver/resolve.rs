@@ -522,8 +522,19 @@ impl Solver<'_> {
             owner_display: intrinsic_display_category(style),
             parent_display: intrinsic_display_category(parent_style),
         };
-        if let Some(counts) = &mut self.intrinsic_sizing_refusals {
-            *counts.entry(key).or_default() += 1;
+        // This function is invoked only when stage observation is enabled.
+        // The new classifier is a read-only inspection of the exact formatted
+        // owner, and never changes or replaces an emitted diagnostic.
+        let fixed_flex = (key.property == "Width"
+            && key.keyword == "MaxContent"
+            && key.owner_display == "Flex"
+            && key.parent_display == "Flex")
+            .then(|| self.fixed_flex_scope_refusal(style, node));
+        if let Some(observations) = &mut self.intrinsic_sizing_refusals {
+            *observations.counts.entry(key).or_default() += 1;
+            if let Some(reason) = fixed_flex {
+                *observations.fixed_flex.entry(reason).or_default() += 1;
+            }
         }
     }
 
