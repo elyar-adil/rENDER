@@ -154,7 +154,7 @@ fn plain_fixed_flex_style(style: &ComputedStyle) -> bool {
         && !crate::solver::block::has_inline_size_containment(Some(style))
 }
 
-fn fixed_nowrap_flex(style: &ComputedStyle) -> bool {
+fn fixed_flex_container(style: &ComputedStyle) -> bool {
     use render_css::properties::{Display, DisplayInside};
     plain_fixed_flex_style(style)
         && matches!(
@@ -164,10 +164,31 @@ fn fixed_nowrap_flex(style: &ComputedStyle) -> bool {
                 ..
             }))
         )
+}
+
+fn fixed_nowrap_flex(style: &ComputedStyle) -> bool {
+    fixed_flex_container(style)
         && matches!(
             style.typed("flex-wrap"),
             None | Some(TypedPropertyValue::FlexWrap(FlexWrap::NoWrap))
         )
+}
+
+fn fixed_row_flex(style: &ComputedStyle) -> bool {
+    matches!(
+        style.typed("flex-direction"),
+        None | Some(TypedPropertyValue::FlexDirection(FlexDirection::Row))
+    )
+}
+
+fn fixed_visible_overflow(style: &ComputedStyle) -> bool {
+    use render_css::properties::Overflow;
+    ["overflow-x", "overflow-y"].into_iter().all(|property| {
+        matches!(
+            style.typed(property),
+            None | Some(TypedPropertyValue::Overflow(Overflow::Visible))
+        )
+    })
 }
 
 fn plain_html_structural(node: &render_dom::Node) -> bool {
@@ -231,21 +252,32 @@ impl Solver<'_> {
                 style.typed("width"),
                 Some(TypedPropertyValue::Size(Size::MaxContent))
             )
-            && let Some(width) = self.fixed_nested_flex_max_content(node, style, source)
+            && let Some(width) = self.fixed_nested_flex_intrinsic_width(node, style, source, false)
         {
             return Some(width);
         }
         self.resolve_size_against(style, "width", basis, source)
     }
 
-    fn fixed_nested_flex_max_content(
+    fn fixed_nested_flex_intrinsic_width(
         &self,
         node: FormattingNodeId,
         style: &ComputedStyle,
         source: Option<NodeId>,
+        minimum: bool,
     ) -> Option<f32> {
         let source = source?;
         let entry = self.formatting.get(node)?;
+        let wrapped_row = fixed_flex_container(style)
+            && fixed_row_flex(style)
+            && fixed_visible_overflow(style)
+            && matches!(
+                style.typed("flex-wrap"),
+                Some(TypedPropertyValue::FlexWrap(FlexWrap::Wrap))
+            );
+        if (!fixed_nowrap_flex(style) && !wrapped_row) || (minimum && !wrapped_row) {
+            return None;
+        }
         if entry.source != Some(source)
             || entry.style_source != Some(source)
             || !matches!(
@@ -256,39 +288,15 @@ impl Solver<'_> {
                     context: FormattingContextKind::Flex
                 }
             )
-            || !fixed_nowrap_flex(style)
             || !Self::flex_basis_is_auto(Some(style))
             || entry.children.is_empty()
             || entry.children.len() > 64
         {
             return None;
         }
-        fixed_flex_min_max(style)?;
+        let (min, max) = fixed_flex_min_max(style)?;
         let (non_margin, _) = fixed_flex_horizontal_extras(style)?;
-        let owner = self.dom.node(source)?;
-        let parent_source = owner.parent()?;
-        let parent = self.dom.node(parent_source)?;
-        if !plain_html_structural(owner)
-            || !plain_html_structural(parent)
-            || !fixed_nowrap_flex(self.styles.get(&parent_source)?)
-        {
-            return None;
-        }
-        let mut ancestor = Some(parent_source);
-        for _ in 0..64 {
-            let Some(current) = ancestor else { break };
-            if self.styles.get(&current).is_some_and(|ancestor_style| {
-                ancestor_style
-                    .get("writing-mode")
-                    .is_some_and(|value| value.css_text() != "horizontal-tb")
-            }) {
-                return None;
-            }
-            ancestor = self.dom.parent(current);
-        }
-        if ancestor.is_some() {
-            return None;
-        }
+        self.fixed_nested_flex_parent(source, wrapped_row)?;
         let row = !matches!(
             style.typed("flex-direction"),
             Some(TypedPropertyValue::FlexDirection(
@@ -306,42 +314,115 @@ impl Solver<'_> {
         gap("row-gap")?;
         let mut width = 0.0_f32;
         for child in &entry.children {
-            let child = self.formatting.get(*child)?;
-            let child_source = child.source?;
-            if child.style_source != Some(child_source)
-                || !child.children.is_empty()
-                || !matches!(
-                    child.kind,
-                    FormattingNodeKind::BlockContainer {
-                        context: FormattingContextKind::Block
-                    } | FormattingNodeKind::AtomicInline {
-                        context: FormattingContextKind::Block
-                    }
-                )
-            {
-                return None;
-            }
-            let dom_child = self.dom.node(child_source)?;
-            if dom_child.parent() != Some(source) || !plain_html_leaf(dom_child) {
-                return None;
-            }
-            let contribution = fixed_flex_leaf_outer(self.styles.get(&child_source)?)?;
-            width = if row {
+            let contribution = self.fixed_nested_flex_child_outer(*child, source, wrapped_row)?;
+            // A multi-line row's min-content main size is its largest
+            // fixed child contribution, not its unlimited-line preferred size.
+            width = if row && !minimum {
                 width + contribution
             } else {
                 width.max(contribution)
             };
         }
-        if row {
+        if row && !minimum {
             width += horizontal_gap * count_as_f32(entry.children.len().saturating_sub(1));
         }
-        if matches!(
+        let border_box = matches!(
             style.typed("box-sizing"),
             Some(TypedPropertyValue::BoxSizing(BoxSizing::BorderBox))
-        ) {
+        );
+        if minimum {
+            // Intrinsic callers consume a content-box size; outer extras are
+            // added once by flex_main_outer_bounds. Width:min/max constraints
+            // use the author's box-sizing convention.
+            let constraints_extra = if border_box { non_margin } else { 0.0 };
+            width = width.clamp(
+                (min - constraints_extra).max(0.0),
+                (max - constraints_extra).max(0.0),
+            );
+        } else if border_box {
             width += non_margin;
         }
         width.is_finite().then_some(width)
+    }
+
+    fn fixed_nested_flex_parent(&self, source: NodeId, wrapped_row: bool) -> Option<()> {
+        let owner = self.dom.node(source)?;
+        let parent_source = owner.parent()?;
+        let parent = self.dom.node(parent_source)?;
+        let parent_style = self.styles.get(&parent_source)?;
+        if !plain_html_structural(owner)
+            || !plain_html_structural(parent)
+            || !fixed_nowrap_flex(parent_style)
+        {
+            return None;
+        }
+        if wrapped_row {
+            let Some(TypedPropertyValue::Size(Size::LengthPercentage(parent_width))) =
+                parent_style.typed("width")
+            else {
+                return None;
+            };
+            fixed_nonnegative_px(parent_width)?;
+            if !fixed_row_flex(parent_style) {
+                return None;
+            }
+        }
+        let mut ancestor = Some(parent_source);
+        for _ in 0..64 {
+            let Some(current) = ancestor else { break };
+            if self.styles.get(&current).is_some_and(|ancestor_style| {
+                ancestor_style
+                    .get("writing-mode")
+                    .is_some_and(|value| value.css_text() != "horizontal-tb")
+            }) {
+                return None;
+            }
+            ancestor = self.dom.parent(current);
+        }
+        if ancestor.is_some() {
+            return None;
+        }
+        Some(())
+    }
+
+    fn fixed_nested_flex_child_outer(
+        &self,
+        child: FormattingNodeId,
+        source: NodeId,
+        wrapped_row: bool,
+    ) -> Option<f32> {
+        let child = self.formatting.get(child)?;
+        let child_source = child.source?;
+        if child.style_source != Some(child_source)
+            || !child.children.is_empty()
+            || !matches!(
+                child.kind,
+                FormattingNodeKind::BlockContainer {
+                    context: FormattingContextKind::Block
+                } | FormattingNodeKind::AtomicInline {
+                    context: FormattingContextKind::Block
+                }
+            )
+        {
+            return None;
+        }
+        let dom_child = self.dom.node(child_source)?;
+        if dom_child.parent() != Some(source) || !plain_html_leaf(dom_child) {
+            return None;
+        }
+        let child_style = self.styles.get(&child_source)?;
+        if wrapped_row
+            && (!matches!(
+                child_style.typed("flex-grow"),
+                None | Some(TypedPropertyValue::FlexGrow(0.0))
+            ) || !matches!(
+                child_style.typed("flex-shrink"),
+                None | Some(TypedPropertyValue::FlexShrink(1.0))
+            ))
+        {
+            return None;
+        }
+        fixed_flex_leaf_outer(child_style)
     }
 
     /// Flexbox §4.1: an absolutely positioned child has its main-axis static
@@ -1542,6 +1623,20 @@ impl Solver<'_> {
         let Some(entry) = self.formatting.get(node) else {
             return 0.0;
         };
+        if minimum
+            && horizontal
+            && let Some(style) = entry
+                .style_source
+                .and_then(|source| self.styles.get(&source))
+            && matches!(
+                style.typed("width"),
+                Some(TypedPropertyValue::Size(Size::MaxContent))
+            )
+            && let Some(width) =
+                self.fixed_nested_flex_intrinsic_width(node, style, entry.source, true)
+        {
+            return width;
+        }
         if let FormattingNodeKind::Text(text) = &entry.kind {
             let style_source = entry.style_source;
             let style = self.inline_text_style(style_source);
@@ -2038,10 +2133,30 @@ mod fixed_nested_max_content_tests {
     }
 
     #[test]
+    fn wrapped_fixed_flex_max_content_has_independent_automatic_minimum() {
+        let (parsed, _, layout) = pipeline(
+            "<main><section id='auto'><div></div><div></div><div></div></section><aside></aside></main>",
+            "main{display:flex;width:103px;align-items:start} section{display:flex;flex-wrap:wrap;width:max-content;align-items:start;column-gap:7px;row-gap:5px} section div{width:36px;height:22px} section div:nth-child(2){width:52px;height:24px} section div:nth-child(3){width:26px;height:16px} aside{flex:none;width:31px;height:18px}",
+            500.0,
+        );
+        let owner = find(&parsed.dom, "#auto");
+        let rect = fragment(&layout, owner).rect;
+        assert!((rect.size.width - 72.0).abs() < 0.001);
+        assert!((rect.size.height - 72.0).abs() < 0.001);
+        assert!(
+            !layout
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.node == Some(owner)
+                    && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented)
+        );
+    }
+
+    #[test]
     fn nested_fixed_flex_max_content_exclusions_keep_diagnostics() {
         let (parsed, _, layout) = pipeline(
             "<main><section id='percent'><div></div></section><section id='text'><div>abc def</div></section><section id='wrap'><div></div></section></main>",
-            "main{display:flex;width:400px} section{display:flex;width:max-content} section div{width:40px;height:20px} #percent div{width:50%} #wrap{flex-wrap:wrap}",
+            "main{display:flex;width:400px} section{display:flex;width:max-content} section div{width:40px;height:20px} #percent div{width:50%} #wrap{flex-wrap:wrap-reverse}",
             500.0,
         );
         for selector in ["#percent", "#text", "#wrap"] {
