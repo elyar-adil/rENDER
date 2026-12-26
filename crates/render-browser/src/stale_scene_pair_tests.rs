@@ -300,7 +300,7 @@ fn check_restored_and_raster_only(
         .expect("actual compositor")
         .shutdown();
     scroll(fixture, 16.0);
-    let raster = committed_observation(&fixture);
+    let raster = committed_observation(fixture);
     assert!(!raster.full && !raster.scene && !raster.bands);
     assert!(Arc::ptr_eq(&s3, &scene(fixture)));
     assert!(
