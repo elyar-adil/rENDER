@@ -1,0 +1,157 @@
+name: Nested flex scope refusal observation validation
+on:
+  push:
+    branches: [validation/nested-flex-scope-diagnostics]
+permissions:
+  contents: read
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target-fixed-flex-scope-observation
+  CARGO_TERM_COLOR: always
+jobs:
+  validated:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/nested-flex-scope-diagnostics'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Verify exact diagnostics-only source and unchanged production layout/cache/graphics/lock
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^^{tree})" = 090ee7c593f08a0500744cebeb018239b7637875
+          test "$(git rev-parse HEAD^^)" = 4f6ccf02f89a30378677081a0ce17ec48685ec67
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/mod.rs)" = d12d64e3c7dac0c0f829c3da81fcec6c6a178308
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/resolve.rs)" = 148887dda14c908d54c275eda6fdb0031e3d176a
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/flex.rs)" = aca949d1453e40068638e3e9e157c6643339c7cd
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/tests.rs)" = 5d676608b44c0ed75521283065c916358e81210e
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/block.rs)" = 811ab235102d0f126c85e41e3d36ff9d807cc3cf
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/inline.rs)" = 3a367097f24966bf0264b9fd2529982e1ec2eac2
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 2caaade3dc73753270fba2f8fddf027819936b89
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 43f9b2f832b12e41895fee66b35d26134b5b3c0d
+          test "$(git rev-parse HEAD:crates/render-core/src/paint/raster.rs)" = cf52c30fcffdba0dbcaaca9e5ef7c119ff54956e
+          test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: fixed-flex-scope-observation
+      - name: Actual release observer on-off ordered diagnostic and full engines
+        run: |
+          set -euo pipefail
+          mkdir -p fixed-scope-evidence
+          cargo test --locked --release -p render-layout --lib -- --nocapture | tee fixed-scope-evidence/layout.log
+          cargo test --locked --release -p render-css --lib | tee fixed-scope-evidence/css.log
+          cargo test --locked --release -p render-core --lib | tee fixed-scope-evidence/core.log
+          cargo test --locked --release -p render-browser --test wpt_reftests | tee fixed-scope-evidence/wpt-engine.log
+      - name: Exact separate actual production and observer release builds
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p render-browser --bin render-headless
+          install -m 0755 "$CARGO_TARGET_DIR/release/render-headless" "$RUNNER_TEMP/fixed-scope-candidate"
+          git worktree add --detach "$RUNNER_TEMP/fixed-scope-base" 4f6ccf02f89a30378677081a0ce17ec48685ec67
+          test "$(git -C "$RUNNER_TEMP/fixed-scope-base" rev-parse HEAD)" = 4f6ccf02f89a30378677081a0ce17ec48685ec67
+          CARGO_TARGET_DIR="$RUNNER_TEMP/fixed-scope-base-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/fixed-scope-base/Cargo.toml" -p render-browser --bin render-headless
+          install -m 0755 "$RUNNER_TEMP/fixed-scope-base-target/release/render-headless" "$RUNNER_TEMP/fixed-scope-base-headless"
+          test "$(sha256sum "$RUNNER_TEMP/fixed-scope-base-headless" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/fixed-scope-candidate" | cut -d' ' -f1)"
+          git -C "$RUNNER_TEMP/fixed-scope-base" diff --exit-code -- Cargo.lock
+      - name: Actual 30 reachable controls and prior34, on-off exact output and original reports, D1 D2 independent Chromium
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/fixed-scope-reference"
+          "$RUNNER_TEMP/fixed-scope-reference/bin/pip" install playwright pillow
+          "$RUNNER_TEMP/fixed-scope-reference/bin/python" tools/fixed_flex_scope_diagnostics.py --base "$RUNNER_TEMP/fixed-scope-base-headless" --candidate "$RUNNER_TEMP/fixed-scope-candidate" --out fixed-scope-evidence/neutral
+      - name: Fetch exact pinned official Flexbox and CSS Sizing manifests
+        run: |
+          set -euo pipefail
+          revision=c7fdee80f3f17b4e9813964916afdfd57ace863f
+          root="$RUNNER_TEMP/wpt"
+          mkdir "$root"
+          git -C "$root" init
+          git -C "$root" remote add origin https://github.com/web-platform-tests/wpt.git
+          git -C "$root" config remote.origin.promisor true
+          git -C "$root" config remote.origin.partialclonefilter blob:none
+          git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
+          git -C "$root" sparse-checkout init --cone
+          git -C "$root" sparse-checkout set css/css-flexbox css/css-sizing css/css-display css/css-grid/alignment css/css-grid/reference css/css-grid/support svg css/reference css/support common resources fonts
+          git -C "$root" checkout --detach FETCH_HEAD
+          test "$(git -C "$root" rev-parse HEAD)" = "$revision"
+          printf '%s' "$revision" > "$root/.render-revision"
+          "$RUNNER_TEMP/fixed-scope-reference/bin/python" tools/nested_flex_named_actual_wpt.py manifest "$root" fixed-scope-evidence/flex.tsv fixed-scope-evidence/sizing.tsv fixed-scope-evidence/controls.tsv
+          for area in css/css-display css/css-grid/alignment css/css-flexbox/abspos; do
+            name=$(echo "$area" | tr / -)
+            python tools/wpt/discover-reftests.py --root "$root" --area "$area" --output "fixed-scope-evidence/$name.tsv"
+          done
+      - name: Actual official Flex4 Sizing11 and independent positive control exact old-new
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/fixed-scope-reference/bin/python"
+          for group in flex sizing controls; do
+            "$py" tools/nested_flex_named_actual_wpt.py measure "$RUNNER_TEMP/fixed-scope-base-headless" "$RUNNER_TEMP/wpt" "fixed-scope-evidence/$group.tsv" "fixed-scope-evidence/base-$group" --group "$group"
+            "$py" tools/nested_flex_named_actual_wpt.py measure "$RUNNER_TEMP/fixed-scope-candidate" "$RUNNER_TEMP/wpt" "fixed-scope-evidence/$group.tsv" "fixed-scope-evidence/candidate-$group" --group "$group"
+            "$py" tools/nested_flex_named_actual_wpt.py compare "fixed-scope-evidence/base-$group/result.json" "fixed-scope-evidence/candidate-$group/result.json" --group "$group"
+          done
+          "$py" - <<'PYTHON'
+          import json
+          from pathlib import Path
+          for group in ('flex','sizing','controls'):
+              a=json.loads(Path(f'fixed-scope-evidence/base-{group}/result.json').read_text())
+              b=json.loads(Path(f'fixed-scope-evidence/candidate-{group}/result.json').read_text())
+              assert a==b
+          PYTHON
+      - name: Full existing CSS Display Grid Flexbox WPT no-regression
+        if: always()
+        run: |
+          set -euo pipefail
+          for suite in css-display css-grid-alignment css-flexbox-abspos; do
+            RENDER_WPT_ROOT="$RUNNER_TEMP/wpt" RENDER_WPT_MANIFEST="$PWD/fixed-scope-evidence/css-$suite.tsv" RENDER_WPT_BASELINE="$PWD/crates/render-browser/tests/wpt-$suite-baseline.tsv" cargo test --locked --release -p render-browser --test wpt_reftests -- --ignored --exact official_wpt_reftests --nocapture | tee "fixed-scope-evidence/$suite.log"
+          done
+      - name: Formatting
+        if: always()
+        run: cargo fmt --all --check
+      - name: Strict lint
+        if: always()
+        run: cargo clippy --locked -p render-layout -p render-core --all-targets -- -D warnings
+      - name: Site neutrality and lock
+        if: always()
+        run: |
+          python tools/check_site_neutrality_test.py
+          python tools/check_site_neutrality.py
+          git diff --exit-code -- Cargo.lock
+      - name: Generic actual evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fixed-flex-scope-observation-${{ github.run_id }}
+          path: fixed-scope-evidence
+          if-no-files-found: error
+          retention-days: 7
+      - name: Exact generic-validated headless executable and source provenance
+        run: |
+          set -euo pipefail
+          mkdir -p fixed-scope-executable
+          install -m 0755 "$RUNNER_TEMP/fixed-scope-candidate" fixed-scope-executable/render-headless
+          (cd fixed-scope-executable && sha256sum render-headless > SHA256SUMS)
+          git rev-parse HEAD > fixed-scope-executable/child-commit.txt
+          git rev-parse HEAD^ > fixed-scope-executable/source-commit.txt
+          git rev-parse HEAD^^{tree} > fixed-scope-executable/source-tree.txt
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          proof=json.loads(Path('fixed-scope-evidence/neutral/scope-evidence.json').read_text())
+          assert proof['candidate_sha256']==Path('fixed-scope-executable/SHA256SUMS').read_text().split()[0]
+          assert len(proof['rows'])==60
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fixed-flex-scope-headless-${{ github.run_id }}
+          path: fixed-scope-executable
+          if-no-files-found: error
+          retention-days: 7
