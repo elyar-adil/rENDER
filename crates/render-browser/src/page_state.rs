@@ -837,14 +837,49 @@ impl PageState {
         could_affect_style
     }
 
-    /// Replaces the active chain and reports whether selector matching changed.
+    /// Replaces the active chain synchronously even when no parsed stylesheet
+    /// can observe it. Request a full frame unless absence is proven by the
+    /// exact current rendered style metadata, never by the input target.
     pub(super) fn set_active(&mut self, node: Option<render_core::dom::NodeId>) -> bool {
-        let active = interaction_state::ancestor_set(self.page.document().dom(), node);
+        let dom = self.page.document().dom();
+        let active = interaction_state::ancestor_set(dom, node);
         if self.interaction.active == active {
             return false;
         }
+        let could_affect_style =
+            self.hover_dependencies
+                .as_ref()
+                .is_none_or(|(identity, dependencies)| {
+                    let fresh = identity.document_serial == self.document_serial
+                        && identity.dom_revision == dom.revision().as_u64()
+                        && identity.external_styles_generation == self.external_styles_generation
+                        && identity.viewport.width == self.requested_viewport.width
+                        && identity.viewport.height == self.requested_viewport.height
+                        && self.expected_render.is_none()
+                        && self.expected_compositor.is_none()
+                        && !self.render_dirty
+                        && self.styles_resolved
+                        && self.style_batch.is_none()
+                        && self.pending_style_sheets.is_none()
+                        && self.navigation.pending.is_none()
+                        && self.committed_render.is_some_and(|committed| {
+                            committed.document_serial == identity.document_serial
+                                && committed.dom_revision == identity.dom_revision
+                                && committed.external_styles_generation
+                                    == identity.external_styles_generation
+                                && committed.viewport == identity.viewport
+                                && committed.dark_mode == identity.dark_mode
+                                && committed.device_scale.to_bits()
+                                    == identity.device_scale.to_bits()
+                        });
+                    !fresh || dependencies.active_may_affect()
+                });
+        crate::click_trace::mark("active_chain", format_args!(
+            "document={} revision={} old={} new={} invalidate={could_affect_style}",
+            self.document_serial, self.page.document().dom().revision().as_u64(),
+            self.interaction.active.len(), active.len()));
         self.interaction.active = active;
-        true
+        could_affect_style
     }
 
     /// Moves focus through the script runtime's focusing steps and reports
@@ -1333,6 +1368,9 @@ impl PageState {
         }
         let result = result?;
         self.native_input_task = None;
+        crate::click_trace::mark("input_result", format_args!(
+            "document={} revision={} task={} allowed={result}", self.document_serial,
+            self.page.document().dom().revision().as_u64(), task.as_u64()));
         Some(result)
     }
 
@@ -1448,6 +1486,9 @@ impl PageState {
         let canvas_changed = self.page.publish_canvas_changes();
         let changed = revision_after != revision_before || canvas_changed || scroll_changed;
         if changed {
+            crate::click_trace::mark("page_turn_mutation", format_args!(
+                "document={} revision_before={} revision_after={} canvas={} scroll={}",
+                self.document_serial, revision_before, revision_after, canvas_changed, scroll_changed));
             // Timers, event handlers and fetch callbacks may append scripts
             // long after the initial document scan completed.
             self.scripts_resolved = false;
