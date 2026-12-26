@@ -2143,7 +2143,16 @@ fn prepare_layout(
     }));
 
     let mut hover_dependencies = HoverDependencies::default();
+    // A failed, limited or otherwise uncertain discovery/parse is not a proof
+    // that no active-sensitive inputs exist. Keep only the new active fast
+    // path conservative; the existing hover summary is unchanged.
+    if !collected.diagnostics.is_empty() {
+        hover_dependencies.require_active_render();
+    }
     for input in &cascade_inputs {
+        if !input.sheet.diagnostics.is_empty() {
+            hover_dependencies.require_active_render();
+        }
         let shadow = input.sheet.tree_root.is_some_and(|tree| tree != root);
         for rule in &input.sheet.rules {
             hover_dependencies.include(&rule.selectors, shadow || !rule.scopes.is_empty());
@@ -3828,6 +3837,31 @@ mod tests {
     use crate::layout::{FragmentKind, PhysicalPoint, PhysicalSize};
     use crate::paint::{Color, DisplayCommand};
     use url::Url;
+
+    #[test]
+    fn active_dependency_summary_covers_inactive_rules_and_parse_uncertainty() {
+        for css in [
+            "@media (min-width: 99999px) { div:active { color: red } }",
+            "div:is(.one, :active) { color: red }",
+            "@scope (main) { div { color: red } }",
+            "div:some-unknown-pseudo { color: red }",
+            "div { broken }",
+        ] {
+            let document =
+                Document::parse(&format!("<!doctype html><style>{css}</style><div>x</div>"));
+            let output = document.render_reference(DocumentRenderOptions::default());
+            assert!(output.hover_dependencies.active_may_affect(), "{css}");
+        }
+        let document = Document::parse(
+            "<!doctype html><style>div:hover { color: red }</style><div>x</div>",
+        );
+        assert!(
+            !document
+                .render_reference(DocumentRenderOptions::default())
+                .hover_dependencies
+                .active_may_affect()
+        );
+    }
 
     #[test]
     fn layout_only_cssom_snapshot_matches_the_full_document_layout() {

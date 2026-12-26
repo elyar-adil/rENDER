@@ -116,6 +116,9 @@ impl SelectorList {
 pub struct HoverDependencies {
     any: bool,
     keys: HashSet<HoverKey>,
+    // Only absence is optimized: an active-sensitive or uncertain selector
+    // always retains the ordinary full-frame invalidation.
+    active_may_affect: bool,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -133,6 +136,7 @@ impl HoverDependencies {
         Self {
             any: true,
             keys: HashSet::new(),
+            active_may_affect: true,
         }
     }
 
@@ -140,6 +144,13 @@ impl HoverDependencies {
     /// scope boundary, matching can involve a different node, so only absence
     /// of hover is optimized.
     pub fn include(&mut self, selectors: &SelectorList, conservative: bool) {
+        // The hover summary may already have saturated; do not let its early
+        // return hide a later active-sensitive rule.
+        self.active_may_affect |= conservative
+            || selectors
+                .selectors()
+                .iter()
+                .any(ComplexSelector::contains_active_or_unknown);
         if self.any {
             return;
         }
@@ -197,6 +208,18 @@ impl HoverDependencies {
         }
     }
 
+    /// Unparsed or omitted stylesheet input cannot establish absence.
+    pub fn require_active_render(&mut self) {
+        self.active_may_affect = true;
+    }
+
+    /// Whether the rendered stylesheet summary requires active invalidation.
+    /// False proves absence only; the caller must also prove freshness.
+    #[must_use]
+    pub const fn active_may_affect(&self) -> bool {
+        self.active_may_affect
+    }
+
     /// Whether a changed member of the hovered ancestor set could change any
     /// selector. Case-insensitive checks are deliberately broader than actual
     /// selector matching (including quirks mode and foreign namespaces).
@@ -237,6 +260,12 @@ pub struct ComplexSelector {
 impl ComplexSelector {
     fn contains_hover(&self) -> bool {
         self.compounds.iter().any(CompoundSelector::contains_hover)
+    }
+
+    fn contains_active_or_unknown(&self) -> bool {
+        self.compounds
+            .iter()
+            .any(CompoundSelector::contains_active_or_unknown)
     }
 
     /// Whether any compound in this selector names `pseudo` as a
@@ -492,6 +521,19 @@ impl CompoundSelector {
             .is_some_and(|list| list.selectors().iter().any(ComplexSelector::contains_hover))
     }
 
+    fn contains_active_or_unknown(&self) -> bool {
+        self.simple.iter().any(|simple| match simple {
+            SimpleSelector::Pseudo(pseudo) => pseudo.contains_active_or_unknown(),
+            _ => false,
+        }) || self.pseudo_element.as_ref().is_some_and(|pseudo| {
+            pseudo.slotted.as_ref().is_some_and(|list| {
+                list.selectors()
+                    .iter()
+                    .any(ComplexSelector::contains_active_or_unknown)
+            }) || (pseudo.argument.is_some() && pseudo.slotted.is_none() && pseudo.part.is_none())
+        })
+    }
+
     fn complex_hover(&self) -> bool {
         self.simple.iter().any(|simple| match simple {
             SimpleSelector::Pseudo(PseudoClass::Hover) => false,
@@ -653,6 +695,50 @@ impl PseudoClass {
             | Self::NthOfType(expression)
             | Self::NthLastOfType(expression) => expression.of.as_ref().is_some_and(list_contains),
             _ => false,
+        }
+    }
+
+    fn contains_active_or_unknown(&self) -> bool {
+        fn list_contains(list: &SelectorList) -> bool {
+            list.selectors()
+                .iter()
+                .any(ComplexSelector::contains_active_or_unknown)
+        }
+        match self {
+            Self::Active | Self::Unsupported => true,
+            Self::Is(list) | Self::Where(list) | Self::Not(list) | Self::HostContext(list) => {
+                list_contains(list)
+            }
+            Self::Has(relative) => relative
+                .iter()
+                .any(|item| item.selector.contains_active_or_unknown()),
+            Self::Host(list) => list.as_ref().is_some_and(list_contains),
+            Self::NthChild(expression)
+            | Self::NthLastChild(expression)
+            | Self::NthOfType(expression)
+            | Self::NthLastOfType(expression) => expression.of.as_ref().is_some_and(list_contains),
+            Self::Root
+            | Self::Scope
+            | Self::Empty
+            | Self::FirstChild
+            | Self::LastChild
+            | Self::OnlyChild
+            | Self::FirstOfType
+            | Self::LastOfType
+            | Self::OnlyOfType
+            | Self::Link
+            | Self::AnyLink
+            | Self::Visited
+            | Self::Enabled
+            | Self::Disabled
+            | Self::Checked
+            | Self::PlaceholderShown
+            | Self::Focus
+            | Self::FocusVisible
+            | Self::FocusWithin
+            | Self::Hover
+            | Self::Target
+            | Self::Lang(_) => false,
         }
     }
 
@@ -3463,6 +3549,48 @@ mod tests {
             &selector,
             &context
         ));
+    }
+
+    #[test]
+    fn active_dependency_summary_only_proves_parsed_absence() {
+        let mut clean = HoverDependencies::default();
+        for selector in [
+            "div",
+            "a:hover",
+            "p:is(.one, :focus)",
+            "a:not(.disabled)",
+            "li:nth-child(2n of .item)",
+        ] {
+            clean.include(&parse_selector_list(selector).unwrap(), false);
+        }
+        assert!(!clean.active_may_affect());
+        for selector in [
+            ":active",
+            "button:ACTIVE",
+            ":is(.x, :active)",
+            ":where(:not(:active))",
+            "div:has(> span:active)",
+            "li:nth-child(2n of :active)",
+            "li:nth-last-child(1 of :active)",
+            ":host(:active)",
+            ":host-context(.parent:active)",
+            "::slotted(.x:active)",
+            ":some-unknown-pseudo",
+            "::unknown-functional(:active)",
+        ] {
+            let mut deps = HoverDependencies::default();
+            deps.include(&parse_selector_list(":hover").unwrap(), false);
+            assert!(!deps.active_may_affect());
+            deps.include(&parse_selector_list(selector).unwrap(), false);
+            assert!(deps.active_may_affect(), "{selector}");
+        }
+        let mut uncertain = HoverDependencies::default();
+        uncertain.require_active_render();
+        assert!(uncertain.active_may_affect());
+        assert!(HoverDependencies::conservative().active_may_affect());
+        let mut scoped = HoverDependencies::default();
+        scoped.include(&parse_selector_list("div").unwrap(), true);
+        assert!(scoped.active_may_affect());
     }
 
     #[test]
