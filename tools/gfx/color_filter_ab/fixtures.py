@@ -1,0 +1,53 @@
+"""Independent generic controls plus the exact earlier neutral color hotspot."""
+from effects_fixtures import fixture_pages as effects_pages
+
+
+def page(body: str, css: str = "") -> bytes:
+    return ("<!doctype html><meta charset='utf-8'><style>"
+            "*{box-sizing:border-box}html,body{margin:0}body{background:#e6edf2}"
+            ".stage{position:relative;width:100%;height:970px;overflow:hidden}"
+            ".dense{position:absolute;left:18px;top:11px;width:94%;height:620px;background:#456f92}"
+            ".panel{position:absolute;width:166px;height:109px;overflow:hidden;"
+            "opacity:.84;transform:translate(.5px,1.25px) rotate(-5deg)}"
+            ".tile{position:absolute;width:64px;height:47px;border-radius:6px;background:#267ca9}"
+            + css + "</style><div class='stage'>" + body + "</div>").encode("utf-8")
+
+
+def dense(effect: str) -> bytes:
+    return page(
+        f"<div class='dense' style='filter:{effect}'>"
+        "<i style='position:absolute;left:20px;top:20px;width:51%;height:52%;background:#d08b5c'></i>"
+        "<i style='position:absolute;right:32px;top:75px;width:35%;height:70%;background:#3da582;opacity:.81'></i>"
+        "<i style='position:absolute;left:18%;bottom:22px;width:39%;height:21%;background:#ba6b91'></i>"
+        "</div>"
+    )
+
+
+def mixed() -> bytes:
+    tags = []
+    for i in range(12):
+        x, y = -9 + (i % 4)*225, 18 + (i // 4)*177
+        effect = ("brightness(.83) blur(2px) saturate(1.3) "
+                  "drop-shadow(-4px 3px 1.5px #273b6ab8) grayscale(.4)")
+        mask = ";mask-image:linear-gradient(29deg,transparent,#000 37%,#000 72%,transparent);mask-repeat:repeat;mask-size:53.5px 34.25px" if i % 2 == 0 else ""
+        tags.append(f"<div class='panel' style='left:{x}px;top:{y}px'>"
+                    f"<div class='tile' style='left:15px;top:14px;filter:{effect}{mask}'></div>"
+                    "<div class='tile' style='left:137px;top:72px;background:#b77382;"
+                    "filter:grayscale(.28) drop-shadow(6px -5px 2px #36517d99) brightness(1.17)'></div></div>")
+    tags.append("<div class='tile' style='left:-22px;top:568px;filter:brightness(1.2) blur(3px) saturate(1.4)'></div>")
+    return page("".join(tags))
+
+
+def fixture_pages() -> dict[str, bytes]:
+    previous = effects_pages()
+    return {
+        "effects_color_sparse": previous["effects_color_sparse.html"],
+        "color_dense_chain": dense("brightness(1.17) grayscale(.25) saturate(1.35)"),
+        "color_dense_brightness": dense("brightness(1.17)"),
+        "color_dense_grayscale": dense("grayscale(.25)"),
+        "color_dense_saturate": dense("saturate(1.35)"),
+        "color_mixed_spatial": mixed(),
+        "effects_opacity_control": previous["effects_opacity_control.html"],
+        "effects_blur_sparse": previous["effects_blur_sparse.html"],
+        "effects_mask_sparse": previous["effects_mask_sparse.html"],
+    }
