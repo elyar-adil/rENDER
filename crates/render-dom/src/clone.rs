@@ -51,6 +51,7 @@ impl Dom {
                     element.attributes = data.attributes.clone();
                 }
                 self.index_named(copy);
+                self.copy_input_checked_state_for_clone(node, copy);
                 copy
             }
         };

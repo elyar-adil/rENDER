@@ -74,6 +74,10 @@ pub enum MutationKind {
     CharacterData {
         target: NodeId,
     },
+    /// Live form state changes rendering but queues no authored DOM mutation.
+    InputStateChanged {
+        target: NodeId,
+    },
     /// A shadow root was attached to `host` (DOM §4.2.2 `attachShadow`). It
     /// changes what the host renders, but queues no mutation record for script,
     /// so mutation observers never see it.
@@ -88,7 +92,8 @@ impl MutationKind {
         match self {
             Self::ChildList { target, .. }
             | Self::Attribute { target, .. }
-            | Self::CharacterData { target } => *target,
+            | Self::CharacterData { target }
+            | Self::InputStateChanged { target } => *target,
             Self::ShadowRootAttached { host } => *host,
         }
     }
@@ -96,9 +101,10 @@ impl MutationKind {
     #[must_use]
     pub const fn impact(&self) -> MutationImpact {
         match self {
-            Self::ChildList { .. } | Self::Attribute { .. } | Self::ShadowRootAttached { .. } => {
-                MutationImpact::ALL_RENDERING
-            }
+            Self::ChildList { .. }
+            | Self::Attribute { .. }
+            | Self::ShadowRootAttached { .. }
+            | Self::InputStateChanged { .. } => MutationImpact::ALL_RENDERING,
             Self::CharacterData { .. } => MutationImpact::LAYOUT_PAINT_ACCESSIBILITY,
         }
     }
@@ -558,6 +564,13 @@ pub enum ImageLoadState {
     Broken,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct InputCheckedState {
+    // None is the clean state: checkedness follows the content attribute.
+    checked: Option<bool>,
+    indeterminate: bool,
+}
+
 /// Arena-backed DOM with stable node identities and a monotonic mutation
 /// revision suitable for incremental rendering and Agent observations.
 #[derive(Clone, Debug)]
@@ -585,6 +598,7 @@ pub struct Dom {
     named: named::NamedIndex,
     /// The loading state of each image element. See [`Dom::image_state`].
     image_states: BTreeMap<NodeId, ImageLoadState>,
+    input_checked_states: BTreeMap<NodeId, InputCheckedState>,
     /// Number of shadow roots in this arena. Shadow roots are only ever
     /// attached, so this is a cheap guard for consumers that would otherwise
     /// walk every node looking for one.
@@ -620,6 +634,7 @@ impl Dom {
             selections: BTreeMap::new(),
             named: named::NamedIndex::default(),
             image_states: BTreeMap::new(),
+            input_checked_states: BTreeMap::new(),
             shadow_roots: 0,
         }
     }
@@ -663,7 +678,89 @@ impl Dom {
                 .into_iter()
                 .map(|(document, content_type)| (shift(document), content_type)),
         );
+        self.input_checked_states.extend(
+            other
+                .input_checked_states
+                .into_iter()
+                .map(|(node, state)| (shift(node), state)),
+        );
         shift(other.document)
+    }
+
+    /// Whether this node is an HTML input element.
+    #[must_use]
+    pub fn is_html_input(&self, node: NodeId) -> bool {
+        matches!(self.element_data(node), Some((Namespace::Html, "input")))
+    }
+
+    /// Whether this input is in the Checkbox state.
+    #[must_use]
+    pub fn is_checkbox(&self, node: NodeId) -> bool {
+        self.is_html_input(node)
+            && self
+                .attribute(node, "type")
+                .ok()
+                .flatten()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("checkbox"))
+    }
+
+    /// Live checkbox checkedness, distinct from the default content attribute.
+    #[must_use]
+    pub fn input_checked(&self, node: NodeId) -> bool {
+        let default = self.attribute(node, "checked").ok().flatten().is_some();
+        if self.is_checkbox(node) {
+            self.input_checked_states
+                .get(&node)
+                .and_then(|state| state.checked)
+                .unwrap_or(default)
+        } else {
+            default
+        }
+    }
+
+    /// Live indeterminate state of an HTML input.
+    #[must_use]
+    pub fn input_indeterminate(&self, node: NodeId) -> bool {
+        self.input_checked_states
+            .get(&node)
+            .is_some_and(|state| state.indeterminate)
+    }
+
+    /// HTML input cloning steps copy live state to the new detached input.
+    /// The clean/dirty distinction and indeterminateness are preserved without
+    /// manufacturing attribute mutations on the clone.
+    pub fn copy_input_checked_state_for_clone(&mut self, source: NodeId, copy: NodeId) {
+        if self.is_html_input(source)
+            && self.is_html_input(copy)
+            && self.parent(copy).is_none()
+            && let Some(state) = self.input_checked_states.get(&source).copied()
+        {
+            self.input_checked_states.insert(copy, state);
+        }
+    }
+
+    /// Set live checkbox checkedness and its dirty flag, without editing attributes.
+    pub fn set_checkbox_checked(&mut self, node: NodeId, checked: bool) {
+        if !self.is_checkbox(node) {
+            return;
+        }
+        let changed = self.input_checked(node) != checked;
+        self.input_checked_states.entry(node).or_default().checked = Some(checked);
+        if changed {
+            self.record_mutations([MutationKind::InputStateChanged { target: node }]);
+        }
+    }
+
+    /// Set the live indeterminate flag without editing attributes.
+    pub fn set_input_indeterminate(&mut self, node: NodeId, indeterminate: bool) {
+        if !self.is_html_input(node) || self.input_indeterminate(node) == indeterminate {
+            return;
+        }
+        self.input_checked_states
+            .entry(node)
+            .or_default()
+            .indeterminate = indeterminate;
+        self.record_mutations([MutationKind::InputStateChanged { target: node }]);
     }
 
     #[must_use]
@@ -1870,6 +1967,59 @@ mod tests {
     use super::{
         Dom, DomErrorKind, MutationHistoryError, MutationKind, Namespace, NodeId, NodeKind,
     };
+
+    #[test]
+    fn live_checkedness_is_dirty_separate_from_attributes_and_copies() {
+        let mut dom = Dom::new();
+        let input = dom.create_element("input");
+        dom.set_attribute(input, "type", "checkbox").unwrap();
+        dom.set_attribute(input, "checked", "").unwrap();
+        assert!(dom.input_checked(input));
+        let revision = dom.revision();
+        dom.set_checkbox_checked(input, false);
+        assert_eq!(dom.attribute(input, "checked").unwrap(), Some(""));
+        assert!(matches!(
+            dom.mutations_since(revision).unwrap().records[0].kind,
+            MutationKind::InputStateChanged { target } if target == input
+        ));
+        dom.remove_attribute(input, "checked").unwrap();
+        dom.set_attribute(input, "checked", "").unwrap();
+        assert!(!dom.input_checked(input));
+        dom.set_input_indeterminate(input, true);
+        let clone = dom.clone_node(input, false).unwrap();
+        assert!(!dom.input_checked(clone));
+        assert!(dom.input_indeterminate(clone));
+        dom.set_checkbox_checked(clone, true);
+        assert!(!dom.input_checked(input));
+        dom.append_child(dom.document(), input).unwrap();
+
+        let mut owner = Dom::new();
+        let graft = owner.graft_document(dom);
+        let grafted = owner.children(graft).unwrap()[0];
+        assert!(!owner.input_checked(grafted));
+        assert!(owner.input_indeterminate(grafted));
+        assert_eq!(owner.attribute(grafted, "checked").unwrap(), Some(""));
+    }
+
+    #[test]
+    fn clean_checkedness_tracks_default_and_same_value_assignment_is_dirty() {
+        let mut dom = Dom::new();
+        let input = dom.create_element("input");
+        dom.set_attribute(input, "type", "checkbox").unwrap();
+        assert!(!dom.input_checked(input));
+        let revision = dom.revision();
+        dom.set_checkbox_checked(input, false);
+        assert_eq!(dom.revision(), revision);
+        dom.set_attribute(input, "checked", "").unwrap();
+        assert!(!dom.input_checked(input));
+
+        let clean = dom.create_element("input");
+        dom.set_attribute(clean, "type", "checkbox").unwrap();
+        dom.set_attribute(clean, "checked", "").unwrap();
+        assert!(dom.input_checked(clean));
+        dom.remove_attribute(clean, "checked").unwrap();
+        assert!(!dom.input_checked(clean));
+    }
 
     #[test]
     fn grafted_document_keeps_its_own_tree_and_leaves_existing_ids_alone() {

@@ -1105,6 +1105,13 @@ pub(crate) enum NativeFunction {
     /// `RadioNodeList.prototype.value` (HTML §4.10.3, common DOM interfaces).
     RadioNodeListValue,
     RadioNodeListSetValue,
+    InputCheckedGet,
+    InputCheckedSet,
+    InputDefaultCheckedGet,
+    InputDefaultCheckedSet,
+    InputIndeterminateGet,
+    InputIndeterminateSet,
+    MarkMouseEvent,
     /// `CharacterData` methods (DOM §4.10).
     CharacterDataSubstringData,
     CharacterDataAppendData,
@@ -2760,6 +2767,7 @@ pub(crate) enum ObjectHost {
     Event {
         canceled: bool,
         stop_propagation: bool,
+        mouse_activation: bool,
     },
     DomConstructor,
     ImageConstructor,
@@ -6321,6 +6329,32 @@ impl Realm {
             NativeFunction::RadioNodeListValue,
             Some(NativeFunction::RadioNodeListSetValue),
         );
+        for (name, getter, setter) in [
+            (
+                "checked",
+                NativeFunction::InputCheckedGet,
+                NativeFunction::InputCheckedSet,
+            ),
+            (
+                "defaultChecked",
+                NativeFunction::InputDefaultCheckedGet,
+                NativeFunction::InputDefaultCheckedSet,
+            ),
+            (
+                "indeterminate",
+                NativeFunction::InputIndeterminateGet,
+                NativeFunction::InputIndeterminateSet,
+            ),
+        ] {
+            Self::install_attribute(
+                objects,
+                function_prototype,
+                prototypes["HTMLInputElement"],
+                name,
+                getter,
+                Some(setter),
+            );
+        }
         // HTML §4.10.3: a form's `elements` and `length`; a fieldset's `elements`
         // (§4.10.4); and `form`, the form owner of each listed element (§4.10.2).
         // `img` is form-associated but not listed, so it has no `form` attribute.
@@ -10342,6 +10376,16 @@ impl Realm {
             prototype: Some(object_prototype),
             ..JsObject::default()
         });
+        let mark_mouse = Self::install_native_method(
+            objects,
+            function_prototype,
+            NativeFunction::MarkMouseEvent,
+            1.0,
+        );
+        objects[global.0].properties.insert(
+            "__render_mark_mouse_event",
+            PropertyDescriptor::builtin(JsValue::Object(mark_mouse)),
+        );
         let prevent_default = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(function_prototype),

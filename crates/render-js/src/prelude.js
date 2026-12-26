@@ -234,12 +234,15 @@
   });
 
   // ----------------------------------------------------------------- events
+  var markMouseEvent = global.__render_mark_mouse_event;
+  delete global.__render_mark_mouse_event;
   function defineEvent(name, Parent, defaults) {
     var constructor = function (type, init) {
       if (arguments.length === 0) {
         throw new TypeError("Failed to construct '" + name + "': 1 argument required, but only 0 present.");
       }
       var event = new Parent(type, init);
+      if (name === 'MouseEvent') markMouseEvent(event);
       for (var key in defaults) {
         event[key] = init && init[key] !== undefined ? init[key] : defaults[key];
       }
