@@ -1,37 +1,43 @@
-name: Neutral root SVG viewport diagnosis
+name: Neutral root SVG viewport correction
 on:
   push:
     branches: [validation/root-svg-viewport-neutral]
 permissions:
   contents: read
+  actions: read
 env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/target-svg-root-neutral
   CARGO_TERM_COLOR: always
 jobs:
-  baseline:
+  candidate:
     if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/root-svg-viewport-neutral'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Exact production parent and neutral-only overlay
+        with:
+          components: rustfmt
+      - name: Exact tested source and ordered validation ancestry; no legacy cache or layout edits
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 3b2c9cf260e230212618d1b8fb866a333eb92fea
-          test "$(git rev-parse HEAD^^{tree})" = b4c17143ac852563558fc849a199813cea6b04ba
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/root-svg-viewport-neutral.yml .github/workflows/rust.yml)"
-          test "$(git rev-parse HEAD:.github/workflows/rust.yml)" = 9fae89ae0b30666ec05faa91227443448c98b152
-          test "$(git rev-parse HEAD:.github/workflows/perf.yml)" = c068d6ec0cdd0829f4a4b2c7f7f4cb20e4a0acc8
-          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 60f73ac2d76620bfea4cc82d21adeac882b5225c
-          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = 6a79f9ba963eabc7094b9741a3713dd120b3e5e6
+          test "$(git rev-parse HEAD^1)" = af664fa80c921779f02163cb294951e7b000b7c6
+          test "$(git rev-parse HEAD^2^)" = 3b2c9cf260e230212618d1b8fb866a333eb92fea
+          test "$(git rev-parse HEAD^2:)" = 98187003bcee1ba5054932fba203dad21e775500
+          test "$(git diff --name-only HEAD^2^ HEAD^2)" = "$(printf '%s\n' crates/render-core/src/image/inline_svg.rs crates/render-core/src/image/svg.rs)"
+          test "$(git diff --name-only HEAD^2 HEAD)" = .github/workflows/root-svg-viewport-neutral.yml
+          test "$(git diff --name-only HEAD^1 HEAD)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/root-svg-viewport-neutral.yml .github/workflows/rust.yml crates/render-core/src/image/inline_svg.rs crates/render-core/src/image/svg.rs)"
+          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 5f74c579419eb57e23cbd19b606abe89f19c39b4
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = 874aaf36e9dcee28edbd6a7267fbabd78e08d400
           test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 43f9b2f832b12e41895fee66b35d26134b5b3c0d
           test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
-          git diff --exit-code HEAD^ HEAD -- crates Cargo.toml Cargo.lock
+          test "$(git rev-parse HEAD:.github/workflows/rust.yml)" = 47260b0f3c1210733862d430eabf82d55ee467a3
+          test "$(git rev-parse HEAD:.github/workflows/perf.yml)" = 1c937eb76e2abc697114a1e49487093e210cb002
+          cargo fmt --all --check
       - name: Install standard native renderer dependencies
         run: |
           sudo apt-get update
@@ -40,12 +46,36 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: root-svg-viewport-neutral
-      - name: Build exact release headless production binary
+      - name: Exact root and existing inline/used-size unit tests
+        run: |
+          set -euo pipefail
+          cargo test --release --locked -p render-core --lib image::svg
+          cargo test --release --locked -p render-core --lib image::inline_svg
+          cargo test --release --locked -p render-core --lib svg_used_size
+      - name: Build actual release headless candidate
+        id: build
         run: |
           set -euo pipefail
           cargo build --locked --release -p render-browser --bin render-headless
           git diff --exit-code -- Cargo.lock
-      - name: Actual authored offline SVG reference and exact production baseline DPR1/2
+      - name: Retrieve exact previously built neutral baseline binary
+        uses: actions/download-artifact@v4
+        with:
+          name: wrapped-flex-neutral-headless-51902316983
+          run-id: 51902316983
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/root-svg-base
+      - name: Require independently verified exact parent binary bytes and provenance
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/root-svg-base"
+          test "$(cat source-commit.txt)" = 3b2c9cf260e230212618d1b8fb866a333eb92fea
+          test "$(cat source-tree.txt)" = b4c17143ac852563558fc849a199813cea6b04ba
+          test "$(cat child-commit.txt)" = 8d5b67933221b30b9fe367adecaa94299cb7ca3b
+          echo "901ec5ac1d48987e79c6aead61ebe2c7882734e37c0e543788b1cc3e0bdd1fae  render-headless" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+          chmod 755 render-headless
+      - name: Actual neutral SVG old/new plus independent Chromium DPR1/2 exact and edge-masked controls
         shell: bash
         run: |
           set -euo pipefail
@@ -80,6 +110,9 @@ jobs:
            ("img_css_override","img",40,40,80,40,"0 0 20 20",None,BASE,""),
            ("inline_use_control","inline",80,40,80,40,"0 0 80 40",None,'<defs><symbol id="nested" viewBox="0 0 20 20">'+BASE+'</symbol></defs><use href="#nested" width="80" height="40"/>',""),
            ("inline_equal_aspect","inline",80,40,80,40,"0 0 40 20",None,BASE,""),
+           ("inline_origin","inline",80,40,80,40,"5 7 20 20",None,ORIGIN,""),
+           ("inline_deferred_origin","inline",320,160,80,40,"1 1 40 20",None,'<path d="M1 1H41V21H1Z" fill="#00a040"/>',""),
+          
           ]
           html=['<!doctype html><meta charset="utf-8"><style>html,body{margin:0;padding:0;background:#fff;} img,svg{display:block;position:absolute;margin:0;padding:0;border:0;}</style>']
           manifest=[]
@@ -91,6 +124,8 @@ jobs:
            if kind=="img":
             enc=base64.b64encode(svg.encode()).decode()
             html.append(f'<img id="{id}" style="{style}" src="data:image/svg+xml;base64,{enc}">')
+           elif id=="inline_deferred_origin":
+            html.append(f'<style>#{id}{{{style}}}</style><svg id="{id}" {attrs}>{body}</svg>')
            else:html.append(f'<svg id="{id}" style="{style}" {attrs}>{body}</svg>')
            manifest.append({"id":id,"kind":kind,"x":x,"y":y,"w":w,"h":h,"diagnostic_only":id in ("inline_css_override","inline_css_shrink","img_css_override","img_contain","img_cover")})
           (d/"fixture.html").write_text("\n".join(html)+"\n")
@@ -98,18 +133,20 @@ jobs:
           FIXTURE
           cat > "$RUNNER_TEMP/root-svg-neutral/root-svg-capture.py" <<'CAPTURE'
           """Actual Chromium and exact rENDER headless capture of the authored offline page."""
-          import hashlib,json,pathlib,shutil,subprocess,sys
+          import hashlib,json,pathlib,shutil,subprocess,sys,os
           from playwright.sync_api import sync_playwright
           d=pathlib.Path(sys.argv[1]).resolve()
-          binary=pathlib.Path(sys.argv[2]).resolve()
-          source=sys.argv[3]
+          old=pathlib.Path(sys.argv[2]).resolve()
+          new=pathlib.Path(sys.argv[3]).resolve()
+          source=sys.argv[4]
           html=(d/"fixture.html").read_text()
           cases=json.loads((d/"cases.json").read_text())
           ids=[c["id"] for c in cases]
           chrome=shutil.which("google-chrome") or shutil.which("chromium")
           assert chrome,"Installed Chromium browser required"
           version=subprocess.check_output([chrome,"--version"],text=True).strip()
-          provenance={"source":source,"binary_sha256":hashlib.file_digest(binary.open("rb"),"sha256").hexdigest(),"chrome_version":version,"case_count":len(cases),"neutral_offline":True}
+          provenance={"source":source,"old_binary_sha256":hashlib.file_digest(old.open("rb"),"sha256").hexdigest(),"new_binary_sha256":hashlib.file_digest(new.open("rb"),"sha256").hexdigest(),"chrome_version":version,"case_count":len(cases),"neutral_offline":True}
+          assert provenance["old_binary_sha256"]=="901ec5ac1d48987e79c6aead61ebe2c7882734e37c0e543788b1cc3e0bdd1fae"
           (d/"provenance.json").write_text(json.dumps(provenance,indent=2)+"\n")
           with sync_playwright() as pw:
               browser=pw.chromium.launch(executable_path=chrome,headless=True)
@@ -127,86 +164,164 @@ jobs:
                       p.screenshot(path=str(d/f"chrome-{scale}.png"))
                       c.close()
               finally:browser.close()
-          for scale in (1,2):
-              p=subprocess.run([str(binary),"--url",str(d/"fixture.html"),"--width","520","--height","640","--dpr",str(scale),"--wait-ms","10000","--out",str(d/f"engine-{scale}.png"),"--print-health"],capture_output=True,text=True,timeout=60)
-              (d/f"engine-{scale}.log").write_text(p.stderr)
-              assert p.returncode==0,(p.returncode,p.stderr)
-              health=json.loads(p.stdout);(d/f"engine-{scale}.json").write_text(json.dumps(health,indent=2)+"\n")
-              assert health["surface"]=={"width":520*scale,"height":640*scale} and health["ready_state"]=="complete" and not health["timed_out"],health
+          for label,binary in (("old",old),("new",new)):
+              for scale in (1,2):
+                  p=subprocess.run([str(binary),"--url",str(d/"fixture.html"),"--width","520","--height","640","--dpr",str(scale),"--wait-ms","10000","--out",str(d/f"{label}-{scale}.png"),"--print-health"],capture_output=True,text=True,timeout=60,env={**os.environ,"RENDER_STAGE_TIMING":"1"})
+                  (d/f"{label}-{scale}.log").write_text(p.stderr)
+                  assert p.returncode==0,(p.returncode,p.stderr)
+                  health=json.loads(p.stdout);(d/f"{label}-{scale}.json").write_text(json.dumps(health,indent=2)+"\n")
+                  assert health["surface"]=={"width":520*scale,"height":640*scale} and health["ready_state"]=="complete" and not health["timed_out"],health
           print("ACTUAL_NEUTRAL_CAPTURE",json.dumps(provenance,sort_keys=True))
           CAPTURE
           cat > "$RUNNER_TEMP/root-svg-neutral/root-svg-compare.py" <<'COMPARE'
-          """Compare independently authored neutral page pixels/geometry to actual Chrome."""
-          import json,pathlib,sys,collections
+          """Predeclared neutral candidate acceptance, independent Chrome edge mask."""
+          import collections,json,pathlib,re,sys
           from PIL import Image
-          d=pathlib.Path(sys.argv[1])
-          cases=json.loads((d/"cases.json").read_text())
-          colors={"white":(255,255,255),"green":(0,160,64),"red":(208,32,32),"blue":(32,64,208),"orange":(208,144,32)}
-          def rgb(im,x,y,scale):return im.getpixel((x*scale+scale//2,y*scale+scale//2))
-          def sample(im,id,lx,ly,scale):
-              c=next(c for c in cases if c["id"]==id)
-              return rgb(im,c["x"]+lx,c["y"]+ly,scale)
-          def histogram(im,box):
-              counts=collections.Counter(im.crop(box).getdata())
-              return {name:counts[color] for name,color in colors.items()}
-          report={"dpr":[],"provenance":json.loads((d/"provenance.json").read_text())}
+          d=pathlib.Path(sys.argv[1]);cases=json.loads((d/"cases.json").read_text())
+          fixed={"img_default","img_slice","img_align","img_outside","img_origin","img_invalid","img_contain"}
+          unchanged={"img_none","img_no_viewbox","img_css_override"}
+          report={"provenance":json.loads((d/"provenance.json").read_text()),"edge_mask":"one physical pixel Chebyshev neighborhood whose actual Chromium reference RGB differs; derived only from reference, no candidate pixels","dpr":[]}
+          violations=[]
+          def need(v,*msg):
+              if not v:violations.append(" ".join(str(x) for x in msg))
+          def load_health(label,scale):
+              h=json.loads((d/f"{label}-{scale}.json").read_text())
+              return h,{r["id"]:[r[k] for k in ("x","y","width","height")] for r in h["geometry"] if r["id"]}
+          def declared_reference_edge(ref,x,y):
+              c=ref.getpixel((x,y))
+              return any(ref.getpixel((nx,ny))!=c for nx in range(max(0,x-1),min(ref.width,x+2)) for ny in range(max(0,y-1),min(ref.height,y+2)))
+          def stats(ref,image,box):
+              mismatches=nonedge=0
+              raw_ref=ref.load();raw_actual=image.load()
+              for y in range(box[1],box[3]):
+                  for x in range(box[0],box[2]):
+                      if raw_ref[x,y]!=raw_actual[x,y]:
+                          mismatches+=1
+                          if not declared_reference_edge(ref,x,y):nonedge+=1
+              return {"diff":mismatches,"nonedge_diff":nonedge,"pixels":(box[2]-box[0])*(box[3]-box[1])}
+          def used_stats(label,scale):
+              log=(d/f"{label}-{scale}.log").read_text()
+              return [list(map(int,m)) for m in re.findall(r"stage inline-svg-used-size: icons=(\d+) legacy_pixels=(\d+) actual_pixels=(\d+)",log)]
           for scale in (1,2):
+              ref,old,new=[Image.open(d/f"{label}-{scale}.png").convert("RGB") for label in ("chrome","old","new")]
+              assert ref.size==old.size==new.size==(520*scale,640*scale),(scale,ref.size,old.size,new.size)
               chrome_geo=json.loads((d/f"chrome-{scale}-geometry.json").read_text())
-              chrome=Image.open(d/f"chrome-{scale}.png").convert("RGB")
-              engine=Image.open(d/f"engine-{scale}.png").convert("RGB")
-              assert chrome.size==engine.size==(520*scale,640*scale),(scale,chrome.size,engine.size)
-              health=json.loads((d/f"engine-{scale}.json").read_text())
-              assert health["ready_state"]=="complete" and not health["timed_out"],health
-              native={r["id"]:[r[k] for k in ("x","y","width","height")] for r in health["geometry"] if r["id"]}
-              # Validate Chrome actual expected root viewport semantics: no forced crop
-              # to viewBox, default meet and explicit none/slice independently.
-              refs=[
-                  ("img_default",5,20,"white"),("img_default",25,20,"red"),("img_default",55,20,"green"),
-                  ("img_none",5,20,"red"),("img_none",70,20,"green"),
-                  ("img_slice",5,0,"red"),("img_slice",70,0,"green"),
-                  ("img_align",5,20,"white"),("img_align",45,20,"red"),
-                  ("img_outside",5,20,"orange"),("img_outside",25,20,"red"),
-                  ("img_origin",5,20,"white"),("img_origin",25,20,"red"),
-                  ("inline_default",5,20,"white"),("inline_default",25,20,"red"),
-                  ("inline_outside",5,20,"orange"),
-                  ("inline_portrait_align",10,5,"white"),("inline_portrait_align",10,45,"blue"),
-              ]
-              for id,x,y,name in refs:
-                  actual=sample(chrome,id,x,y,scale)
-                  assert actual==colors[name],("Chrome reference sample",scale,id,x,y,name,actual)
-              rows=[]
+              old_health,old_geo=load_health("old",scale);new_health,new_geo=load_health("new",scale)
+              need(old_health["images_failed"]==new_health["images_failed"]==0,"image decode failures",scale)
+              used_old,used_new=used_stats("old",scale),used_stats("new",scale)
+              need({tuple(x) for x in used_old}=={tuple(x) for x in used_new} and any(x[0]>=1 for x in used_old),"actual deferred used-size path not independently exercised identically",scale,used_old,used_new)
+              cases_out=[];allowed=set()
               for c in cases:
                   id=c["id"];expected=[c[k] for k in ("x","y","w","h")]
-                  assert chrome_geo[id]==expected,("Chrome geometry",id,chrome_geo[id],expected)
+                  need(chrome_geo.get(id)==old_geo.get(id)==new_geo.get(id)==expected,"geometry mismatch",scale,id,chrome_geo.get(id),old_geo.get(id),new_geo.get(id),expected)
                   x,y,w,h=expected;box=(x*scale,y*scale,(x+w)*scale,(y+h)*scale)
-                  a=chrome.crop(box);b=engine.crop(box)
-                  diff=sum(p!=q for p,q in zip(a.getdata(),b.getdata()))
-                  row={"id":id,"diagnostic_only":c["diagnostic_only"],"chrome_geometry":chrome_geo[id],"engine_geometry":native.get(id),"geometry_equal":native.get(id)==expected,"pixel_diffs":diff,"pixels":w*h*scale*scale,"chrome_colors":histogram(chrome,box),"engine_colors":histogram(engine,box)}
-                  rows.append(row)
-                  print(f"DPR{scale} {id}: geometry={row['geometry_equal']} mismatch={diff}/{row['pixels']} chrome={row['chrome_colors']} engine={row['engine_colors']}")
-              for id,x,y,name in [("img_none",5,20,"red"),("img_none",70,20,"green"),("img_default",5,20,"red")]:
-                  assert sample(engine,id,x,y,scale)==colors[name],("Engine control/sample",scale,id,x,y,name,sample(engine,id,x,y,scale))
-              report["dpr"].append({"scale":scale,"health":{"images_loaded":health["images_loaded"],"images_failed":health["images_failed"],"elapsed_ms":health["elapsed_ms"]},"cases":rows})
+                  b=stats(ref,old,box);n=stats(ref,new,box)
+                  changed=sum(p!=q for p,q in zip(old.crop(box).getdata(),new.crop(box).getdata()))
+                  if id in fixed:
+                      for ny in range(box[1],box[3]):
+                          for nx in range(box[0],box[2]):allowed.add((nx,ny))
+                      if scale==1:need(n["diff"]==0,"fixed external D1 not exact",id,n)
+                      else:need(n["nonedge_diff"]==0,"fixed external D2 interior differs",id,n)
+                      need(n["diff"]<b["diff"],"fixed external did not improve",scale,id,b,n)
+                  elif id=="img_cover":
+                      for ny in range(box[1],box[3]):
+                          for nx in range(box[0],box[2]):allowed.add((nx,ny))
+                      # Not an exact-pass claim: object-fit enlargement may retain
+                      # baseline bitmap sampling defects. A worsened raw count is
+                      # a new regression requiring review; report interior separately.
+                      need(n["diff"]<=b["diff"] and n["nonedge_diff"]<=b["nonedge_diff"],"object-fit cover regressed",scale,b,n)
+                  else:
+                      need(id.startswith("inline_") or id in unchanged,"unknown case scope",id)
+                      need(changed==0,"inline or untouched external case changed bytes",scale,id,changed)
+                  if id=="img_none":
+                      if scale==1:need(b["diff"]==n["diff"]==0,"explicit none D1 control not exact",b,n)
+                      else:need(b["diff"]==n["diff"] and b["diff"]>0 and b["nonedge_diff"]==n["nonedge_diff"]==0,"independent baseline resampling not edge-only",b,n)
+                  if id=="inline_css_shrink":need(b["diff"]==n["diff"]==0,"previous exact inline shrink regressed",scale,b,n)
+                  cases_out.append({"id":id,"old":b,"new":n,"old_new_changed_pixels":changed,"geometry":expected})
+                  print(f"DPR{scale} {id}: old={b['diff']}/{b['pixels']} new={n['diff']} nonedge={n['nonedge_diff']} old_new={changed}")
+              oldpx,newpx=old.load(),new.load()
+              unexpected=sum(oldpx[x,y]!=newpx[x,y] and (x,y) not in allowed for y in range(old.height) for x in range(old.width))
+              need(unexpected==0,"changed pixels outside explicitly corrected external cases",scale,unexpected)
+              report["dpr"].append({"scale":scale,"used_size_old":used_old,"used_size_new":used_new,"unexpected_pixels":unexpected,"cases":cases_out})
+              print("ACTUAL_USED_SIZE",scale,used_old,used_new,"unexpected pixels",unexpected)
+          report["violations"]=violations
           (d/"comparison.json").write_text(json.dumps(report,indent=2)+"\n")
-          # A diagnostic may expose a different stage; do not label decoder defect
-          # unless geometry is correct, the same raster path's explicit-none control
-          # matches, and default-meet has actual mismatching pixels.
-          for row in report["dpr"]:
-              by={x["id"]:x for x in row["cases"]}
-              assert by["img_default"]["geometry_equal"] and by["img_none"]["geometry_equal"],"External IMG baseline geometry is not isolated"
-              if row["scale"]==1:assert by["img_none"]["pixel_diffs"]==0,"Explicit-none external IMG DPR1 control not exact; baseline cannot isolate root transform"
-              else:assert by["img_none"]["pixel_diffs"]<by["img_default"]["pixel_diffs"],"DPR2 root mismatch is not distinct from ordinary sampling"
-              assert by["img_default"]["pixel_diffs"]>0,"Default meet mismatch not reproduced on exact source"
-          print("PASS exact baseline diagnostic isolated root SVG aspect mismatch at DPR1/2; no production change")
+          assert not violations,"\n".join(violations)
+          print("PASS exact scoped standalone root correction; legacy inline bytes unchanged; D2 fixed case differences only at independent Chrome reference edges")
           COMPARE
           PY="$RUNNER_TEMP/root-svg-neutral/venv/bin/python"
           "$PY" "$RUNNER_TEMP/root-svg-neutral/root-svg-fixture.py" svg-root-evidence
-          "$PY" "$RUNNER_TEMP/root-svg-neutral/root-svg-capture.py" svg-root-evidence "$CARGO_TARGET_DIR/release/render-headless" "$(git rev-parse HEAD^)"
+          "$PY" "$RUNNER_TEMP/root-svg-neutral/root-svg-capture.py" svg-root-evidence "$RUNNER_TEMP/root-svg-base/render-headless" "$CARGO_TARGET_DIR/release/render-headless" "$(git rev-parse HEAD^2)"
           "$PY" "$RUNNER_TEMP/root-svg-neutral/root-svg-compare.py" svg-root-evidence | tee svg-root-evidence/summary.txt
+      - name: Pinned official nonfuzzy SVG IMG object-fit match-pair differential
+        shell: bash
+        run: |
+          set -euo pipefail
+          revision=c7fdee80f3f17b4e9813964916afdfd57ace863f
+          root="$RUNNER_TEMP/root-svg-wpt"
+          mkdir "$root"
+          git -C "$root" init
+          git -C "$root" remote add origin https://github.com/web-platform-tests/wpt.git
+          git -C "$root" config remote.origin.promisor true
+          git -C "$root" config remote.origin.partialclonefilter blob:none
+          git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
+          git -C "$root" sparse-checkout init --cone
+          git -C "$root" sparse-checkout set css/css-images css/reference css/support common resources
+          git -C "$root" checkout --detach FETCH_HEAD
+          test "$(git -C "$root" rev-parse HEAD)" = "$revision"
+          cat > "$RUNNER_TEMP/root-svg-neutral/root-svg-wpt-differential.py" <<'WPT'
+          """Exact non-fuzzy differential for 18 pinned official SVG IMG object-fit pairs."""
+          import json,pathlib,re,subprocess,sys
+          from PIL import Image,ImageChops
+          from html.parser import HTMLParser
+          suite=pathlib.Path(sys.argv[1]).resolve()
+          old=pathlib.Path(sys.argv[2]).resolve();new=pathlib.Path(sys.argv[3]).resolve()
+          out=pathlib.Path(sys.argv[4]);out.mkdir(parents=True)
+          class Match(HTMLParser):
+              def __init__(self):super().__init__();self.ref=[];self.fuzzy=False
+              def handle_starttag(self,tag,attrs):
+                  a=dict(attrs)
+                  if tag=="link" and a.get("rel")=="match":self.ref.append(a["href"])
+                  if tag=="meta" and a.get("name")=="fuzzy":self.fuzzy=True
+          def capture(binary,source,path):
+              p=subprocess.run([str(binary),"--url",str(source),"--out",str(path),"--width","800","--height","600","--dpr","1","--wait-ms","10000","--print-health"],capture_output=True,text=True,timeout=60)
+              path.with_suffix(".log").write_text(p.stderr)
+              assert p.returncode==0,(source,p.stderr)
+              h=json.loads(p.stdout);path.with_suffix(".json").write_text(json.dumps(h,indent=2)+"\n")
+              assert h["ready_state"]=="complete" and not h["timed_out"] and h["images_failed"]==0,(source,h)
+              assert h["surface"]=={"width":800,"height":600},h
+              assert h["images_loaded"]>0,(source,h)
+          def diffs(a,b):
+              a=Image.open(a).convert("RGB");b=Image.open(b).convert("RGB")
+              assert a.size==b.size==(800,600)
+              d=ImageChops.difference(a,b);m=ImageChops.lighter(ImageChops.lighter(d.getchannel(0),d.getchannel(1)),d.getchannel(2))
+              return 800*600-m.histogram()[0]
+          result=[];regressions=[]
+          for fit in ("contain","cover","fill"):
+              for i in range(1,7):
+                  name=f"object-fit-{fit}-svg-{i:03}i"
+                  test=suite/"css/css-images"/(name+".html")
+                  parser=Match();parser.feed(test.read_text())
+                  assert not parser.fuzzy and len(parser.ref)==1,(test,parser.ref,parser.fuzzy)
+                  ref=(test.parent/parser.ref[0]).resolve();assert ref.parent==test.parent and ref.is_file()
+                  row={"case":str(test.relative_to(suite)),"reference":str(ref.relative_to(suite))}
+                  for label,binary in (("old",old),("new",new)):
+                      t=out/f"{name}-{label}-test.png";r=out/f"{name}-{label}-ref.png"
+                      capture(binary,test,t);capture(binary,ref,r)
+                      row[label+"_diff"]=diffs(t,r);row[label+"_pass"]=row[label+"_diff"]==0
+                  row["reference_changed_pixels"]=diffs(out/f"{name}-old-ref.png",out/f"{name}-new-ref.png")
+                  if row["old_pass"] and not row["new_pass"]:regressions.append(name+": pass to fail")
+                  if not row["reference_changed_pixels"] and row["new_diff"]>row["old_diff"]:regressions.append(name+": raw worsening with unchanged reference")
+                  result.append(row);print("OFFICIAL_SVG_IMG",json.dumps(row,sort_keys=True))
+          (out/"comparison.json").write_text(json.dumps({"pin":"c7fdee80f3f17b4e9813964916afdfd57ace863f","rows":result,"regressions":regressions},indent=2)+"\n")
+          assert len(result)==18 and not regressions,regressions
+          print("OFFICIAL_SVG_IMG_SUMMARY",sum(r["old_pass"] for r in result),"->",sum(r["new_pass"] for r in result),"of",len(result),"no regression")
+          WPT
+          "$RUNNER_TEMP/root-svg-neutral/venv/bin/python" "$RUNNER_TEMP/root-svg-neutral/root-svg-wpt-differential.py" "$root" "$RUNNER_TEMP/root-svg-base/render-headless" "$CARGO_TARGET_DIR/release/render-headless" svg-root-evidence/wpt | tee svg-root-evidence/wpt-summary.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: neutral-root-svg-${{ github.run_id }}
+          name: neutral-root-svg-candidate-${{ github.run_id }}
           path: svg-root-evidence
           if-no-files-found: error
           retention-days: 7
