@@ -9,7 +9,7 @@ use render_core::image::{
     DecodedImage, ImageLimits, ImageResourceKey, ImageSelectionContext, ImageSource,
 };
 use render_core::layout::{FragmentKind, PhysicalSize};
-use render_core::paint::{DisplayCommand, DisplayList, NoRasterCancellation};
+use render_core::paint::{DisplayCommand, NoRasterCancellation};
 use std::fmt::Write as _;
 use std::sync::mpsc;
 
@@ -149,7 +149,7 @@ fn geometry(document: &Document, output: &DocumentRenderOutput) -> Geometry {
     rows
 }
 
-struct Scene {
+struct Case {
     document: Document,
     options: DocumentRenderOptions,
     images: ImageResources,
@@ -160,7 +160,7 @@ struct Scene {
     health: DocumentRenderDiagnostics,
 }
 
-fn build_scene(name: &str, html: &str, dpr: f32, fonts: &SystemFontBackend) -> Scene {
+fn build_scene(name: &str, html: &str, dpr: f32, fonts: &SystemFontBackend) -> Case {
     let document = Document::parse(html);
     let images = image_resources(&document, dpr);
     let mut options = DocumentRenderOptions::default();
@@ -202,7 +202,7 @@ fn build_scene(name: &str, html: &str, dpr: f32, fonts: &SystemFontBackend) -> S
         CompositorCache::from_display_list(display, options.raster_background)
             .expect("old-band control scene"),
     );
-    Scene {
+    Case {
         document,
         options,
         images,
@@ -214,7 +214,7 @@ fn build_scene(name: &str, html: &str, dpr: f32, fonts: &SystemFontBackend) -> S
     }
 }
 
-fn identity(scene: &Scene, tab: u64, generation: u64, dpr: f32, y: f32) -> RenderIdentity {
+fn identity(scene: &Case, tab: u64, generation: u64, dpr: f32, y: f32) -> RenderIdentity {
     RenderIdentity {
         tab_id: tab,
         generation,
@@ -232,7 +232,7 @@ fn identity(scene: &Scene, tab: u64, generation: u64, dpr: f32, y: f32) -> Rende
     }
 }
 
-fn submit(worker: &CompositorWorker, scene: &Scene, expected: RenderIdentity, exact: bool) {
+fn submit(worker: &CompositorWorker, scene: &Case, expected: RenderIdentity, exact: bool) {
     worker
         .submit(RenderJob {
             identity: expected,
@@ -279,7 +279,7 @@ fn differs(a: &Surface, b: &Surface) -> usize {
 
 fn worker_frame(
     worker: &CompositorWorker,
-    scene: &Scene,
+    scene: &Case,
     expected: RenderIdentity,
 ) -> CompositorFrame {
     submit(worker, scene, expected, true);
@@ -288,7 +288,7 @@ fn worker_frame(
     completed.result.expect("actual worker raster")
 }
 
-fn old_frame(scene: &Scene, physical: PhysicalPoint, fonts: &SystemFontBackend) -> (Surface, u128) {
+fn old_frame(scene: &Case, physical: PhysicalPoint, fonts: &SystemFontBackend) -> (Surface, u128) {
     let start = Instant::now();
     let result = scene.old_bands.render(
         physical,
@@ -306,7 +306,7 @@ struct Sample {
 
 fn sample(
     worker: &CompositorWorker,
-    scene: &Scene,
+    scene: &Case,
     fonts: &SystemFontBackend,
     expected: RenderIdentity,
     name: &str,
@@ -355,7 +355,7 @@ fn sample(
     let after = scene.cache.stats();
     assert_eq!(
         after.frames - before.frames,
-        if fractional { 0 } else { 1 },
+        u64::from(!fractional),
         "actual band path activation"
     );
     if fractional {
@@ -401,7 +401,7 @@ fn quantiles(values: &mut [u128]) -> (u128, u128) {
     )
 }
 
-fn reset_bands(scene: &mut Scene) {
+fn reset_bands(scene: &mut Case) {
     let display = scene.scene.shared_display_list();
     scene.cache = Arc::new(
         CompositorCache::from_display_list(Arc::clone(&display), scene.options.raster_background)
@@ -415,7 +415,7 @@ fn reset_bands(scene: &mut Scene) {
 
 fn integer_control(
     worker: &CompositorWorker,
-    scene: &Scene,
+    scene: &Case,
     fonts: &SystemFontBackend,
     expected: RenderIdentity,
     name: &str,
