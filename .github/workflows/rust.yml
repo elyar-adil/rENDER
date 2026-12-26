@@ -2,6 +2,8 @@ name: Rust Core
 
 on:
   push:
+    branches-ignore: [validation/root-svg-viewport-neutral]
+    tags: ['**']
   pull_request:
 
 env:

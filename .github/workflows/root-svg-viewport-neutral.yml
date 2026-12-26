@@ -1,0 +1,212 @@
+name: Neutral root SVG viewport diagnosis
+on:
+  push:
+    branches: [validation/root-svg-viewport-neutral]
+permissions:
+  contents: read
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target-svg-root-neutral
+  CARGO_TERM_COLOR: always
+jobs:
+  baseline:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/root-svg-viewport-neutral'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact production parent and neutral-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 3b2c9cf260e230212618d1b8fb866a333eb92fea
+          test "$(git rev-parse HEAD^^{tree})" = b4c17143ac852563558fc849a199813cea6b04ba
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/root-svg-viewport-neutral.yml .github/workflows/rust.yml)"
+          test "$(git rev-parse HEAD:.github/workflows/rust.yml)" = 9fae89ae0b30666ec05faa91227443448c98b152
+          test "$(git rev-parse HEAD:.github/workflows/perf.yml)" = c068d6ec0cdd0829f4a4b2c7f7f4cb20e4a0acc8
+          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 60f73ac2d76620bfea4cc82d21adeac882b5225c
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = 6a79f9ba963eabc7094b9741a3713dd120b3e5e6
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 43f9b2f832b12e41895fee66b35d26134b5b3c0d
+          test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
+          git diff --exit-code HEAD^ HEAD -- crates Cargo.toml Cargo.lock
+      - name: Install standard native renderer dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: root-svg-viewport-neutral
+      - name: Build exact release headless production binary
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p render-browser --bin render-headless
+          git diff --exit-code -- Cargo.lock
+      - name: Actual authored offline SVG reference and exact production baseline DPR1/2
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/root-svg-neutral" svg-root-evidence
+          python -m venv "$RUNNER_TEMP/root-svg-neutral/venv"
+          "$RUNNER_TEMP/root-svg-neutral/venv/bin/pip" install playwright pillow
+          cat > "$RUNNER_TEMP/root-svg-neutral/root-svg-fixture.py" <<'FIXTURE'
+          """Public-neutral SVG root viewport fixtures. All shapes created for this test."""
+          import base64,json,pathlib,sys
+          d=pathlib.Path(sys.argv[1]);d.mkdir(parents=True,exist_ok=True)
+          BASE='<rect width="20" height="20" fill="#00a040"/><rect width="5" height="20" fill="#d02020"/><rect width="20" height="5" fill="#2040d0"/>'
+          OUTSIDE='<rect x="-10" width="10" height="20" fill="#d09020"/>'+BASE
+          ORIGIN='<rect x="5" y="7" width="20" height="20" fill="#00a040"/><rect x="5" y="7" width="5" height="20" fill="#d02020"/><rect x="5" y="7" width="20" height="5" fill="#2040d0"/>'
+          rows=[
+           ("img_default","img",80,40,80,40,"0 0 20 20",None,BASE,""),
+           ("img_none","img",80,40,80,40,"0 0 20 20","none",BASE,""),
+           ("img_slice","img",80,40,80,40,"0 0 20 20","xMidYMid slice",BASE,""),
+           ("img_align","img",80,40,80,40,"0 0 20 20","xMaxYMin meet",BASE,""),
+           ("img_outside","img",80,40,80,40,"0 0 20 20",None,OUTSIDE,""),
+           ("img_origin","img",80,40,80,40,"5 7 20 20",None,ORIGIN,""),
+           ("img_invalid","img",80,40,80,40,"0 0 20 20","invalid",BASE,""),
+           ("img_no_viewbox","img",80,40,80,40,None,None,'<rect width="20" height="20" fill="#00a040"/>',""),
+           ("inline_default","inline",80,40,80,40,"0 0 20 20",None,BASE,""),
+           ("inline_none","inline",80,40,80,40,"0 0 20 20","none",BASE,""),
+           ("inline_slice","inline",80,40,80,40,"0 0 20 20","xMidYMid slice",BASE,""),
+           ("inline_outside","inline",80,40,80,40,"0 0 20 20",None,OUTSIDE,""),
+           ("inline_portrait_align","inline",40,80,40,80,"0 0 20 20","xMinYMax meet",BASE,""),
+           ("inline_css_override","inline",40,40,80,40,"0 0 20 20",None,BASE,""),
+           ("img_contain","img",80,40,80,80,"0 0 20 20",None,BASE,"object-fit:contain;"),
+           ("img_cover","img",80,40,80,80,"0 0 20 20",None,BASE,"object-fit:cover;"),
+           ("inline_css_shrink","inline",80,40,40,40,"0 0 20 20",None,BASE,""),
+           ("img_css_override","img",40,40,80,40,"0 0 20 20",None,BASE,""),
+           ("inline_use_control","inline",80,40,80,40,"0 0 80 40",None,'<defs><symbol id="nested" viewBox="0 0 20 20">'+BASE+'</symbol></defs><use href="#nested" width="80" height="40"/>',""),
+           ("inline_equal_aspect","inline",80,40,80,40,"0 0 40 20",None,BASE,""),
+          ]
+          html=['<!doctype html><meta charset="utf-8"><style>html,body{margin:0;padding:0;background:#fff;} img,svg{display:block;position:absolute;margin:0;padding:0;border:0;}</style>']
+          manifest=[]
+          for i,(id,kind,aw,ah,w,h,vb,par,body,extra) in enumerate(rows):
+           x=8+(i%4)*100;y=8+(i//4)*100
+           style=f'left:{x}px;top:{y}px;width:{w}px;height:{h}px;{extra}'
+           attrs=f'width="{aw}" height="{ah}"' +(f' viewBox="{vb}"' if vb is not None else '')+(f' preserveAspectRatio="{par}"' if par is not None else '')
+           svg=f'<svg xmlns="http://www.w3.org/2000/svg" {attrs}>{body}</svg>'
+           if kind=="img":
+            enc=base64.b64encode(svg.encode()).decode()
+            html.append(f'<img id="{id}" style="{style}" src="data:image/svg+xml;base64,{enc}">')
+           else:html.append(f'<svg id="{id}" style="{style}" {attrs}>{body}</svg>')
+           manifest.append({"id":id,"kind":kind,"x":x,"y":y,"w":w,"h":h,"diagnostic_only":id in ("inline_css_override","inline_css_shrink","img_css_override","img_contain","img_cover")})
+          (d/"fixture.html").write_text("\n".join(html)+"\n")
+          (d/"cases.json").write_text(json.dumps(manifest,indent=2)+"\n")
+          FIXTURE
+          cat > "$RUNNER_TEMP/root-svg-neutral/root-svg-capture.py" <<'CAPTURE'
+          """Actual Chromium and exact rENDER headless capture of the authored offline page."""
+          import hashlib,json,pathlib,shutil,subprocess,sys
+          from playwright.sync_api import sync_playwright
+          d=pathlib.Path(sys.argv[1]).resolve()
+          binary=pathlib.Path(sys.argv[2]).resolve()
+          source=sys.argv[3]
+          html=(d/"fixture.html").read_text()
+          cases=json.loads((d/"cases.json").read_text())
+          ids=[c["id"] for c in cases]
+          chrome=shutil.which("google-chrome") or shutil.which("chromium")
+          assert chrome,"Installed Chromium browser required"
+          version=subprocess.check_output([chrome,"--version"],text=True).strip()
+          provenance={"source":source,"binary_sha256":hashlib.file_digest(binary.open("rb"),"sha256").hexdigest(),"chrome_version":version,"case_count":len(cases),"neutral_offline":True}
+          (d/"provenance.json").write_text(json.dumps(provenance,indent=2)+"\n")
+          with sync_playwright() as pw:
+              browser=pw.chromium.launch(executable_path=chrome,headless=True)
+              try:
+                  for scale in (1,2):
+                      c=browser.new_context(viewport={"width":520,"height":640},device_scale_factor=scale,service_workers="block")
+                      c.route("**/*",lambda route:route.abort())
+                      p=c.new_page()
+                      p.set_content(html,wait_until="load")
+                      info=p.evaluate("ids => Object.fromEntries(ids.map(id=>{const r=document.getElementById(id).getBoundingClientRect();return [id,[r.x,r.y,r.width,r.height]]}))",ids)
+                      images=p.locator("img").evaluate_all("nodes=>nodes.map(n=>[n.id,n.complete,n.naturalWidth,n.naturalHeight])")
+                      assert all(row[1] and row[2]>0 and row[3]>0 for row in images),images
+                      (d/f"chrome-{scale}-geometry.json").write_text(json.dumps(info,indent=2)+"\n")
+                      (d/f"chrome-{scale}-images.json").write_text(json.dumps(images,indent=2)+"\n")
+                      p.screenshot(path=str(d/f"chrome-{scale}.png"))
+                      c.close()
+              finally:browser.close()
+          for scale in (1,2):
+              p=subprocess.run([str(binary),"--url",str(d/"fixture.html"),"--width","520","--height","640","--dpr",str(scale),"--wait-ms","10000","--out",str(d/f"engine-{scale}.png"),"--print-health"],capture_output=True,text=True,timeout=60)
+              (d/f"engine-{scale}.log").write_text(p.stderr)
+              assert p.returncode==0,(p.returncode,p.stderr)
+              health=json.loads(p.stdout);(d/f"engine-{scale}.json").write_text(json.dumps(health,indent=2)+"\n")
+              assert health["surface"]=={"width":520*scale,"height":640*scale} and health["ready_state"]=="complete" and not health["timed_out"],health
+          print("ACTUAL_NEUTRAL_CAPTURE",json.dumps(provenance,sort_keys=True))
+          CAPTURE
+          cat > "$RUNNER_TEMP/root-svg-neutral/root-svg-compare.py" <<'COMPARE'
+          """Compare independently authored neutral page pixels/geometry to actual Chrome."""
+          import json,pathlib,sys,collections
+          from PIL import Image
+          d=pathlib.Path(sys.argv[1])
+          cases=json.loads((d/"cases.json").read_text())
+          colors={"white":(255,255,255),"green":(0,160,64),"red":(208,32,32),"blue":(32,64,208),"orange":(208,144,32)}
+          def rgb(im,x,y,scale):return im.getpixel((x*scale+scale//2,y*scale+scale//2))
+          def sample(im,id,lx,ly,scale):
+              c=next(c for c in cases if c["id"]==id)
+              return rgb(im,c["x"]+lx,c["y"]+ly,scale)
+          def histogram(im,box):
+              counts=collections.Counter(im.crop(box).getdata())
+              return {name:counts[color] for name,color in colors.items()}
+          report={"dpr":[],"provenance":json.loads((d/"provenance.json").read_text())}
+          for scale in (1,2):
+              chrome_geo=json.loads((d/f"chrome-{scale}-geometry.json").read_text())
+              chrome=Image.open(d/f"chrome-{scale}.png").convert("RGB")
+              engine=Image.open(d/f"engine-{scale}.png").convert("RGB")
+              assert chrome.size==engine.size==(520*scale,640*scale),(scale,chrome.size,engine.size)
+              health=json.loads((d/f"engine-{scale}.json").read_text())
+              assert health["ready_state"]=="complete" and not health["timed_out"],health
+              native={r["id"]:[r[k] for k in ("x","y","width","height")] for r in health["geometry"] if r["id"]}
+              # Validate Chrome actual expected root viewport semantics: no forced crop
+              # to viewBox, default meet and explicit none/slice independently.
+              refs=[
+                  ("img_default",5,20,"white"),("img_default",25,20,"red"),("img_default",55,20,"green"),
+                  ("img_none",5,20,"red"),("img_none",70,20,"green"),
+                  ("img_slice",5,0,"red"),("img_slice",70,0,"green"),
+                  ("img_align",5,20,"white"),("img_align",45,20,"red"),
+                  ("img_outside",5,20,"orange"),("img_outside",25,20,"red"),
+                  ("img_origin",5,20,"white"),("img_origin",25,20,"red"),
+                  ("inline_default",5,20,"white"),("inline_default",25,20,"red"),
+                  ("inline_outside",5,20,"orange"),
+                  ("inline_portrait_align",10,5,"white"),("inline_portrait_align",10,45,"blue"),
+              ]
+              for id,x,y,name in refs:
+                  actual=sample(chrome,id,x,y,scale)
+                  assert actual==colors[name],("Chrome reference sample",scale,id,x,y,name,actual)
+              rows=[]
+              for c in cases:
+                  id=c["id"];expected=[c[k] for k in ("x","y","w","h")]
+                  assert chrome_geo[id]==expected,("Chrome geometry",id,chrome_geo[id],expected)
+                  x,y,w,h=expected;box=(x*scale,y*scale,(x+w)*scale,(y+h)*scale)
+                  a=chrome.crop(box);b=engine.crop(box)
+                  diff=sum(p!=q for p,q in zip(a.getdata(),b.getdata()))
+                  row={"id":id,"diagnostic_only":c["diagnostic_only"],"chrome_geometry":chrome_geo[id],"engine_geometry":native.get(id),"geometry_equal":native.get(id)==expected,"pixel_diffs":diff,"pixels":w*h*scale*scale,"chrome_colors":histogram(chrome,box),"engine_colors":histogram(engine,box)}
+                  rows.append(row)
+                  print(f"DPR{scale} {id}: geometry={row['geometry_equal']} mismatch={diff}/{row['pixels']} chrome={row['chrome_colors']} engine={row['engine_colors']}")
+              for id,x,y,name in [("img_none",5,20,"red"),("img_none",70,20,"green"),("img_default",5,20,"red")]:
+                  assert sample(engine,id,x,y,scale)==colors[name],("Engine control/sample",scale,id,x,y,name,sample(engine,id,x,y,scale))
+              report["dpr"].append({"scale":scale,"health":{"images_loaded":health["images_loaded"],"images_failed":health["images_failed"],"elapsed_ms":health["elapsed_ms"]},"cases":rows})
+          (d/"comparison.json").write_text(json.dumps(report,indent=2)+"\n")
+          # A diagnostic may expose a different stage; do not label decoder defect
+          # unless geometry is correct, the same raster path's explicit-none control
+          # matches, and default-meet has actual mismatching pixels.
+          for row in report["dpr"]:
+              by={x["id"]:x for x in row["cases"]}
+              assert by["img_default"]["geometry_equal"] and by["img_none"]["geometry_equal"],"External IMG baseline geometry is not isolated"
+              if row["scale"]==1:assert by["img_none"]["pixel_diffs"]==0,"Explicit-none external IMG DPR1 control not exact; baseline cannot isolate root transform"
+              else:assert by["img_none"]["pixel_diffs"]<by["img_default"]["pixel_diffs"],"DPR2 root mismatch is not distinct from ordinary sampling"
+              assert by["img_default"]["pixel_diffs"]>0,"Default meet mismatch not reproduced on exact source"
+          print("PASS exact baseline diagnostic isolated root SVG aspect mismatch at DPR1/2; no production change")
+          COMPARE
+          PY="$RUNNER_TEMP/root-svg-neutral/venv/bin/python"
+          "$PY" "$RUNNER_TEMP/root-svg-neutral/root-svg-fixture.py" svg-root-evidence
+          "$PY" "$RUNNER_TEMP/root-svg-neutral/root-svg-capture.py" svg-root-evidence "$CARGO_TARGET_DIR/release/render-headless" "$(git rev-parse HEAD^)"
+          "$PY" "$RUNNER_TEMP/root-svg-neutral/root-svg-compare.py" svg-root-evidence | tee svg-root-evidence/summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: neutral-root-svg-${{ github.run_id }}
+          path: svg-root-evidence
+          if-no-files-found: error
+          retention-days: 7
