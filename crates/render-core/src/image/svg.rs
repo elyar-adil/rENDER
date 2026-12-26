@@ -717,6 +717,112 @@ fn segment_distance(x: f32, y: f32, from: (f32, f32), to: (f32, f32)) -> f32 {
     (x - (x1 + t * dx)).hypot(y - (y1 + t * dy))
 }
 
+// A bounded acceleration for strokes. Keep the original global scan bounds,
+// and visit a conservative AABB for each segment instead of computing the
+// distance to every segment at every pixel in that rectangle.
+const STROKE_SAFE_COORD: f32 = 65_536.0;
+const STROKE_MAX_SEGMENTS: usize = 4_096;
+const STROKE_MIN_SEGMENTS: usize = 8;
+const STROKE_MIN_WORK: u64 = 64_000;
+const STROKE_MAX_BOUNDED_WORK: u64 = 64_000_000;
+
+#[derive(Clone, Copy)]
+struct StrokeBounds {
+    first_x: i64,
+    last_x: i64,
+    first_y: i64,
+    last_y: i64,
+}
+
+impl StrokeBounds {
+    fn width(self) -> u64 {
+        u64::try_from(
+            self.last_x
+                .saturating_sub(self.first_x)
+                .saturating_add(1)
+                .max(0),
+        )
+        .unwrap_or(0)
+    }
+
+    fn height(self) -> u64 {
+        u64::try_from(
+            self.last_y
+                .saturating_sub(self.first_y)
+                .saturating_add(1)
+                .max(0),
+        )
+        .unwrap_or(0)
+    }
+
+    fn area(self) -> u64 {
+        self.width().saturating_mul(self.height())
+    }
+
+    fn segment_bounds(self, segment: Segment, padding: f32) -> Self {
+        let ((x1, y1), (x2, y2)) = segment;
+        Self {
+            first_x: self.first_x.max((x1.min(x2) - padding).floor() as i64),
+            last_x: self.last_x.min((x1.max(x2) + padding).ceil() as i64),
+            first_y: self.first_y.max((y1.min(y2) - padding).floor() as i64),
+            last_y: self.last_y.min((y1.max(y2) + padding).ceil() as i64),
+        }
+    }
+}
+
+fn bounded_stroke_spans(
+    segments: &[Segment],
+    bounds: StrokeBounds,
+    radius: f32,
+) -> Option<Vec<StrokeBounds>> {
+    if !(STROKE_MIN_SEGMENTS..=STROKE_MAX_SEGMENTS).contains(&segments.len())
+        || !radius.is_finite()
+        || radius <= 0.0
+        || radius > STROKE_SAFE_COORD
+        || bounds.first_x < 0
+        || bounds.first_y < 0
+        || bounds.last_x >= STROKE_SAFE_COORD as i64
+        || bounds.last_y >= STROKE_SAFE_COORD as i64
+        || !segments.iter().all(|&((x1, y1), (x2, y2))| {
+            [x1, y1, x2, y2]
+                .into_iter()
+                .all(|v| v.is_finite() && v.abs() <= STROKE_SAFE_COORD)
+        })
+    {
+        return None;
+    }
+    let count = u64::try_from(segments.len()).ok()?;
+    let area = bounds.area();
+    let old_work = area.saturating_mul(count);
+    if old_work < STROKE_MIN_WORK {
+        return None;
+    }
+    let mut spans = Vec::new();
+    spans.try_reserve_exact(segments.len()).ok()?;
+    // For coordinates and radius bounded by 2^16, all projections in
+    // segment_distance are finite and t is clamped to [0,1]. The rounded
+    // delta, product, sum, and sample subtraction together can move the
+    // projected point by far less than one pixel. A two-pixel pad beyond
+    // radius conservatively includes the half-pixel coverage falloff and
+    // roundoff, plus floor/ceil include the boundary sample cells.
+    let padding = radius + 2.0;
+    let mut evaluations = 0_u64;
+    for &segment in segments {
+        let span = bounds.segment_bounds(segment, padding);
+        evaluations = evaluations.saturating_add(span.area());
+        spans.push(span);
+    }
+    // Avoid the extra scratch/pass overhead for dense strokes whose boxes
+    // cover nearly the whole scan rectangle. Bound the planning and row work
+    // as well as the exact distance calculations, rather than only counting
+    // the latter.
+    let work = evaluations
+        .saturating_add(bounds.height().saturating_mul(count))
+        .saturating_add(area.saturating_mul(2))
+        .saturating_add(count);
+    (work <= STROKE_MAX_BOUNDED_WORK && work < old_work / 2).then_some(spans)
+}
+
 /// Vertical samples per device pixel row used by the scanline filler.
 ///
 /// Four sub-scanlines plus exact horizontal span overlap give the 24-48px
@@ -849,9 +955,20 @@ impl Raster {
         opacity: f32,
         color_at: impl Fn(f32, f32) -> Color,
     ) {
+        self.stroke_segments_impl(segments, radius, opacity, color_at, true);
+    }
+
+    fn stroke_segments_impl(
+        &mut self,
+        segments: &[Segment],
+        radius: f32,
+        opacity: f32,
+        color_at: impl Fn(f32, f32) -> Color,
+        allow_bounded: bool,
+    ) -> bool {
         let opacity = opacity.clamp(0.0, 1.0);
         if segments.is_empty() || !radius.is_finite() || radius <= 0.0 || opacity <= 0.0 {
-            return;
+            return false;
         }
         let radius = radius.min(self.width as f32 + self.height as f32);
         let mut min_x = f32::MAX;
@@ -865,7 +982,7 @@ impl Raster {
             max_y = max_y.max(*y1).max(*y2);
         }
         if !min_x.is_finite() || !min_y.is_finite() || !max_x.is_finite() || !max_y.is_finite() {
-            return;
+            return false;
         }
         let first_x = (min_x - radius - 1.0).floor().max(0.0) as i64;
         let first_y = (min_y - radius - 1.0).floor().max(0.0) as i64;
@@ -873,6 +990,18 @@ impl Raster {
             ((max_x + radius + 1.0).ceil() as i64).min(i64::from(self.width.saturating_sub(1)));
         let last_y =
             ((max_y + radius + 1.0).ceil() as i64).min(i64::from(self.height.saturating_sub(1)));
+        let bounds = StrokeBounds {
+            first_x,
+            last_x,
+            first_y,
+            last_y,
+        };
+        if allow_bounded
+            && opacity.is_finite()
+            && self.stroke_segments_bounded(segments, bounds, radius, opacity, &color_at)
+        {
+            return true;
+        }
         for y in first_y..=last_y {
             for x in first_x..=last_x {
                 let sample_x = x as f32 + 0.5;
@@ -892,6 +1021,61 @@ impl Raster {
                 );
             }
         }
+        false
+    }
+
+    fn stroke_segments_bounded(
+        &mut self,
+        segments: &[Segment],
+        bounds: StrokeBounds,
+        radius: f32,
+        opacity: f32,
+        color_at: &impl Fn(f32, f32) -> Color,
+    ) -> bool {
+        let Some(spans) = bounded_stroke_spans(segments, bounds, radius) else {
+            return false;
+        };
+        let Ok(row_len) = usize::try_from(bounds.width()) else {
+            return false;
+        };
+        let mut distances = Vec::new();
+        if distances.try_reserve_exact(row_len).is_err() {
+            return false;
+        }
+        distances.resize(row_len, f32::MAX);
+        for y in bounds.first_y..=bounds.last_y {
+            distances.fill(f32::MAX);
+            let sample_y = y as f32 + 0.5;
+            // Keep the original reduction order. Skipped distances cannot
+            // change any positive coverage: they are farther than radius+0.5.
+            for (&(from, to), span) in segments.iter().zip(&spans) {
+                if y < span.first_y || y > span.last_y || span.first_x > span.last_x {
+                    continue;
+                }
+                for x in span.first_x..=span.last_x {
+                    let sample_x = x as f32 + 0.5;
+                    let distance = segment_distance(sample_x, sample_y, from, to);
+                    let index = usize::try_from(x - bounds.first_x).unwrap_or(0);
+                    distances[index] = distances[index].min(distance);
+                }
+            }
+            // The original paints once per pixel in row-major order, so
+            // translucent joints, clip tests and gradient sampling are exact.
+            for (offset, distance) in distances.iter().copied().enumerate() {
+                let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                let x = bounds.first_x + i64::try_from(offset).unwrap_or(0);
+                let sample_x = x as f32 + 0.5;
+                self.put(
+                    x,
+                    y,
+                    color_at(sample_x, sample_y).with_opacity(coverage * opacity),
+                );
+            }
+        }
+        true
     }
 
     fn put(&mut self, x: i64, y: i64, color: Color) {
@@ -6185,6 +6369,175 @@ fn flush_number(number: &mut String, tokens: &mut Vec<PathToken>) {
         tokens.push(PathToken::Number(value));
     }
     number.clear();
+}
+
+#[cfg(test)]
+mod bounded_stroke_tests {
+    use super::{
+        ClipStack, Color, Raster, STROKE_MAX_SEGMENTS, STROKE_SAFE_COORD, Segment, StrokeBounds,
+        bounded_stroke_spans, push_device_rect_clip,
+    };
+    use std::cell::RefCell;
+
+    fn scene(clip: bool) -> Raster {
+        let mut raster = Raster {
+            width: 96,
+            height: 96,
+            viewport: (96.0, 96.0),
+            pixels: vec![Color::rgba(17, 48, 93, 143); 96 * 96],
+            clip: ClipStack::default(),
+            use_depth: 0,
+            use_stack: Vec::new(),
+            mask_depth: 0,
+            filter_depth: 0,
+            opacity_depth: 0,
+        };
+        if clip {
+            push_device_rect_clip(
+                &mut raster,
+                [(4.25, 3.5), (92.25, 3.5), (92.25, 91.5), (4.25, 91.5)],
+            );
+            push_device_rect_clip(
+                &mut raster,
+                [(12.0, 7.0), (89.0, 17.0), (80.0, 88.0), (7.0, 75.0)],
+            );
+        }
+        raster
+    }
+
+    fn exact_stroke(
+        segments: &[Segment],
+        radius: f32,
+        opacity: f32,
+        clip: bool,
+        accelerated: bool,
+    ) {
+        let mut old = scene(clip);
+        let mut new = scene(clip);
+        let old_calls = RefCell::new(Vec::new());
+        let new_calls = RefCell::new(Vec::new());
+        let paint = |x: f32, y: f32| {
+            let x = x.to_bits().to_le_bytes();
+            let y = y.to_bits().to_le_bytes();
+            Color::rgba(x[2], y[2], x[2] ^ y[2], 96 + (x[2] & 127))
+        };
+        assert!(!old.stroke_segments_impl(
+            segments,
+            radius,
+            opacity,
+            |x, y| {
+                old_calls.borrow_mut().push((x.to_bits(), y.to_bits()));
+                paint(x, y)
+            },
+            false,
+        ));
+        assert_eq!(
+            new.stroke_segments_impl(
+                segments,
+                radius,
+                opacity,
+                |x, y| {
+                    new_calls.borrow_mut().push((x.to_bits(), y.to_bits()));
+                    paint(x, y)
+                },
+                true,
+            ),
+            accelerated,
+            "radius={radius} opacity={opacity} clip={clip} segments={}",
+            segments.len(),
+        );
+        assert!(old.pixels == new.pixels, "exact stroke RGBA");
+        assert_eq!(old_calls.into_inner(), new_calls.into_inner());
+    }
+
+    fn sparse_segments(seed: u32) -> Vec<Segment> {
+        let mut seed = seed;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        let mut segments = vec![((1.0, 1.0), (3.0, 3.0)), ((92.0, 92.0), (94.0, 94.0))];
+        for i in 0..48 {
+            let x = (next() % 90) as f32 + 0.125;
+            let y = (next() % 90) as f32 + 0.375;
+            let dx = (next() % 13) as f32 - 6.0;
+            let dy = (next() % 13) as f32 - 6.0;
+            let to = if i % 7 == 0 { (x, y) } else { (x + dx, y + dy) };
+            segments.push(((x, y), to));
+        }
+        segments
+    }
+
+    #[test]
+    fn bounded_stroke_exact_randomized_aa_gradient_clip_and_degenerate() {
+        for seed in 0..64 {
+            let segments = sparse_segments(seed);
+            let radius = [0.125, 0.5, 1.25, 3.75, 6.0][seed as usize % 5];
+            let opacity = [0.17, 0.5, 1.0][seed as usize % 3];
+            exact_stroke(&segments, radius, opacity, seed % 2 == 0, true);
+        }
+    }
+
+    #[test]
+    fn bounded_stroke_preserves_ulp_edges_and_guarded_coordinate_extrema() {
+        let mut segments = sparse_segments(71);
+        let half = 20.5_f32;
+        let below = f32::from_bits(half.to_bits() - 1);
+        let above = f32::from_bits(half.to_bits() + 1);
+        segments.extend([
+            ((10.0, below), (24.0, below)),
+            ((10.0, above), (24.0, above)),
+            ((24.0, above), (24.0, above)),
+            ((-STROKE_SAFE_COORD, 0.0), (-STROKE_SAFE_COORD + 0.25, 1.0)),
+            ((STROKE_SAFE_COORD, 92.0), (STROKE_SAFE_COORD - 0.25, 92.0)),
+        ]);
+        for radius in [0.000_1, 0.499_999_97, 0.5, 0.500_000_06, 2.75] {
+            exact_stroke(&segments, radius, 0.5, true, true);
+        }
+        let beyond = f32::from_bits(STROKE_SAFE_COORD.to_bits() + 1);
+        segments.push(((beyond, 3.0), (beyond, 4.0)));
+        exact_stroke(&segments, 1.5, 0.5, false, false);
+    }
+
+    #[test]
+    fn bounded_stroke_retains_reference_for_small_dense_nonfinite_and_extreme_work() {
+        exact_stroke(&[((1.0, 2.0), (8.0, 8.0))], 1.5, 1.0, false, false);
+        exact_stroke(&[((0.0, 0.0), (96.0, 96.0)); 32], 12.0, 0.5, true, false);
+        let mut segments = sparse_segments(73);
+        exact_stroke(&segments, f32::INFINITY, 0.5, false, false);
+        exact_stroke(&segments, 2.5, f32::NAN, false, false);
+        segments.push(((f32::NAN, 3.0), (4.0, 5.0)));
+        exact_stroke(&segments, 2.5, 0.4, true, false);
+        let _ = segments.pop();
+        segments.push(((-1.0e9, 44.0), (1.0e9, 44.0)));
+        exact_stroke(&segments, 2.5, 0.4, true, false);
+        let bounds = StrokeBounds {
+            first_x: 0,
+            last_x: 95,
+            first_y: 0,
+            last_y: 95,
+        };
+        assert!(
+            bounded_stroke_spans(
+                &vec![((0.0, 0.0), (1.0, 1.0)); STROKE_MAX_SEGMENTS + 1],
+                bounds,
+                1.0,
+            )
+            .is_none()
+        );
+        assert!(bounded_stroke_spans(&segments, bounds, STROKE_SAFE_COORD + 1.0).is_none());
+        assert!(
+            bounded_stroke_spans(
+                &sparse_segments(73),
+                StrokeBounds {
+                    last_x: STROKE_SAFE_COORD as i64,
+                    ..bounds
+                },
+                1.0,
+            )
+            .is_none()
+        );
+    }
 }
 
 #[cfg(test)]
