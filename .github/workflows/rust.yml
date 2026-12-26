@@ -10,7 +10,116 @@ env:
   CARGO_TARGET_DIR: target
 
 jobs:
+  gfx-combined-profile-only:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validation/gfx-conic-effects-profile'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact baseline and profile-only overlay
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^1^{tree})" = "5a77ff1c457ccb4d87f26bec25094aefc359143f"
+          test "$(git rev-parse HEAD^1^1)" = "f6a273e63d4388f7257db4b5b0dc6d2500ad6b5c"
+          test "$(git rev-parse HEAD^1^1^{tree})" = "d60b310e1e3ad86aa8587ac5d8880f857749db9f"
+          test "$(git diff --name-only HEAD^1 HEAD | sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml)"
+          test "$(git diff --name-only HEAD^1^1 HEAD^1 | sort)" = "$(printf '%s\n' tools/gfx/profile/conic_fixtures.py tools/gfx/profile/effects_fixtures.py tools/gfx/profile/run_profile.py)"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+      - name: Install trusted existing browser build and font inputs
+        run: |
+          set -euo pipefail
+          rustc --version | grep -E '^rustc 1\.101\.0 '
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk time
+          pkg-config --atleast-version=1.3.0 dav1d
+          dpkg-query -W pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk time
+          uname -a
+          lscpu
+      - name: Build actual exact baseline release binaries in one isolated worktree
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="$(mktemp -d "$RUNNER_TEMP/gfx-profile-src.XXXXXXXX")"
+          target="$(mktemp -d "$RUNNER_TEMP/gfx-profile-target.XXXXXXXX")"
+          bin="$(mktemp -d "$RUNNER_TEMP/gfx-profile-bin.XXXXXXXX")"
+          git worktree add --detach "$src" f6a273e63d4388f7257db4b5b0dc6d2500ad6b5c
+          test "$(git -C "$src" rev-parse HEAD)" = "f6a273e63d4388f7257db4b5b0dc6d2500ad6b5c"
+          test "$(git -C "$src" rev-parse HEAD^{tree})" = "d60b310e1e3ad86aa8587ac5d8880f857749db9f"
+          cmp "$src/Cargo.lock" Cargo.lock
+          test -z "$(ls -A "$target")"
+          cargo --version
+          rustc -vV
+          out="$RUNNER_TEMP/gfx-profile-build.jsonl"
+          err="$RUNNER_TEMP/gfx-profile-build.stderr"
+          if ! (cd "$src" && CARGO_TARGET_DIR="$target" timeout 840 cargo build --locked --release -p render-browser --bin render-headless --bin render-perf --message-format=json-render-diagnostics) > "$out" 2> "$err"; then
+            cat "$err"
+            exit 1
+          fi
+          cat "$err"
+          python3 - "$out" "$src" "$target" "$bin" <<'PYTHON'
+          import hashlib, json, shutil, sys
+          from pathlib import Path
+          log, source, target, deliver = sys.argv[1:]
+          source, target, deliver = (Path(path).resolve() for path in (source, target, deliver))
+          browser = source / "crates/render-browser/Cargo.toml"
+          core = source / "crates/render-core/Cargo.toml"
+          binaries = {}
+          core_compiled = False
+          finished = False
+          for line in Path(log).read_text().splitlines():
+              obj = json.loads(line)
+              if obj.get("reason") == "build-finished":
+                  finished = obj["success"] is True
+              if obj.get("reason") != "compiler-artifact":
+                  continue
+              manifest = Path(obj["manifest_path"]).resolve()
+              name = obj["target"]["name"]
+              if manifest == core and "lib" in obj["target"]["kind"]:
+                  assert obj["fresh"] is False and obj["profile"]["opt_level"] == "3", obj
+                  assert all(Path(f).resolve().is_relative_to(target) for f in obj["filenames"]), obj
+                  core_compiled = True
+                  print(f"PROFILE_FRESH_CORE manifest={manifest}")
+              if name in {"render-headless", "render-perf"} and "bin" in obj["target"]["kind"] and obj.get("executable"):
+                  assert manifest == browser and obj["fresh"] is False and obj["profile"]["opt_level"] == "3", obj
+                  exe = Path(obj["executable"]).resolve()
+                  assert exe.is_file() and exe.is_relative_to(target) and name not in binaries, obj
+                  binaries[name] = exe
+          assert finished and core_compiled and set(binaries) == {"render-headless", "render-perf"}, binaries
+          for name, exe in sorted(binaries.items()):
+              destination = deliver / name
+              shutil.copy2(exe, destination)
+              with destination.open("rb") as file:
+                  digest = hashlib.file_digest(file, "sha256").hexdigest()
+              print(f"PROFILE_FRESH_BINARY target={name} manifest={browser} sha256={digest}")
+          PYTHON
+          sha256sum "$bin"/*
+          printf 'RENDER_GFX_PROFILE_BIN_DIR=%s\n' "$bin" >> "$GITHUB_ENV"
+      - name: Baseline-only exact cold, diagnostic and warm retained neutral page profile
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/gfx-profile-probe.XXXXXXXX")"
+          timeout 1100 python3 tools/gfx/profile/run_profile.py --headless "$RENDER_GFX_PROFILE_BIN_DIR/render-headless" --perf "$RENDER_GFX_PROFILE_BIN_DIR/render-perf" --work-dir "$work" 2>&1 | tee "$RUNNER_TEMP/gfx-combined-profile.log"
+          grep -F 'PROFILE_ONLY_PASS 14 neutral fixtures; 84 isolated cold samples; 28 diagnostics; 14 warm retained reports; no comparative speed claim' "$RUNNER_TEMP/gfx-combined-profile.log"
+          test "$(grep -c '^PROFILE_COLD_SAMPLE ' "$RUNNER_TEMP/gfx-combined-profile.log")" = 84
+          test "$(grep -c '^PROFILE_DIAGNOSTIC ' "$RUNNER_TEMP/gfx-combined-profile.log")" = 28
+          test "$(grep -c '^PROFILE_ACTIVATION ' "$RUNNER_TEMP/gfx-combined-profile.log")" = 28
+          test "$(grep -c '^PROFILE_PAGE_EXACT ' "$RUNNER_TEMP/gfx-combined-profile.log")" = 28
+          test "$(grep -c '^PROFILE_WARM_RETAINED ' "$RUNNER_TEMP/gfx-combined-profile.log")" = 14
+
   rust-core:
+    if: github.ref != 'refs/heads/validation/gfx-conic-effects-profile'
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +200,7 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
+    if: github.ref != 'refs/heads/validation/gfx-conic-effects-profile'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -158,6 +268,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
+    if: github.ref != 'refs/heads/validation/gfx-conic-effects-profile'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -233,7 +344,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always()
+    if: always() && github.ref != 'refs/heads/validation/gfx-conic-effects-profile'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -288,6 +399,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
+    if: github.ref != 'refs/heads/validation/gfx-conic-effects-profile'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
