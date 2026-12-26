@@ -466,18 +466,25 @@ pub fn decode_svg_with_diagnostics(
     );
     // A standalone image has no surrounding `color` to inherit, so
     // `currentColor` takes the initial value of `color`.
-    decode_viewport(&root, view_box, width_f, height_f, Color::BLACK, limits)
+    decode_viewport(
+        &root,
+        view_box,
+        width_f,
+        height_f,
+        Color::BLACK,
+        limits,
+        RootViewportMapping::PreserveAspectRatio,
+    )
 }
 
 /// Decode an SVG document into an RGBA image of exactly `width` x `height`
 /// device pixels, resolving `currentColor` to `current_color`.
 ///
 /// The `viewBox`, when the root has one, still supplies the user-space
-/// mapping: the geometry is scaled to fill the given viewport rather than to
-/// the root's own `width`/`height` attributes. Callers that already know the
-/// device-pixel size their page box will occupy - the inline-SVG path in
-/// [`crate::image::inline_svg`] resolves it from the element's geometry
-/// attributes - use this so the raster is produced at the size it is painted.
+/// mapping: the root's `preserveAspectRatio` maps it into the given viewport
+/// rather than the root's own `width`/`height` attributes. Callers that know
+/// the actual device-pixel viewport use this to produce the correctly mapped
+/// raster at the size it is painted.
 ///
 /// `current_color` is the value `currentColor` takes. An inline `<svg>`
 /// passes its element's computed `color`; a standalone image passes the
@@ -511,6 +518,50 @@ pub fn decode_svg_viewport_with_diagnostics(
     current_color: Color,
     limits: ImageLimits,
 ) -> Result<(DecodedImage, Vec<SvgRenderDiagnostic>), ImageDecodeError> {
+    decode_svg_viewport_with_mapping(
+        bytes,
+        width,
+        height,
+        current_color,
+        limits,
+        RootViewportMapping::PreserveAspectRatio,
+    )
+}
+
+/// The attribute-sized inline raster is still scaled by the display list into
+/// the CSS used box. Until that actual viewport is known, keep its existing
+/// mapping rather than introducing letterboxing in the wrong coordinate space.
+pub(super) fn decode_svg_legacy_inline_viewport_with_diagnostics(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    current_color: Color,
+    limits: ImageLimits,
+) -> Result<(DecodedImage, Vec<SvgRenderDiagnostic>), ImageDecodeError> {
+    decode_svg_viewport_with_mapping(
+        bytes,
+        width,
+        height,
+        current_color,
+        limits,
+        RootViewportMapping::LegacyInline,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum RootViewportMapping {
+    PreserveAspectRatio,
+    LegacyInline,
+}
+
+fn decode_svg_viewport_with_mapping(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    current_color: Color,
+    limits: ImageLimits,
+    mapping: RootViewportMapping,
+) -> Result<(DecodedImage, Vec<SvgRenderDiagnostic>), ImageDecodeError> {
     let text = str::from_utf8(bytes)
         .map_err(|_| ImageDecodeError::Codec("svg document is not valid UTF-8".to_owned()))?;
     let root = parse_xml(text).ok_or_else(|| {
@@ -524,6 +575,7 @@ pub fn decode_svg_viewport_with_diagnostics(
         height.max(1) as f32,
         current_color,
         limits,
+        mapping,
     )
 }
 
@@ -537,6 +589,56 @@ fn root_view_box(root: &XmlNode) -> Option<(f32, f32, f32, f32)> {
     attribute(root, "viewBox").and_then(parse_view_box)
 }
 
+fn root_viewport_transform(
+    root: &XmlNode,
+    view_box: Option<(f32, f32, f32, f32)>,
+    width: f32,
+    height: f32,
+    mapping: RootViewportMapping,
+) -> Affine {
+    // A viewBox defines a transform, not a clip. Shapes outside it may
+    // legitimately occupy the extra area of a meet viewport; the raster's
+    // own bounds still clip the actual viewport, including slice overflow.
+    if let Some(view @ (min_x, min_y, view_width, view_height)) = view_box
+        && view_width > 0.0
+        && view_height > 0.0
+    {
+        match mapping {
+            RootViewportMapping::PreserveAspectRatio => {
+                let preserve = attribute(root, "preserveAspectRatio")
+                    .and_then(PreserveAspectRatio::parse)
+                    .unwrap_or_default();
+                view_box_transform(view, width, height, preserve)
+            }
+            RootViewportMapping::LegacyInline => {
+                // Exact former mapping for attribute-sized inline rasters
+                // whose actual CSS viewport has not yet been established.
+                let scale_x = width / view_width;
+                let scale_y = height / view_height;
+                Affine::IDENTITY
+                    .then(Affine {
+                        a: scale_x,
+                        b: 0.0,
+                        c: 0.0,
+                        d: scale_y,
+                        e: 0.0,
+                        f: 0.0,
+                    })
+                    .then(Affine {
+                        a: 1.0,
+                        b: 0.0,
+                        c: 0.0,
+                        d: 1.0,
+                        e: -min_x * scale_x,
+                        f: -min_y * scale_y,
+                    })
+            }
+        }
+    } else {
+        Affine::IDENTITY
+    }
+}
+
 fn decode_viewport(
     root: &XmlNode,
     view_box: Option<(f32, f32, f32, f32)>,
@@ -544,6 +646,7 @@ fn decode_viewport(
     height_f: f32,
     current_color: Color,
     limits: ImageLimits,
+    mapping: RootViewportMapping,
 ) -> Result<(DecodedImage, Vec<SvgRenderDiagnostic>), ImageDecodeError> {
     let width = width_f.round().max(1.0) as u32;
     let height = height_f.round().max(1.0) as u32;
@@ -570,33 +673,8 @@ fn decode_viewport(
         opacity_depth: 0,
     };
 
-    // Root viewBox-to-viewport mapping, composed ahead of every shape.
-    let root_transform = if let Some((min_x, min_y, view_width, view_height)) = view_box
-        && view_width > 0.0
-        && view_height > 0.0
-    {
-        let scale_x = width as f32 / view_width;
-        let scale_y = height as f32 / view_height;
-        Affine::IDENTITY
-            .then(Affine {
-                a: scale_x,
-                b: 0.0,
-                c: 0.0,
-                d: scale_y,
-                e: 0.0,
-                f: 0.0,
-            })
-            .then(Affine {
-                a: 1.0,
-                b: 0.0,
-                c: 0.0,
-                d: 1.0,
-                e: -min_x * scale_x,
-                f: -min_y * scale_y,
-            })
-    } else {
-        Affine::IDENTITY
-    };
+    let root_transform =
+        root_viewport_transform(root, view_box, width as f32, height as f32, mapping);
 
     // The root's own `fill` and `stroke` are the inherited starting values for
     // every shape below it, so they are read here: `walk` only reads the
@@ -6264,16 +6342,100 @@ mod tests {
 
     /// A caller that already knows the device-pixel size of its page box
     /// rasterises at that size; the viewBox still supplies the user-space
-    /// mapping, so the geometry scales to fill the given viewport.
+    /// mapping, so the default meet transform uses the supplied viewport.
     #[test]
     fn explicit_viewport_overrides_the_root_size() {
         let svg = br#"<svg width="20" height="20" viewBox="0 0 10 10"><rect width="10" height="10" fill="black"/></svg>"#;
         let image = decode_svg_viewport(svg, 40, 20, Color::BLACK, ImageLimits::default())
             .expect("decodes");
         assert_eq!((image.width(), image.height()), (40, 20));
-        // 2:1 stretch of the 1:1 viewBox, so the whole viewport is covered.
-        assert_eq!(image.pixel(0, 0), Some(Color::rgb(0, 0, 0)));
-        assert_eq!(image.pixel(39, 19), Some(Color::rgb(0, 0, 0)));
+        assert_eq!(image.pixel(0, 0), Some(Color::TRANSPARENT));
+        assert_eq!(image.pixel(10, 0), Some(Color::BLACK));
+        assert_eq!(image.pixel(29, 19), Some(Color::BLACK));
+        assert_eq!(image.pixel(39, 19), Some(Color::TRANSPARENT));
+    }
+
+    #[test]
+    fn root_view_box_meet_keeps_outside_geometry_and_translates_nonzero_origin() {
+        let svg = br#"<svg width="80" height="40" viewBox="5 7 20 20"><rect x="-5" y="7" width="10" height="20" fill="red"/><rect x="5" y="7" width="20" height="20" fill="blue"/></svg>"#;
+        let image = decode_svg(svg, ImageLimits::default()).expect("decodes");
+        assert_eq!((image.width(), image.height()), (80, 40));
+        assert_eq!(image.pixel(0, 0), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(image.pixel(19, 39), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(image.pixel(20, 0), Some(Color::rgb(0, 0, 255)));
+        assert_eq!(image.pixel(59, 39), Some(Color::rgb(0, 0, 255)));
+        assert_eq!(image.pixel(60, 0), Some(Color::TRANSPARENT));
+    }
+
+    #[test]
+    fn root_view_box_honours_align_slice_none_and_invalid_fallback() {
+        let image = |preserve: &str| {
+            let svg = format!(
+                r#"<svg width="80" height="40" viewBox="0 0 20 20" preserveAspectRatio="{preserve}"><rect width="20" height="20" fill="black"/><rect width="20" height="5" fill="red"/></svg>"#,
+            );
+            decode_svg(svg.as_bytes(), ImageLimits::default()).expect("decodes")
+        };
+        let aligned = image("xMaxYMin meet");
+        assert_eq!(aligned.pixel(39, 0), Some(Color::TRANSPARENT));
+        assert_eq!(aligned.pixel(40, 0), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(aligned.pixel(79, 39), Some(Color::BLACK));
+
+        let slice = image("xMidYMid slice");
+        assert_eq!(slice.pixel(0, 0), Some(Color::BLACK));
+        assert_eq!(slice.pixel(79, 39), Some(Color::BLACK));
+
+        let none = image("none");
+        assert_eq!(none.pixel(0, 0), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(none.pixel(79, 9), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(none.pixel(79, 10), Some(Color::BLACK));
+
+        let invalid = image("invalid");
+        assert_eq!(invalid.pixel(19, 0), Some(Color::TRANSPARENT));
+        assert_eq!(invalid.pixel(20, 0), Some(Color::rgb(255, 0, 0)));
+        assert_eq!(invalid.pixel(59, 39), Some(Color::BLACK));
+        assert_eq!(invalid.pixel(60, 39), Some(Color::TRANSPARENT));
+    }
+
+    #[test]
+    fn attribute_sized_inline_legacy_mapping_stays_stretched_without_used_viewport() {
+        let svg = br#"<svg width="80" height="40" viewBox="0 0 20 20"><rect width="20" height="20" fill="black"/></svg>"#;
+        let (image, diagnostics) = super::decode_svg_legacy_inline_viewport_with_diagnostics(
+            svg,
+            80,
+            40,
+            Color::BLACK,
+            ImageLimits::default(),
+        )
+        .expect("decodes");
+        assert!(diagnostics.is_empty());
+        assert_eq!(image.pixel(0, 0), Some(Color::BLACK));
+        assert_eq!(image.pixel(79, 39), Some(Color::BLACK));
+
+        // Keep the former origin mapping too: correcting it here without
+        // knowing the CSS viewport would make the two inline paths diverge.
+        let shifted = br#"<svg width="80" height="40" viewBox="5 7 20 20"><rect x="5" y="7" width="20" height="20" fill="black"/></svg>"#;
+        let (legacy, _) = super::decode_svg_legacy_inline_viewport_with_diagnostics(
+            shifted,
+            80,
+            40,
+            Color::BLACK,
+            ImageLimits::default(),
+        )
+        .expect("decodes");
+        assert_eq!(legacy.pixel(0, 0), Some(Color::BLACK));
+        assert_eq!(legacy.pixel(19, 25), Some(Color::BLACK));
+        assert_eq!(legacy.pixel(20, 0), Some(Color::TRANSPARENT));
+        assert_eq!(legacy.pixel(0, 26), Some(Color::TRANSPARENT));
+    }
+
+    #[test]
+    fn explicit_known_viewport_none_preserves_nonzero_origin() {
+        let svg = br#"<svg width="20" height="20" viewBox="5 7 20 20" preserveAspectRatio="none"><rect x="5" y="7" width="20" height="20" fill="black"/></svg>"#;
+        let image = decode_svg_viewport(svg, 80, 40, Color::BLACK, ImageLimits::default())
+            .expect("decodes");
+        assert_eq!((image.width(), image.height()), (80, 40));
+        assert_eq!(image.pixel(0, 0), Some(Color::BLACK));
+        assert_eq!(image.pixel(79, 39), Some(Color::BLACK));
     }
 
     #[test]
