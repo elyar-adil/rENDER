@@ -11,6 +11,7 @@ env:
 
 jobs:
   rust-core:
+    if: github.ref != 'refs/heads/validation/gfx-fractional-physical-exact'
     strategy:
       fail-fast: false
       matrix:
@@ -91,6 +92,7 @@ jobs:
         run: cargo test --manifest-path tests/real_site_tasks/Cargo.toml --locked
 
   test262:
+    if: github.ref != 'refs/heads/validation/gfx-fractional-physical-exact'
     # Windows has completed the full release gate reliably; retain its full run.
     strategy:
       fail-fast: false
@@ -158,6 +160,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   test262-linux-shard:
+    if: github.ref != 'refs/heads/validation/gfx-fractional-physical-exact'
     # Interleave sorted canonical file paths, keeping every file's variants
     # together. Four shorter shards reduce the work carried by each runner:
     # even two shards have repeatedly been shut down before completion.
@@ -233,7 +236,7 @@ jobs:
     # A failed, cancelled or missing shard must fail the gate, not silently
     # disappear. No threshold is applied to an individual partial run.
     needs: test262-linux-shard
-    if: always()
+    if: always() && github.ref != 'refs/heads/validation/gfx-fractional-physical-exact'
     runs-on: ubuntu-latest
     steps:
       - name: Require every shard job to succeed
@@ -288,6 +291,7 @@ jobs:
         run: cargo test --release --locked -p render-core --test test262 pinned_test262_manifest_reports_a_real_baseline -- --ignored --exact --nocapture
 
   wpt-reftests:
+    if: github.ref != 'refs/heads/validation/gfx-fractional-physical-exact'
     # A real selected-suite regression gate, not a claim of complete WPT:
     # every official CSS Display, Grid alignment and Flexbox abspos match pair
     # is measured with the browser's
@@ -473,3 +477,145 @@ jobs:
             ${{ runner.temp }}/wpt-css-flexbox-abspos-results.log
             ${{ runner.temp }}/wpt-flex-static-position-results.log
           if-no-files-found: error
+
+  gfx-fractional-physical-exact:
+    if: github.ref == 'refs/heads/validation/gfx-fractional-physical-exact'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Install existing Linux native/font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Strict all-target Clippy
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/fractional-physical-lint
+        run: |
+          set -euo pipefail
+          test ! -e "$CARGO_TARGET_DIR"
+          cargo clippy --locked -p render-browser -p render-core --all-targets -- -D warnings
+      - name: Actual worker fractional raw, integer controls and cancellation
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/fractional-physical-release
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          git rev-parse HEAD^{tree}
+          test "$(git rev-parse HEAD^^)" = b92dc3c7cade77bfedc1c186eefec984201cbea6
+          test "$(git hash-object crates/render-browser/src/stale_scene_pair_tests.rs)" = 3fb1051d5c4c2701cea8996715bef249e490d3c4
+          test ! -e "$CARGO_TARGET_DIR"
+          cargo test --locked --release -p render-browser --lib compositor::fractional_tests:: -- --nocapture --test-threads=1 2>&1 | tee fractional-worker.log
+          grep -F 'FRACTIONAL_WORKER_COMPLETE samples=144' fractional-worker.log
+          grep -F 'FRACTIONAL_INVALID nonfinite_and_overflow_rejected=4 missing_scene_rejected=1 signed_zero_exact=true' fractional-worker.log
+          grep -F 'FRACTIONAL_CANCEL actual_raster_control=true accepted=0 band_frames=0' fractional-worker.log
+          python3 - <<'PY'
+          import math
+          from pathlib import Path
+          offsets = [0, .25, .5, .75, 16.25, 16.5, 16.75, 200, 600, 200, 16.5, 0]
+          rows = {}
+          for line in Path("fractional-worker.log").read_text().splitlines():
+              if "FRACTIONAL_WORKER fixture=" not in line:
+                  continue
+              row = dict(x.split("=", 1) for x in line.split("FRACTIONAL_WORKER ", 1)[1].split())
+              key = (row["fixture"], float(row["dpr"]), int(row["index"]))
+              assert key not in rows
+              rows[key] = row
+          assert len(rows) == 144
+          old_failures = 0
+          for fixture in ("fixed_sticky", "nested_static", "gradient_image"):
+              for dpr in (1, 1.25, 1.5, 2):
+                  for index, offset in enumerate(offsets):
+                      row = rows[(fixture, dpr, index)]
+                      physical = dpr * offset
+                      fractional = physical % 1 != 0
+                      assert float(row["offset_css"]) == offset and float(row["physical"]) == physical
+                      assert row["fractional"] == str(fractional).lower()
+                      assert int(row["mismatch"]) == 0 and row["health_exact"] == "true"
+                      assert int(row["geometry"]) > 0
+                      assert int(row["bands_delta"]) == (0 if fractional else 1)
+                      if fractional:
+                          old_failures += int(int(row["old_mismatch"]) > 0)
+                      else:
+                          assert int(row["old_mismatch"]) == 0
+                      for metric in ("full_us", "old_band_us", "candidate_worker_us"):
+                          assert math.isfinite(float(row[metric])) and float(row[metric]) >= 0
+          assert old_failures > 0
+          controls = {}
+          for line in Path("fractional-worker.log").read_text().splitlines():
+              if "FRACTIONAL_INTEGER_CONTROL fixture=" not in line:
+                  continue
+              row = dict(x.split("=", 1) for x in line.split("FRACTIONAL_INTEGER_CONTROL ", 1)[1].split())
+              key = (row["fixture"], float(row["dpr"]), int(row["index"]))
+              assert key not in controls
+              controls[key] = row
+          assert len(controls) == 72
+          for fixture in ("fixed_sticky", "nested_static", "gradient_image"):
+              for dpr in (1, 1.25, 1.5, 2):
+                  for index, offset in enumerate((0, 200, 600, 200, 0, 600)):
+                      row = controls[(fixture, dpr, index)]
+                      assert float(row["offset_css"]) == offset
+                      assert row["exact_pixels"] == row["exact_band_work"] == "true"
+                      for metric in ("old_us", "candidate_us"):
+                          assert math.isfinite(float(row[metric])) and float(row[metric]) >= 0
+          print(f"FRACTIONAL_MATRIX_VERIFIED exact=144 same_state_integer=72 original_fractional_mismatch={old_failures}")
+          PY
+      - name: Actual accepted app fractional scroll and unchanged no-cache fallback
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/fractional-physical-release
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p render-browser --bin render-browser latest_fractional_scroll_is_accepted_with_exact_pixels -- --nocapture --test-threads=1 2>&1 | tee fractional-app.log
+          grep -F 'FRACTIONAL_APP_ACCEPTED latest=140.25 old_rejected=true band_frames=1' fractional-app.log
+          cargo test --locked --release -p render-browser --bin render-browser actual_full_scene_pair_replacement_is_atomic -- --nocapture --test-threads=1 2>&1 | tee fractional-no-cache.log
+          grep -F 'old_cache_retained=false old_frames_delta=0 present_delta=0 fallback_retained_raster=true mismatch=0' fractional-no-cache.log
+          grep -F 'SCENE_PAIR_RASTER_ONLY scene_preserved=true bands_preserved=true exact_pixels=true' fractional-no-cache.log
+      - name: Actual integer compositor benchmark control
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/fractional-physical-release
+        run: |
+          set -euo pipefail
+          cargo run --locked --release -p render-browser --bin render-compositor-bench > fractional-integer-bench.json
+          cat fractional-integer-bench.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          row = json.loads(Path("fractional-integer-bench.json").read_text())
+          assert int(row["frames"]) == int(row["presented_frames"]) == 120
+          assert 0 < int(row["frames_during_block"]) <= 120
+          assert int(row["render_worker_block_ms"]) == 500
+          print("FRACTIONAL_INTEGER_BENCH accepted=120")
+          PY
+      - name: Full browser and core tests
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/fractional-physical-release
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p render-browser --lib --bin render-browser 2>&1 | tee fractional-browser-all.log
+          cargo test --locked --release -p render-core --lib 2>&1 | tee fractional-core-all.log
+          git diff --exit-code -- Cargo.lock
+      - name: Upload generic fractional proof
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fractional-physical-exact-${{ github.run_id }}
+          path: |
+            fractional-worker.log
+            fractional-app.log
+            fractional-no-cache.log
+            fractional-integer-bench.json
+            fractional-browser-all.log
+            fractional-core-all.log
+          if-no-files-found: ignore
+          retention-days: 14
