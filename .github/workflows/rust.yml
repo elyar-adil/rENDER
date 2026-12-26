@@ -2,6 +2,8 @@ name: Rust Core
 
 on:
   push:
+    branches-ignore: ['validation/nested-scroll-neutral-baseline']
+    tags: ['**']
   pull_request:
 
 env:

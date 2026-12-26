@@ -1,0 +1,83 @@
+<!doctype html>
+<meta charset="utf-8"><title>Neutral Nested Scroll</title>
+<style>
+* {box-sizing:border-box}
+html,body {margin:0;width:100%;height:100%;overflow:hidden;background:#ffffff;color:#111;font:16px sans-serif}
+#toolbar {position:fixed;z-index:20;left:0;top:0;width:800px;height:60px;background:#e0e0e0;display:flex;align-items:center;gap:12px;padding:10px}
+button {width:110px;height:35px;font:16px sans-serif}
+#port {position:absolute;left:24px;top:95px;width:220px;height:160px;overflow:auto;background:#eee;border:4px solid #222;scrollbar-width:none}
+#rows {position:relative;width:400px;height:400px}
+.band {display:block;width:400px;height:80px}
+#red {background:#e02020} #blue {background:#2040e0} #green {background:#20c040} #violet {background:#a040c0} #gray {background:#707070}
+#yellow {position:absolute;left:210px;top:0;width:180px;height:400px;background:#e0d020}
+#abs {position:absolute;left:30px;top:102px;width:24px;height:24px;background:#202020}
+#sticky {position:sticky;top:0;z-index:2;width:200px;height:14px;background:#102030}
+#outer {position:absolute;left:300px;top:95px;width:250px;height:170px;overflow:auto;border:4px solid #333;background:#dddddd;scrollbar-width:none}
+#outercontent {height:410px;width:310px;padding:8px;background:#e0e0e0}
+#inner {width:174px;height:105px;overflow:auto;border:3px solid #555;scrollbar-width:none}
+.innerband {width:250px;height:66px}
+#innerA {background:#d04030} #innerB {background:#3060d0} #innerC {background:#30b060} #innerD {background:#a03090}
+#afterinner {height:260px;background:#00b0b0}
+#hidden,#clip {position:absolute;left:24px;top:300px;width:130px;height:60px;border:2px solid #222}
+#hidden {overflow:hidden} #clip {left:180px;overflow:clip}
+#hiddenfill,#clipfill {width:280px;height:180px;background:linear-gradient(#f04040 0 60px,#4080e0 60px)}
+#fixed {position:fixed;left:700px;top:90px;width:50px;height:50px;background:#d06020}
+#outside {position:absolute;left:600px;top:180px;width:60px;height:60px;background:#202020}
+</style>
+<div id="toolbar"><button id="api">API probe</button><button id="reset">Reset</button><button id="inspect">Inspect</button><button id="resize">Resize</button><button id="remove">Remove</button></div>
+<div id="port"><div id="sticky"></div><div id="rows"><div id="red" class="band"></div><div id="blue" class="band"></div><div id="green" class="band"></div><div id="violet" class="band"></div><div id="gray" class="band"></div><div id="yellow"></div><div id="abs"></div></div></div>
+<div id="outer"><div id="outercontent"><div id="inner"><div id="innerA" class="innerband"></div><div id="innerB" class="innerband"></div><div id="innerC" class="innerband"></div><div id="innerD" class="innerband"></div></div><div id="afterinner"></div></div></div>
+<div id="hidden"><div id="hiddenfill"></div></div><div id="clip"><div id="clipfill"></div></div><div id="fixed"></div><div id="outside"></div>
+<script>
+var records=[], count=0, p=document.getElementById("port"), outer=document.getElementById("outer"), inner=document.getElementById("inner");
+function el(id){return document.getElementById(id)}
+function rect(id){var e=el(id);if(!e)return null;var r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height]}
+function metrics(e){if(!e)return null;return {left:e.scrollLeft,top:e.scrollTop,client:[e.clientWidth,e.clientHeight],scroll:[e.scrollWidth,e.scrollHeight]}}
+function snap(label,extra){
+ var v={label:label,seq:++count,root:[window.scrollX,window.scrollY,document.documentElement.scrollLeft,document.documentElement.scrollTop],
+   port:metrics(el("port")),outer:metrics(el("outer")),inner:metrics(el("inner")),hidden:metrics(el("hidden")),clip:metrics(el("clip")),
+   rects:{port:rect("port"),red:rect("red"),blue:rect("blue"),green:rect("green"),abs:rect("abs"),sticky:rect("sticky"),inner:rect("inner"),innerA:rect("innerA"),innerB:rect("innerB"),fixed:rect("fixed"),outside:rect("outside")},extra:extra||null};
+ records.push(v);console.log("NESTED_RECORD "+JSON.stringify(v));return v;
+}
+function errorText(e){return {name:e&&e.name||null,message:e&&e.message||null}}
+function step(label,fn){var detail;try{var ret=fn();detail={ok:true,returnType:typeof ret,then:ret!=null&&typeof ret.then==="function"}}catch(e){detail={ok:false,error:errorText(e)}}return snap(label,detail)}
+function caps(){
+ var ep=Element.prototype,np=Node.prototype,d=Object.getOwnPropertyDescriptor(ep,"scrollTop"),n=Object.getOwnPropertyDescriptor(np,"scrollTop");
+ return {scrollTo:typeof p.scrollTo,scroll:typeof p.scroll,scrollBy:typeof p.scrollBy,
+  toLength:ep.scrollTo&&ep.scrollTo.length,byLength:ep.scrollBy&&ep.scrollBy.length,
+  elementTopGetter:!!(d&&d.get),elementTopSetter:!!(d&&d.set),nodeTopOwn:!!n};
+}
+function api(){
+ snap("api-start",caps());
+ step("options",function(){return p.scrollTo({left:70,top:90,behavior:"instant"})});
+ step("relative",function(){return p.scrollBy({top:45,behavior:"instant"})});
+ step("numeric",function(){return p.scroll(30,50)});
+ step("omitted-axis",function(){return p.scrollTo({top:100,behavior:"instant"})});
+ step("no-args",function(){return p.scrollTo()});
+ step("one-number",function(){return p.scrollTo(12)});
+ step("nonfinite",function(){return p.scrollTo({left:Infinity,top:NaN,behavior:"instant"})});
+ step("bad-behavior",function(){return p.scrollTo({top:20,behavior:"invalid"})});
+ var order=[];var opt={};Object.defineProperty(opt,"top",{get:function(){order.push("top");return 40}});
+ Object.defineProperty(opt,"left",{get:function(){order.push("left");return 25}});
+ Object.defineProperty(opt,"behavior",{get:function(){order.push("behavior");return "instant"}});
+ step("dictionary-getters",function(){return p.scrollTo(opt)});snap("getter-order",order);
+ p.scrollLeft=9999;p.scrollTop=9999;snap("setter-clamp");
+ p.scrollLeft=-20;p.scrollTop=-20;snap("setter-negative");
+ var detached=document.createElement("div");step("detached",function(){return detached.scrollTo({top:90})});
+ snap("detached-metrics",metrics(detached));
+ step("wrong-receiver",function(){return Element.prototype.scrollTo.call({},{top:10})});
+ step("hidden-api",function(){return el("hidden").scrollTo({top:70,left:30,behavior:"instant"})});
+ step("clip-api",function(){return el("clip").scrollTo({top:70,left:30,behavior:"instant"})});
+ step("api-final",function(){return p.scrollTo({left:0,top:80,behavior:"instant"})});
+ snap("API_DONE");
+}
+function reset(){if(el("port")){p.scrollTop=0;p.scrollLeft=0}outer.scrollTop=0;outer.scrollLeft=0;inner.scrollTop=0;inner.scrollLeft=0;window.scrollTo(0,0);snap("RESET_DONE")}
+function resize(){el("rows").style.height="80px"; for (var i=1;i<5;i++){var bands=[el("red"),el("blue"),el("green"),el("violet"),el("gray")];bands[i].style.display="none"} el("yellow").style.height="80px";el("abs").style.display="none";snap("RESIZE_DONE")}
+function remove(){p.remove();snap("REMOVE_DONE")}
+el("api").addEventListener("click",api);el("reset").addEventListener("click",reset);el("inspect").addEventListener("click",function(){snap("INSPECT")});el("resize").addEventListener("click",resize);el("remove").addEventListener("click",remove);
+["port","outer","inner","hidden","clip"].forEach(function(id){el(id).addEventListener("scroll",function(e){snap("EVENT",{target:id,bubbles:e.bubbles,cancelable:e.cancelable,isTrusted:e.isTrusted})})});
+document.addEventListener("scroll",function(e){if(e.target===document)snap("EVENT",{target:"document",bubbles:e.bubbles,cancelable:e.cancelable,isTrusted:e.isTrusted})});
+["red","blue","green","violet","gray","yellow","abs","sticky","innerA","innerB","innerC","innerD","outside","fixed"].forEach(function(id){el(id).addEventListener("click",function(e){snap("CLICK",{target:id,isTrusted:e.isTrusted})})});
+snap("READY",caps());window.__nestedRecords=records;
+if(location.search.indexOf("auto=1")>=0){setTimeout(function(){api();snap("AUTO_DONE");var out=document.createElement("script");out.type="application/json";out.id="nested-reports";out.textContent=JSON.stringify(records);document.body.appendChild(out)},60)}
+</script>
