@@ -210,7 +210,10 @@ fn all_mask_sources_preserve_hidden_rgb_and_partial_opaque_pixels() {
                 repeat_x,
                 repeat_y,
             };
-            let offsets = [PhysicalPoint::default(), PhysicalPoint { x: -0.75, y: 1.25 }];
+            let offsets = [
+                PhysicalPoint::default(),
+                PhysicalPoint { x: -0.75, y: 1.25 },
+            ];
             for offset in offsets {
                 for original in [
                     mixed_surface(15, 11),

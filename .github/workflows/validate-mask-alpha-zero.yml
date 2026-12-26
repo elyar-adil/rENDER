@@ -20,22 +20,43 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify exact production base, source-only candidate and validation overlay
         run: |
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          source="$(git rev-parse HEAD~1)"
+          previous=8d43dac4ae8fe5fe9def3816929b8d4d9f1386f4
+          original=827f34e0eb77e8539b9ef497d0947e35c8a5cb53
+          source="$(git rev-parse HEAD^2)"
           base=62ecba0c19ebf05f6da12953486bc97ac92e5e77
-          test "$(git rev-parse HEAD~2)" = "$base"
-          test "$(git rev-parse "${source}^{tree}")" = 6f51a68d89876f13ac012b1c065c8992ec8a0036
+          test "$(git rev-parse HEAD^1)" = "$previous"
+          test "$(git rev-parse "${previous}~1")" = "$original"
+          test "$(git rev-parse "${original}~1")" = "$base"
+          test "$(git rev-parse "${source}~1")" = "$base"
+          test "$(git rev-parse "${previous}^{tree}")" = e3cd5f783e92ecaf5252d28cd382f74bdd3df4a5
+          test "$(git rev-parse "${original}^{tree}")" = 6f51a68d89876f13ac012b1c065c8992ec8a0036
+          test "$(git rev-parse "${source}^{tree}")" = 55417e6169b37e6c373e12a075fa3cbb6dd67458
           test "$(git rev-parse "${base}^{tree}")" = 10635eab69e67b9536f5ca93051dd92f6a787529
           test "$(git rev-parse "$source:crates/render-core/src/paint/raster.rs")" = 8631308d7c4b3dc8699b709bd43ccdf4bf63b493
-          test "$(git rev-parse "$source:crates/render-core/src/paint/raster/mask_alpha_zero_tests.rs")" = e0b8a920034b0f0c5755f2591fc9c405776f09f9
+          test "$(git rev-parse "$source:crates/render-core/src/paint/raster/mask_alpha_zero_tests.rs")" = b63bbe916dc3dc69dcff8bb3e29eb32ad14068ee
           test "$(git diff --name-only "$base" "$source" | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-core/src/paint/raster.rs crates/render-core/src/paint/raster/mask_alpha_zero_tests.rs | LC_ALL=C sort)"
+          test "$(git diff --name-only "$original" "$source")" = crates/render-core/src/paint/raster/mask_alpha_zero_tests.rs
+          python3 - "$original" "$source" <<'PYTHON'
+          import subprocess, sys
+          path = "crates/render-core/src/paint/raster/mask_alpha_zero_tests.rs"
+          original, corrected = (subprocess.check_output(["git", "show", f"{rev}:{path}"]) for rev in sys.argv[1:])
+          before = b"            let offsets = [PhysicalPoint::default(), PhysicalPoint { x: -0.75, y: 1.25 }];"
+          after = (b"            let offsets = [\n"
+                   b"                PhysicalPoint::default(),\n"
+                   b"                PhysicalPoint { x: -0.75, y: 1.25 },\n"
+                   b"            ];")
+          assert original.count(before) == 1 and original.replace(before, after) == corrected
+          PYTHON
+          test "$(git diff --numstat "$original" "$source")" = "$(printf '4\t1\tcrates/render-core/src/paint/raster/mask_alpha_zero_tests.rs')"
           test "$(git diff --name-only "$source" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/perf.yml .github/workflows/rust.yml .github/workflows/validate-mask-alpha-zero.yml tools/gfx/mask_alpha_zero_ab/effects_fixtures.py tools/gfx/mask_alpha_zero_ab/fixtures.py tools/gfx/mask_alpha_zero_ab/html_errors_probe.rs tools/gfx/mask_alpha_zero_ab/run_ab.py | LC_ALL=C sort)"
+          test "$(git diff --name-only "$previous" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/validate-mask-alpha-zero.yml crates/render-core/src/paint/raster/mask_alpha_zero_tests.rs | LC_ALL=C sort)"
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.101.0
@@ -56,9 +77,9 @@ jobs:
           set -euo pipefail
           test_src="$(mktemp -d "$RUNNER_TEMP/color-source-test.XXXXXXXX")"
           test_target="$(mktemp -d "$RUNNER_TEMP/color-test-target.XXXXXXXX")"
-          candidate="$(git rev-parse HEAD~1)"
+          candidate="$(git rev-parse HEAD^2)"
           git worktree add --detach "$test_src" "$candidate"
-          test "$(git -C "$test_src" rev-parse HEAD^{tree})" = 6f51a68d89876f13ac012b1c065c8992ec8a0036
+          test "$(git -C "$test_src" rev-parse HEAD^{tree})" = 55417e6169b37e6c373e12a075fa3cbb6dd67458
           (
             cd "$test_src"
             export CARGO_TARGET_DIR="$test_target"
@@ -98,13 +119,13 @@ jobs:
               (directory / (name + ".html")).write_bytes(body)
           (directory / "hashes.json").write_text(json.dumps(hashes))
           PYTHON
-          candidate="$(git rev-parse HEAD~1)"
+          candidate="$(git rev-parse HEAD^2)"
           git worktree add --detach "$old" 62ecba0c19ebf05f6da12953486bc97ac92e5e77
           git worktree add --detach "$new" "$candidate"
           test "$(git -C "$old" rev-parse HEAD)" = 62ecba0c19ebf05f6da12953486bc97ac92e5e77
           test "$(git -C "$old" rev-parse HEAD^{tree})" = 10635eab69e67b9536f5ca93051dd92f6a787529
           test "$(git -C "$new" rev-parse HEAD)" = "$candidate"
-          test "$(git -C "$new" rev-parse HEAD^{tree})" = 6f51a68d89876f13ac012b1c065c8992ec8a0036
+          test "$(git -C "$new" rev-parse HEAD^{tree})" = 55417e6169b37e6c373e12a075fa3cbb6dd67458
           cmp "$old/Cargo.lock" "$new/Cargo.lock"
           cargo --version
           rustc -vV
