@@ -356,6 +356,52 @@ struct IntrinsicSizingRefusal {
     parent_display: &'static str,
 }
 
+// Separate stage-only aggregate. The existing refusal key and diagnostic
+// sequence stay unchanged; unprofiled layout does not allocate this box.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FixedFlexScopeRefusal {
+    MissingIdentity,
+    MissingFormatting,
+    AmbiguousFormatting,
+    FormattingLookupLimit,
+    WouldPassUnrouted,
+    OwnerContextOrIdentity,
+    OwnerPhysical,
+    OwnerWrapOrDisplay,
+    OwnerBasis,
+    OwnerEmptyOrLimit,
+    OwnerConstraints,
+    OwnerEdges,
+    OwnerOrParentStructure,
+    ParentPhysicalOrWrap,
+    AncestorWritingOrDepth,
+    OwnerGap,
+    ChildAnonymousOrIdentity,
+    ChildNestedFlex,
+    ChildNestedOtherContext,
+    ChildTextContent,
+    ChildReplacedContent,
+    ChildMixedContent,
+    ChildNestedContent,
+    ChildContentLimit,
+    ChildReplacedOrForeign,
+    ChildNonStructuralOrUnrepresented,
+    ChildPhysicalOrDisplay,
+    ChildBasis,
+    ChildWidthAuto,
+    ChildWidthNonFixed,
+    ChildWidthIntrinsic,
+    ChildConstraints,
+    ChildEdges,
+    NonFiniteOrInvariant,
+}
+
+#[derive(Default)]
+struct IntrinsicSizingObservations {
+    counts: BTreeMap<IntrinsicSizingRefusal, usize>,
+    fixed_flex: BTreeMap<FixedFlexScopeRefusal, usize>,
+}
+
 /// Resolve a formatting tree into immutable fragments for the same DOM
 /// revision. This is the deterministic reference path; optimized schedulers
 /// may execute independent work units concurrently and must produce equivalent
@@ -481,7 +527,7 @@ fn run_reference_layout(
         fragments: Vec::new(),
         inline_bidi: BTreeMap::new(),
         diagnostics: Vec::new(),
-        intrinsic_sizing_refusals: intrinsic_sizing_observation_enabled().then(BTreeMap::new),
+        intrinsic_sizing_refusals: intrinsic_sizing_observation_enabled().then(Box::default),
         inline_characters: 0,
         fragment_limit_reported: false,
         table_columns: BTreeMap::new(),
@@ -597,7 +643,7 @@ struct Solver<'a> {
     /// and never appear here.
     inline_bidi: BTreeMap<FragmentId, InlineBidiPlacement>,
     diagnostics: Vec<LayoutDiagnostic>,
-    intrinsic_sizing_refusals: Option<BTreeMap<IntrinsicSizingRefusal, usize>>,
+    intrinsic_sizing_refusals: Option<Box<IntrinsicSizingObservations>>,
     inline_characters: usize,
     fragment_limit_reported: bool,
     /// The column widths and used content width the table algorithm resolved
@@ -901,7 +947,8 @@ struct PreviousUnit<'a> {
 
 impl Solver<'_> {
     fn report_intrinsic_sizing_refusals(&self) {
-        if let Some(counts) = &self.intrinsic_sizing_refusals {
+        if let Some(observations) = &self.intrinsic_sizing_refusals {
+            let counts = &observations.counts;
             let diagnostic_count = self
                 .diagnostics
                 .iter()
@@ -910,6 +957,21 @@ impl Solver<'_> {
             let recorded = counts.values().sum::<usize>();
             eprintln!(
                 "stage layout-intrinsic-sizing-refusals: diagnostics={diagnostic_count} recorded={recorded} categories={counts:?}"
+            );
+            let targeted = counts
+                .iter()
+                .filter(|(key, _)| {
+                    key.property == "Width"
+                        && key.keyword == "MaxContent"
+                        && key.owner_display == "Flex"
+                        && key.parent_display == "Flex"
+                })
+                .map(|(_, count)| *count)
+                .sum::<usize>();
+            let classified = observations.fixed_flex.values().sum::<usize>();
+            eprintln!(
+                "stage layout-fixed-flex-scope-refusals: targeted={targeted} classified={classified} categories={:?}",
+                observations.fixed_flex
             );
         }
     }

@@ -178,6 +178,15 @@ fn plain_html_structural(node: &render_dom::Node) -> bool {
             && matches!(element.local_name.as_str(), "div" | "span" | "section" | "article" | "main" | "header" | "footer" | "nav"))
 }
 
+// Stage-only structural categorization; never log or retain a tag name.
+fn fixed_scope_replaced_or_foreign(node: &render_dom::Node) -> bool {
+    matches!(node.kind(), render_dom::NodeKind::Element(element)
+        if element.namespace != render_dom::Namespace::Html
+            || matches!(element.local_name.as_str(),
+                "img" | "video" | "audio" | "canvas" | "input" | "textarea" |
+                "select" | "button" | "iframe" | "object" | "embed" | "meter" | "progress"))
+}
+
 fn plain_html_leaf(node: &render_dom::Node) -> bool {
     plain_html_structural(node) && node.children().is_empty()
 }
@@ -342,6 +351,259 @@ impl Solver<'_> {
             width += non_margin;
         }
         width.is_finite().then_some(width)
+    }
+
+    /// Stage-only classification of an already emitted nested-flex preferred
+    /// width refusal. The production fixed-leaf proof is deliberately left
+    /// untouched. No identifiers, authored strings or dimensions are stored.
+    pub(super) fn fixed_flex_scope_refusal(
+        &self,
+        style: Option<&ComputedStyle>,
+        source: Option<NodeId>,
+    ) -> super::FixedFlexScopeRefusal {
+        use super::FixedFlexScopeRefusal as R;
+        let (Some(style), Some(source)) = (style, source) else {
+            return R::MissingIdentity;
+        };
+        let mut owner = None;
+        for (index, entry) in self.formatting.iter().enumerate() {
+            // A profile must not turn a refusal on a very large tree into an
+            // unbounded diagnostic scan or silently assume uniqueness.
+            if index >= 65_536 {
+                return R::FormattingLookupLimit;
+            }
+            if entry.source == Some(source) && owner.replace(entry).is_some() {
+                return R::AmbiguousFormatting;
+            }
+        }
+        let Some(entry) = owner else {
+            return R::MissingFormatting;
+        };
+        if self
+            .fixed_nested_flex_max_content(entry.id, style, Some(source))
+            .is_some()
+        {
+            // A valid proof and a real diagnostic means the caller did not
+            // take the node-aware width route; don't mistake it for content.
+            return R::WouldPassUnrouted;
+        }
+        if let Some(reason) = self.fixed_flex_owner_scope_refusal(entry, style, source) {
+            return reason;
+        }
+        for child in &entry.children {
+            let Some(child) = self.formatting.get(*child) else {
+                return R::ChildAnonymousOrIdentity;
+            };
+            if let Some(reason) = self.fixed_flex_child_scope_refusal(child, source) {
+                return reason;
+            }
+        }
+        R::NonFiniteOrInvariant
+    }
+
+    fn fixed_flex_owner_scope_refusal(
+        &self,
+        entry: &crate::tree::FormattingNode,
+        style: &ComputedStyle,
+        source: NodeId,
+    ) -> Option<super::FixedFlexScopeRefusal> {
+        use super::FixedFlexScopeRefusal as R;
+        if entry.style_source != Some(source)
+            || !matches!(
+                entry.kind,
+                FormattingNodeKind::BlockContainer {
+                    context: FormattingContextKind::Flex
+                } | FormattingNodeKind::AtomicInline {
+                    context: FormattingContextKind::Flex
+                }
+            )
+        {
+            return Some(R::OwnerContextOrIdentity);
+        }
+        if !plain_fixed_flex_style(style) {
+            return Some(R::OwnerPhysical);
+        }
+        if !fixed_nowrap_flex(style) {
+            return Some(R::OwnerWrapOrDisplay);
+        }
+        if !Self::flex_basis_is_auto(Some(style)) {
+            return Some(R::OwnerBasis);
+        }
+        if entry.children.is_empty() || entry.children.len() > 64 {
+            return Some(R::OwnerEmptyOrLimit);
+        }
+        if fixed_flex_min_max(style).is_none() {
+            return Some(R::OwnerConstraints);
+        }
+        if fixed_flex_horizontal_extras(style).is_none() {
+            return Some(R::OwnerEdges);
+        }
+        let Some(owner) = self.dom.node(source) else {
+            return Some(R::OwnerOrParentStructure);
+        };
+        let Some(parent_source) = owner.parent() else {
+            return Some(R::OwnerOrParentStructure);
+        };
+        let Some(parent) = self.dom.node(parent_source) else {
+            return Some(R::OwnerOrParentStructure);
+        };
+        if !plain_html_structural(owner) || !plain_html_structural(parent) {
+            return Some(R::OwnerOrParentStructure);
+        }
+        if !self
+            .styles
+            .get(&parent_source)
+            .is_some_and(fixed_nowrap_flex)
+        {
+            return Some(R::ParentPhysicalOrWrap);
+        }
+        let mut ancestor = Some(parent_source);
+        for _ in 0..64 {
+            let Some(current) = ancestor else { break };
+            if self.styles.get(&current).is_some_and(|ancestor_style| {
+                ancestor_style
+                    .get("writing-mode")
+                    .is_some_and(|value| value.css_text() != "horizontal-tb")
+            }) {
+                return Some(R::AncestorWritingOrDepth);
+            }
+            ancestor = self.dom.parent(current);
+        }
+        if ancestor.is_some() {
+            return Some(R::AncestorWritingOrDepth);
+        }
+        if ["column-gap", "row-gap"]
+            .into_iter()
+            .any(|property| match style.typed(property) {
+                None | Some(TypedPropertyValue::Gap(render_css::properties::Gap::Normal)) => false,
+                Some(TypedPropertyValue::Gap(render_css::properties::Gap::LengthPercentage(
+                    value,
+                ))) => fixed_nonnegative_px(value).is_none(),
+                _ => true,
+            })
+        {
+            return Some(R::OwnerGap);
+        }
+        None
+    }
+
+    fn fixed_flex_child_scope_refusal(
+        &self,
+        child: &crate::tree::FormattingNode,
+        owner: NodeId,
+    ) -> Option<super::FixedFlexScopeRefusal> {
+        use super::FixedFlexScopeRefusal as R;
+        use render_css::properties::{Display, DisplayInside};
+        let Some(source) = child.source else {
+            return Some(R::ChildAnonymousOrIdentity);
+        };
+        if child.style_source != Some(source) {
+            return Some(R::ChildAnonymousOrIdentity);
+        }
+        match child.kind {
+            FormattingNodeKind::BlockContainer {
+                context: FormattingContextKind::Flex,
+            }
+            | FormattingNodeKind::AtomicInline {
+                context: FormattingContextKind::Flex,
+            } => return Some(R::ChildNestedFlex),
+            FormattingNodeKind::BlockContainer {
+                context: FormattingContextKind::Block,
+            }
+            | FormattingNodeKind::AtomicInline {
+                context: FormattingContextKind::Block,
+            } => {}
+            FormattingNodeKind::BlockContainer { .. } | FormattingNodeKind::AtomicInline { .. } => {
+                return Some(R::ChildNestedOtherContext);
+            }
+            _ => return Some(R::ChildAnonymousOrIdentity),
+        }
+        if !child.children.is_empty() {
+            return Some(self.fixed_flex_scope_content(child));
+        }
+        let Some(dom_child) = self.dom.node(source) else {
+            return Some(R::ChildAnonymousOrIdentity);
+        };
+        if fixed_scope_replaced_or_foreign(dom_child) {
+            return Some(R::ChildReplacedOrForeign);
+        }
+        if dom_child.parent() != Some(owner) || !plain_html_leaf(dom_child) {
+            return Some(R::ChildNonStructuralOrUnrepresented);
+        }
+        let Some(style) = self.styles.get(&source) else {
+            return Some(R::ChildAnonymousOrIdentity);
+        };
+        if !plain_fixed_flex_style(style)
+            || !matches!(
+                style.typed("display"),
+                Some(TypedPropertyValue::Display(Display::Normal {
+                    inside: DisplayInside::Flow | DisplayInside::FlowRoot,
+                    list_item: false,
+                    ..
+                }))
+            )
+        {
+            return Some(R::ChildPhysicalOrDisplay);
+        }
+        if !Self::flex_basis_is_auto(Some(style)) {
+            return Some(R::ChildBasis);
+        }
+        match style.typed("width") {
+            None | Some(TypedPropertyValue::Size(Size::Auto)) => return Some(R::ChildWidthAuto),
+            Some(TypedPropertyValue::Size(Size::LengthPercentage(value))) => {
+                if fixed_nonnegative_px(value).is_none() {
+                    return Some(R::ChildWidthNonFixed);
+                }
+            }
+            _ => return Some(R::ChildWidthIntrinsic),
+        }
+        if fixed_flex_min_max(style).is_none() {
+            return Some(R::ChildConstraints);
+        }
+        if fixed_flex_horizontal_extras(style).is_none() {
+            return Some(R::ChildEdges);
+        }
+        if fixed_flex_leaf_outer(style).is_none() {
+            return Some(R::NonFiniteOrInvariant);
+        }
+        None
+    }
+
+    fn fixed_flex_scope_content(
+        &self,
+        entry: &crate::tree::FormattingNode,
+    ) -> super::FixedFlexScopeRefusal {
+        use super::FixedFlexScopeRefusal as R;
+        const LIMIT: usize = 64;
+        if entry.children.len() > LIMIT {
+            return R::ChildContentLimit;
+        }
+        let mut pending = entry.children.clone();
+        let mut visited = 0;
+        let mut text = false;
+        let mut replaced = false;
+        while let Some(id) = pending.pop() {
+            visited += 1;
+            let Some(child) = self.formatting.get(id) else {
+                return R::ChildAnonymousOrIdentity;
+            };
+            // Do not inspect the text itself or retain a tag/attribute.
+            text |= matches!(child.kind, FormattingNodeKind::Text(_));
+            replaced |= child
+                .source
+                .and_then(|source| self.dom.node(source))
+                .is_some_and(fixed_scope_replaced_or_foreign);
+            if visited + pending.len() + child.children.len() > LIMIT {
+                return R::ChildContentLimit;
+            }
+            pending.extend(child.children.iter().copied());
+        }
+        match (text, replaced) {
+            (true, true) => R::ChildMixedContent,
+            (true, false) => R::ChildTextContent,
+            (false, true) => R::ChildReplacedContent,
+            (false, false) => R::ChildNestedContent,
+        }
     }
 
     /// Flexbox §4.1: an absolutely positioned child has its main-axis static
