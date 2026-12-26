@@ -224,6 +224,60 @@ impl JsRuntime {
             NativeFunction::ControlForm => self.control_form_native(dom, receiver),
             NativeFunction::DocumentForms => self.document_forms_native(dom, receiver),
             NativeFunction::RadioNodeListValue => self.radio_node_list_value_native(dom, receiver),
+            NativeFunction::InputCheckedGet
+            | NativeFunction::InputCheckedSet
+            | NativeFunction::InputDefaultCheckedGet
+            | NativeFunction::InputDefaultCheckedSet
+            | NativeFunction::InputIndeterminateGet
+            | NativeFunction::InputIndeterminateSet => {
+                let node = self.require_node(receiver)?;
+                if !dom.is_html_input(node) {
+                    return Err(JsError::type_error("incompatible HTMLInputElement receiver"));
+                }
+                let value = arguments.first().is_some_and(JsValue::is_truthy);
+                match function {
+                    NativeFunction::InputCheckedGet => {
+                        Ok(JsValue::Boolean(dom.input_checked(node)))
+                    }
+                    NativeFunction::InputDefaultCheckedGet => {
+                        Ok(JsValue::Boolean(dom.attribute(node, "checked")?.is_some()))
+                    }
+                    NativeFunction::InputIndeterminateGet => {
+                        Ok(JsValue::Boolean(dom.input_indeterminate(node)))
+                    }
+                    NativeFunction::InputCheckedSet if dom.is_checkbox(node) => {
+                        dom.set_checkbox_checked(node, value);
+                        Ok(JsValue::Undefined)
+                    }
+                    NativeFunction::InputCheckedSet => {
+                        // Retain the existing attribute-based behavior of other input
+                        // states, especially radio groups, outside checkbox scope.
+                        if value {
+                            dom.set_attribute(
+                                node,
+                                "checked",
+                                arguments[0].to_js_string().to_lossy(),
+                            )?;
+                        } else {
+                            dom.remove_attribute(node, "checked")?;
+                        }
+                        Ok(JsValue::Undefined)
+                    }
+                    NativeFunction::InputDefaultCheckedSet => {
+                        if value {
+                            dom.set_attribute(node, "checked", String::new())?;
+                        } else {
+                            dom.remove_attribute(node, "checked")?;
+                        }
+                        Ok(JsValue::Undefined)
+                    }
+                    NativeFunction::InputIndeterminateSet => {
+                        dom.set_input_indeterminate(node, value);
+                        Ok(JsValue::Undefined)
+                    }
+                    _ => unreachable!(),
+                }
+            }
             NativeFunction::RadioNodeListSetValue => {
                 self.radio_node_list_set_value_native(dom, receiver, arguments)
             }
@@ -724,17 +778,8 @@ impl JsRuntime {
                 Ok(JsValue::Undefined)
             }
             NativeFunction::Click => {
-                self.require_node(receiver)?;
-                let options = self.realm.create_ordinary_object();
-                self.realm
-                    .set_property(options, "bubbles".to_owned(), JsValue::Boolean(true));
-                self.realm
-                    .set_property(options, "cancelable".to_owned(), JsValue::Boolean(true));
-                let event = self.event_constructor(&[
-                    JsValue::String(("click".to_owned()).into()),
-                    JsValue::Object(options),
-                ])?;
-                let _ = self.dispatch_event(dom, receiver, &[event])?;
+                let node = self.require_node(receiver)?;
+                self.synthetic_click(dom, node)?;
                 Ok(JsValue::Undefined)
             }
             NativeFunction::ClassListAdd => self.class_list_add(dom, receiver, arguments),
@@ -993,7 +1038,6 @@ pub(in crate::runtime) fn node_attribute_property(property: &str) -> Option<&str
         "target" => Some("target"),
         "tabIndex" => Some("tabindex"),
         "disabled" => Some("disabled"),
-        "checked" => Some("checked"),
         "selected" => Some("selected"),
         "readOnly" => Some("readonly"),
         "required" => Some("required"),
@@ -1007,7 +1051,6 @@ pub(in crate::runtime) fn node_boolean_property(property: &str) -> bool {
     matches!(
         property,
         "disabled"
-            | "checked"
             | "selected"
             | "readOnly"
             | "required"

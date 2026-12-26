@@ -254,3 +254,59 @@ fn an_html_collection_names_its_items_by_id_and_name() {
         "A,SPAN,A,undefined,SPAN,0|1|ai|sp|an"
     );
 }
+
+#[test]
+fn input_checked_webidl_accessors_are_inherited_and_own_overrides_work() {
+    assert_eq!(
+        run(PAGE, r"
+            var c = document.createElement('input'); c.type = 'checkbox';
+            var d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
+            log.push(typeof d.get, typeof d.set, d.enumerable, d.configurable);
+            log.push(c.hasOwnProperty('checked'));
+            Object.defineProperty(c, 'checked', {configurable:true,
+                get:function() { return d.get.call(this); },
+                set:function(v) { log.push('setter'); d.set.call(this,v); }});
+            c.checked = true;
+            log.push(c.checked, c.defaultChecked, c.hasAttribute('checked'));
+            try { d.get.call(document.body); } catch (e) { log.push(e.name); }
+            c.defaultChecked = true; c.checked = false;
+            log.push(c.checked, c.defaultChecked, c.hasAttribute('checked'), c.matches(':checked'));
+            var cloned = c.cloneNode();
+            log.push(cloned.checked, cloned.defaultChecked);
+        "),
+        "function,function,true,true,false,setter,true,false,false,TypeError,setter,false,true,true,false,false,true"
+    );
+}
+
+#[test]
+fn live_checkbox_state_invalidates_selectors_without_author_mutation_records() {
+    assert_eq!(
+        run(PAGE, r"
+            var c = document.createElement('input'); c.type = 'checkbox';
+            document.body.appendChild(c);
+            var observer = new MutationObserver(function() {});
+            observer.observe(c, {attributes:true});
+            c.checked = true; c.indeterminate = true;
+            log.push(c.matches(':checked'), observer.takeRecords().length);
+            c.defaultChecked = true;
+            log.push(c.matches(':checked'), observer.takeRecords().length);
+            c.checked = false;
+            log.push(c.matches(':checked'), c.hasAttribute('checked'), observer.takeRecords().length);
+        "),
+        "true,0,true,1,false,true,0"
+    );
+}
+
+#[test]
+fn legacy_radio_attribute_behavior_is_unchanged() {
+    assert_eq!(
+        run(PAGE, r"
+            var radio = document.forms.f1.radio[0];
+            radio.checked = true;
+            log.push(radio.checked, radio.getAttribute('checked'), radio.defaultChecked);
+            radio.checked = false;
+            log.push(radio.checked, radio.hasAttribute('checked'), radio.defaultChecked);
+        "),
+        "true,true,true,false,false,false"
+    );
+}

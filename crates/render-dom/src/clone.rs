@@ -51,6 +51,9 @@ impl Dom {
                     element.attributes = data.attributes.clone();
                 }
                 self.index_named(copy);
+                if let Some(state) = self.input_checked_states.get(&node).copied() {
+                    self.input_checked_states.insert(copy, state);
+                }
                 copy
             }
         };
