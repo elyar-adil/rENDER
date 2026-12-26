@@ -7,6 +7,7 @@ mod display_list;
 mod raster;
 mod scene;
 pub(crate) mod sticky;
+pub(crate) mod viewport_projection;
 
 pub use color::{Color, SystemPalette};
 pub use compositor::{CompositorCache, CompositorStats, DEFAULT_COMPOSITOR_BAND_HEIGHT};
