@@ -3766,6 +3766,102 @@ fn full_coverage_interior(
     (fast_left, fast_right, fast_top, fast_bottom)
 }
 
+/// A conservative intersection of fully covered rectangular interiors, each
+/// inset by its original maximum corner radius. Only finite rect/rounded
+/// clips may use this proof; every other cell uses the existing exact path.
+#[derive(Clone, Copy)]
+struct GradientClipInterior {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+impl GradientClipInterior {
+    fn new(clip: Option<&ClipRegion>, rect_clip: Option<RectCellClip>) -> Option<Self> {
+        let clip = clip?;
+        // Pure rect and single rounded clips already have direct reductions.
+        if rect_clip.is_some() || clip.shape_count < 2 {
+            return None;
+        }
+        let mut bounds = Self {
+            left: f32::MIN,
+            top: f32::MIN,
+            right: f32::MAX,
+            bottom: f32::MAX,
+        };
+        for shape in &clip.shapes[..clip.shape_count] {
+            let (rect, margin) = match *shape {
+                ClipShape::Rect(rect) => (rect, 0.0),
+                ClipShape::RoundedRect { rect, radii } => {
+                    if ![
+                        radii.top_left,
+                        radii.top_right,
+                        radii.bottom_left,
+                        radii.bottom_right,
+                    ]
+                    .iter()
+                    .all(|radius| radius.is_finite() && *radius >= 0.0)
+                    {
+                        return None;
+                    }
+                    // Normalization only shrinks nonnegative finite radii.
+                    (rect, max_corner_radius(radii))
+                }
+                _ => return None,
+            };
+            if rect.size.width <= 0.0
+                || rect.size.height <= 0.0
+                || ![
+                    rect.origin.x,
+                    rect.origin.y,
+                    rect.size.width,
+                    rect.size.height,
+                    rect.right(),
+                    rect.bottom(),
+                ]
+                .iter()
+                .all(|value| value.is_finite())
+            {
+                return None;
+            }
+            let left = rect.origin.x + margin;
+            let top = rect.origin.y + margin;
+            let right = rect.right() - margin;
+            let bottom = rect.bottom() - margin;
+            if ![left, top, right, bottom].iter().all(|value| value.is_finite()) {
+                return None;
+            }
+            bounds.left = bounds.left.max(left);
+            bounds.top = bounds.top.max(top);
+            bounds.right = bounds.right.min(right);
+            bounds.bottom = bounds.bottom.min(bottom);
+        }
+        (bounds.left < bounds.right && bounds.top < bounds.bottom).then_some(bounds)
+    }
+
+    fn covers_x(self, x: u32) -> bool {
+        // The old centre sample floors back to x below 2^23. Samples at
+        // large coordinates can round up to x + 1, so the far edge is strict
+        // (unlike a purely real-valued unit-cell inset).
+        x < 1 << 23 && {
+            let cell = u32_to_f32(x);
+            cell >= self.left && cell + 1.0 < self.right
+        }
+    }
+
+    fn covers_y(self, y: u32) -> bool {
+        y < 1 << 23 && {
+            let cell = u32_to_f32(y);
+            cell >= self.top && cell + 1.0 < self.bottom
+        }
+    }
+
+    fn covers(self, x: u32, y: u32) -> bool {
+        self.covers_x(x) && self.covers_y(y)
+    }
+}
+
 fn paint_linear_gradient(
     surface: &mut Surface,
     gradient: &LinearGradient,
@@ -3790,12 +3886,17 @@ fn paint_linear_gradient(
     let right = ceil_to_u32(visible.right().min(u32_to_f32(surface.width)));
     let bottom = ceil_to_u32(visible.bottom().min(u32_to_f32(surface.height)));
     let rect_clip = clip.and_then(RectCellClip::of);
+    let interior = GradientClipInterior::new(clip, rect_clip);
     for y in top..bottom {
         if control.is_some_and(RasterControl::is_cancelled) {
             return false;
         }
         for x in left..right {
-            let coverage = pixel_coverage(clip, rect_clip, x, y);
+            let coverage = if interior.is_some_and(|bounds| bounds.covers(x, y)) {
+                1.0
+            } else {
+                pixel_coverage(clip, rect_clip, x, y)
+            };
             if coverage <= 0.0 {
                 continue;
             }
@@ -3807,6 +3908,14 @@ fn paint_linear_gradient(
                 surface.pixels[index] = blend(surface.pixels[index], color, coverage);
             }
         }
+    }
+    if raster_profile_enabled() {
+        let (eligible, proven) = interior.map_or((false, 0), |bounds| {
+            let columns = (left..right).filter(|&x| bounds.covers_x(x)).count();
+            let rows = (top..bottom).filter(|&y| bounds.covers_y(y)).count();
+            (true, columns.saturating_mul(rows))
+        });
+        eprintln!("render-raster gradient-interior eligible={eligible} proven_cells={proven}");
     }
     true
 }
@@ -5999,6 +6108,8 @@ fn intersection(first: Option<PhysicalRect>, second: PhysicalRect) -> Option<Phy
     (right > left && bottom > top).then(|| PhysicalRect::new(left, top, right - left, bottom - top))
 }
 
+#[cfg(test)]
+mod gradient_clip_interior_tests;
 #[cfg(test)]
 mod opaque_row_tests;
 
