@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 
 use crate::layout::{
-    FragmentId, FragmentTree, PhysicalPoint, PhysicalRect, StickyConstraint, sticky_geometry_offset,
-    sticky_offset,
+    FragmentId, FragmentTree, PhysicalPoint, PhysicalRect, StickyConstraint,
+    sticky_geometry_offset, sticky_offset,
 };
 
 /// The displacement of one sticky box.
