@@ -2,6 +2,8 @@ name: Rust Core
 
 on:
   push:
+    branches-ignore: ['validation/official-news-error-diagnostic']
+    tags: ['**']
   pull_request:
 
 env:
