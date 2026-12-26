@@ -737,15 +737,41 @@ fn presentational_hint_declarations(
         }
     }
 
-    // An `svg` element is sized by its own geometry attributes. The resolution
-    // is shared with the rasteriser so the box and the pixels agree.
+    // Outer HTML-embedded SVG geometry attributes participate in the CSS
+    // cascade. A percentage is a CSS percentage, not the numeric viewBox
+    // extent used by the legacy raster. Leave intrinsic/raster geometry and
+    // nested SVG viewport handling unchanged; author CSS still overrides the
+    // presentational declaration through the normal cascade.
     if element.namespace == Namespace::Svg && element.local_name == "svg" {
         let geometry = svg_geometry(element);
-        if let Some(width) = geometry.used_width() {
-            hints.push(declaration("width", format!("{width}px")));
-        }
-        if let Some(height) = geometry.used_height() {
-            hints.push(declaration("height", format!("{height}px")));
+        let outer_html_svg = dom
+            .node(node)
+            .and_then(Node::parent)
+            .and_then(|parent| dom.node(parent))
+            .is_some_and(|parent| {
+                matches!(parent.kind(), NodeKind::Element(parent) if parent.namespace == Namespace::Html)
+            });
+        for (property, legacy) in [
+            ("width", geometry.used_width()),
+            ("height", geometry.used_height()),
+        ] {
+            let percentage = outer_html_svg
+                .then(|| attribute(property))
+                .flatten()
+                .filter(|raw| {
+                    raw.ends_with('%')
+                        && matches!(
+                            crate::css::properties::parse_typed_property(property, raw),
+                            Some(Ok(TypedPropertyValue::Size(Size::LengthPercentage(
+                                LengthPercentage::Percentage(value)
+                            )))) if value.is_finite() && value >= 0.0
+                        )
+                });
+            if let Some(raw) = percentage {
+                hints.push(declaration(property, raw.to_owned()));
+            } else if let Some(length) = legacy {
+                hints.push(declaration(property, format!("{length}px")));
+            }
         }
     }
 
@@ -6429,6 +6455,97 @@ mod tests {
         assert_eq!(painted, vec![laid_out]);
         assert_eq!(centre_pixel(&output, icon), Some(Color::rgb(255, 0, 0)));
         assert_eq!(output.diagnostics.inline_svg, []);
+    }
+
+    #[test]
+    fn outer_svg_percent_attributes_resolve_as_css_geometry_hints() {
+        for (parent, css, expected, winning_hints) in [
+            ("width:144px;height:96px", "", (72.0, 48.0), (true, true)),
+            ("width:144px;height:auto", "", (72.0, 48.0), (true, true)),
+            (
+                "width:144px;height:96px",
+                "width:36px",
+                (36.0, 48.0),
+                (false, true),
+            ),
+            (
+                "width:144px;height:96px",
+                "width:36px;height:24px",
+                (36.0, 24.0),
+                (false, false),
+            ),
+        ] {
+            let document = Document::parse(&format!(
+                r#"<!doctype html><style>body{{margin:0}}section{{{parent}}}svg{{display:block;{css}}}</style><section><svg id="icon" width="50%" height="50%" viewBox="0 0 30 20"><path d="M0 0H30V20H0Z" fill="blue"/></svg></section>"#
+            ));
+            let icon = target_id(document.dom(), "#icon");
+            for device_scale in [1.0, 2.0] {
+                let output = document.render_reference(DocumentRenderOptions {
+                    device_scale,
+                    ..DocumentRenderOptions::default()
+                });
+                let geometry = output
+                    .layout
+                    .fragments
+                    .reachable_fragments()
+                    .find_map(|fragment| match &fragment.kind {
+                        FragmentKind::Box(geometry) if fragment.source == Some(icon) => {
+                            Some(geometry.content_rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("outer SVG percentage CSS content box");
+                assert!((geometry.size.width - expected.0).abs() < 0.001);
+                assert!((geometry.size.height - expected.1).abs() < 0.001);
+                let style = &output.styles[&icon];
+                assert_eq!(
+                    style.dimension_has_presentational_hint("width"),
+                    winning_hints.0
+                );
+                assert_eq!(
+                    style.dimension_has_presentational_hint("height"),
+                    winning_hints.1
+                );
+                assert_eq!(output.diagnostics.inline_svg, []);
+                assert_eq!(output.stage_timings.inline_svg_used_size_icons, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn svg_percentage_hints_preserve_author_auto_nested_and_invalid_attributes() {
+        let document = Document::parse(
+            r#"<!doctype html><style>#author{width:auto;height:auto}svg{display:block}</style>
+            <section style="width:144px;height:96px">
+              <svg id="author" width="50%" height="50%" viewBox="0 0 30 20"/>
+              <svg id="zero" width="0%" height="25%" viewBox="0 0 30 20"/>
+              <svg id="invalid" width="-12%" height="25 %" viewBox="0 0 30 20"/>
+              <svg id="outer" viewBox="0 0 30 20"><svg id="nested" width="50%" height="50%" viewBox="0 0 12 8"/></svg>
+              <svg id="absolute" width="30" height="20px" viewBox="0 0 30 20"/>
+            </section>"#,
+        );
+        let output = document.render_reference(DocumentRenderOptions::default());
+        for (id, width, height, hint) in [
+            ("#author", "auto", "auto", false),
+            ("#zero", "0%", "25%", true),
+            ("#invalid", "30px", "20px", true),
+            ("#nested", "12px", "8px", true),
+            ("#absolute", "30px", "20px", true),
+        ] {
+            let style = &output.styles[&target_id(document.dom(), id)];
+            assert_eq!(style.get("width").unwrap().css_text(), width, "{id}");
+            assert_eq!(style.get("height").unwrap().css_text(), height, "{id}");
+            assert_eq!(
+                style.dimension_has_presentational_hint("width"),
+                hint,
+                "{id}"
+            );
+            assert_eq!(
+                style.dimension_has_presentational_hint("height"),
+                hint,
+                "{id}"
+            );
+        }
     }
 
     #[test]
