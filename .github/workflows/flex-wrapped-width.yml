@@ -1,0 +1,150 @@
+name: Nested wrapped flex preferred and minimum width validation
+on:
+  push:
+    branches: [validation/flex-wrapped-width]
+permissions:
+  contents: read
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target-flex-wrapped-width
+  CARGO_TERM_COLOR: always
+jobs:
+  validated:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/flex-wrapped-width'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Verify exact source ancestry, single product source, unchanged lock
+        run: |
+          set -euo pipefail
+          source=$(git rev-parse HEAD^)
+          test "$(git rev-parse "$source^{tree}")" = bc696897d3f252262f94b878bf4166e99e40552a
+          test "$(git rev-parse "$source^")" = 3b2c9cf260e230212618d1b8fb866a333eb92fea
+          test "$(git rev-parse "$source^^{tree}")" = b4c17143ac852563558fc849a199813cea6b04ba
+          test "$(git diff --name-only "$source^" "$source")" = crates/render-layout/src/solver/flex.rs
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/flex.rs)" = 06eb003aab30cfca78129636744e9636dbb18157
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/mod.rs)" = 98dc84d44bdfec4eed2c7548a85da0aea2a9b13d
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/resolve.rs)" = 59d5049564dddd1c10dd1180ad41d7ab2edfc8ea
+          test "$(git rev-parse HEAD:crates/render-core/src/paint/raster.rs)" = 8631308d7c4b3dc8699b709bd43ccdf4bf63b493
+          test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
+          git diff --exit-code "$source" HEAD -- crates Cargo.toml Cargo.lock
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: flex-wrapped-width
+      - name: Actual release scoped preferred size plus fallback units and complete selected engines
+        run: |
+          set -euo pipefail
+          mkdir -p nested-flex-evidence
+          cargo test --locked --release -p render-layout --lib -- --nocapture | tee nested-flex-evidence/layout.log
+          cargo test --locked --release -p render-css --lib | tee nested-flex-evidence/css.log
+          cargo test --locked --release -p render-core --lib | tee nested-flex-evidence/core.log
+          cargo test --locked --release -p render-browser --test wpt_reftests | tee nested-flex-evidence/wpt-engine.log
+      - name: Exact independent old and new headless release binaries
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p render-browser --bin render-headless
+          install -m 0755 "$CARGO_TARGET_DIR/release/render-headless" "$RUNNER_TEMP/nested-flex-candidate"
+          git worktree add --detach "$RUNNER_TEMP/nested-flex-base" 3b2c9cf260e230212618d1b8fb866a333eb92fea
+          test "$(git -C "$RUNNER_TEMP/nested-flex-base" rev-parse HEAD)" = 3b2c9cf260e230212618d1b8fb866a333eb92fea
+          CARGO_TARGET_DIR="$RUNNER_TEMP/nested-flex-base-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/nested-flex-base/Cargo.toml" -p render-browser --bin render-headless
+          install -m 0755 "$RUNNER_TEMP/nested-flex-base-target/release/render-headless" "$RUNNER_TEMP/nested-flex-base-headless"
+          test "$(sha256sum "$RUNNER_TEMP/nested-flex-base-headless" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/nested-flex-candidate" | cut -d' ' -f1)"
+          git -C "$RUNNER_TEMP/nested-flex-base" diff --exit-code -- Cargo.lock
+      - name: Actual Chromium 39 previous + 15 additional + 34 prior neutral controls D1/D2
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/nested-flex-reference"
+          "$RUNNER_TEMP/nested-flex-reference/bin/pip" install playwright pillow
+          "$RUNNER_TEMP/nested-flex-reference/bin/python" tools/flex_wrapped_width_gate.py --old "$RUNNER_TEMP/nested-flex-base-headless" --new "$RUNNER_TEMP/nested-flex-candidate" --out nested-flex-evidence/wrapped
+      - name: Fetch exact official Flexbox and CSS Sizing pin and named static manifests
+        if: always()
+        run: |
+          set -euo pipefail
+          revision=c7fdee80f3f17b4e9813964916afdfd57ace863f
+          root="$RUNNER_TEMP/wpt"
+          mkdir "$root"
+          git -C "$root" init
+          git -C "$root" remote add origin https://github.com/web-platform-tests/wpt.git
+          git -C "$root" config remote.origin.promisor true
+          git -C "$root" config remote.origin.partialclonefilter blob:none
+          git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
+          git -C "$root" sparse-checkout init --cone
+          git -C "$root" sparse-checkout set css/css-flexbox css/css-sizing css/css-display css/css-grid/alignment css/css-grid/reference css/css-grid/support svg css/reference css/support common resources fonts
+          git -C "$root" checkout --detach FETCH_HEAD
+          test "$(git -C "$root" rev-parse HEAD)" = "$revision"
+          printf '%s' "$revision" > "$root/.render-revision"
+          "$RUNNER_TEMP/nested-flex-reference/bin/python" tools/nested_flex_named_actual_wpt.py manifest "$root" nested-flex-evidence/flex.tsv nested-flex-evidence/sizing.tsv nested-flex-evidence/controls.tsv nested-flex-evidence/wrap.tsv
+          for area in css/css-display css/css-grid/alignment css/css-flexbox/abspos; do
+            name=$(echo "$area" | tr / -)
+            python tools/wpt/discover-reftests.py --root "$root" --area "$area" --output "nested-flex-evidence/$name.tsv"
+          done
+      - name: Actual exact official 4 flex, 11 sizing, 6 wrapping reftests and separate positive control, zero regression
+        if: always()
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/nested-flex-reference/bin/python"
+          for group in flex sizing wrap controls; do
+            "$py" tools/nested_flex_named_actual_wpt.py measure "$RUNNER_TEMP/nested-flex-base-headless" "$RUNNER_TEMP/wpt" "nested-flex-evidence/$group.tsv" "nested-flex-evidence/base-$group" --group "$group"
+            "$py" tools/nested_flex_named_actual_wpt.py measure "$RUNNER_TEMP/nested-flex-candidate" "$RUNNER_TEMP/wpt" "nested-flex-evidence/$group.tsv" "nested-flex-evidence/candidate-$group" --group "$group"
+            "$py" tools/nested_flex_named_actual_wpt.py compare "nested-flex-evidence/base-$group/result.json" "nested-flex-evidence/candidate-$group/result.json" --group "$group"
+          done
+      - name: Full existing CSS Display Grid and Flexbox WPT no-regression gates
+        if: always()
+        run: |
+          set -euo pipefail
+          for suite in css-display css-grid-alignment css-flexbox-abspos; do
+            RENDER_WPT_ROOT="$RUNNER_TEMP/wpt" RENDER_WPT_MANIFEST="$PWD/nested-flex-evidence/css-$suite.tsv" RENDER_WPT_BASELINE="$PWD/crates/render-browser/tests/wpt-$suite-baseline.tsv" cargo test --locked --release -p render-browser --test wpt_reftests -- --ignored --exact official_wpt_reftests --nocapture | tee "nested-flex-evidence/$suite.log"
+          done
+      - name: Exact generic executable and proof provenance
+        run: |
+          set -euo pipefail
+          mkdir -p nested-flex-executable
+          install -m 0755 "$RUNNER_TEMP/nested-flex-candidate" nested-flex-executable/render-headless
+          (cd nested-flex-executable && sha256sum render-headless > SHA256SUMS)
+          git rev-parse HEAD > nested-flex-executable/child-commit.txt
+          git rev-parse HEAD^ > nested-flex-executable/source-commit.txt
+          git rev-parse HEAD^^{tree} > nested-flex-executable/source-tree.txt
+          "$RUNNER_TEMP/nested-flex-reference/bin/python" - <<'PYTHON'
+          import json
+          from pathlib import Path
+          proof=json.loads(Path('nested-flex-evidence/wrapped/comparison.json').read_text())
+          assert proof['new']==Path('nested-flex-executable/SHA256SUMS').read_text().split()[0]
+          PYTHON
+      - name: Formatting
+        if: always()
+        run: cargo fmt --all --check
+      - name: Strict lint
+        if: always()
+        run: cargo clippy --locked -p render-layout -p render-core --all-targets -- -D warnings
+      - name: Site neutrality and lock
+        if: always()
+        run: |
+          python tools/check_site_neutrality_test.py
+          python tools/check_site_neutrality.py
+          git diff --exit-code -- Cargo.lock
+      - name: Generic actual evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flex-wrapped-width-${{ github.run_id }}
+          path: nested-flex-evidence
+          if-no-files-found: error
+          retention-days: 7
+      - name: Exact generic-validated headless executable and source provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: wrapped-flex-width-headless-${{ github.run_id }}
+          path: nested-flex-executable
+          if-no-files-found: error
+          retention-days: 7
