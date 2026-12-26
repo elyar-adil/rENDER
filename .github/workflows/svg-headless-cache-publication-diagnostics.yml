@@ -1,0 +1,140 @@
+name: Neutral cache publication guard diagnostic-only validation
+on:
+  push:
+    branches: [validation/svg-headless-cache-publication-diagnostics]
+permissions:
+  contents: read
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target-svg-cache-publication-diagnostics
+  CARGO_TERM_COLOR: always
+jobs:
+  validated:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/svg-headless-cache-publication-diagnostics'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Verify exact diagnostic-only source and unchanged validated cache bounds
+        run: |
+          test "$(git rev-parse HEAD^^{tree})" = 812eceb65c581cca14d24254402059310ea8f477
+          test "$(git rev-parse HEAD^^)" = 22dcde8f1544d327e2122e87e7edce65917103e9
+          test "$(git rev-parse HEAD:crates/render-core/src/image.rs)" = 6132db1bf755a36939aa17a8fe2880fbe401715d
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = 84425b101850b8365a70a6ccbce3486bc1dca424
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg/used_size.rs)" = 594e46f1147a9eeee37dc5f1caafbd6addd724d6
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = ed08e649e1a34211296c6351c20248d974b9ff40
+          test "$(git rev-parse HEAD:crates/render-browser/src/headless.rs)" = bca4a8fe742c8efe83acd9a8d12a3935f27955ae
+          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 60f73ac2d76620bfea4cc82d21adeac882b5225c
+          test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk time
+          pkg-config --atleast-version=1.3.0 dav1d
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: svg-headless-cache-publication-diagnostics
+      - name: Actual release cache identity, limits, shared backing and navigation/deadline tests
+        run: |
+          set -euo pipefail
+          mkdir -p svg-publication-evidence
+          cargo test --locked --release -p render-core --lib -- --nocapture | tee svg-publication-evidence/core.log
+          cargo test --locked --release -p render-layout --lib | tee svg-publication-evidence/layout.log
+          cargo test --locked --release -p render-browser --lib -- --nocapture | tee svg-publication-evidence/browser.log
+          cargo test --locked --release -p render-browser --test wpt_reftests | tee svg-publication-evidence/wpt-reftest-engine.log
+      - name: Actual independent deterministic guard cases and deadline/navigation telemetry
+        run: |
+          set -euo pipefail
+          RENDER_STAGE_TIMING=1 cargo test --locked --release -p render-core --lib -- --exact document::tests::svg_cache_global_publication_guards_remain_fail_closed_for_unrelated_diagnostics --nocapture 2>&1 | tee svg-publication-evidence/core-guards.log
+          RENDER_STAGE_TIMING=1 cargo test --locked --release -p render-browser --lib -- --exact headless::svg_cache_tests::headless_svg_cache_navigation_and_deadline_discard_previous_snapshot --nocapture 2>&1 | tee svg-publication-evidence/deadline-guards.log
+      - name: Actual exact release test adapter and default-disabled production binary
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p render-browser --lib --no-run --message-format=json > "$RUNNER_TEMP/svg-cache-test-artifacts.jsonl"
+          python - <<'PY'
+          import json, os, shutil
+          from pathlib import Path
+          temp=Path(os.environ["RUNNER_TEMP"])
+          artifacts=[json.loads(line) for line in (temp/"svg-cache-test-artifacts.jsonl").read_text().splitlines()]
+          executables={obj["executable"] for obj in artifacts if obj.get("reason")=="compiler-artifact" and obj.get("target",{}).get("name")=="render_browser" and obj.get("profile",{}).get("test") and obj.get("executable")}
+          assert len(executables)==1,executables
+          shutil.copy2(executables.pop(),temp/"svg-cache-capacity-test")
+          PY
+          chmod 0755 "$RUNNER_TEMP/svg-cache-capacity-test"
+          git worktree add --detach "$RUNNER_TEMP/svg-publication-base" 22dcde8f1544d327e2122e87e7edce65917103e9
+          test "$(git -C "$RUNNER_TEMP/svg-publication-base" rev-parse HEAD)" = 22dcde8f1544d327e2122e87e7edce65917103e9
+          CARGO_TARGET_DIR="$RUNNER_TEMP/svg-publication-base-target" cargo test --locked --release --manifest-path "$RUNNER_TEMP/svg-publication-base/Cargo.toml" -p render-browser --lib --no-run --message-format=json > "$RUNNER_TEMP/svg-old-test-artifacts.jsonl"
+          python - <<'PYTHON'
+          import json, os, shutil
+          from pathlib import Path
+          temp=Path(os.environ["RUNNER_TEMP"])
+          artifacts=[json.loads(line) for line in (temp/"svg-old-test-artifacts.jsonl").read_text().splitlines()]
+          executables={obj["executable"] for obj in artifacts if obj.get("reason")=="compiler-artifact" and obj.get("target",{}).get("name")=="render_browser" and obj.get("profile",{}).get("test") and obj.get("executable")}
+          assert len(executables)==1,executables
+          shutil.copy2(executables.pop(),temp/"svg-old-cache-test")
+          PYTHON
+          chmod 0755 "$RUNNER_TEMP/svg-old-cache-test"
+          test "$(sha256sum "$RUNNER_TEMP/svg-old-cache-test" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/svg-cache-capacity-test" | cut -d' ' -f1)"
+          cargo build --locked --release -p render-browser --bin render-headless
+          install -m 0755 "$CARGO_TARGET_DIR/release/render-headless" "$RUNNER_TEMP/svg-candidate-headless"
+          test "$(sha256sum "$RUNNER_TEMP/svg-cache-capacity-test" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/svg-candidate-headless" | cut -d' ' -f1)"
+          mkdir -p svg-publication-executable
+          install -m 0755 "$RUNNER_TEMP/svg-cache-capacity-test" svg-publication-executable/render-browser-loopback-test
+          (
+            cd svg-publication-executable
+            sha256sum render-browser-loopback-test > SHA256SUMS
+          )
+          git rev-parse HEAD > svg-publication-executable/child-commit.txt
+          git rev-parse HEAD^ > svg-publication-executable/source-commit.txt
+          git rev-parse HEAD^^{tree} > svg-publication-executable/source-tree.txt
+          git rev-parse HEAD:crates/render-browser/src/headless.rs > svg-publication-executable/headless-source-blob.txt
+          sha256sum "$RUNNER_TEMP/svg-candidate-headless" > svg-publication-evidence/production-headless-sha256.txt
+      - name: Actual generic guard categories, closed proxy canaries, old/new missing-resource and ABBA parity
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/svg-cache-reference"
+          "$RUNNER_TEMP/svg-cache-reference/bin/pip" install playwright pillow
+          "$RUNNER_TEMP/svg-cache-reference/bin/python" tools/svg_cache_publication_diagnostics_validation.py --core-log svg-publication-evidence/core-guards.log --deadline-log svg-publication-evidence/deadline-guards.log --old-test-binary "$RUNNER_TEMP/svg-old-cache-test" --test-binary svg-publication-executable/render-browser-loopback-test --production-binary "$RUNNER_TEMP/svg-candidate-headless" --out svg-publication-evidence/loopback
+          git rev-parse HEAD > svg-publication-evidence/child-commit.txt
+          cp svg-publication-executable/SHA256SUMS svg-publication-evidence/test-executable-sha256.txt
+          (cd svg-publication-executable && sha256sum -c SHA256SUMS)
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          proof=json.loads(Path("svg-publication-evidence/loopback/summary.json").read_text())
+          expected=Path("svg-publication-executable/SHA256SUMS").read_text().split()[0]
+          assert proof["test_sha256"] == expected
+          PYTHON
+      - name: Formatting
+        if: always()
+        run: cargo fmt --all --check
+      - name: Strict lint
+        if: always()
+        run: cargo clippy --locked -p render-core -p render-browser --all-targets -- -D warnings
+      - name: Site neutrality and lock
+        if: always()
+        run: |
+          python tools/check_site_neutrality_test.py
+          python tools/check_site_neutrality.py
+          git diff --exit-code -- Cargo.lock
+      - name: Generic actual publication guards, localhost parity and strict evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-headless-cache-publication-diagnostics-${{ github.run_id }}
+          path: svg-publication-evidence/
+          retention-days: 7
+          if-no-files-found: error
+      - name: Exact generic-validated executable and source provenance
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-cache-publication-test-${{ github.run_id }}
+          path: svg-publication-executable/
+          retention-days: 7
+          if-no-files-found: error
