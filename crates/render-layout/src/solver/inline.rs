@@ -2286,7 +2286,8 @@ impl<'a> Solver<'a> {
             Some(TypedPropertyValue::BoxSizing(value)) => *value,
             _ => BoxSizing::ContentBox,
         };
-        let css_width = self.resolve_size(style.as_ref(), "width", containing_width, source);
+        let css_width =
+            self.resolve_node_width(node_id, style.as_ref(), Some(containing_width), source);
         let css_height = self.resolve_size(
             style.as_ref(),
             "height",
@@ -2691,7 +2692,7 @@ impl<'a> Solver<'a> {
             && let Some(style) = node
                 .style_source
                 .and_then(|style_source| self.styles.get(&style_source))
-            && let Some(width) = self.resolve_size_against(Some(style), "width", None, Some(source))
+            && let Some(width) = self.resolve_node_width(node_id, Some(style), None, Some(source))
         {
             return width.max(0.0);
         }
@@ -3113,7 +3114,7 @@ impl<'a> Solver<'a> {
             Some(TypedPropertyValue::BoxSizing(value)) => *value,
             _ => BoxSizing::ContentBox,
         };
-        let specified = self.resolve_size(style.as_ref(), "width", basis, source);
+        let specified = self.resolve_node_width(node_id, style.as_ref(), Some(basis), source);
         let contained = has_inline_size_containment(style.as_ref());
         let children = node.map(|node| node.children).unwrap_or_default();
         let content_width = specified.map_or_else(
