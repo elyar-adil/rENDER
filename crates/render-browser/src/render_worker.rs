@@ -190,8 +190,6 @@ pub(super) fn process_page_render(
                 transition_state,
                 frame_documents,
             } = *full;
-            crate::click_trace::identity("worker_start", job.identity, format_args!(
-                "active={} snapshot_revision={}", interaction.active.len(), document.dom().revision().as_u64()));
             cancellation.check()?;
             // §3.2's font download timer belongs to the document, not the
             // process. Starting it at zero for a new navigation is what keeps a
@@ -322,13 +320,6 @@ pub(super) fn process_page_render(
                 &mut transition_state,
                 &frame_documents,
             );
-            if crate::click_trace::enabled() {
-                crate::click_trace::identity("worker_core_done", job.identity, format_args!(
-                    "output_revision={} fragments={} styles={} diagnostic_document={} diagnostic_css={} diagnostic_layout={} diagnostic_display={} diagnostic_raster={}",
-                    output.revision.as_u64(), output.layout.fragments.iter().count(), output.styles.len(),
-                    output.diagnostics.document.len(), output.diagnostics.style_sheets.len(),
-                    output.diagnostics.layout.len(), output.diagnostics.display_list.len(), output.diagnostics.raster.len()));
-            }
             cancellation.check()?;
             // §4.8.1: only families the computed styles name and characters the
             // document contains make the plan. The loader has the rules from the
@@ -470,8 +461,6 @@ pub(super) fn process_page_render(
                 }
             }
             let frame = surface_to_softbuffer(&output.raster.surface);
-            crate::click_trace::identity("worker_finish", job.identity, format_args!(
-                "output_revision={} width={} height={}", output.revision.as_u64(), viewport.width, viewport.height));
             let fragments = Arc::new(output.layout.fragments);
             Ok(PageRenderFrame {
                 frame,

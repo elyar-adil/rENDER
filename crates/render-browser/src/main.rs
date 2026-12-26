@@ -3,7 +3,6 @@
 mod app;
 #[cfg(test)]
 mod app_tests;
-mod click_trace;
 mod content_interaction;
 mod cors;
 mod diagnostics;

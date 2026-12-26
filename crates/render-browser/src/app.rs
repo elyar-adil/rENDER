@@ -801,11 +801,6 @@ impl BrowserApp {
             return;
         };
         page.requested_viewport = viewport;
-        crate::click_trace::mark("schedule_request", format_args!(
-            "tab={} document={} revision={} dom={} active={} dirty={} expected={} retained={}",
-            id.as_u64(), page.document_serial, page.dom_revision,
-            page.page.document().dom().revision().as_u64(), page.interaction.active.len(),
-            page.render_dirty, page.expected_render.map_or(0, |r| r.generation), prefer_retained_raster));
         if viewport.width == 0 || viewport.height == 0 {
             page.render_generation = page.render_generation.saturating_add(1);
             page.frame.clear();
@@ -862,9 +857,6 @@ impl BrowserApp {
         // the mutation is remembered, and the coordinator resubmits right
         // after the commit lands.
         if !can_composite && self.render_worker.is_tab_busy(id.as_u64()) {
-            crate::click_trace::mark("schedule_busy_coalesce", format_args!(
-                "tab={} revision={} active={} expected={}", id.as_u64(), page.dom_revision,
-                page.interaction.active.len(), page.expected_render.map_or(0, |r| r.generation)));
             page.render_dirty = true;
             page.render_dirty_viewport = Some(viewport);
             return;
@@ -931,8 +923,6 @@ impl BrowserApp {
             && page.viewport == viewport
             && page.style_batch.is_none()
             && page.paint_scene.is_some();
-        crate::click_trace::identity("snapshot_begin", identity, format_args!(
-            "retained={} active={} dirty={}", can_raster_retained, page.interaction.active.len(), page.render_dirty));
         let payload = if can_raster_retained {
             PageRenderPayload::RetainedRaster {
                 scene: Arc::clone(
@@ -977,8 +967,6 @@ impl BrowserApp {
         };
         let source_snapshot = Arc::from(page.navigation.committed().html.as_str());
         page.expected_render = Some(identity);
-        crate::click_trace::identity("snapshot_submit", identity, format_args!(
-            "active={} retained={}", page.interaction.active.len(), can_raster_retained));
         if let Err(error) = self.render_worker.submit(RenderJob {
             identity,
             source_snapshot,
@@ -1164,11 +1152,9 @@ impl BrowserApp {
         let Some(id) = id else {
             return;
         };
-        crate::click_trace::identity("commit_received", completed.identity, format_args!(""));
         let frame = match completed.result {
             Ok(frame) => frame,
             Err(error) => {
-                crate::click_trace::identity("commit_error", completed.identity, format_args!(""));
                 if self
                     .pages
                     .get(&id)
@@ -1201,7 +1187,6 @@ impl BrowserApp {
                         == page.scroll.offset_y().to_bits())
         });
         if !accepted {
-            crate::click_trace::identity("commit_discard", completed.identity, format_args!(""));
             if env::var_os("RENDER_DEBUG_FRAME").is_some() {
                 eprintln!(
                     "render-browser discarding stale frame page={} generation={}",
@@ -1210,27 +1195,6 @@ impl BrowserApp {
             }
             self.resubmit_dirty_render(id);
             return;
-        }
-        if crate::click_trace::enabled()
-            && let Some(page) = self.pages.get(&id)
-        {
-            let same_geometry = frame.geometry.as_ref().is_some_and(|geometry| {
-                geometry.len() == page.geometry.len()
-                    && geometry.iter().zip(&page.geometry).all(|((left_id, left), (right_id, right))| {
-                        left_id == right_id
-                            && [left.x.to_bits(), left.y.to_bits(), left.width.to_bits(), left.height.to_bits()]
-                                == [right.x.to_bits(), right.y.to_bits(), right.width.to_bits(), right.height.to_bits()]
-                    })
-            });
-            crate::click_trace::identity(
-                "commit_accepted", completed.identity,
-                format_args!(
-                    "output_revision={} live_revision={} previous_gen={} previous_revision={} pixels_equal={} geometry_equal={}",
-                    frame.document_revision, page.page.document().dom().revision().as_u64(),
-                    page.committed_render.map_or(0, |previous| previous.generation),
-                    page.committed_render.map_or(0, |previous| previous.dom_revision),
-                    page.frame == frame.frame && page.surface_size == frame.viewport, same_geometry),
-            );
         }
         log_completed_frame_debug(&frame, completed.identity.tab_id);
         // A document's first paint is render-blocking on its `<link
@@ -1461,7 +1425,6 @@ impl BrowserApp {
         } else {
             self.repaint_chrome();
         }
-        crate::click_trace::identity("commit_installed", completed.identity, format_args!(""));
         // A DOM mutation arrived while this render was running: the commit
         // just landed, so the worker is free and the page can resubmit to
         // converge on its latest revision (bounded by the busy check inside
@@ -1519,7 +1482,6 @@ impl BrowserApp {
         else {
             return;
         };
-        crate::click_trace::mark("dirty_resubmit", format_args!("tab={}", id.as_u64()));
         self.forget_dirty_render(id);
         self.schedule_page_render(id, viewport, false);
     }
@@ -2369,9 +2331,6 @@ impl BrowserApp {
                 .map_err(io::Error::other)?;
             presenter.needs_present_retry()
         };
-        if let Some(identity) = self.pages.get(&self.tabs.active_id()).and_then(|page| page.committed_render) {
-            crate::click_trace::identity("present_return", identity, format_args!("retry={needs_retry}"));
-        }
         if needs_retry {
             // The upload may have completed without acquiring a drawable.
             // Preserve the last complete raster and retry; do not lose the
@@ -4015,7 +3974,6 @@ impl BrowserApp {
             .pages
             .get_mut(&id)
             .is_some_and(|page| page.set_active(node));
-        crate::click_trace::mark("active_request", format_args!("tab={} changed={changed}", id.as_u64()));
         if changed {
             self.schedule_page_render_for_tab(id);
         }
@@ -7227,9 +7185,6 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                         || focus_changed
                         || canvas_changed
                     {
-                        crate::click_trace::mark("event_loop_mutation", format_args!(
-                            "tab={} revision_before={} revision_after={} changed_in_turn={} focus_changed={} canvas_changed={}",
-                            id.as_u64(), revision_before, revision_after, changed_in_turn, focus_changed, canvas_changed));
                         rendered_active |= *id == active;
                         title_candidates.push(*id);
                         page.scripts_resolved = false;

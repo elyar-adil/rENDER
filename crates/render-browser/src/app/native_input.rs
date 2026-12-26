@@ -207,7 +207,6 @@ impl BrowserApp {
     }
 
     fn queue_native_tracked(&mut self, work: Work, event: PageDomEvent, compatibility: bool) {
-        let label = crate::click_trace::event_label(&event.event_type);
         let Some(task) = self
             .pages
             .get_mut(&work.origin.tab)
@@ -219,12 +218,6 @@ impl BrowserApp {
             self.invalidate_native_input();
             return;
         };
-        if let Some(page) = self.pages.get(&work.origin.tab) {
-            crate::click_trace::mark("input_queued", format_args!(
-                "tab={} document={} revision={} task={} kind={} compatibility={}",
-                work.origin.tab.as_u64(), work.origin.document,
-                page.page.document().dom().revision().as_u64(), task.as_u64(), label, compatibility));
-        }
         self.native_input.flight = Some(InFlight {
             work,
             task,
