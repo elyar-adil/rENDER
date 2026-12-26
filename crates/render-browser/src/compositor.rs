@@ -468,7 +468,7 @@ mod tests {
         worker.shutdown();
     }
 
-    const SCROLL_ACCEPTED_TAB: u64 = 0x5c00_011;
+    const SCROLL_ACCEPTED_TAB: u64 = 0x05c0_0011;
     type CancellationProbe = (mpsc::Sender<()>, mpsc::Receiver<()>);
     static SCROLL_ACCEPTED_GATE: Mutex<Option<CancellationProbe>> = Mutex::new(None);
 

@@ -556,6 +556,29 @@ jobs:
           grep -F 'SCROLL_ACCEPTED_NAVIGATION' scroll-app.log
           test "$(grep -c 'SCROLL_ACCEPTED_LATENCY sample=' scroll-app.log)" = 20
           test "$(grep -c 'SCROLL_BASELINE_NATIVE_HIT' scroll-app.log)" = 10
+      - name: Actual release compositor benchmark with accepted caller presentation
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/scroll-accepted-new
+        run: |
+          set -euo pipefail
+          cargo run --locked --release -p render-browser --bin render-compositor-bench > scroll-compositor-bench.json
+          cat scroll-compositor-bench.json
+          python3 - <<'PY'
+          import json
+          import math
+          from pathlib import Path
+          row = json.loads(Path("scroll-compositor-bench.json").read_text())
+          assert int(row["frames"]) == int(row["presented_frames"]) == 120
+          assert 0 < int(row["frames_during_block"]) <= 120
+          assert int(row["render_worker_block_ms"]) == 500
+          assert float(row["scroll_step_px"]) == 16
+          assert row["viewport"] == "800x600"
+          for key in ("mean_latency_us", "median_latency_us", "max_latency_us", "mean_present_us", "max_present_us"):
+              assert math.isfinite(float(row[key])) and float(row[key]) >= 0
+          assert float(row["median_latency_us"]) <= float(row["max_latency_us"])
+          assert float(row["mean_present_us"]) <= float(row["max_present_us"])
+          print("SCROLL_ACCEPTED_BENCH 120 accepted memory-sink presentations; progress during 500ms independent block")
+          PY
       - name: Full browser and core tests
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/scroll-accepted-new
@@ -575,6 +598,7 @@ jobs:
             scroll-parity.log
             scroll-cancel.log
             scroll-app.log
+            scroll-compositor-bench.json
             scroll-browser-all.log
             scroll-core-all.log
           if-no-files-found: ignore
