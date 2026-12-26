@@ -424,7 +424,8 @@ impl SvgRasterCache {
         diagnostics: &[InlineSvgDiagnostic],
         device_scale: f32,
     ) -> Option<Self> {
-        self.stage_ready_with_reason(discovery, images, diagnostics, device_scale).0
+        self.stage_ready_with_reason(discovery, images, diagnostics, device_scale)
+            .0
     }
 
     pub(crate) fn stage_ready_with_reason(
@@ -451,16 +452,8 @@ impl SvgRasterCache {
                 (None, CacheStageReason::MissingImages)
             };
         };
-        for raster in &discovery.resources {
-            let Some(loaded) = images.get_for_node_url(raster.owner, &raster.key.requested_url) else {
-                return (None, CacheStageReason::MissingOwner);
-            };
-            if loaded.key != raster.key {
-                return (None, CacheStageReason::KeyMismatch);
-            }
-            if !loaded.image.shares_svg_pixels_with(&raster.image) {
-                return (None, CacheStageReason::BackingMismatch);
-            }
+        if let Some(reason) = Self::installed_resource_mismatch(discovery, images) {
+            return (None, reason);
         }
         let snapshot_cap = self.budget / 2;
         let table_bytes = MAX_PREVIOUS_CACHE_ENTRIES * std::mem::size_of::<CachedSvg>()
@@ -536,6 +529,25 @@ impl SvgRasterCache {
             CacheStageReason::Staged
         };
         (Some(next), reason)
+    }
+
+    fn installed_resource_mismatch(
+        discovery: &InlineSvgDiscovery,
+        images: &ImageResources,
+    ) -> Option<CacheStageReason> {
+        for raster in &discovery.resources {
+            let Some(loaded) = images.get_for_node_url(raster.owner, &raster.key.requested_url)
+            else {
+                return Some(CacheStageReason::MissingOwner);
+            };
+            if loaded.key != raster.key {
+                return Some(CacheStageReason::KeyMismatch);
+            }
+            if !loaded.image.shares_svg_pixels_with(&raster.image) {
+                return Some(CacheStageReason::BackingMismatch);
+            }
+        }
+        None
     }
 }
 
@@ -1538,14 +1550,14 @@ mod tests {
         let (none, reason) = cache.stage_ready_with_reason(&discovery, None, &[], 1.0);
         assert!(none.is_none());
         assert_eq!(reason, CacheStageReason::MissingImages);
-        let (none, reason) = cache.stage_ready_with_reason(
-            &discovery, Some(&ImageResources::default()), &[], 1.0,
-        );
+        let (none, reason) =
+            cache.stage_ready_with_reason(&discovery, Some(&ImageResources::default()), &[], 1.0);
         assert!(none.is_none());
         assert_eq!(reason, CacheStageReason::MissingOwner);
         let mut images = ImageResources::default();
         let (_, diagnostics) = discovery.install(&mut images, limits);
-        let (ready, reason) = cache.stage_ready_with_reason(&discovery, Some(&images), &diagnostics, 1.0);
+        let (ready, reason) =
+            cache.stage_ready_with_reason(&discovery, Some(&images), &diagnostics, 1.0);
         assert_eq!(reason, CacheStageReason::Staged);
         assert_eq!(ready.unwrap().entry_count(), 1);
         let raster = &discovery.resources[0];
@@ -1557,9 +1569,13 @@ mod tests {
         assert!(none.is_none());
         assert_eq!(reason, CacheStageReason::KeyMismatch);
         let mut wrong_backing = ImageResources::default();
-        let owned = crate::image::DecodedImage::from_pixels(16, 16, raster.image.pixels().to_vec()).unwrap();
-        wrong_backing.insert(raster.key.clone(), owned, limits).unwrap();
-        let (none, reason) = cache.stage_ready_with_reason(&discovery, Some(&wrong_backing), &[], 1.0);
+        let owned = crate::image::DecodedImage::from_pixels(16, 16, raster.image.pixels().to_vec())
+            .unwrap();
+        wrong_backing
+            .insert(raster.key.clone(), owned, limits)
+            .unwrap();
+        let (none, reason) =
+            cache.stage_ready_with_reason(&discovery, Some(&wrong_backing), &[], 1.0);
         assert!(none.is_none());
         assert_eq!(reason, CacheStageReason::BackingMismatch);
         let store = [super::InlineSvgDiagnostic {
@@ -1581,21 +1597,28 @@ mod tests {
         let mut images = ImageResources::default();
         let (_, diagnostics) = discovery.install(&mut images, limits);
         let zero = super::SvgRasterCache::default();
-        let (next, reason) = zero.stage_ready_with_reason(&discovery, Some(&images), &diagnostics, 1.0);
+        let (next, reason) =
+            zero.stage_ready_with_reason(&discovery, Some(&images), &diagnostics, 1.0);
         assert_eq!(reason, CacheStageReason::Disabled);
         assert_eq!(next.unwrap().entry_count(), 0);
         let small = super::SvgRasterCache::with_budget_bytes(1);
-        let (next, reason) = small.stage_ready_with_reason(&discovery, Some(&images), &diagnostics, 1.0);
+        let (next, reason) =
+            small.stage_ready_with_reason(&discovery, Some(&images), &diagnostics, 1.0);
         assert_eq!(reason, CacheStageReason::TableBudget);
         assert_eq!(next.unwrap().entry_count(), 0);
-        let warning_dom = parse("<svg width='8' height='8'><defs><filter id='f'><feImage/></filter></defs><rect width='8' height='8' filter='url(#f)'/></svg>");
+        let warning_dom = parse(
+            "<svg width='8' height='8'><defs><filter id='f'><feImage/></filter></defs><rect width='8' height='8' filter='url(#f)'/></svg>",
+        );
         let warning = discover_inline_svgs(&warning_dom, limits);
         let mut warning_images = ImageResources::default();
         let (_, warning_diagnostics) = warning.install(&mut warning_images, limits);
         assert_eq!(warning.diagnostics.len(), 1);
         assert_eq!(warning_diagnostics, []);
         let (none, reason) = zero.stage_ready_with_reason(
-            &warning, Some(&warning_images), &warning_diagnostics, 1.0,
+            &warning,
+            Some(&warning_images),
+            &warning_diagnostics,
+            1.0,
         );
         assert!(none.is_none());
         assert_eq!(reason, CacheStageReason::DiscoveryDiagnostics);

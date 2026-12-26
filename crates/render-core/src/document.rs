@@ -43,9 +43,9 @@ use crate::layout::{
 };
 use crate::paint::{
     ClipFillRule, ClipPathResolver, ClipShape, Color, CpuRasterOutput, CpuRasterizer,
-    DisplayListBuildOutput, DisplayListBuilderOptions, DisplayListDiagnostic, DisplayListDiagnosticCode,
-    GlyphMaskProvider, RasterDiagnostic, RasterDiagnosticCode, SystemPalette, TextShaper,
-    build_display_list_with_images_clip_paths_and_containers,
+    DisplayListBuildOutput, DisplayListBuilderOptions, DisplayListDiagnostic,
+    DisplayListDiagnosticCode, GlyphMaskProvider, RasterDiagnostic, RasterDiagnosticCode,
+    SystemPalette, TextShaper, build_display_list_with_images_clip_paths_and_containers,
 };
 
 /// The HTML user-agent style sheet.
@@ -2501,9 +2501,24 @@ fn prepare_layout_with_svg_cache(
         );
         let layout_elapsed = layout_started.elapsed();
         if stage_timing && previous_cache.is_some() {
-            let layout_codes = cache_guard_counts(layout.diagnostics.iter().map(|d| layout_guard_label(d.code)));
-            let discovery_codes = cache_guard_counts(discovery.diagnostics.iter().map(|d| inline_svg_guard_label(d.code)));
-            let store_codes = cache_guard_counts(diagnostics.iter().skip(discovery.diagnostics.len()).map(|d| inline_svg_guard_label(d.code)));
+            let layout_codes = cache_guard_counts(
+                layout
+                    .diagnostics
+                    .iter()
+                    .map(|d| layout_guard_label(d.code)),
+            );
+            let discovery_codes = cache_guard_counts(
+                discovery
+                    .diagnostics
+                    .iter()
+                    .map(|d| inline_svg_guard_label(d.code)),
+            );
+            let store_codes = cache_guard_counts(
+                diagnostics
+                    .iter()
+                    .skip(discovery.diagnostics.len())
+                    .map(|d| inline_svg_guard_label(d.code)),
+            );
             eprintln!(
                 "stage inline-svg-cache-prepare-guard: may_stage={may_stage} layout_codes={layout_codes:?} discovery_codes={discovery_codes:?} store_codes={store_codes:?}",
             );
@@ -2529,7 +2544,11 @@ fn prepare_layout_with_svg_cache(
             next
         } else {
             if stage_timing && previous_cache.is_some() {
-                let reason = if may_stage { "LayoutDiagnostics" } else { "RetryLegacy" };
+                let reason = if may_stage {
+                    "LayoutDiagnostics"
+                } else {
+                    "RetryLegacy"
+                };
                 eprintln!("stage inline-svg-cache-stage-result: reason={reason}");
             }
             None
@@ -2769,13 +2788,27 @@ fn render_dom_with_svg_cache(
     stages.raster = stage_micros(stage_elapsed("raster", &mut stage_mark));
     if let Some(cache) = cache {
         if stage_timing {
-            let display_codes = cache_guard_counts(display.diagnostics.iter().map(|d| display_guard_label(d.code)));
-            let raster_codes = cache_guard_counts(raster.diagnostics.iter().map(|d| raster_guard_label(d.code)));
+            let display_codes = cache_guard_counts(
+                display
+                    .diagnostics
+                    .iter()
+                    .map(|d| display_guard_label(d.code)),
+            );
+            let raster_codes = cache_guard_counts(
+                raster
+                    .diagnostics
+                    .iter()
+                    .map(|d| raster_guard_label(d.code)),
+            );
             eprintln!(
                 "stage inline-svg-cache-final-guard: candidate_present={} candidate_entries={} candidate_retained_bytes={} display_codes={display_codes:?} raster_codes={raster_codes:?}",
                 next_svg_cache.is_some(),
-                next_svg_cache.as_ref().map_or(0, SvgRasterCache::entry_count),
-                next_svg_cache.as_ref().map_or(0, SvgRasterCache::retained_bytes),
+                next_svg_cache
+                    .as_ref()
+                    .map_or(0, SvgRasterCache::entry_count),
+                next_svg_cache
+                    .as_ref()
+                    .map_or(0, SvgRasterCache::retained_bytes),
             );
         }
         let committed = if display.diagnostics.is_empty()
@@ -3727,7 +3760,10 @@ mod tests {
         fn render_case(
             html: &str,
             options: DocumentRenderOptions,
-        ) -> (super::DocumentRenderOutput, crate::image::inline_svg::SvgRasterCache) {
+        ) -> (
+            super::DocumentRenderOutput,
+            crate::image::inline_svg::SvgRasterCache,
+        ) {
             let document = Document::parse(html);
             let backends = DocumentBackends {
                 text_measurer: &crate::layout::SimpleTextMeasurer,
@@ -3735,7 +3771,8 @@ mod tests {
                 glyph_masks: &crate::paint::NoGlyphMasks,
                 font_face_installer: None,
             };
-            let mut cache = crate::image::inline_svg::SvgRasterCache::with_budget_bytes(16 * 1024 * 1024);
+            let mut cache =
+                crate::image::inline_svg::SvgRasterCache::with_budget_bytes(16 * 1024 * 1024);
             let output = document.render_with_svg_cache(
                 options,
                 backends,
@@ -3749,7 +3786,8 @@ mod tests {
             );
             (output, cache)
         }
-        let clean = "<!doctype html><svg width='16' height='16'><rect width='16' height='16'/></svg>";
+        let clean =
+            "<!doctype html><svg width='16' height='16'><rect width='16' height='16'/></svg>";
         let (output, cache) = render_case(clean, DocumentRenderOptions::default());
         assert_eq!(output.layout.diagnostics, []);
         assert_eq!(output.display.diagnostics, []);
@@ -3759,14 +3797,26 @@ mod tests {
         let mut options = DocumentRenderOptions::default();
         options.layout.limits.max_fragments = 1;
         let (output, cache) = render_case(clean, options);
-        assert!(output.layout.diagnostics.iter().any(|d| d.code == crate::layout::LayoutDiagnosticCode::FragmentLimit));
+        assert!(
+            output
+                .layout
+                .diagnostics
+                .iter()
+                .any(|d| d.code == crate::layout::LayoutDiagnosticCode::FragmentLimit)
+        );
         assert_eq!(cache.entry_count(), 0);
 
         let mut options = DocumentRenderOptions::default();
         options.display_list.limits.max_items = 0;
         let (output, cache) = render_case(clean, options);
         assert_eq!(output.layout.diagnostics, []);
-        assert!(output.display.diagnostics.iter().any(|d| d.code == crate::paint::DisplayListDiagnosticCode::ItemLimit));
+        assert!(
+            output
+                .display
+                .diagnostics
+                .iter()
+                .any(|d| d.code == crate::paint::DisplayListDiagnosticCode::ItemLimit)
+        );
         assert_eq!(cache.entry_count(), 0);
 
         // The clean SVG is unrelated to text lacking a glyph mask. The
@@ -3778,11 +3828,19 @@ mod tests {
         assert_eq!(output.diagnostics.inline_svg, []);
         assert_eq!(output.layout.diagnostics, []);
         assert_eq!(output.display.diagnostics, []);
-        assert!(output.raster.diagnostics.iter().any(|d| d.code == crate::paint::RasterDiagnosticCode::MissingGlyph));
+        assert!(
+            output
+                .raster
+                .diagnostics
+                .iter()
+                .any(|d| d.code == crate::paint::RasterDiagnosticCode::MissingGlyph)
+        );
         assert_eq!(cache.entry_count(), 0);
 
         let (output, cache) = render_case(
-            &format!("{clean}<svg width='8' height='8'><defs><filter id='f'><feImage/></filter></defs><rect width='8' height='8' filter='url(#f)'/></svg>"),
+            &format!(
+                "{clean}<svg width='8' height='8'><defs><filter id='f'><feImage/></filter></defs><rect width='8' height='8' filter='url(#f)'/></svg>"
+            ),
             DocumentRenderOptions::default(),
         );
         assert_eq!(output.diagnostics.inline_svg.len(), 1);
