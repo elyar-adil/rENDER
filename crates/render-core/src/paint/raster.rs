@@ -4963,6 +4963,11 @@ fn source_over(source: Color, backdrop: Color) -> Color {
     )
 }
 
+#[cfg(test)]
+thread_local! {
+    static REFERENCE_MASK_ALPHA_ZERO: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -4974,12 +4979,28 @@ fn apply_mask_image(
     offset: PhysicalPoint,
     images: Option<&ImageResources>,
 ) {
+    #[cfg(test)]
+    if REFERENCE_MASK_ALPHA_ZERO.with(std::cell::Cell::get) {
+        mask_alpha_zero_tests::original_mask_image(surface, mask, offset, images);
+        return;
+    }
     let tile = mask.tile;
     if tile.size.width <= 0.0 || tile.size.height <= 0.0 {
         return;
     }
     for y in 0..surface.height() {
         for x in 0..surface.width() {
+            let Some(index) = surface.index(x, y) else {
+                continue;
+            };
+            let pixel = &mut surface.pixels[index];
+            // Mask coverage can only multiply alpha by a finite value in
+            // [0, 1]. It preserves RGB, including hidden RGB at alpha zero.
+            // Its gradient/image samplers are read-only, so such pixels
+            // need no coverage evaluation at all.
+            if pixel.alpha == 0 {
+                continue;
+            }
             let document_x = u32_to_f32(x) + 0.5 - offset.x;
             let document_y = u32_to_f32(y) + 0.5 - offset.y;
             let mut coverage = 0.0;
@@ -4994,7 +5015,7 @@ fn apply_mask_image(
                     coverage = mask_coverage(&mask.image, tile, local_x, local_y, images);
                 }
             }
-            apply_mask_coverage(surface, x, y, coverage);
+            *pixel = pixel.with_opacity(coverage);
         }
     }
 }
@@ -5077,6 +5098,7 @@ fn conic_mask_coverage(mask: &ConicGradient, x: f32, y: f32) -> f32 {
     f32::from(gradient_color_at(&mask.stops, progress, mask.repeating).alpha) / 255.0
 }
 
+#[cfg(test)]
 fn apply_mask_coverage(surface: &mut Surface, x: u32, y: u32, coverage: f32) {
     if let Some(index) = surface.index(x, y) {
         surface.pixels[index] = surface.pixels[index].with_opacity(coverage);
@@ -6181,6 +6203,8 @@ fn intersection(first: Option<PhysicalRect>, second: PhysicalRect) -> Option<Phy
 mod color_filter_sparse_tests;
 #[cfg(test)]
 mod gradient_clip_interior_tests;
+#[cfg(test)]
+mod mask_alpha_zero_tests;
 #[cfg(test)]
 mod opaque_row_tests;
 
