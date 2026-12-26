@@ -1,0 +1,23 @@
+<!doctype html><meta charset=utf-8><title>Neutral Root Reachable Overflow</title>
+<style>
+html,body{margin:0;overflow:visible;background:white;color:black;font:16px sans-serif}
+#pane{width:180px;height:100px;overflow:auto;margin:20px;background:#d02020;scrollbar-width:none}
+#child{width:500px;height:1800px;background:#d02020}
+#outside{width:50px;height:40px;margin:20px;background:#20a020}
+#toolbar{position:fixed;left:570px;top:10px;z-index:20;background:#ddd;padding:5px}
+button{width:68px;height:30px}
+</style>
+<div id=pane><div id=child></div></div><div id=outside></div>
+<div id=toolbar><button id=api>Root API</button><button id=reset>Reset</button><button id=inspect>Inspect</button></div>
+<script>
+var pane=document.getElementById("pane"),records=[];
+function snap(label,extra){var r=document.getElementById("outside").getBoundingClientRect();
+ var value={label:label,root:[window.scrollX,window.scrollY],viewport:[innerWidth,innerHeight],rootSize:[document.documentElement.scrollWidth,document.documentElement.scrollHeight],pane:[pane.clientWidth,pane.clientHeight,pane.scrollWidth,pane.scrollHeight,pane.scrollTop,pane.scrollLeft],outside:[r.x,r.y,r.width,r.height],extra:extra||null};
+ records.push(value);console.log("ROOT_RANGE "+JSON.stringify(value));return value;}
+document.getElementById("api").addEventListener("click",function(){window.scrollTo(0,2000);snap("API_IMMEDIATE")});
+document.getElementById("reset").addEventListener("click",function(){window.scrollTo(0,0);snap("RESET_IMMEDIATE")});
+document.getElementById("inspect").addEventListener("click",function(){snap("INSPECT")});
+document.addEventListener("scroll",function(e){snap("EVENT",{target:e.target===document?"document":"other",isTrusted:e.isTrusted})});
+snap("READY");window.__rootRange=records;
+if(false){setTimeout(function(){window.scrollTo(0,2000);snap("API_IMMEDIATE");setTimeout(function(){snap("AUTO_RESULT");var target=document.createElement("script");target.type="application/json";target.id="root-range-report";target.textContent=JSON.stringify(records);document.body.appendChild(target)},350)},100)}
+</script>

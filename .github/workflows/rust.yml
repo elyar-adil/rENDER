@@ -2,6 +2,8 @@ name: Rust Core
 
 on:
   push:
+    branches-ignore: ['validation/root-visible-overflow-baseline']
+    tags: ['**']
   pull_request:
 
 env:
