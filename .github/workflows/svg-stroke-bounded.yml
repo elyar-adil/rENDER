@@ -1,0 +1,156 @@
+name: Bounded exact SVG stroke raster validation
+on:
+  push:
+    branches: [validation/svg-stroke-bounded]
+permissions:
+  contents: read
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target-svg-stroke-bounded
+  CARGO_TERM_COLOR: always
+jobs:
+  validated:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/svg-stroke-bounded'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Exact source and unchanged cache eligibility viewport and lock
+        run: |
+          set -euo pipefail
+          source=$(git rev-parse HEAD^)
+          test "$(git rev-parse "$source^{tree}")" = e8a8c888820cd40f2f26ba2804a282f9b88ce776
+          test "$(git rev-parse "$source^")" = 7d703c2fdd0a34208419c24592daed7d3677059b
+          test "$(git rev-parse "$source^^{tree}")" = fda95369f26365eb662f0fac7cc5d9f290a059cf
+          test "$(git diff --name-only "$source^" "$source")" = crates/render-core/src/image/svg.rs
+          test "$(git rev-parse HEAD:crates/render-core/src/image/svg.rs)" = 9c3e86c158e95c7f8ac5da61d4ee5187b1003235
+          test "$(git rev-parse HEAD:crates/render-core/src/image/inline_svg.rs)" = 6a79f9ba963eabc7094b9741a3713dd120b3e5e6
+          test "$(git rev-parse HEAD:crates/render-core/src/document.rs)" = 2caaade3dc73753270fba2f8fddf027819936b89
+          test "$(git rev-parse HEAD:Cargo.lock)" = b7996b40557f0697902bf01f7f13ca935d82f1c1
+          git diff --exit-code "$source" HEAD -- crates Cargo.toml Cargo.lock
+      - name: Native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk util-linux
+          pkg-config --atleast-version=1.3.0 dav1d
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: svg-stroke-bounded
+      - name: Direct exact kernel oracle and complete release layout CSS core WPT engine tests
+        run: |
+          set -euo pipefail
+          mkdir -p stroke-evidence
+          cargo test --locked --release -p render-core --lib bounded_stroke_tests -- --nocapture | tee stroke-evidence/direct-stroke.log
+          cargo test --locked --release -p render-core --lib | tee stroke-evidence/core.log
+          cargo test --locked --release -p render-layout --lib | tee stroke-evidence/layout.log
+          cargo test --locked --release -p render-css --lib | tee stroke-evidence/css.log
+          cargo test --locked --release -p render-browser --test wpt_reftests | tee stroke-evidence/wpt-engine.log
+      - name: Exact separate old and new release headless builds
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p render-browser --bin render-headless
+          install -m 0755 "$CARGO_TARGET_DIR/release/render-headless" "$RUNNER_TEMP/stroke-candidate"
+          git worktree add --detach "$RUNNER_TEMP/stroke-base" 7d703c2fdd0a34208419c24592daed7d3677059b
+          test "$(git -C "$RUNNER_TEMP/stroke-base" rev-parse HEAD)" = 7d703c2fdd0a34208419c24592daed7d3677059b
+          CARGO_TARGET_DIR="$RUNNER_TEMP/stroke-base-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/stroke-base/Cargo.toml" -p render-browser --bin render-headless
+          install -m 0755 "$RUNNER_TEMP/stroke-base-target/release/render-headless" "$RUNNER_TEMP/stroke-base-headless"
+          test "$(sha256sum "$RUNNER_TEMP/stroke-base-headless" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/stroke-candidate" | cut -d' ' -f1)"
+          git -C "$RUNNER_TEMP/stroke-base" diff --exit-code -- Cargo.lock
+      - name: Set up exact independent Chromium reference and generic Python harness
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/stroke-reference"
+          "$RUNNER_TEMP/stroke-reference/bin/pip" install playwright pillow
+          chrome=$(command -v google-chrome || command -v chromium)
+          test -x "$chrome"
+          "$chrome" --version
+      - name: Actual 92 captures per binary D1 D2 exact raw health geometry and legacy eligibility performance RSS and 28 Chromium references
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/stroke-reference/bin/python" tools/svg_stroke_differential.py --old "$RUNNER_TEMP/stroke-base-headless" --new "$RUNNER_TEMP/stroke-candidate" --out stroke-evidence/differential
+      - name: Fetch pinned official SVG static named stroke and independent positive control cases
+        if: always()
+        run: |
+          set -euo pipefail
+          revision=c7fdee80f3f17b4e9813964916afdfd57ace863f
+          root="$RUNNER_TEMP/wpt"
+          mkdir "$root"
+          git -C "$root" init
+          git -C "$root" remote add origin https://github.com/web-platform-tests/wpt.git
+          git -C "$root" config remote.origin.promisor true
+          git -C "$root" config remote.origin.partialclonefilter blob:none
+          git -C "$root" fetch --depth=1 --filter=blob:none origin "$revision"
+          git -C "$root" sparse-checkout init --cone
+          git -C "$root" sparse-checkout set css/css-flexbox css/css-sizing css/css-display css/css-grid/alignment css/css-grid/reference css/css-grid/support svg css/reference css/support common resources fonts
+          git -C "$root" checkout --detach FETCH_HEAD
+          test "$(git -C "$root" rev-parse HEAD)" = "$revision"
+          printf '%s' "$revision" > "$root/.render-revision"
+          "$RUNNER_TEMP/stroke-reference/bin/python" tools/svg_stroke_named_actual_wpt.py manifest "$root" stroke-evidence/flex.tsv stroke-evidence/sizing.tsv stroke-evidence/controls.tsv stroke-evidence/wrap.tsv stroke-evidence/svgstroke.tsv
+          for area in css/css-display css/css-grid/alignment css/css-flexbox/abspos; do
+            name=$(echo "$area" | tr / -)
+            python tools/wpt/discover-reftests.py --root "$root" --area "$area" --output "stroke-evidence/$name.tsv"
+          done
+      - name: Actual official stroke five static reftests and positive control zero regression
+        if: always()
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/stroke-reference/bin/python"
+          for group in svgstroke controls; do
+            "$py" tools/svg_stroke_named_actual_wpt.py measure "$RUNNER_TEMP/stroke-base-headless" "$RUNNER_TEMP/wpt" "stroke-evidence/$group.tsv" "stroke-evidence/base-$group" --group "$group"
+            "$py" tools/svg_stroke_named_actual_wpt.py measure "$RUNNER_TEMP/stroke-candidate" "$RUNNER_TEMP/wpt" "stroke-evidence/$group.tsv" "stroke-evidence/candidate-$group" --group "$group"
+            "$py" tools/svg_stroke_named_actual_wpt.py compare "stroke-evidence/base-$group/result.json" "stroke-evidence/candidate-$group/result.json" --group "$group"
+          done
+      - name: Existing CSS Display Grid Flexbox WPT no-regression gates
+        if: always()
+        run: |
+          set -euo pipefail
+          for suite in css-display css-grid-alignment css-flexbox-abspos; do
+            RENDER_WPT_ROOT="$RUNNER_TEMP/wpt" RENDER_WPT_MANIFEST="$PWD/stroke-evidence/css-$suite.tsv" RENDER_WPT_BASELINE="$PWD/crates/render-browser/tests/wpt-$suite-baseline.tsv" cargo test --locked --release -p render-browser --test wpt_reftests -- --ignored --exact official_wpt_reftests --nocapture | tee "stroke-evidence/$suite.log"
+          done
+      - name: Formatting
+        if: always()
+        run: cargo fmt --all --check
+      - name: Strict lint
+        if: always()
+        run: cargo clippy --locked -p render-core -p render-layout --all-targets -- -D warnings
+      - name: Site neutrality and lock
+        if: always()
+        run: |
+          python tools/check_site_neutrality_test.py
+          python tools/check_site_neutrality.py
+          git diff --exit-code -- Cargo.lock
+      - name: Actual raw generic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: svg-stroke-evidence-${{ github.run_id }}
+          path: stroke-evidence
+          if-no-files-found: error
+          retention-days: 7
+      - name: Exact executable provenance after all gates
+        run: |
+          set -euo pipefail
+          mkdir -p stroke-executable
+          install -m 0755 "$RUNNER_TEMP/stroke-candidate" stroke-executable/render-headless
+          (cd stroke-executable && sha256sum render-headless > SHA256SUMS)
+          git rev-parse HEAD > stroke-executable/child-commit.txt
+          git rev-parse HEAD^ > stroke-executable/source-commit.txt
+          git rev-parse HEAD^^{tree} > stroke-executable/source-tree.txt
+          "$RUNNER_TEMP/stroke-reference/bin/python" - <<'PYTHON'
+          import json
+          from pathlib import Path
+          p=json.loads(Path('stroke-evidence/differential/summary.json').read_text())
+          assert p['binary_sha256']['B']==Path('stroke-executable/SHA256SUMS').read_text().split()[0]
+          assert len(p['rows'])==184 and len(p['groups'])==56 and not p['failures']
+          PYTHON
+      - uses: actions/upload-artifact@v4
+        with:
+          name: svg-stroke-headless-${{ github.run_id }}
+          path: stroke-executable
+          if-no-files-found: error
+          retention-days: 7
