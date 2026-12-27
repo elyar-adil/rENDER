@@ -12,10 +12,17 @@ for the measured renderer changes, official suite results and real-page
 limitations. The project targets full WPT and Test262 conformance and a
 smaller, faster browser than Chrome and WebKit. These remain open goals.
 
+On Windows, extract the whole ZIP and double-click `render-browser.exe`.
+It opens the browser window directly. Keep `dav1d.dll` beside the executable.
+Use `render-headless.exe` for command-line automation.
+
 Use the three-dot button or **Alt+F** to open the desktop menu and select
 Settings. Arrow keys move the highlight, Enter activates it and Escape closes
 the menu. Right-click a selection to copy it, or a link to copy its address.
 Password inputs disable copying. A page can cancel its context menu event.
+Use **Ctrl+Shift+T** (**⇧⌘T** on macOS) or the menu to reopen a closed tab.
+Each window remembers up to 16 destinations and their tab positions in memory.
+Reopening reloads the destination without replaying a form submission.
 
 The native Windows and macOS builds can send progressive MP4 AAC-LC audio to
 the default output device. The headless runner and Linux build have no audio
@@ -39,7 +46,7 @@ capabilities that are parsed but never consumed, or computed and then dropped.
 | Layout | 55% | Block/inline, floats, positioned boxes, flex, grid, table, overflow, common sizing, CSS 2.1 ?8.3 margin collapsing, horizontal RTL/bidi, full horizontal-tb RTL block/flex/grid/table mirroring, CSS logical box properties, `text-indent`/`letter-spacing`/`word-spacing`, and `content-visibility: hidden` work; vertical writing modes, intrinsic sizing, off-screen `content-visibility: auto`, and remaining RTL table-column details remain. |
 | Painting and images | 62% | CPU display lists, backgrounds, borders, clipping, opacity, transforms, common raster images, nested iframe surfaces, a retained banded scroll compositor with fixed/sticky/affine and filter/mask effect surfaces, a dedicated compositor worker, a wgpu/D3D12 swapchain presenter with softbuffer fallback, SVG filter/use primitives, and a separable box-shadow mask path work; nested sticky, non-normal blend modes, animation-timeline composition and remaining SVG filter primitives remain. |
 | JavaScript runtime | 18% | Common script execution, DOM mutation, promises, timers, events, immutable/transferable ArrayBuffer APIs, and a 1.34-2.27x faster call path work; a pinned release Test262 run on 2026-12-27 passed 91,781/103,199 variants (88.94%) before the subsequent constructor changes. |
-| Network and resources | 62% | TLS HTTP(S), redirects, cookies, gzip/Brotli, CSS, scripts, images, lazy-image sources, RFC 9111 `Vary`, 304 revalidation, and TLS-ALPN HTTP/2 with a multiplexed per-origin pool and HTTP/1.1 fallback work; CORS covers simple and preflighted requests without credentials; HTTP/2 over proxies and service workers remain. |
+| Network and resources | 62% | TLS HTTP(S), redirects, cookies, gzip/Brotli, CSS, scripts, images, lazy-image sources, RFC 9111 `Vary`, 304 revalidation, and TLS-ALPN HTTP/2 with a multiplexed per-origin pool and HTTP/1.1 fallback work. CORS covers simple and preflighted requests with credential checks. HTTP/2 over proxies and service workers remain. |
 | Browser shell and interaction | 58% | Native window, tabs, address editing, history, scrolling, links, forms, DPI-aware painting, GPU-presented compositing, progressive frame commits, and an iframe screenshot path work; accessibility, selection caret painting and broader input remain. |
 | **Overall minimum usable browser** | **50%** | Enough infrastructure exists for iterative real-site compatibility work; recent measured fixes target commit starvation, JS call throughput, box-shadow raster and HTTP/2 multiplexing, but this is not a claim of general web compatibility. |
 
@@ -262,7 +269,7 @@ is a defect to rewrite, not to remove. See the "Priority -1" section of
 ## Security Model
 
 - TLS certificate errors are fatal and are never retried with verification disabled.
-- Cross-origin `fetch` and XHR follow CORS for simple and preflighted requests. They never carry cookies, because the engine has no credentials mode yet. A page reads a cross-origin response only where `Access-Control-Allow-Origin` admits its origin, and sees only the CORS-safelisted and exposed headers. A redirect that crosses origins is judged at its final response, not at each hop.
+- Desktop and headless `fetch` and XHR share CORS checks. Cross-origin requests can include cookies when credentials are enabled. A credentialed response requires an explicit matching origin and `Access-Control-Allow-Credentials: true`. Preflights omit cookies. A single safelisted byte range can avoid a preflight. Pages only see safelisted and exposed cross-origin response headers. Cookie-setting headers stay hidden. The transport follows redirects before the policy checks the recorded responses. Redirect preflights, origin tainting, preflight caching and `no-cors` remain incomplete.
 - Pages cannot set the request headers the Fetch standard forbids, such as `Cookie`, `Origin` and `Host`.
 - Persistent cookies and `localStorage` are stored in the profile directory (`RENDER_PROFILE_DIR`, or the platform data directory); the cookie file is readable only by its owner on Unix. `SameSite` is parsed and stored but not enforced yet.
 - Remote pages cannot read `file:` URLs; local file access is enabled only for local documents and their resources.

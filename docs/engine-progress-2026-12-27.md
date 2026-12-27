@@ -157,3 +157,66 @@ binaries rendered the expected green pixels in the packaging smoke test.
 These numbers exclude platform libraries. A comparison against another
 browser needs equivalent functionality and identical accounting for shared
 libraries and resources.
+
+## Desktop and standards follow-up at da69941
+
+The Windows desktop executable uses the GUI subsystem. The headless and
+performance tools keep their console entry points. The package check reads
+the PE subsystem field for both distributed executables. The menu and
+Ctrl+Shift+T reopen up to 16 recently closed destinations in their original
+tab positions, limited to the current window. This keeps URLs in memory and
+omits inline data and URLs with embedded credentials. It does not preserve a
+page heap, form contents or a POST body. The macOS shortcut is unverified.
+
+Desktop and headless requests share CORS handling for credentials,
+preflights, byte ranges and exposed headers. A local two-origin integration
+test covers a permitted preflight, a denied one and a safelisted range.
+Redirect checks happen on recorded responses after transport follows the
+chain. Redirect preflights and origin tainting remain open.
+
+The following Test262 runs used the revision above. The comparison matches
+individual paths and variants from the earlier full run. The two typed array
+directories gained 116 passes together, including fixes already measured in
+the smaller construction runs. The results overlap and cannot be added to
+the published full-suite count.
+
+| Path prefix | Earlier passes | Follow-up passes | Total |
+| --- | ---: | ---: | ---: |
+| `built-ins/TypedArray` | 2,810 | 2,876 | 2,876 |
+| `built-ins/TypedArrayConstructors` | 1,396 | 1,446 | 1,446 |
+| `built-ins/String` | 2,397 | 2,397 | 2,443 |
+
+The typed array changes cover custom iterators, array-like conversion order,
+buffer resizing, detachment and inherited indices. Searches can read a view
+without allocating a copy of its contents. The String run had the same 46
+failing variants, including the missing normalize method.
+
+On the same 848 WPT system-font pairs, horizontal grid margin trimming
+increased matches from 52 to 58 and reduced failures from 44 to 38. The
+other 752 pairs remain unsupported. All seven focused grid margin-trim
+pairs matched. The full selection still fails. Block and flex margin
+trimming remain open.
+
+Formatting, strict workspace Clippy and 15 packaging tests passed. Site
+neutrality recorded zero blocking and 32 advisory findings. The three-thread
+workspace run recorded 3,937 passes, 19 ignored tests and one failure in the
+integer timing gate. Direct and worker medians were 9.511 and 9.899 ms.
+Re-running the same executable with only the scroll test enabled passed
+with medians of 10.649 and 10.076 ms and p95 of 52.706 and 52.267 ms.
+Both runs matched the full raster reference in all 144 samples. The
+thresholds are unchanged. Timing stability remains unresolved.
+
+The Windows x64 ZIP measured 19,397,697 bytes. The desktop executable
+measured 26,406,912 bytes and dav1d.dll measured 554,496 bytes. Extracted
+native and headless screenshot checks passed. Launching the extracted
+desktop binary with no arguments produced one application window and
+Winit's internal tool window, with no console window.
+
+Two fresh-profile desktop runs included a diagnostic script that sampled
+document readiness and the first video element. Opening zhihu.com reached
+the sign-in form. The 26 second screenshot delay took 40.28 seconds from
+launch to exit. Article navigation remains unverified. On the same video
+page as above, a 35 second screenshot delay took 37.31 seconds. The last
+four samples reported a complete document with no video element. The
+player region remained black. These times include deliberate waiting
+and do not measure page load time.
