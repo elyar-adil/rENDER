@@ -189,10 +189,68 @@ pub(super) struct Token<'src> {
     pub legacy_syntax: bool,
 }
 
+/// A large bundle would otherwise keep both a contiguous, overallocated
+/// token array and its whole syntax tree alive through the end of parsing.
+/// Logical indices stay stable when the parser releases a consumed block.
+#[derive(Debug, Default)]
+pub(super) struct Tokens<'src> {
+    blocks: Vec<Vec<Token<'src>>>,
+    len: usize,
+    first_live: usize,
+}
+
+impl<'src> std::ops::Index<usize> for Tokens<'src> {
+    type Output = Token<'src>;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.blocks[index / Self::BLOCK_LEN][index % Self::BLOCK_LEN]
+    }
+}
+
+impl<'src> Tokens<'src> {
+    // 384 KiB on x64. Only allocate a full block after filling the first
+    // one, so tiny inline scripts and template substitutions stay cheap.
+    pub(super) const BLOCK_LEN: usize = 8192;
+
+    fn push(&mut self, token: Token<'src>) {
+        if self.len.is_multiple_of(Self::BLOCK_LEN) {
+            let capacity = if self.len == 0 { 0 } else { Self::BLOCK_LEN };
+            self.blocks.push(Vec::with_capacity(capacity));
+        }
+        self.blocks
+            .last_mut()
+            .expect("allocated a token block")
+            .push(token);
+        self.len += 1;
+    }
+
+    pub(super) fn get(&self, index: usize) -> Option<&Token<'src>> {
+        self.blocks
+            .get(index / Self::BLOCK_LEN)?
+            .get(index % Self::BLOCK_LEN)
+    }
+
+    pub(super) fn last(&self) -> Option<&Token<'src>> {
+        self.blocks.last()?.last()
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &Token<'src>> {
+        self.blocks.iter().flatten()
+    }
+
+    pub(super) fn discard_before(&mut self, index: usize) {
+        let first_needed = index / Self::BLOCK_LEN;
+        while self.first_live < first_needed {
+            self.blocks[self.first_live] = Vec::new();
+            self.first_live += 1;
+        }
+    }
+}
+
 pub(super) fn tokenize<'src>(
     source: &'src str,
     limits: &RuntimeLimits,
-) -> Result<Vec<Token<'src>>, JsError> {
+) -> Result<Tokens<'src>, JsError> {
     tokenize_source(source, limits, false)
 }
 
@@ -201,7 +259,7 @@ pub(super) fn tokenize<'src>(
 pub(super) fn tokenize_module<'src>(
     source: &'src str,
     limits: &RuntimeLimits,
-) -> Result<Vec<Token<'src>>, JsError> {
+) -> Result<Tokens<'src>, JsError> {
     tokenize_source(source, limits, true)
 }
 
@@ -209,7 +267,7 @@ fn tokenize_source<'src>(
     source: &'src str,
     limits: &RuntimeLimits,
     module_code: bool,
-) -> Result<Vec<Token<'src>>, JsError> {
+) -> Result<Tokens<'src>, JsError> {
     if source.len() > limits.max_source_bytes {
         return Err(JsError::new(
             JsErrorKind::ResourceLimit,
@@ -224,7 +282,7 @@ fn tokenize_source<'src>(
     Lexer {
         source,
         offset: 0,
-        tokens: Vec::new(),
+        tokens: Tokens::default(),
         max_tokens: limits.max_tokens,
         brace_stack: Vec::new(),
         last_block_close: true,
@@ -243,7 +301,7 @@ fn tokenize_source<'src>(
 struct Lexer<'src> {
     source: &'src str,
     offset: usize,
-    tokens: Vec<Token<'src>>,
+    tokens: Tokens<'src>,
     max_tokens: usize,
     /// Whether each open `{` likely starts a block (statement, function, or
     /// control-flow body) instead of an object literal. Decides whether the
@@ -280,7 +338,7 @@ fn is_js_line_terminator(character: char) -> bool {
 
 impl<'src> Lexer<'src> {
     #[allow(clippy::too_many_lines)]
-    fn run(mut self) -> Result<Vec<Token<'src>>, JsError> {
+    fn run(mut self) -> Result<Tokens<'src>, JsError> {
         while let Some((kind, start)) = self.next_token()? {
             self.push(kind, start)?;
         }
@@ -1416,7 +1474,7 @@ impl<'src> Lexer<'src> {
     }
 
     fn push(&mut self, kind: TokenKind<'src>, offset: usize) -> Result<(), JsError> {
-        if self.tokens.len() >= self.max_tokens {
+        if self.tokens.len >= self.max_tokens {
             return Err(JsError::new(
                 JsErrorKind::ResourceLimit,
                 format!("script exceeds the {} token limit", self.max_tokens),
@@ -1551,6 +1609,32 @@ mod tests {
     use crate::RuntimeLimits;
 
     #[test]
+    fn releasing_token_blocks_preserves_absolute_indices_and_limits() {
+        let block = super::Tokens::BLOCK_LEN;
+        let text = ";".repeat(2 * block + 1);
+        let mut tokens = tokenize(&text, &RuntimeLimits::default()).unwrap();
+        assert_eq!(tokens.len, text.len() + 1);
+        assert_eq!(tokens.blocks.len(), 3);
+        tokens.discard_before(block - 1);
+        assert!(tokens.get(0).is_some());
+        tokens.discard_before(block);
+        assert_eq!(tokens.blocks[0].capacity(), 0);
+        assert!(tokens.get(block - 1).is_none());
+        assert_eq!(tokens.get(block).unwrap().offset, block);
+        tokens.discard_before(2 * block);
+        assert_eq!(tokens.blocks[1].capacity(), 0);
+        assert_eq!(tokens.get(2 * block).unwrap().offset, 2 * block);
+        assert!(matches!(tokens.last().unwrap().kind, TokenKind::Eof));
+        let limits = RuntimeLimits {
+            max_tokens: block,
+            ..RuntimeLimits::default()
+        };
+        let error = tokenize(&text, &limits).unwrap_err();
+        assert_eq!(error.kind(), crate::JsErrorKind::ResourceLimit);
+        assert_eq!(error.offset(), Some(block));
+    }
+
+    #[test]
     fn ordinary_identifiers_borrow_the_source_and_only_escapes_need_owned_names() {
         use std::borrow::Cow;
 
@@ -1585,8 +1669,8 @@ mod tests {
     fn numeric_separators_do_not_change_radix_or_exponent_values() {
         let source = "10.25e1 1_0.2_5e1 0xF_F 0xFF 0b10_01n 9n 5_00n 500n";
         let tokens = tokenize(source, &RuntimeLimits::default()).unwrap();
-        for pair in tokens[..8].chunks_exact(2) {
-            assert_eq!(pair[0].kind, pair[1].kind);
+        for index in (0..8).step_by(2) {
+            assert_eq!(tokens[index].kind, tokens[index + 1].kind);
         }
     }
 

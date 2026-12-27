@@ -6,7 +6,7 @@
     clippy::unused_self
 )]
 
-use super::lexer::{TemplatePart, Token, TokenKind, tokenize};
+use super::lexer::{TemplatePart, Token, TokenKind, Tokens, tokenize};
 use super::{JsError, JsErrorKind, RuntimeLimits};
 use crate::JsValue;
 use crate::annex_b;
@@ -653,7 +653,7 @@ pub(super) enum Expr {
 
 pub(super) fn parse(
     source: Arc<str>,
-    tokens: Vec<Token<'_>>,
+    tokens: Tokens<'_>,
     limits: &RuntimeLimits,
 ) -> Result<(Vec<Statement>, bool), JsError> {
     Parser::new(source, tokens, limits).program()
@@ -663,7 +663,7 @@ pub(super) fn parse(
 /// [`ModuleInfo`] and the declarations they wrap stay in the statement list.
 pub(super) fn parse_module(
     source: Arc<str>,
-    tokens: Vec<Token<'_>>,
+    tokens: Tokens<'_>,
     limits: &RuntimeLimits,
 ) -> Result<(Vec<Statement>, ModuleInfo), JsError> {
     let mut parser = Parser::new(source, tokens, limits);
@@ -710,7 +710,7 @@ pub(super) struct EvalContext {
 /// is, or when its own directive prologue says so.
 pub(super) fn parse_eval(
     source: Arc<str>,
-    tokens: Vec<Token<'_>>,
+    tokens: Tokens<'_>,
     limits: &RuntimeLimits,
     context: &EvalContext,
 ) -> Result<(Vec<Statement>, bool), JsError> {
@@ -1238,11 +1238,12 @@ fn push_pattern_parts<'a>(pattern: &'a BindingPattern, expressions: &mut Vec<&'a
 }
 
 impl<'src> Parser<'src> {
-    fn new(source: Arc<str>, tokens: Vec<Token<'src>>, limits: &RuntimeLimits) -> Self {
+    fn new(source: Arc<str>, tokens: Tokens<'src>, limits: &RuntimeLimits) -> Self {
         Self {
             source,
             tokens,
             cursor: 0,
+            retain_tokens: false,
             previous_offset: 0,
             statement_count: 0,
             max_statements: limits.max_statements,
@@ -1279,8 +1280,10 @@ struct Parser<'src> {
     /// that it spans, for `Function.prototype.toString`.
     source: Arc<str>,
     previous_offset: usize,
-    tokens: Vec<Token<'src>>,
+    tokens: Tokens<'src>,
     cursor: usize,
+    /// A speculative arrow or for-head may still need earlier tokens.
+    retain_tokens: bool,
     statement_count: usize,
     max_statements: usize,
     function_depth: usize,
@@ -1366,6 +1369,15 @@ impl<'src> Parser<'src> {
         Ok((statements, strict))
     }
 
+    /// Nested functions in a candidate binding pattern or a default parameter
+    /// can finish many statements before the enclosing head has committed.
+    fn retaining_tokens<T>(&mut self, parse: fn(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.retain_tokens, true);
+        let result = parse(self);
+        self.retain_tokens = previous;
+        result
+    }
+
     fn statement_list(&mut self, until_right_brace: bool) -> Result<Vec<Statement>, JsError> {
         let mut statements = Vec::new();
         // Only the top level of a module admits import and export declarations
@@ -1385,6 +1397,11 @@ impl<'src> Parser<'src> {
                 statements.push(self.module_declaration()?);
             } else {
                 statements.push(self.statement()?);
+            }
+            // Source spans and bare-identifier checks can still look back
+            // one token after a nested statement list returns.
+            if !self.retain_tokens {
+                self.tokens.discard_before(self.cursor.saturating_sub(1));
             }
         }
         if until_right_brace && self.at(&TokenKind::Eof) {
@@ -2699,7 +2716,7 @@ impl<'src> Parser<'src> {
                 if kind.is_disposable() {
                     return Err(self.error("using declarations cannot destructure"));
                 }
-                Some(self.binding_pattern()?)
+                Some(self.retaining_tokens(Self::binding_pattern)?)
             } else {
                 let name = match self.advance().kind {
                     TokenKind::Identifier(name) => name.into_owned(),
@@ -3248,6 +3265,7 @@ impl<'src> Parser<'src> {
             _ => return Ok(None),
         }
         let checkpoint = self.cursor;
+        let start = self.current().offset;
         let outer_parameter_error = self.speculative_parameter_error.take();
         let mut is_async_arrow = false;
         // Async arrows have the same callable shape in this synchronous
@@ -3295,7 +3313,7 @@ impl<'src> Parser<'src> {
                     }
                     let parameter =
                         if self.at(&TokenKind::LeftBrace) || self.at(&TokenKind::LeftBracket) {
-                            let Ok(pattern) = self.binding_pattern() else {
+                            let Ok(pattern) = self.retaining_tokens(Self::binding_pattern) else {
                                 self.cursor = checkpoint;
                                 self.speculative_parameter_error = outer_parameter_error;
                                 return Ok(None);
@@ -3318,7 +3336,7 @@ impl<'src> Parser<'src> {
                         let previous_parameters = std::mem::replace(&mut self.in_parameters, true);
                         let previous_speculative =
                             std::mem::replace(&mut self.speculative_parameters, true);
-                        let value = self.assignment();
+                        let value = self.retaining_tokens(Self::assignment);
                         self.in_parameters = previous_parameters;
                         self.speculative_parameters = previous_speculative;
                         markers.push(Statement::ParameterDefault {
@@ -3440,7 +3458,7 @@ impl<'src> Parser<'src> {
             body: body.into(),
             is_async: is_async_arrow,
             strict,
-            source: Box::new(self.source_span(self.tokens[checkpoint].offset)),
+            source: Box::new(self.source_span(start)),
         }))
     }
 
@@ -5356,8 +5374,8 @@ impl<'src> Parser<'src> {
     }
 
     fn take(&mut self, expected: &TokenKind) -> bool {
-        if self.at(expected) {
-            self.cursor = self.cursor.saturating_add(1);
+        if self.at(expected) && !matches!(expected, TokenKind::Eof) {
+            self.cursor += 1;
             true
         } else {
             false
@@ -5400,9 +5418,9 @@ impl<'src> Parser<'src> {
     }
 
     fn current(&self) -> &Token<'src> {
-        self.tokens
-            .get(self.cursor)
-            .unwrap_or_else(|| self.tokens.last().expect("lexer always emits EOF"))
+        // The lexer appends EOF and neither advance nor take crosses it.
+        // All rewinds retain their checkpoint until they commit.
+        &self.tokens[self.cursor]
     }
 
     fn error(&self, message: &str) -> JsError {
@@ -6701,6 +6719,34 @@ mod tests {
     use crate::RuntimeLimits;
     use crate::lexer::tokenize;
     use std::sync::Arc;
+
+    #[test]
+    fn source_spans_and_speculative_heads_survive_multiple_token_blocks() {
+        let body = "call();".repeat(super::Tokens::BLOCK_LEN / 2 + 1);
+        let arrow = format!("() => {{ {body} }}");
+        let text = format!("let a = {arrow}; let b = 1;");
+        let limits = RuntimeLimits::default();
+        let tokens = tokenize(&text, &limits).unwrap();
+        let (statements, _) = parse(Arc::from(text.as_str()), tokens, &limits).unwrap();
+        let Statement::Variable {
+            value: Some(Expr::Arrow { source, .. }),
+            ..
+        } = &statements[0]
+        else {
+            panic!("expected arrow");
+        };
+        assert_eq!(source.as_str(), arrow);
+        // These heads must rewind even though their nested function has
+        // already finished a body that spans several token blocks.
+        for text in [
+            format!("(a = function() {{ {body} }});"),
+            format!("([a = function() {{ {body} }}] = []);"),
+            format!("for (let [a = function() {{ {body} }}] = []; false;) {{}}"),
+        ] {
+            let tokens = tokenize(&text, &limits).unwrap();
+            parse(Arc::from(text.as_str()), tokens, &limits).expect("speculative head rewinds");
+        }
+    }
 
     #[test]
     fn compact_expression_nodes_preserve_source_and_default_binding_shapes() {
