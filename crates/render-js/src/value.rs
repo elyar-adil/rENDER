@@ -21,6 +21,8 @@ use crate::runtime::types::ArgumentsMap;
 use crate::runtime::types::ElementRect;
 use crate::utf16::JsString;
 
+mod object_slots;
+pub(crate) use object_slots::ObjectSlots;
 mod property_map;
 use property_map::{Layout as PropertyLayout, PropertyMap};
 
@@ -695,7 +697,7 @@ pub(crate) const HTML_ELEMENT_INTERFACES: &[(&str, &[&str])] = &[
 /// writes the setters must reject (`cancelBubble = false` has no effect, and
 /// `defaultPrevented` is read-only).
 fn install_event_accessors(
-    objects: &mut Vec<JsObject>,
+    objects: &mut ObjectSlots,
     prototype: ObjectId,
     function_prototype: ObjectId,
 ) {
@@ -3727,7 +3729,7 @@ struct HostIntrinsics {
 }
 
 impl HostIntrinsics {
-    fn placeholders(objects: &mut Vec<JsObject>, object_prototype: ObjectId) -> Self {
+    fn placeholders(objects: &mut ObjectSlots, object_prototype: ObjectId) -> Self {
         let mut placeholder = || {
             let id = ObjectId(objects.len());
             objects.push(JsObject {
@@ -3750,7 +3752,7 @@ impl HostIntrinsics {
 /// ID. A stale handle cannot retain, read, or overwrite a subsequent owner.
 #[derive(Debug, Default)]
 pub(crate) struct ObjectArena {
-    slots: Vec<JsObject>,
+    slots: ObjectSlots,
     identities: Vec<ObjectId>,
     free: Vec<ObjectId>,
     retired: usize,
@@ -3805,7 +3807,7 @@ impl ObjectArena {
         self.identities
             .iter()
             .copied()
-            .zip(&self.slots)
+            .zip(self.slots.iter_from(0))
             .filter(|(id, _)| *id != Self::VACANT)
     }
 
@@ -3937,7 +3939,7 @@ impl Realm {
     /// Builds the page's realm: its heap, intrinsics and global object, with
     /// the browser host's globals (ECMA-262 9.3, HTML, CSSOM).
     pub(crate) fn bootstrap(document_node: NodeId, document_url: &Url) -> Self {
-        let mut objects = Vec::new();
+        let mut objects = ObjectSlots::default();
         let record = Self::install_intrinsics(&mut objects, Some((document_node, document_url)));
         let mut objects = ObjectArena {
             slots: objects,
@@ -3968,7 +3970,7 @@ impl Realm {
         let id = RealmId(self.realms.len());
         let base = self.objects.len();
         let record = Self::install_intrinsics(&mut self.objects.slots, None);
-        for object in &mut self.objects.slots[base..] {
+        for object in self.objects.slots.iter_mut_from(base) {
             object.realm = id;
         }
         self.objects.finish_bootstrap();
@@ -3988,7 +3990,7 @@ impl Realm {
         let id = RealmId(self.realms.len());
         let base = self.objects.len();
         let record = Self::install_intrinsics(&mut self.objects.slots, None);
-        for object in &mut self.objects.slots[base..] {
+        for object in self.objects.slots.iter_mut_from(base) {
             object.realm = id;
         }
         self.objects.finish_bootstrap();
@@ -4009,7 +4011,7 @@ impl Realm {
             url,
             name,
         );
-        for object in &mut self.objects.slots[base..] {
+        for object in self.objects.slots.iter_mut_from(base) {
             object.realm = id;
         }
         self.objects.finish_bootstrap();
@@ -4034,7 +4036,7 @@ impl Realm {
         let base = self.objects.len();
         let record =
             Self::install_intrinsics(&mut self.objects.slots, Some((document_node, document_url)));
-        for object in &mut self.objects.slots[base..] {
+        for object in self.objects.slots.iter_mut_from(base) {
             object.realm = id;
         }
         self.objects.finish_bootstrap();
@@ -4093,10 +4095,7 @@ impl Realm {
         clippy::too_many_lines,
         reason = "bootstrap installs every builtin in one explicit sequence"
     )]
-    fn install_intrinsics(
-        objects: &mut Vec<JsObject>,
-        host: Option<(NodeId, &Url)>,
-    ) -> RealmRecord {
+    fn install_intrinsics(objects: &mut ObjectSlots, host: Option<(NodeId, &Url)>) -> RealmRecord {
         let base = objects.len();
         let global = ObjectId(base);
         objects.push(JsObject::default());
@@ -4254,7 +4253,7 @@ impl Realm {
         // patterns such as `Array.prototype.slice.call(...)` and
         // `fn.apply(...)` during bootstrap, so repair the invariant in one
         // place instead of relying on each installer to remember it.
-        for object in &mut objects[base..] {
+        for object in objects.iter_mut_from(base) {
             if matches!(
                 &object.host,
                 ObjectHost::NativeFunction(_)
@@ -4270,7 +4269,7 @@ impl Realm {
                 object.prototype = Some(function_prototype);
             }
         }
-        for (index, object) in objects.iter_mut().enumerate().skip(base) {
+        for (index, object) in (base..).zip(objects.iter_mut_from(base)) {
             if object.prototype.is_none() {
                 object.prototype = match &object.host {
                     ObjectHost::NativeFunction(_)
@@ -4502,14 +4501,14 @@ impl Realm {
     /// properties that a script assigns directly. Without them, strict-mode
     /// `onload = f` throws a `ReferenceError` instead of installing the handler;
     /// event dispatch reads them back as ordinary `on<type>` properties.
-    fn install_window_event_handlers(objects: &mut [JsObject], global: ObjectId) {
+    fn install_window_event_handlers(objects: &mut ObjectSlots, global: ObjectId) {
         Self::install_event_handler_attributes(objects, global);
     }
 
     /// Installs the `GlobalEventHandlers` IDL attributes on a prototype. The
     /// names are shared with `Window`; a duplicate on a more specific
     /// prototype is skipped so it cannot shadow a script-defined accessor.
-    fn install_event_handler_attributes(objects: &mut [JsObject], target: ObjectId) {
+    fn install_event_handler_attributes(objects: &mut ObjectSlots, target: ObjectId) {
         for name in Self::WINDOW_EVENT_HANDLER_NAMES {
             if objects[target.0].properties.contains_key(name) {
                 continue;
@@ -4537,7 +4536,7 @@ impl Realm {
         reason = "the host globals are installed in one explicit sequence"
     )]
     fn install_host_globals(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         document: ObjectId,
         object_prototype: ObjectId,
@@ -5303,7 +5302,7 @@ impl Realm {
         reason = "the realm installer needs the intrinsic prototypes it installs against, and one flat sequence keeps the worker globals auditable"
     )]
     fn install_worker_globals(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -5467,7 +5466,7 @@ impl Realm {
 
     /// The page-side `Worker` constructor and prototype.
     fn install_worker_interface(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -5543,7 +5542,7 @@ impl Realm {
     }
 
     fn define_global_function(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         name: &str,
         function: NativeFunction,
@@ -5576,7 +5575,7 @@ impl Realm {
         reason = "the URL and URLSearchParams constructors install as one API pair"
     )]
     fn install_url_globals(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -5721,7 +5720,7 @@ impl Realm {
         reason = "one flat table of interface wiring reads better than fragments"
     )]
     fn install_dom_interfaces(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -5824,7 +5823,7 @@ impl Realm {
         let mut derive = |name: &'static str,
                           parent: &'static str,
                           host: ObjectHost,
-                          objects: &mut Vec<JsObject>|
+                          objects: &mut ObjectSlots|
          -> ObjectId {
             let parent_prototype = prototypes[parent];
             let proto = ObjectId(objects.len());
@@ -6659,7 +6658,7 @@ impl Realm {
     /// Install `methods` on `prototype` as writable, non-enumerable builtins
     /// (`WebIDL` §3.7), each a native function that receives its `this` value.
     fn install_builtin_methods(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         function_prototype: ObjectId,
         prototype: ObjectId,
         methods: &[(&str, NativeFunction)],
@@ -6691,7 +6690,7 @@ impl Realm {
     /// is looked up below `Window.prototype` and above `EventTarget.prototype`.
     /// `Window` is `[Global]`: its own members stay on the global object itself.
     fn install_window_interface(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         event_target_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -6742,7 +6741,7 @@ impl Realm {
     /// whose constructor inherits `parent_constructor` (Web IDL interface
     /// inheritance). Returns the new prototype and constructor.
     fn dom_subinterface(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         function_prototype: ObjectId,
         name: &str,
@@ -6769,7 +6768,7 @@ impl Realm {
     /// Create the interface object (constructor) for `prototype` and register
     /// it as the global `name`.
     fn dom_interface(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         function_prototype: ObjectId,
         name: &str,
@@ -6848,7 +6847,7 @@ impl Realm {
         reason = "one table row per collection builtin, kept together for review"
     )]
     fn install_collections(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -7053,7 +7052,7 @@ impl Realm {
         reason = "bootstrap tables read best as a single listing"
     )]
     fn install_typed_arrays(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -7332,7 +7331,7 @@ impl Realm {
     /// writable, non-enumerable and configurable, and its `@@toStringTag` is
     /// read-only (§25.4.16).
     fn install_atomics(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -7393,7 +7392,7 @@ impl Realm {
 
     /// A built-in method object with an explicit `length`.
     fn install_native_method(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         function_prototype: ObjectId,
         function: NativeFunction,
         arity: f64,
@@ -7413,7 +7412,7 @@ impl Realm {
     /// Shared by `DataView` and `TextDecoder`.
     #[allow(clippy::too_many_arguments)]
     fn install_host_interface(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -7488,7 +7487,7 @@ impl Realm {
     /// §3.7.6): enumerable and configurable, with the native `getter`, and the
     /// native `setter` when one is given.
     fn install_attribute(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         function_prototype: ObjectId,
         target: ObjectId,
         name: &str,
@@ -7527,7 +7526,7 @@ impl Realm {
 
     /// Install accessor properties with getter-only functions on `target`.
     fn install_getters(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         function_prototype: ObjectId,
         target: ObjectId,
         getters: &[(&str, NativeFunction)],
@@ -7562,7 +7561,7 @@ impl Realm {
     /// `ArrayBuffer` is installed first, because a `DataView` is built over it.
     #[allow(clippy::too_many_lines)]
     fn install_binary_data(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -7745,7 +7744,7 @@ impl Realm {
     /// are browser interfaces, so only the page's realm has them.
     #[allow(clippy::too_many_lines)]
     fn install_encoding(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -7859,7 +7858,7 @@ impl Realm {
     /// Give `constructor` a `get [Symbol.species]` accessor whose getter is
     /// `getter`, a native that returns `this` (non-enumerable, configurable).
     fn install_species_getter(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         function_prototype: ObjectId,
         constructor: ObjectId,
         getter: NativeFunction,
@@ -7890,7 +7889,7 @@ impl Realm {
 
     /// Give a built-in constructor or function its `length` own property
     /// (non-writable, non-enumerable, configurable).
-    fn install_length(objects: &mut [JsObject], function: ObjectId, length: f64) {
+    fn install_length(objects: &mut ObjectSlots, function: ObjectId, length: f64) {
         objects[function.0].properties.insert(
             "length",
             PropertyDescriptor {
@@ -7908,7 +7907,7 @@ impl Realm {
     /// descendants `%AsyncGeneratorPrototype%` (ECMA-262 27.6.1) and
     /// `%AsyncFromSyncIteratorPrototype%` (27.1.4). Returns those two.
     fn install_async_iteration(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
     ) -> (ObjectId, ObjectId, ObjectId) {
@@ -8019,7 +8018,7 @@ impl Realm {
     /// Give the methods of `target` named in `names` the spec `length` of one.
     /// [`Self::builtin_arity`] goes by name alone, so it cannot tell a
     /// generator's `next` (one parameter) from an iterator helper's (none).
-    fn set_one_parameter_lengths(objects: &mut [JsObject], target: ObjectId, names: &[&str]) {
+    fn set_one_parameter_lengths(objects: &mut ObjectSlots, target: ObjectId, names: &[&str]) {
         for name in names {
             let Some(JsValue::Object(method)) = objects[target.0]
                 .properties
@@ -8044,7 +8043,7 @@ impl Realm {
 
     /// Give `target` one builtin method object per `(name, function)` pair.
     fn install_methods<const N: usize>(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         target: ObjectId,
         function_prototype: ObjectId,
         methods: [(&str, NativeFunction); N],
@@ -8066,7 +8065,7 @@ impl Realm {
     /// `%GeneratorPrototype%` (ECMA-262 §27.5.1): inherits the iterator
     /// helpers and `[Symbol.iterator]` from `%IteratorPrototype%`.
     fn install_generator(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         function_prototype: ObjectId,
         iterator_prototype: ObjectId,
     ) -> ObjectId {
@@ -8118,7 +8117,7 @@ impl Realm {
     /// and `%IteratorHelperPrototype%`. Returns both prototypes.
     #[allow(clippy::too_many_lines)]
     fn install_iterator(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -8330,11 +8329,11 @@ impl Realm {
         clippy::too_many_lines,
         reason = "builtin metadata is a single bootstrap pass"
     )]
-    fn install_builtin_metadata(objects: &mut [JsObject], base: usize) {
+    fn install_builtin_metadata(objects: &mut ObjectSlots, base: usize) {
         let mut names: Vec<Option<String>> = vec![None; objects.len()];
         let mut prototype_owner: Vec<Option<ObjectId>> = vec![None; objects.len()];
         let mut callable: Vec<bool> = vec![false; objects.len()];
-        for (index, object) in objects.iter().enumerate().skip(base) {
+        for (index, object) in (base..).zip(objects.iter_from(base)) {
             // One answer, from one list. This used to be a second hand-written
             // copy of the callable-host set, and it had drifted from the first:
             // `ArrayBuffer`, `DataView`, `TextEncoder` and `TextDecoder` were
@@ -8371,7 +8370,7 @@ impl Realm {
                 }
             }
         }
-        for (index, object) in objects.iter_mut().enumerate().skip(base) {
+        for (index, object) in (base..).zip(objects.iter_mut_from(base)) {
             if let Some(owner) = prototype_owner[index]
                 && callable[owner.0]
                 && !object.properties.contains_key("constructor")
@@ -8603,7 +8602,7 @@ impl Realm {
         }
     }
 
-    fn install_console(objects: &mut Vec<JsObject>, global: ObjectId) {
+    fn install_console(objects: &mut ObjectSlots, global: ObjectId) {
         let console = ObjectId(objects.len());
         objects.push(JsObject::default());
         for (name, function) in [
@@ -8652,7 +8651,7 @@ impl Realm {
     /// The runtime only records callback identities and requested delays;
     /// actual scheduling belongs to the embedding, which drains pending
     /// timer requests after each script execution.
-    fn install_timers(objects: &mut Vec<JsObject>, global: ObjectId) {
+    fn install_timers(objects: &mut ObjectSlots, global: ObjectId) {
         for (name, function) in [
             ("setTimeout", NativeFunction::SetTimeout),
             ("setInterval", NativeFunction::SetInterval),
@@ -8675,7 +8674,7 @@ impl Realm {
     /// entries are its own properties, so the ordinary own-key machinery gives
     /// `key(n)` insertion order and `Object.keys` enumeration for free.
     fn install_storage(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -8749,7 +8748,7 @@ impl Realm {
     /// `length` is just the own-key count and `key(n)` follows the shared
     /// insertion order of the ordinary property table.
     fn install_storage_area(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         storage_prototype: ObjectId,
         name: &str,
@@ -8774,7 +8773,7 @@ impl Realm {
     }
 
     fn install_location(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         document: ObjectId,
         object_prototype: ObjectId,
@@ -8857,7 +8856,7 @@ impl Realm {
         reason = "the navigator interface and its reflected attributes install together"
     )]
     fn install_navigator(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -9024,7 +9023,7 @@ impl Realm {
     /// bootstrap code.  The renderer updates `innerWidth`/`innerHeight` from
     /// the live viewport; screen dimensions are a stable desktop baseline in
     /// this single-window embedding and remain useful for feature detection.
-    fn install_screen(objects: &mut Vec<JsObject>, global: ObjectId, object_prototype: ObjectId) {
+    fn install_screen(objects: &mut ObjectSlots, global: ObjectId, object_prototype: ObjectId) {
         let screen = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(object_prototype),
@@ -9057,7 +9056,7 @@ impl Realm {
     }
 
     fn install_performance(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -9164,7 +9163,7 @@ impl Realm {
         clippy::too_many_lines,
         reason = "bootstrap tables read best as a single listing"
     )]
-    fn install_object(objects: &mut Vec<JsObject>, global: ObjectId) -> ObjectId {
+    fn install_object(objects: &mut ObjectSlots, global: ObjectId) -> ObjectId {
         let prototype = ObjectId(objects.len());
         objects.push(JsObject::default());
         for (name, function) in [
@@ -9339,7 +9338,7 @@ impl Realm {
     /// ECMA-262 Annex B.2.2 HTML methods on `String.prototype`: one native per
     /// row of [`HTML_METHODS`], named by its row.
     fn install_string_html(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         prototype: ObjectId,
         function_prototype: ObjectId,
     ) {
@@ -9358,7 +9357,7 @@ impl Realm {
     }
 
     fn install_string_iterator(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         prototype: ObjectId,
         function_prototype: ObjectId,
     ) {
@@ -9383,7 +9382,7 @@ impl Realm {
         reason = "String.prototype is one table of method names, one row per method"
     )]
     fn install_string(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -9494,7 +9493,7 @@ impl Realm {
 
     /// `X.prototype.constructor === X` for builtin constructors.
     fn define_prototype_constructor(
-        objects: &mut [JsObject],
+        objects: &mut ObjectSlots,
         prototype: ObjectId,
         constructor: ObjectId,
     ) {
@@ -9540,7 +9539,7 @@ impl Realm {
     /// `%RegExpStringIteratorPrototype%` (ECMA-262 22.2.9): its `next`, and the
     /// `RegExp String Iterator` tag, over `%IteratorPrototype%`.
     fn install_regexp_string_iterator(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         iterator_prototype: ObjectId,
         function_prototype: ObjectId,
     ) -> ObjectId {
@@ -9582,7 +9581,7 @@ impl Realm {
         reason = "the RegExp intrinsics are installed together, in one place"
     )]
     fn install_regexp(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -9790,7 +9789,7 @@ impl Realm {
 
     /// Install the `Number` constructor with its well-known constants.
     fn install_number(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -9898,7 +9897,7 @@ impl Realm {
 
     /// Install the `Boolean` constructor.
     fn install_boolean(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -9961,7 +9960,7 @@ impl Realm {
     /// Install the `Date` constructor, prototype, and `Date.now`.
     #[allow(clippy::too_many_lines)]
     fn install_date(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -10130,7 +10129,7 @@ impl Realm {
 
     /// Install the `Symbol` constructor (value-level subset: unique tokens).
     fn install_symbol(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -10241,7 +10240,7 @@ impl Realm {
     /// `BigInt` is callable but not a constructor: its host is absent from the
     /// constructor list, so `new BigInt()` takes the usual `TypeError` path.
     fn install_bigint(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -10354,7 +10353,7 @@ impl Realm {
     }
 
     fn install_event(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -10463,7 +10462,7 @@ impl Realm {
         reason = "the Error family, its stack accessor and its metadata install together"
     )]
     fn install_errors(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -10621,7 +10620,7 @@ impl Realm {
     /// `TypeError.prototype`'s chain, and no error constructor derives from
     /// `DOMException`.
     fn install_dom_exception(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         error_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -10745,7 +10744,7 @@ impl Realm {
         reason = "Function and its prototype methods install together"
     )]
     fn install_function(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
     ) -> (ObjectId, ObjectId) {
@@ -10902,7 +10901,7 @@ impl Realm {
         clippy::too_many_lines,
         reason = "Math's functions and constants install together"
     )]
-    fn install_math(objects: &mut Vec<JsObject>, global: ObjectId, object_prototype: ObjectId) {
+    fn install_math(objects: &mut ObjectSlots, global: ObjectId, object_prototype: ObjectId) {
         let math = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(object_prototype),
@@ -11014,7 +11013,7 @@ impl Realm {
     }
 
     fn install_json(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -11086,7 +11085,7 @@ impl Realm {
         reason = "bootstrap tables read best as a single listing"
     )]
     fn install_fetch(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -11314,7 +11313,7 @@ impl Realm {
     }
 
     fn install_network_constructor(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -11376,7 +11375,7 @@ impl Realm {
     /// Installs the ES Proxy constructor and the Reflect operations used by
     /// proxy traps in application frameworks (Vue, React tooling, etc.).
     fn install_proxy_reflect(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -11462,7 +11461,7 @@ impl Realm {
 
     /// Install a read-only native getter for a `WebIDL` attribute.
     fn mse_getter(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         function_prototype: ObjectId,
         prototype: ObjectId,
         name: &str,
@@ -11492,7 +11491,7 @@ impl Realm {
         reason = "Keep the narrow WebIDL interface table and installation together"
     )]
     fn install_media_source(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -11611,7 +11610,7 @@ impl Realm {
     /// embedding drains them with `take_pending_fetch_requests` and completes
     /// them through `settle_video_fetch`.
     fn install_video(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -11709,7 +11708,7 @@ impl Realm {
     /// static is a plain native function, so the receiver it is called on reaches
     /// it as `this`: the spec's generic `NewPromiseCapability(C)` depends on that.
     fn install_promise_statics(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         promise: ObjectId,
         function_prototype: ObjectId,
     ) {
@@ -11768,7 +11767,7 @@ impl Realm {
 
     /// Install `Promise`, returning the constructor and `Promise.prototype`.
     fn install_promise(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -11859,7 +11858,7 @@ impl Realm {
     /// `toString()` follow the ordinary error contract and `message` is the
     /// conventional empty string when none was given.
     fn install_aggregate_error(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         function_prototype: ObjectId,
         error_prototype: ObjectId,
@@ -11931,7 +11930,7 @@ impl Realm {
     /// `ShadowRealm` and `%ShadowRealm.prototype%` (`ShadowRealm` proposal): the
     /// constructor, `evaluate` and `@@toStringTag`.
     fn install_shadow_realm(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -12002,7 +12001,7 @@ impl Realm {
     }
 
     fn install_suppressed_error(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         function_prototype: ObjectId,
         error_prototype: ObjectId,
@@ -12067,7 +12066,7 @@ impl Realm {
     /// `@@toStringTag`. The disposal method is one function object under its
     /// name and under its symbol (`Symbol.dispose` or `Symbol.asyncDispose`).
     fn install_disposable_stack(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -12135,7 +12134,7 @@ impl Realm {
     /// `Symbol.dispose` and `Symbol.asyncDispose` on the `Symbol` constructor
     /// (ECMA-262 explicit resource management): non-writable, non-configurable
     /// data properties, unlike the well-known symbols beside them.
-    fn install_dispose_symbols(objects: &mut [JsObject], symbol_constructor: ObjectId) {
+    fn install_dispose_symbols(objects: &mut ObjectSlots, symbol_constructor: ObjectId) {
         for (name, key) in [("dispose", "@@dispose"), ("asyncDispose", "@@asyncDispose")] {
             objects[symbol_constructor.0].properties.insert(
                 name.to_owned(),
@@ -12155,7 +12154,7 @@ impl Realm {
     /// disposal method is the same object under `dispose` (or `disposeAsync`)
     /// and under `@@dispose` (or `@@asyncDispose`).
     fn install_disposable_stack_methods(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         prototype: ObjectId,
         function_prototype: ObjectId,
         kind: DisposeStackKind,
@@ -12217,7 +12216,7 @@ impl Realm {
     /// A built-in function object running `function`, with its `name` and
     /// `length` set explicitly, because the arity table does not know it.
     fn push_native_method(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         function_prototype: ObjectId,
         function: NativeFunction,
         name: &str,
@@ -12237,7 +12236,7 @@ impl Realm {
     /// `Array.prototype[Symbol.unscopables]` (ECMA-262 23.1.3.41), which is a
     /// null-prototype object naming the methods `with` must not shadow.
     fn install_array_statics(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         array: ObjectId,
         prototype: ObjectId,
         function_prototype: ObjectId,
@@ -12339,7 +12338,7 @@ impl Realm {
         reason = "Array and its prototype methods install together"
     )]
     fn install_array(
-        objects: &mut Vec<JsObject>,
+        objects: &mut ObjectSlots,
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
@@ -14905,7 +14904,7 @@ impl Realm {
 /// The bootstrap-time form of `Realm::define_symbol_property`, for the
 /// installers that build the object graph directly and hold no realm.
 pub(crate) fn define_symbol_property_on(
-    objects: &mut [JsObject],
+    objects: &mut ObjectSlots,
     object: ObjectId,
     symbol: &JsSymbol,
     descriptor: PropertyDescriptor,

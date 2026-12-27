@@ -33,7 +33,8 @@ use crate::runtime::JsRuntime;
 use crate::runtime::builtins::dom_exception::DomExceptionName;
 use crate::runtime::convert::to_number;
 use crate::value::{
-    JsObject, JsSymbol, NativeFunction, ObjectHost, PropertyDescriptor, TypedArrayKind, TypedBuffer,
+    JsObject, JsSymbol, NativeFunction, ObjectHost, ObjectSlots, PropertyDescriptor,
+    TypedArrayKind, TypedBuffer,
 };
 use crate::{JsError, JsValue, ObjectId};
 use render_dom::{Dom, ImageLoadState, Namespace, NodeId, NodeKind};
@@ -1861,7 +1862,7 @@ fn missing_argument() -> JsError {
 /// The `CanvasRenderingContext2D`, `OffscreenCanvas` and `ImageData`
 /// interfaces, and `HTMLCanvasElement.prototype.getContext`.
 pub(crate) fn install_canvas(
-    objects: &mut Vec<JsObject>,
+    objects: &mut ObjectSlots,
     global: ObjectId,
     object_prototype: ObjectId,
     function_prototype: ObjectId,
@@ -2033,7 +2034,7 @@ const CONTEXT_METHODS: &[(&str, CanvasMethod)] = &[
     ("createImageData", CanvasMethod::CreateImageData),
 ];
 
-fn new_prototype(objects: &mut Vec<JsObject>, object_prototype: ObjectId) -> ObjectId {
+fn new_prototype(objects: &mut ObjectSlots, object_prototype: ObjectId) -> ObjectId {
     let prototype = ObjectId(objects.len());
     objects.push(JsObject::with_host(
         Some(object_prototype),
@@ -2043,7 +2044,7 @@ fn new_prototype(objects: &mut Vec<JsObject>, object_prototype: ObjectId) -> Obj
 }
 
 fn install_methods(
-    objects: &mut Vec<JsObject>,
+    objects: &mut ObjectSlots,
     target: ObjectId,
     function_prototype: ObjectId,
     methods: &[(&str, CanvasMethod)],
@@ -2062,7 +2063,7 @@ fn install_methods(
 }
 
 fn install_accessor(
-    objects: &mut Vec<JsObject>,
+    objects: &mut ObjectSlots,
     target: ObjectId,
     function_prototype: ObjectId,
     name: &str,
@@ -2098,7 +2099,7 @@ fn install_accessor(
 }
 
 fn install_interface(
-    objects: &mut Vec<JsObject>,
+    objects: &mut ObjectSlots,
     global: ObjectId,
     function_prototype: ObjectId,
     name: &str,
