@@ -194,8 +194,7 @@ fn spawn_silent_server() -> Url {
                 }
                 // Hold the connection open without a response. A closed client
                 // or the read timeout ends it.
-                let mut held = Vec::new();
-                while stream.read(&mut held).is_ok() {}
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
             });
         }
     });
@@ -224,8 +223,7 @@ fn spawn_body_stall_server() -> Url {
                 );
                 let _ = stream.write_all(&[0x5A_u8; 4096]);
                 // Headers and a first piece arrived; the rest never does.
-                let mut held = Vec::new();
-                while stream.read(&mut held).is_ok() {}
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
             });
         }
     });
@@ -269,8 +267,7 @@ fn spawn_trickle_server(body: Vec<u8>, piece: usize, delay: Duration) -> (Url, A
                     }
                     thread::sleep(delay);
                 }
-                let mut held = Vec::new();
-                while stream.read(&mut held).is_ok() {}
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
             });
         }
     });
@@ -311,8 +308,7 @@ fn spawn_silent_connect_proxy() -> SocketAddr {
                         Ok(count) => request.extend_from_slice(&chunk[..count]),
                     }
                 }
-                let mut drain = Vec::new();
-                while client.read(&mut drain).is_ok() {}
+                let _ = std::io::copy(&mut client, &mut std::io::sink());
             });
         }
     });
@@ -807,14 +803,12 @@ fn spawn_pool_then_stall_origin(stalled_in_body: bool) -> (Url, Arc<AtomicUsize>
                               Connection: keep-alive\r\n\r\n",
                             );
                             let _ = stream.write_all(&[0x11_u8; 2048]);
-                            let mut drain = Vec::new();
-                            while stream.read(&mut drain).is_ok() {}
+                            let _ = std::io::copy(&mut stream, &mut std::io::sink());
                             return;
                         }
                         // No status line at all, so the failure is the response wait's.
                         "/stall" => {
-                            let mut drain = Vec::new();
-                            while stream.read(&mut drain).is_ok() {}
+                            let _ = std::io::copy(&mut stream, &mut std::io::sink());
                             return;
                         }
                         "/third" => {
@@ -1001,8 +995,7 @@ fn a_body_timeout_releases_the_socket_instead_of_leaving_it_held() {
                 );
                 let _ = stream.write_all(&[0x3C_u8; 2048]);
                 // Blocks until the peer goes away, then reports it.
-                let mut held = Vec::new();
-                let _ = stream.read(&mut held);
+                let _ = stream.read(&mut [0_u8; 1]);
                 let _ = sender.send(());
             });
         }
@@ -1059,8 +1052,7 @@ fn spawn_quiet_tunnel_proxy() -> SocketAddr {
                     return;
                 }
                 // Tunnel open, then silence: no ServerHello is ever coming.
-                let mut drain = Vec::new();
-                while client.read(&mut drain).is_ok() {}
+                let _ = std::io::copy(&mut client, &mut std::io::sink());
             });
         }
     });

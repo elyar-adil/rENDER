@@ -1750,7 +1750,7 @@ struct InFlight {
 }
 
 /// Identical concurrent GETs, keyed by every input that can change the
-/// response. A completed entry is removed as soon as its waiters are woken, so
+/// response. A completed entry is removed before its waiters are woken, so
 /// this map only ever holds transfers that are actually running.
 #[derive(Default)]
 struct RequestCoalescer {
@@ -1772,11 +1772,6 @@ impl RequestCoalescer {
     }
 
     fn finish(&self, key: &str, entry: &Arc<InFlight>, result: &FetchResult) {
-        *entry
-            .result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result.clone());
-        entry.ready.notify_all();
         let mut map = self
             .in_flight
             .lock()
@@ -1786,6 +1781,16 @@ impl RequestCoalescer {
             .is_some_and(|current| Arc::ptr_eq(current, entry))
         {
             map.remove(key);
+        }
+        drop(map);
+        // No further request can join this entry. Only existing waiters can
+        // hold another reference, so a lone owner needn't copy the response.
+        if Arc::strong_count(entry) > 1 {
+            *entry
+                .result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result.clone());
+            entry.ready.notify_all();
         }
     }
 }
@@ -2492,7 +2497,10 @@ impl HttpTransport {
         cancel: &CancelToken,
     ) -> Result<Vec<u8>, FetchError> {
         let idle_timeout = self.config.effective_body_idle_timeout();
-        let (chunk_tx, chunk_rx) = mpsc::channel::<std::io::Result<Vec<u8>>>();
+        // Apply backpressure even when a decoder can outpace the consumer.
+        // Four queued chunks hold at most 64 KiB per transfer. Dropping the
+        // receiver on any failure also wakes a pump blocked in send().
+        let (chunk_tx, chunk_rx) = mpsc::sync_channel::<std::io::Result<Vec<u8>>>(4);
         let pump = thread::Builder::new()
             .name("render-net-body-pump".to_owned())
             .spawn(move || {
@@ -2519,16 +2527,26 @@ impl HttpTransport {
         let mut body = Vec::with_capacity(limit.min(64 * 1024));
         let mut pump = Some(pump);
         let started = Instant::now();
+        let mut last_progress = started;
         let result = loop {
             if cancel.is_cancelled() {
                 break Err(FetchError::Cancelled);
             }
-            let chunk = match chunk_rx.recv_timeout(idle_timeout) {
+            // Keep cancellation responsive while the pump is blocked on a
+            // socket. Polling must never restart the idle timeout.
+            let remaining_idle = idle_timeout.saturating_sub(last_progress.elapsed());
+            let wait = remaining_idle.min(Duration::from_millis(25));
+            let chunk = match chunk_rx.recv_timeout(wait) {
                 Ok(Ok(chunk)) => chunk,
                 Ok(Err(error)) => break Err(self.map_body_read_error(&error)),
                 // A read that idles past the budget is a stalled transfer; the
                 // minimum-progress floor below covers transfers that trickle.
-                Err(mpsc::RecvTimeoutError::Timeout) => break Err(FetchError::Timeout),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if last_progress.elapsed() >= idle_timeout {
+                        break Err(FetchError::Timeout);
+                    }
+                    continue;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     // The pump exited: either a clean EOF or a panic.
                     break match pump.take().expect("pump handle before disconnect").join() {
@@ -2539,6 +2557,7 @@ impl HttpTransport {
                     };
                 }
             };
+            last_progress = Instant::now();
             let remaining = limit.saturating_sub(body.len());
             if chunk.len() > remaining {
                 break Err(FetchError::BodyLimitExceeded { limit });
@@ -2980,6 +2999,68 @@ mod tests {
         StreamId,
     };
     use url::Url;
+
+    #[test]
+    fn coalescing_only_retains_a_result_for_live_waiters() {
+        let requests = super::RequestCoalescer::default();
+        let result = Err(FetchError::Transport("response".to_owned()));
+        let (alone, owner) = requests.enter("url");
+        assert!(owner);
+        requests.finish("url", &alone, &result);
+        assert!(alone.result.lock().unwrap().is_none());
+
+        let (shared, owner) = requests.enter("url");
+        assert!(owner);
+        let (waiter, owner) = requests.enter("url");
+        assert!(!owner);
+        requests.finish("url", &shared, &result);
+        assert_eq!(waiter.result.lock().unwrap().as_ref(), Some(&result));
+        assert!(requests.enter("url").1);
+    }
+
+    #[test]
+    fn cancelling_a_stalled_body_releases_the_request_before_the_idle_deadline() {
+        use std::sync::mpsc;
+
+        struct StalledReader {
+            entered: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl io::Read for StalledReader {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                self.entered.send(()).unwrap();
+                let _ = self.release.recv();
+                Ok(0)
+            }
+        }
+
+        let transport = HttpTransport::with_proxy(
+            FetchConfig {
+                body_idle_timeout: Some(Duration::from_secs(20)),
+                ..FetchConfig::default()
+            },
+            None,
+        );
+        let (entered, started) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let cancel = CancelToken::default();
+        let token = cancel.clone();
+        let worker = thread::spawn(move || {
+            let reader = StalledReader {
+                entered,
+                release: blocked,
+            };
+            let _ = finished.send(transport.read_bounded_body(reader, &token));
+        });
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel.cancel();
+        let outcome = result.recv_timeout(Duration::from_secs(2));
+        release.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(outcome.unwrap(), Err(FetchError::Cancelled));
+    }
 
     #[test]
     fn the_idle_ceiling_matches_the_per_origin_concurrency_policy() {

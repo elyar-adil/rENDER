@@ -88,8 +88,7 @@ fn spawn_silent_server() -> Url {
                         Ok(count) => request.extend_from_slice(&chunk[..count]),
                     }
                 }
-                let mut held = Vec::new();
-                while stream.read(&mut held).is_ok() {}
+                let _ = std::io::copy(&mut stream, &mut std::io::sink());
             });
         }
     });
@@ -135,8 +134,7 @@ fn spawn_pool_then_stall_server(answering_connections: usize) -> (Url, Arc<Atomi
                     }
                     // The request arrived on a reused connection and gets
                     // nothing back: the client must still bound and name it.
-                    let mut held = Vec::new();
-                    while stream.read(&mut held).is_ok() {}
+                    let _ = std::io::copy(&mut stream, &mut std::io::sink());
                     return;
                 }
             });
@@ -403,8 +401,7 @@ fn spawn_asset_origin(paths: usize, stall_path: usize) -> (Url, Arc<AtomicUsize>
                         .and_then(|value| value.parse().ok())
                         .unwrap_or(usize::MAX);
                     if index == stall_path {
-                        let mut held = Vec::new();
-                        while stream.read(&mut held).is_ok() {}
+                        let _ = std::io::copy(&mut stream, &mut std::io::sink());
                         return;
                     }
                     let body = b"asset-body-for-this-path-only";

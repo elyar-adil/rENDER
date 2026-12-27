@@ -12,7 +12,8 @@
 //!   matrix and alpha;
 //! - **bands**: every surface is cut into fixed-height bands, so a long
 //!   document does not need one giant allocation and a scroll only rasterizes
-//!   the bands that were not already cached.
+//!   the bands that were not already cached. Bands and effect surfaces share
+//!   a per-scene pixel budget, so scrolling through a long page is bounded.
 //!
 //! Fixed content is rasterized into a viewport-sized source and composited
 //! without the scroll translation. A sticky scope is rasterized untransformed
@@ -44,7 +45,8 @@
 //! above the retained-effect limits returns `None` and the caller keeps the
 //! complete-raster path.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::image::ImageResources;
@@ -183,24 +185,85 @@ pub struct CompositorStats {
     pub last_frame_bands: u32,
     /// Bands currently retained.
     pub cached_bands: u32,
+    /// Pixel storage retained by bands and effect surfaces (excludes scratch space).
+    pub cached_bytes: usize,
+    /// Surfaces dropped to make room since the cache was built.
+    pub evicted_bands: u64,
+}
+
+type BandKey = (u8, usize, u32);
+
+/// At 1920 pixels wide, 64 MiB holds seventeen full-height document bands.
+/// Bound metadata separately for scenes with many small layers.
+const MAX_BAND_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BANDS: usize = 4096;
+
+#[derive(Debug)]
+struct CachedBand {
+    surface: Surface,
+    reused: bool,
+}
+
+#[derive(Debug, Default)]
+struct BandCache {
+    entries: HashMap<BandKey, CachedBand>,
+    order: VecDeque<BandKey>,
+    bytes: usize,
+    evictions: u64,
+}
+
+impl BandCache {
+    fn get(&mut self, key: BandKey) -> Option<&Surface> {
+        let band = self.entries.get_mut(&key)?;
+        band.reused = true;
+        Some(&band.surface)
+    }
+
+    /// Called only on a miss. Give recently reused bands a second chance
+    /// without moving queue entries on every scroll frame.
+    fn insert(&mut self, key: BandKey, surface: Surface, budget: usize) -> Cow<'_, Surface> {
+        let bytes = size_of_val(surface.pixels());
+        if bytes > budget {
+            // A large fixed layer can still be composited this frame.
+            return Cow::Owned(surface);
+        }
+        while self.bytes > budget - bytes || self.entries.len() >= MAX_BANDS {
+            let oldest = self.order.pop_front().expect("one queue slot per band");
+            let entry = self.entries.get_mut(&oldest).expect("queued band");
+            if std::mem::take(&mut entry.reused) {
+                self.order.push_back(oldest);
+                continue;
+            }
+            self.bytes -= size_of_val(entry.surface.pixels());
+            self.entries.remove(&oldest);
+            self.evictions = self.evictions.saturating_add(1);
+        }
+        self.order.push_back(key);
+        self.bytes += bytes;
+        let band = self.entries.entry(key).or_insert(CachedBand {
+            surface,
+            reused: false,
+        });
+        Cow::Borrowed(&band.surface)
+    }
 }
 
 #[derive(Debug, Default)]
 struct CompositorState {
-    bands: HashMap<(u8, usize, u32), Surface>,
+    bands: BandCache,
     /// Root-segment bands whose cached surface contains partial transparency.
     /// Those bands paint their items directly over the destination so the
     /// source-over rounding matches the complete raster exactly. Fully opaque
     /// and fully transparent bands stay on the cached fast path.
-    direct_bands: HashSet<(u8, usize, u32)>,
+    direct_bands: HashSet<BandKey>,
     stats: CompositorStats,
 }
 
 /// A retained composited scene.
 ///
 /// `render` only touches bands that intersect the requested scroll viewport;
-/// all other bands stay in the cache. The same value is shared by the browser's
-/// page state and the render worker, so a scroll job does not need to rebuild
+/// older bands remain available within the cache budget. The browser's page
+/// state and render worker share it, so a scroll job does not need to rebuild
 /// layout or the display list.
 #[derive(Debug)]
 pub struct CompositorCache {
@@ -211,6 +274,8 @@ pub struct CompositorCache {
     background: Color,
     viewport: PhysicalSize,
     band_height: u32,
+    band_budget: usize,
+    exact_alpha: bool,
     state: Mutex<CompositorState>,
 }
 
@@ -574,6 +639,8 @@ impl CompositorCache {
             background,
             viewport,
             band_height: DEFAULT_COMPOSITOR_BAND_HEIGHT.max(1),
+            band_budget: MAX_BAND_BYTES,
+            exact_alpha: std::env::var_os("RENDER_COMPOSITOR_EXACT_ALPHA").is_some(),
             state: Mutex::new(CompositorState::default()),
         })
     }
@@ -681,7 +748,9 @@ impl CompositorCache {
         }
         state.stats.frames = state.stats.frames.saturating_add(1);
         state.stats.last_frame_bands = last_frame_bands;
-        state.stats.cached_bands = u32::try_from(state.bands.len()).unwrap_or(u32::MAX);
+        state.stats.cached_bands = u32::try_from(state.bands.entries.len()).unwrap_or(u32::MAX);
+        state.stats.cached_bytes = state.bands.bytes;
+        state.stats.evicted_bands = state.bands.evictions;
         CpuRasterOutput {
             surface: output,
             diagnostics,
@@ -872,7 +941,7 @@ impl CompositorCache {
                 ..Transform2D::default()
             };
             let mapped = to_viewport.then(&transform.then(&band_origin));
-            if kind == 0 && state.direct_bands.contains(&key) {
+            if self.exact_alpha && kind == 0 && state.direct_bands.contains(&key) {
                 if !self.paint_direct_band(
                     output,
                     start,
@@ -891,7 +960,9 @@ impl CompositorCache {
                 }
                 continue;
             }
-            if !state.bands.contains_key(&key) {
+            let source = if let Some(source) = state.bands.get(key) {
+                Cow::Borrowed(source)
+            } else {
                 let raster_origin = if space == PaintCoordinateSpace::Viewport {
                     PhysicalPoint { x: 0.0, y: 0.0 }
                 } else {
@@ -942,8 +1013,7 @@ impl CompositorCache {
                 // scroll frame made a real page's scroll frame ~40ms. Keep the
                 // exact per-item path behind an explicit diagnostic switch for
                 // tests that require bit identity.
-                let exact_alpha = std::env::var_os("RENDER_COMPOSITOR_EXACT_ALPHA").is_some();
-                let partial = exact_alpha
+                let partial = self.exact_alpha
                     && kind == 0
                     && raster
                         .surface
@@ -951,7 +1021,11 @@ impl CompositorCache {
                         .iter()
                         .any(|pixel| pixel.alpha != 0 && pixel.alpha != u8::MAX);
                 if partial {
-                    state.direct_bands.insert(key);
+                    // A missing marker merely repeats the alpha check on a
+                    // later frame. Keep that diagnostic metadata bounded too.
+                    if state.direct_bands.len() < MAX_BANDS {
+                        state.direct_bands.insert(key);
+                    }
                     if !self.paint_direct_band(
                         output,
                         start,
@@ -970,11 +1044,9 @@ impl CompositorCache {
                     }
                     continue;
                 }
-                state.bands.insert(key, raster.surface);
-            }
-            let Some(source) = state.bands.get(&key) else {
-                continue;
+                state.bands.insert(key, raster.surface, self.band_budget)
             };
+            let source = source.as_ref();
             let clip = Some(composite_clip);
             // A transformed stacking context is painted into a viewport-sized
             // offscreen by the complete raster before it is warped. The layer's
@@ -1178,7 +1250,9 @@ impl CompositorCache {
         }
         let key = (2_u8, layer_index, EFFECT_SURFACE_BAND);
         let mut rasterized = 0_u32;
-        if let std::collections::hash_map::Entry::Vacant(entry) = state.bands.entry(key) {
+        let source = if let Some(source) = state.bands.get(key) {
+            Cow::Borrowed(source)
+        } else {
             // Effects inside an inherited clip paint the clip into their input
             // before the filter runs, matching the reference offscreen pass.
             // The composite pass then reproduces only the offscreen's bounding
@@ -1232,12 +1306,9 @@ impl CompositorCache {
                 mask_offset,
                 images,
             );
-            entry.insert(surface);
             state.stats.bands_rasterized = state.stats.bands_rasterized.saturating_add(1);
             rasterized = 1;
-        }
-        let Some(source) = state.bands.get(&key) else {
-            return rasterized;
+            state.bands.insert(key, surface, self.band_budget)
         };
         let composite_clip = if layer.clips.is_empty() {
             viewport_rect
@@ -1251,7 +1322,7 @@ impl CompositorCache {
         let mapped = to_viewport.then(&transform.then(&to_source));
         if !composite_surface(
             output,
-            source,
+            source.as_ref(),
             mapped,
             layer.opacity,
             Some(composite_clip),
@@ -2067,6 +2138,103 @@ mod tests {
         );
         assert!(third_stats.cached_bands <= 4);
         assert_eq!(third_stats.frames, 3);
+    }
+
+    #[test]
+    fn long_scroll_keeps_hot_bands_and_repaints_evicted_pixels() {
+        let viewport = PhysicalSize {
+            width: 12.0,
+            height: 16.0,
+        };
+        let display = Arc::new(list(
+            viewport,
+            (0..80)
+                .map(|i| {
+                    let y = i as f32 * 16.0;
+                    let color = Color::rgb(u8::try_from(i).unwrap(), 12, 24);
+                    item(
+                        i,
+                        PhysicalRect::new(0.0, y, 12.0, 16.0),
+                        rect(0.0, y, 12.0, 16.0, color),
+                    )
+                })
+                .collect(),
+        ));
+        let mut cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+            .expect("the scene is compositable");
+        cache.band_height = 16;
+        cache.band_budget = 2 * 12 * 16 * size_of::<Color>();
+        let scroll = |index: u32| {
+            let offset = PhysicalPoint {
+                x: 0.0,
+                y: index as f32 * 16.0,
+            };
+            assert_matches_complete_raster(&cache, &display, Color::WHITE, offset, "scroll");
+            let stats = cache.stats();
+            assert!(stats.cached_bytes <= cache.band_budget);
+            stats.last_frame_bands
+        };
+        assert_eq!(scroll(0), 1);
+        assert_eq!(scroll(1), 1);
+        assert_eq!(scroll(0), 0);
+        assert_eq!(scroll(2), 1);
+        assert_eq!(scroll(0), 0, "reused first band gets a second chance");
+        assert_eq!(scroll(1), 1, "the cold band was evicted");
+        for index in 3..80 {
+            assert_eq!(scroll(index), 1);
+        }
+        assert_eq!(scroll(0), 1, "returning after a long scroll repaints");
+        let stats = cache.stats();
+        assert_eq!(stats.cached_bytes, cache.band_budget);
+        assert_eq!(stats.cached_bands, 2);
+        assert_eq!(stats.evicted_bands, stats.bands_rasterized - 2);
+    }
+
+    #[test]
+    fn tiny_bands_are_limited_by_count_even_below_the_byte_budget() {
+        let mut bands = super::BandCache::default();
+        for index in 0..=super::MAX_BANDS {
+            let surface = super::Surface::new(1, 1, Color::BLACK);
+            let _ = bands.insert((1, index, 0), surface, super::MAX_BAND_BYTES);
+        }
+        assert_eq!(bands.evictions, 1);
+        assert_eq!(bands.entries.len(), super::MAX_BANDS);
+        assert_eq!(bands.order.len(), super::MAX_BANDS);
+        assert_eq!(bands.bytes, super::MAX_BANDS * size_of::<Color>());
+        assert!(bands.get((1, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn oversized_band_is_painted_without_displacing_smaller_bands() {
+        let viewport = PhysicalSize {
+            width: 16.0,
+            height: 8.0,
+        };
+        let display = Arc::new(list(
+            viewport,
+            vec![item(
+                0,
+                PhysicalRect::new(0.0, 0.0, 16.0, 24.0),
+                rect(0.0, 0.0, 16.0, 24.0, Color::BLACK),
+            )],
+        ));
+        let mut cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+            .expect("the scene is compositable");
+        cache.band_height = 16;
+        cache.band_budget = 16 * 8 * size_of::<Color>();
+        for y in [16.0, 0.0, 16.0] {
+            assert_matches_complete_raster(
+                &cache,
+                &display,
+                Color::WHITE,
+                PhysicalPoint { x: 0.0, y },
+                "oversized",
+            );
+            assert_eq!(cache.stats().cached_bytes, cache.band_budget);
+        }
+        assert_eq!(cache.stats().evicted_bands, 0);
+        assert_eq!(cache.stats().last_frame_bands, 0);
+        assert_eq!(cache.stats().bands_rasterized, 2);
     }
 
     #[test]
