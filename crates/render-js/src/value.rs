@@ -21,6 +21,8 @@ use crate::runtime::types::ArgumentsMap;
 use crate::runtime::types::ElementRect;
 use crate::utf16::JsString;
 
+mod id_map;
+use id_map::IdMap;
 mod object_slots;
 pub(crate) use object_slots::ObjectSlots;
 mod property_map;
@@ -3471,10 +3473,6 @@ impl Hash for PropertyNameKey {
 /// An object stored in a realm. Host identity is intentionally private: DOM
 /// wrappers can only be created by the binding layer.
 #[derive(Clone, Debug)]
-#[allow(
-    clippy::box_collection,
-    reason = "boxing the rare private-field maps keeps ordinary objects compact"
-)]
 pub struct JsObject {
     pub(crate) properties: PropertyMap,
     /// Dense element storage for Array exotic objects. Canonical array indices
@@ -3486,19 +3484,18 @@ pub struct JsObject {
     pub(crate) elements: Vec<Option<PropertyDescriptor>>,
     /// Symbol-keyed properties, keyed by symbol id with the owning symbol
     /// kept alongside so descriptions survive (`getOwnPropertySymbols`).
-    symbols: BTreeMap<u64, (JsSymbol, PropertyDescriptor)>,
+    symbols: IdMap<(JsSymbol, PropertyDescriptor)>,
     prototype: Option<ObjectId>,
     pub(crate) host: ObjectHost,
     /// `Object.preventExtensions` and friends; every object starts extensible.
     extensible: bool,
     /// Own private field values, keyed by the class-unique private-name id.
-    /// Presence is the brand check for `#field in object`; boxed so ordinary
-    /// objects pay only one pointer instead of two empty tree headers.
-    private_fields: Option<Box<BTreeMap<u64, JsValue>>>,
+    /// Presence is the brand check for `#field in object`.
+    private_fields: IdMap<JsValue>,
     /// Private methods and accessors installed on this object (class
     /// prototypes and constructors). Instance lookup walks the prototype
     /// chain, mirroring how private methods are reachable from derived code.
-    private_methods: Option<Box<BTreeMap<u64, PropertyDescriptor>>>,
+    private_methods: IdMap<PropertyDescriptor>,
     /// The realm this object was created in: its [[Realm]] slot for a function,
     /// which is the realm a call of the function runs in (ECMA-262 9.3.3).
     realm: RealmId,
@@ -3509,12 +3506,12 @@ impl Default for JsObject {
         Self {
             properties: PropertyMap::default(),
             elements: Vec::new(),
-            symbols: BTreeMap::new(),
+            symbols: IdMap::default(),
             prototype: None,
             host: ObjectHost::default(),
             extensible: true,
-            private_fields: None,
-            private_methods: None,
+            private_fields: IdMap::default(),
+            private_methods: IdMap::default(),
             realm: RealmId::default(),
         }
     }
@@ -3552,51 +3549,37 @@ impl JsObject {
         for property in self.elements.iter().flatten() {
             descriptor(property);
         }
-        for (_, property) in self.symbols.values() {
-            descriptor(property);
-        }
-        if let Some(methods) = &self.private_methods {
-            for property in methods.values() {
-                descriptor(property);
+        self.symbols.visit(|(_, property)| descriptor(property));
+        self.private_methods.visit(descriptor);
+        self.private_fields.visit(|value| {
+            if let JsValue::Object(id) = value {
+                visit(*id);
             }
-        }
-        if let Some(fields) = &self.private_fields {
-            for value in fields.values() {
-                if let JsValue::Object(id) = value {
-                    visit(*id);
-                }
-            }
-        }
+        });
     }
 
     /// Define (or overwrite) an own private field value.
     pub(crate) fn set_private_field(&mut self, id: u64, value: JsValue) {
-        self.private_fields
-            .get_or_insert_with(|| Box::new(BTreeMap::new()))
-            .insert(id, value);
+        self.private_fields.insert(id, value);
     }
 
     #[must_use]
     pub(crate) fn private_field(&self, id: u64) -> Option<&JsValue> {
-        self.private_fields.as_ref()?.get(&id)
+        self.private_fields.get(id)
     }
 
     #[must_use]
     pub(crate) fn has_private_field(&self, id: u64) -> bool {
-        self.private_fields
-            .as_ref()
-            .is_some_and(|fields| fields.contains_key(&id))
+        self.private_fields.get(id).is_some()
     }
 
     pub(crate) fn define_private_method(&mut self, id: u64, descriptor: PropertyDescriptor) {
-        self.private_methods
-            .get_or_insert_with(|| Box::new(BTreeMap::new()))
-            .insert(id, descriptor);
+        self.private_methods.insert(id, descriptor);
     }
 
     #[must_use]
     pub(crate) fn private_method(&self, id: u64) -> Option<&PropertyDescriptor> {
-        self.private_methods.as_ref()?.get(&id)
+        self.private_methods.get(id)
     }
 }
 
@@ -4316,7 +4299,7 @@ impl Realm {
         // `Array.prototype[Symbol.unscopables]` has no prototype at all, which the
         // loop above would have replaced with `Object.prototype`.
         let unscopables = JsSymbol::well_known("@@unscopables");
-        if let Some((_, descriptor)) = objects[array_prototype.0].symbols.get(&unscopables.id())
+        if let Some((_, descriptor)) = objects[array_prototype.0].symbols.get(unscopables.id())
             && let JsValue::Object(unscopables) = descriptor.value
         {
             objects[unscopables.0].prototype = None;
@@ -12555,7 +12538,7 @@ impl Realm {
             PropertyLayout::Arguments,
             [PropertyDescriptor::builtin(length), callee_property],
         );
-        let mut symbols = BTreeMap::new();
+        let mut symbols = IdMap::default();
         symbols.insert(iterator_symbol.id(), (iterator_symbol, iterator_descriptor));
         let elements = arguments
             .iter()
@@ -12900,15 +12883,13 @@ impl Realm {
         &self,
         object: ObjectId,
     ) -> Vec<(u64, PropertyDescriptor)> {
-        self.objects
-            .get(object.0)
-            .and_then(|target| target.private_methods.as_ref())
-            .map_or_else(Vec::new, |methods| {
-                methods
-                    .iter()
-                    .map(|(id, descriptor)| (*id, descriptor.clone()))
-                    .collect()
-            })
+        self.objects.get(object.0).map_or_else(Vec::new, |target| {
+            target
+                .private_methods
+                .iter()
+                .map(|(id, descriptor)| (*id, descriptor.clone()))
+                .collect()
+        })
     }
 
     /// Whether `object` already holds a private field or method for `id`, which
@@ -13619,7 +13600,7 @@ impl Realm {
         self.objects
             .get(object.0)?
             .symbols
-            .get(&symbol.id())
+            .get(symbol.id())
             .map(|(_, descriptor)| descriptor.clone())
     }
 
@@ -13633,7 +13614,7 @@ impl Realm {
         let mut visited = 0usize;
         while let Some(id) = candidate {
             let current = self.objects.get(id.0)?;
-            if let Some((_, descriptor)) = current.symbols.get(&symbol.id()) {
+            if let Some((_, descriptor)) = current.symbols.get(symbol.id()) {
                 return Some(descriptor.clone());
             }
             candidate = current.prototype;
@@ -13659,7 +13640,7 @@ impl Realm {
         let Some(target) = self.objects.get_mut(object.0) else {
             return false;
         };
-        if let Some((_, current)) = target.symbols.get(&symbol.id()) {
+        if let Some((_, current)) = target.symbols.get(symbol.id()) {
             if !current.configurable && !non_configurable_redefinition_allowed(current, &descriptor)
             {
                 return false;
@@ -13677,10 +13658,10 @@ impl Realm {
         let Some(target) = self.objects.get_mut(object.0) else {
             return false;
         };
-        match target.symbols.get(&symbol.id()) {
+        match target.symbols.get(symbol.id()) {
             Some((_, descriptor)) if !descriptor.configurable => false,
             Some(_) => {
-                target.symbols.remove(&symbol.id());
+                target.symbols.remove(symbol.id());
                 true
             }
             // Not an own property: the delete succeeds (ECMA-262 10.1.10.1 step 3).

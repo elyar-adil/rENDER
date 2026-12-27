@@ -173,3 +173,35 @@ fn retained_object_storage() {
     );
     std::hint::black_box(realm);
 }
+
+/// Arguments objects all have an own @@iterator. Retaining them isolates
+/// symbol property storage from transient binding and interpreter allocations.
+#[test]
+#[ignore = "manual arguments object storage benchmark"]
+fn retained_arguments_storage() {
+    const COUNT: usize = 80_000;
+    let mut realm = fresh_realm();
+    let callee = realm.user_function(0, "callee", 0, FunctionKind::Normal, false);
+    let start = realm.objects().len();
+    let begin = std::time::Instant::now();
+    for _ in 0..COUNT {
+        realm.create_arguments_object(None, &[], callee);
+    }
+    let created = begin.elapsed();
+    let count = realm.objects().len() - start;
+    assert_eq!(count, COUNT);
+    let begin = std::time::Instant::now();
+    let mut references = 0;
+    for (_, object) in realm.objects().iter().skip(start) {
+        object.visit_property_object_references(|id| {
+            std::hint::black_box(id);
+            references += 1;
+        });
+    }
+    assert_eq!(references, COUNT * 3);
+    eprintln!(
+        "objects={count} created={created:?} references={references} traced={:?}",
+        begin.elapsed()
+    );
+    std::hint::black_box(realm);
+}
