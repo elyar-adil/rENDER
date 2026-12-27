@@ -5,7 +5,23 @@ It does not delegate HTML, CSS, JavaScript, layout, or painting to Chromium or a
 system WebView. Parsing, cascade, layout, and painting live in this repository
 and are readable end to end.
 
-## Current Completion Snapshot
+## Desktop preview and engine measurements
+
+See the [December 2026 engine report](docs/engine-progress-2026-12-27.md)
+for the measured renderer changes, official suite results and real-page
+limitations. The project targets full WPT and Test262 conformance and a
+smaller, faster browser than Chrome and WebKit. These remain open goals.
+
+Use the three-dot button or **Alt+F** to open the desktop menu and select
+Settings. Arrow keys move the highlight, Enter activates it and Escape closes
+the menu. Right-click a selection to copy it, or a link to copy its address.
+Password inputs disable copying. A page can cancel its context menu event.
+
+The native Windows and macOS builds can send progressive MP4 AAC-LC audio to
+the default output device. The headless runner and Linux build have no audio
+sink. Multi-track streaming and general video-site playback remain incomplete.
+
+## Historical Completion Snapshot
 
 **As of 2026-09-01.** These are engineering estimates for the browser reaching
 the project's minimum usable scope. They are not WPT, test262, or
@@ -18,11 +34,11 @@ capabilities that are parsed but never consumed, or computed and then dropped.
 | Component | Completion | Current boundary |
 | --- | ---: | --- |
 | HTML parsing and encoding | 80% | Tokenization, tree construction, recovery, common Chinese encodings, and the html5lib/WPT tree-construction corpus at **97.55% (7,196/7,377)** work; the remaining 41 engine defects are old processing-instruction expectations and scripted fixtures. |
-| DOM, events, and forms | 45% | Tree mutation, selectors, common events, inputs, GET submission, live Selection/Range APIs, and iframe realms work; broad Web APIs, selection paint/caret wiring, and event options remain. |
-| CSS syntax, selectors, and cascade | 50% | Common selectors, specificity, inheritance, custom properties, major value grammars, modern color functions, `light-dark()`, per-element `color-scheme`, `@starting-style`, horizontal-tb logical box properties, `::part()`/`exportparts` across nested shadow trees, `@font-face` conditional gating with HTTP(S)/local loading and WOFF/WOFF2 decoding, and `font-display` timing work; vertical writing modes, logical sizing/scroll properties and broad CSS coverage remain. |
+| DOM, events, and forms | 45% | Tree mutation, selectors, common events, inputs, GET submission, live Selection/Range APIs, and iframe realms work; broad Web APIs, selection paint/caret wiring, and full event coverage remain. |
+| CSS syntax, selectors, and cascade | 50% | Common selectors, specificity, inheritance, custom properties, major value grammars, modern color functions, `light-dark()`, per-element `color-scheme`, `@starting-style`, horizontal-tb logical box properties, `::part()`/`exportparts` across nested shadow trees, `@font-face` conditional gating with HTTP(S)/local loading and WOFF/WOFF2 decoding, and `font-display` timing work; horizontal logical sizing also works. Vertical writing modes, logical scrolling and broad CSS coverage remain. |
 | Layout | 55% | Block/inline, floats, positioned boxes, flex, grid, table, overflow, common sizing, CSS 2.1 ?8.3 margin collapsing, horizontal RTL/bidi, full horizontal-tb RTL block/flex/grid/table mirroring, CSS logical box properties, `text-indent`/`letter-spacing`/`word-spacing`, and `content-visibility: hidden` work; vertical writing modes, intrinsic sizing, off-screen `content-visibility: auto`, and remaining RTL table-column details remain. |
 | Painting and images | 62% | CPU display lists, backgrounds, borders, clipping, opacity, transforms, common raster images, nested iframe surfaces, a retained banded scroll compositor with fixed/sticky/affine and filter/mask effect surfaces, a dedicated compositor worker, a wgpu/D3D12 swapchain presenter with softbuffer fallback, SVG filter/use primitives, and a separable box-shadow mask path work; nested sticky, non-normal blend modes, animation-timeline composition and remaining SVG filter primitives remain. |
-| JavaScript runtime | 18% | Common script execution, DOM mutation, promises, timers, events, immutable/transferable ArrayBuffer APIs, and a 1.34-2.27x faster call path work; the latest full test262 run passed 90,965/103,199 variants (88.15%), recorded 2026-11-01 in release, while scoped Uint8Array is now 140/140. |
+| JavaScript runtime | 18% | Common script execution, DOM mutation, promises, timers, events, immutable/transferable ArrayBuffer APIs, and a 1.34-2.27x faster call path work; a pinned release Test262 run on 2026-12-27 passed 91,781/103,199 variants (88.94%) before the subsequent constructor changes. |
 | Network and resources | 62% | TLS HTTP(S), redirects, cookies, gzip/Brotli, CSS, scripts, images, lazy-image sources, RFC 9111 `Vary`, 304 revalidation, and TLS-ALPN HTTP/2 with a multiplexed per-origin pool and HTTP/1.1 fallback work; CORS covers simple and preflighted requests without credentials; HTTP/2 over proxies and service workers remain. |
 | Browser shell and interaction | 58% | Native window, tabs, address editing, history, scrolling, links, forms, DPI-aware painting, GPU-presented compositing, progressive frame commits, and an iframe screenshot path work; accessibility, selection caret painting and broader input remain. |
 | **Overall minimum usable browser** | **50%** | Enough infrastructure exists for iterative real-site compatibility work; recent measured fixes target commit starvation, JS call throughput, box-shadow raster and HTTP/2 multiplexing, but this is not a claim of general web compatibility. |
@@ -91,12 +107,25 @@ cargo run --release -p render-browser --bin render-headless -- \
   --width 1180 --height 780 --dpr 2 --wait-ms 10000 --print-health
 ```
 
-Optional flags are `--proxy ADDR` (or `direct`), `--dump-dom PATH`, and
-`--print-health`, which emits JSON with readiness, resource counters, surface
-dimensions and element border boxes. `--wait-ms` is the maximum settle budget;
-a single JavaScript turn is not interruptible, so a page whose script reaches
-the interpreter step limit can overrun it. Network, file I/O and the PNG write
-are the only side effects.
+For audits, omit `--out` to skip PNG encoding and the extra RGBA copy. The
+engine still renders the page. Choose one or more outputs with distinct paths.
+
+| Flag | Output |
+| --- | --- |
+| `--out PATH` | Composited PNG |
+| `--dump-dom PATH` | Serialized final DOM |
+| `--health PATH` | JSON with readiness, resource counters, surface dimensions and element border boxes |
+| `--print-health` | The same JSON on stdout |
+
+```bash
+cargo run --release -p render-browser --bin render-headless -- \
+  example/index.html --health health.json --dump-dom final.html --fail-on-timeout
+```
+
+Use `--proxy ADDR` (or `direct`) to configure network access. `--wait-ms` sets
+the settle budget. A single JavaScript turn can overrun it. By default a
+timed-out run still succeeds if it writes the requested outputs. With
+`--fail-on-timeout` it writes those outputs first, then exits with status 2.
 
 ## Performance Measurements
 
@@ -120,6 +149,14 @@ fixtures and retain the JSON report as an artifact. Record a release-build
 baseline before comparing changes; the current performance target is at least
 30% lower `first_visible` p95 on the same machine, not an already-claimed
 result.
+
+To alternate baseline and candidate runs on the same machine, save the
+previous release binary and use the paired benchmark. The JSON includes the
+raw reports, median timings and any differences in output counts.
+
+```bash
+python3 tools/compare_render_perf.py --baseline ./render-perf-old --candidate target/release/render-perf > pairs.json
+```
 
 The browser also keeps a conservative private HTTP cache (32 MiB memory
 budget) for explicitly fresh anonymous responses and revalidates stale entries
