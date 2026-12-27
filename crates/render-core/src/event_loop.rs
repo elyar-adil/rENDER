@@ -272,6 +272,9 @@ pub struct EventLoop<T> {
     clock: VirtualClock,
     ready_tasks: VecDeque<ScheduledTask<T>>,
     microtasks: VecDeque<ScheduledMicrotask<T>>,
+    // The task already ran. Keep both its identity and the cumulative count
+    // across host yields so slicing cannot reset the checkpoint limit.
+    suspended_checkpoint: Option<(ExecutedTask, usize)>,
     timers: BTreeMap<TimerKey, ScheduledTask<T>>,
     next_task_id: u64,
     next_microtask_id: u64,
@@ -292,6 +295,7 @@ impl<T> EventLoop<T> {
             clock: VirtualClock::new(),
             ready_tasks: VecDeque::new(),
             microtasks: VecDeque::new(),
+            suspended_checkpoint: None,
             timers: BTreeMap::new(),
             next_task_id: 0,
             next_microtask_id: 0,
@@ -458,56 +462,70 @@ impl<T> EventLoop<T> {
     ///
     /// The executor may queue more work and mutate `dom`. Microtasks queued by
     /// either the task or another microtask join the same FIFO checkpoint.
-    pub fn run_one_turn<F>(&mut self, dom: &mut Dom, mut execute: F) -> Option<TurnOutcome>
+    pub fn run_one_turn<F>(&mut self, dom: &mut Dom, execute: F) -> Option<TurnOutcome>
     where
         F: FnMut(Runnable<T>, &mut Self, &mut Dom),
     {
-        self.promote_due_timers();
-        let task = self.ready_tasks.pop_front()?;
-        let executed_task = ExecutedTask {
-            id: task.id,
-            source: task.source,
-        };
-        execute(
-            Runnable::Task {
-                id: task.id,
-                source: task.source,
-                payload: task.payload,
-            },
-            self,
-            dom,
-        );
-
-        let microtasks = self.perform_microtask_checkpoint(dom, &mut execute);
-        let rendering = RenderingOpportunity {
-            at: self.clock.now(),
-            decision: self.rendering_decision(dom),
-        };
-        Some(TurnOutcome {
-            task: executed_task,
-            microtasks,
-            rendering,
-        })
+        self.run_one_turn_until(dom, |_| false, execute)
     }
 
-    fn perform_microtask_checkpoint<F>(
+    pub(crate) const fn has_suspended_checkpoint(&self) -> bool {
+        self.suspended_checkpoint.is_some()
+    }
+
+    /// Yield only between runnable callbacks. A fresh slice always runs at
+    /// least one runnable, even if its host budget already expired. A yield
+    /// returns `None` with `has_suspended_checkpoint()` set. It offers no
+    /// rendering opportunity and cannot promote timers or start another task.
+    pub(crate) fn run_one_turn_until<F>(
         &mut self,
         dom: &mut Dom,
-        execute: &mut F,
-    ) -> MicrotaskCheckpoint
+        mut should_yield: impl FnMut(ExecutedTask) -> bool,
+        mut execute: F,
+    ) -> Option<TurnOutcome>
     where
         F: FnMut(Runnable<T>, &mut Self, &mut Dom),
     {
-        let mut executed = 0;
-        while let Some(microtask) = self.microtasks.pop_front() {
+        let mut progressed = false;
+        let (task, mut executed) = if let Some(state) = self.suspended_checkpoint.take() {
+            state
+        } else {
+            self.promote_due_timers();
+            let task = self.ready_tasks.pop_front()?;
+            let identity = ExecutedTask {
+                id: task.id,
+                source: task.source,
+            };
+            execute(
+                Runnable::Task {
+                    id: task.id,
+                    source: task.source,
+                    payload: task.payload,
+                },
+                self,
+                dom,
+            );
+            progressed = true;
+            (identity, 0)
+        };
+
+        let microtasks = loop {
+            if self.microtasks.is_empty() {
+                break MicrotaskCheckpoint::Complete { executed };
+            }
             if executed >= self.limits.max_microtasks_per_checkpoint {
-                let discarded = self.microtasks.len().saturating_add(1);
+                let discarded = self.microtasks.len();
                 self.microtasks.clear();
-                return MicrotaskCheckpoint::ResourceLimitReached {
+                break MicrotaskCheckpoint::ResourceLimitReached {
                     executed,
                     discarded,
                 };
             }
+            if progressed && should_yield(task) {
+                self.suspended_checkpoint = Some((task, executed));
+                return None;
+            }
+            let microtask = self.microtasks.pop_front().expect("queue is nonempty");
             execute(
                 Runnable::Microtask {
                     id: microtask.id,
@@ -517,8 +535,16 @@ impl<T> EventLoop<T> {
                 dom,
             );
             executed += 1;
-        }
-        MicrotaskCheckpoint::Complete { executed }
+            progressed = true;
+        };
+        Some(TurnOutcome {
+            task,
+            microtasks,
+            rendering: RenderingOpportunity {
+                at: self.clock.now(),
+                decision: self.rendering_decision(dom),
+            },
+        })
     }
 
     fn rendering_decision(&mut self, dom: &Dom) -> RenderingDecision {

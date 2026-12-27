@@ -15,6 +15,74 @@ use render_core::layout::{PhysicalPoint, PhysicalRect};
 use render_core::paint::{DisplayCommand, PaintCoordinateSpace};
 use render_net::Url;
 
+/// Built on the first pointer query after a geometry commit. Document-space
+/// bands survive scrolling. Tall boxes go in one shared list, bounding storage
+/// even if an author uses enormous dimensions.
+#[derive(Default)]
+pub(crate) struct HitBands {
+    rows: BTreeMap<i32, Vec<(u64, ElementRect)>>,
+    tall: Vec<(u64, ElementRect)>,
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn band(y: f32) -> i32 {
+    (y / 128.0).floor() as i32
+}
+
+impl HitBands {
+    fn build(geometry: &BTreeMap<u64, ElementRect>) -> Self {
+        let mut index = Self::default();
+        for (&id, &rect) in geometry {
+            if rect.width <= 0.0 || rect.height <= 0.0 {
+                continue;
+            }
+            let first = band(rect.y);
+            let last = band(rect.y + rect.height);
+            if last.saturating_sub(first) >= 4 {
+                index.tall.push((id, rect));
+            } else {
+                for row in first..=last {
+                    index.rows.entry(row).or_default().push((id, rect));
+                }
+            }
+        }
+        index
+    }
+}
+
+impl crate::page_state::PageState {
+    pub(crate) fn boxes_at(
+        &self,
+        point: PhysicalPoint,
+    ) -> impl Iterator<Item = (u64, ElementRect)> + '_ {
+        let index = (self.geometry.len() >= 128).then(|| {
+            self.hit_bands
+                .get_or_init(|| HitBands::build(&self.geometry))
+        });
+        let small = index
+            .is_none()
+            .then_some(&self.geometry)
+            .into_iter()
+            .flatten()
+            .map(|(&node, &rect)| (node, rect));
+        let indexed = index.into_iter().flat_map(move |bands| {
+            bands
+                .rows
+                .get(&band(point.y))
+                .into_iter()
+                .flatten()
+                .chain(&bands.tall)
+                .copied()
+        });
+        small.chain(indexed).filter(move |(_, rect)| {
+            point.x >= rect.x
+                && point.x < rect.x + rect.width
+                && point.y >= rect.y
+                && point.y < rect.y + rect.height
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ContentHitRegion {
     pub(crate) bounds: PhysicalRect,
@@ -392,6 +460,25 @@ pub(crate) fn is_content_editable(
                 || value.eq_ignore_ascii_case("true")
                 || value.eq_ignore_ascii_case("plaintext-only")
         })
+}
+
+pub(crate) fn is_text_control(dom: &render_core::dom::Dom, node: render_core::dom::NodeId) -> bool {
+    let Some(render_core::dom::NodeKind::Element(element)) =
+        dom.node(node).map(render_core::dom::Node::kind)
+    else {
+        return false;
+    };
+    match element.local_name.as_str() {
+        "input" => render_core::interaction::is_text_entry_input_type(
+            dom.attribute(node, "type")
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("text"),
+        ),
+        "textarea" => true,
+        _ => is_content_editable(dom, node),
+    }
 }
 
 pub(crate) fn content_text_input_value(

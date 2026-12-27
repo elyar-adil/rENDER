@@ -28,7 +28,6 @@ use crate::frame::surface_to_softbuffer;
 use crate::interaction_state::FocusSource;
 use crate::page_source::PageSource;
 use crate::page_source::error_source;
-use crate::page_source::home_source;
 use crate::page_source::settings_source;
 use crate::page_source::source_from_local_file;
 use crate::page_source::source_from_network_response;
@@ -150,7 +149,10 @@ use render_net::ProxyConfigErrorKind;
 use render_net::Url;
 use softbuffer::Context;
 use std::collections::HashMap;
+pub(super) mod compiler;
+mod menus;
 pub(super) mod native_input;
+mod page_commands;
 use native_input::{Completion, NativeInput, Origin, Phase, Press, Work};
 use std::env;
 use std::error::Error;
@@ -291,6 +293,8 @@ impl PresentationRetry {
     reason = "each flag tracks an independent input-pipeline stage: pointer, selection, focus"
 )]
 pub(super) struct BrowserApp {
+    pub(super) activity: render_browser::home::HomeActivity,
+    pub(super) popup: Option<menus::OpenMenu>,
     pub(super) tabs: TabModel,
     pub(super) pages: HashMap<TabId, PageState>,
     pub(super) fonts: Arc<SystemFontBackend>,
@@ -308,6 +312,7 @@ pub(super) struct BrowserApp {
     /// In-flight `fetch()`/XHR transfers awaiting completion, keyed by tab
     /// and the runtime's correlation id.
     pub(super) pending_fetches: Vec<PendingPageFetch>,
+    pub(super) compiler: compiler::ScriptCompiler,
     pub(super) disk_cache: Option<DiskCacheWorker>,
     pub(super) pending_disk_clear: Option<DiskCacheOperationId>,
     pub(super) cache_clear_state: CacheClearUiState,
@@ -497,6 +502,14 @@ fn window_attributes_keep_platform_frame_and_interactive_controls() {
 }
 
 impl BrowserApp {
+    fn close_window(&mut self, event_loop: &ActiveEventLoop) {
+        for page in self.pages.values_mut() {
+            page.sync_local_storage(&mut self.storage);
+            page.sync_indexed_db(&mut self.storage);
+        }
+        event_loop.exit();
+    }
+
     pub(super) fn new(
         initial: PageSource,
         fonts: Arc<SystemFontBackend>,
@@ -528,6 +541,8 @@ impl BrowserApp {
             }
         };
         let mut app = Self {
+            activity: render_browser::home::HomeActivity::default(),
+            popup: None,
             tabs,
             pages: HashMap::from([(active, PageState::new(initial))]),
             fonts,
@@ -538,6 +553,7 @@ impl BrowserApp {
             cookies: ProfileCookies::open(profile_directory()),
             storage: ProfileStorage::open(profile_directory()),
             pending_fetches: Vec::new(),
+            compiler: compiler::ScriptCompiler::default(),
             screenshot: None,
             stylesheet_errors: 0,
             stylesheet_warnings: 0,
@@ -777,6 +793,12 @@ impl BrowserApp {
             return;
         };
         page.requested_viewport = viewport;
+        // A host yield is not a rendering opportunity. Commit only the
+        // settled DOM when the outstanding microtask checkpoint completes.
+        if page.page.has_suspended_checkpoint() {
+            page.dom_changed_in_turn = true;
+            return;
+        }
         if viewport.width == 0 || viewport.height == 0 {
             page.render_generation = page.render_generation.saturating_add(1);
             page.frame.clear();
@@ -1079,7 +1101,10 @@ impl BrowserApp {
         // page state. A coalesced request that returned to the same offset
         // may still repaint; it does not invalidate these accepted pixels.
         let needs_resubmit = dirty;
-        let can_present = active && !page.has_page_selection();
+        let can_present = active
+            && !page.has_page_selection()
+            && self.popup.is_none()
+            && self.address_menu.is_none();
         let present_time = if can_present {
             self.layout.as_ref().and_then(|layout| {
                 present_page(&self.presenter, &frame.surface, (0, layout.chrome_height))
@@ -1251,6 +1276,7 @@ impl BrowserApp {
             }
             if let Some(geometry) = frame.geometry.clone() {
                 page.geometry = geometry;
+                page.hit_bands.take();
             }
             page.raster_background = frame.raster_background;
             if let Some(dependencies) = frame.hover_dependencies {
@@ -1567,6 +1593,10 @@ impl BrowserApp {
                 self.cursor,
                 self.fonts.as_ref(),
             );
+        }
+        if let Some(menu) = &self.popup {
+            menu.list
+                .paint(&mut canvas, self.theme, self.fonts.as_ref());
         }
         dump_debug_frame(&self.frame, size);
         self.frame_size = size;
@@ -2320,7 +2350,16 @@ impl BrowserApp {
         Ok(())
     }
 
+    fn session_home(&self) -> PageSource {
+        PageSource {
+            html: self.activity.html(),
+            title: render_browser::home::HOME_TITLE.to_owned(),
+            target: NavigationTarget::Home,
+        }
+    }
+
     pub(super) fn handle_tab_intent(&mut self, intent: TabIntent) {
+        self.dismiss_popup();
         if matches!(intent, TabIntent::New)
             || matches!(intent, TabIntent::Activate(id) if id != self.tabs.active_id())
             || matches!(intent, TabIntent::Close(id) if id == self.tabs.active_id())
@@ -2333,9 +2372,11 @@ impl BrowserApp {
         }
         match intent {
             TabIntent::New => {
+                self.close_content_editor();
                 let id = self.tabs.apply(intent).expect("new tab creates an id");
-                self.pages.insert(id, PageState::new(home_source()));
-                self.sync_active_address();
+                self.pages.insert(id, PageState::new(self.session_home()));
+                self.editor.set_text(self.tabs.active().address.clone());
+                self.select_address();
                 self.relayout_and_render(true);
             }
             TabIntent::Close(id) => {
@@ -2349,7 +2390,8 @@ impl BrowserApp {
                     page.cancel_pending();
                 }
                 if let Some(created) = self.tabs.apply(intent) {
-                    self.pages.insert(created, PageState::new(home_source()));
+                    self.pages
+                        .insert(created, PageState::new(self.session_home()));
                 }
                 self.sync_active_address();
                 self.relayout_and_render(true);
@@ -2403,6 +2445,9 @@ impl BrowserApp {
         let Some(page) = self.pages.get_mut(&id) else {
             return;
         };
+        if page.page.has_suspended_checkpoint() {
+            return;
+        }
         let requests = page.page.runtime_mut().take_pending_history_requests();
         for request in requests {
             match request {
@@ -2528,8 +2573,16 @@ impl BrowserApp {
         let Some(page) = self.pages.get_mut(&id) else {
             return;
         };
+        if page.page.has_suspended_checkpoint() {
+            return;
+        }
         let base = page.navigation.committed().target.history_url();
         let requests = page.page.runtime_mut().take_pending_navigations();
+        if let Some(url) = page.page.runtime_mut().take_requested_tab()
+            && id == self.tabs.active_id()
+        {
+            self.open_web_tab(url);
+        }
         let Some(request) = requests.into_iter().next_back() else {
             return;
         };
@@ -2543,6 +2596,28 @@ impl BrowserApp {
             HistoryMode::Push
         };
         self.navigate_target(id, NavigationTarget::from_url(url), mode);
+    }
+
+    /// Construct the tab with its destination as its first history entry.
+    /// No temporary home document or opener is exposed to the destination.
+    fn open_web_tab(&mut self, url: Url) {
+        if !matches!(url.scheme(), "http" | "https")
+            || url.as_str().len()
+                > render_core::navigation::NavigationLimits::default().max_url_bytes
+        {
+            return;
+        }
+        self.invalidate_native_input();
+        self.close_content_editor();
+        let id = self
+            .tabs
+            .apply(TabIntent::New)
+            .expect("new tab creates an id");
+        let source = crate::page_source::network_start_source(url.clone());
+        self.pages.insert(id, PageState::new(source));
+        self.start_network_navigation(id, url);
+        self.relayout_and_render(false);
+        self.request_redraw();
     }
 
     pub(super) fn navigate_target(
@@ -2574,7 +2649,7 @@ impl BrowserApp {
         }
 
         match target {
-            NavigationTarget::Home => self.install_source(id, home_source(), false),
+            NavigationTarget::Home => self.install_source(id, self.session_home(), false),
             NavigationTarget::Settings => {
                 self.install_source(
                     id,
@@ -2924,6 +2999,7 @@ impl BrowserApp {
 
     pub(super) fn install_source(&mut self, id: TabId, source: PageSource, loading: bool) {
         if id == self.tabs.active_id() {
+            self.dismiss_popup();
             self.invalidate_native_input();
         }
         // A committed navigation supersedes every frame still being computed
@@ -3084,21 +3160,23 @@ impl BrowserApp {
             let Some(page) = self.pages.get_mut(&id) else {
                 return;
             };
+            if page.has_pending_script_batch() || page.page.has_suspended_checkpoint() {
+                break;
+            }
             // Stylesheets block script *execution*, not discovery or
             // fetching (HTML: "a style sheet that is blocking scripts").
             // A batch prepared while the first stylesheet batch was still
             // loading is flushed here, in document order, once it resolves.
-            if page.held_scripts.is_some() {
+            if let Some(mut preparation) = page.held_scripts.take() {
                 if !page.styles_resolved {
+                    page.held_scripts = Some(preparation);
                     break;
                 }
-                let Some(preparation) = page.held_scripts.take() else {
-                    break;
-                };
+                preparation.revision = page.page.document().dom().revision();
                 rerender |= page.execute_script_batch(preparation, &mut self.cookies);
                 continue;
             }
-            if page.scripts_resolved || page.pending_scripts.is_some() {
+            if page.scripts_resolved || page.preparing_scripts() {
                 break;
             }
 
@@ -3412,6 +3490,7 @@ impl BrowserApp {
     )]
     pub(super) fn poll_network(&mut self) {
         self.report_stalled_batches();
+        self.poll_compiler();
         self.poll_dynamic_module_imports();
         let mut completed_documents = Vec::new();
         let mut completed_style_sheets = Vec::new();
@@ -3438,6 +3517,9 @@ impl BrowserApp {
                         unreachable!("cache request handle maps disconnects")
                     }
                 }
+            }
+            if page.page.has_suspended_checkpoint() {
+                continue;
             }
             if let Some(pending) = page.pending_style_sheets.as_mut() {
                 pending.handle.retry_deferred(resubmit);
@@ -3555,6 +3637,9 @@ impl BrowserApp {
         }
         match source_from_network_response(&response) {
             Ok(source) => {
+                if response.status.is_success() && self.pages.contains_key(&id) {
+                    self.activity.record(&final_url);
+                }
                 self.install_source(id, source, true);
             }
             Err(message) => self.install_source(
@@ -3638,28 +3723,46 @@ impl BrowserApp {
     }
 
     pub(super) fn finish_classic_scripts(&mut self, id: TabId, results: Vec<FetchResult>) {
+        let Some(page) = self.pages.get_mut(&id) else {
+            return;
+        };
+        let Some(pending) = page.pending_scripts.take() else {
+            return;
+        };
+        for response in results.iter().flatten() {
+            for issue in self.cookies.absorb_response(response) {
+                eprintln!("browser cookie rejected: {}", issue.message);
+            }
+        }
+        let job = compiler::CompileJob {
+            plan: pending.plan,
+            phase: pending.module_phase,
+            results,
+            limits: Self::runtime_limits(),
+        };
+        let job = match self.compiler.submit(job) {
+            Ok(receiver) => {
+                page.compiling_scripts = Some(receiver);
+                return;
+            }
+            Err(job) => job,
+        };
+        let (plan, preparation) = job.run();
+        self.accept_compiled_scripts(id, plan, preparation);
+    }
+
+    fn accept_compiled_scripts(
+        &mut self,
+        id: TabId,
+        plan: ScriptFetchPlan,
+        mut preparation: ScriptBatchPreparation,
+    ) {
         let mut next_module_round = None;
         let rerender = {
             let Some(page) = self.pages.get_mut(&id) else {
                 return;
             };
-            let Some(pending) = page.pending_scripts.take() else {
-                return;
-            };
-            for response in results.iter().flatten() {
-                for issue in self.cookies.absorb_response(response) {
-                    eprintln!("browser cookie rejected: {}", issue.message);
-                }
-            }
-            let limits = Self::runtime_limits();
-            let mut preparation = match pending.module_phase {
-                Some(phase) => {
-                    let mut preparation = phase.preparation;
-                    preparation.absorb_module_results(&phase.requests, results, &limits);
-                    preparation
-                }
-                None => prepare_script_batch(page.page.document(), &pending.plan, results, &limits),
-            };
+            preparation.revision = page.page.document().dom().revision();
             // Module dependencies are discovered one round at a time: each
             // arriving module can name more. The batch runs when none remain.
             let module_requests = PageState::module_round_requests(&mut preparation, &self.cookies);
@@ -3675,7 +3778,7 @@ impl BrowserApp {
                     false
                 }
             } else {
-                next_module_round = Some((pending.plan, preparation, module_requests));
+                next_module_round = Some((plan, preparation, module_requests));
                 false
             }
         };
@@ -4077,6 +4180,14 @@ impl BrowserApp {
         let mut waiting = Vec::new();
         let mut settled: Vec<(TabId, u64, Result<FetchOutcome, String>)> = Vec::new();
         for mut pending in std::mem::take(&mut self.pending_fetches) {
+            if self
+                .pages
+                .get(&pending.tab)
+                .is_some_and(|page| page.page.has_suspended_checkpoint())
+            {
+                waiting.push(pending);
+                continue;
+            }
             let completion = match pending.handle.try_recv() {
                 Ok(completed) => {
                     Self::debug_log_fetch_exchange(&completed.request, &completed.result);
@@ -4245,6 +4356,9 @@ impl BrowserApp {
             network.submit_with_cancellation(request, cancel)
         };
         for (tab, page) in &mut self.pages {
+            if page.page.has_suspended_checkpoint() {
+                continue;
+            }
             for load in page.page.take_pending_module_loads() {
                 if env::var_os("RENDER_DEBUG_FRAME").is_some() {
                     eprintln!(
@@ -4425,6 +4539,7 @@ impl BrowserApp {
                     || page.pending_style_sheets.is_some()
                     || page.pending_fonts.is_some()
                     || page.pending_scripts.is_some()
+                    || page.compiling_scripts.is_some()
                     || page.pending_images.is_some()
                     || !page.page.pending_fetch_queue_empty()
                     || !page.page.pending_module_load_queue_empty()
@@ -4451,7 +4566,13 @@ impl BrowserApp {
         // A new press ends the previous active chain. Content presses install
         // their own chain in `handle_content_press`.
         self.set_content_active(None);
+        if let Some(menu) = &self.popup {
+            let command = menu.list.at(self.cursor);
+            self.finish_popup(command);
+            return;
+        }
         if let Some(menu) = self.address_menu.take() {
+            self.frame_damage.mark_full();
             self.invalidate_native_input();
             if let Some(item) = menu.item_at(self.cursor)
                 && item.enabled
@@ -4514,7 +4635,13 @@ impl BrowserApp {
             }
             HitTarget::CloseTab(id) => self.handle_tab_intent(TabIntent::Close(id)),
             HitTarget::NewTab => self.handle_tab_intent(TabIntent::New),
-            HitTarget::Toolbar(button) => self.emit_navigation(button.navigation_intent()),
+            HitTarget::Toolbar(button) => {
+                if let Some(intent) = button.navigation_intent() {
+                    self.emit_navigation(intent);
+                } else {
+                    self.open_browser_menu();
+                }
+            }
             HitTarget::WindowControl(control) => {
                 self.handle_window_action(event_loop, control.action());
             }
@@ -4544,6 +4671,11 @@ impl BrowserApp {
             }
             HitTarget::AddressBar => {
                 self.close_content_editor();
+                if !self.editor.is_focused() && self.editor.text() == "render://home" {
+                    self.select_address();
+                    self.repaint_chrome();
+                    return;
+                }
                 let index = self.layout.as_ref().map_or(0, |layout| {
                     address_index_at_x(layout, &self.editor, self.cursor.x, self.fonts.as_ref())
                 });
@@ -4853,6 +4985,22 @@ impl BrowserApp {
         // intent with no associated form falls back to the page's unique
         // unrendered form, so first mirror the typed text into that form's
         // query control (the script-driven replacement for `submit`).
+        if submit_allowed
+            && let Some(node) = hit_node
+            && let Some(page) = self.pages.get(&id)
+            && let Some((url, blank)) = page_commands::link_destination(
+                page.page.document().dom(),
+                node,
+                &page.navigation.committed().target.history_url(),
+            )
+        {
+            if blank && matches!(url.scheme(), "http" | "https") {
+                self.open_web_tab(url);
+            } else {
+                self.perform_content_navigation(id, Some(ContentNavigation::Get(url)));
+            }
+            return;
+        }
         let rendered = self.content_node_rendered(id);
         if submit_allowed
             && let Some(hit_node) = hit_node
@@ -5320,29 +5468,29 @@ impl BrowserApp {
                 },
             )
         });
-        if display_hit.is_some() {
-            return display_hit;
-        }
         let point = PhysicalPoint {
             x: content_cursor.x,
             y: content_cursor.y + page.scroll.offset_y(),
         };
-        page.geometry
-            .iter()
-            .filter_map(|(raw_node, rect)| {
-                (rect.width > 0.0
-                    && rect.height > 0.0
-                    && point.x >= rect.x
-                    && point.x < rect.x + rect.width
-                    && point.y >= rect.y
-                    && point.y < rect.y + rect.height)
-                    .then_some((
-                        rect.width * rect.height,
-                        render_core::dom::NodeId::from_u64(*raw_node),
-                    ))
-            })
-            .min_by(|(left, _), (right, _)| left.total_cmp(right))
-            .map(|(_, node)| node)
+        let dom = page.page.document().dom();
+        // A transparent child can provide the hit box even when the only
+        // paint here is its ancestor's background. Never cross a sibling overlay.
+        let mut hit = display_hit;
+        let mut smallest = None;
+        for (raw, rect) in page.boxes_at(point) {
+            let node = render_core::dom::NodeId::from_u64(raw);
+            if let Some(cover) = display_hit
+                && (cover == node || !dom.is_shadow_including_inclusive_ancestor(cover, node))
+            {
+                continue;
+            }
+            let key = (rect.width * rect.height, raw);
+            if smallest.is_none_or(|old| key < old) {
+                smallest = Some(key);
+                hit = Some(node);
+            }
+        }
+        hit
     }
 
     /// The focusable element a press on `node` focuses, searching from the hit
@@ -5368,60 +5516,19 @@ impl BrowserApp {
         let id = self.tabs.active_id();
         let page = self.pages.get(&id)?;
         let content_cursor = self.content_cursor()?;
-        let editable = page
-            .geometry
-            .iter()
-            .filter_map(|(raw_node, rect)| {
-                let node = render_core::dom::NodeId::from_u64(*raw_node);
-                self.content_text_input_value(id, node)?;
-                let point = PhysicalPoint {
-                    x: content_cursor.x,
-                    y: content_cursor.y + page.scroll.offset_y(),
-                };
-                (point.x >= rect.x
-                    && point.x < rect.x + rect.width
-                    && point.y >= rect.y
-                    && point.y < rect.y + rect.height)
-                    .then_some((rect.width * rect.height, node))
-            })
-            .min_by(|(left, _), (right, _)| left.total_cmp(right))
-            .map(|(_, node)| node);
-        if editable.is_some() {
-            return editable;
-        }
-        // Controls can be visually empty (for example an input whose
-        // background is supplied by an unsupported CSS image), so retain a
-        // geometry-based hit target for all HTML interactive elements.
         let point = PhysicalPoint {
             x: content_cursor.x,
             y: content_cursor.y + page.scroll.offset_y(),
         };
-        let geometry_hit = page
-            .geometry
-            .iter()
-            .filter_map(|(raw_node, rect)| {
-                let node = render_core::dom::NodeId::from_u64(*raw_node);
-                let interactive =
-                    render_core::interaction::activation_plan(page.page.document().dom(), node)
-                        .is_some()
-                        || content_interaction::is_content_editable(
-                            page.page.document().dom(),
-                            node,
-                        )
-                        || content_interaction::is_clickable_wrapper(
-                            page.page.document().dom(),
-                            node,
-                        );
-                let contains = point.x >= rect.x
-                    && point.x < rect.x + rect.width
-                    && point.y >= rect.y
-                    && point.y < rect.y + rect.height;
-                (interactive && contains && rect.width > 0.0 && rect.height > 0.0)
-                    .then_some((rect.width * rect.height, node))
-            })
-            .min_by(|(left, _), (right, _)| left.total_cmp(right))
-            .map(|(_, node)| node);
-
+        let dom = page.page.document().dom();
+        let candidates = page.boxes_at(point).filter_map(|(raw, rect)| {
+            let node = render_core::dom::NodeId::from_u64(raw);
+            let editable = content_interaction::is_text_control(dom, node);
+            (editable
+                || render_core::interaction::activation_plan(dom, node).is_some()
+                || content_interaction::is_clickable_wrapper(dom, node))
+            .then_some((!editable, rect.width * rect.height, node))
+        });
         let display_hit = page.display_list.as_ref().and_then(|display_list| {
             content_interaction::hit_test_content_regions(
                 display_list
@@ -5441,17 +5548,25 @@ impl BrowserApp {
                 },
             )
         });
-        // Prefer the geometry target when paint only exposed an ancestor
-        // background. Otherwise preserve paint order for links and scripted
-        // containers whose event listener lives above the painted node.
-        if let (Some(painted), Some(control)) = (display_hit, geometry_hit)
-            && painted != control
-            && render_core::interaction::activation_plan(page.page.document().dom(), painted)
-                .is_none()
+        let geometry_hit = candidates
+            .filter(|(_, _, node)| {
+                display_hit.is_none_or(|painted| {
+                    dom.is_shadow_including_inclusive_ancestor(painted, *node)
+                        || dom.is_shadow_including_inclusive_ancestor(*node, painted)
+                })
+            })
+            .min_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then(a.2.cmp(&b.2))
+            });
+        if let Some((non_editable, _, node)) = geometry_hit
+            && (!non_editable
+                || display_hit.is_none_or(|p| dom.is_shadow_including_inclusive_ancestor(p, node)))
         {
-            return Some(control);
+            return Some(node);
         }
-        display_hit.or(geometry_hit)
+        display_hit
     }
 
     /// Map a page-control click to the nearest UTF-8 boundary. The text child
@@ -5524,6 +5639,8 @@ impl BrowserApp {
     }
 
     pub(super) fn handle_context_menu_press(&mut self) {
+        self.dismiss_popup();
+        self.frame_damage.mark_full();
         let Some((target, scale)) = self
             .layout
             .as_ref()
@@ -5548,6 +5665,10 @@ impl BrowserApp {
             ));
         } else {
             self.address_menu = None;
+            if target == HitTarget::Content && !self.scrollbar_hot {
+                self.request_page_menu();
+                return;
+            }
         }
         self.repaint_chrome();
     }
@@ -5584,12 +5705,23 @@ impl BrowserApp {
             && self.scrollbar_drag.is_none()
             && !self.address_selecting
             && self.address_menu.is_none()
+            && self.popup.is_none()
             && self.drag.is_none()
             && self.pressed.is_none()
             && (!self.left_pointer_down || self.primary_press_on_content)
     }
 
     pub(super) fn handle_other_pointer_button(&mut self, button: MouseButton, state: ElementState) {
+        if self.popup.is_some() || self.address_menu.is_some() {
+            if state == ElementState::Pressed {
+                self.address_menu = None;
+                self.dismiss_popup();
+                self.repaint_popup();
+            }
+            return;
+        }
+        let previous_page_press = self.native_mouse_document.is_some()
+            && self.native_mouse_document == self.native_origin();
         let before = self.native_buttons();
         self.update_other_pointer_button(button, state);
         let button_number = match button {
@@ -5602,7 +5734,12 @@ impl BrowserApp {
         if let Some(button) = button_number {
             self.dispatch_native_button_transition(button, before);
         }
-        if button == MouseButton::Right && state == ElementState::Pressed {
+        if button == MouseButton::Right
+            && state == ElementState::Released
+            && before & 2 != 0
+            && self.native_buttons() == 0
+            && (self.hot != HitTarget::Content || previous_page_press)
+        {
             self.handle_context_menu_press();
         }
     }
@@ -6023,6 +6160,18 @@ impl BrowserApp {
             x: finite_f32(position.x),
             y: finite_f32(position.y),
         };
+        if let Some(menu) = &mut self.popup {
+            if menu.list.hover(self.cursor) {
+                self.repaint_popup();
+            }
+            return;
+        }
+        if let Some(menu) = &self.address_menu {
+            if menu.item_at(previous_cursor) != menu.item_at(self.cursor) {
+                self.repaint_popup();
+            }
+            return;
+        }
         let Some(layout) = &self.layout else {
             return;
         };
@@ -6282,6 +6431,9 @@ impl BrowserApp {
     }
 
     pub(super) fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.popup.is_some() || self.address_menu.is_some() {
+            return;
+        }
         if !self
             .layout
             .as_ref()
@@ -6439,20 +6591,101 @@ impl BrowserApp {
         }
     }
 
+    fn select_address(&mut self) {
+        self.address_selecting = false;
+        self.editor.set_focused(true);
+        self.editor.select_all();
+        if let Some(window) = &self.window {
+            window.set_ime_allowed(true);
+        }
+    }
+
+    /// Reserved browser shortcuts run before the page input queue. Match
+    /// exact modifiers so `AltGr` and platform key combinations keep working.
+    fn handle_browser_shortcut(&mut self, key: &Key) -> bool {
+        let primary = if cfg!(target_os = "macos") {
+            ModifiersState::SUPER
+        } else {
+            ModifiersState::CONTROL
+        };
+        let modifiers = self.modifiers;
+        let active = self.tabs.active_id();
+        let tabs = self.tabs.tabs();
+        let target = match key {
+            Key::Named(NamedKey::Tab)
+                if modifiers.difference(ModifiersState::SHIFT) == ModifiersState::CONTROL =>
+            {
+                let index = tabs
+                    .iter()
+                    .position(|tab| tab.id == active)
+                    .expect("active tab");
+                let step = if modifiers.shift_key() {
+                    tabs.len() - 1
+                } else {
+                    1
+                };
+                Some(tabs[(index + step) % tabs.len()].id)
+            }
+            Key::Character(value) if modifiers == primary => match value.as_bytes() {
+                [b'9'] => tabs.last().map(|tab| tab.id),
+                [digit @ b'1'..=b'8'] => tabs.get(usize::from(*digit - b'1')).map(|tab| tab.id),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(id) = target {
+            if id != active {
+                self.address_menu = None;
+                self.handle_tab_intent(TabIntent::Activate(id));
+            }
+            return true;
+        }
+        let navigation = match key {
+            Key::Named(NamedKey::F5) if modifiers.is_empty() => NavigationIntent::Reload,
+            Key::Named(NamedKey::ArrowLeft) if modifiers == ModifiersState::ALT => {
+                NavigationIntent::Back
+            }
+            Key::Named(NamedKey::ArrowRight) if modifiers == ModifiersState::ALT => {
+                NavigationIntent::Forward
+            }
+            _ if modifiers != primary => return false,
+            _ if key_character_is(key, "r") => NavigationIntent::Reload,
+            _ if key_character_is(key, "l") => {
+                self.address_menu = None;
+                self.invalidate_native_input();
+                self.close_content_editor();
+                self.select_address();
+                self.repaint_chrome();
+                return true;
+            }
+            _ if key_character_is(key, "t") || key_character_is(key, "w") => {
+                self.address_menu = None;
+                self.handle_tab_intent(if key_character_is(key, "t") {
+                    TabIntent::New
+                } else {
+                    TabIntent::Close(active)
+                });
+                return true;
+            }
+            _ => return false,
+        };
+        self.address_menu = None;
+        self.invalidate_native_input();
+        self.emit_navigation(navigation);
+        true
+    }
+
     pub(super) fn handle_keyboard(&mut self, key: &RawKeyInput) {
         if key.state != ElementState::Pressed {
             return;
         }
+        if self.handle_menu_key(&key.logical_key) || self.handle_browser_shortcut(&key.logical_key)
+        {
+            return;
+        }
         // A real content press may still be waiting for permission to focus
         // an input. Keep following keystrokes ordered after that continuation.
-        // Explicit browser chrome shortcuts still take effect immediately.
-        let chrome_shortcut = primary_modifier_active(self.modifiers)
-            && ["l", "t", "w"]
-                .iter()
-                .any(|name| key_character_is(&key.logical_key, name));
-        if chrome_shortcut {
-            self.invalidate_native_input();
-        } else if self.native_input.pending()
+        if self.native_input.pending()
             && let Some(origin) = self.native_origin()
         {
             self.enqueue_native_work(
@@ -6486,34 +6719,13 @@ impl BrowserApp {
         let menu_was_open = self.address_menu.take().is_some();
         let primary = primary_modifier_active(self.modifiers);
         let shift = self.modifiers.shift_key();
-        if primary {
-            if key_character_is(&key.logical_key, "l") {
-                self.editor.set_focused(true);
-                self.editor.select_all();
-                if let Some(window) = &self.window {
-                    window.set_ime_allowed(true);
-                }
-                self.repaint_chrome();
-                return;
-            }
-            if key_character_is(&key.logical_key, "t") {
-                self.handle_tab_intent(TabIntent::New);
-                return;
-            }
-            if key_character_is(&key.logical_key, "w") {
-                self.handle_tab_intent(TabIntent::Close(self.tabs.active_id()));
-                return;
-            }
-            if let Some(command) = self
-                .editor
-                .is_focused()
-                .then(|| address_shortcut(&key.logical_key, shift))
-                .flatten()
-            {
-                self.editor.execute(command, self.clipboard.as_mut());
-                self.repaint_chrome();
-                return;
-            }
+        if primary
+            && self.editor.is_focused()
+            && let Some(command) = address_shortcut(&key.logical_key, shift)
+        {
+            self.editor.execute(command, self.clipboard.as_mut());
+            self.repaint_chrome();
+            return;
         }
         // Page text copy. A focused page control has its own editor selection
         // and is handled below, so form-control text never travels through
@@ -6641,6 +6853,11 @@ impl BrowserApp {
         let shift = self.modifiers.shift_key();
         let primary = primary_modifier_active(self.modifiers);
         if primary && let Some(command) = address_shortcut(&key.logical_key, shift) {
+            if matches!(command, AddressCommand::Cut | AddressCommand::Copy)
+                && !self.page_copy_available()
+            {
+                return true;
+            }
             let changed = self
                 .content_editor
                 .as_mut()
@@ -7009,14 +7226,9 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
             return;
         }
         match event {
-            WindowEvent::CloseRequested => {
-                for page in self.pages.values_mut() {
-                    page.sync_local_storage(&mut self.storage);
-                    page.sync_indexed_db(&mut self.storage);
-                }
-                event_loop.exit();
-            }
+            WindowEvent::CloseRequested => self.close_window(event_loop),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.dismiss_popup();
                 self.address_menu = None;
                 self.address_selecting = false;
                 self.relayout_and_render(true);
@@ -7063,6 +7275,8 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 self.request_redraw();
             }
             WindowEvent::Focused(false) => {
+                self.dismiss_popup();
+                self.frame_damage.mark_full();
                 self.title_bar_clicks.reset();
                 self.address_clicks.reset();
                 self.address_selecting = false;
@@ -7086,6 +7300,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 self.handle_keyboard(&RawKeyInput::from_event(&event));
             }
+            WindowEvent::Ime(_) if self.popup.is_some() => {}
             WindowEvent::Ime(Ime::Preedit(value, _)) if self.content_editor.is_some() => {
                 self.handle_content_preedit(&value);
             }
@@ -7145,7 +7360,9 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
             } else {
                 BACKGROUND_PAGE_TURN_BUDGET
             };
-            match page.pump_native_aware(page.created_at.elapsed(), turn_budget, None) {
+            let deadline = Instant::now() + crate::page_state::PAGE_TURN_TIME_BUDGET;
+            match page.pump_native_aware(page.created_at.elapsed(), turn_budget, Some(deadline)) {
+                Ok(_) if page.page.has_suspended_checkpoint() => continue,
                 Ok(_) => {
                     let revision_after = page.page.document().dom().revision().as_u64();
                     page.dom_revision = revision_after;

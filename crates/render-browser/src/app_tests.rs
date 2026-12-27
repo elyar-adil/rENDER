@@ -1276,6 +1276,45 @@ fn timer_deferred_document_title_propagates_on_a_later_turn() {
 }
 
 #[test]
+fn large_script_compiles_off_thread_and_is_discarded_on_navigation() {
+    for cancel in [false, true] {
+        let (mut app, tab) =
+            headless_app_with("<title>Old</title><script src='bundle.js'></script>");
+        app.pages.get_mut(&tab).unwrap().styles_resolved = true;
+        app.start_classic_scripts(tab);
+        let pending = app.pages[&tab].pending_scripts.as_ref().unwrap();
+        let body = format!("/*{}*/ document.title = 'Compiled';", "x".repeat(75_000));
+        let response = script_response(&pending.plan, &body);
+        app.finish_classic_scripts(tab, vec![Ok(response)]);
+        assert!(app.pages[&tab].compiling_scripts.is_some());
+        assert!(app.has_pending_network());
+        assert_eq!(app.pages[&tab].navigation.committed().title, "Old");
+        app.start_classic_scripts(tab);
+        assert!(!app.pages[&tab].scripts_resolved);
+        let page = app.pages.get_mut(&tab).unwrap();
+        if cancel {
+            page.cancel_scripts();
+        } else {
+            page.page
+                .queue_script("document.body.setAttribute('data-changed', 'yes')")
+                .unwrap();
+            let _ = page.run_page_turns();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.pages[&tab].compiling_scripts.is_some() {
+            assert!(Instant::now() < deadline);
+            app.poll_compiler();
+            std::thread::yield_now();
+        }
+        app.poll_compiler();
+        assert_eq!(
+            app.pages[&tab].navigation.committed().title,
+            if cancel { "Old" } else { "Compiled" }
+        );
+    }
+}
+
+#[test]
 fn script_fetches_run_before_stylesheets_and_execution_waits_for_them() {
     let html = "<!doctype html><html><head><title>Static</title>\
                    <link rel=\"stylesheet\" href=\"sheet.css\">\
@@ -2908,6 +2947,8 @@ fn headless_app_with_render_worker(
         .expect("network worker starts");
 
     let mut app = BrowserApp {
+        activity: render_browser::home::HomeActivity::default(),
+        popup: None,
         tabs,
         pages: HashMap::new(),
         fonts,
@@ -2918,6 +2959,7 @@ fn headless_app_with_render_worker(
         cookies: crate::profile::ProfileCookies::open(None),
         storage: crate::profile::ProfileStorage::open(None),
         pending_fetches: Vec::new(),
+        compiler: crate::app::compiler::ScriptCompiler::default(),
         disk_cache: None,
         pending_disk_clear: None,
         cache_clear_state: CacheClearUiState::Ready,
@@ -3045,6 +3087,131 @@ fn pressed_named(key: NamedKey) -> RawKeyInput {
         logical_key: Key::Named(key),
         text: None,
     }
+}
+
+fn browser_primary() -> ModifiersState {
+    if cfg!(target_os = "macos") {
+        ModifiersState::SUPER
+    } else {
+        ModifiersState::CONTROL
+    }
+}
+
+#[test]
+fn browser_shortcuts_focus_the_address_and_accept_ime_after_page_editing() {
+    let (mut app, first, field) = headless_search_app();
+    click_search_box(&mut app);
+    app.handle_keyboard(&pressed_character("a"));
+    app.modifiers = browser_primary();
+    app.handle_keyboard(&pressed_character("l"));
+    assert!(app.content_editor.is_none());
+    assert!(app.editor.is_focused());
+    app.modifiers = ModifiersState::empty();
+    app.handle_keyboard(&pressed_character("b"));
+    assert_eq!(app.editor.text(), "b");
+    assert_eq!(committed_value(&app, first, field), "a");
+
+    app.modifiers = browser_primary();
+    app.handle_keyboard(&pressed_character("t"));
+    assert_ne!(app.tabs.active_id(), first);
+    assert!(app.editor.is_focused());
+    assert_eq!(
+        app.editor.selected_text(),
+        Some(app.tabs.active().address.as_str())
+    );
+    app.modifiers = ModifiersState::empty();
+    app.handle_address_ime_commit("搜索");
+    assert_eq!(app.editor.text(), "搜索");
+    app.modifiers = browser_primary();
+    app.handle_keyboard(&pressed_character("w"));
+    assert_eq!(app.tabs.active_id(), first);
+    assert_eq!(app.editor.text(), PAGE_URL);
+}
+
+#[test]
+fn browser_shortcuts_cycle_wrap_and_select_by_display_position() {
+    let (mut app, first) = headless_app_with("<p>first");
+    app.modifiers = browser_primary();
+    app.handle_keyboard(&pressed_character("t"));
+    let second = app.tabs.active_id();
+    app.handle_keyboard(&pressed_character("t"));
+    let last = app.tabs.active_id();
+    app.modifiers = ModifiersState::CONTROL;
+    app.handle_keyboard(&pressed_named(NamedKey::Tab));
+    assert_eq!(app.tabs.active_id(), first);
+    app.modifiers |= ModifiersState::SHIFT;
+    app.handle_keyboard(&pressed_named(NamedKey::Tab));
+    assert_eq!(app.tabs.active_id(), last);
+    app.modifiers = browser_primary();
+    for (key, expected) in [("1", first), ("2", second), ("8", second), ("9", last)] {
+        app.handle_keyboard(&pressed_character(key));
+        assert_eq!(app.tabs.active_id(), expected);
+        assert_eq!(app.editor.text(), app.tabs.active().address);
+    }
+}
+
+#[test]
+fn browser_shortcuts_use_the_same_history_and_reload_as_the_toolbar() {
+    let (mut app, tab) =
+        headless_app_with("<script>history.pushState(null, '', '/app/next');</script>");
+    run_page_scripts(&mut app, tab);
+    app.drain_history_requests(tab);
+    let serial = app.pages[&tab].document_serial;
+    app.modifiers = ModifiersState::ALT;
+    app.handle_keyboard(&pressed_named(NamedKey::ArrowLeft));
+    assert_eq!(app.editor.text(), PAGE_URL);
+    app.handle_keyboard(&pressed_named(NamedKey::ArrowRight));
+    assert_eq!(app.editor.text(), "file:///app/next");
+    assert_eq!(app.pages[&tab].document_serial, serial);
+
+    app.navigate_target(tab, NavigationTarget::Home, HistoryMode::Push);
+    let len = app.pages[&tab].history.len();
+    for (modifiers, key) in [
+        (browser_primary(), pressed_character("r")),
+        (ModifiersState::empty(), pressed_named(NamedKey::F5)),
+    ] {
+        let serial = app.pages[&tab].document_serial;
+        app.modifiers = modifiers;
+        app.handle_keyboard(&key);
+        assert_ne!(app.pages[&tab].document_serial, serial);
+        assert_eq!(app.pages[&tab].history.len(), len);
+        assert_eq!(
+            app.pages[&tab].navigation.committed().target,
+            NavigationTarget::Home
+        );
+    }
+}
+
+#[test]
+fn browser_shortcuts_preempt_deferred_page_input_but_ignore_altgr_and_release() {
+    let (mut app, first) = native_button_fixture();
+    app.modifiers = browser_primary() | ModifiersState::ALT;
+    app.handle_keyboard(&pressed_character("t"));
+    app.modifiers = browser_primary();
+    let mut release = pressed_character("t");
+    release.state = ElementState::Released;
+    app.handle_keyboard(&release);
+    assert_eq!(app.tabs.tabs().len(), 1);
+    app.handle_keyboard(&pressed_character("t"));
+    let second = app.tabs.active_id();
+    app.handle_keyboard(&pressed_character("1"));
+    assert_eq!(app.tabs.active_id(), first);
+    for _ in 0..40 {
+        app.pages
+            .get_mut(&first)
+            .unwrap()
+            .page
+            .queue_script("0")
+            .unwrap();
+    }
+    native_primary_press(&mut app);
+    app.handle_pointer_release();
+    assert!(app.native_input.pending());
+    app.modifiers = ModifiersState::CONTROL;
+    app.handle_keyboard(&pressed_named(NamedKey::Tab));
+    assert_eq!(app.tabs.active_id(), second);
+    assert!(!app.native_input.pending());
+    assert!(app.pages[&first].native_input_task.is_none());
 }
 
 fn committed_value(app: &BrowserApp, tab: TabId, node: NodeId) -> String {
@@ -3608,6 +3775,152 @@ fn native_chord_changes_are_pointer_moves_and_mouse_button_transitions() {
             ("click", "0", "0")
         ]
     );
+}
+
+#[test]
+fn native_menu_copy_and_contextmenu_cancellation() {
+    use winit::event::MouseButton;
+    let (mut app, tab) = headless_app_with(SELECTION_PAGE_HTML);
+    install_pointer_fixture(&mut app, tab, 1.0);
+    let first = text_fragment_rect(&app, tab, "one");
+    let second = text_fragment_rect(&app, tab, "two");
+    drag_page_between(
+        &mut app,
+        (
+            first.origin.x + 2.0,
+            first.origin.y + first.size.height / 2.0,
+        ),
+        (
+            second.origin.x + second.size.width - 2.0,
+            second.origin.y + second.size.height / 2.0,
+        ),
+    );
+    let selected = app.pages[&tab].page_selection_text();
+    assert!(selected.contains("beta"));
+    let right_click = |app: &mut BrowserApp| {
+        app.hot = HitTarget::Content;
+        app.handle_other_pointer_button(MouseButton::Right, ElementState::Pressed);
+        app.handle_other_pointer_button(MouseButton::Right, ElementState::Released);
+        drain_native_test(app);
+    };
+    right_click(&mut app);
+    assert!(app.popup.is_some());
+    app.handle_keyboard(&pressed_named(NamedKey::ArrowDown));
+    app.handle_keyboard(&pressed_named(NamedKey::Enter));
+    assert!(app.popup.is_none());
+    assert_eq!(
+        app.clipboard.read_text().as_deref(),
+        Some(selected.as_str())
+    );
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script("document.addEventListener('contextmenu', function(e){if(e.isTrusted && e.button === 2 && e instanceof PointerEvent)e.preventDefault()})").unwrap();
+    let _ = page.run_page_turns();
+    right_click(&mut app);
+    assert!(app.popup.is_none());
+}
+
+#[test]
+fn native_menu_keyboard_opens_settings_and_escape_dismisses() {
+    let (mut app, tab) = headless_app_with("<p>hello</p>");
+    install_pointer_fixture(&mut app, tab, 1.0);
+    app.modifiers = ModifiersState::ALT;
+    app.handle_keyboard(&pressed_character("f"));
+    app.modifiers = ModifiersState::empty();
+    assert!(app.popup.is_some());
+    app.handle_keyboard(&pressed_named(NamedKey::Escape));
+    assert!(app.popup.is_none());
+    app.modifiers = ModifiersState::ALT;
+    app.handle_keyboard(&pressed_character("f"));
+    app.modifiers = ModifiersState::empty();
+    app.handle_keyboard(&pressed_named(NamedKey::ArrowUp));
+    app.handle_keyboard(&pressed_named(NamedKey::Enter));
+    assert_eq!(
+        app.pages[&tab].navigation.committed().target,
+        NavigationTarget::Settings
+    );
+}
+
+#[test]
+fn native_transparent_link_card_receives_click_unless_a_painted_overlay_covers_it() {
+    for covered in [false, true] {
+        let overlay = if covered {
+            "<div style='position:absolute;left:0;top:0;width:120px;height:80px;background:red;z-index:2'></div>"
+        } else {
+            ""
+        };
+        let html = format!(
+            "<!doctype html><style>body{{margin:0}}main{{background:#eee;width:120px;height:80px}}a{{display:block;width:100px;height:80px}}</style><main><a href='https://127.0.0.1:1/item' target='_blank'>Title</a></main>{overlay}"
+        );
+        let (mut app, tab) = headless_app_with(&html);
+        install_pointer_fixture(&mut app, tab, 1.0);
+        let chrome = app.layout.as_ref().unwrap().chrome_height;
+        app.handle_cursor_move(PhysicalPosition::new(60.0, f64::from(chrome) + 60.0));
+        native_primary_press(&mut app);
+        app.handle_pointer_release();
+        drain_native_test(&mut app);
+        assert_eq!(app.tabs.tabs().len(), if covered { 1 } else { 2 });
+    }
+}
+
+#[test]
+fn pointer_bands_match_full_scan_for_negative_tall_and_boundary_boxes() {
+    let (mut app, tab) = headless_app_with("<p>test</p>");
+    let page = app.pages.get_mut(&tab).unwrap();
+    for n in 0..500_u16 {
+        page.geometry.insert(
+            u64::from(n),
+            render_core::js::ElementRect {
+                x: 0.0,
+                y: f32::from(n) * 16.0 - 512.0,
+                width: 32.0,
+                height: if n % 31 == 0 { 5000.0 } else { 128.0 },
+            },
+        );
+    }
+    for y in [-512.0, -127.0, 0.0, 127.9, 128.0, 5000.0, 20000.0] {
+        let mut hits: Vec<_> = page
+            .boxes_at(render_core::layout::PhysicalPoint { x: 1.0, y })
+            .map(|(id, _)| id)
+            .collect();
+        hits.sort_unstable();
+        let expected: Vec<_> = page
+            .geometry
+            .iter()
+            .filter_map(|(&id, rect)| (y >= rect.y && y < rect.y + rect.height).then_some(id))
+            .collect();
+        assert_eq!(hits, expected);
+    }
+}
+
+#[test]
+fn native_article_links_open_in_a_separate_tab_only_on_activation() {
+    for script in [false, true] {
+        let html = "<!doctype html><base href='http://127.0.0.1:1/posts/'><style>html,body{margin:0}a{display:block;width:160px;height:80px;background:#abc}</style><a target=_BLANK href=article><strong>Read article</strong></a>";
+        let (mut app, tab) = headless_app_with(html);
+        install_pointer_fixture(&mut app, tab, 1.0);
+        if script {
+            let page = app.pages.get_mut(&tab).unwrap();
+            page.page.queue_script("window.open('auto'); document.addEventListener('click', function(e){e.preventDefault(); window.open('via-script', '_blank'); window.open('duplicate')})").unwrap();
+            let _ = page.run_page_turns();
+            app.drain_script_navigations(tab);
+            assert_eq!(app.tabs.tabs().len(), 1);
+        }
+        let chrome = app.layout.as_ref().unwrap().chrome_height;
+        app.handle_cursor_move(PhysicalPosition::new(10.0, f64::from(chrome) + 8.0));
+        native_primary_press(&mut app);
+        app.handle_pointer_release();
+        drain_native_test(&mut app);
+        assert_eq!(app.tabs.tabs().len(), 2);
+        let new_tab = app.tabs.active_id();
+        assert_ne!(tab, new_tab);
+        assert_eq!(app.pages[&tab].history.len(), 1);
+        assert_eq!(app.pages[&new_tab].history.len(), 1);
+        let expected = if script { "via-script" } else { "article" };
+        assert_eq!(
+            app.tabs.active().address,
+            format!("http://127.0.0.1:1/posts/{expected}")
+        );
+    }
 }
 
 #[test]

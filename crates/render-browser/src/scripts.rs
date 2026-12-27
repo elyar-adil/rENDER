@@ -324,6 +324,18 @@ pub fn prepare_script_batch(
     results: Vec<FetchResult>,
     limits: &RuntimeLimits,
 ) -> ScriptBatchPreparation {
+    prepare_script_sources(document.dom().revision(), plan, results, limits)
+}
+
+/// Compile a snapshot without retaining the live document on a worker.
+/// The embedding owns navigation cancellation and validates the document at commit.
+#[must_use]
+pub fn prepare_script_sources(
+    current_revision: DomRevision,
+    plan: &ScriptFetchPlan,
+    results: Vec<FetchResult>,
+    limits: &RuntimeLimits,
+) -> ScriptBatchPreparation {
     let mut graph = ModuleGraph::new();
     graph.set_import_map(plan.import_map.clone());
     let mut preparation = ScriptBatchPreparation {
@@ -333,7 +345,6 @@ pub fn prepare_script_batch(
         diagnostics: Vec::new(),
         graph,
     };
-    let current_revision = document.dom().revision();
     if current_revision != plan.revision {
         // Resource completion and DOM mutation are concurrent from the
         // embedding's perspective.  A script plan remains valid when the

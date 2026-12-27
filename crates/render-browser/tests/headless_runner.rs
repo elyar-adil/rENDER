@@ -155,6 +155,10 @@ struct TestServer {
 
 impl TestServer {
     fn start(routes: HashMap<&'static str, Response>) -> Self {
+        Self::with_handler(move |stream, path, _| serve(stream, &routes, path))
+    }
+
+    fn with_handler(mut handler: impl FnMut(TcpStream, &str, &str) + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind fixture server");
         let address = listener.local_addr().expect("fixture address");
         listener
@@ -165,7 +169,11 @@ impl TestServer {
         let thread = thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve(stream, &routes),
+                    Ok((mut stream, _)) => {
+                        let request = read_request(&mut stream);
+                        let path = request.split_whitespace().nth(1).unwrap_or("/");
+                        handler(stream, path, &request);
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(2));
                     }
@@ -194,7 +202,7 @@ impl Drop for TestServer {
     }
 }
 
-fn serve(mut stream: TcpStream, routes: &HashMap<&'static str, Response>) {
+fn read_request(stream: &mut TcpStream) -> String {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let mut request = Vec::new();
@@ -205,26 +213,31 @@ fn serve(mut stream: TcpStream, routes: &HashMap<&'static str, Response>) {
             Ok(count) => request.extend_from_slice(&buffer[..count]),
         }
     }
-    let path = request
-        .split(|byte| *byte == b'\n')
-        .next()
-        .and_then(|line| std::str::from_utf8(line).ok())
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/")
-        .to_owned();
-    let response = routes.get(path.as_str()).unwrap_or(&Response {
+    String::from_utf8_lossy(&request).into_owned()
+}
+
+fn serve(stream: TcpStream, routes: &HashMap<&'static str, Response>, path: &str) {
+    let response = routes.get(path).unwrap_or(&Response {
         status: "404 Not Found",
         content_type: "text/plain",
         body: b"not found",
     });
-    let headers = format!(
-        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+    reply(
+        stream,
         response.status,
         response.content_type,
-        response.body.len()
+        "",
+        response.body,
+    );
+}
+
+fn reply(mut stream: TcpStream, status: &str, mime: &str, extra: &str, body: &[u8]) {
+    let headers = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
     );
     let _ = stream.write_all(headers.as_bytes());
-    let _ = stream.write_all(response.body);
+    let _ = stream.write_all(body);
 }
 
 fn fixture_routes() -> HashMap<&'static str, Response> {
@@ -303,6 +316,10 @@ fn run_fixture(
     wait_ms: u64,
 ) -> FixtureRun {
     let server = TestServer::start(routes);
+    run_server_fixture(name, &server, path, wait_ms)
+}
+
+fn run_server_fixture(name: &str, server: &TestServer, path: &str, wait_ms: u64) -> FixtureRun {
     let directory = scratch_directory(name);
     let png_path = directory.join("page.png");
     let dom_path = directory.join("page.html");
@@ -348,6 +365,88 @@ fn run_fixture(
 impl FixtureRun {
     fn finish(self) {
         let _ = fs::remove_dir_all(self.directory);
+    }
+}
+
+#[test]
+fn external_script_with_promise_reactions_fires_load_once() {
+    let run = run_fixture(
+        "single_script_load",
+        HashMap::from([
+            ("/", Response::ok("text/html", br#"<p id="out"></p><script id="entry" src="/app.js"></script>"#)),
+            ("/app.js", Response::ok("text/javascript", br"
+                var out = document.getElementById('out');
+                document.getElementById('entry').addEventListener('load',function(){out.textContent += 'L'});
+                Promise.resolve().then(function(){out.textContent += 'A'}).then(function(){out.textContent += 'B'});
+            ")),
+        ]),
+        "/",
+        5000,
+    );
+    assert_eq!(health_number(&run.stdout, "scripts_executed"), Some(1));
+    assert!(run.dom.contains("<p id=\"out\">ABL</p>"), "{}", run.dom);
+    run.finish();
+}
+
+#[test]
+fn headless_supports_reports_without_a_png_and_preserves_timeout_artifacts() {
+    let directory = scratch_directory("report-only");
+    let input = directory.join("input.html");
+    let report = directory.join("health.json");
+    let dom = directory.join("dom.html");
+    fs::write(&input, "<!doctype html><p id='result'>report fixture</p>").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_render-headless"))
+        .arg(&input)
+        .arg("--health")
+        .arg(&report)
+        .args(["--print-health", "--fail-on-timeout"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json = fs::read_to_string(&report).unwrap();
+    assert_eq!(json, String::from_utf8(output.stdout).unwrap().trim_end());
+    assert!(json.contains("\"timed_out\":false"));
+    assert!(json.contains("\"id\":\"result\""));
+
+    let output = Command::new(env!("CARGO_BIN_EXE_render-headless"))
+        .arg(&input)
+        .arg("--health")
+        .arg(&report)
+        .arg("--dump-dom")
+        .arg(&dom)
+        .args(["--wait-ms", "0", "--fail-on-timeout"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("settlement timed out"));
+    assert!(
+        fs::read_to_string(&report)
+            .unwrap()
+            .contains("\"timed_out\":true")
+    );
+    assert!(fs::read_to_string(dom).unwrap().contains("report fixture"));
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn headless_rejects_missing_and_conflicting_outputs_before_loading() {
+    for (args, diagnostic) in [
+        (&[][..], "specify --out"),
+        (
+            &["--out", "same", "--health", "same"][..],
+            "must be distinct",
+        ),
+        (&["--health"][..], "--health requires a value"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_render-headless"))
+            .arg("file:///missing-page.html")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
     }
 }
 
@@ -547,6 +646,156 @@ fn headless_bounds_meta_refresh_redirects() {
         run.stderr.contains("navigation limit 10 reached"),
         "the limit must be reported: {}",
         run.stderr
+    );
+    run.finish();
+}
+
+#[test]
+fn headless_fetches_overlap_and_commit_cookies_in_submission_order() {
+    const HTML: &str = r#"<!doctype html><p id="out">pending</p><script>
+document.cookie = 'seed=yes; path=/';
+function text(response) { return response.text(); }
+Promise.all([
+    fetch('/one').then(text),
+    fetch('/two').then(text),
+    fetch('/omit', {credentials:'omit'}).then(text)
+]).then(function(values) {
+    document.cookie = 'js=ready; path=/';
+    fetch('/check').then(text).then(function(result) {
+        document.getElementById('out').textContent = values.join('-') + '-' + result;
+    });
+});
+</script>"#;
+    // No response is released before all three requests have arrived. Their
+    // arrival order is unspecified, and we reply in reverse submission order.
+    let mut held = HashMap::new();
+    let server = TestServer::with_handler(move |stream, path, request| match path {
+        "/" => reply(stream, "200 OK", "text/html", "", HTML.as_bytes()),
+        "/check" => {
+            let valid = request.contains("order=two") && request.contains("js=ready");
+            reply(
+                stream,
+                "200 OK",
+                "text/plain",
+                "",
+                if valid { b"ok" } else { b"bad" },
+            );
+        }
+        _ => {
+            let valid = request.contains("seed=yes") == (path != "/omit");
+            held.insert(path.to_owned(), (stream, valid));
+            if held.len() == 3 {
+                for name in ["omit", "two", "one"] {
+                    let (socket, valid) = held.remove(&format!("/{name}")).unwrap();
+                    let header = format!("Set-Cookie: order={name}; Path=/\r\n");
+                    let body = if valid { name } else { "bad" };
+                    reply(socket, "200 OK", "text/plain", &header, body.as_bytes());
+                }
+            }
+        }
+    });
+    let run = run_server_fixture("parallel", &server, "/", 3_000);
+    assert!(
+        run.dom.contains(">one-two-omit-ok</p>"),
+        "{}\n{}\n{}",
+        run.stdout,
+        run.stderr,
+        run.dom
+    );
+    assert_eq!(health_number(&run.stdout, "page_fetches"), Some(4));
+    run.finish();
+}
+
+#[test]
+fn headless_fetches_do_not_block_document_events_or_outlive_the_deadline() {
+    const HTML: &str = r#"<!doctype html><p id="out">pending</p><p id="fast"></p><script>
+var out = document.getElementById('out');
+document.addEventListener('DOMContentLoaded', function() { out.textContent = 'ready'; });
+setTimeout(function() { document.getElementById('fast').textContent += 'timer'; }, 150);
+fetch('/slow').then(function() { out.textContent = 'late'; });
+fetch('/fast').then(function() { document.getElementById('fast').textContent += 'fast'; });
+</script>"#;
+    let mut held = None;
+    let server = TestServer::with_handler(move |stream, path, _| match path {
+        "/" => reply(stream, "200 OK", "text/html", "", HTML.as_bytes()),
+        "/slow" => {
+            held.replace(stream);
+        }
+        _ => reply(stream, "200 OK", "text/plain", "", b"ok"),
+    });
+    let run = run_server_fixture("slow-fetch", &server, "/", 1_500);
+    assert!(run.stdout.contains("\"timed_out\":true"), "{}", run.stdout);
+    assert!(
+        run.stdout.contains("\"ready_state\":\"complete\""),
+        "{}",
+        run.stdout
+    );
+    assert!(run.dom.contains(">ready</p>"), "{}", run.dom);
+    assert!(
+        run.dom.contains(">timerfast</p>") || run.dom.contains(">fasttimer</p>"),
+        "{}",
+        run.dom
+    );
+    assert_eq!(health_number(&run.stdout, "page_fetches"), Some(1));
+    run.finish();
+}
+
+#[test]
+fn headless_fetches_do_not_cross_document_boundaries() {
+    const SOURCE: &[u8] = b"<script>fetch('/old'); location.href='/new';</script>";
+    const TARGET: &[u8] = br"<p>pending</p><script>
+fetch('/data').then(function(r) {return r.text()}).then(function(t) {
+    document.querySelector('p').textContent=t;
+});
+</script>";
+    let mut held = None;
+    let server = TestServer::with_handler(move |stream, path, _| match path {
+        "/" => reply(stream, "200 OK", "text/html", "", SOURCE),
+        "/old" => {
+            held.replace(stream);
+        }
+        "/new" => reply(stream, "200 OK", "text/html", "", TARGET),
+        _ => reply(stream, "200 OK", "text/plain", "", b"new-document"),
+    });
+    let run = run_server_fixture("navigate-fetch", &server, "/", 3_000);
+    assert!(run.dom.contains("<p>new-document</p>"), "{}", run.dom);
+    assert!(run.stdout.contains("\"timed_out\":false"), "{}", run.stdout);
+    assert_eq!(health_number(&run.stdout, "page_fetches"), Some(1));
+    run.finish();
+}
+
+#[test]
+fn headless_fetches_enforce_cors_per_request() {
+    let other = TestServer::with_handler(|stream, path, _| {
+        let header = if path == "/denied" {
+            ""
+        } else {
+            "Access-Control-Allow-Origin: *\r\n"
+        };
+        reply(stream, "200 OK", "text/plain", header, b"public");
+    });
+    let html = format!(
+        r#"<!doctype html><p id="out">pending</p><script>
+var base = '{}';
+function read(response) {{ return response.text(); }}
+function denied() {{ return 'denied'; }}
+Promise.all([
+    fetch(base+'denied').then(read, denied),
+    fetch(base+'include', {{credentials:'include'}}).then(read, denied),
+    fetch(base+'public').then(read, denied)
+]).then(function(values) {{ document.getElementById('out').textContent = values.join('-'); }});
+</script>"#,
+        other.url()
+    );
+    let server = TestServer::with_handler(move |stream, _, _| {
+        reply(stream, "200 OK", "text/html", "", html.as_bytes());
+    });
+    let run = run_server_fixture("cors", &server, "/", 3_000);
+    assert!(
+        run.dom.contains(">denied-denied-public</p>"),
+        "{}\n{}",
+        run.stderr,
+        run.dom
     );
     run.finish();
 }

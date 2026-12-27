@@ -49,8 +49,10 @@ fn run() -> Result<(), String> {
 
 fn execute(cli: Cli) -> Result<(), String> {
     let report = run_headless(cli.options)?;
-    write_surface_png(&report.surface, &cli.out)
-        .map_err(|error| format!("could not write {}: {error}", cli.out.display()))?;
+    if let Some(path) = &cli.out {
+        write_surface_png(&report.surface, path)
+            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    }
     if let Some(path) = &cli.dump_dom {
         let html = report
             .dom_html
@@ -61,8 +63,11 @@ fn execute(cli: Cli) -> Result<(), String> {
         eprintln!("render-headless: DOM written to {}", path.display());
     }
     eprintln!(
-        "render-headless: wrote {} ({}x{}, dpr {}, ready {}, {} ms{})",
-        cli.out.display(),
+        "render-headless: {} ({}x{}, dpr {}, ready {}, {} ms{})",
+        cli.out.as_ref().map_or_else(
+            || "rendered".to_owned(),
+            |path| format!("wrote {}", path.display()),
+        ),
         report.health.surface_width,
         report.health.surface_height,
         report.health.device_scale,
@@ -74,17 +79,30 @@ fn execute(cli: Cli) -> Result<(), String> {
             ""
         },
     );
-    if cli.print_health {
-        println!("{}", report.health_json());
+    if cli.print_health || cli.health_out.is_some() {
+        let health = report.health_json();
+        if cli.print_health {
+            println!("{health}");
+        }
+        if let Some(path) = &cli.health_out {
+            fs::write(path, health)
+                .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+            eprintln!("render-headless: health written to {}", path.display());
+        }
+    }
+    if cli.fail_on_timeout && report.health.timed_out {
+        return Err("page settlement timed out".to_owned());
     }
     Ok(())
 }
 
 struct Cli {
     options: HeadlessOptions,
-    out: PathBuf,
+    out: Option<PathBuf>,
     dump_dom: Option<PathBuf>,
     print_health: bool,
+    health_out: Option<PathBuf>,
+    fail_on_timeout: bool,
 }
 
 fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Option<Cli>, String> {
@@ -97,6 +115,8 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Option<Cli
     let mut out = None;
     let mut dump_dom = None;
     let mut print_health = false;
+    let mut health_out = None;
+    let mut fail_on_timeout = false;
     let mut positional = None;
     let mut arguments = arguments;
 
@@ -125,6 +145,10 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Option<Cli
                 dump_dom = Some(PathBuf::from(next_value(&mut arguments, "--dump-dom")?));
             }
             "--print-health" => print_health = true,
+            "--health" => {
+                health_out = Some(PathBuf::from(next_value(&mut arguments, "--health")?));
+            }
+            "--fail-on-timeout" => fail_on_timeout = true,
             _ if argument.starts_with('-') => {
                 return Err(format!(
                     "unknown argument {argument:?}; pass --help for usage"
@@ -146,7 +170,15 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Option<Cli
         return Err("--width and --height must be non-zero".to_owned());
     }
     let url = parse_page_url(&url)?;
-    let out = out.ok_or_else(|| "--out is required; pass --help for usage".to_owned())?;
+    if out.is_none() && dump_dom.is_none() && health_out.is_none() && !print_health {
+        return Err("specify --out, --dump-dom, --health or --print-health".to_owned());
+    }
+    let mut paths = std::collections::HashSet::new();
+    for path in [&out, &dump_dom, &health_out].into_iter().flatten() {
+        if !paths.insert(path) {
+            return Err(format!("output paths must be distinct: {}", path.display()));
+        }
+    }
     Ok(Some(Cli {
         options: HeadlessOptions {
             url,
@@ -160,6 +192,8 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Option<Cli
         out,
         dump_dom,
         print_health,
+        health_out,
+        fail_on_timeout,
     }))
 }
 
@@ -213,10 +247,12 @@ fn parse_page_url(value: &str) -> Result<Url, String> {
 
 fn print_usage() {
     println!(
-        "Usage: render-headless --url URL --out PATH [--width N] [--height N] [--dpr N] \
-[--wait-ms N] [--proxy ADDR] [--dump-dom PATH] [--print-health]\n\n\
+        "Usage: render-headless --url URL [--out PATH] [--width N] [--height N] [--dpr N] \
+[--wait-ms N] [--proxy ADDR] [--dump-dom PATH] [--print-health] [--health PATH]\n\
+[--fail-on-timeout]\n\n\
 Loads an http, https or file page without opening any window or graphics surface,\n\
-runs its scripts and external resources, and writes an offscreen PNG at width*dpr by height*dpr.\n\
+runs its scripts and external resources, and renders at width*dpr by height*dpr.\n\
+Choose at least one of --out, --dump-dom, --print-health or --health.\n\
 \n\
   --url URL          page to load (http, https, file, or a local .html path)\n\
   --out PATH         PNG output path\n\
@@ -227,6 +263,8 @@ runs its scripts and external resources, and writes an offscreen PNG at width*dp
   --proxy ADDR       explicit HTTP proxy, or 'direct'\n\
   --dump-dom PATH    write the final serialized DOM\n\
   --print-health     print one JSON object with counters and element geometry\n\
+  --health PATH      write the health JSON object to PATH\n\
+  --fail-on-timeout  return a non-zero status when settlement times out\n\
 \n\
 No window is created. Output is entirely offscreen."
     );

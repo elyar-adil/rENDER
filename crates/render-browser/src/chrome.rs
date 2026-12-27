@@ -8,6 +8,7 @@ use crate::editor::{AddressCommand, AddressEditor};
 use crate::model::{Tab, TabId, TabIntent};
 use crate::navigation::NavigationIntent;
 use std::time::Duration;
+pub mod popup;
 
 /// Smallest logical window for which the chrome keeps every control visible.
 /// The native window's minimum size and the layout tests share these values.
@@ -81,6 +82,7 @@ pub enum ToolbarButton {
     Forward,
     Reload,
     Home,
+    Menu,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,12 +147,13 @@ impl WindowControl {
 
 impl ToolbarButton {
     #[must_use]
-    pub const fn navigation_intent(self) -> NavigationIntent {
+    pub const fn navigation_intent(self) -> Option<NavigationIntent> {
         match self {
-            Self::Back => NavigationIntent::Back,
-            Self::Forward => NavigationIntent::Forward,
-            Self::Reload => NavigationIntent::Reload,
-            Self::Home => NavigationIntent::Home,
+            Self::Back => Some(NavigationIntent::Back),
+            Self::Forward => Some(NavigationIntent::Forward),
+            Self::Reload => Some(NavigationIntent::Reload),
+            Self::Home => Some(NavigationIntent::Home),
+            Self::Menu => None,
         }
     }
 }
@@ -231,7 +234,7 @@ fn toolbar_geometry(
     }
     kinds.extend([ToolbarButton::Reload, ToolbarButton::Home]);
     let button_y = toolbar_y + (toolbar_height - button_size) * 0.5;
-    let buttons = kinds
+    let mut buttons = kinds
         .iter()
         .enumerate()
         .map(|(index, button)| ButtonGeometry {
@@ -248,11 +251,21 @@ fn toolbar_geometry(
         + kinds.len() as f32 * (button_size + button_gap)
         + if traffic_lights { 8.0 } else { 7.0 } * scale;
     let right_margin = if traffic_lights { 12.0 } else { 14.0 } * scale;
+    let settings_x = width - right_margin - button_size;
+    buttons.push(ButtonGeometry {
+        button: ToolbarButton::Menu,
+        bounds: Rect {
+            x: settings_x,
+            y: button_y,
+            width: button_size,
+            height: button_size,
+        },
+    });
     let address_y = toolbar_y + (toolbar_height - address_height) * 0.5;
     let address = Rect {
         x: address_x,
         y: address_y,
-        width: (width - address_x - right_margin).max(40.0 * scale),
+        width: (settings_x - address_x - 8.0 * scale).max(40.0 * scale),
         height: address_height,
     };
     (buttons, address)
@@ -288,7 +301,7 @@ impl ChromeLayout {
         match button {
             ToolbarButton::Back => self.back_available,
             ToolbarButton::Forward => self.forward_available,
-            ToolbarButton::Reload | ToolbarButton::Home => true,
+            ToolbarButton::Reload | ToolbarButton::Home | ToolbarButton::Menu => true,
         }
     }
 
@@ -1375,7 +1388,8 @@ fn paint_one_tab(
     canvas.top_rounded_rect(geometry.bounds, layout.tab_radius, background);
     let size = 13.0 * layout.scale;
     let mut text_x = geometry.bounds.x + 14.0 * layout.scale;
-    if tab.loading {
+    let room_for_icon = geometry.bounds.width >= 88.0 * layout.scale;
+    if tab.loading && room_for_icon {
         paint_loading_indicator(
             canvas,
             Point {
@@ -1385,7 +1399,17 @@ fn paint_one_tab(
             layout.scale,
             palette.accent,
         );
-        text_x += 14.0 * layout.scale;
+        text_x += 18.0 * layout.scale;
+    } else if room_for_icon {
+        let scale = layout.scale;
+        let y = geometry.bounds.y + geometry.bounds.height * 0.5;
+        let color = if is_active {
+            palette.text
+        } else {
+            palette.text_inactive
+        };
+        paint_tab_icon(canvas, tab, text_x, y, scale, color, background);
+        text_x += 21.0 * scale;
     }
     let max_width = (geometry.close.x - text_x - 5.0 * layout.scale).max(0.0);
     let title = elide(&tab.title, max_width, size, text);
@@ -1428,6 +1452,56 @@ fn paint_one_tab(
                 palette.icon
             },
         );
+    }
+}
+
+fn paint_tab_icon(
+    canvas: &mut Canvas<'_>,
+    tab: &Tab,
+    text_x: f32,
+    y: f32,
+    scale: f32,
+    color: u32,
+    background: u32,
+) {
+    // Small overlapping page outlines reserve a stable slot for the
+    // loading indicator and distinguish internal pages from web tabs.
+    if tab.address.starts_with("render://") {
+        for (x, dy, tint) in [(0.0, 1.5, 0x001a_9587), (4.0, -1.5, 0x0036_62d9)] {
+            canvas.rounded_rect(
+                Rect {
+                    x: text_x + x * scale,
+                    y: y + (dy - 5.5) * scale,
+                    width: 10.0 * scale,
+                    height: 11.0 * scale,
+                },
+                3.0 * scale,
+                tint,
+            );
+        }
+    } else {
+        let page = Rect {
+            x: text_x,
+            y: y - 6.5 * scale,
+            width: 11.0 * scale,
+            height: 13.0 * scale,
+        };
+        canvas.rounded_rect(page, 2.5 * scale, color);
+        canvas.rounded_rect(page.inset(1.3 * scale), 1.4 * scale, background);
+        for dy in [-2.0, 1.0] {
+            canvas.line(
+                Point {
+                    x: text_x + 3.0 * scale,
+                    y: y + dy * scale,
+                },
+                Point {
+                    x: text_x + 8.0 * scale,
+                    y: y + dy * scale,
+                },
+                scale,
+                color,
+            );
+        }
     }
 }
 
@@ -1688,119 +1762,66 @@ fn paint_window_control_icon(
     maximized: bool,
     color: u32,
 ) {
-    let center = Point {
-        x: geometry.bounds.x + geometry.bounds.width * 0.5,
-        y: geometry.bounds.y + geometry.bounds.height * 0.5,
-    };
-    let line = 1.25 * scale;
+    // Snap the outer bounds first. A one-pixel stroke then falls on pixel
+    // centres at 100% and 125%, even with a fractional button centre.
+    let size = (10.0 * scale).round().max(6.0);
+    let weight = scale.round().max(1.0);
+    let left = (geometry.bounds.x + (geometry.bounds.width - size) * 0.5).round();
+    let top = (geometry.bounds.y + (geometry.bounds.height - size) * 0.5).round();
     match geometry.control {
-        WindowControl::Minimize => canvas.line(
-            Point {
-                x: center.x - 5.0 * scale,
-                y: center.y + 3.0 * scale,
-            },
-            Point {
-                x: center.x + 5.0 * scale,
-                y: center.y + 3.0 * scale,
-            },
-            line,
-            color,
-        ),
-        WindowControl::MaximizeRestore if maximized => {
-            let size = 8.0 * scale;
-            canvas.rect(
-                Rect {
-                    x: center.x - size * 0.5 + 2.0 * scale,
-                    y: center.y - size * 0.5 - 2.0 * scale,
-                    width: size,
-                    height: line,
-                },
-                color,
-            );
-            paint_outline_rect(
-                canvas,
-                Rect {
-                    x: center.x - size * 0.5 - 2.0 * scale,
-                    y: center.y - size * 0.5 + 2.0 * scale,
-                    width: size,
-                    height: size,
-                },
-                line,
-                color,
-            );
-        }
-        WindowControl::MaximizeRestore => paint_outline_rect(
-            canvas,
+        WindowControl::Minimize => canvas.rect(
             Rect {
-                x: center.x - 5.0 * scale,
-                y: center.y - 5.0 * scale,
-                width: 10.0 * scale,
-                height: 10.0 * scale,
+                x: left,
+                y: top + ((size - weight) * 0.5).round(),
+                width: size,
+                height: weight,
             },
-            line,
             color,
         ),
+        WindowControl::MaximizeRestore => {
+            let offset = if maximized {
+                (2.0 * scale).round()
+            } else {
+                0.0
+            };
+            let half = (size - offset) * 0.5;
+            let radius = (1.5 * scale).clamp(1.0, half);
+            let inset = half - radius;
+            let distance = |x: f32, y: f32| {
+                let dx = x.abs() - inset;
+                let dy = y.abs() - inset;
+                dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius
+            };
+            let outline = |d: f32| d.max(-d - weight);
+            let (x0, y0, x1, y1) = canvas.clamped_bounds(left, top, left + size, top + size);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let dx = x as f32 + 0.5 - left - half;
+                    let dy = y as f32 + 0.5 - top - half;
+                    let front = distance(dx, dy - offset);
+                    let mut edge = outline(front);
+                    if maximized {
+                        // The front pane occludes the back outline, including
+                        // through its empty centre. Keep the hover fill intact.
+                        let back = distance(dx - offset, dy);
+                        edge = edge.min(outline(back).max(-front));
+                    }
+                    canvas.blend_coverage(x, y, color, (0.5 - edge).clamp(0.0, 1.0));
+                }
+            }
+        }
         WindowControl::Close => {
-            let arm = 5.0 * scale;
-            canvas.line(
-                Point {
-                    x: center.x - arm,
-                    y: center.y - arm,
-                },
-                Point {
-                    x: center.x + arm,
-                    y: center.y + arm,
-                },
-                line,
-                color,
-            );
-            canvas.line(
-                Point {
-                    x: center.x + arm,
-                    y: center.y - arm,
-                },
-                Point {
-                    x: center.x - arm,
-                    y: center.y + arm,
-                },
-                line,
-                color,
-            );
+            let stroke = scale.max(1.0);
+            let start = stroke * 0.5;
+            let end = size - start;
+            let point = |x, y| Point {
+                x: left + x,
+                y: top + y,
+            };
+            canvas.line(point(start, start), point(end, end), stroke, color);
+            canvas.line(point(start, end), point(end, start), stroke, color);
         }
     }
-}
-
-fn paint_outline_rect(canvas: &mut Canvas<'_>, rect: Rect, thickness: f32, color: u32) {
-    canvas.rect(
-        Rect {
-            height: thickness,
-            ..rect
-        },
-        color,
-    );
-    canvas.rect(
-        Rect {
-            y: rect.y + rect.height - thickness,
-            height: thickness,
-            ..rect
-        },
-        color,
-    );
-    canvas.rect(
-        Rect {
-            width: thickness,
-            ..rect
-        },
-        color,
-    );
-    canvas.rect(
-        Rect {
-            x: rect.x + rect.width - thickness,
-            width: thickness,
-            ..rect
-        },
-        color,
-    );
 }
 
 fn paint_toolbar(
@@ -1816,7 +1837,7 @@ fn paint_toolbar(
         if is_hot {
             canvas.rounded_rect(
                 button.bounds,
-                7.0 * layout.scale,
+                button.bounds.height * 0.5,
                 if pressed == Some(HitTarget::Toolbar(button.button)) {
                     palette.button_pressed
                 } else {
@@ -1845,7 +1866,7 @@ fn paint_address(
     text: &impl TextPainter,
     palette: Palette,
 ) {
-    let radius = (layout.address.height * 0.5).min(8.0 * layout.scale);
+    let radius = layout.address.height * 0.5;
     if editor.is_focused() {
         let border = (1.5 * layout.scale).max(2.0);
         canvas.rounded_rect(layout.address, radius, palette.accent);
@@ -1891,6 +1912,24 @@ fn paint_address_contents(
     let text_x = geometry.base_x;
     let metrics = text.line_metrics(size);
     let line_top = centred_line_top(layout.address, metrics);
+    if !editor.is_focused() && matches!(editor.text(), "" | "render://home" | "about:home") {
+        let prompt = if cfg!(target_os = "macos") {
+            "搜索或输入网址     ⌘ L"
+        } else {
+            "搜索或输入网址     Ctrl + L"
+        };
+        text.paint(
+            canvas,
+            prompt,
+            Point {
+                x: text_x + 4.0 * layout.scale,
+                y: line_top,
+            },
+            size,
+            palette.text_inactive,
+        );
+        return;
+    }
     let cursor_prefix = &editor.text()[..editor.cursor()];
     let cursor_width = text.measure(cursor_prefix, size);
     let offset = geometry.offset;
@@ -1993,7 +2032,10 @@ pub fn address_index_at_x(
     let mut previous_width: f32 = 0.0;
     for (offset, character) in editor.text().char_indices() {
         let next_offset = offset + character.len_utf8();
-        let next_width = text.measure(&editor.text()[..next_offset], geometry.size);
+        // The native text painter advances by individual glyph widths.
+        // Do not remeasure the entire prefix on every pointer move.
+        let next_width =
+            previous_width + text.measure(&editor.text()[offset..next_offset], geometry.size);
         if local_x < previous_width.midpoint(next_width) {
             return previous_offset;
         }
@@ -2235,6 +2277,22 @@ fn paint_toolbar_icon(canvas: &mut Canvas<'_>, geometry: ButtonGeometry, scale: 
             };
             canvas.fill_triangle(tip, wing_a, wing_b, color);
         }
+        ToolbarButton::Menu => {
+            for dy in [-5.5, 0.0, 5.5] {
+                let y = center.y + dy * scale;
+                let radius = 1.55 * scale;
+                canvas.rounded_rect(
+                    Rect {
+                        x: center.x - radius,
+                        y: y - radius,
+                        width: 2.0 * radius,
+                        height: 2.0 * radius,
+                    },
+                    radius,
+                    color,
+                );
+            }
+        }
         ToolbarButton::Home => {
             canvas.line(
                 Point {
@@ -2379,13 +2437,17 @@ fn elide(text_value: &str, max_width: f32, size: f32, text: &impl TextPainter) -
     if text.measure(text_value, size) <= max_width {
         return text_value.to_owned();
     }
+    let mut width = text.measure("…", size);
+    if width > max_width {
+        return String::new();
+    }
     let mut result = String::new();
     for character in text_value.chars() {
-        result.push(character);
-        if text.measure(&format!("{result}…"), size) > max_width {
-            result.pop();
+        width += text.measure(character.encode_utf8(&mut [0; 4]), size);
+        if width > max_width {
             break;
         }
+        result.push(character);
     }
     result.push('…');
     result
@@ -2427,16 +2489,16 @@ impl Palette {
             ChromeTheme::Light => Self {
                 // macOS light-mode window chrome: cool toolbar, slightly
                 // darker tab well, system blue accent.
-                tab_strip: 0x00e9_ebf0,
+                tab_strip: 0x00e0_e8f6,
                 toolbar: 0x00f6_f7f9,
                 tab_hover: 0x00dd_e0e6,
                 tab_pressed: 0x00d2_d6dd,
                 button_hover: 0x00e4_e7ec,
                 button_pressed: 0x00d7_dbe2,
-                address: 0x00ec_eef2,
-                address_hover: 0x00f1_f3f6,
+                address: 0x00ff_ffff,
+                address_hover: 0x00f2_f6ff,
                 address_focused: 0x00ff_ffff,
-                address_border: 0x00d5_d9df,
+                address_border: 0x00d2_dcea,
                 text: 0x001d_1d1f,
                 text_inactive: 0x005e_6167,
                 icon: 0x004b_5058,
@@ -2455,13 +2517,13 @@ impl Palette {
                 menu_separator: 0x00e2_e4e8,
             },
             ChromeTheme::Dark => Self {
-                tab_strip: 0x001c_1c1e,
-                toolbar: 0x002c_2c2e,
+                tab_strip: 0x0012_1a28,
+                toolbar: 0x0020_2a3b,
                 tab_hover: 0x003a_3a3c,
                 tab_pressed: 0x0048_484a,
                 button_hover: 0x003a_3a3c,
                 button_pressed: 0x0048_484a,
-                address: 0x001f_1f21,
+                address: 0x0013_1b29,
                 address_hover: 0x0024_2426,
                 address_focused: 0x001a_1a1c,
                 address_border: 0x003d_3d40,
@@ -3005,6 +3067,37 @@ mod tests {
     }
 
     #[test]
+    fn menu_is_reachable_at_the_right_edge_at_each_scale() {
+        let tabs = TabModel::new("One", "render://home");
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let mut layout = ChromeLayout::new(
+                (560.0 * scale) as u32,
+                (360.0 * scale) as u32,
+                scale,
+                tabs.tabs(),
+            );
+            for forward in [true, false] {
+                layout.set_forward_available(forward);
+                let settings = layout
+                    .buttons
+                    .iter()
+                    .find(|b| b.button == ToolbarButton::Menu)
+                    .unwrap();
+                let bounds = settings.bounds;
+                assert!(bounds.x > layout.address.x + layout.address.width);
+                assert_eq!(
+                    layout.hit_test(Point {
+                        x: bounds.x + bounds.width / 2.0,
+                        y: bounds.y + bounds.height / 2.0
+                    }),
+                    HitTarget::Toolbar(ToolbarButton::Menu)
+                );
+                assert_eq!(settings.button.navigation_intent(), None);
+            }
+        }
+    }
+
+    #[test]
     fn address_rounding_is_stable_at_fractional_dpi() {
         let tabs = TabModel::new("One", "about:home");
         for (scale, width, height) in [(1.25, 1_000, 750), (1.5, 1_200, 900)] {
@@ -3313,7 +3406,7 @@ mod tests {
             .expect("reload");
         let sample = Point {
             x: reload.bounds.x + 4.0,
-            y: reload.bounds.y + 4.0,
+            y: reload.bounds.y + reload.bounds.height * 0.5,
         };
         let index = sample.y as usize * layout.content.width as usize + sample.x as usize;
         let hovered = paint_test_frame(

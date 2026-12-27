@@ -394,6 +394,9 @@ pub struct Page {
     document: Document,
     runtime: JsRuntime,
     event_loop: EventLoop<PageTask>,
+    // Report task results and publish invalidation only after the entire
+    // checkpoint. This includes the watched event's native default action.
+    suspended_executions: Vec<PageExecution>,
     invalidation: InvalidationCursor,
     snapshot: Option<DocumentRenderOutput>,
     render_options: DocumentRenderOptions,
@@ -513,6 +516,7 @@ impl Page {
             runtime,
             canvas,
             event_loop,
+            suspended_executions: Vec::new(),
             invalidation,
             snapshot: None,
             render_options: options.render,
@@ -569,6 +573,7 @@ impl Page {
             canvas,
             runtime,
             event_loop,
+            suspended_executions: Vec::new(),
             invalidation,
             snapshot: Some(snapshot),
             render_options: options.render,
@@ -640,6 +645,10 @@ impl Page {
         let result = self
             .runtime
             .traverse_history(self.document.dom_mut(), url, state);
+        // Traversal runs outside a queued page task. Include promise callbacks
+        // and timers scheduled by popstate listeners in the next event loop turn.
+        self.drain_runtime_microtasks();
+        self.schedule_runtime_timers();
         // A handler's `document.title` assignment reaches the DOM at the end of
         // a turn; this dispatch is not a turn, so it syncs the title itself.
         self.sync_script_title();
@@ -737,6 +746,13 @@ impl Page {
         &self.event_loop
     }
 
+    /// A host time slice ended between callbacks of one logical turn. Pump
+    /// again before delivering external callbacks or publishing a new frame.
+    #[must_use]
+    pub const fn has_suspended_checkpoint(&self) -> bool {
+        self.event_loop.has_suspended_checkpoint()
+    }
+
     #[must_use]
     /// Returns the most recently completed synchronous render snapshot.
     ///
@@ -823,13 +839,15 @@ impl Page {
     }
 
     fn refresh_runtime_job_roots(&mut self) {
-        if !self.runtime.uses_media_source_tasks() {
-            return;
-        }
+        let include_media = self.runtime.uses_media_source_tasks();
         self.runtime.set_external_microtask_roots(
             self.event_loop
                 .microtask_payloads()
-                .chain(self.event_loop.ready_task_payloads())
+                .chain(
+                    self.event_loop
+                        .ready_task_payloads()
+                        .take(if include_media { usize::MAX } else { 0 }),
+                )
                 .filter_map(|payload| {
                     if let PageTask::JsMicrotask(job) = payload {
                         Some(job)
@@ -1255,8 +1273,10 @@ impl Page {
         backends: DocumentBackends<'_>,
     ) -> Result<PagePumpOutcome, PageError> {
         self.event_loop.advance_time_to(now)?;
-        self.advance_video_playback();
-        self.sync_web_animations(now);
+        if !self.has_suspended_checkpoint() {
+            self.advance_video_playback();
+            self.sync_web_animations(now);
+        }
         let mut executed_turns = 0;
         let mut rendered_turns = 0;
         let mut task_results = Vec::new();
@@ -1374,13 +1394,11 @@ impl Page {
         self.pump_at_most_without_render_until(now, turn_budget, None)
     }
 
-    /// Pump at most `turn_budget` turns, stopping between turns when `deadline`
-    /// has passed.
-    ///
-    /// The deadline is a scheduler budget, not a script timeout: a turn already
-    /// running is never interrupted. It bounds how many independent tasks one
-    /// event-loop pass can execute when a page queues a long chain of small
-    /// scripts, so painting and input cannot wait behind an unbounded chain.
+    /// Pump at most `turn_budget` turns, checking the deadline between tasks
+    /// and microtasks. Individual callbacks always run to completion. A yield
+    /// can return zero completed turns with a suspended checkpoint. The next
+    /// pump resumes that checkpoint before any other task. Unwatched user
+    /// interactions stay synchronous for hosts that consume defaults inline.
     ///
     /// # Errors
     ///
@@ -1411,10 +1429,11 @@ impl Page {
         self.event_loop.advance_time_to(now)?;
         // Presentation clocks advance even without a raster; the frame store
         // marks itself dirty for the next rendering pass.
-        self.advance_video_playback();
-        // CSS animations and WAAPI share this document timestamp. Tick before
-        // tasks so a frame with no task still samples the running animation.
-        self.sync_web_animations(now);
+        if !self.has_suspended_checkpoint() {
+            self.advance_video_playback();
+            // Avoid introducing an animation callback between promise jobs.
+            self.sync_web_animations(now);
+        }
         let mut executed_turns = 0;
         let mut rendered_turns = 0;
         let mut task_results = Vec::new();
@@ -1422,7 +1441,7 @@ impl Page {
             if executed_turns > 0 && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 break;
             }
-            let Some(outcome) = self.run_one_turn_without_render()? else {
+            let Some(outcome) = self.run_turn_slice(None, deadline, stop_after)? else {
                 break;
             };
             executed_turns += 1;
@@ -1438,7 +1457,9 @@ impl Page {
                 break;
             }
         }
-        self.drain_runtime_microtasks();
+        if !self.has_suspended_checkpoint() {
+            self.drain_runtime_microtasks();
+        }
         Ok(PagePumpOutcome {
             executed_turns,
             rendered_turns,
@@ -1644,6 +1665,23 @@ impl Page {
         self.run_one_turn_with_backends(None)
     }
 
+    /// Run a single turn with a cooperative deadline, retaining the full
+    /// execution list across slices. Hosts that need per-microtask diagnostics
+    /// can use this instead of the summarized bounded pump. On `Ok(None)`,
+    /// check [`Self::has_suspended_checkpoint`] to distinguish a yield from
+    /// an idle queue. A watched user-interaction task can yield because its
+    /// native default action waits for the host to receive the completed turn.
+    ///
+    /// # Errors
+    /// Returns an invalidation lineage error from the completed turn.
+    pub fn run_one_turn_without_render_until(
+        &mut self,
+        deadline: Option<Instant>,
+        watched_task: Option<TaskId>,
+    ) -> Result<Option<PageTurnOutcome>, PageError> {
+        self.run_turn_slice(None, deadline, watched_task)
+    }
+
     /// Run task -> microtask checkpoint -> rendering opportunity.
     ///
     /// # Errors
@@ -1717,13 +1755,24 @@ impl Page {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn run_one_turn_with_backends(
         &mut self,
         backends: Option<DocumentBackends<'_>>,
     ) -> Result<Option<PageTurnOutcome>, PageError> {
-        self.advance_video_playback();
-        let mut executions = Vec::new();
+        self.run_turn_slice(backends, None, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn run_turn_slice(
+        &mut self,
+        backends: Option<DocumentBackends<'_>>,
+        deadline: Option<Instant>,
+        watched_task: Option<TaskId>,
+    ) -> Result<Option<PageTurnOutcome>, PageError> {
+        if !self.has_suspended_checkpoint() {
+            self.advance_video_playback();
+        }
+        let mut executions = std::mem::take(&mut self.suspended_executions);
         let event_loop = &mut self.event_loop;
         let runtime = &mut self.runtime;
         let document = &mut self.document;
@@ -1733,7 +1782,10 @@ impl Page {
         let js_timers = &mut self.js_timers;
 
         let Some(event_loop_outcome) =
-            event_loop.run_one_turn(document.dom_mut(), |runnable, scheduler, dom| {
+            event_loop.run_one_turn_until(document.dom_mut(), |task| {
+                (task.source != TaskSource::UserInteraction || watched_task == Some(task.id))
+                    && deadline.is_some_and(|limit| Instant::now() >= limit)
+            }, |runnable, scheduler, dom| {
                 // Callbacks of microtasks queued behind this runnable live
                 // only in the event loop; register them as collector roots.
                 let media_task_limit = if runtime.uses_media_source_tasks() { usize::MAX } else { 0 };
@@ -1842,6 +1894,12 @@ impl Page {
                 }
             })
         else {
+            if event_loop.has_suspended_checkpoint() {
+                self.suspended_executions = executions;
+                // The last callback may have queued new jobs after its GC
+                // roots were installed. The host can collect before resuming.
+                self.refresh_runtime_job_roots();
+            }
             return Ok(None);
         };
 
@@ -2603,6 +2661,104 @@ mod tests {
         assert_eq!(stopped.task_results[0].0, watched);
         let remaining = page.pump_at_most_without_render(Duration::ZERO, 8).unwrap();
         assert_eq!(remaining.task_results[0].0, last);
+    }
+
+    #[test]
+    fn checkpoint_yield_preserves_fifo_gc_and_timer_order() {
+        let mut page = Page::new("<p id=log></p>");
+        let first = page
+            .queue_script(
+                "const log = document.getElementById('log');
+             log.textContent = 'S';
+             queueMicrotask(function() {
+                 log.textContent += 'A';
+                 queueMicrotask(function() { log.textContent += 'C'; });
+             });
+             Promise.resolve().then(function() { log.textContent += 'B'; });
+             setTimeout(function() { log.textContent += 'T'; }, 0);",
+            )
+            .unwrap();
+        let second = page.queue_script("log.textContent += 'D';").unwrap();
+        // An expired deadline deterministically permits one runnable per call.
+        // A forced GC after every slice also covers the nested callback C.
+        for expected in ["S", "SA", "SAB"] {
+            let outcome = page
+                .pump_at_most_without_render_until(
+                    Duration::ZERO,
+                    8,
+                    Some(std::time::Instant::now()),
+                )
+                .unwrap();
+            assert_eq!(outcome.executed_turns, 0);
+            assert!(outcome.task_results.is_empty());
+            assert!(page.has_suspended_checkpoint());
+            assert!(page.has_pending_immediate_work());
+            assert_eq!(text_of(page.document().dom(), "log"), expected);
+            page.runtime_mut().collect_garbage();
+        }
+        let done = page
+            .pump_at_most_without_render_until_task(Duration::from_secs(1), 8, None, Some(first))
+            .unwrap();
+        assert_eq!(done.executed_turns, 1);
+        assert_eq!(done.task_results[0].0, first);
+        assert!(!page.has_suspended_checkpoint());
+        assert_eq!(text_of(page.document().dom(), "log"), "SABC");
+        let rest = page
+            .pump_until_idle_without_render(Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(rest.task_results[0].0, second);
+        assert_eq!(text_of(page.document().dom(), "log"), "SABCDT");
+    }
+
+    #[test]
+    fn checkpoint_yield_keeps_cumulative_limits_source_bytes_and_render_cursor() {
+        let mut page = Page::with_options(
+            "<p id=log></p>",
+            PageOptions {
+                event_loop_limits: EventLoopLimits {
+                    max_microtasks_per_checkpoint: 2,
+                    ..EventLoopLimits::default()
+                },
+                ..PageOptions::default()
+            },
+        );
+        let initial = page.snapshot().revision;
+        let task = page
+            .queue_script("const log = document.getElementById('log'); log.textContent = 'start';")
+            .unwrap();
+        let job = "log.textContent += '!';";
+        for _ in 0..3 {
+            page.queue_microtask(PageTask::script(job)).unwrap();
+        }
+        for pending in [3, 2] {
+            let outcome = page
+                .pump_at_most_without_render_until(
+                    Duration::ZERO,
+                    1,
+                    Some(std::time::Instant::now()),
+                )
+                .unwrap();
+            assert_eq!(outcome.executed_turns, 0);
+            assert_eq!(page.snapshot().revision, initial);
+            assert_eq!(page.queued_script_source_bytes(), pending * job.len());
+        }
+        // A regular unbounded turn resumes the checkpoint even with no ready task.
+        let turn = page.run_one_turn_reference().unwrap().unwrap();
+        assert_eq!(turn.event_loop.task.id, task);
+        assert_eq!(turn.executions.len(), 3);
+        assert_eq!(
+            turn.event_loop.microtasks,
+            MicrotaskCheckpoint::ResourceLimitReached {
+                executed: 2,
+                discarded: 1
+            }
+        );
+        assert_eq!(turn.invalidation.from_revision, initial);
+        assert_eq!(turn.render.unwrap().previous_revision, Some(initial));
+        assert_eq!(page.queued_script_source_bytes(), 0);
+        assert_eq!(text_of(page.document().dom(), "log"), "start!!");
+        assert!(!page.has_pending_work());
+        assert!(!page.has_suspended_checkpoint());
     }
 
     #[test]

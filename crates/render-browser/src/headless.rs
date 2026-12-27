@@ -2,9 +2,8 @@
 //!
 //! The session owns one [`Page`] plus the browser resource loaders: external
 //! stylesheets, classic and module scripts, images, webfonts, `fetch()` and
-//! dynamic `import()`. Every transfer is synchronous on the calling thread, so
-//! the same code path works on a CI machine with no compositor, no graphics
-//! API and no native window.
+//! dynamic `import()`. The calling thread drives the page loop and publishes
+//! script-initiated transfers from a bounded set of background requests.
 //!
 //! Rendering happens through [`render_core::document::Document::render_with_interaction_and_transitions_and_frames`]
 //! on a snapshot of the page DOM. The returned raster surface is already in
@@ -22,11 +21,11 @@
     reason = "viewport/DPR values are small positive finite numbers, and the bools are independent pipeline stage flags"
 )]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use render_core::css::computed::ComputedStyle;
@@ -46,16 +45,17 @@ use render_core::import_map::ImportMap;
 use render_core::interaction::{FormEnctype, FormMethod, plan_form_submission};
 use render_core::js::{
     DocumentReadyState, DynamicModuleUnit, ElementRect, FetchCredentials, FetchOutcome,
-    FormSubmissionRequest,
+    FormSubmissionRequest, HistoryRequest, PendingFetch,
 };
 use render_core::layout::{LayoutOptions, PhysicalSize};
 use render_core::module_graph::{ModuleGraph, module_key};
+use render_core::navigation::{HistoryBehavior, HistoryEntry, NavigationLimits, SessionHistory};
 use render_core::page::{Page, PageDomEvent, PageJob, PageOptions};
 use render_core::paint::{CompositorCache, Surface};
 use render_core::script::ScriptDiscoveryLimits;
 use render_net::{
-    BatchOptions, CancelToken, CookieJar, FetchConfig, FetchRequest, FetchResult, Header,
-    HttpMethod, HttpProxyConfig, HttpTransport, Url,
+    BatchOptions, CancelToken, CookieJar, DEFAULT_PER_ORIGIN_CONCURRENCY, FetchConfig,
+    FetchRequest, FetchResult, Header, HttpMethod, HttpProxyConfig, HttpTransport, Url,
 };
 
 use crate::font_backend::SystemFontBackend;
@@ -286,18 +286,90 @@ pub fn write_surface_png(surface: &Surface, path: &Path) -> io::Result<()> {
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
+/// Keep at most one HTTP/1.1 origin's worth of response bodies alive, including
+/// completed transfers waiting for earlier cookies to be committed. A session
+/// may host many documents, each with its own fetch id namespace.
+struct PageFetchQueue {
+    waiting: VecDeque<PendingFetch>,
+    active: VecDeque<PageFetch>,
+    sender: mpsc::Sender<(u64, FetchResult)>,
+    receiver: mpsc::Receiver<(u64, FetchResult)>,
+    cancel: CancelToken,
+}
+
+impl Default for PageFetchQueue {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel();
+        Self {
+            waiting: VecDeque::new(),
+            active: VecDeque::new(),
+            sender,
+            receiver,
+            cancel: CancelToken::default(),
+        }
+    }
+}
+
+impl PageFetchQueue {
+    /// Cookie writes (including redirect hops) are committed in submission
+    /// order. Independent responses can pass an earlier stalled connection.
+    fn take_ready(&mut self, wait: Duration) -> Option<(u64, FetchCredentials, FetchResult)> {
+        if self.active.is_empty() {
+            return None;
+        }
+        let mut delay = wait;
+        loop {
+            if let Some(index) = self.active.iter().enumerate().position(|(i, fetch)| {
+                fetch.result.as_ref().is_some_and(|result| {
+                    i == 0
+                        || fetch.credentials == FetchCredentials::Omit
+                        || !result.as_ref().is_ok_and(|response| {
+                            response
+                                .headers
+                                .iter()
+                                .chain(response.redirects.iter().flat_map(|hop| &hop.headers))
+                                .any(|header| header.name.eq_ignore_ascii_case("set-cookie"))
+                        })
+                })
+            }) {
+                let fetch = self.active.remove(index)?;
+                return Some((fetch.id, fetch.credentials, fetch.result?));
+            }
+            let (id, result) = self.receiver.recv_timeout(delay).ok()?;
+            self.active.iter_mut().find(|fetch| fetch.id == id)?.result = Some(result);
+            delay = Duration::ZERO;
+        }
+    }
+}
+
+impl Drop for PageFetchQueue {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+struct PageFetch {
+    id: u64,
+    credentials: FetchCredentials,
+    result: Option<FetchResult>,
+}
+
 struct HeadlessSession {
     options: HeadlessOptions,
     page: Page,
     page_options: PageOptions,
     base_url: Url,
+    history: SessionHistory,
+    traversals: VecDeque<isize>,
     transport: HttpTransport,
+    fetch_queue: PageFetchQueue,
     cookies: CookieJar,
     style_sheets: ExternalStyleSheets,
     attempted_styles: HashSet<ExternalStyleSheetKey>,
     images: ImageResources,
     attempted_images: HashSet<ImageResourceKey>,
     started_scripts: HashSet<NodeId>,
+    script_origins: HashMap<TaskId, ScriptOrigin>,
     import_map: ImportMap,
     fonts: Arc<SystemFontBackend>,
     font_loader: Arc<DocumentFontLoader>,
@@ -353,6 +425,10 @@ impl HeadlessSession {
         let transport = build_transport(options.proxy.as_deref())?;
         let mut cookies = CookieJar::default();
         let (html, final_url) = load_initial_document(&transport, &mut cookies, &options.url)?;
+        let mut initial = HistoryEntry::new(final_url.clone());
+        initial.document = Some(0);
+        let history = SessionHistory::new(initial, NavigationLimits::default())
+            .map_err(|error| error.to_string())?;
         let fonts = Arc::new(
             SystemFontBackend::load()
                 .map_err(|error| format!("could not load the system font backend: {error}"))?,
@@ -409,13 +485,17 @@ impl HeadlessSession {
             page,
             page_options,
             base_url: final_url,
+            history,
+            traversals: VecDeque::new(),
             transport,
+            fetch_queue: PageFetchQueue::default(),
             cookies,
             style_sheets: ExternalStyleSheets::default(),
             attempted_styles: HashSet::new(),
             images: ImageResources::default(),
             attempted_images: HashSet::new(),
             started_scripts: HashSet::new(),
+            script_origins: HashMap::new(),
             import_map: ImportMap::default(),
             fonts,
             font_loader,
@@ -458,37 +538,37 @@ impl HeadlessSession {
     }
 
     fn run(mut self) -> Result<HeadlessReport, String> {
-        let mut timed_out = false;
+        // Exhausting the cycle budget is also a timeout, even on a fast page.
+        let mut timed_out = true;
         for _ in 0..MAX_SETTLE_CYCLES {
             if self.expired() {
-                timed_out = true;
                 break;
             }
             let mut activity = false;
             activity |= self.apply_stylesheets();
             if self.expired() {
-                timed_out = true;
                 break;
             }
             activity |= self.apply_scripts()?;
             self.sync_cookies();
-            activity |= self.service_page_fetches();
+            activity |= self.service_page_fetches(Duration::ZERO);
             activity |= self.service_dynamic_imports();
             activity |= self.run_page_turns(PAGE_TURN_BUDGET);
             activity |= self.apply_scroll_requests();
             self.sync_cookies();
             // A fetch resolved by `settle_fetch` can itself queue another one.
-            activity |= self.service_page_fetches();
+            activity |= self.service_page_fetches(Duration::ZERO);
+            if self.apply_history()? {
+                continue;
+            }
             if let Some(load) = self.take_requested_navigation() {
                 if self.expired() {
-                    timed_out = true;
                     break;
                 }
                 self.navigate(&load)?;
                 continue;
             }
             if self.expired() {
-                timed_out = true;
                 break;
             }
 
@@ -513,15 +593,12 @@ impl HeadlessSession {
 
             let now = Instant::now();
             if now >= self.deadline {
-                timed_out = true;
                 break;
             }
             let remaining = self.deadline.saturating_duration_since(now);
-            let elapsed = self.created_at.elapsed();
+            let elapsed = self.document_started_at.elapsed();
             let mut wake: Option<Duration> = None;
-            if let Some(next) = self.page.next_wake_deadline()
-                && next >= elapsed
-            {
+            if let Some(next) = self.page.next_wake_deadline() {
                 let delay = next.saturating_sub(elapsed);
                 if delay <= remaining {
                     wake = Some(delay);
@@ -532,13 +609,19 @@ impl HeadlessSession {
             {
                 wake = Some(wake.map_or(delay, |current| current.min(delay)));
             }
+            if !self.fetch_queue.active.is_empty() {
+                self.service_page_fetches(wake.unwrap_or(remaining));
+                continue;
+            }
             if let Some(delay) = wake {
                 std::thread::sleep(delay.min(MAX_TIMER_SLEEP));
                 continue;
             }
+            timed_out = false;
             break;
         }
 
+        self.fetch_queue = PageFetchQueue::default();
         self.finish_rendering(timed_out)?;
         let output = self
             .last_render
@@ -587,6 +670,9 @@ impl HeadlessSession {
                 page_activity |= self.advance_ready_state();
                 page_activity |= self.run_page_turns(8);
                 self.sync_cookies();
+                if self.apply_history()? {
+                    continue;
+                }
                 if let Some(load) = self.take_requested_navigation()
                     && !self.expired()
                 {
@@ -626,6 +712,64 @@ impl HeadlessSession {
         self.page.runtime_mut().set_document_cookies(&header);
     }
 
+    fn sync_history_position(&mut self) {
+        self.page
+            .runtime_mut()
+            .set_history_position(self.history.current_index().get(), self.history.len());
+    }
+
+    /// Apply synchronous history writes before traversing. A popstate handler
+    /// can enqueue another traversal, so process at most one per pump cycle.
+    fn apply_history(&mut self) -> Result<bool, String> {
+        let requests = self.page.runtime_mut().take_pending_history_requests();
+        if requests.is_empty() && self.traversals.is_empty() {
+            return Ok(false);
+        }
+        let serial = self.history.current().document;
+        for request in requests {
+            let replace = matches!(request, HistoryRequest::Replace { .. });
+            match request {
+                HistoryRequest::Go { delta } => self.traversals.push_back(delta),
+                HistoryRequest::Push { url, state } | HistoryRequest::Replace { url, state } => {
+                    let mut entry =
+                        HistoryEntry::new(Url::parse(&url).map_err(|error| error.to_string())?);
+                    entry.document = serial;
+                    entry.state = state;
+                    if replace {
+                        self.history.replace(entry)
+                    } else {
+                        self.history.push(entry)
+                    }
+                    .map_err(|error| error.to_string())?;
+                }
+            }
+        }
+        self.base_url = self.history.current().url.clone();
+        self.sync_history_position();
+        if let Some(delta) = self.traversals.pop_front()
+            && let Some(entry) = self.history.go(delta).cloned()
+        {
+            if delta == 0 || entry.document != serial {
+                let mut load = DocumentLoad::get(entry.url);
+                load.history = HistoryBehavior::Reload;
+                self.navigate(&load)?;
+                return Ok(true);
+            }
+            self.sync_history_position();
+            self.base_url = entry.url;
+            if let Err(error) = self
+                .page
+                .traverse_same_document(&self.base_url, entry.state.as_deref())
+            {
+                self.script_runtime_errors += 1;
+                eprintln!("render-headless: popstate dispatch failed: {error}");
+            }
+        }
+        self.refresh_geometry_context();
+        self.needs_render = true;
+        Ok(true)
+    }
+
     /// The newest navigation requested by page script or a due meta refresh.
     fn take_requested_navigation(&mut self) -> Option<DocumentLoad> {
         if self.navigation_limit_reached {
@@ -636,7 +780,13 @@ impl HeadlessSession {
         let navigations = self.page.runtime_mut().take_pending_navigations();
         if let Some(request) = navigations.into_iter().next_back() {
             match Url::parse(&request.url) {
-                Ok(url) => return Some(DocumentLoad::get(url)),
+                Ok(url) => {
+                    let mut load = DocumentLoad::get(url);
+                    if request.replace {
+                        load.history = HistoryBehavior::Replace;
+                    }
+                    return Some(load);
+                }
                 Err(error) => {
                     eprintln!(
                         "render-headless: ignoring invalid script navigation URL {:?}: {error}",
@@ -699,7 +849,24 @@ impl HeadlessSession {
         }
         let (html, final_url) = load_document(&self.transport, &mut self.cookies, load)?;
         self.navigations = self.navigations.saturating_add(1);
+        let mut entry = HistoryEntry::new(final_url.clone());
+        entry.document = Some(u64::try_from(self.navigations).expect("bounded navigation count"));
+        if load.history == HistoryBehavior::Reload && final_url == load.url {
+            entry.state.clone_from(&self.history.current().state);
+        }
+        if load.history == HistoryBehavior::Push {
+            self.history.push(entry)
+        } else {
+            self.history.replace(entry)
+        }
+        .map_err(|error| error.to_string())?;
+        self.traversals.clear();
         self.reset_document(&html, final_url);
+        self.sync_history_position();
+        self.page
+            .runtime_mut()
+            .restore_history_state(self.history.current().state.as_deref())
+            .map_err(|error| error.to_string())?;
         Ok(())
     }
 
@@ -707,6 +874,7 @@ impl HeadlessSession {
     /// font backend and the overall audit deadline. Every per-document cache
     /// and lifecycle flag starts over; counters aggregate over the audit.
     fn reset_document(&mut self, html: &str, final_url: Url) {
+        self.fetch_queue = PageFetchQueue::default();
         let page_options = self.page_options;
         self.page = Page::with_options_and_url_unrendered(html, page_options, &final_url);
         self.page.runtime_mut().install_viewport(
@@ -724,6 +892,7 @@ impl HeadlessSession {
         self.images = ImageResources::default();
         self.attempted_images.clear();
         self.started_scripts.clear();
+        self.script_origins.clear();
         self.scroll_x = 0.0;
         self.scroll_y = 0.0;
         self.import_map = ImportMap::default();
@@ -992,7 +1161,8 @@ impl HeadlessSession {
                 (task, (owner, source_order, final_url))
             })
             .collect();
-        self.run_script_batch(&task_origins);
+        self.script_origins.extend(task_origins);
+        self.run_script_batch();
         if timing {
             eprintln!(
                 "render-headless script batch total={:?} executed={}",
@@ -1049,7 +1219,23 @@ impl HeadlessSession {
         changed
     }
 
-    fn run_script_batch(&mut self, task_origins: &HashMap<TaskId, ScriptOrigin>) {
+    // A task can be followed by any number of promise reactions. Consume its
+    // origin once, even when the script ran in a later page turn after yielding.
+    fn record_script_task(&mut self, job: &PageJob) -> Option<ScriptOrigin> {
+        let PageJob::Task { id, .. } = job else {
+            return None;
+        };
+        let origin = self.script_origins.remove(id)?;
+        if origin.2.is_some() {
+            self.scripts_executed = self.scripts_executed.saturating_add(1);
+            let _ = self
+                .page
+                .queue_dom_event(PageDomEvent::new(origin.0, "load"));
+        }
+        Some(origin)
+    }
+
+    fn run_script_batch(&mut self) {
         let started = Instant::now();
         for _ in 0..SCRIPT_BATCH_TURN_BUDGET {
             if started.elapsed() >= SCRIPT_BATCH_TIME_BUDGET || self.expired() {
@@ -1060,14 +1246,11 @@ impl HeadlessSession {
                 Ok(Some(turn)) => {
                     let timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
                     let execution_count = turn.executions.len();
-                    let mut origin = None;
                     for execution in turn.executions {
-                        if let PageJob::Task { id, .. } = execution.job {
-                            origin = task_origins.get(&id).cloned();
-                        }
+                        let origin = self.record_script_task(&execution.job);
                         if timing {
                             let label = origin.as_ref().map_or_else(
-                                || "inline".to_owned(),
+                                || format!("{:?}", execution.job),
                                 |(_, order, url)| {
                                     url.as_ref().map_or_else(
                                         || format!("inline:{order}"),
@@ -1082,10 +1265,6 @@ impl HeadlessSession {
                                 label,
                                 execution.result.is_ok(),
                             );
-                        }
-                        if let Some((owner, _, Some(_))) = &origin {
-                            self.scripts_executed = self.scripts_executed.saturating_add(1);
-                            let _ = self.page.queue_dom_event(PageDomEvent::new(*owner, "load"));
                         }
                         if let Err(error) = execution.result {
                             self.script_runtime_errors =
@@ -1104,49 +1283,76 @@ impl HeadlessSession {
         self.note_page_change();
     }
 
-    fn service_page_fetches(&mut self) -> bool {
+    /// Dispatch a snapshot. Only an otherwise idle page may wait, up to its next wake-up.
+    /// Requests enqueued by callbacks yield to timers and document events.
+    fn service_page_fetches(&mut self, wait: Duration) -> bool {
+        if self.expired() {
+            return false;
+        }
+        self.fetch_queue
+            .waiting
+            .extend(self.page.take_pending_fetch_requests());
         let mut activity = false;
-        loop {
-            let pending = self.page.take_pending_fetch_requests();
-            if pending.is_empty() {
+        while self.fetch_queue.active.len() < DEFAULT_PER_ORIGIN_CONCURRENCY {
+            let Some(request) = self.fetch_queue.waiting.pop_front() else {
+                break;
+            };
+            let id = request.id;
+            let credentials = request.credentials;
+            let result = self
+                .start_page_fetch(request)
+                .err()
+                .map(|error| Err(render_net::FetchError::Transport(error)));
+            self.fetch_queue.active.push_back(PageFetch {
+                id,
+                credentials,
+                result,
+            });
+            activity = true;
+        }
+        let mut wait = wait.min(self.deadline.saturating_duration_since(Instant::now()));
+        while !self.expired() {
+            let Some((id, credentials, result)) = self.fetch_queue.take_ready(wait) else {
+                break;
+            };
+            if self.expired() {
                 break;
             }
-            activity = true;
-            for request in pending {
-                let outcome = self.execute_page_fetch(&request);
-                if let Err(error) = self.page.settle_fetch(request.id, outcome) {
-                    self.script_runtime_errors = self.script_runtime_errors.saturating_add(1);
-                    eprintln!(
-                        "render-headless: fetch settlement callback failed: {}",
-                        error.message()
-                    );
-                }
-                self.page_fetches = self.page_fetches.saturating_add(1);
+            let outcome = self.page_fetch_outcome(id, credentials, result);
+            wait = Duration::ZERO;
+            if let Err(error) = self.page.settle_fetch(id, outcome) {
+                self.script_runtime_errors = self.script_runtime_errors.saturating_add(1);
+                eprintln!(
+                    "render-headless: fetch settlement callback failed: {}",
+                    error.message()
+                );
             }
+            self.page_fetches = self.page_fetches.saturating_add(1);
+            self.sync_cookies();
+            activity = true;
         }
-        self.page.drain_pending_microtasks();
         self.note_page_change();
         activity
     }
 
-    fn execute_page_fetch(
-        &mut self,
-        request: &render_core::js::PendingFetch,
-    ) -> Result<FetchOutcome, String> {
+    fn start_page_fetch(&self, request: PendingFetch) -> Result<(), String> {
         let target = Url::parse(&request.url)
             .map_err(|error| format!("fetch URL {:?} is invalid: {error}", request.url))?;
         let method = HttpMethod::from_wire(&request.method)
             .ok_or_else(|| format!("unsupported fetch method {:?}", request.method))?;
-        let mut outgoing = FetchRequest::new(method, target.clone()).with_accept("*/*");
-        for (name, value) in &request.headers {
-            if !is_forbidden_request_header(name) {
-                outgoing = outgoing.with_header(name.clone(), value.clone());
+        let same_origin = self.base_url.origin() == target.origin();
+        let mut outgoing = FetchRequest::new(method, target).with_accept("*/*");
+        for (name, value) in request.headers {
+            if !is_forbidden_request_header(&name) {
+                outgoing = outgoing.with_header(name, value);
             }
         }
-        if let Some(body) = &request.body {
-            outgoing = outgoing.with_body(body.clone().into_bytes());
+        if !same_origin {
+            outgoing = outgoing.with_header("Origin", self.base_url.origin().ascii_serialization());
         }
-        let same_origin = self.base_url.origin() == target.origin();
+        if let Some(body) = request.body {
+            outgoing = outgoing.with_body(body.into_bytes());
+        }
         let send_cookies = match request.credentials {
             FetchCredentials::Omit => false,
             FetchCredentials::SameOrigin => same_origin,
@@ -1155,23 +1361,55 @@ impl HeadlessSession {
         if send_cookies {
             outgoing = self.cookies.decorate_request(outgoing);
         }
-        let response = self
-            .transport
-            .fetch(&outgoing, &CancelToken::default())
+        let sender = self.fetch_queue.sender.clone();
+        let transport = self.transport.clone();
+        let cancel = self.fetch_queue.cancel.clone();
+        std::thread::Builder::new()
+            .name("headless-fetch".to_owned())
+            .spawn(move || {
+                let _ = sender.send((request.id, transport.fetch(&outgoing, &cancel)));
+            })
             .map_err(|error| error.to_string())?;
-        if send_cookies {
-            let _ = self.cookies.absorb_response(&response);
+        Ok(())
+    }
+
+    fn page_fetch_outcome(
+        &mut self,
+        id: u64,
+        credentials: FetchCredentials,
+        result: FetchResult,
+    ) -> Result<FetchOutcome, String> {
+        let response = result.map_err(|error| error.to_string())?;
+        let origin = self.base_url.origin();
+        let include = credentials == FetchCredentials::Include;
+        let inline_media = response.requested_url.scheme() == "data"
+            && self.page.runtime().is_pending_video_fetch(id);
+        let mut cross_origin = false;
+        for (url, headers) in response
+            .redirects
+            .iter()
+            .map(|hop| (&hop.url, &hop.headers))
+            .chain(std::iter::once((&response.final_url, &response.headers)))
+        {
+            cross_origin |= !inline_media && url.origin() != origin;
+            if include || (!cross_origin && credentials == FetchCredentials::SameOrigin) {
+                for header in headers {
+                    if header.name.eq_ignore_ascii_case("set-cookie")
+                        && let Ok(value) = std::str::from_utf8(&header.value)
+                    {
+                        let _ = self.cookies.set_cookie(url, value);
+                    }
+                }
+            }
+            if cross_origin && !cors_response_allows(headers, &self.base_url, include) {
+                return Err(BLOCKED_BY_CORS.to_owned());
+            }
         }
-        let inline_media =
-            target.scheme() == "data" && self.page.runtime().is_pending_video_fetch(request.id);
-        let cross_origin = !same_origin && !inline_media;
-        if cross_origin && !cors_response_allows(&response.headers, &self.base_url) {
-            return Err(BLOCKED_BY_CORS.to_owned());
-        }
+        self.sync_cookies();
         Ok(FetchOutcome {
             status: response.status.as_u16(),
             status_text: String::new(),
-            headers: exposed_response_headers(&response.headers, cross_origin),
+            headers: exposed_response_headers(&response.headers, cross_origin, include),
             body: response.body,
         })
     }
@@ -1414,7 +1652,6 @@ impl HeadlessSession {
                 || self.styles_pending
                 || self.scripts_pending
                 || self.page.has_pending_immediate_work()
-                || !self.page.pending_fetch_queue_empty()
                 || !self.page.pending_module_load_queue_empty()
             {
                 return false;
@@ -1436,7 +1673,6 @@ impl HeadlessSession {
                 || self.images_pending
                 || self.fonts_pending
                 || self.page.has_pending_immediate_work()
-                || !self.page.pending_fetch_queue_empty()
                 || !self.page.pending_module_load_queue_empty()
             {
                 return false;
@@ -1698,6 +1934,7 @@ impl HeadlessSession {
                 Ok(Some(turn)) => {
                     activity = true;
                     for execution in turn.executions {
+                        self.record_script_task(&execution.job);
                         if let Err(error) = execution.result {
                             self.script_runtime_errors =
                                 self.script_runtime_errors.saturating_add(1);
@@ -1944,6 +2181,7 @@ struct DocumentLoad {
     url: Url,
     method: HttpMethod,
     body: Option<Vec<u8>>,
+    history: HistoryBehavior,
 }
 
 impl DocumentLoad {
@@ -1952,6 +2190,7 @@ impl DocumentLoad {
             url,
             method: HttpMethod::Get,
             body: None,
+            history: HistoryBehavior::Push,
         }
     }
 
@@ -1960,6 +2199,7 @@ impl DocumentLoad {
             url,
             method: HttpMethod::Post,
             body: Some(body),
+            history: HistoryBehavior::Push,
         }
     }
 }
@@ -2165,29 +2405,43 @@ fn is_forbidden_request_header(name: &str) -> bool {
 
 const BLOCKED_BY_CORS: &str = "network: blocked by the CORS policy";
 
-fn cors_response_allows(headers: &[Header], page_url: &Url) -> bool {
-    let origin = page_url.origin().ascii_serialization();
-    let mut values = headers
-        .iter()
-        .filter(|header| {
-            header
-                .name
-                .eq_ignore_ascii_case("access-control-allow-origin")
-        })
-        .map(|header| String::from_utf8_lossy(&header.value).trim().to_owned());
-    match (values.next(), values.next()) {
-        (Some(value), None) => value == "*" || value == origin,
+fn cors_response_allows(headers: &[Header], page_url: &Url, include: bool) -> bool {
+    let single_value = |name: &str| {
+        let mut values = headers
+            .iter()
+            .filter(|header| header.name.eq_ignore_ascii_case(name));
+        let first = std::str::from_utf8(&values.next()?.value).ok()?.trim();
+        values.next().is_none().then_some(first)
+    };
+    match single_value("access-control-allow-origin") {
+        Some("*") => !include,
+        Some(origin) if origin == page_url.origin().ascii_serialization() => {
+            !include || single_value("access-control-allow-credentials") == Some("true")
+        }
         _ => false,
     }
 }
 
-fn exposed_response_headers(headers: &[Header], cross_origin: bool) -> Vec<(String, String)> {
+fn exposed_response_headers(
+    headers: &[Header],
+    cross_origin: bool,
+    include: bool,
+) -> Vec<(String, String)> {
     headers
         .iter()
         .filter(|header| {
+            !header.name.eq_ignore_ascii_case("set-cookie")
+                && !header.name.eq_ignore_ascii_case("set-cookie2")
+        })
+        .filter(|header| {
             !cross_origin
                 || is_safelisted_response_header(&header.name)
-                || list_allows(headers, "access-control-expose-headers", &header.name)
+                || list_allows(
+                    headers,
+                    "access-control-expose-headers",
+                    &header.name,
+                    !include,
+                )
         })
         .map(|header| {
             (
@@ -2211,7 +2465,7 @@ fn is_safelisted_response_header(name: &str) -> bool {
     )
 }
 
-fn list_allows(headers: &[Header], list_name: &str, item: &str) -> bool {
+fn list_allows(headers: &[Header], list_name: &str, item: &str, wildcard: bool) -> bool {
     headers
         .iter()
         .filter(|header| header.name.eq_ignore_ascii_case(list_name))
@@ -2222,7 +2476,7 @@ fn list_allows(headers: &[Header], list_name: &str, item: &str) -> bool {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         })
-        .any(|candidate| candidate == "*" || candidate.eq_ignore_ascii_case(item))
+        .any(|candidate| (wildcard && candidate == "*") || candidate.eq_ignore_ascii_case(item))
 }
 
 fn runtime_limits() -> render_core::js::RuntimeLimits {

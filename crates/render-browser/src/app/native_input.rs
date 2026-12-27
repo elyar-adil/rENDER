@@ -35,6 +35,10 @@ pub(crate) struct Press {
 
 #[derive(Debug)]
 pub(super) enum Completion {
+    ContextMenu {
+        target: NodeId,
+        position: Point,
+    },
     None,
     Press(Press),
     Release {
@@ -348,6 +352,14 @@ impl BrowserApp {
             return;
         }
         match work.completion {
+            Completion::ContextMenu { target, position } => {
+                if allowed
+                    && self.native_target_live(work.origin, target)
+                    && !self.left_pointer_down
+                {
+                    self.open_page_menu(position);
+                }
+            }
             Completion::Press(press) => {
                 if allowed && self.native_target_live(press.origin, press.target) {
                     self.apply_native_press(press);

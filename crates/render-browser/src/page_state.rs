@@ -22,7 +22,7 @@ use render_core::css::transition::TransitionState;
 use render_core::document::DocumentRenderOptions;
 use render_core::document::ExternalStyleSheetKey;
 use render_core::document::ExternalStyleSheets;
-use render_core::event_loop::TaskId;
+use render_core::event_loop::{TaskId, TaskSource};
 use render_core::image::ImageResourceKey;
 use render_core::image::ImageResources;
 use render_core::import_map::ImportMap;
@@ -47,6 +47,7 @@ use render_core::page::PageError;
 use render_core::page::PageJob;
 use render_core::page::PageOptions;
 use render_core::page::PagePumpOutcome;
+use render_core::page::PageTask;
 use render_core::paint::Color;
 use render_core::paint::CompositorCache;
 use render_core::paint::DisplayList;
@@ -75,21 +76,11 @@ use winit::dpi::PhysicalSize as WindowSize;
 /// pump instead.
 const SCRIPT_BATCH_TURN_BUDGET: usize = 1_024;
 
-/// Wall-clock slice for one event-loop pass. A single script turn is never
-/// interrupted (that would require resumable interpreter state), but a page
-/// that queues an unbounded chain of independent tasks cannot keep the UI
-/// thread inside one pass.
-const PAGE_TURN_TIME_BUDGET: Duration = Duration::from_millis(24);
+/// Wall-clock slice for one page pass. The pump can yield between callbacks
+/// of a promise chain. Each individual JS callback runs to completion.
+pub(super) const PAGE_TURN_TIME_BUDGET: Duration = Duration::from_millis(24);
 
-/// Wall-clock slice for one prepared classic-script batch. Once it expires the
-/// remaining turns stay queued and drain through the bounded page pump.
-/// Wall-clock slice for one classic-script batch on the window thread.
-///
-/// The turn-count budget alone lets a batch run for half a second, and input
-/// arriving in that window is not handled until it ends. 150 ms keeps a wheel
-/// or pointer event from waiting behind a large bundle while still amortizing
-/// the per-batch setup enough to finish a page in a handful of turns.
-const SCRIPT_BATCH_TIME_BUDGET: Duration = Duration::from_millis(150);
+type ScriptOrigin = (render_core::dom::NodeId, usize, Option<Url>);
 
 #[allow(
     clippy::struct_excessive_bools,
@@ -144,6 +135,8 @@ pub(super) struct PageState {
     pub(super) pending_style_sheets: Option<PendingStyleSheets>,
     pub(super) scripts_resolved: bool,
     pub(super) pending_scripts: Option<PendingScripts>,
+    pub(super) compiling_scripts:
+        Option<std::sync::mpsc::Receiver<(ScriptFetchPlan, ScriptBatchPreparation)>>,
     /// The document's import map, kept after the initial script plan so later
     /// dynamic imports resolve the same bare specifiers.
     pub(super) module_import_map: ImportMap,
@@ -154,6 +147,10 @@ pub(super) struct PageState {
     /// execution, not fetching, so the batch waits here in document order
     /// until the stylesheets resolve.
     pub(super) held_scripts: Option<ScriptBatchPreparation>,
+    // Only these tasks block further script discovery and DOMContentLoaded.
+    // Unrelated timers and native input retain their normal FIFO positions.
+    script_origins: HashMap<TaskId, ScriptOrigin>,
+    script_events: HashSet<TaskId>,
     pub(super) started_scripts: HashSet<render_core::dom::NodeId>,
 
     /// Modulepreload `<link>` elements whose `load` event has been queued.
@@ -203,6 +200,7 @@ pub(super) struct PageState {
     /// Retained compositor for scroll frames, when the scene is compositable.
     pub(super) compositor: Option<Arc<CompositorCache>>,
     pub(super) geometry: BTreeMap<u64, ElementRect>,
+    pub(super) hit_bands: std::cell::OnceCell<crate::content_interaction::HitBands>,
     pub(super) raster_background: Color,
     pub(super) scroll: PageScrollState,
     pub(super) history: SessionHistory,
@@ -422,6 +420,8 @@ impl PageState {
         );
         page.runtime_mut()
             .set_native_background_mse(std::env::var_os("RENDER_VIDEO_SYNC_DECODE").is_none());
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        page.runtime_mut().set_audio_output(crate::audio::open);
         let interaction =
             interaction_state::initial_state(page.document().dom(), &source.target.history_url());
         Self {
@@ -450,9 +450,12 @@ impl PageState {
             pending_style_sheets: None,
             scripts_resolved: false,
             pending_scripts: None,
+            compiling_scripts: None,
             module_import_map: ImportMap::default(),
             pending_dynamic_imports: Vec::new(),
             held_scripts: None,
+            script_origins: HashMap::new(),
+            script_events: HashSet::new(),
             started_scripts: HashSet::new(),
             modulepreload_links: HashSet::new(),
             initial_script_scan_completed: false,
@@ -471,6 +474,7 @@ impl PageState {
             paint_scene: None,
             compositor: None,
             geometry: BTreeMap::new(),
+            hit_bands: std::cell::OnceCell::new(),
             raster_background: DocumentRenderOptions::default().raster_background,
             scroll: PageScrollState::default(),
             history,
@@ -566,9 +570,13 @@ impl PageState {
             page_options(),
             &source.target.history_url(),
         );
+        self.script_origins.clear();
+        self.script_events.clear();
         self.page
             .runtime_mut()
             .set_native_background_mse(std::env::var_os("RENDER_VIDEO_SYNC_DECODE").is_none());
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        self.page.runtime_mut().set_audio_output(crate::audio::open);
         self.navigation.commit(source);
         // The new document gets a number of its own, and the entry being shown
         // now belongs to it. Entries made in the old document keep its number, so
@@ -615,6 +623,7 @@ impl PageState {
         self.paint_scene = None;
         self.compositor = None;
         self.geometry.clear();
+        self.hit_bands.take();
         self.scroll.reset();
         self.dom_revision = self.page.document().dom().revision().as_u64();
         self.external_styles_generation = 0;
@@ -975,6 +984,7 @@ impl PageState {
     }
 
     pub(super) fn cancel_scripts(&mut self) {
+        self.compiling_scripts = None;
         if let Some(pending) = self.pending_scripts.take() {
             pending.handle.cancel();
         }
@@ -1033,10 +1043,14 @@ impl PageState {
         self.page.runtime_mut().set_document_cookies(&header);
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "batch execution is one ordered queue/origin/event loop over prepared scripts"
-    )]
+    pub(super) fn has_pending_script_batch(&self) -> bool {
+        !self.script_origins.is_empty() || !self.script_events.is_empty()
+    }
+
+    pub(super) fn preparing_scripts(&self) -> bool {
+        self.pending_scripts.is_some() || self.compiling_scripts.is_some()
+    }
+
     pub(super) fn execute_script_batch(
         &mut self,
         preparation: ScriptBatchPreparation,
@@ -1045,6 +1059,21 @@ impl PageState {
         self.sync_geometry_interaction();
         self.sync_js_cookies(cookies);
         let revision_before_execution = self.page.document().dom().revision();
+        self.queue_script_batch(preparation);
+        let deadline = Instant::now() + PAGE_TURN_TIME_BUDGET;
+        if let Err(error) = self.pump_script_batch(SCRIPT_BATCH_TURN_BUDGET, Some(deadline)) {
+            eprintln!("render-browser page turn failed: {error}");
+        }
+        if self.page.has_suspended_checkpoint() {
+            return false;
+        }
+        self.sync_js_cookies(cookies);
+        let scroll_changed = self.apply_pending_scroll_requests();
+        self.dom_revision = self.page.document().dom().revision().as_u64();
+        self.page.document().dom().revision() != revision_before_execution || scroll_changed
+    }
+
+    fn queue_script_batch(&mut self, preparation: ScriptBatchPreparation) {
         self.fire_script_element_errors(&preparation.diagnostics);
         let mut origins = preparation
             .scripts
@@ -1109,69 +1138,96 @@ impl PageState {
                 );
             }
         }
-        let mut turns = 0_usize;
-        let started = Instant::now();
-        loop {
-            if turns >= SCRIPT_BATCH_TURN_BUDGET {
-                eprintln!(
-                    "render-browser script batch hit its {SCRIPT_BATCH_TURN_BUDGET}-turn budget; \
-                     remaining page work drains through the bounded page pump"
-                );
+        self.script_origins.extend(origins);
+    }
+
+    fn pump_script_batch(
+        &mut self,
+        turn_budget: usize,
+        deadline: Option<Instant>,
+    ) -> Result<PagePumpOutcome, PageError> {
+        let mut outcome = PagePumpOutcome {
+            executed_turns: 0,
+            rendered_turns: 0,
+            task_results: Vec::new(),
+        };
+        let watched = self.native_input_task.map(|(id, _)| id);
+        while self.has_pending_script_batch() && outcome.executed_turns < turn_budget {
+            if self
+                .native_input_task
+                .is_some_and(|(_, result)| result.is_some())
+                || (outcome.executed_turns > 0 && deadline.is_some_and(|d| Instant::now() >= d))
+            {
                 break;
             }
-            if turns > 0 && started.elapsed() >= SCRIPT_BATCH_TIME_BUDGET {
-                eprintln!(
-                    "render-browser script batch yielded after {turns} turns and \
-                     {SCRIPT_BATCH_TIME_BUDGET:?}; remaining page work drains through the \
-                     bounded page pump"
-                );
-                break;
-            }
-            turns += 1;
             let turn_started = Instant::now();
-            match self.page.run_one_turn_without_render() {
-                Ok(Some(turn)) => {
-                    let mut turn_origin = None;
-                    for execution in turn.executions {
-                        if let PageJob::Task { id, .. } = execution.job {
-                            turn_origin = origins.get(&id);
-                        }
-                        // An external script that ran — even one whose
-                        // uncaught exception was just reported — fires `load`
-                        // at its element (HTML "execute the script element").
-                        if let Some((owner, _, Some(_))) = turn_origin {
-                            let _ = self.page.queue_dom_event(PageDomEvent::new(*owner, "load"));
-                        }
-                        if let Err(error) = execution.result {
-                            self.script_runtime_errors =
-                                self.script_runtime_errors.saturating_add(1);
-                            self.report_script_failure(&error, turn_origin);
-                        }
-                    }
-                    let elapsed = turn_started.elapsed();
-                    if elapsed >= Duration::from_millis(250)
-                        && std::env::var_os("RENDER_DEBUG_FRAME").is_some()
-                    {
-                        let origin = turn_origin
-                            .and_then(|(_, _, url)| url.as_ref())
-                            .map_or("inline", Url::as_str);
-                        eprintln!(
-                            "render-browser slow script turn {elapsed:?} steps={} {origin}",
-                            self.page.runtime().steps_consumed()
-                        );
-                    }
-                }
+            let turn = match self
+                .page
+                .run_one_turn_without_render_until(deadline, watched)
+            {
+                Ok(Some(turn)) => turn,
                 Ok(None) => break,
                 Err(error) => {
-                    eprintln!("render-browser page turn failed: {error}");
-                    break;
+                    // A failed invalidation consumes the task. No completion
+                    // can now release its ID. The normal queue still owns all
+                    // unexecuted work, so release just the discovery barrier.
+                    self.script_origins.clear();
+                    self.script_events.clear();
+                    self.scripts_resolved = false;
+                    self.dom_changed_in_turn = true;
+                    return Err(error);
+                }
+            };
+            let task = turn.event_loop.task.id;
+            let origin = self.script_origins.remove(&task);
+            self.script_events.remove(&task);
+            // HTML "execute the script element": one load per external
+            // script, even on an uncaught exception. Microtasks don't fire it.
+            if let Some((owner, _, Some(_))) = &origin {
+                self.queue_script_event(*owner, "load");
+            }
+            for execution in turn.executions {
+                if let Err(error) = &execution.result {
+                    self.script_runtime_errors = self.script_runtime_errors.saturating_add(1);
+                    self.report_script_failure(error, origin.as_ref());
+                }
+                if let PageJob::Task { id, .. } = execution.job {
+                    outcome.task_results.push((id, execution.result));
                 }
             }
+            outcome.executed_turns += 1;
+            let elapsed = turn_started.elapsed();
+            if elapsed >= Duration::from_millis(250)
+                && std::env::var_os("RENDER_DEBUG_FRAME").is_some()
+            {
+                let url = origin
+                    .as_ref()
+                    .and_then(|(_, _, url)| url.as_ref())
+                    .map_or("inline", Url::as_str);
+                eprintln!(
+                    "render-browser slow script turn {elapsed:?} steps={} {url}",
+                    self.page.runtime().steps_consumed()
+                );
+            }
+            if watched == Some(task) {
+                break;
+            }
         }
-        self.sync_js_cookies(cookies);
-        let scroll_changed = self.apply_pending_scroll_requests();
-        self.dom_revision = self.page.document().dom().revision().as_u64();
-        self.page.document().dom().revision() != revision_before_execution || scroll_changed
+        self.record_native_result(&outcome);
+        Ok(outcome)
+    }
+
+    fn queue_script_event(&mut self, owner: render_core::dom::NodeId, event_type: &str) {
+        let event = PageDomEvent::new(owner, event_type);
+        match self
+            .page
+            .queue_task(TaskSource::Networking, PageTask::DispatchEvent(event))
+        {
+            Ok(id) => {
+                self.script_events.insert(id);
+            }
+            Err(error) => eprintln!("render-browser could not queue script {event_type}: {error}"),
+        }
     }
 
     /// Apply scroll targets requested by page script (`window.scrollTo`,
@@ -1210,7 +1266,7 @@ impl PageState {
     fn report_script_failure(
         &self,
         error: &render_core::js::JsError,
-        origin: Option<&(render_core::dom::NodeId, usize, Option<Url>)>,
+        origin: Option<&ScriptOrigin>,
     ) {
         let thrown = error.thrown_value();
         let detail = thrown
@@ -1254,7 +1310,7 @@ impl PageState {
             let Some(owner) = diagnostic.owner else {
                 continue;
             };
-            let _ = self.page.queue_dom_event(PageDomEvent::new(owner, "error"));
+            self.queue_script_event(owner, "error");
         }
     }
 
@@ -1298,7 +1354,9 @@ impl PageState {
     /// document, when its parser-blocking scripts have run. Returns whether the
     /// document changed while the handlers ran, or `None` if it was not fired.
     pub(super) fn fire_dom_content_loaded(&mut self) -> Option<bool> {
-        if self.page.runtime().document_ready_state() != DocumentReadyState::Loading {
+        if self.has_pending_script_batch()
+            || self.page.runtime().document_ready_state() != DocumentReadyState::Loading
+        {
             return None;
         }
         self.page
@@ -1320,11 +1378,14 @@ impl PageState {
     /// has here. Returns whether the document changed in the handlers, or `None`
     /// if the document was not ready for `load`.
     pub(super) fn fire_load_when_settled(&mut self) -> Option<bool> {
-        if self.page.runtime().document_ready_state() != DocumentReadyState::Interactive
+        if self.page.has_suspended_checkpoint()
+            || self.has_pending_script_batch()
+            || self.page.runtime().document_ready_state() != DocumentReadyState::Interactive
             || !self.styles_resolved
             || !self.scripts_resolved
             || self.held_scripts.is_some()
             || self.pending_scripts.is_some()
+            || self.compiling_scripts.is_some()
             || self.pending_style_sheets.is_some()
             || self.pending_fonts.is_some()
             || self.pending_images.is_some()
@@ -1397,12 +1458,16 @@ impl PageState {
             });
         }
         let stop_after = self.native_input_task.map(|(task, _)| task);
-        let outcome = match self.page.pump_at_most_without_render_until_task(
-            now,
-            turn_budget,
-            deadline,
-            stop_after,
-        ) {
+        let batch = self.has_pending_script_batch();
+        let result = if batch {
+            self.page
+                .advance_time_to(now)
+                .and_then(|()| self.pump_script_batch(turn_budget, deadline))
+        } else {
+            self.page
+                .pump_at_most_without_render_until_task(now, turn_budget, deadline, stop_after)
+        };
+        let outcome = match result {
             Ok(outcome) => outcome,
             Err(error) => {
                 // A real pump error is different from a bounded yield. Mark
@@ -1413,6 +1478,20 @@ impl PageState {
                 return Err(error);
             }
         };
+        if batch {
+            if !self.has_pending_script_batch() {
+                // The loading scan must continue even if all scripts only
+                // installed listeners and never changed the DOM revision.
+                self.scripts_resolved = false;
+                self.dom_changed_in_turn = true;
+            }
+        } else {
+            self.record_native_result(&outcome);
+        }
+        Ok(outcome)
+    }
+
+    fn record_native_result(&mut self, outcome: &PagePumpOutcome) {
         if let Some((tracked, slot)) = &mut self.native_input_task
             && let Some((_, result)) = outcome.task_results.iter().find(|(id, _)| id == tracked)
         {
@@ -1424,7 +1503,6 @@ impl PageState {
                 }
             });
         }
-        Ok(outcome)
     }
 
     pub(super) fn run_page_turns(
@@ -1437,6 +1515,9 @@ impl PageState {
     /// `popstate` handlers start, so their timers and microtasks settle before
     /// the caller repaints.
     pub(super) fn traverse_document_history(&mut self, url: &Url, state: Option<&str>) {
+        self.page
+            .runtime_mut()
+            .set_history_position(self.history.current_index().get(), self.history.len());
         if let Err(error) = self.page.traverse_same_document(url, state) {
             eprintln!("render-browser popstate handler failed: {error}");
         }
@@ -1451,9 +1532,13 @@ impl PageState {
         // `history.length` reflects the session list as of the turn's start.
         self.page
             .runtime_mut()
-            .set_history_length(self.history.len());
+            .set_history_position(self.history.current_index().get(), self.history.len());
         let now = self.created_at.elapsed();
-        let revision_before = self.page.document().dom().revision().as_u64();
+        let revision_before = if self.page.has_suspended_checkpoint() {
+            self.dom_revision
+        } else {
+            self.page.document().dom().revision().as_u64()
+        };
         let mut defaults = HashMap::new();
         let deadline = Instant::now() + PAGE_TURN_TIME_BUDGET;
         match self.pump_native_aware(now, turn_budget, Some(deadline)) {
@@ -1470,6 +1555,11 @@ impl PageState {
             Err(error) => eprintln!("render-browser page pump failed: {error}"),
         }
         self.drain_console();
+        if self.page.has_suspended_checkpoint() {
+            // Keep the published revision and pixels together. On resumption
+            // compare to this revision, including changes from earlier slices.
+            return (false, defaults);
+        }
         self.dispatch_modulepreload_loads();
         let scroll_changed = self.apply_pending_scroll_requests();
         let revision_after = self.page.document().dom().revision().as_u64();
@@ -1546,5 +1636,173 @@ impl PageState {
     /// completion, so only the coordinator can still honour it.
     pub(super) const fn has_unresolved_render_request(&self) -> bool {
         self.render_dirty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DocumentReadyState, Duration, Instant, PageDomEvent, PageState, Url};
+    use crate::page_source::home_source;
+    use render_browser::scripts::{plan_classic_scripts, prepare_script_batch};
+    use render_core::script::ScriptDiscoveryLimits;
+
+    fn queued_batch(html: &str, external: bool) -> PageState {
+        let mut source = home_source();
+        source.html = html.into();
+        let mut state = PageState::new(source);
+        let base = Url::parse("https://example.test/").unwrap();
+        let plan = plan_classic_scripts(
+            state.page.document(),
+            &base,
+            ScriptDiscoveryLimits::default(),
+        );
+        let mut batch = prepare_script_batch(
+            state.page.document(),
+            &plan,
+            Vec::new(),
+            &render_core::js::RuntimeLimits::default(),
+        );
+        if external {
+            // A compiled external script differs from the inline fixture by
+            // its response URL. No transport is involved in this scheduler test.
+            batch.scripts[0].final_url = Some(base.join("script.js").unwrap());
+        }
+        state.queue_script_batch(batch);
+        state
+    }
+
+    #[test]
+    fn script_batch_yield_preserves_order_load_and_ready_state() {
+        let mut state = queued_batch(
+            "<title>initial</title><script id=first>
+               var log = document.readyState;
+               document.getElementById('first').addEventListener('load', function() {
+                   log += 'L';
+                   queueMicrotask(function() { log += 'M'; });
+               });
+               document.addEventListener('DOMContentLoaded', function() {
+                   document.title = log + ':' + document.readyState;
+               });
+               queueMicrotask(function() { log += 'A'; });
+               Promise.resolve().then(function() { log += 'B'; });
+               throw new Error('reported once');
+             </script><script>log += 'C';</script>",
+            true,
+        );
+        for _ in 0..5 {
+            assert!(state.has_pending_script_batch());
+            let _ = state
+                .pump_native_aware(Duration::ZERO, 4, Some(Instant::now()))
+                .unwrap();
+            assert_eq!(state.fire_dom_content_loaded(), None);
+            assert_eq!(
+                state.page.runtime().document_ready_state(),
+                DocumentReadyState::Loading
+            );
+        }
+        // The final load callback's own microtask is still in flight.
+        assert!(state.page.has_suspended_checkpoint());
+        let last = state.pump_native_aware(Duration::ZERO, 4, None).unwrap();
+        assert_eq!(last.executed_turns, 1);
+        assert_eq!(state.script_runtime_errors, 1);
+        assert!(!state.has_pending_script_batch());
+        assert!(state.dom_changed_in_turn);
+        assert!(state.fire_dom_content_loaded().is_some());
+        assert_eq!(
+            state.page.document_title().as_deref(),
+            Some("loadingABCLM:interactive")
+        );
+        assert_eq!(state.fire_dom_content_loaded(), None);
+    }
+
+    #[test]
+    fn script_batch_error_and_navigation_clear_the_right_barriers() {
+        let mut state = queued_batch(
+            "<title>initial</title><script id=bad>var = ;</script><script>document.title = 'after';</script>",
+            false,
+        );
+        assert_eq!(state.script_load_errors, 1);
+        assert_eq!(state.script_events.len(), 1);
+        state.page.runtime_mut().collect_garbage();
+        let turn = state.pump_native_aware(Duration::ZERO, 1, None).unwrap();
+        assert_eq!(turn.executed_turns, 1);
+        assert!(state.script_events.is_empty());
+        assert!(state.has_pending_script_batch());
+        assert_eq!(state.fire_dom_content_loaded(), None);
+        state.set_source(home_source());
+        assert!(!state.has_pending_script_batch());
+        assert!(!state.has_pending_script_work());
+        assert!(state.fire_dom_content_loaded().is_some());
+    }
+
+    #[test]
+    fn script_batch_stops_at_native_default_and_releases_before_unrelated_tasks() {
+        let mut state = queued_batch(
+            "<script>
+                document.addEventListener('click', function(e) { e.preventDefault(); });
+                document.addEventListener('DOMContentLoaded', function() {});
+             </script>",
+            true,
+        );
+        let target = state.page.document().dom().document();
+        let watched = state
+            .queue_native_input(PageDomEvent::new(target, "click").cancelable(true))
+            .unwrap();
+        let through_click = state.pump_native_aware(Duration::ZERO, 8, None).unwrap();
+        assert_eq!(through_click.executed_turns, 2);
+        assert_eq!(state.script_events.len(), 1);
+        assert_eq!(state.take_native_input_result(watched), Some(false));
+        let later = state.page.queue_script("42;").unwrap();
+        let load = state.pump_native_aware(Duration::ZERO, 8, None).unwrap();
+        assert_eq!(load.executed_turns, 1);
+        assert!(!state.has_pending_script_batch());
+        assert!(state.dom_changed_in_turn);
+        assert_eq!(state.page.event_loop().ready_task_count(), 1);
+        let after = state.pump_native_aware(Duration::ZERO, 1, None).unwrap();
+        assert_eq!(after.task_results[0].0, later);
+    }
+
+    #[test]
+    fn checkpoint_yield_defers_native_default_until_the_watched_task_finishes() {
+        let mut state = PageState::new(home_source());
+        state
+            .page
+            .queue_script(
+                "document.addEventListener('click', function(e) {
+                e.preventDefault();
+                Promise.resolve().then(function() { document.title = 'checkpoint done'; });
+            });",
+            )
+            .unwrap();
+        state.pump_native_aware(Duration::ZERO, 1, None).unwrap();
+        let target = state.page.document().dom().document();
+        let watched = state
+            .queue_native_input(PageDomEvent::new(target, "click").cancelable(true))
+            .unwrap();
+        let later = state
+            .page
+            .queue_script("document.title = 'later';")
+            .unwrap();
+
+        let slice = state
+            .pump_native_aware(Duration::ZERO, 4, Some(Instant::now()))
+            .unwrap();
+        assert!(slice.task_results.is_empty());
+        assert_eq!(state.take_native_input_result(watched), None);
+        assert!(state.page.has_suspended_checkpoint());
+        assert!(state.has_pending_script_work());
+
+        let resumed = state.pump_native_aware(Duration::ZERO, 4, None).unwrap();
+        assert_eq!(resumed.task_results.len(), 1);
+        assert_eq!(resumed.task_results[0].0, watched);
+        assert_eq!(
+            state.page.document_title().as_deref(),
+            Some("checkpoint done")
+        );
+        let held = state.pump_native_aware(Duration::ZERO, 4, None).unwrap();
+        assert_eq!(held.executed_turns, 0);
+        assert_eq!(state.take_native_input_result(watched), Some(false));
+        let next = state.pump_native_aware(Duration::ZERO, 4, None).unwrap();
+        assert_eq!(next.task_results[0].0, later);
     }
 }

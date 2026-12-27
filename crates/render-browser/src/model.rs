@@ -194,8 +194,8 @@ impl TabModel {
         self.next_id = self.next_id.saturating_add(1);
         self.tabs.push(Tab {
             id,
-            title: "New tab".to_owned(),
-            address: "about:home".to_owned(),
+            title: crate::home::HOME_TITLE.to_owned(),
+            address: crate::navigation::NavigationTarget::Home.display_address(),
             loading: false,
         });
         self.active = id;

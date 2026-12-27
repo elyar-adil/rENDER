@@ -177,7 +177,7 @@ impl ProxyUiState {
         if self.direct {
             return "代理已关闭，后续请求将直接连接。".to_owned();
         }
-        "未保存代理设置；保存后会覆盖系统或环境代理。".to_owned()
+        "尚未设置代理。保存后将覆盖系统或环境代理。".to_owned()
     }
 
     fn status_state(&self) -> &'static str {
@@ -209,13 +209,60 @@ pub fn html_escape(text: &str) -> String {
     escaped
 }
 
+const SETTINGS_CSS: &str = r#"
+    :root {
+      color-scheme: light;
+      --page: #f3f7fb; --surface: #fff; --line: #dfe8f1; --field: #afc3d8;
+      --ink: #182c45; --muted: #586e86; --accent: #245eca;
+      --soft: #edf5ff; --hover: #dbeafe; --success: #087873; --error: #bd3038;
+      font-family: system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { min-height: 100%; margin: 0; background: var(--page); color: var(--ink); }
+    main { width: calc(100% - 48px); max-width: 760px; margin: 0 auto; padding: 7vh 0 30px; }
+    h1 { margin: 0 0 22px; font-size: 28px; line-height: 38px; }
+    section { padding: 24px 26px; border: 1px solid var(--line); border-radius: 18px; background: var(--surface); }
+    section + section { margin-top: 16px; }
+    .title { display: flex; align-items: center; gap: 10px; margin-bottom: 9px; }
+    h2 { margin: 0; font-size: 18px; line-height: 26px; }
+    p { margin: 0; color: var(--muted); font-size: 14px; line-height: 22px; overflow-wrap: anywhere; }
+    label { display: block; margin: 18px 0 7px; font-size: 14px; line-height: 20px; font-weight: 600; }
+    .proxy-actions, .cache-actions { display: flex; align-items: center; gap: 12px; }
+    .cache-actions { margin-top: 16px; }
+    input, button { height: 42px; border-radius: 10px; font-family: inherit; font-size: 14px; }
+    input { flex: 1 1 auto; min-width: 0; padding: 8px 12px; border: 1px solid var(--field); background: var(--page); color: var(--ink); }
+    button { flex-shrink: 0; padding: 0 18px; background: #2563ce; color: #fff; border: 0; font-weight: 600; white-space: nowrap; }
+    button:hover { background: #194fad; }
+    .cache-actions button { color: var(--accent); background: var(--soft); }
+    .cache-actions button:hover { background: var(--hover); }
+    button:disabled { color: var(--muted); background: var(--page); }
+    input:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .hint { margin-top: 7px; font-size: 13px; }
+    #http-proxy-status { margin-top: 14px; padding-top: 13px; border-top: 1px solid var(--line); }
+    #http-proxy-status[data-proxy-state="error"], #cache-clear-status[data-cache-clear-state="disk-clear-failed"] { color: var(--error); }
+    #http-proxy-status[data-proxy-state="success"], #cache-clear-status[data-cache-clear-state="cleared"] { color: var(--success); }
+    @media (max-width: 560px) {
+      main { width: calc(100% - 32px); padding-top: 20px; }
+      section { padding: 18px; }
+      .proxy-actions, .cache-actions { flex-direction: column; align-items: stretch; }
+      input { width: 100%; }
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        color-scheme: dark;
+        --page: #101925; --surface: #1a2839; --line: #2a3c52; --field: #415d79;
+        --ink: #eaf2fc; --muted: #aabdd2; --accent: #8bbaff;
+        --soft: #233b57; --hover: #2a496c; --success: #6cd7c1; --error: #ffa2a5;
+      }
+    }"#;
+
 /// Builds the self-contained internal settings HTML for the current state.
 #[must_use]
 pub fn settings_html(state: CacheClearUiState, proxy: &ProxyUiState) -> String {
     let (state_name, status, button_label, disabled) = match state {
         CacheClearUiState::Ready => (
             "ready",
-            "缓存会加快重复访问。清除后，下一次加载可能会更慢。".to_owned(),
+            "清除缓存后，下次打开网页时可能需要重新下载资源。".to_owned(),
             "清除 HTTP 缓存",
             "",
         ),
@@ -261,50 +308,42 @@ pub fn settings_html(state: CacheClearUiState, proxy: &ProxyUiState) -> String {
     let proxy_status_state = proxy.status_state();
 
     format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>{SETTINGS_TITLE}</title>
-  <style>
-    :root {{ color-scheme: light; font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }}
-    html, body {{ min-height: 100%; margin: 0; background: #f3f5f8; color: #20242c; }}
-    main {{ width: calc(100% - 48px); max-width: 720px; margin: 0 auto; padding: 72px 0; }}
-    h1 {{ margin: 0 0 28px; font-size: 28px; line-height: 1.2; }}
-    section {{ padding: 24px; border: 1px solid #dce1e8; border-radius: 14px; background: #ffffff; }}
-    section + section {{ margin-top: 18px; }}
-    h2 {{ margin: 0 0 10px; font-size: 18px; }}
-    p {{ margin: 0; color: #68707d; font-size: 14px; line-height: 1.6; }}
-    label {{ display: block; margin: 18px 0 6px; font-size: 14px; font-weight: 600; }}
-    input {{ box-sizing: border-box; width: 100%; min-height: 40px; padding: 8px 10px; border: 1px solid #b7c0cc; border-radius: 8px; background: #ffffff; color: inherit; font: inherit; }}
-    input:focus {{ border-color: #2864dc; outline: 2px solid rgba(40, 100, 220, 0.2); }}
-    .hint {{ margin-top: 6px; font-size: 13px; }}
-    .cache-actions, .proxy-actions {{ margin-top: 20px; }}
-    button {{ min-height: 38px; padding: 0 14px; border: 1px solid #2864dc; border-radius: 8px; background: #2864dc; color: #ffffff; font: inherit; white-space: nowrap; }}
-    button:disabled {{ border-color: #9aa2ad; background: #9aa2ad; }}
-    #cache-clear-status, #http-proxy-status {{ margin-top: 12px; }}
-    #http-proxy-status[data-proxy-state="error"] {{ color: #b3261e; }}
-    #http-proxy-status[data-proxy-state="success"] {{ color: #1a6b32; }}
-  </style>
+  <style>{SETTINGS_CSS}</style>
 </head>
 <body>
   <main>
     <h1>{SETTINGS_TITLE}</h1>
     <section aria-labelledby="http-proxy-title" data-settings-section="http-proxy">
-      <h2 id="http-proxy-title">HTTP 代理</h2>
-      <p>代理设置对所有标签页立即生效。留空并保存将关闭代理、改为直接连接。</p>
-      <label for="{HTTP_PROXY_INPUT_ID}">代理地址</label>
-      <input id="{HTTP_PROXY_INPUT_ID}" type="text" name="http-proxy" value="{proxy_input}" placeholder="http://127.0.0.1:8080" autocomplete="off" spellcheck="false" aria-describedby="http-proxy-hint http-proxy-status">
-      <p id="http-proxy-hint" class="hint">支持 host:port 或 http://host:port；暂不支持 SOCKS 或 HTTPS 代理。</p>
-      <div class="proxy-actions">
-        <button id="{SAVE_HTTP_PROXY_BUTTON_ID}" type="button" data-render-action="{SAVE_HTTP_PROXY_ACTION}">保存代理设置</button>
-        <p id="http-proxy-status" role="status" data-proxy-state="{proxy_status_state}">{proxy_status}</p>
+      <div class="title">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#4987de" stroke-width="2" aria-hidden="true">
+          <circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4.5" ry="10"/><path d="M2 12H22"/>
+        </svg>
+        <h2 id="http-proxy-title">HTTP 代理</h2>
       </div>
+      <p>保存后对所有标签页生效。清空地址并保存即可切换为直接连接。</p>
+      <label for="{HTTP_PROXY_INPUT_ID}">代理地址</label>
+      <div class="proxy-actions">
+        <input id="{HTTP_PROXY_INPUT_ID}" type="text" name="http-proxy" value="{proxy_input}" placeholder="http://127.0.0.1:8080" autocomplete="off" spellcheck="false" aria-describedby="http-proxy-hint http-proxy-status">
+        <button id="{SAVE_HTTP_PROXY_BUTTON_ID}" type="button" data-render-action="{SAVE_HTTP_PROXY_ACTION}">保存代理设置</button>
+      </div>
+      <p id="http-proxy-hint" class="hint">支持 host:port 或 http://host:port。暂不支持 SOCKS 和 HTTPS 代理。</p>
+      <p id="http-proxy-status" role="status" data-proxy-state="{proxy_status_state}">{proxy_status}</p>
     </section>
     <section aria-labelledby="http-cache-title" data-settings-section="http-cache">
-      <h2 id="http-cache-title">HTTP 缓存</h2>
-      <p>缓存会保存可安全复用的网页资源，以减少重复下载。</p>
+      <div class="title">
+        <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#19a596" stroke-width="2" aria-hidden="true">
+          <ellipse cx="12" cy="6" rx="9" ry="3.5"/><path d="M3 6V18C3 23 21 23 21 18V6M3 12C3 17 21 17 21 12"/>
+        </svg>
+        <h2 id="http-cache-title">HTTP 缓存</h2>
+      </div>
+      <p>浏览器会保存可复用的网页资源，减少重复下载。</p>
       <div class="cache-actions">
         <button id="{CLEAR_HTTP_CACHE_BUTTON_ID}" type="button" data-render-action="{CLEAR_HTTP_CACHE_ACTION}"{disabled}>{button_label}</button>
         <p id="cache-clear-status" role="status" data-cache-clear-state="{state_name}">{status}</p>
@@ -312,12 +351,12 @@ pub fn settings_html(state: CacheClearUiState, proxy: &ProxyUiState) -> String {
     </section>
   </main>
 </body>
-</html>"#
+</html>"##
     )
 }
 
 fn clear_summary(memory_entries: usize, memory_bytes: usize, suffix: &str) -> String {
-    format!("已清除 {memory_entries} 个内存缓存条目（{memory_bytes} 字节）；{suffix}")
+    format!("已清除 {memory_entries} 个内存缓存条目（{memory_bytes} 字节）。{suffix}")
 }
 
 #[cfg(test)]

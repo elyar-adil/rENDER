@@ -134,6 +134,7 @@ const NAVIGATION_TESTS: &[ConformanceTest] = &[
 ];
 const VIDEO_TESTS: &[ConformanceTest] = &[
     ConformanceTest::new("rust", "js::video::tests"),
+    ConformanceTest::new("rust", "js::video::audio_output::tests"),
     ConformanceTest::new("rust", "js::video::fragmented::tests"),
     ConformanceTest::new("rust", "js::video::source_buffer::tests"),
     ConformanceTest::new("rust", "js::video::source_registry::tests"),
@@ -841,7 +842,9 @@ pub static CURRENT_FEATURES: &[FeatureDefinition] = &[
                 `history.state` when a traversal loads a document, and `scrollRestoration`. \
                 `history.length` reflects the list as of each turn's start. An `iframe` has \
                 its own document and realm (`contentWindow`, `parent`, `top`, `postMessage`), \
-                but it is not painted, and `window.open` and `target=_blank` do nothing.",
+                with nested surfaces. The desktop shell opens HTTP(S) links with `target=_blank` \
+                and one opener-free `window.open` per trusted click. Named window reuse and \
+                cross-tab WindowProxy access are not implemented.",
         dependencies: &[URL_PARSER],
         tests: NAVIGATION_TESTS,
     },
@@ -879,7 +882,8 @@ pub static CURRENT_FEATURES: &[FeatureDefinition] = &[
                 Limited single-video AVC DOM MediaSource/SourceBuffer supports \
                 document-scoped object URLs, actual asynchronous append tasks, \
                 buffered ranges, stall/resume, source switching and explicit EOS. \
-                Full MSE, multi-track/audio output, HTTP range streaming, eviction, \
+                Desktop progressive MP4 supports companion AAC-LC audio on Windows and macOS. \
+                Full MSE, separate audio buffers, HTTP range streaming, eviction, \
                 adaptive switching and other codecs remain unsupported.",
         dependencies: &[JS],
         tests: VIDEO_TESTS,

@@ -1,14 +1,66 @@
 //! Built-in new-tab page shown for home navigations.
 
+use std::fmt::Write;
+
+use render_net::Url;
+
+use crate::settings::html_escape;
+
 /// The title used by the browser chrome for the built-in home page.
 pub const HOME_TITLE: &str = "新标签页";
 
-/// A self-contained, network-independent start page.
-///
-/// Favorites remain ordinary HTTPS links so they use the same navigation path
-/// as links in any other document. Search intentionally belongs to the browser
-/// address bar instead of being duplicated here.
-pub const HOME_HTML: &str = r#"<!doctype html>
+/// Per-session summary of successful top-level HTTP(S) loads. Keep only
+/// origins, never a full navigation URL, page title or arbitrary page content.
+#[derive(Default)]
+pub struct HomeActivity {
+    recent: Vec<String>,
+    visits: u64,
+    https: u64,
+}
+
+impl HomeActivity {
+    pub fn record(&mut self, url: &Url) {
+        if !matches!(url.scheme(), "https" | "http") {
+            return;
+        }
+        self.visits = self.visits.saturating_add(1);
+        if url.scheme() == "https" {
+            self.https = self.https.saturating_add(1);
+        }
+        let origin = url.origin().ascii_serialization();
+        self.recent.retain(|old| old != &origin);
+        self.recent.truncate(3);
+        self.recent.insert(0, origin);
+    }
+
+    /// Render one immutable snapshot. Insert escaped links last, so a site
+    /// name is never interpreted as a template marker.
+    #[must_use]
+    pub fn html(&self) -> String {
+        if self.recent.is_empty() {
+            return HOME_HTML.to_owned();
+        }
+        let mut links = String::from(r#"<div class="recent-links">"#);
+        for origin in &self.recent {
+            let escaped = html_escape(origin);
+            let _ = write!(
+                links,
+                r#"<a href="{escaped}/" title="{escaped}">{escaped}</a>"#
+            );
+        }
+        links.push_str("</div>");
+        HOME_HTML
+            .replacen("<!--visits-->0", &self.visits.to_string(), 1)
+            .replacen("<!--https-->0", &self.https.to_string(), 1)
+            .replacen(EMPTY_RECENT, &links, 1)
+    }
+}
+
+const EMPTY_RECENT: &str = r#"<p class="empty">浏览网页后，这里会显示最近访问的 4 个网站。</p>"#;
+
+/// A self-contained start page. The shell's address bar owns search, and
+/// the shortcuts use ordinary HTTPS links with no third-party icon fetches.
+pub const HOME_HTML: &str = r##"<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
@@ -18,240 +70,224 @@ pub const HOME_HTML: &str = r#"<!doctype html>
   <style>
     :root {
       color-scheme: light;
-      --page: #f4f6fa;
+      --page: #f3f7fb;
       --surface: #ffffff;
-      --text: #1d2129;
-      --muted: #6b7280;
-      --line: #e3e8ef;
-      --focus: #2563eb;
-      --shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 2px 6px rgba(16, 24, 40, 0.06);
-      --shadow-hover: 0 4px 12px rgba(16, 24, 40, 0.10), 0 10px 24px rgba(16, 24, 40, 0.08);
-      font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --ink: #182c45;
+      --muted: #586e86;
+      --line: #dfe8f1;
+      --blue: #245eca;
+      --green: #087873;
+      --sky: #e3f2ff;
+      --hover: #eaf3ff;
+      --focus: #5794ec;
+      font-family: system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
     }
-
-    * {
-      box-sizing: border-box;
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; background: var(--page); color: var(--ink); }
+    main { width: calc(100% - 64px); max-width: 920px; margin: 0 auto; padding: 7vh 0 36px; }
+    h1, h2, p, ul { margin: 0; padding: 0; }
+    h1 { font-size: 20px; line-height: 28px; margin: 28px 0 14px; }
+    h2 { font-size: 17px; line-height: 24px; }
+    p { font-size: 14px; line-height: 22px; color: var(--muted); }
+    a { text-decoration: none; color: var(--ink); }
+    a:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+    .sky { position: relative; overflow: hidden; border-radius: 22px; height: 150px; background: var(--sky); }
+    .lake { position: absolute; right: 0; top: 0; }
+    .identity { position: relative; padding: 36px 0 0 32px; }
+    .wordmark { display: flex; align-items: center; gap: 12px; font-size: 32px; font-weight: 700; line-height: 44px; }
+    .identity p { margin-top: 10px; color: #345876; }
+    ul { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; list-style: none; }
+    li { display: block; list-style: none; }
+    .tile, .activity { border: 1px solid var(--line); border-radius: 15px; background: var(--surface); }
+    .tile { height: 86px; display: flex; align-items: center; gap: 14px; padding: 0 18px; }
+    .tile:hover { background: var(--hover); border-color: var(--focus); }
+    .tile strong { display: block; font-size: 16px; line-height: 24px; }
+    .tile small { display: block; font-size: 12px; line-height: 20px; color: var(--muted); }
+    .details { margin-top: 26px; display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 14px; }
+    .activity { padding: 20px 22px; }
+    .section-title { display: flex; align-items: center; gap: 9px; }
+    .empty { margin-top: 22px; }
+    .recent-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; margin-top: 14px; }
+    .recent-links a { display: block; overflow: hidden; color: var(--blue); font-size: 14px; line-height: 24px; white-space: nowrap; text-overflow: ellipsis; }
+    .recent-links a:hover { text-decoration: underline; }
+    .metrics { display: flex; align-items: center; gap: 28px; margin-top: 13px; }
+    .metrics strong { display: block; color: var(--blue); font-size: 24px; line-height: 30px; }
+    .metrics .https { color: var(--green); }
+    .metrics p { font-size: 13px; line-height: 20px; }
+    .scope { margin-top: 16px; font-size: 12px; text-align: center; }
+    @media (max-width: 850px) {
+      .tile { padding: 0 12px; gap: 9px; }
+      .lake { right: -100px; }
     }
-
-    html,
-    body {
-      min-height: 100%;
-      margin: 0;
-      background-color: var(--page);
-      color: var(--text);
+    @media (max-width: 740px) {
+      main { width: calc(100% - 32px); padding-top: 20px; }
+      ul { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+      .tile { height: 70px; }
+      .details { grid-template-columns: minmax(0, 1fr); margin-top: 16px; }
+      .identity { padding-left: 20px; }
+      .lake { right: -128px; }
+      h1 { margin-top: 20px; }
     }
-
-    body {
-      min-height: 100vh;
+    @media (max-width: 510px) {
+      .lake { right: -90px; top: 76px; }
+      .identity { padding-top: 18px; }
+      .identity p { margin-top: 3px; font-size: 13px; }
+      .sky { height: 220px; }
+      .recent-links { grid-template-columns: minmax(0, 1fr); }
     }
-
-    .start-page {
-      width: calc(100% - 48px);
-      max-width: 880px;
-      margin-left: auto;
-      margin-right: auto;
-      padding-top: clamp(48px, 10vh, 96px);
-      padding-bottom: 64px;
+    @media (max-width: 370px) {
+      .tile { padding: 0 6px; gap: 6px; }
+      .tile small { display: none; }
     }
-
-    .section-heading {
-      margin: 0 0 6px 0;
-      font-size: 22px;
-      font-weight: 650;
-      line-height: 1.3;
-      letter-spacing: -0.01em;
-    }
-
-    .section-caption {
-      margin: 0 0 24px 0;
-      color: var(--muted);
-      font-size: 14px;
-      line-height: 1.5;
-    }
-
-    .favorite-list {
-      margin: 0;
-      padding: 0;
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 14px;
-      list-style: none;
-    }
-
-    .favorite-item {
-      display: block;
-      margin: 0;
-      padding: 0;
-      list-style: none;
-    }
-
-    .favorite-link {
-      height: 100%;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      row-gap: 12px;
-      padding: 20px 10px 16px 10px;
-      border: 1px solid var(--line);
-      border-radius: 16px;
-      background-color: var(--surface);
-      box-shadow: var(--shadow);
-      color: var(--text);
-      text-align: center;
-      text-decoration: none;
-      transition: transform 140ms ease, box-shadow 140ms ease;
-    }
-
-    .favorite-icon {
-      width: 52px;
-      height: 52px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      border-radius: 14px;
-      background-color: var(--brand, #4b5563);
-      color: #ffffff;
-      font-size: 22px;
-      font-weight: 700;
-      line-height: 1;
-    }
-
-    .favorite-name {
-      display: block;
-      max-width: 100%;
-      overflow: hidden;
-      color: var(--text);
-      font-size: 14px;
-      font-weight: 500;
-      line-height: 1.35;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .favorite-link:hover {
-      transform: translateY(-2px);
-      box-shadow: var(--shadow-hover);
-    }
-
-    .favorite-link:focus-visible {
-      outline: 2px solid var(--focus);
-      outline-offset: 3px;
-    }
-
-    .baidu { --brand: #2932e1; }
-    .hao123 { --brand: #0f9d58; }
-    .bilibili { --brand: #fb7299; }
-    .zhihu { --brand: #0084ff; }
-    .weibo { --brand: #e6162d; }
-    .taobao { --brand: #ff5000; }
-    .jd { --brand: #e1251b; }
-    .netease { --brand: #c20c0c; }
-
-    .start-page-details {
-      margin-top: 40px;
-      display: flex;
-      flex-wrap: wrap;
-      align-items: stretch;
-      column-gap: 14px;
-      row-gap: 14px;
-    }
-
-    .empty-section {
-      min-width: 240px;
-      flex-grow: 1;
-      flex-shrink: 1;
-      flex-basis: 320px;
-      padding: 16px 18px;
-      border: 1px solid var(--line);
-      border-radius: 14px;
-      background-color: var(--surface);
-    }
-
-    .empty-section h2 {
-      margin: 0 0 4px 0;
-      color: var(--muted);
-      font-size: 13px;
-      font-weight: 600;
-      line-height: 1.3;
-    }
-
-    .empty-section p {
-      margin: 0;
-      color: var(--muted);
-      font-size: 13px;
-      line-height: 1.55;
-    }
-
-    @media (max-width: 680px) {
-      .start-page {
-        width: calc(100% - 32px);
-        padding-top: 40px;
-        padding-bottom: 40px;
-      }
-
-      .favorite-list {
-        grid-template-columns: repeat(3, minmax(0, 1fr));
-        gap: 12px;
-      }
-
-      .start-page-details {
-        margin-top: 32px;
-      }
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after {
-        transition-duration: 0.01ms !important;
-      }
-    }
-
     @media (prefers-color-scheme: dark) {
       :root {
         color-scheme: dark;
-        --page: #121417;
-        --surface: #1c1f24;
-        --text: #eceff4;
-        --muted: #9aa3b2;
-        --line: #2c3139;
-        --focus: #7aa2ff;
-        --shadow: 0 1px 2px rgba(0, 0, 0, 0.30);
-        --shadow-hover: 0 6px 16px rgba(0, 0, 0, 0.40);
+        --page: #101925;
+        --surface: #1a2839;
+        --line: #2a3c52;
+        --ink: #eaf2fc;
+        --muted: #aabdd2;
+        --blue: #8bbaff;
+        --green: #6cd7c1;
+        --hover: #253c54;
+        --sky: #173653;
+        --focus: #84baff;
       }
+      .identity p { color: #c0d8ef; }
+      .lake { opacity: 0.72; }
     }
   </style>
 </head>
 <body>
-  <main class="start-page">
-    <section id="favorites" class="favorites" aria-labelledby="favorites-title" data-start-page-primary="favorites">
-      <h1 id="favorites-title" class="section-heading">常用网站</h1>
-      <p class="section-caption">点击网站名称或图标即可访问</p>
+  <main>
+    <section id="favorites" aria-labelledby="favorites-title" data-start-page-primary="favorites">
+      <div class="sky">
+        <svg class="lake" width="600" height="150" viewBox="0 0 600 150" aria-hidden="true">
+          <defs>
+            <linearGradient id="ridge" x1="0" x2="1" y1="0" y2="0">
+              <stop offset="0" stop-color="#8adadd" stop-opacity="0"/>
+              <stop offset=".52" stop-color="#83ccdc"/>
+              <stop offset="1" stop-color="#599add"/>
+            </linearGradient>
+            <linearGradient id="water" x1="0" x2="1" y1="0" y2=".8">
+              <stop offset="0" stop-color="#93e2e5" stop-opacity="0"/>
+              <stop offset=".48" stop-color="#83e1de"/>
+              <stop offset="1" stop-color="#3db5d0"/>
+            </linearGradient>
+          </defs>
+          <circle cx="405" cy="58" r="38" fill="#ffd09a"/>
+          <path d="M176 95L289 32L350 69L388 53L431 80L522 18L600 65V114L176 103Z" fill="#b3d9f6"/>
+          <path d="M6 150Q89 129 162 93L241 52L340 93L376 85L424 99L539 49L600 76V150H6Z" fill="url(#ridge)"/>
+          <path d="M155 117Q310 95 361 105Q431 91 489 70L600 32V120L155 117Z" fill="#4189b9"/>
+          <path d="M0 150Q164 108 344 111H600V150Z" fill="url(#water)"/>
+          <path d="M302 150L486 123Q522 117 558 89L600 72V150Z" fill="#157c97"/>
+          <path d="M460 150L600 104V150Z" fill="#166385"/>
+          <path d="M277 119H378M338 124H408M235 135H333M390 117H423" fill="none" stroke="#e0fafb" stroke-width="2"/>
+          <path d="M388 111L391 113H409L413 111Z" fill="#245979"/>
+          <path d="M400 83L386 109H400ZM402 89L411 109H402Z" fill="#fff"/>
+          <path d="M322 36q7-1 12 5q4-8 12-9M351 21q6 0 9 4q3-6 9-7" stroke="#4b83af" stroke-width="2" fill="none"/>
+        </svg>
+        <div class="identity">
+          <div class="wordmark">
+            <svg width="42" height="42" viewBox="0 0 42 42" aria-hidden="true">
+              <path d="M12 0H30Q42 0 42 12V30Q42 42 30 42H12Q0 42 0 30V12Q0 0 12 0Z" fill="#f7faff"/>
+              <path d="M4 37L26 17L12 18Q36 0 41 11V22Q37 33 6 39Z" fill="#225de4"/>
+              <path d="M1 7Q7 14 23 21L17 28Q4 25 1 19Z" fill="#06afdb"/>
+            </svg>
+            <span>rENDER</span>
+          </div>
+          <p>在地址栏输入网址或搜索关键词</p>
+        </div>
+      </div>
+      <h1 id="favorites-title">常用网站</h1>
       <nav aria-label="常用网站">
-        <ul class="favorite-list">
-          <li class="favorite-item"><a class="favorite-link" href="https://www.baidu.com/"><span class="favorite-icon baidu" aria-hidden="true">百</span><span class="favorite-name">百度</span></a></li>
-          <li class="favorite-item"><a class="favorite-link" href="https://www.hao123.com/"><span class="favorite-icon hao123" aria-hidden="true">好</span><span class="favorite-name">hao123</span></a></li>
-          <li class="favorite-item"><a class="favorite-link" href="https://www.bilibili.com/"><span class="favorite-icon bilibili" aria-hidden="true">哔</span><span class="favorite-name">哔哩哔哩</span></a></li>
-          <li class="favorite-item"><a class="favorite-link" href="https://www.zhihu.com/"><span class="favorite-icon zhihu" aria-hidden="true">知</span><span class="favorite-name">知乎</span></a></li>
-          <li class="favorite-item"><a class="favorite-link" href="https://weibo.com/"><span class="favorite-icon weibo" aria-hidden="true">微</span><span class="favorite-name">微博</span></a></li>
-          <li class="favorite-item"><a class="favorite-link" href="https://www.taobao.com/"><span class="favorite-icon taobao" aria-hidden="true">淘</span><span class="favorite-name">淘宝</span></a></li>
-          <li class="favorite-item"><a class="favorite-link" href="https://www.jd.com/"><span class="favorite-icon jd" aria-hidden="true">京</span><span class="favorite-name">京东</span></a></li>
-          <li class="favorite-item"><a class="favorite-link" href="https://www.163.com/"><span class="favorite-icon netease" aria-hidden="true">易</span><span class="favorite-name">网易</span></a></li>
+        <ul>
+          <li><a class="tile" href="https://www.baidu.com/">
+            <svg width="42" height="42" viewBox="0 0 42 42" aria-hidden="true" fill="#fff">
+              <path d="M12 0H30Q42 0 42 12V30Q42 42 30 42H12Q0 42 0 30V12Q0 0 12 0Z" fill="#3359ee"/>
+              <ellipse cx="10" cy="17" rx="3" ry="4"/><ellipse cx="17" cy="11" rx="3" ry="4"/><ellipse cx="25" cy="11" rx="3" ry="4"/><ellipse cx="32" cy="17" rx="3" ry="4"/><path d="M21 17Q24 17 29 24C36 34 26 35 21 32C16 35 6 34 13 24Q18 17 21 17Z"/>
+            </svg>
+            <span><strong>百度</strong><small>baidu.com</small></span>
+          </a></li>
+          <li><a class="tile" href="https://www.hao123.com/">
+            <svg width="42" height="42" viewBox="0 0 42 42" aria-hidden="true" fill="#fff">
+              <path d="M12 0H30Q42 0 42 12V30Q42 42 30 42H12Q0 42 0 30V12Q0 0 12 0Z" fill="#159970"/>
+              <path d="M7 20L21 8L35 20V22H32V33H24V24H18V33H10V22H7Z"/>
+            </svg>
+            <span><strong>hao123</strong><small>hao123.com</small></span>
+          </a></li>
+          <li><a class="tile" href="https://www.bilibili.com/">
+            <svg width="42" height="42" viewBox="0 0 42 42" aria-hidden="true" fill="#fff">
+              <path d="M12 0H30Q42 0 42 12V30Q42 42 30 42H12Q0 42 0 30V12Q0 0 12 0Z" fill="#ed6795"/>
+              <g stroke="#fff" stroke-width="3" fill="none"><rect x="8" y="13" width="26" height="19" rx="5"/><path d="M13 7L19 13M29 7L23 13M15 19V25M27 19V25"/></g>
+            </svg>
+            <span><strong>哔哩哔哩</strong><small>bilibili.com</small></span>
+          </a></li>
+          <li><a class="tile" href="https://www.zhihu.com/">
+            <svg width="42" height="42" viewBox="0 0 42 42" aria-hidden="true" fill="#fff">
+              <path d="M12 0H30Q42 0 42 12V30Q42 42 30 42H12Q0 42 0 30V12Q0 0 12 0Z" fill="#197aed"/>
+              <path d="M12 8L8 16M11 12H22M16 12L15 24L9 33M8 21H22M16 23L21 31M25 12H33V28H30L27 31V28H25Z" stroke="#fff" stroke-width="2.6" fill="none"/>
+            </svg>
+            <span><strong>知乎</strong><small>zhihu.com</small></span>
+          </a></li>
+          <li><a class="tile" href="https://weibo.com/">
+            <svg width="42" height="42" viewBox="0 0 42 42" aria-hidden="true" fill="#fff">
+              <path d="M12 0H30Q42 0 42 12V30Q42 42 30 42H12Q0 42 0 30V12Q0 0 12 0Z" fill="#e74a47"/>
+              <path d="M7 26Q6 21 13 15Q20 9 19 17Q29 13 27 20Q38 24 27 31Q9 37 7 26Z"/><ellipse cx="19" cy="25" rx="6" ry="5" fill="#e74a47"/><circle cx="17" cy="24" r="2"/><path d="M25 8Q35 7 35 18M25 13Q30 12 30 18" stroke="#fff" stroke-width="2.5" fill="none"/>
+            </svg>
+            <span><strong>微博</strong><small>weibo.com</small></span>
+          </a></li>
+          <li><a class="tile" href="https://www.taobao.com/">
+            <svg width="42" height="42" viewBox="0 0 42 42" aria-hidden="true" fill="#fff">
+              <path d="M12 0H30Q42 0 42 12V30Q42 42 30 42H12Q0 42 0 30V12Q0 0 12 0Z" fill="#f8782c"/>
+              <path d="M11 15H31L33 33H9Z"/><path d="M16 18V13A5 5 0 0 1 26 13V18" stroke="#fff" stroke-width="2.6" fill="none"/><path d="M16 22Q21 30 26 22" stroke="#f8782c" stroke-width="2.6" fill="none"/>
+            </svg>
+            <span><strong>淘宝</strong><small>taobao.com</small></span>
+          </a></li>
+          <li><a class="tile" href="https://www.jd.com/">
+            <svg width="42" height="42" viewBox="0 0 42 42" aria-hidden="true" fill="#fff">
+              <path d="M12 0H30Q42 0 42 12V30Q42 42 30 42H12Q0 42 0 30V12Q0 0 12 0Z" fill="#e33540"/>
+              <path d="M21 8L34 14L21 20L8 14ZM8 17L20 23V35L8 29ZM34 17L22 23V35L34 29Z"/>
+            </svg>
+            <span><strong>京东</strong><small>jd.com</small></span>
+          </a></li>
+          <li><a class="tile" href="https://www.163.com/">
+            <svg width="42" height="42" viewBox="0 0 42 42" aria-hidden="true" fill="#fff">
+              <path d="M12 0H30Q42 0 42 12V30Q42 42 30 42H12Q0 42 0 30V12Q0 0 12 0Z" fill="#ce2d36"/>
+              <path d="M12 9H33V31Q33 34 30 34H10Q6 34 6 29V17H9V29Q9 31 12 31Z"/><path d="M16 14H29V20H16Z" fill="#ce2d36"/><path d="M16 24H29M16 28H26" stroke="#ce2d36" stroke-width="2"/>
+            </svg>
+            <span><strong>网易</strong><small>163.com</small></span>
+          </a></li>
         </ul>
       </nav>
     </section>
-
-    <div class="start-page-details" aria-label="起始页信息">
-      <section class="empty-section" aria-labelledby="recent-title" data-dynamic-section="recently-visited">
-        <h2 id="recent-title">最近访问</h2>
-        <p>浏览过的网站会显示在这里。</p>
+    <div class="details">
+      <section class="activity" aria-labelledby="recent-title" data-dynamic-section="recently-visited">
+        <div class="section-title">
+          <svg width="21" height="21" viewBox="0 0 21 21" fill="none" stroke="#4987de" stroke-width="2" aria-hidden="true">
+            <path d="M3 9A8 8 0 1 1 4 15M2 4V9H7M11 6V11L15 13"/>
+          </svg>
+          <h2 id="recent-title">最近访问</h2>
+        </div>
+        <p class="empty">浏览网页后，这里会显示最近访问的 4 个网站。</p>
       </section>
-      <section class="empty-section" aria-labelledby="privacy-title" data-dynamic-section="privacy-report">
-        <h2 id="privacy-title">隐私报告</h2>
-        <p>有可用的隐私信息时会显示在这里。</p>
+      <section class="activity" aria-labelledby="privacy-title" data-dynamic-section="privacy-report">
+        <div class="section-title">
+          <svg width="21" height="21" viewBox="0 0 21 21" fill="none" stroke="#19a596" stroke-width="2" aria-hidden="true">
+            <path d="M11 2L19 5Q19 16 11 19Q3 16 3 5ZM7 10L10 13L15 8"/>
+          </svg>
+          <h2 id="privacy-title">隐私报告</h2>
+        </div>
+        <div class="metrics">
+          <p><strong><!--visits-->0</strong>网页访问次数</p>
+          <p><strong class="https"><!--https-->0</strong>HTTPS 访问次数</p>
+        </div>
       </section>
     </div>
+    <p class="scope">最近访问和隐私报告仅统计本次会话，退出浏览器后清空。</p>
   </main>
 </body>
-</html>"#;
+</html>"##;
 
 #[cfg(test)]
 mod tests {
@@ -260,7 +296,66 @@ mod tests {
     use render_core::document::Document;
     use render_core::dom::{Dom, ElementData, NodeId, NodeKind};
 
-    use super::{HOME_HTML, HOME_TITLE};
+    use super::{EMPTY_RECENT, HOME_HTML, HOME_TITLE, HomeActivity, Url};
+
+    #[test]
+    fn activity_keeps_four_unique_origins_and_counts_all_successful_web_visits() {
+        let mut activity = HomeActivity::default();
+        for address in ["file:///tmp/private", "data:,private", "render://settings"] {
+            activity.record(&Url::parse(address).unwrap());
+        }
+        assert_eq!(activity.html(), HOME_HTML);
+        for address in [
+            "https://old.test/",
+            "http://site.test/",
+            "https://site.test/",
+            "http://[::1]:8000/",
+            "https://site.test:8443/",
+            "https://guest:private@SITE.test:443/private?key=secret#fragment",
+        ] {
+            activity.record(&Url::parse(address).unwrap());
+        }
+        assert_eq!(
+            activity.recent,
+            [
+                "https://site.test",
+                "https://site.test:8443",
+                "http://[::1]:8000",
+                "http://site.test",
+            ]
+        );
+        let html = activity.html();
+        assert!(!html.contains(EMPTY_RECENT));
+        assert!(!html.contains("private"));
+        assert!(!html.contains("secret"));
+        assert!(!html.contains("fragment"));
+        assert!(html.contains("<strong>6</strong>网页访问次数"));
+        assert!(html.contains(r#"<strong class="https">4</strong>HTTPS 访问次数"#));
+        let document = Document::parse(&html);
+        assert!(document.html_errors().is_empty());
+        let links = elements_named(document.dom(), "a")
+            .filter_map(|(_, link)| attribute(link, "href"))
+            .skip(8)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            links,
+            [
+                "https://site.test/",
+                "https://site.test:8443/",
+                "http://[::1]:8000/",
+                "http://site.test/",
+            ]
+        );
+    }
+
+    #[test]
+    fn activity_escapes_origin_text_and_quoted_link_attributes() {
+        let mut activity = HomeActivity::default();
+        activity.record(&Url::parse("https://a&b.test/").unwrap());
+        assert!(activity.html().contains(
+            r#"<a href="https://a&amp;b.test/" title="https://a&amp;b.test">https://a&amp;b.test</a>"#
+        ));
+    }
 
     fn elements(dom: &Dom) -> impl Iterator<Item = (NodeId, &ElementData)> {
         let mut stack = vec![dom.document()];
