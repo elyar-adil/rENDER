@@ -152,6 +152,42 @@ struct QuerySnapshot {
     nodes: Vec<NodeId>,
 }
 
+/// A function object owns one entry. Returning a slot to the table drops
+/// its closed-over environments and source code. Active invocations and
+/// suspended generators hold their own reference to the code they execute.
+#[derive(Debug, Default)]
+struct FunctionTable {
+    entries: Vec<Option<Rc<UserFunction>>>,
+    free: Vec<usize>,
+}
+
+impl FunctionTable {
+    fn insert(&mut self, function: Rc<UserFunction>) -> usize {
+        if let Some(index) = self.free.pop() {
+            self.entries[index] = Some(function);
+            index
+        } else {
+            let index = self.entries.len();
+            self.entries.push(Some(function));
+            index
+        }
+    }
+
+    fn release(&mut self, index: usize) {
+        if self.entries[index].take().is_some() {
+            self.free.push(index);
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&Rc<UserFunction>> {
+        self.entries.get(index)?.as_ref()
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut Rc<UserFunction>> {
+        self.entries.get_mut(index)?.as_mut()
+    }
+}
+
 /// A realm-owning interpreter instance. DOM wrappers retain stable `NodeId`
 /// identities, never Rust references, across calls to [`Self::execute`].
 // The bools are independent runtime states (strictness, prelude install,
@@ -208,7 +244,7 @@ pub struct JsRuntime {
     /// Parsed function code, shared with every call. A call only bumps the
     /// `Rc`; cloning the body, parameter list and captured chain per call
     /// dominated the interpreter's cost on large bundles.
-    functions: Vec<Rc<UserFunction>>,
+    functions: FunctionTable,
     /// Class context of each active user-function call, for `super`,
     /// `new.target`, and field initialization.
     class_frames: Vec<ClassFrame>,
@@ -526,7 +562,7 @@ impl JsRuntime {
         Self {
             realm,
             host_functions: Vec::new(),
-            gc_threshold_objects: limits.max_heap_objects / 4,
+            gc_threshold_objects: gc::MIN_GC_HEADROOM.min(limits.max_heap_objects / 4),
             steps_remaining: limits.max_execution_steps,
             calls_active: 0,
             dom_nodes_created: 0,
@@ -545,7 +581,7 @@ impl JsRuntime {
             prelude_error: None,
             script_filename: None,
             pending_error_event: None,
-            functions: Vec::new(),
+            functions: FunctionTable::default(),
             class_frames: Vec::new(),
             root_strict: false,
             boxed_receiver: None,
@@ -1462,6 +1498,9 @@ impl JsRuntime {
         dom: &mut Dom,
         id: u64,
     ) -> (Option<f64>, Result<(), JsError>) {
+        // Collect while the queue still roots the callback, its arguments
+        // and any structured data carried by an internal task.
+        self.collect_garbage_if_due();
         if let Some(task) = self.internal_tasks.remove(&id) {
             self.steps_remaining = self.limits.max_execution_steps;
             self.calls_active = 0;
@@ -1598,6 +1637,7 @@ impl JsRuntime {
         // objects for the duration of the run.
         let roots = self.transient_roots.len();
         microtask.collect_object_roots(&mut self.transient_roots);
+        self.collect_garbage_if_due();
         let outcome = match microtask {
             JsMicrotask::Callback(callback) => self.call(dom, callback, &[]),
             JsMicrotask::IntersectionObserver(observer) => {

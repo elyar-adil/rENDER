@@ -182,6 +182,10 @@ pub(super) enum ClassElementKind {
     StaticBlock,
 }
 
+/// Immutable after parsing. Nested closures share code while retaining
+/// separate execution environments and parameter bindings.
+pub(super) type FunctionBody = Arc<[Statement]>;
+
 /// One element of a class body: a method/accessor/constructor, a field with
 /// an optional initializer, or a static initialization block.
 #[derive(Clone, Debug, PartialEq)]
@@ -192,7 +196,7 @@ pub(super) struct ClassElement {
     pub is_async: bool,
     pub is_generator: bool,
     pub parameters: Vec<String>,
-    pub body: Vec<Statement>,
+    pub body: FunctionBody,
     pub initializer: Option<Expr>,
     pub offset: usize,
     /// The method's source text, from its first token after `static`.
@@ -305,7 +309,7 @@ pub(super) enum Statement {
     Function {
         name: String,
         parameters: Vec<String>,
-        body: Vec<Statement>,
+        body: FunctionBody,
         offset: usize,
         kind: FunctionKind,
         strict: bool,
@@ -490,7 +494,7 @@ pub(super) enum Expr {
     Function {
         name: Option<String>,
         parameters: Vec<String>,
-        body: Vec<Statement>,
+        body: FunctionBody,
         offset: usize,
         kind: FunctionKind,
         strict: bool,
@@ -498,7 +502,7 @@ pub(super) enum Expr {
     },
     Arrow {
         parameters: Vec<String>,
-        body: Vec<Statement>,
+        body: FunctionBody,
         offset: usize,
         is_async: bool,
         strict: bool,
@@ -2434,7 +2438,7 @@ impl Parser {
             offset: self.previous_offset(),
             name,
             parameters,
-            body,
+            body: body.into(),
             kind,
             strict,
             annex_b_var: false,
@@ -3418,7 +3422,7 @@ impl Parser {
         Ok(Some(Expr::Arrow {
             offset: self.previous_offset(),
             parameters,
-            body,
+            body: body.into(),
             is_async: is_async_arrow,
             strict,
             source: self.source_span(self.tokens[checkpoint].offset),
@@ -4483,7 +4487,7 @@ impl Parser {
                     is_async: false,
                     is_generator: false,
                     parameters: Vec::new(),
-                    body,
+                    body: body.into(),
                     initializer: None,
                     offset: static_start,
                     source: self.source_span(static_start),
@@ -4565,7 +4569,7 @@ impl Parser {
                 is_async,
                 is_generator,
                 parameters,
-                body,
+                body: body.into(),
                 initializer: None,
                 offset,
                 source: self.source_span(member_start),
@@ -4590,7 +4594,7 @@ impl Parser {
             is_async: false,
             is_generator: false,
             parameters: Vec::new(),
-            body: Vec::new(),
+            body: Arc::default(),
             initializer,
             offset,
             source: self.source_span(member_start),
@@ -4732,7 +4736,7 @@ impl Parser {
             offset: self.previous_offset(),
             name,
             parameters,
-            body,
+            body: body.into(),
             kind,
             source: self.source_span(start),
             strict,
@@ -5100,7 +5104,7 @@ impl Parser {
                     offset: self.previous_offset(),
                     name,
                     parameters,
-                    body,
+                    body: body.into(),
                     kind: FunctionKind::Normal,
                     strict,
                     source: self.source_span(start),
@@ -5193,7 +5197,7 @@ impl Parser {
                 offset: self.previous_offset(),
                 name,
                 parameters,
-                body,
+                body: body.into(),
                 kind,
                 strict,
                 source: self.source_span(start),
@@ -5843,7 +5847,7 @@ fn validate_strict_class(
             async_context: element.is_async,
             generator_context: element.is_generator,
         };
-        for statement in &element.body {
+        for statement in element.body.iter() {
             validate_reserved_statement(statement, context)?;
         }
         validate_strict_statements(&element.body)?;
@@ -6013,7 +6017,7 @@ fn validate_reserved_class(elements: &[ClassElement]) -> Result<(), JsError> {
             async_context: element.is_async,
             generator_context: element.is_generator,
         };
-        for statement in &element.body {
+        for statement in element.body.iter() {
             validate_reserved_statement(statement, context)?;
         }
     }

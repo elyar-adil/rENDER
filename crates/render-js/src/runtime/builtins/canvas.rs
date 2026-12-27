@@ -637,6 +637,10 @@ impl JsRuntime {
         let kind = self.canvas_string(dom, arguments, 0)?;
         match kind.as_str() {
             "2d" => {}
+            // WebGL's legacy HTMLCanvasElement alias is still used by
+            // capability probes when "webgl" returns null. OffscreenCanvas
+            // keeps its separate WebIDL enumeration.
+            "experimental-webgl" if owner.is_ok() => return Ok(JsValue::Null),
             // Context kinds of the specification that this surface does not provide.
             "bitmaprenderer" | "webgl" | "webgl2" | "webgpu" => return Ok(JsValue::Null),
             _ => {
@@ -2148,4 +2152,30 @@ fn install_interface(
             configurable: true,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::JsRuntime;
+    use render_html::parse_document;
+
+    #[test]
+    fn html_canvas_legacy_webgl_probe_can_fall_back_without_reading_options() {
+        let mut dom = parse_document("<canvas id=surface></canvas>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        let result = runtime
+            .execute(
+                &mut dom,
+                r"
+            var options = { get alpha() { throw 'unsupported context read options'; } };
+            var canvas = document.getElementById('surface');
+            var kind = {toString() { return 'experimental-webgl'; }};
+            var ctx = canvas.getContext('webgl', options) || canvas.getContext(kind, options);
+            var dynamic = document.createElement('canvas');
+            ctx === null && dynamic.getContext('experimental-webgl') === null;
+        ",
+            )
+            .unwrap();
+        assert_eq!(result.value, crate::JsValue::Boolean(true));
+    }
 }

@@ -7965,6 +7965,55 @@ fn symbol_define_property_rejects_invalid_redefinitions() {
 }
 
 #[test]
+fn closures_share_parsed_statements_but_keep_independent_environments() {
+    let mut parsed = parse_document("<!doctype html>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let result = runtime
+        .execute(
+            &mut parsed.dom,
+            "function make(x) { return () => ++x; } var a = make(1), b = make(7); a() + b() + a()",
+        )
+        .expect("separate captures");
+    assert_eq!(result.value, JsValue::Number(13.0));
+    let code = |name| {
+        let Some(JsValue::Object(id)) = runtime.realm.global(name) else {
+            panic!("global function")
+        };
+        let Some(crate::value::ObjectHost::ArrowFunction(index)) = runtime.realm.host(id) else {
+            panic!("arrow")
+        };
+        &runtime.functions.get(index).unwrap().body
+    };
+    assert!(std::sync::Arc::ptr_eq(code("a"), code("b")));
+}
+
+#[test]
+fn collecting_closures_releases_code_and_reuses_slots_without_changing_live_functions() {
+    let mut parsed = parse_document("<!doctype html>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime.execute(&mut parsed.dom,
+        "globalThis.keep = (x => () => x)(42); globalThis.seq = (function*(){yield 7;yield 8})()"
+    ).expect("retain a closure and a suspended generator");
+    runtime.collect_garbage();
+    let start = runtime.functions.entries.len();
+    for _ in 0..8 {
+        runtime
+            .execute(
+                &mut parsed.dom,
+                "for(let i=0; i<128; i++) { const f = () => i; f(); }",
+            )
+            .expect("create transient closures");
+        runtime.collect_garbage();
+        assert!(runtime.functions.entries.len() <= start + 130);
+        assert!(runtime.functions.entries.len() - runtime.functions.free.len() <= start);
+    }
+    let result = runtime.execute(&mut parsed.dom,
+        "keep() === 42 && seq.next().value === 7 && (function*(){yield 99})().next().value === 99 && seq.next().value === 8"
+    ).expect("survivors and newly allocated functions");
+    assert_eq!(result.value, JsValue::Boolean(true));
+}
+
+#[test]
 fn repeated_gc_preserves_live_count_and_prototype_walks() {
     let mut parsed = parse_document("<!doctype html><p></p>");
     let mut runtime = JsRuntime::new(&parsed.dom);

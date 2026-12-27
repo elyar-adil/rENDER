@@ -236,10 +236,15 @@ impl JsRuntime {
             })
             .count()
             + if self.legacy_video_constructed {
-                self.realm.objects().iter().enumerate().filter(|(id,object)|
-                ObjectId::from_index(*id)!=receiver &&
-                matches!(&object.host,ObjectHost::VideoElement(state) if state.load_id.is_some()||state.media.is_some())
-            ).count()
+                self.realm
+                    .objects()
+                    .iter()
+                    .filter(|(id, object)| {
+                        *id != receiver
+                            && matches!(&object.host, ObjectHost::VideoElement(state)
+                        if state.load_id.is_some() || state.media.is_some())
+                    })
+                    .count()
             } else {
                 0
             }
@@ -1239,7 +1244,7 @@ impl JsRuntime {
         }
         self.dom_video_states
             .values()
-            .chain(self.realm.objects().iter().filter_map(|object| {
+            .chain(self.realm.objects().iter().filter_map(|(_, object)| {
                 if let ObjectHost::VideoElement(state) = &object.host {
                     Some(state.as_ref())
                 } else {
@@ -1269,11 +1274,11 @@ impl JsRuntime {
             return Vec::new();
         }
         let mut handles: Vec<(ObjectId, Rc<RefCell<VideoPipeline>>)> = Vec::new();
-        for (index, object) in self.realm.objects().iter().enumerate() {
+        for (id, object) in self.realm.objects().iter() {
             if let ObjectHost::VideoElement(state) = &object.host
                 && let Some(media) = &state.media
             {
-                handles.push((ObjectId::from_index(index), media.pipeline().clone()));
+                handles.push((id, media.pipeline().clone()));
             }
         }
         let stale: Vec<_> = self
@@ -1575,11 +1580,11 @@ impl JsRuntime {
 
     /// The element whose queued load carries `id`, if any.
     fn find_video_element_by_load_id(&self, id: u64) -> Option<ObjectId> {
-        for (index, object) in self.realm.objects().iter().enumerate() {
+        for (element, object) in self.realm.objects().iter() {
             if let ObjectHost::VideoElement(state) = &object.host
                 && state.load_id == Some(id)
             {
-                return Some(ObjectId::from_index(index));
+                return Some(element);
             }
         }
         self.dom_video_states
@@ -2068,6 +2073,28 @@ mod tests {
         super::push_test_video_decoder(Box::new(ColorTestDecoder::new(64, 48)));
         harness.settle_ok(second.id, TestMp4Builder::new().build());
         assert_eq!(harness.string("v.readyState + ':' + v.duration"), "2:2");
+    }
+
+    #[test]
+    fn pending_load_locates_a_video_in_a_recycled_slot() {
+        let mut harness = Harness::new();
+        harness.execute("void 0");
+        harness.runtime.collect_garbage();
+        let dead = harness.runtime.realm.create_object(None);
+        let slot = harness.runtime.realm.objects().live_slot(dead);
+        harness.runtime.collect_garbage();
+        let JsValue::Object(video) = harness.execute("var v = new Video(); v") else {
+            panic!("Video must construct an object");
+        };
+        assert_ne!(video, dead);
+        assert_eq!(harness.runtime.realm.objects().live_slot(video), slot);
+        harness.execute("v.src = 'movie.mp4'; v.play();");
+        let request = harness.take_video_fetch();
+        assert_eq!(
+            harness.runtime.find_video_element_by_load_id(request.id),
+            Some(video)
+        );
+        assert_eq!(harness.runtime.active_video_count_except(video), 0);
     }
 
     #[test]

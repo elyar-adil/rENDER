@@ -526,7 +526,7 @@ impl Program {
             }
             compiler.declare(name, *kind)?;
         }
-        for statement in &function.body {
+        for statement in function.body.iter() {
             compiler.statement(statement, 0)?;
         }
         compiler.emit(Op::Constant(Scalar::Undefined))?;

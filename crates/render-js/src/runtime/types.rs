@@ -382,7 +382,7 @@ pub(super) struct UserFunction {
     /// `parameters`; `None` for a plain parameter. [`JsRuntime::bind_parameters`]
     /// runs it during the call, before any body statement.
     pub(super) patterns: Vec<Option<Statement>>,
-    pub(super) body: Vec<Statement>,
+    pub(super) body: crate::parser::FunctionBody,
     /// The scope chain the function closed over, captured when it was created.
     /// Shared between the function's metadata and every call, which only needs
     /// to prepend its own call environment to it.

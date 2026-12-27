@@ -28,17 +28,21 @@ use crate::utf16::JsString;
 pub struct ObjectId(pub(crate) usize);
 
 impl ObjectId {
-    /// Return the object's arena index. This is useful for diagnostics only.
+    /// Return the opaque identity, including its generation, for diagnostics.
     #[must_use]
     pub const fn as_usize(self) -> usize {
         self.0
     }
 
-    /// Rebuild an id from [`Self::as_usize`] output, for host-state
-    /// bookkeeping that scans the realm arena.
-    #[must_use]
-    pub(crate) const fn from_index(index: usize) -> Self {
-        Self(index)
+    // A zero-generation handle is the slot itself. The bootstrap installers
+    // append fresh slots, so they can still construct intrinsics by index.
+    #[cfg(target_pointer_width = "64")]
+    const STRIDE: usize = 1 << 32;
+    #[cfg(not(target_pointer_width = "64"))]
+    const STRIDE: usize = 1 << 24;
+
+    const fn slot(self) -> usize {
+        self.0 % Self::STRIDE
     }
 }
 
@@ -3966,13 +3970,118 @@ impl HostIntrinsics {
     }
 }
 
+/// Recycle storage, never object identities. All accesses, including GC
+/// marking and host callbacks, validate the generation before following an
+/// ID. A stale handle cannot retain, read, or overwrite a subsequent owner.
+#[derive(Debug, Default)]
+pub(crate) struct ObjectArena {
+    slots: Vec<JsObject>,
+    identities: Vec<ObjectId>,
+    free: Vec<ObjectId>,
+    retired: usize,
+}
+
+impl ObjectArena {
+    const VACANT: ObjectId = ObjectId(usize::MAX);
+
+    fn finish_bootstrap(&mut self) {
+        assert!(self.slots.len() < ObjectId::STRIDE);
+        self.identities
+            .extend((self.identities.len()..self.slots.len()).map(ObjectId));
+    }
+
+    fn allocate(&mut self, object: JsObject) -> ObjectId {
+        if let Some(id) = self.free.pop() {
+            let slot = id.slot();
+            self.identities[slot] = id;
+            self.slots[slot] = object;
+            id
+        } else {
+            let id = ObjectId(self.slots.len());
+            assert!(id.0 < ObjectId::STRIDE - 1);
+            self.slots.push(object);
+            self.identities.push(id);
+            id
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[inline]
+    pub(crate) fn live_slot(&self, id: ObjectId) -> Option<usize> {
+        let slot = id.slot();
+        (id != Self::VACANT && *self.identities.get(slot)? == id).then_some(slot)
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, raw: usize) -> Option<&JsObject> {
+        self.slots.get(self.live_slot(ObjectId(raw))?)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, raw: usize) -> Option<&mut JsObject> {
+        let slot = self.live_slot(ObjectId(raw))?;
+        self.slots.get_mut(slot)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (ObjectId, &JsObject)> {
+        self.identities
+            .iter()
+            .copied()
+            .zip(&self.slots)
+            .filter(|(id, _)| *id != Self::VACANT)
+    }
+
+    fn sweep(&mut self, marked: &[bool], mut release_function: impl FnMut(usize)) -> usize {
+        debug_assert_eq!(marked.len(), self.slots.len());
+        let mut swept = 0;
+        for (slot, alive) in marked.iter().enumerate().rev() {
+            let id = self.identities[slot];
+            if *alive || id == Self::VACANT {
+                continue;
+            }
+            if let ObjectHost::UserFunction(index) | ObjectHost::ArrowFunction(index) =
+                self.slots[slot].host
+            {
+                release_function(index);
+            }
+            self.slots[slot] = JsObject::default();
+            self.identities[slot] = Self::VACANT;
+            // Never wrap a generation, even on targets with a smaller usize.
+            if let Some(next) = id.0.checked_add(ObjectId::STRIDE) {
+                self.free.push(ObjectId(next));
+            } else {
+                self.retired += 1;
+            }
+            swept += 1;
+        }
+        swept
+    }
+}
+
+impl std::ops::Index<usize> for ObjectArena {
+    type Output = JsObject;
+
+    fn index(&self, raw: usize) -> &JsObject {
+        self.get(raw).expect("live object identity")
+    }
+}
+
+impl std::ops::IndexMut<usize> for ObjectArena {
+    fn index_mut(&mut self, raw: usize) -> &mut JsObject {
+        self.get_mut(raw).expect("live object identity")
+    }
+}
+
 /// The object heap of an agent together with its realms. Realm-specific state
 /// lives in a [`RealmRecord`]; the current realm (the one the running
 /// execution context uses, ECMA-262 9.4) is reached through `Deref`, so the
 /// intrinsics read the same way whichever realm is current.
 #[derive(Debug)]
 pub struct Realm {
-    objects: Vec<JsObject>,
+    objects: ObjectArena,
     /// The export tables of the module namespace objects, indexed by `ObjectHost::ModuleNamespace`.
     module_namespaces: Vec<ModuleNamespaceExports>,
     /// How many of `module_namespaces` are deferred namespaces (`import defer`).
@@ -3992,14 +4101,6 @@ pub struct Realm {
     /// Every realm of this agent, indexed by [`RealmId`].
     realms: Vec<RealmRecord>,
     current: RealmId,
-    /// Number of object slots that became garbage and were swept. Object
-    /// identities are never moved or reused, so a swept slot always reads as
-    /// an empty ordinary object even if some bookkeeping still references it.
-    swept_objects: usize,
-    /// Parallel to `objects`: the slot is already a swept tombstone. A later
-    /// sweep skips rewriting it, so releasing garbage is proportional to newly
-    /// dead slots instead of the whole append-only arena.
-    dead_slots: Vec<bool>,
 }
 
 impl std::ops::Deref for Realm {
@@ -4046,15 +4147,12 @@ impl Realm {
     /// `%Function.prototype%`.
     pub(crate) fn create_wrapped_function(&mut self, realm: RealmId, target: ObjectId) -> ObjectId {
         let prototype = self.realms[realm.0].function_prototype;
-        let id = ObjectId(self.objects.len());
-        self.objects.push(JsObject {
+        self.objects.allocate(JsObject {
             prototype: Some(prototype),
             host: ObjectHost::WrappedFunction(target),
             realm,
             ..JsObject::default()
-        });
-        self.dead_slots.push(false);
-        id
+        })
     }
 
     #[allow(
@@ -4066,7 +4164,11 @@ impl Realm {
     pub(crate) fn bootstrap(document_node: NodeId, document_url: &Url) -> Self {
         let mut objects = Vec::new();
         let record = Self::install_intrinsics(&mut objects, Some((document_node, document_url)));
-        let dead_slots = vec![false; objects.len()];
+        let mut objects = ObjectArena {
+            slots: objects,
+            ..ObjectArena::default()
+        };
+        objects.finish_bootstrap();
         let mut realm = Self {
             objects,
             module_namespaces: Vec::new(),
@@ -4076,8 +4178,6 @@ impl Realm {
             numeric_prototype_risk: false,
             realms: vec![record],
             current: RealmId(0),
-            swept_objects: 0,
-            dead_slots,
         };
         realm.install_temporal();
         realm.install_intl();
@@ -4092,11 +4192,11 @@ impl Realm {
     pub(crate) fn create_realm(&mut self) -> RealmId {
         let id = RealmId(self.realms.len());
         let base = self.objects.len();
-        let record = Self::install_intrinsics(&mut self.objects, None);
-        for object in &mut self.objects[base..] {
+        let record = Self::install_intrinsics(&mut self.objects.slots, None);
+        for object in &mut self.objects.slots[base..] {
             object.realm = id;
         }
-        self.dead_slots.resize(self.objects.len(), false);
+        self.objects.finish_bootstrap();
         self.realms.push(record);
         let previous = self.enter_realm(id);
         self.install_temporal();
@@ -4112,11 +4212,11 @@ impl Realm {
     pub(crate) fn create_worker_realm(&mut self, url: &Url, name: &str) -> RealmId {
         let id = RealmId(self.realms.len());
         let base = self.objects.len();
-        let record = Self::install_intrinsics(&mut self.objects, None);
-        for object in &mut self.objects[base..] {
+        let record = Self::install_intrinsics(&mut self.objects.slots, None);
+        for object in &mut self.objects.slots[base..] {
             object.realm = id;
         }
-        self.dead_slots.resize(self.objects.len(), false);
+        self.objects.finish_bootstrap();
         // `install_intrinsics` leaves the ECMAScript globals alone for a realm
         // without a document. The worker host globals need the same prototypes
         // those installers would find in a page.
@@ -4125,7 +4225,7 @@ impl Realm {
         let function_prototype = record.function_prototype;
         let error_prototype = record.error_prototype;
         Self::install_worker_globals(
-            &mut self.objects,
+            &mut self.objects.slots,
             global,
             object_prototype,
             function_prototype,
@@ -4134,10 +4234,10 @@ impl Realm {
             url,
             name,
         );
-        for object in &mut self.objects[base..] {
+        for object in &mut self.objects.slots[base..] {
             object.realm = id;
         }
-        self.dead_slots.resize(self.objects.len(), false);
+        self.objects.finish_bootstrap();
         self.realms.push(record);
         let previous = self.enter_realm(id);
         self.install_temporal();
@@ -4158,11 +4258,11 @@ impl Realm {
         let id = RealmId(self.realms.len());
         let base = self.objects.len();
         let record =
-            Self::install_intrinsics(&mut self.objects, Some((document_node, document_url)));
-        for object in &mut self.objects[base..] {
+            Self::install_intrinsics(&mut self.objects.slots, Some((document_node, document_url)));
+        for object in &mut self.objects.slots[base..] {
             object.realm = id;
         }
-        self.dead_slots.resize(self.objects.len(), false);
+        self.objects.finish_bootstrap();
         self.realms.push(record);
         let previous = self.enter_realm(id);
         self.install_temporal();
@@ -13039,10 +13139,9 @@ impl Realm {
         self.set_property_str(self.global, key, value)
     }
 
-    /// Number of live (non-swept) object slots. Swept slots are rewritten to
-    /// empty ordinary objects whose identities are never reused.
+    /// Object limits account only for occupied slots.
     pub(crate) fn object_count(&self) -> usize {
-        self.objects.len().saturating_sub(self.swept_objects)
+        self.objects.len() - self.objects.free.len() - self.objects.retired
     }
 
     /// Fixed identity roots that must survive every collection: the global
@@ -13082,7 +13181,10 @@ impl RealmRecord {
     /// The identity roots of this realm (see [`Realm::gc_identity_roots`]).
     fn identity_roots(&self) -> Vec<ObjectId> {
         let mut roots = Vec::with_capacity(
-            6 + self.node_wrappers.len()
+            32 + self.dom_prototypes.len()
+                + self.temporal_prototypes.len()
+                + self.intl_prototypes.len()
+                + self.node_wrappers.len()
                 + self.implementation_wrappers.len()
                 + self.selection_wrappers.len()
                 + self.range_wrappers.len()
@@ -13101,6 +13203,26 @@ impl RealmRecord {
         );
         roots.push(self.global);
         roots.push(self.document);
+        // A script can replace a global constructor. Literal creation,
+        // boxing, async functions and host wrappers still use the original
+        // intrinsics even after that property no longer names them.
+        roots.extend([
+            self.object_prototype,
+            self.function_prototype,
+            self.array_prototype,
+            self.string_prototype,
+            self.number_primitive_prototype,
+            self.boolean_primitive_prototype,
+            self.regexp_prototype,
+            self.date_prototype,
+            self.symbol_prototype,
+            self.bigint_prototype,
+            self.promise_constructor,
+            self.promise_prototype,
+            self.map_prototype,
+            self.element_prototype,
+        ]);
+        roots.extend(self.dom_prototypes.values().copied());
         roots.push(self.error_prototype);
         roots.push(self.throw_type_error);
         roots.push(self.array_prototype_values);
@@ -13148,28 +13270,16 @@ impl RealmRecord {
 }
 
 impl Realm {
-    pub(crate) fn objects(&self) -> &[JsObject] {
+    pub(crate) fn objects(&self) -> &ObjectArena {
         &self.objects
     }
 
-    /// Replace every unmarked object slot with an empty tombstone so its
-    /// property storage is released. Live identities never move or reuse, so
-    /// a lingering reference to a swept slot observes an inert object rather
-    /// than corrupted state. Returns the number of reclaimed slots.
-    pub(crate) fn sweep_unmarked(&mut self, marked: &[bool]) -> usize {
-        debug_assert_eq!(marked.len(), self.objects.len());
-        let mut swept = 0usize;
-        for (index, alive) in marked.iter().enumerate() {
-            if !alive && !self.dead_slots.get(index).copied().unwrap_or(true) {
-                self.objects[index] = JsObject::default();
-                if let Some(dead) = self.dead_slots.get_mut(index) {
-                    *dead = true;
-                }
-                swept = swept.saturating_add(1);
-            }
-        }
-        self.swept_objects = self.swept_objects.saturating_add(swept);
-        swept
+    pub(crate) fn sweep_unmarked(
+        &mut self,
+        marked: &[bool],
+        release_function: impl FnMut(usize),
+    ) -> usize {
+        self.objects.sweep(marked, release_function)
     }
 
     /// Replace the URL the global `location` object reports. `pushState` and
@@ -15030,13 +15140,10 @@ impl Realm {
         self.iterator_prototype
     }
 
-    /// Appends `object` to the heap, stamped with the current realm.
+    /// Allocate an object stamped with the current realm.
     pub(crate) fn allocate(&mut self, mut object: JsObject) -> ObjectId {
-        let id = ObjectId(self.objects.len());
         object.realm = self.current;
-        self.objects.push(object);
-        self.dead_slots.push(false);
-        id
+        self.objects.allocate(object)
     }
 }
 
@@ -15088,7 +15195,7 @@ mod tests {
             &Url::parse("about:blank").expect("test URL"),
         );
         let mut installed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for object in realm.objects() {
+        for (_, object) in realm.objects().iter() {
             for (key, descriptor) in &object.properties {
                 // A name is "installed" when some callable in the realm answers
                 // to it. Checking the descriptor's own value is not enough: a

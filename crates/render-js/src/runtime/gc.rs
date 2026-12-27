@@ -29,6 +29,10 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
+// Amortize the cost of marking intrinsics on small pages without reserving
+// a fraction of the hard heap limit as permanent scratch space.
+pub(super) const MIN_GC_HEADROOM: usize = 16 * 1024;
+
 pub(super) fn gc_trace_enabled() -> bool {
     pub(super) static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("RENDER_JS_GC").is_ok())
@@ -62,12 +66,14 @@ pub(super) fn mark_object(
     marked_environments: &mut BTreeSet<usize>,
     object: ObjectId,
 ) {
-    let index = object.as_usize();
-    if index >= marked.len() || marked[index] {
+    let Some(index) = runtime.realm.objects().live_slot(object) else {
+        return;
+    };
+    if marked[index] {
         return;
     }
     marked[index] = true;
-    let Some(current) = runtime.realm.objects().get(index) else {
+    let Some(current) = runtime.realm.object(object) else {
         return;
     };
     mark_host(runtime, marked, work, marked_environments, &current.host);
@@ -524,35 +530,21 @@ impl JsRuntime {
     }
 
     fn collect_garbage_and_update_threshold(&mut self) {
-        let occupied = self.realm.object_count();
-        let previous_threshold = self.gc_threshold_objects;
-        let reclaimed = self.collect_garbage();
+        self.collect_garbage();
         let live = self.realm.object_count();
-        // Grow the next threshold with the live set, with at least half again
-        // as much headroom, and geometrically when collections keep reclaiming
-        // garbage so a temporary-object heavy page amortizes the mark-sweep
-        // instead of collecting every fixed small batch. A collection that
-        // reclaimed almost nothing buys no future headroom, so stop collecting
-        // before the hard limit; `ensure_heap_capacity` still enforces it.
-        let headroom = (live / 2).max(self.limits.max_heap_objects / 8);
-        let grown = previous_threshold.saturating_add(previous_threshold / 2);
-        let threshold = live
+        // Only a growing live set needs more headroom. Growing the previous
+        // threshold on each GC lets short-lived objects alone drive the arena
+        // up to the hard limit, even when almost everything is reclaimed.
+        let headroom = (live / 2).max(MIN_GC_HEADROOM.min(self.limits.max_heap_objects / 8));
+        self.gc_threshold_objects = live
             .saturating_add(headroom)
-            .max(grown)
             .min(self.limits.max_heap_objects);
-        self.gc_threshold_objects = if reclaimed < occupied / 8 {
-            self.limits.max_heap_objects
-        } else {
-            threshold
-        };
     }
 
     /// Mark-reclaim dead object slots, keeping every live identity stable.
     ///
-    /// The interpreter stores objects in an append-only arena, so a sweep must
-    /// never move or reuse identities. Unmarked slots are rewritten to empty
-    /// ordinary objects; any stale bookkeeping that still references one reads
-    /// an inert object instead of corrupted state. Roots cover the realm, DOM
+    /// Swept storage becomes reusable under a fresh generation. An old
+    /// identity can never resolve to the new owner. Roots cover the realm, DOM
     /// wrapper identities, event listeners/handlers, timers, observers, queued
     /// microtasks, and the active variable/this stacks, and the mark walks
     /// property values, prototypes, closures' captured environments, promise
@@ -704,6 +696,15 @@ impl JsRuntime {
                     callback,
                 );
             }
+            for argument in &timer.arguments {
+                mark_value(
+                    self,
+                    &mut marked,
+                    &mut work,
+                    &mut marked_environments,
+                    argument,
+                );
+            }
         }
         // An `Atomics.waitAsync` promise stays reachable until its waiter is
         // notified or times out, whether or not the script still holds it.
@@ -799,7 +800,7 @@ impl JsRuntime {
                 );
             }
         }
-        for microtask in &self.pending_microtasks {
+        for microtask in &self.pending_microtasks[self.microtask_cursor..] {
             match microtask {
                 JsMicrotask::Callback(callback) => {
                     mark_object(
@@ -943,8 +944,7 @@ impl JsRuntime {
             );
         }
         while let Some(object) = work.pop() {
-            let index = object.as_usize();
-            let Some(current) = self.realm.objects().get(index) else {
+            let Some(current) = self.realm.object(object) else {
                 continue;
             };
             if let Some(prototype) = current.prototype() {
@@ -968,12 +968,23 @@ impl JsRuntime {
 
         // Listener closures may refer back to their target. Only a reachable
         // target keeps the records alive.
-        self.object_event_listeners
-            .retain(|object, _| marked.get(object.0).copied().unwrap_or(false));
-        self.media_source_registry
-            .retain_marked(|object| marked.get(object.0).copied().unwrap_or(false));
+        self.object_event_listeners.retain(|object, _| {
+            self.realm
+                .objects()
+                .live_slot(*object)
+                .is_some_and(|slot| marked[slot])
+        });
+        self.media_source_registry.retain_marked(|object| {
+            self.realm
+                .objects()
+                .live_slot(object)
+                .is_some_and(|slot| marked[slot])
+        });
         let before = self.realm.object_count();
-        let reclaimed = self.realm.sweep_unmarked(&marked);
+        let reclaimed = self.realm.sweep_unmarked(&marked, |index| {
+            self.coroutine_code.remove(&index);
+            self.functions.release(index);
+        });
         if gc_trace_enabled() {
             eprintln!(
                 "render-core js gc: reclaimed {reclaimed} of {before} live objects (heap now {})",
@@ -981,5 +992,113 @@ impl JsRuntime {
             );
         }
         reclaimed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JsRuntime, JsValue};
+    use render_html::parse_document;
+
+    #[test]
+    fn repeated_collections_reuse_slots_and_reject_stale_handles() {
+        let dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime.collect_garbage();
+        let baseline = runtime.realm.object_count();
+        let slots = runtime.realm.objects().len();
+        let stale = runtime.realm.create_object(None);
+        let slot = runtime.realm.objects().live_slot(stale);
+        assert!(slot.is_some());
+        assert_eq!(runtime.collect_garbage(), 1);
+        runtime.transient_roots.push(stale);
+        for _ in 0..32 {
+            let current = runtime.realm.create_object(None);
+            assert_ne!(current, stale);
+            assert_eq!(runtime.realm.objects().live_slot(current), slot);
+            assert!(runtime.realm.object(stale).is_none());
+            assert!(runtime.realm.object_mut(stale).is_none());
+            for _ in 1..128 {
+                runtime.realm.create_object(None);
+            }
+            assert_eq!(runtime.collect_garbage(), 128);
+            assert_eq!(runtime.realm.object_count(), baseline);
+            assert!(runtime.realm.objects().len() <= slots + 128);
+        }
+        let survivor = runtime.realm.create_object(None);
+        assert!(
+            runtime
+                .realm
+                .set_property_str(survivor, "n", JsValue::Number(42.0))
+        );
+        assert!(
+            runtime
+                .realm
+                .set_global("survivor", JsValue::Object(survivor))
+        );
+        runtime.realm.create_realm();
+        runtime.collect_garbage();
+        assert_eq!(
+            runtime.realm.get_property(survivor, "n"),
+            Some(JsValue::Number(42.0))
+        );
+        assert_eq!(
+            runtime.realm.objects().iter().count(),
+            runtime.realm.object_count()
+        );
+    }
+
+    #[test]
+    fn a_replaced_global_cannot_orphan_the_literal_prototype() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(&mut dom, "Array = null;")
+            .expect("replace Array");
+        runtime.collect_garbage();
+        let value = runtime
+            .execute(&mut dom, "[1, 2].join('-')")
+            .expect("array literal");
+        assert_eq!(value.value, JsValue::String("1-2".into()));
+    }
+
+    #[test]
+    fn timer_and_microtask_entry_collect_with_live_arguments() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                "var sum = 0; setTimeout(arg => {sum += arg.n}, 0, {n: 12});
+             Promise.resolve({n: 30}).then(arg => {sum += arg.n});",
+            )
+            .expect("queue a timeout and a promise reaction");
+        let junk = runtime.realm.create_object(None);
+        runtime.gc_threshold_objects = 0;
+        runtime.fire_timer(&mut dom, 1).expect("timer runs");
+        assert!(runtime.realm.object(junk).is_none());
+        let task = runtime.take_next_microtask().expect("reaction");
+        let junk = runtime.realm.create_object(None);
+        runtime.gc_threshold_objects = 0;
+        runtime
+            .invoke_microtask(&mut dom, task)
+            .expect("reaction runs");
+        assert!(runtime.realm.object(junk).is_none());
+        assert_eq!(runtime.realm.global("sum"), Some(JsValue::Number(42.0)));
+    }
+
+    #[test]
+    fn threshold_tracks_live_objects_instead_of_cumulative_allocation() {
+        let dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime.collect_garbage_and_update_threshold();
+        let initial = runtime.gc_threshold_objects;
+        for _ in 0..8 {
+            for _ in 0..64 {
+                runtime.realm.create_object(None);
+            }
+            runtime.collect_garbage_and_update_threshold();
+            assert_eq!(runtime.gc_threshold_objects, initial);
+        }
     }
 }

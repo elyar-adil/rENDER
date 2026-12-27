@@ -318,9 +318,10 @@ impl JsRuntime {
                 vec![Statement::Expression(Expr::SuperCall {
                     arguments: vec![Expr::Spread(Box::new(Expr::Identifier("args".to_owned())))],
                     offset: 0,
-                })],
+                })]
+                .into(),
             ),
-            None => (Vec::new(), Vec::new()),
+            None => (Vec::new(), std::sync::Arc::default()),
         };
         let fields: Vec<ClassFieldDefinition> = elements
             .iter()
@@ -376,7 +377,11 @@ impl JsRuntime {
         // The constructor's [[HomeObject]] is the class prototype, so field
         // initializers and constructor bodies resolve `super.x` there.
         if let Some(ObjectHost::UserFunction(index)) = self.realm.host(constructor) {
-            let function = Rc::make_mut(&mut self.functions[index]);
+            let function = Rc::make_mut(
+                self.functions
+                    .get_mut(index)
+                    .expect("new class constructor"),
+            );
             if let Some(class) = function.class.take() {
                 let updated = Rc::new(ClassFunction {
                     home_object: Some(prototype),

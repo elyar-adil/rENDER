@@ -888,7 +888,7 @@ impl JsRuntime {
     pub(super) fn create_user_function(
         &mut self,
         parameters: &[String],
-        body: &[Statement],
+        body: &crate::parser::FunctionBody,
         kind: FunctionKind,
         strict: bool,
     ) -> Result<JsValue, JsError> {
@@ -899,7 +899,7 @@ impl JsRuntime {
         &mut self,
         name: Option<&str>,
         parameters: &[String],
-        body: &[Statement],
+        body: &crate::parser::FunctionBody,
         is_async: bool,
         strict: bool,
     ) -> Result<JsValue, JsError> {
@@ -928,7 +928,7 @@ impl JsRuntime {
         &mut self,
         name: Option<&str>,
         parameters: &[String],
-        body: &[Statement],
+        body: &crate::parser::FunctionBody,
         kind: FunctionKind,
         strict: bool,
     ) -> Result<JsValue, JsError> {
@@ -953,7 +953,7 @@ impl JsRuntime {
         &mut self,
         name: Option<&str>,
         parameters: &[String],
-        body: &[Statement],
+        body: &crate::parser::FunctionBody,
         kind: FunctionKind,
         strict: bool,
     ) -> Result<JsValue, JsError> {
@@ -975,7 +975,7 @@ impl JsRuntime {
         &mut self,
         name: Option<&str>,
         parameters: &[String],
-        body: &[Statement],
+        body: &crate::parser::FunctionBody,
         flags: FunctionFlags,
     ) -> Result<JsValue, JsError> {
         let FunctionFlags {
@@ -987,7 +987,6 @@ impl JsRuntime {
         } = flags;
         let class_is_none = class.is_none();
         self.ensure_heap_capacity(if arrow { 1 } else { 2 })?;
-        let function_index = self.functions.len();
         let uses_arguments = !arrow && body_observes_arguments(body);
         let (body, mut default_map, mut pattern_map) = Self::extract_parameter_markers(body);
         // The body's hoisting data is a pure function of the immutable AST, so
@@ -1030,7 +1029,7 @@ impl JsRuntime {
         } else {
             ThisContext::default()
         };
-        self.functions.push(Rc::new(UserFunction {
+        let function_index = self.functions.insert(Rc::new(UserFunction {
             name: name.map(str::to_owned),
             parameters,
             arguments_plan,
@@ -1127,16 +1126,31 @@ impl JsRuntime {
     /// body; the evaluator never sees them as ordinary statements. A pattern
     /// comes back as the `var` declaration it lowers to.
     fn extract_parameter_markers(
-        body: &[Statement],
+        body: &crate::parser::FunctionBody,
     ) -> (
-        Vec<Statement>,
+        crate::parser::FunctionBody,
         BTreeMap<usize, Expr>,
         BTreeMap<usize, Statement>,
     ) {
+        // Most functions have no synthetic parameter statements. Sharing
+        // the parsed body avoids copying a complete nested AST on each
+        // closure creation. Bindings and activation state remain per closure.
+        if !body.iter().any(|statement| {
+            matches!(
+                statement,
+                Statement::ParameterDefault { .. } | Statement::ParameterPattern { .. }
+            )
+        }) {
+            return (
+                std::sync::Arc::clone(body),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+        }
         let mut defaults = BTreeMap::new();
         let mut patterns = BTreeMap::new();
         let mut statements = Vec::with_capacity(body.len());
-        for statement in body {
+        for statement in body.iter() {
             match statement {
                 Statement::ParameterDefault { index, value, .. } => {
                     defaults.insert(*index, value.clone());
@@ -1158,7 +1172,7 @@ impl JsRuntime {
                 statement => statements.push(statement.clone()),
             }
         }
-        (statements, defaults, patterns)
+        (statements.into(), defaults, patterns)
     }
 
     #[allow(
@@ -4403,7 +4417,7 @@ impl JsRuntime {
         &mut self,
         name: Option<&str>,
         parameters: &[String],
-        body: &[Statement],
+        body: &crate::parser::FunctionBody,
         kind: FunctionKind,
         strict: bool,
     ) -> Result<JsValue, JsError> {
