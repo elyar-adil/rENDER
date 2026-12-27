@@ -64,10 +64,19 @@ def check_arch(path, target):
             require(header[:6] == b"\x7fELF\x02\x01", f"not a little-endian ELF64: {path}")
             require(struct.unpack_from("<H", header, 18)[0] == 62, f"not x86_64: {path}")
         elif target.startswith("win"):
-            require(header[:2] == b"MZ", f"not a PE binary: {path}")
+            require(len(header) == 64 and header[:2] == b"MZ", f"not a PE binary: {path}")
             stream.seek(struct.unpack_from("<I", header, 60)[0])
-            pe = stream.read(6)
-            require(pe[:4] == b"PE\0\0" and pe[4:] == b"\x64\x86", f"not x64 PE: {path}")
+            pe = stream.read(24)
+            require(len(pe) == 24 and pe[:6] == b"PE\0\0\x64\x86", f"not x64 PE: {path}")
+            expected = {"render-browser.exe": 2, "render-headless.exe": 3}.get(path.name.lower())
+            if expected is not None:
+                # PE32+ OptionalHeader.Subsystem is a WORD at byte 68.
+                optional = stream.read(struct.unpack_from("<H", pe, 20)[0])
+                require(len(optional) >= 70 and optional[:2] == b"\x0b\x02",
+                        f"missing PE32+ optional header: {path}")
+                actual = struct.unpack_from("<H", optional, 68)[0]
+                require(actual == expected,
+                        f"wrong Windows subsystem for {path.name}: expected {expected}, got {actual}")
         else:
             arch = "arm64" if target.endswith("arm64") else "x86_64"
             run("lipo", path, "-verify_arch", arch)

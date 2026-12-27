@@ -1,4 +1,7 @@
 //! Native browser shell for the self-owned Rust rendering pipeline.
+// Explorer should start only the browser window. Keep the test harness and
+// the separate render-headless and render-perf binaries on the console.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #![allow(clippy::cast_precision_loss)]
 mod app;
 #[cfg(test)]

@@ -197,6 +197,27 @@ class PackagingChecks(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 check_arch(binary, "linux-x64")
 
+    def test_windows_browser_uses_gui_and_headless_keeps_console(self):
+        with tempfile.TemporaryDirectory() as folder:
+            image = bytearray(64 + 24 + 240)
+            image[:2] = b"MZ"
+            struct.pack_into("<I", image, 60, 64)
+            image[64:70] = b"PE\0\0\x64\x86"
+            struct.pack_into("<H", image, 64 + 20, 240)
+            struct.pack_into("<H", image, 64 + 24, 0x20b)
+            for name, subsystem in (("render-browser.exe", 2), ("render-headless.exe", 3)):
+                path = Path(folder) / name
+                struct.pack_into("<H", image, 64 + 24 + 68, subsystem)
+                path.write_bytes(image)
+                check_arch(path, "win32-x64")
+                struct.pack_into("<H", image, 64 + 24 + 68, 5 - subsystem)
+                path.write_bytes(image)
+                with self.assertRaisesRegex(RuntimeError, "wrong Windows subsystem"):
+                    check_arch(path, "win32-x64")
+                path.write_bytes(image[:100])
+                with self.assertRaisesRegex(RuntimeError, "missing PE32"):
+                    check_arch(path, "win32-x64")
+
     def test_windows_smoke_uses_case_insensitive_system_root_without_build_path(self):
         from pathlib import PureWindowsPath
         extracted = PureWindowsPath(r"D:\extract\rENDER")
@@ -255,7 +276,7 @@ class PackagingChecks(unittest.TestCase):
     def test_rejects_wrong_windows_architecture(self):
         with tempfile.TemporaryDirectory() as folder:
             binary = Path(folder) / "binary.exe"
-            header = bytearray(70)
+            header = bytearray(64 + 24)
             header[:2] = b"MZ"
             struct.pack_into("<I", header, 60, 64)
             header[64:70] = b"PE\0\0\x64\x86"
