@@ -30,6 +30,7 @@
 mod bitmap;
 mod export;
 mod path;
+pub use path::Path as OutlinePath;
 mod stroke;
 mod style;
 

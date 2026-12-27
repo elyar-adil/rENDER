@@ -4,6 +4,7 @@ mod checkbox;
 mod color;
 mod compositor;
 pub(crate) mod coverage;
+pub use coverage::polygon_coverage;
 mod display_list;
 mod raster;
 mod scene;

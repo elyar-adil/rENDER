@@ -50,23 +50,11 @@
 //!
 //! # A face is a character map until a glyph needs it
 //!
-//! `fontdue::Font` is not lazy: `from_bytes` reads every character-map entry and
-//! builds an outline for every mapped glyph. That is the right trade for the
-//! face a page actually sets text in and the wrong one for an installed
-//! fallback that exists for a handful of characters. `PingFang` and Arial Unicode
-//! together hold hundreds of megabytes of outlines on macOS, and an English
-//! page uses neither. So an installed face is represented by its path, its face
-//! index inside a collection, and a bit-per-codepoint [`Coverage`] read from the
-//! same character map `fontdue` reads, with the decoded `Font` behind a
-//! `OnceLock`.
-//!
-//! §5.2 asks whether a face's character map contains the character, and that is
-//! the only question matching asks before a face is selected. It is answered
-//! from the coverage bitset. Measurement, shaping and rasterisation then decode
-//! the face, which happens on the first glyph that actually needs it. The face
-//! that is decoded is produced by the same `fontdue::Font::from_bytes` call with
-//! the same settings the eager path used, so advances, line metrics and masks
-//! are byte-identical; only the moment of decoding moved.
+//! Installed faces start with a bit-per-codepoint coverage map. After
+//! selection, large faces keep the original font file and compact metrics.
+//! Their outlines are read only for the glyphs actually painted. Smaller
+//! installed faces and downloaded fonts use fontdue's compiled outlines.
+//! The two paths share the same font matcher and glyph mask cache.
 //!
 //! # The face that has not arrived
 //!
@@ -134,7 +122,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
+mod glyphs;
 use fontdue::{Font, FontSettings};
+use glyphs::RasterFace;
 use render_core::layout::{
     FontRequest, FontStyle, FontSynthesis, GenericFamily, NominalFace, PhysicalPoint, TextMeasure,
     TextMeasurer, TextStyle,
@@ -151,7 +141,7 @@ use crate::font_matching::{Face, FaceTable, Family, FamilyWalk};
 const MAX_CACHED_GLYPHS: usize = 16_384;
 type GlyphCache = HashMap<(FontInstanceId, GlyphId, u32), Arc<GlyphMask>>;
 /// The face a character resolved to, with synthetic weight and shear.
-type CharacterFaces = HashMap<char, Option<(Arc<Font>, bool, f32)>>;
+type CharacterFaces = HashMap<char, Option<(Arc<RasterFace>, bool, f32)>>;
 
 // Temporary diagnostics: `RENDER_FONT_STATS=1` reports how much of a render is
 // spent reaching a face from a character.
@@ -968,18 +958,18 @@ struct LazyFace {
     path: PathBuf,
     collection_index: u32,
     coverage: Coverage,
-    font: OnceLock<Option<Arc<Font>>>,
+    font: OnceLock<Option<Arc<RasterFace>>>,
 }
 
 impl LazyFace {
     /// The decoded face, reading and parsing the file on the first call.
-    fn font(&self) -> Option<Arc<Font>> {
+    fn font(&self) -> Option<Arc<RasterFace>> {
         self.font
             .get_or_init(|| {
                 let started = std::time::Instant::now();
                 let font = fs::read(&self.path)
                     .ok()
-                    .and_then(|bytes| font_from_bytes(&bytes, self.collection_index));
+                    .and_then(|bytes| RasterFace::installed(bytes, self.collection_index));
                 if env::var_os("RENDER_DEBUG_FONTS").is_some() {
                     eprintln!(
                         "font-backend decoded {} index={} ok={} decode_us={}",
@@ -1003,13 +993,13 @@ impl LazyFace {
 /// face becomes once a character needs it. `Lazy` is the installed face at rest.
 #[derive(Clone)]
 enum FaceSlot {
-    Ready(Arc<Font>),
+    Ready(Arc<RasterFace>),
     Lazy(Arc<LazyFace>),
 }
 
 impl FaceSlot {
     fn ready(font: Arc<Font>) -> Self {
-        Self::Ready(font)
+        Self::Ready(Arc::new(RasterFace::Compiled(font)))
     }
 
     /// Whether the face's character map contains `character`, without decoding
@@ -1022,7 +1012,7 @@ impl FaceSlot {
     }
 
     /// The decoded face, decoding a lazy one now.
-    fn font(&self) -> Option<Arc<Font>> {
+    fn font(&self) -> Option<Arc<RasterFace>> {
         match self {
             Self::Ready(font) => Some(Arc::clone(font)),
             Self::Lazy(face) => face.font(),
@@ -1487,7 +1477,7 @@ impl SystemFontBackend {
     /// need not agree on a `.notdef` outline, and choosing by what happened to
     /// be decoded would make a missing character's box depend on which other
     /// text the page contained.
-    fn missing_glyph_face(&self) -> Option<Arc<Font>> {
+    fn missing_glyph_face(&self) -> Option<Arc<RasterFace>> {
         let face = self.with_state(|state| state.loaded.iter().flatten().next().cloned())?;
         face.font()
     }
@@ -1551,7 +1541,7 @@ impl SystemFontBackend {
         &self,
         instance: &ResolvedInstance,
         character: char,
-    ) -> Option<(Arc<Font>, bool, f32)> {
+    ) -> Option<(Arc<RasterFace>, bool, f32)> {
         let stats = font_stats_enabled();
         let started = stats.then(std::time::Instant::now);
         if stats {
@@ -1571,7 +1561,7 @@ impl SystemFontBackend {
         &self,
         instance: &ResolvedInstance,
         character: char,
-    ) -> Option<(Arc<Font>, bool, f32)> {
+    ) -> Option<(Arc<RasterFace>, bool, f32)> {
         if let Some(cached) = instance
             .characters
             .read()
@@ -1594,7 +1584,7 @@ impl SystemFontBackend {
         &self,
         instance: &ResolvedInstance,
         character: char,
-    ) -> Option<(Arc<Font>, bool, f32)> {
+    ) -> Option<(Arc<RasterFace>, bool, f32)> {
         // A face arriving between a caller resolving and asking about a character
         // invalidates the walk: its face indices name the *previous* table, and
         // reading the current one with them would pick a face the walk never
@@ -1696,7 +1686,7 @@ fn has_glyph(loaded: &[Vec<FaceSlot>], family: usize, face: usize, character: ch
 /// same number, from the same face, for the same request. §2.8's synthesis does
 /// not change it, which is why a synthesized bold run is not re-measured after
 /// the fact: a stroke around a glyph does not move the next one.
-fn advance_of(font: &Font, character: char, font_size: f32) -> f32 {
+fn advance_of(font: &RasterFace, character: char, font_size: f32) -> f32 {
     font.metrics(character, font_size).advance_width
 }
 
@@ -1707,13 +1697,13 @@ fn advance_of(font: &Font, character: char, font_size: f32) -> f32 {
 const MISSING_GLYPH: u32 = 0;
 
 /// The advance of the `.notdef` box of `font`, used for a missing character.
-fn missing_advance(font: &Font, font_size: f32) -> f32 {
+fn missing_advance(font: &RasterFace, font_size: f32) -> f32 {
     font.metrics_indexed(0, font_size).advance_width
 }
 
 /// The ascent and descent of a face, falling back to the reference path's
 /// nominal values for a font with no line metrics.
-fn line_metrics(font: &Font, font_size: f32) -> (f32, f32) {
+fn line_metrics(font: &RasterFace, font_size: f32) -> (f32, f32) {
     font.horizontal_line_metrics(font_size).map_or_else(
         || {
             let face = NominalFace::Proportional;
@@ -1747,7 +1737,7 @@ impl TextMeasurer for SystemFontBackend {
         // the reference path's half-em.
         let instance = self.resolve(font);
         self.face_for(&instance, 'x')
-            .map(|(face, _, _)| face.metrics('x', font_size).bounds.height)
+            .map(|(face, _, _)| face.x_height(font_size))
             .filter(|height| height.is_finite() && *height > 0.0 && *height <= font_size)
             .unwrap_or(font_size * 0.5)
     }
@@ -2150,7 +2140,7 @@ fn load_installed_faces() -> InstalledFaces {
 
 /// Builds the rasteriser's face from already-decoded sfnt bytes.
 ///
-/// One function for installed and document faces, so both use the same
+/// Small installed faces and downloaded fonts use the same
 /// `FontSettings`: the engine shapes and rasterises one scalar at a time and
 /// never asks for GSUB-indexed glyphs, so loading substitution outlines only
 /// costs start-up time and resident memory. An installed face reaches this when
@@ -2217,13 +2207,13 @@ fn font_directories() -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use super::RasterFace;
     use super::{
         FALLBACK_FAMILIES, PLATFORM_FACES, SystemFontBackend, dilate_coverage, has_glyph,
         read_face_file, shear_coverage,
     };
     use crate::font_faces::DocumentFonts;
     use crate::font_matching::is_private_use;
-    use fontdue::Font;
     use render_core::layout::{
         FontRequest, FontStyle, GenericFamily, PhysicalPoint, TextMeasurer, TextStyle,
         generic_family, is_wide_character,
@@ -2925,6 +2915,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn large_installed_face_uses_the_selected_cmap_and_rasterizes_visible_ink() {
+        let backend = super::SystemFontBackend::load().expect("system fonts");
+        let request = FontRequest::initial();
+        let Some((family, index)) = selected_pair(&backend, &request, '你', false) else {
+            return;
+        };
+        let slot = &backend.installed.loaded[family][index];
+        let super::FaceSlot::Lazy(lazy) = slot else {
+            panic!("installed face")
+        };
+        let bytes = std::fs::read(&lazy.path).expect("font file");
+        let face = ttf_parser::Face::parse(&bytes, lazy.collection_index).expect("sfnt");
+        if face.number_of_glyphs() < 12_000 {
+            return;
+        }
+        let font = slot.font().expect("large face");
+        assert!(matches!(font.as_ref(), RasterFace::Indexed(_)));
+        for px in [14.0, 24.0, 36.0] {
+            let glyph = ttf_parser::GlyphId(font.lookup_glyph_index('你'));
+            let expected = f32::from(face.glyph_hor_advance(glyph).unwrap())
+                * (px / f32::from(face.units_per_em()));
+            let (metrics, mask) = font.rasterize('你', px);
+            assert_eq!(metrics.advance_width.to_bits(), expected.to_bits());
+            assert_eq!(mask.len(), metrics.width * metrics.height);
+            assert!(mask.iter().any(|&v| v > 0));
+            assert!(mask.iter().any(|&v| v < 255));
+        }
+        assert!(font.rasterize('你', f32::INFINITY).1.is_empty());
+    }
+
     /// The first CJK character decodes the CJK fallback face, and the mask it
     /// paints is that face's own rasterisation.
     #[test]
@@ -3418,7 +3439,10 @@ mod tests {
     /// real page uses" half of the acceptance test: it goes through `resolve` and
     /// `face_for`, which are the only two functions measurement and painting
     /// share, rather than reaching into the table directly.
-    fn document_face_font(backend: &SystemFontBackend, request: &FontRequest<'_>) -> Arc<Font> {
+    fn document_face_font(
+        backend: &SystemFontBackend,
+        request: &FontRequest<'_>,
+    ) -> Arc<RasterFace> {
         backend.with_state(|state| {
             let instance = backend.resolve(request);
             assert_eq!(
