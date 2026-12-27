@@ -963,9 +963,9 @@ impl JsRuntime {
                     mark_object(self, &mut marked, &mut work, &mut marked_environments, *id);
                 }
             }
-            for id in current.property_object_references() {
+            current.visit_property_object_references(|id| {
                 mark_object(self, &mut marked, &mut work, &mut marked_environments, id);
-            }
+            });
         }
 
         // Listener closures may refer back to their target. Only a reachable

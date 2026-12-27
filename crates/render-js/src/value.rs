@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::fmt;
-use std::hash::BuildHasherDefault;
 use std::hash::Hash;
 use std::hash::Hasher;
 use std::num::FpCategory;
@@ -11,7 +10,6 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use crate::JsError;
-use crate::fast_hash::StringHasher;
 use render_dom::{NodeId, RangeId};
 use url::Url;
 
@@ -22,6 +20,9 @@ use crate::runtime::builtins::temporal::{TemporalKind, TemporalMethod, TemporalV
 use crate::runtime::types::ArgumentsMap;
 use crate::runtime::types::ElementRect;
 use crate::utf16::JsString;
+
+mod property_map;
+use property_map::{Layout as PropertyLayout, PropertyMap};
 
 /// Stable identity for an object allocated in a [`Realm`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -3363,13 +3364,8 @@ impl JsObject {
     }
 }
 
-/// An object stored in a realm. Host identity is intentionally private: DOM
-/// wrappers can only be created by the binding layer.
-/// The property name of an ordinary object property. The engine's common
-/// names are static, and other names are shared reference-counted strings;
-/// the key stored in the property map and the one tracked in `key_order` then
-/// share one allocation, and cloning either never allocates. `Borrow<str>`
-/// and a matching `Hash` keep lookups by `&str` zero-copy.
+/// A named property uses a static key for common names and an immutable
+/// shared key for runtime text. Borrowing a string for lookup never allocates.
 #[derive(Clone, Debug)]
 pub(crate) enum PropertyNameKey {
     Static(&'static str),
@@ -3470,235 +3466,8 @@ impl Hash for PropertyNameKey {
     }
 }
 
-/// Object property storage: a contiguous vector for the common small object
-/// and a boxed hash table once an object grows past [`PropertyMap::SMALL_MAX`].
-/// Small objects dominate JavaScript heaps, and a linear scan of one to a few
-/// names avoids both hashing and tree nodes; large objects (the global object,
-/// prototypes, modules) get O(1) lookup from the hash table. Use `HashMap`
-/// iteration directly; key order for enumeration lives in `key_order` and the
-/// integer-index ordering is derived separately.
-#[derive(Clone, Debug)]
-#[allow(
-    clippy::box_collection,
-    reason = "boxing the large variant keeps the property map enum small on every object"
-)]
-pub(crate) enum PropertyMap {
-    Small(Vec<(PropertyNameKey, PropertyDescriptor)>),
-    Large(Box<HashMap<PropertyNameKey, PropertyDescriptor, BuildHasherDefault<StringHasher>>>),
-}
-
-impl Default for PropertyMap {
-    fn default() -> Self {
-        Self::Small(Vec::new())
-    }
-}
-
-impl PartialEq for PropertyMap {
-    fn eq(&self, other: &Self) -> bool {
-        if self.len() != other.len() {
-            return false;
-        }
-        self.iter().all(|(key, value)| {
-            other
-                .get(key.as_str())
-                .is_some_and(|other| property_descriptors_equal(value, other))
-        })
-    }
-}
-
-fn property_descriptors_equal(left: &PropertyDescriptor, right: &PropertyDescriptor) -> bool {
-    left == right
-}
-
-impl PropertyMap {
-    const SMALL_MAX: usize = 12;
-
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        match self {
-            Self::Small(entries) => entries.len(),
-            Self::Large(map) => map.len(),
-        }
-    }
-
-    pub(crate) fn get(&self, key: &str) -> Option<&PropertyDescriptor> {
-        match self {
-            Self::Small(entries) => entries
-                .iter()
-                .find(|(name, _)| name.as_str() == key)
-                .map(|(_, descriptor)| descriptor),
-            Self::Large(map) => map.get(key),
-        }
-    }
-
-    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut PropertyDescriptor> {
-        match self {
-            Self::Small(entries) => entries
-                .iter_mut()
-                .find(|(name, _)| name.as_str() == key)
-                .map(|(_, descriptor)| descriptor),
-            Self::Large(map) => map.get_mut(key),
-        }
-    }
-
-    pub(crate) fn contains_key(&self, key: &str) -> bool {
-        self.get(key).is_some()
-    }
-
-    pub(crate) fn insert(
-        &mut self,
-        key: impl Into<PropertyNameKey>,
-        value: PropertyDescriptor,
-    ) -> Option<PropertyDescriptor> {
-        let key = key.into();
-        match self {
-            Self::Small(entries) => {
-                if let Some((_, existing)) = entries
-                    .iter_mut()
-                    .find(|(name, _)| name.as_str() == key.as_str())
-                {
-                    return Some(std::mem::replace(existing, value));
-                }
-                if entries.len() < Self::SMALL_MAX {
-                    entries.push((key, value));
-                    return None;
-                }
-                let entries = std::mem::take(entries);
-                let mut map = HashMap::with_capacity_and_hasher(
-                    entries.len() + 16,
-                    BuildHasherDefault::default(),
-                );
-                for (name, descriptor) in entries {
-                    map.insert(name, descriptor);
-                }
-                map.insert(key, value);
-                *self = Self::Large(Box::new(map));
-                None
-            }
-            Self::Large(map) => map.insert(key, value),
-        }
-    }
-
-    pub(crate) fn remove(&mut self, key: &str) -> Option<PropertyDescriptor> {
-        match self {
-            Self::Small(entries) => {
-                let index = entries.iter().position(|(name, _)| name.as_str() == key)?;
-                Some(entries.remove(index).1)
-            }
-            Self::Large(map) => map.remove(key),
-        }
-    }
-
-    pub(crate) fn keys(&self) -> PropertyKeys<'_> {
-        match self {
-            Self::Small(entries) => PropertyKeys::Small(entries.iter()),
-            Self::Large(map) => PropertyKeys::Large(map.keys()),
-        }
-    }
-
-    pub(crate) fn values(&self) -> PropertyValues<'_> {
-        match self {
-            Self::Small(entries) => PropertyValues::Small(entries.iter()),
-            Self::Large(map) => PropertyValues::Large(map.values()),
-        }
-    }
-
-    pub(crate) fn iter(&self) -> PropertyIter<'_> {
-        match self {
-            Self::Small(entries) => PropertyIter::Small(entries.iter()),
-            Self::Large(map) => PropertyIter::Large(map.iter()),
-        }
-    }
-}
-
-impl<'a> IntoIterator for &'a PropertyMap {
-    type Item = (&'a PropertyNameKey, &'a PropertyDescriptor);
-    type IntoIter = PropertyIter<'a>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-pub(crate) enum PropertyMapIntoIter {
-    Small(std::vec::IntoIter<(PropertyNameKey, PropertyDescriptor)>),
-    Large(std::collections::hash_map::IntoIter<PropertyNameKey, PropertyDescriptor>),
-}
-
-impl Iterator for PropertyMapIntoIter {
-    type Item = (PropertyNameKey, PropertyDescriptor);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Small(entries) => entries.next(),
-            Self::Large(entries) => entries.next(),
-        }
-    }
-}
-
-impl IntoIterator for PropertyMap {
-    type Item = (PropertyNameKey, PropertyDescriptor);
-    type IntoIter = PropertyMapIntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        match self {
-            Self::Small(entries) => PropertyMapIntoIter::Small(entries.into_iter()),
-            Self::Large(map) => PropertyMapIntoIter::Large((*map).into_iter()),
-        }
-    }
-}
-
-pub(crate) enum PropertyKeys<'a> {
-    Small(std::slice::Iter<'a, (PropertyNameKey, PropertyDescriptor)>),
-    Large(std::collections::hash_map::Keys<'a, PropertyNameKey, PropertyDescriptor>),
-}
-
-impl<'a> Iterator for PropertyKeys<'a> {
-    type Item = &'a PropertyNameKey;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Small(entries) => entries.next().map(|(key, _)| key),
-            Self::Large(keys) => keys.next(),
-        }
-    }
-}
-
-pub(crate) enum PropertyValues<'a> {
-    Small(std::slice::Iter<'a, (PropertyNameKey, PropertyDescriptor)>),
-    Large(std::collections::hash_map::Values<'a, PropertyNameKey, PropertyDescriptor>),
-}
-
-impl<'a> Iterator for PropertyValues<'a> {
-    type Item = &'a PropertyDescriptor;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Small(entries) => entries.next().map(|(_, descriptor)| descriptor),
-            Self::Large(values) => values.next(),
-        }
-    }
-}
-
-pub(crate) enum PropertyIter<'a> {
-    Small(std::slice::Iter<'a, (PropertyNameKey, PropertyDescriptor)>),
-    Large(std::collections::hash_map::Iter<'a, PropertyNameKey, PropertyDescriptor>),
-}
-
-impl<'a> Iterator for PropertyIter<'a> {
-    type Item = (&'a PropertyNameKey, &'a PropertyDescriptor);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Small(entries) => entries.next().map(|(key, descriptor)| (key, descriptor)),
-            Self::Large(entries) => entries.next(),
-        }
-    }
-}
-
+/// An object stored in a realm. Host identity is intentionally private: DOM
+/// wrappers can only be created by the binding layer.
 #[derive(Clone, Debug)]
 #[allow(
     clippy::box_collection,
@@ -3716,10 +3485,6 @@ pub struct JsObject {
     /// Symbol-keyed properties, keyed by symbol id with the owning symbol
     /// kept alongside so descriptions survive (`getOwnPropertySymbols`).
     symbols: BTreeMap<u64, (JsSymbol, PropertyDescriptor)>,
-    /// Shared property keys in first-insertion order (spec own-key ordering
-    /// pairs this with ascending integer indices). Keys absent from the list
-    /// (bootstrap-installed builtins) enumerate in sorted order after it.
-    key_order: Vec<PropertyNameKey>,
     prototype: Option<ObjectId>,
     pub(crate) host: ObjectHost,
     /// `Object.preventExtensions` and friends; every object starts extensible.
@@ -3743,7 +3508,6 @@ impl Default for JsObject {
             properties: PropertyMap::default(),
             elements: Vec::new(),
             symbols: BTreeMap::new(),
-            key_order: Vec::new(),
             prototype: None,
             host: ObjectHost::default(),
             extensible: true,
@@ -3765,38 +3529,42 @@ impl JsObject {
         self.prototype
     }
 
-    /// Own data properties in stable insertion order (`BTreeMap` key order).
-    /// Every object id reachable through this object's properties: data
-    /// values plus accessor getter/setter slots, which the collector must
-    /// treat as strong references just like values.
-    pub(crate) fn property_object_references(&self) -> Vec<ObjectId> {
-        let mut references = Vec::new();
-        for descriptor in self
-            .properties
-            .values()
-            .chain(self.elements.iter().flatten())
-            .chain(self.symbols.values().map(|(_, descriptor)| descriptor))
-            .chain(
-                self.private_methods
-                    .iter()
-                    .flat_map(|methods| methods.values()),
-            )
-        {
-            if descriptor.is_accessor() {
-                references.extend(descriptor.getter);
-                references.extend(descriptor.setter);
-            } else if let JsValue::Object(id) = &descriptor.value {
-                references.push(*id);
+    /// Trace all strong references directly into the collector's marking
+    /// worklist. Accessors hold getter and setter references instead of data.
+    pub(crate) fn visit_property_object_references(&self, mut visit: impl FnMut(ObjectId)) {
+        let mut descriptor = |property: &PropertyDescriptor| {
+            if property.is_accessor() {
+                if let Some(id) = property.getter {
+                    visit(id);
+                }
+                if let Some(id) = property.setter {
+                    visit(id);
+                }
+            } else if let JsValue::Object(id) = property.value {
+                visit(id);
+            }
+        };
+        for (_, property) in &self.properties {
+            descriptor(property);
+        }
+        for property in self.elements.iter().flatten() {
+            descriptor(property);
+        }
+        for (_, property) in self.symbols.values() {
+            descriptor(property);
+        }
+        if let Some(methods) = &self.private_methods {
+            for property in methods.values() {
+                descriptor(property);
             }
         }
         if let Some(fields) = &self.private_fields {
             for value in fields.values() {
                 if let JsValue::Object(id) = value {
-                    references.push(*id);
+                    visit(*id);
                 }
             }
         }
-        references
     }
 
     /// Define (or overwrite) an own private field value.
@@ -9746,18 +9514,27 @@ impl Realm {
     /// The `name` and `length` own properties of a built-in function whose
     /// arity the name table cannot give (a symbol-keyed or a species method).
     pub(crate) fn function_metadata(name: &str, length: f64) -> PropertyMap {
-        let read_only = |value: JsValue| PropertyDescriptor {
-            getter: None,
-            setter: None,
-            value,
-            writable: false,
-            enumerable: false,
-            configurable: true,
+        PropertyMap::fixed(PropertyLayout::Builtin, Self::callable_slots(name, length))
+    }
+
+    /// The slots of an anonymous promise callback participate in ordinary
+    /// insertion order alongside any later script-defined keys.
+    pub(crate) fn initialize_bound_metadata(&mut self, object: ObjectId, length: f64) {
+        self.objects[object.0].properties =
+            PropertyMap::fixed(PropertyLayout::Method, Self::callable_slots("", length));
+    }
+
+    fn callable_slots(name: &str, length: f64) -> [PropertyDescriptor; 2] {
+        static EMPTY: OnceLock<JsString> = OnceLock::new();
+        let name = if name.is_empty() {
+            EMPTY.get_or_init(JsString::empty).clone()
+        } else {
+            JsString::from_key(name)
         };
-        let mut properties = PropertyMap::new();
-        properties.insert("length", read_only(JsValue::Number(length)));
-        properties.insert("name", read_only(JsValue::String(JsString::from_key(name))));
-        properties
+        [
+            Self::function_metadata_slot(JsValue::Number(length)),
+            Self::function_metadata_slot(JsValue::String(name)),
+        ]
     }
 
     /// `%RegExpStringIteratorPrototype%` (ECMA-262 22.2.9): its `next`, and the
@@ -12775,9 +12552,10 @@ impl Realm {
         let iterator_symbol = JsSymbol::well_known("@@iterator");
         let iterator_descriptor =
             PropertyDescriptor::builtin(JsValue::Object(self.array_prototype_values));
-        let mut properties = PropertyMap::new();
-        properties.insert("length", PropertyDescriptor::builtin(length));
-        properties.insert("callee", callee_property);
+        let properties = PropertyMap::fixed(
+            PropertyLayout::Arguments,
+            [PropertyDescriptor::builtin(length), callee_property],
+        );
         let mut symbols = BTreeMap::new();
         symbols.insert(iterator_symbol.id(), (iterator_symbol, iterator_descriptor));
         let elements = arguments
@@ -12788,10 +12566,6 @@ impl Realm {
             properties,
             elements,
             symbols,
-            key_order: vec![
-                PropertyNameKey::Static("length"),
-                PropertyNameKey::Static("callee"),
-            ],
             prototype: Some(self.object_prototype),
             host: ObjectHost::Arguments(map),
             ..JsObject::default()
@@ -12807,23 +12581,22 @@ impl Realm {
     }
 
     pub(crate) fn create_array(&mut self) -> ObjectId {
-        let array = self.allocate(JsObject {
+        self.allocate(JsObject {
             prototype: Some(self.array_prototype),
             host: ObjectHost::Array,
+            properties: PropertyMap::fixed(
+                PropertyLayout::Array,
+                [PropertyDescriptor {
+                    getter: None,
+                    setter: None,
+                    value: JsValue::Number(0.0),
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                }],
+            ),
             ..JsObject::default()
-        });
-        self.objects[array.0].properties.insert(
-            "length",
-            PropertyDescriptor {
-                getter: None,
-                setter: None,
-                value: JsValue::Number(0.0),
-                writable: true,
-                enumerable: false,
-                configurable: false,
-            },
-        );
-        array
+        })
     }
 
     /// Fill a fresh Array with `slots` (a `None` slot is an elision hole) and
@@ -12983,12 +12756,7 @@ impl Realm {
             target.elements[index] = Some(descriptor);
             return true;
         }
-        // Integer indices enumerate in ascending order, so only named keys
-        // take a place in the insertion order.
-        if !target.properties.contains_key(key_text) && !is_canonical_index(key_text) {
-            target.key_order.push(key.clone());
-        }
-        target.properties.insert(key, descriptor);
+        target.properties.define(key, descriptor);
         true
     }
 
@@ -14068,32 +13836,8 @@ impl Realm {
         }
         indices.sort_by_cached_key(|key| canonical_index(key).unwrap_or(0));
         indices.dedup();
-        let ordered = target
-            .key_order
-            .iter()
-            .filter(|key| {
-                target.properties.contains_key(key.as_str()) && !is_canonical_index(key.as_str())
-            })
-            .map(|key| key.as_str().to_owned())
-            .collect::<Vec<_>>();
-        let mut untracked = target
-            .properties
-            .keys()
-            .filter(|key| {
-                !is_canonical_index(key.as_str())
-                    && !target
-                        .key_order
-                        .iter()
-                        .any(|ordered| ordered.as_str() == key.as_str())
-            })
-            .map(|key| key.as_str().to_owned())
-            .collect::<Vec<_>>();
-        // A hash map does not preserve the sorted key order a BTreeMap gave the
-        // bootstrap-installed (untracked) properties; restore it explicitly.
-        untracked.sort();
         let mut names = indices;
-        names.extend(ordered);
-        names.extend(untracked);
+        target.properties.append_named_keys(&mut names);
         if matches!(target.host, ObjectHost::StringPrimitive(_)) {
             // `length` is the only non-index own key of a String exotic
             // object, and it sorts last.
@@ -14139,7 +13883,6 @@ impl Realm {
     pub(crate) fn remove_method_prototype(&mut self, object: ObjectId) {
         if let Some(target) = self.objects.get_mut(object.0) {
             target.properties.remove("prototype");
-            target.key_order.retain(|key| key.as_str() != "prototype");
         }
     }
 
@@ -14182,11 +13925,6 @@ impl Realm {
         target.properties.remove(key);
         if let ObjectHost::Arguments(Some(map)) = &mut target.host {
             map.unmap(key);
-        }
-        if !is_canonical_index(key) {
-            // A truncating `length` deletes many index keys in a row, so only
-            // named keys pay for a scan of the insertion order.
-            target.key_order.retain(|ordered| ordered.as_str() != key);
         }
         true
     }
@@ -14289,13 +14027,9 @@ impl Realm {
             if !target.extensible {
                 return false;
             }
-            let key_owned = PropertyNameKey::from(key);
-            if !is_canonical_index(key) {
-                target.key_order.push(key_owned.clone());
-            }
             target
                 .properties
-                .insert(key_owned, PropertyDescriptor::data(value));
+                .define(PropertyNameKey::from(key), PropertyDescriptor::data(value));
         }
         true
     }
@@ -14745,13 +14479,17 @@ impl Realm {
         name: &str,
         length: usize,
     ) -> ObjectId {
-        let object = self.allocate(JsObject {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "parameter counts fit exactly in a Number"
+        )]
+        let length = length as f64;
+        self.allocate(JsObject {
             prototype: Some(self.function_prototype),
             host: ObjectHost::ArrowFunction(function),
+            properties: Self::function_metadata(name, length),
             ..JsObject::default()
-        });
-        self.install_function_metadata(object, name, length);
-        object
+        })
     }
 
     /// A user function object of the given kind. An async function has no
@@ -14788,46 +14526,35 @@ impl Realm {
         } else {
             self.function_prototype
         };
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "parameter counts fit exactly in a Number"
+        )]
+        let slots = Self::callable_slots(name, length as f64);
+        let properties = if let Some(prototype) = prototype {
+            let [length, name] = slots;
+            let prototype = PropertyDescriptor {
+                value: JsValue::Object(prototype),
+                configurable: false,
+                ..PropertyDescriptor::builtin(JsValue::Undefined)
+            };
+            PropertyMap::fixed(PropertyLayout::Function, [length, name, prototype])
+        } else {
+            PropertyMap::fixed(PropertyLayout::Method, slots)
+        };
         let callable = self.allocate(JsObject {
             prototype: Some(function_prototype),
             host: ObjectHost::UserFunction(function),
+            properties,
             ..JsObject::default()
         });
-        if let Some(prototype) = prototype {
-            self.objects[callable.0].properties.insert(
-                "prototype",
-                PropertyDescriptor {
-                    getter: None,
-                    setter: None,
-                    value: JsValue::Object(prototype),
-                    writable: true,
-                    enumerable: false,
-                    configurable: false,
-                },
+        if let Some(prototype) = prototype
+            && kind == FunctionKind::Normal
+        {
+            self.objects[prototype.0].properties = PropertyMap::fixed(
+                PropertyLayout::Prototype,
+                [PropertyDescriptor::builtin(JsValue::Object(callable))],
             );
-            if kind == FunctionKind::Normal {
-                self.objects[prototype.0].properties.insert(
-                    "constructor",
-                    PropertyDescriptor {
-                        getter: None,
-                        setter: None,
-                        value: JsValue::Object(callable),
-                        writable: true,
-                        enumerable: false,
-                        configurable: true,
-                    },
-                );
-            }
-        }
-        self.install_function_metadata(callable, name, length);
-        // A user function's own keys come first in the spec order: `length`,
-        // `name`, then `prototype`; the keys it gains later follow them.
-        let target = &mut self.objects[callable.0];
-        target
-            .key_order
-            .extend(["length", "name"].map(PropertyNameKey::from));
-        if prototype.is_some() {
-            target.key_order.push(PropertyNameKey::Static("prototype"));
         }
         callable
     }
@@ -14845,22 +14572,10 @@ impl Realm {
             reason = "parameter counts stay far below any precision boundary"
         )]
         let length = length as f64;
-        for (property, value) in [
-            ("name", JsValue::String(JsString::from_key(name))),
-            ("length", JsValue::Number(length)),
-        ] {
-            self.objects[object.0].properties.insert(
-                property,
-                PropertyDescriptor {
-                    getter: None,
-                    setter: None,
-                    value,
-                    writable: false,
-                    enumerable: false,
-                    configurable: true,
-                },
-            );
-        }
+        let [length, name] = Self::callable_slots(name, length);
+        let target = &mut self.objects[object.0].properties;
+        target.insert("name", name);
+        target.insert("length", length);
     }
 
     /// A standalone native function object (used to build callables that
@@ -15201,6 +14916,9 @@ pub(crate) fn define_symbol_property_on(
             .insert(symbol.id(), (symbol.clone(), descriptor));
     }
 }
+
+#[cfg(test)]
+mod object_storage_tests;
 
 #[cfg(test)]
 mod tests {

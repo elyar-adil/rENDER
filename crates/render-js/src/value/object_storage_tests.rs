@@ -1,0 +1,175 @@
+use super::{
+    FunctionKind, JsObject, JsSymbol, JsValue, ObjectId, PropertyDescriptor, PropertyMap,
+    PropertyNameKey, Realm,
+};
+use render_dom::Dom;
+use url::Url;
+
+fn fresh_realm() -> Realm {
+    let dom = Dom::new();
+    Realm::bootstrap(dom.document(), &Url::parse("about:blank").unwrap())
+}
+
+#[test]
+fn mutating_function_slots_does_not_affect_other_functions_or_their_prototypes() {
+    let mut realm = fresh_realm();
+    let first = realm.user_function(0, "first", 1, FunctionKind::Normal, false);
+    let second = realm.user_function(1, "second", 2, FunctionKind::Normal, false);
+    let Some(JsValue::Object(prototype)) = realm.get_property(first, "prototype") else {
+        panic!("missing function prototype");
+    };
+    assert_eq!(
+        realm.get_property(prototype, "constructor"),
+        Some(JsValue::Object(first))
+    );
+    assert!(!realm.delete_property(first, "prototype"));
+    assert!(!realm.set_property_str(first, "length", JsValue::Null));
+    assert!(realm.define_property(
+        first,
+        "name",
+        PropertyDescriptor::data(JsValue::Boolean(true))
+    ));
+    assert!(realm.set_property_str(first, "added", JsValue::Null));
+    assert!(realm.delete_property(first, "length"));
+    assert!(realm.set_property_str(first, "length", JsValue::Number(7.0)));
+    assert_eq!(
+        realm.own_property_names(first).unwrap(),
+        ["name", "prototype", "added", "length"]
+    );
+    assert_eq!(
+        realm.get_property(first, "name"),
+        Some(JsValue::Boolean(true))
+    );
+    assert_eq!(
+        realm.own_property_names(second).unwrap(),
+        ["length", "name", "prototype"]
+    );
+    assert_eq!(
+        realm.get_property(second, "name"),
+        Some(JsValue::String("second".into()))
+    );
+    assert_eq!(
+        realm.get_property(second, "length"),
+        Some(JsValue::Number(2.0))
+    );
+    realm.remove_method_prototype(second);
+    assert_eq!(
+        realm.own_property_names(second).unwrap(),
+        ["length", "name"]
+    );
+}
+
+#[test]
+fn preserves_order_across_replacement_deletion_and_promotion_to_a_hash_table() {
+    let mut realm = fresh_realm();
+    let record = realm.create_ordinary_object();
+    // Mix ordinary insertions with the installer-only keys that historically
+    // follow them alphabetically. Indices are always sorted separately.
+    realm.define_hidden_data(record, "zeta", JsValue::Undefined);
+    for key in ["b", "1", "a", "c", "0", "d"] {
+        assert!(realm.set_property_str(record, key, JsValue::Undefined));
+    }
+    realm.define_hidden_data(record, "alpha", JsValue::Undefined);
+    assert!(realm.delete_property(record, "a"));
+    assert!(realm.set_property_str(record, "a", JsValue::Null));
+    assert!(realm.set_property_str(record, "b", JsValue::Null));
+    assert_eq!(
+        realm.own_property_names(record).unwrap(),
+        ["0", "1", "b", "c", "d", "a", "alpha", "zeta"]
+    );
+    for key in ["i", "j", "h", "2", "g", "e", "f", "k"] {
+        assert!(realm.set_property_str(record, key, JsValue::Null));
+    }
+    assert!(realm.delete_property(record, "i"));
+    assert!(realm.set_property_str(record, "i", JsValue::Null));
+    assert!(realm.define_property(
+        record,
+        "c",
+        PropertyDescriptor::data(JsValue::Boolean(true))
+    ));
+    assert_eq!(
+        realm.own_property_names(record).unwrap(),
+        [
+            "0", "1", "2", "b", "c", "d", "a", "j", "h", "g", "e", "f", "k", "i", "alpha", "zeta"
+        ]
+    );
+    assert_eq!(
+        realm.get_property(record, "c"),
+        Some(JsValue::Boolean(true))
+    );
+}
+
+#[test]
+fn tracing_includes_dense_symbol_accessor_and_private_references() {
+    let mut object = JsObject::default();
+    let data = |index| PropertyDescriptor::data(JsValue::Object(ObjectId(index)));
+    let accessor = |index| PropertyDescriptor {
+        getter: Some(ObjectId(index)),
+        setter: Some(ObjectId(index + 1)),
+        ..PropertyDescriptor::builtin(JsValue::Undefined)
+    };
+    object.properties.insert("obj", data(1));
+    object.properties.insert("accessor", accessor(2));
+    object
+        .elements
+        .extend([None, Some(data(4)), Some(accessor(5))]);
+    object
+        .symbols
+        .insert(1, (JsSymbol::well_known("@@iterator"), data(7)));
+    object.define_private_method(1, accessor(8));
+    object.set_private_field(1, JsValue::Object(ObjectId(10)));
+    let mut visited = Vec::new();
+    object.visit_property_object_references(|id| visited.push(id.0));
+    visited.sort_unstable();
+    assert_eq!(visited, (1..=10).collect::<Vec<_>>());
+}
+
+/// Compare private bytes of the test process while retaining representative
+/// objects. Creating them directly isolates object storage from parser, bytecode
+/// and environment costs. Keep the references alive through the traversal.
+#[test]
+#[ignore = "manual memory and property traversal benchmark"]
+fn retained_object_storage() {
+    const COUNT: usize = 60_000;
+    eprintln!(
+        "JsObject={} PropertyMap={} PropertyNameKey={} PropertyDescriptor={} JsValue={}",
+        size_of::<JsObject>(),
+        size_of::<PropertyMap>(),
+        size_of::<PropertyNameKey>(),
+        size_of::<PropertyDescriptor>(),
+        size_of::<JsValue>()
+    );
+    let mut realm = fresh_realm();
+    let start = realm.objects().len();
+    let begin = std::time::Instant::now();
+    for i in 0..COUNT {
+        let constructor = realm.user_function(i, "", 0, FunctionKind::Normal, false);
+        let arrow = realm.arrow_function(i, "", 1);
+        let record = realm.create_ordinary_object();
+        assert!(realm.set_property_str(record, "target", JsValue::Object(constructor)));
+        if i % 3 > 0 {
+            assert!(realm.set_property_str(record, "value", JsValue::Object(arrow)));
+        }
+        if i % 3 == 2 {
+            assert!(realm.set_property_str(record, "done", JsValue::Boolean(false)));
+        }
+        realm.create_array();
+    }
+    let created = begin.elapsed();
+    let count = realm.objects().len() - start;
+    assert_eq!(count, 5 * COUNT);
+    let begin = std::time::Instant::now();
+    let mut references = 0;
+    for (_, object) in realm.objects().iter().skip(start) {
+        object.visit_property_object_references(|id| {
+            std::hint::black_box(id);
+            references += 1;
+        });
+    }
+    assert_eq!(references, COUNT * 3 + COUNT * 2 / 3);
+    eprintln!(
+        "objects={count} created={created:?} references={references} traced={:?}",
+        begin.elapsed()
+    );
+    std::hint::black_box(realm);
+}

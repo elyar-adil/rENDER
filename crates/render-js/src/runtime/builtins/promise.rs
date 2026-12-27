@@ -1262,9 +1262,7 @@ impl JsRuntime {
         let bound = self
             .realm
             .bound_callable(target, JsValue::Undefined, arguments);
-        for (key, descriptor) in crate::value::Realm::function_metadata("", length) {
-            self.realm.define_property(bound, key, descriptor);
-        }
+        self.realm.initialize_bound_metadata(bound, length);
         bound
     }
 
