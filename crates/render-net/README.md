@@ -106,13 +106,13 @@ for a caller's own policy. Two rules apply:
 
 ## Connection reuse
 
-The pool works, and it is the reason the transport pins `Accept-Encoding` to
-`gzip`. Measured with `examples/reuse_probe.rs` (three requests to one origin,
-counting accepted connections):
+HTTP/1.1 requests default to `Accept-Encoding: gzip` to preserve connection
+reuse. The following measurements use `examples/reuse_probe.rs` to count
+connections accepted for three requests to one origin.
 
 | Advertised encoding | Connections used |
 | --- | --- |
-| `gzip` (what this transport sends) | **1** |
+| `gzip` (HTTP/1.1 default) | **1** |
 | identity | **1** |
 | `gzip, br` | **3** |
 
@@ -181,32 +181,23 @@ The fix changes connection disposition; it does not replay any request.
 
 ## HTTP/2
 
-Not supported, and not implementable inside this crate's dependency rules.
-ureq 3.3 is an HTTP/1.1-only client: its feature list has no HTTP/2 flag, and
-neither it nor `ureq-proto` contains a frame codec, HPACK, or a multiplexer -
-the only mentions of HTTP/2 in either are comments saying it is unsupported.
+Direct HTTPS requests offer `h2` and `http/1.1` over TLS ALPN. When the origin
+selects `h2`, the crate's HTTP/2 client multiplexes streams on a pooled
+connection per origin. Plain HTTP, proxied hops, large uploads and origins
+that decline HTTP/2 use the ureq HTTP/1.1 path.
 
-The deeper problem is the shape of ureq's transport, not the missing codec. A
-pooled `Connection` is *removed* from the pool while a request uses it and
-returned by `Connection::reuse` afterwards, and `run()` holds `&mut Connection`
-for the whole request: exactly one in-flight request per connection. HTTP/2 is
-the inverse - one connection owning many concurrent streams - so multiplexing
-cannot be expressed inside ureq's `Connector`/`Transport`/pool model at all.
-It would mean writing an h2 client against the `unversioned` socket API (frames,
-HPACK, flow control, stream scheduling, its own connection registry) or adding
-`h2` or `hyper` and replacing the client outright, and either route puts the
-system proxy path, the rustls configuration, the pooling behaviour above and the
-connect budget at risk. A working HTTP/1.1 path is worth more than that, so the
-connection-count problem is attacked structurally instead: one pooled
-connection per origin, and a bounded connect phase so a dead address is cheap.
+HTTP/2 requests default to `Accept-Encoding: gzip, deflate, br`. On both
+protocols a byte range defaults to `identity` so offsets refer to uncompressed
+bytes. An explicit `Accept-Encoding` takes precedence.
 
-ALPN: because ureq 3.3 has no ALPN API, this transport sends no ALPN extension,
-and RFC 7301 lets a server pick any protocol in that case. Measured on the
-hosts in the real-site evidence (`g.alicdn.com`, `mat1.gtimg.com`,
-`static.ws.126.net`, `www.taobao.com`), all four serve HTTP/1.1 to a no-ALPN
-client and an HTTP/1.1 request line works, so this has not bitten. Pinning ALPN
-to `http/1.1` would make it deterministic, but it needs ureq to expose the
-rustls `ClientConfig`, which it does not.
+The HTTP/2 client finishes reading a stream before decoding the response,
+so Brotli decoding leaves the pooled connection available. The decoder runs
+outside the connection lock and follows the response's `Content-Encoding`,
+including when a server sends gzip despite an identity request. It accepts
+up to four stacked codings and enforces `FetchConfig::max_body_bytes` on
+both the wire body and every decoded layer. A successful decode removes
+the encoded length and coding headers. HEAD and 304 responses retain the
+representation metadata without decoding a body.
 
 ## Known limits
 
@@ -225,10 +216,8 @@ rustls `ClientConfig`, which it does not.
   boundaries between those. A request served on a pooled connection has no
   connect phase of its own; it is still named, bounded, and reported per
   request (`a_reused_connection_still_gets_a_named_bounded_outcome_per_request`).
-- Under HTTP/2 the same API would still report one outcome per request, but the
-  phases describe a stream rather than a connection, and the connect phase
-  would be paid once per connection instead of once per request. Nothing here
-  depends on that today.
+- HTTP/2 buffers the encoded body before decoding. Peak memory includes both
+  the compressed bytes and the output during decompression.
 
 ## Diagnostics
 

@@ -255,12 +255,16 @@ fn byte_range_request_sends_range_and_accepts_partial_content() {
 
     assert_eq!(response.status.as_u16(), 206);
     assert_eq!(response.body.len(), 100);
+    let observed = seen_request.lock().expect("range request");
     assert!(
-        seen_request
-            .lock()
-            .expect("range request")
+        observed
             .lines()
             .any(|line| line.eq_ignore_ascii_case("range: bytes=100-199"))
+    );
+    assert!(
+        observed
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("accept-encoding: identity"))
     );
     assert_eq!(
         ByteRange::inclusive(9, 8),

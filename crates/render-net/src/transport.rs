@@ -22,6 +22,8 @@ use crate::diagnostics::{FetchEvent, FetchObserver, FetchPhase, StderrObserver};
 use crate::h2::{H2Config, H2Connection, H2Error, H2Request, H2Response, StreamId};
 use crate::{DEFAULT_PER_ORIGIN_CONCURRENCY, ORIGINS_BEFORE_TOTAL_CEILING};
 
+mod content_encoding;
+
 /// Minimum average body throughput once [`FetchConfig::body_idle_timeout`]
 /// has elapsed.
 ///
@@ -1443,13 +1445,8 @@ fn map_h2_error(error: &H2Error, config: &FetchConfig) -> FetchError {
 
 fn is_h2_forbidden_header(name: &str) -> bool {
     matches!(
-        name.to_ascii_lowercase().as_str(),
-        "connection"
-            | "keep-alive"
-            | "proxy-connection"
-            | "transfer-encoding"
-            | "upgrade"
-            | "accept-encoding"
+        name,
+        "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade"
     )
 }
 
@@ -1482,11 +1479,11 @@ fn send_h2_request(
 
     let mut request = H2Request::new(method.as_str(), "https", authority, path);
     let mut has_user_agent = false;
+    let mut has_accept_encoding = false;
     for (name, value) in headers {
         let lower = name.to_ascii_lowercase();
-        if lower == "user-agent" {
-            has_user_agent = true;
-        }
+        has_user_agent |= lower == "user-agent";
+        has_accept_encoding |= lower == "accept-encoding";
         if is_h2_forbidden_header(&lower) {
             continue;
         }
@@ -1495,10 +1492,11 @@ fn send_h2_request(
     if !has_user_agent {
         request = request.with_header("user-agent", &config.user_agent);
     }
-    // The h2 path has no content decoder, so it must not claim an encoding it
-    // cannot undo. Caller-supplied `Accept-Encoding` is dropped above for the
-    // same reason; ureq's HTTP/1.1 path keeps its gzip behaviour.
-    request = request.with_header("accept-encoding", "identity");
+    // The HTTP/2 stream is already drained before decoding, so Brotli cannot
+    // interfere with connection reuse as it does for ureq's HTTP/1.1 reader.
+    if !has_accept_encoding {
+        request = request.with_header("accept-encoding", "gzip, deflate, br");
+    }
     if let Some(body) = body {
         request = request.with_body(body.to_vec());
     }
@@ -2196,6 +2194,10 @@ impl HttpTransport {
             // cannot duplicate them; a caller-supplied name wins.
             let mut hop_headers = request.headers_for_hop(&current_url);
             {
+                let has_range = request.byte_range.is_some()
+                    || hop_headers
+                        .iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("range"));
                 let mut managed = |name: &str, value: String| {
                     if !hop_headers
                         .iter()
@@ -2236,6 +2238,10 @@ impl HttpTransport {
                 if let Some(byte_range) = request.byte_range {
                     managed("Range", byte_range.header_value());
                 }
+                if has_range {
+                    // Media byte offsets refer to the uncompressed representation.
+                    managed("Accept-Encoding", "identity".to_owned());
+                }
                 if redirect_count == 0
                     && same_origin(&current_url, &request.url)
                     && let Some(validators) = request.cache_validators.as_ref()
@@ -2264,7 +2270,7 @@ impl HttpTransport {
             }
 
             let status = HttpStatus(response.status());
-            let headers = response.headers();
+            let mut headers = response.headers();
             if is_redirect_status(status)
                 && self.config.redirect_limit > 0
                 && let Some(location) = header_text(&headers, "location")
@@ -2311,14 +2317,6 @@ impl HttpTransport {
                 continue;
             }
 
-            if matches!(&response, HopResponse::Http2(_))
-                && let Some(encoding) = header_text(&headers, "content-encoding")
-                && !encoding.eq_ignore_ascii_case("identity")
-            {
-                return Err(FetchError::Protocol(format!(
-                    "HTTP/2 response used content-encoding {encoding:?} despite an identity request"
-                )));
-            }
             let final_url = response.final_url(&current_url, &request.url)?;
             if let Some(last) = redirect_chain.last_mut() {
                 *last = final_url.clone();
@@ -2328,7 +2326,21 @@ impl HttpTransport {
                 HopResponse::Http1(response) => {
                     self.read_bounded_body(response.into_body().into_reader(), cancel)?
                 }
-                HopResponse::Http2(response) => response.body,
+                // A HEAD or 304 can describe the coded representation without
+                // carrying it. Preserve those headers for cache revalidation.
+                HopResponse::Http2(_)
+                    if current_method == HttpMethod::Head
+                        || matches!(status.as_u16(), 100..=199 | 204 | 205 | 304) =>
+                {
+                    Vec::new()
+                }
+                HopResponse::Http2(response) => content_encoding::decode(
+                    &mut headers,
+                    response.body,
+                    self.config.max_body_bytes,
+                    cancel,
+                )
+                .map_err(|error| error.in_phase(FetchPhase::BodyTransfer, started.elapsed()))?,
             };
             // A `HEAD` response has no body by definition; stray bytes from a
             // non-conforming origin are drained above but never surfaced.
@@ -2978,6 +2990,8 @@ fn parse_content_type(value: &str) -> Option<ContentType> {
 
 #[cfg(test)]
 mod tests {
+    mod h2_encoding;
+
     use std::io;
     use std::io::{Read as _, Write as _};
     use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -3642,6 +3656,10 @@ mod tests {
     }
 
     fn test_transport() -> HttpTransport {
+        test_transport_with_config(FetchConfig::default())
+    }
+
+    fn test_transport_with_config(config: FetchConfig) -> HttpTransport {
         let mut roots = RootCertStore::empty();
         roots
             .add(test_ca_cert())
@@ -3652,7 +3670,7 @@ mod tests {
             .provider(ureq::tls::TlsProvider::Rustls)
             .root_certs(ureq::tls::RootCerts::new_with_certs(&[certificate]))
             .build();
-        HttpTransport::with_test_roots(FetchConfig::default(), roots, tls)
+        HttpTransport::with_test_roots(config, roots, tls)
     }
 
     type TestHandler = Box<dyn FnOnce(TcpStream, Arc<ServerConfig>) + Send>;
