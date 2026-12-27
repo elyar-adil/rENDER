@@ -6982,9 +6982,6 @@ impl JsRuntime {
             (Some(ObjectHost::Document(_) | ObjectHost::Node(_)), "getElementsByClassName") => {
                 Some(NativeFunction::GetElementsByClassName)
             }
-            (Some(ObjectHost::Document(_) | ObjectHost::Node(_)), "cloneNode") => {
-                Some(NativeFunction::CloneNode)
-            }
             (Some(ObjectHost::Document(_)), "createTextNode") => {
                 Some(NativeFunction::CreateTextNode)
             }
@@ -7012,7 +7009,6 @@ impl JsRuntime {
             }
             (Some(ObjectHost::Attr { .. }), "getName") => Some(NativeFunction::AttrGetName),
             (Some(ObjectHost::Attr { .. }), "getValue") => Some(NativeFunction::AttrGetValue),
-            (Some(ObjectHost::Document(_)), "createElement") => Some(NativeFunction::CreateElement),
             (Some(ObjectHost::Document(_)), "createElementNS") => {
                 Some(NativeFunction::CreateElementNs)
             }
@@ -7039,7 +7035,6 @@ impl JsRuntime {
             (Some(ObjectHost::Node(_)), "appendChild") => Some(NativeFunction::AppendChild),
             (Some(ObjectHost::Node(_)), "removeChild") => Some(NativeFunction::RemoveChild),
             (Some(ObjectHost::Node(_)), "insertBefore") => Some(NativeFunction::InsertBefore),
-            (Some(ObjectHost::Node(_)), "remove") => Some(NativeFunction::RemoveNode),
             (Some(ObjectHost::Node(_)), "contains") => Some(NativeFunction::Contains),
             (Some(ObjectHost::Node(_)), "matches") => Some(NativeFunction::Matches),
             (Some(ObjectHost::Node(_)), "click") => Some(NativeFunction::Click),

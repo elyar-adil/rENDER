@@ -1262,7 +1262,7 @@
         value: HTMLElementConstructor, writable: true, configurable: true, enumerable: false
       });
 
-      var nativeCreateElement = document.createElement;
+      var nativeCreateElement = documentPrototype.createElement;
       function createRaw(name) {
         return nativeCreateElement.call(document, name);
       }
@@ -1363,14 +1363,14 @@
         while (proto && !Object.prototype.hasOwnProperty.call(proto, name)) proto = Object.getPrototypeOf(proto);
         return proto;
       }
-      // Some element methods are not prototype properties: the engine resolves
-      // them on the node itself. A property defined on the prototype is found
-      // first, so wrapping the function value read off a real element is enough.
+      // Only wrap shared methods. A host method obtained from an individual
+      // node may already be bound to that node, ignoring apply's receiver.
       function patchMethod(name, make) {
         var owner = ownerOf(name);
-        var original = owner ? owner[name] : document.documentElement[name];
+        if (!owner) return;
+        var original = owner[name];
         if (typeof original !== 'function') return;
-        defineProperty(owner || elementPrototype, name, {
+        defineProperty(owner, name, {
           value: make(original), writable: true, configurable: true, enumerable: false
         });
       }
@@ -1512,7 +1512,7 @@
         defineProperty(documentPrototype, 'createElement', {
           value: function createElement(name) {
             var element = nativeCreateElement.apply(this, arguments);
-            if (typeof name === 'string' && isHtml(element)) upgrade(element);
+            if (this === document && typeof name === 'string' && isHtml(element)) upgrade(element);
             return element;
           },
           writable: true, configurable: true, enumerable: false

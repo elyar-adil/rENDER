@@ -224,6 +224,65 @@ fn custom_element_lifecycle_callbacks() {
 }
 
 #[test]
+fn custom_element_hooks_clone_only_the_receiver_and_remove_only_the_child() {
+    let mut dom = parse_document(
+        "<!doctype html><body><aside><span>other content</span></aside><div><input></div>",
+    )
+    .dom;
+    let limits = crate::RuntimeLimits {
+        max_dom_nodes_created: 4,
+        ..Default::default()
+    };
+    let mut runtime = JsRuntime::with_limits(&dom, limits);
+    let before = dom.node_count();
+    let result = runtime
+        .execute(
+            &mut dom,
+            r"
+                customElements.define('x-probe', class extends HTMLElement {});
+                var root = document.documentElement, source = document.querySelector('div');
+                var copy = source.cloneNode(true).cloneNode(true);
+                source.remove();
+                [copy.localName, copy.firstChild.localName, copy.isConnected,
+                 source.parentNode === null, root === document.documentElement,
+                 document.querySelector('aside').textContent].join()
+            ",
+        )
+        .expect("two copies of two nodes fit exactly");
+    assert_eq!(
+        result.value.to_js_string().to_lossy(),
+        "div,input,false,true,true,other content"
+    );
+    assert_eq!(dom.node_count(), before + 4);
+}
+
+#[test]
+fn custom_element_hooks_preserve_the_receiver_of_borrowed_dom_methods() {
+    assert_eq!(
+        custom(
+            r"
+                var clone = Node.prototype.cloneNode;
+                var remove = Element.prototype.remove;
+                var spawn = Document.prototype.createElement;
+                var other = document.implementation.createHTMLDocument();
+                customElements.define('x-a', XA);
+                var e = document.createElement('x-a');
+                var foreign = other.createElement('x-a');
+                log.push(foreign.ownerDocument === other, foreign instanceof XA);
+                log.push(spawn.call(other, 'section').ownerDocument === other);
+                log.push(clone.call(document.getElementById('b'), true).textContent);
+                var copy = e.cloneNode(true);
+                log.push(copy instanceof XA, copy !== e);
+                var p = document.getElementById('b');
+                remove.call(p);
+                log.push(p.parentNode === null, !!document.documentElement);
+            "
+        ),
+        "ctor,true,false,true,x,ctor,true,true,true,true"
+    );
+}
+
+#[test]
 fn custom_element_when_defined_resolves() {
     assert_eq!(
         ok(

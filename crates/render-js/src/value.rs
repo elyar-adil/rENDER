@@ -4618,6 +4618,12 @@ impl Realm {
         // as React's `'oninput' in document` depends on the IDL attributes
         // existing even before a listener is assigned.
         Self::install_event_handler_attributes(objects, document_prototype);
+        Self::install_builtin_methods(
+            objects,
+            function_prototype,
+            document_prototype,
+            &[("createElement", NativeFunction::CreateElement)],
+        );
         Self::dom_interface(
             objects,
             global,
@@ -5752,6 +5758,7 @@ impl Realm {
                 ("appendChild", NativeFunction::AppendChild),
                 ("removeChild", NativeFunction::RemoveChild),
                 ("insertBefore", NativeFunction::InsertBefore),
+                ("cloneNode", NativeFunction::CloneNode),
                 ("contains", NativeFunction::Contains),
                 ("querySelector", NativeFunction::QuerySelector),
                 ("querySelectorAll", NativeFunction::QuerySelectorAll),
@@ -5859,6 +5866,7 @@ impl Realm {
                 ("insertData", NativeFunction::CharacterDataInsertData),
                 ("deleteData", NativeFunction::CharacterDataDeleteData),
                 ("replaceData", NativeFunction::CharacterDataReplaceData),
+                ("remove", NativeFunction::RemoveNode),
             ],
         );
         derive(
@@ -5885,7 +5893,13 @@ impl Realm {
             fragment,
             &[("getElementById", NativeFunction::NonElementGetElementById)],
         );
-        derive("DocumentType", "Node", ObjectHost::DomConstructor, objects);
+        let doctype = derive("DocumentType", "Node", ObjectHost::DomConstructor, objects);
+        Self::install_builtin_methods(
+            objects,
+            function_prototype,
+            doctype,
+            &[("remove", NativeFunction::RemoveNode)],
+        );
         derive(
             "ProcessingInstruction",
             "CharacterData",
@@ -5907,6 +5921,7 @@ impl Realm {
             &[
                 ("matches", NativeFunction::Matches),
                 ("closest", NativeFunction::Closest),
+                ("remove", NativeFunction::RemoveNode),
                 ("attachShadow", NativeFunction::AttachShadow),
                 ("setAttribute", NativeFunction::SetAttribute),
                 ("getAttribute", NativeFunction::GetAttribute),
