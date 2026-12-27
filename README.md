@@ -9,7 +9,9 @@ and are readable end to end.
 
 See the [December 2026 engine report](docs/engine-progress-2026-12-27.md)
 for the measured renderer changes, official suite results and real-page
-limitations. The project targets full WPT and Test262 conformance and a
+limitations. The [layout and memory report](docs/layout-memory-2026-12-27.md)
+includes Windows desktop measurements and a repeatable closure benchmark.
+The project targets full WPT and Test262 conformance and a
 smaller, faster browser than Chrome and WebKit. These remain open goals.
 
 On Windows, extract the whole ZIP and double-click `render-browser.exe`.
