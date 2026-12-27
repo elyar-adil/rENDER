@@ -293,7 +293,7 @@ impl Error for JsError {}
 pub struct CompiledScript {
     /// Original source text, retained so runtimes can resolve error
     /// byte offsets into line/column positions.
-    source: String,
+    source: Arc<str>,
     statements: Vec<Statement>,
     /// Whether the script's own code is strict mode code (a `"use strict"`
     /// directive prologue, or a module). Strict code throws on assignments that
@@ -315,9 +315,10 @@ impl CompiledScript {
     /// never ignored or deferred until execution.
     pub fn compile(source: &str, limits: &RuntimeLimits) -> Result<Self, JsError> {
         let tokens = lexer::tokenize(source, limits)?;
-        let (statements, strict) = parser::parse(Arc::from(source), tokens, limits)?;
+        let source = Arc::from(source);
+        let (statements, strict) = parser::parse(Arc::clone(&source), tokens, limits)?;
         Ok(Self {
-            source: source.to_owned(),
+            source,
             statements,
             strict,
             module: None,
@@ -333,9 +334,10 @@ impl CompiledScript {
     /// Returns a typed syntax or resource-limit error.
     pub fn compile_module(source: &str, limits: &RuntimeLimits) -> Result<Self, JsError> {
         let tokens = lexer::tokenize_module(source, limits)?;
-        let (statements, module) = parser::parse_module(Arc::from(source), tokens, limits)?;
+        let source = Arc::from(source);
+        let (statements, module) = parser::parse_module(Arc::clone(&source), tokens, limits)?;
         Ok(Self {
-            source: source.to_owned(),
+            source,
             statements,
             // Module code is always strict (ECMA-262 11.2.2).
             strict: true,
@@ -462,6 +464,24 @@ mod tests {
             })
             .collect::<String>();
         assert_eq!(text, "updated");
+    }
+
+    #[test]
+    fn compiled_script_shares_source_with_its_functions_and_clones() {
+        let text = "/* 文 */ function f(名) { return 名; } // ignored";
+        let limits = RuntimeLimits::default();
+        for script in [
+            CompiledScript::compile(text, &limits).unwrap(),
+            CompiledScript::compile_module(text, &limits).unwrap(),
+        ] {
+            let cloned = script.clone();
+            assert!(std::sync::Arc::ptr_eq(&script.source, &cloned.source));
+            let [super::Statement::Function { source, .. }] = cloned.statements.as_slice() else {
+                panic!("expected a single function");
+            };
+            assert!(std::sync::Arc::ptr_eq(&script.source, &source.text));
+            assert_eq!(source.as_str(), "function f(名) { return 名; }");
+        }
     }
 
     #[test]

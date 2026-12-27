@@ -164,7 +164,9 @@ pub(super) enum PropertyKey {
     /// evaluation of the enclosing literal: parsing allocates at most one
     /// reference-counted name, so each object/class definition only clones it.
     Static(PropertyNameKey),
-    Computed(Expr),
+    // Most keys are static. A computed key must not reserve room for
+    // another entire expression in every object member.
+    Computed(Box<Expr>),
     /// `#name`: a private class element.
     Private(String),
     Spread,
@@ -248,7 +250,7 @@ pub(super) enum BindingPattern {
     },
     Default {
         pattern: Box<Self>,
-        value: Expr,
+        value: Box<Expr>,
     },
 }
 
@@ -491,22 +493,24 @@ pub(super) enum Expr {
     },
     This,
     Identifier(String),
+    // Store source spans out of line for these uncommon variants. Every
+    // identifier, number and binary operand shares the same enum width.
     Function {
         name: Option<String>,
-        parameters: Vec<String>,
+        parameters: Box<[String]>,
         body: FunctionBody,
         offset: usize,
         kind: FunctionKind,
         strict: bool,
-        source: SourceSpan,
+        source: Box<SourceSpan>,
     },
     Arrow {
-        parameters: Vec<String>,
+        parameters: Box<[String]>,
         body: FunctionBody,
         offset: usize,
         is_async: bool,
         strict: bool,
-        source: SourceSpan,
+        source: Box<SourceSpan>,
     },
     /// `yield`, `yield value`, `yield* iterable`.
     Yield {
@@ -522,7 +526,7 @@ pub(super) enum Expr {
         super_class: Option<Box<Expr>>,
         elements: Vec<ClassElement>,
         offset: usize,
-        source: SourceSpan,
+        source: Box<SourceSpan>,
     },
     /// `super.name` inside a method: a property reference with the current
     /// receiver as its get/set receiver.
@@ -649,7 +653,7 @@ pub(super) enum Expr {
 
 pub(super) fn parse(
     source: Arc<str>,
-    tokens: Vec<Token>,
+    tokens: Vec<Token<'_>>,
     limits: &RuntimeLimits,
 ) -> Result<(Vec<Statement>, bool), JsError> {
     Parser::new(source, tokens, limits).program()
@@ -659,7 +663,7 @@ pub(super) fn parse(
 /// [`ModuleInfo`] and the declarations they wrap stay in the statement list.
 pub(super) fn parse_module(
     source: Arc<str>,
-    tokens: Vec<Token>,
+    tokens: Vec<Token<'_>>,
     limits: &RuntimeLimits,
 ) -> Result<(Vec<Statement>, ModuleInfo), JsError> {
     let mut parser = Parser::new(source, tokens, limits);
@@ -706,7 +710,7 @@ pub(super) struct EvalContext {
 /// is, or when its own directive prologue says so.
 pub(super) fn parse_eval(
     source: Arc<str>,
-    tokens: Vec<Token>,
+    tokens: Vec<Token<'_>>,
     limits: &RuntimeLimits,
     context: &EvalContext,
 ) -> Result<(Vec<Statement>, bool), JsError> {
@@ -1233,8 +1237,8 @@ fn push_pattern_parts<'a>(pattern: &'a BindingPattern, expressions: &mut Vec<&'a
     }
 }
 
-impl Parser {
-    fn new(source: Arc<str>, tokens: Vec<Token>, limits: &RuntimeLimits) -> Self {
+impl<'src> Parser<'src> {
+    fn new(source: Arc<str>, tokens: Vec<Token<'src>>, limits: &RuntimeLimits) -> Self {
         Self {
             source,
             tokens,
@@ -1270,12 +1274,12 @@ impl Parser {
     clippy::struct_excessive_bools,
     reason = "each flag is an independent grammar context (no_in, async, generator, parameters, strict, ...)"
 )]
-struct Parser {
+struct Parser<'src> {
     /// The whole text being parsed. A function or class keeps the slice of it
     /// that it spans, for `Function.prototype.toString`.
     source: Arc<str>,
     previous_offset: usize,
-    tokens: Vec<Token>,
+    tokens: Vec<Token<'src>>,
     cursor: usize,
     statement_count: usize,
     max_statements: usize,
@@ -1343,7 +1347,7 @@ struct Parser {
     pending_covers: usize,
 }
 
-impl Parser {
+impl<'src> Parser<'src> {
     /// Parse a classic script and report whether its code is strict (its own
     /// directive prologue opens with `"use strict"`).
     fn program(mut self) -> Result<(Vec<Statement>, bool), JsError> {
@@ -1500,6 +1504,7 @@ impl Parser {
             let TokenKind::Identifier(name) = self.current().kind.clone() else {
                 return Err(self.error("class declaration requires a name"));
             };
+            let name = name.into_owned();
             self.check_class_name(&name)?;
             self.advance();
             let (super_class, elements) = self.class_tail()?;
@@ -1561,6 +1566,7 @@ impl Parser {
             let TokenKind::Identifier(label) = self.advance().kind else {
                 unreachable!("checked above");
             };
+            let label = label.into_owned();
             self.check_contextual_binding(&label)?;
             // A label is a LabelIdentifier, so the strict reserved words are refused in strict code (ECMA-262 13.1.1).
             if self.strict && is_strict_reserved_word(&label) {
@@ -1818,7 +1824,7 @@ impl Parser {
     }
 
     /// The token kind `offset` places after the cursor.
-    fn peek_kind(&self, offset: usize) -> Option<&TokenKind> {
+    fn peek_kind(&self, offset: usize) -> Option<&TokenKind<'src>> {
         self.tokens
             .get(self.cursor + offset)
             .map(|token| &token.kind)
@@ -1874,7 +1880,7 @@ impl Parser {
             return Err(self.error("expected a binding identifier"));
         };
         self.advance();
-        Ok(name)
+        Ok(name.into_owned())
     }
 
     fn import_declaration(&mut self) -> Result<(), JsError> {
@@ -2109,13 +2115,13 @@ impl Parser {
                 .push(("default".to_owned(), DEFAULT_BINDING.to_owned()));
             return Ok(Statement::Function {
                 name: DEFAULT_BINDING.to_owned(),
-                parameters,
+                parameters: parameters.into_vec(),
                 body,
                 offset,
                 kind,
                 strict,
                 annex_b_var: false,
-                source,
+                source: *source,
             });
         }
         // Anonymous class declarations and every other expression are evaluated in
@@ -2200,7 +2206,7 @@ impl Parser {
             if self.current().after_newline {
                 return None;
             }
-            let name = name.clone();
+            let name = name.to_string();
             self.advance();
             Some(name)
         } else {
@@ -2210,15 +2216,15 @@ impl Parser {
 
     /// Comma-separated expression sequence (the comma operator).
     fn expression(&mut self) -> Result<Expr, JsError> {
-        let mut expressions = vec![self.assignment()?];
+        let first = self.assignment()?;
+        if !self.take(&TokenKind::Comma) {
+            return Ok(first);
+        }
+        let mut expressions = vec![first, self.assignment()?];
         while self.take(&TokenKind::Comma) {
             expressions.push(self.assignment()?);
         }
-        if expressions.len() == 1 {
-            Ok(expressions.pop().expect("checked length"))
-        } else {
-            Ok(Expr::Sequence(expressions))
-        }
+        Ok(Expr::Sequence(expressions))
     }
 
     fn take_variable_kind(&mut self) -> Option<VariableKind> {
@@ -2277,7 +2283,7 @@ impl Parser {
                 declarations.push((BindingTarget::Pattern(pattern), Some(initializer)));
             } else {
                 let name = match self.advance().kind {
-                    TokenKind::Identifier(name) => name,
+                    TokenKind::Identifier(name) => name.into_owned(),
                     // `var let` is a sloppy-mode binding (ECMA-262 14.3.2.1).
                     TokenKind::Let if kind == VariableKind::Var && !self.strict => "let".to_owned(),
                     _ => return Err(self.error("expected a binding after declaration keyword")),
@@ -2355,7 +2361,7 @@ impl Parser {
                 if self.take(&TokenKind::Equal) {
                     pattern = BindingPattern::Default {
                         pattern: Box::new(pattern),
-                        value: self.assignment()?,
+                        value: Box::new(self.assignment()?),
                     };
                 }
                 properties.push((key, pattern));
@@ -2386,7 +2392,7 @@ impl Parser {
                 if self.take(&TokenKind::Equal) {
                     pattern = BindingPattern::Default {
                         pattern: Box::new(pattern),
-                        value: self.assignment()?,
+                        value: Box::new(self.assignment()?),
                     };
                 }
                 elements.push(Some(pattern));
@@ -2404,7 +2410,7 @@ impl Parser {
             return Err(self.error("expected a binding identifier or pattern"));
         };
         self.check_contextual_binding(&name)?;
-        Ok(BindingPattern::Identifier(name))
+        Ok(BindingPattern::Identifier(name.into_owned()))
     }
 
     /// Lower one pattern-bearing declarator into the list form, keeping a
@@ -2426,6 +2432,7 @@ impl Parser {
         let TokenKind::Identifier(name) = self.advance().kind else {
             return Err(self.error("expected a function name"));
         };
+        let name = name.into_owned();
         // The name is bound in the enclosing code, so `await` and `yield` are
         // checked against that code's own context (ECMA-262 14.1.1, 15.2.1).
         self.check_contextual_binding(&name)?;
@@ -2695,7 +2702,7 @@ impl Parser {
                 Some(self.binding_pattern()?)
             } else {
                 let name = match self.advance().kind {
-                    TokenKind::Identifier(name) => name,
+                    TokenKind::Identifier(name) => name.into_owned(),
                     // `for (var let …)` binds `let` in sloppy code (ECMA-262 14.3.2.1).
                     TokenKind::Let if kind == VariableKind::Var && !self.strict => "let".to_owned(),
                     _ => {
@@ -2986,7 +2993,7 @@ impl Parser {
                     let TokenKind::Identifier(name) = self.advance().kind else {
                         return Err(self.error("expected catch parameter"));
                     };
-                    BindingTarget::Name(name)
+                    BindingTarget::Name(name.into_owned())
                 };
                 // The parameter's names are bound once each, and are valid binding names here (ECMA-262 14.15.1).
                 let mut bound = BTreeSet::new();
@@ -3232,6 +3239,14 @@ impl Parser {
     }
 
     fn arrow_function(&mut self) -> Result<Option<Expr>, JsError> {
+        // A bare identifier is almost always a use, not an arrow head.
+        // Avoid allocating its name or touching speculative state in that case.
+        match &self.current().kind {
+            TokenKind::LeftParen => {}
+            TokenKind::Identifier(name)
+                if name == "async" || matches!(self.peek_kind(1), Some(TokenKind::Arrow)) => {}
+            _ => return Ok(None),
+        }
         let checkpoint = self.cursor;
         let outer_parameter_error = self.speculative_parameter_error.take();
         let mut is_async_arrow = false;
@@ -3256,7 +3271,7 @@ impl Parser {
         let mut patterns = Vec::new();
         let mut markers: Vec<Statement> = Vec::new();
         let parameters = if let TokenKind::Identifier(name) = &self.current().kind {
-            let name = name.clone();
+            let name = name.to_string();
             self.advance();
             if self.take_arrow()? {
                 vec![name]
@@ -3294,7 +3309,7 @@ impl Parser {
                                 self.speculative_parameter_error = outer_parameter_error;
                                 return Ok(None);
                             };
-                            parameter
+                            parameter.into_owned()
                         };
                     let has_default = self.take(&TokenKind::Equal);
                     if has_default {
@@ -3421,11 +3436,11 @@ impl Parser {
         validate_parameters_against_body(&parameters, &body)?;
         Ok(Some(Expr::Arrow {
             offset: self.previous_offset(),
-            parameters,
+            parameters: parameters.into_boxed_slice(),
             body: body.into(),
             is_async: is_async_arrow,
             strict,
-            source: self.source_span(self.tokens[checkpoint].offset),
+            source: Box::new(self.source_span(self.tokens[checkpoint].offset)),
         }))
     }
 
@@ -3660,7 +3675,7 @@ impl Parser {
     /// `RelationalExpression` (ECMA-262 13.10). `#name in ShiftExpression` starts one,
     /// and its right operand is a `ShiftExpression`, so `#x in a + b` tests `a + b`.
     fn comparison(&mut self) -> Result<Expr, JsError> {
-        let mut expression = match self.current().kind.clone() {
+        let mut expression = match &self.current().kind {
             TokenKind::PrivateName(name)
                 if !self.no_in
                     && matches!(
@@ -3669,6 +3684,7 @@ impl Parser {
                     ) =>
             {
                 let offset = self.current().offset;
+                let name = name.to_string();
                 self.private_reference(&name, offset)?;
                 self.advance();
                 self.advance();
@@ -3681,22 +3697,21 @@ impl Parser {
             }
             _ => self.shift()?,
         };
-        let mut operators = vec![
-            (&TokenKind::LessEqual, BinaryOp::LessEqual),
-            (&TokenKind::GreaterEqual, BinaryOp::GreaterEqual),
-            (&TokenKind::Less, BinaryOp::Less),
-            (&TokenKind::Greater, BinaryOp::Greater),
-            (&TokenKind::Instanceof, BinaryOp::Instanceof),
-        ];
-        if !self.no_in {
-            operators.push((&TokenKind::In, BinaryOp::In));
-        }
-        while let Some((_, operator)) = operators.iter().find(|(token, _)| self.at(token)) {
+        loop {
+            let operator = match self.current().kind {
+                TokenKind::LessEqual => BinaryOp::LessEqual,
+                TokenKind::GreaterEqual => BinaryOp::GreaterEqual,
+                TokenKind::Less => BinaryOp::Less,
+                TokenKind::Greater => BinaryOp::Greater,
+                TokenKind::Instanceof => BinaryOp::Instanceof,
+                TokenKind::In if !self.no_in => BinaryOp::In,
+                _ => break,
+            };
             self.advance();
             let right = self.shift()?;
             expression = Expr::Binary {
                 offset: self.previous_offset(),
-                operator: *operator,
+                operator,
                 left: Box::new(expression),
                 right: Box::new(right),
             };
@@ -3980,7 +3995,8 @@ impl Parser {
                         "expected ']' after computed property",
                     )?;
                     expression = computed_member(expression, property, self.previous_offset());
-                } else if let TokenKind::PrivateName(name) = self.current().kind.clone() {
+                } else if let TokenKind::PrivateName(name) = &self.current().kind {
+                    let name = name.to_string();
                     self.private_reference(&name, self.current().offset)?;
                     self.advance();
                     expression = Expr::PrivateMember {
@@ -3997,7 +4013,8 @@ impl Parser {
                     };
                 }
             } else if self.take(&TokenKind::Dot) {
-                if let TokenKind::PrivateName(name) = self.current().kind.clone() {
+                if let TokenKind::PrivateName(name) = &self.current().kind {
+                    let name = name.to_string();
                     self.private_reference(&name, self.current().offset)?;
                     self.advance();
                     expression = Expr::PrivateMember {
@@ -4079,6 +4096,11 @@ impl Parser {
                         parser.assignment()
                     }
                 })?;
+                // The default Vec growth reserves four Expr slots even for a
+                // one-argument call. Look at the separator before growing.
+                if arguments.is_empty() {
+                    arguments.reserve_exact(if self.at(&TokenKind::Comma) { 2 } else { 1 });
+                }
                 arguments.push(argument);
                 if !self.take(&TokenKind::Comma) || self.at(&TokenKind::RightParen) {
                     break;
@@ -4106,6 +4128,7 @@ impl Parser {
                 let name = if let TokenKind::Identifier(name) = self.current().kind.clone()
                     && name != "extends"
                 {
+                    let name = name.into_owned();
                     self.check_class_name(&name)?;
                     self.advance();
                     Some(name)
@@ -4118,7 +4141,7 @@ impl Parser {
                     name,
                     super_class,
                     elements,
-                    source: self.source_span(token.offset),
+                    source: Box::new(self.source_span(token.offset)),
                 })
             }
             TokenKind::Identifier(name)
@@ -4159,7 +4182,7 @@ impl Parser {
                 )?;
                 Ok(Expr::Call {
                     offset: self.previous_offset(),
-                    callee: Box::new(Expr::Identifier(name)),
+                    callee: Box::new(Expr::Identifier(name.into_owned())),
                     arguments,
                     strict: self.strict,
                 })
@@ -4173,7 +4196,7 @@ impl Parser {
                 self.advance();
                 let phase_token = self.advance();
                 let phase = match &phase_token.kind {
-                    TokenKind::Identifier(phase) if !phase_token.escaped => phase.clone(),
+                    TokenKind::Identifier(phase) if !phase_token.escaped => phase.to_string(),
                     _ => String::new(),
                 };
                 if phase == "meta" {
@@ -4199,7 +4222,7 @@ impl Parser {
                 Ok(Expr::Call {
                     offset: call_offset,
                     callee: Box::new(Expr::Member {
-                        object: Box::new(Expr::Identifier(name)),
+                        object: Box::new(Expr::Identifier(name.into_owned())),
                         property: phase,
                         offset: token.offset,
                     }),
@@ -4216,7 +4239,7 @@ impl Parser {
                 format!("private name #{name} must be followed by 'in'"),
                 token.offset,
             )),
-            TokenKind::Identifier(name) if ALWAYS_RESERVED_NAMES.contains(&name.as_str()) => Err(
+            TokenKind::Identifier(name) if ALWAYS_RESERVED_NAMES.contains(&name.as_ref()) => Err(
                 JsError::syntax(format!("{name} is a reserved word"), token.offset),
             ),
             // `yield` in generator code is always the operator (handled by
@@ -4257,7 +4280,7 @@ impl Parser {
                     token.offset,
                 ))
             }
-            TokenKind::Identifier(name) => Ok(Expr::Identifier(name)),
+            TokenKind::Identifier(name) => Ok(Expr::Identifier(name.into_owned())),
             // `let` is a keyword only in declarations; elsewhere, in sloppy code, it is a name.
             TokenKind::Let if self.strict => Err(self.error("let is reserved in strict code")),
             TokenKind::Let => Ok(Expr::Identifier("let".to_owned())),
@@ -4268,7 +4291,8 @@ impl Parser {
                 token.offset,
             )),
             TokenKind::String(value) => Ok(Expr::Literal(JsValue::String(value))),
-            TokenKind::RegexLiteral { pattern, flags } => {
+            TokenKind::RegexLiteral(regex) => {
+                let (pattern, flags) = *regex;
                 // ECMA-262 §22.2.1: a regular expression literal whose pattern or
                 // flags are early errors is a SyntaxError at parse time.
                 crate::regex::validate(&pattern, &flags).map_err(|error| {
@@ -4296,7 +4320,7 @@ impl Parser {
                 token.offset,
             )),
             TokenKind::Number(value) => Ok(Expr::Literal(JsValue::Number(value))),
-            TokenKind::BigInt(value) => Ok(Expr::Literal(JsValue::BigInt(value))),
+            TokenKind::BigInt(value) => Ok(Expr::Literal(JsValue::BigInt(*value))),
             TokenKind::True => Ok(Expr::Literal(JsValue::Boolean(true))),
             TokenKind::False => Ok(Expr::Literal(JsValue::Boolean(false))),
             TokenKind::Null => Ok(Expr::Literal(JsValue::Null)),
@@ -4305,19 +4329,9 @@ impl Parser {
             TokenKind::LeftBracket => self.array_literal(),
             TokenKind::LeftParen => {
                 // Parentheses restore normal `in` handling ([+In] context).
-                let previous_no_in = self.no_in;
-                self.no_in = false;
-                let mut expressions = vec![self.assignment()?];
-                while self.take(&TokenKind::Comma) {
-                    expressions.push(self.assignment()?);
-                }
+                let expression = self.in_allowed(Self::expression)?;
                 self.require(&TokenKind::RightParen, "expected ')' after expression")?;
-                self.no_in = previous_no_in;
-                if expressions.len() == 1 {
-                    Ok(expressions.pop().expect("checked length"))
-                } else {
-                    Ok(Expr::Sequence(expressions))
-                }
+                Ok(expression)
             }
             _ => Err(JsError::syntax("expected an expression", token.offset)),
         }
@@ -4614,7 +4628,8 @@ impl Parser {
     }
 
     fn class_element_key(&mut self) -> Result<PropertyKey, JsError> {
-        if let TokenKind::PrivateName(name) = self.current().kind.clone() {
+        if let TokenKind::PrivateName(name) = &self.current().kind {
+            let name = name.to_string();
             self.advance();
             return Ok(PropertyKey::Private(name));
         }
@@ -4626,7 +4641,7 @@ impl Parser {
     /// is.
     fn template_literal(
         &mut self,
-        parts: Vec<TemplatePart>,
+        parts: Box<[TemplatePart]>,
         offset: usize,
     ) -> Result<Expr, JsError> {
         let mut result = Expr::Literal(JsValue::String((String::new()).into()));
@@ -4651,7 +4666,7 @@ impl Parser {
     fn tagged_template(
         &mut self,
         tag: Expr,
-        parts: Vec<TemplatePart>,
+        parts: Box<[TemplatePart]>,
         offset: usize,
     ) -> Result<Expr, JsError> {
         let mut quasis = Vec::new();
@@ -4709,7 +4724,7 @@ impl Parser {
         let is_generator = self.take(&TokenKind::Star);
         let kind = FunctionKind::new(is_async, is_generator);
         let name = if let TokenKind::Identifier(name) = &self.current().kind {
-            let name = name.clone();
+            let name = name.to_string();
             self.advance();
             Some(name)
         } else {
@@ -4735,10 +4750,10 @@ impl Parser {
         Ok(Expr::Function {
             offset: self.previous_offset(),
             name,
-            parameters,
+            parameters: parameters.into_boxed_slice(),
             body: body.into(),
             kind,
-            source: self.source_span(start),
+            source: Box::new(self.source_span(start)),
             strict,
         })
     }
@@ -4906,19 +4921,19 @@ impl Parser {
                 // A destructuring parameter binds an anonymous argument slot;
                 // the pattern is lowered to a `var` declaration that the call
                 // runs for that slot (see `Statement::ParameterPattern`).
-                let mut bound_names = Vec::new();
-                if self.at(&TokenKind::LeftBrace) || self.at(&TokenKind::LeftBracket) {
-                    let pattern = self.binding_pattern()?;
-                    let temporary = format!("\0param_{}", parameters.len());
-                    patterns.push((parameters.len(), temporary.clone(), pattern));
-                    bound_names.push(temporary);
-                } else {
-                    let TokenKind::Identifier(parameter) = self.advance().kind else {
-                        return Err(self.error("expected a parameter name"));
+                let parameter =
+                    if self.at(&TokenKind::LeftBrace) || self.at(&TokenKind::LeftBracket) {
+                        let pattern = self.binding_pattern()?;
+                        let temporary = format!("\0param_{}", parameters.len());
+                        patterns.push((parameters.len(), temporary.clone(), pattern));
+                        temporary
+                    } else {
+                        let TokenKind::Identifier(parameter) = self.advance().kind else {
+                            return Err(self.error("expected a parameter name"));
+                        };
+                        self.check_contextual_binding(&parameter)?;
+                        parameter.into_owned()
                     };
-                    self.check_contextual_binding(&parameter)?;
-                    bound_names.push(parameter);
-                }
                 let has_default = self.take(&TokenKind::Equal);
                 if has_default {
                     let value = self.assignment()?;
@@ -4928,13 +4943,11 @@ impl Parser {
                         offset: self.previous_offset(),
                     });
                 }
-                for parameter in bound_names {
-                    parameters.push(if has_default {
-                        format!("{PARAMETER_DEFAULT_MARKER}{parameter}")
-                    } else {
-                        parameter
-                    });
-                }
+                parameters.push(if has_default {
+                    format!("{PARAMETER_DEFAULT_MARKER}{parameter}")
+                } else {
+                    parameter
+                });
                 if !self.take(&TokenKind::Comma) || self.at(&TokenKind::RightParen) {
                     break;
                 }
@@ -5103,11 +5116,11 @@ impl Parser {
                 value: Expr::Function {
                     offset: self.previous_offset(),
                     name,
-                    parameters,
+                    parameters: parameters.into_boxed_slice(),
                     body: body.into(),
                     kind: FunctionKind::Normal,
                     strict,
-                    source: self.source_span(start),
+                    source: Box::new(self.source_span(start)),
                 },
                 accessor: Some(accessor),
                 shorthand: false,
@@ -5118,7 +5131,7 @@ impl Parser {
         // a literal or a string cannot stand alone.
         // `let` is lexed as a keyword but is an ordinary name here.
         let shorthand_allowed = match &self.current().kind {
-            TokenKind::Identifier(name) => !ALWAYS_RESERVED_NAMES.contains(&name.as_str()),
+            TokenKind::Identifier(name) => !ALWAYS_RESERVED_NAMES.contains(&name.as_ref()),
             TokenKind::Let => true,
             _ => false,
         };
@@ -5196,11 +5209,11 @@ impl Parser {
             value: Expr::Function {
                 offset: self.previous_offset(),
                 name,
-                parameters,
+                parameters: parameters.into_boxed_slice(),
                 body: body.into(),
                 kind,
                 strict,
-                source: self.source_span(start),
+                source: Box::new(self.source_span(start)),
             },
             accessor: None,
             shorthand: false,
@@ -5244,7 +5257,7 @@ impl Parser {
                 &TokenKind::RightBracket,
                 "expected ']' after computed property name",
             )?;
-            return Ok(PropertyKey::Computed(key));
+            return Ok(PropertyKey::Computed(Box::new(key)));
         }
         Ok(PropertyKey::Static(PropertyNameKey::from(
             self.property_name()?,
@@ -5277,7 +5290,8 @@ impl Parser {
         }
         match token.kind {
             TokenKind::String(name) => Ok(name.to_key()),
-            TokenKind::Identifier(name) | TokenKind::EscapedReserved(name) => Ok(name),
+            TokenKind::Identifier(name) => Ok(name.into_owned()),
+            TokenKind::EscapedReserved(name) => Ok(name.into_string()),
             // A numeric name is the ToString of its value: `1e21` is "1e+21".
             TokenKind::Number(value) => Ok(number_to_string(value)),
             // A BigInt name is the ToString of its value, which is decimal.
@@ -5354,7 +5368,7 @@ impl Parser {
         std::mem::discriminant(&self.current().kind) == std::mem::discriminant(expected)
     }
 
-    fn advance(&mut self) -> Token {
+    fn advance(&mut self) -> Token<'src> {
         let token = self.current().clone();
         self.previous_offset = token.offset;
         if !matches!(token.kind, TokenKind::Eof) {
@@ -5385,7 +5399,7 @@ impl Parser {
         }
     }
 
-    fn current(&self) -> &Token {
+    fn current(&self) -> &Token<'src> {
         self.tokens
             .get(self.cursor)
             .unwrap_or_else(|| self.tokens.last().expect("lexer always emits EOF"))
@@ -6687,6 +6701,55 @@ mod tests {
     use crate::RuntimeLimits;
     use crate::lexer::tokenize;
     use std::sync::Arc;
+
+    #[test]
+    fn compact_expression_nodes_preserve_source_and_default_binding_shapes() {
+        let source = "var fn = (x = 1) => ({ [x]: function named(n) { return (n, n + x); } });";
+        let limits = RuntimeLimits::default();
+        let tokens = tokenize(source, &limits).unwrap();
+        let (statements, _) = parse(Arc::from(source), tokens, &limits).unwrap();
+        let [
+            Statement::Variable {
+                value: Some(Expr::Arrow { body, source, .. }),
+                ..
+            },
+        ] = statements.as_slice()
+        else {
+            panic!("expected arrow initializer");
+        };
+        assert_eq!(
+            source.as_str(),
+            "(x = 1) => ({ [x]: function named(n) { return (n, n + x); } })"
+        );
+        let [
+            Statement::ParameterDefault { index: 0, .. },
+            Statement::Return(Some(Expr::Object(properties))),
+        ] = body.as_ref()
+        else {
+            panic!("expected default marker and return value");
+        };
+        assert!(
+            matches!(&properties[0].key, super::PropertyKey::Computed(name) if matches!(&**name, Expr::Identifier(x) if x == "x"))
+        );
+        let Expr::Function { body, source, .. } = &properties[0].value else {
+            panic!("expected named function");
+        };
+        assert_eq!(source.as_str(), "function named(n) { return (n, n + x); }");
+        assert!(
+            matches!(body.as_ref(), [Statement::Return(Some(Expr::Sequence(sequence)))] if sequence.len() == 2)
+        );
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn common_ast_and_token_payloads_stay_compact() {
+        use std::mem::size_of;
+        assert!(size_of::<super::Token>() <= 48);
+        assert!(size_of::<Expr>() <= 80);
+        assert!(size_of::<super::PropertyKey>() <= 32);
+        assert!(size_of::<super::BindingTarget>() <= 48);
+        assert!(size_of::<Statement>() <= 192);
+    }
 
     #[test]
     fn parses_function_control_flow_and_return() {

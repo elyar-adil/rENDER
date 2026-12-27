@@ -1423,7 +1423,7 @@ impl Compiler {
                             {
                                 key = self.spill(key);
                             }
-                            PropertyKey::Computed(key)
+                            PropertyKey::Computed(Box::new(key))
                         }
                         other => other.clone(),
                     };

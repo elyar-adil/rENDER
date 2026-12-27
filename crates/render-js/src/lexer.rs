@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::{JsBigInt, JsError, JsErrorKind, RuntimeLimits};
 use crate::bigint::digit_count_fits;
 use crate::utf16::{JsString, push_code_point};
@@ -45,23 +47,23 @@ const ESCAPE_RESTRICTED_WORDS: &[&str] = &[
 ];
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum TokenKind {
-    Identifier(String),
+pub(super) enum TokenKind<'src> {
+    /// The usual spelling borrows source bytes. Only a Unicode escape
+    /// requires assembling a separate string before parsing.
+    Identifier(Cow<'src, str>),
     /// A reserved word spelled with a Unicode escape, such as `if`. It is
     /// not a keyword and never an identifier (ECMA-262 12.7.2), so only a
     /// property name may use it.
-    EscapedReserved(String),
+    EscapedReserved(Box<str>),
     /// `#name`, the private-name form used by class fields and methods.
-    PrivateName(String),
+    PrivateName(Box<str>),
     String(JsString),
     Number(f64),
+    // Keep infrequent, larger payloads out of every punctuation token.
     /// A `BigInt` literal: an integer with the `n` suffix (ECMA-262 12.9.6).
-    BigInt(JsBigInt),
-    RegexLiteral {
-        pattern: String,
-        flags: String,
-    },
-    Template(Vec<TemplatePart>),
+    BigInt(Box<JsBigInt>),
+    RegexLiteral(Box<(String, String)>),
+    Template(Box<[TemplatePart]>),
     Let,
     Const,
     Var,
@@ -166,8 +168,8 @@ pub(super) enum TemplatePart {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(super) struct Token {
-    pub kind: TokenKind,
+pub(super) struct Token<'src> {
+    pub kind: TokenKind<'src>,
     pub offset: usize,
     /// The byte offset just past the token's last character, which is what a
     /// function's source text ends at (`Function.prototype.toString`).
@@ -187,21 +189,27 @@ pub(super) struct Token {
     pub legacy_syntax: bool,
 }
 
-pub(super) fn tokenize(source: &str, limits: &RuntimeLimits) -> Result<Vec<Token>, JsError> {
+pub(super) fn tokenize<'src>(
+    source: &'src str,
+    limits: &RuntimeLimits,
+) -> Result<Vec<Token<'src>>, JsError> {
     tokenize_source(source, limits, false)
 }
 
 /// Tokenize module code. In a module `await` is always the operator
 /// (ECMA-262 16.2.1), so a `/` after it opens a regex literal.
-pub(super) fn tokenize_module(source: &str, limits: &RuntimeLimits) -> Result<Vec<Token>, JsError> {
+pub(super) fn tokenize_module<'src>(
+    source: &'src str,
+    limits: &RuntimeLimits,
+) -> Result<Vec<Token<'src>>, JsError> {
     tokenize_source(source, limits, true)
 }
 
-fn tokenize_source(
-    source: &str,
+fn tokenize_source<'src>(
+    source: &'src str,
     limits: &RuntimeLimits,
     module_code: bool,
-) -> Result<Vec<Token>, JsError> {
+) -> Result<Vec<Token<'src>>, JsError> {
     if source.len() > limits.max_source_bytes {
         return Err(JsError::new(
             JsErrorKind::ResourceLimit,
@@ -232,10 +240,10 @@ fn tokenize_source(
     clippy::struct_excessive_bools,
     reason = "each flag is an independent token state (newline, escape, legacy syntax, block close)"
 )]
-struct Lexer<'a> {
-    source: &'a str,
+struct Lexer<'src> {
+    source: &'src str,
     offset: usize,
-    tokens: Vec<Token>,
+    tokens: Vec<Token<'src>>,
     max_tokens: usize,
     /// Whether each open `{` likely starts a block (statement, function, or
     /// control-flow body) instead of an object literal. Decides whether the
@@ -270,9 +278,9 @@ fn is_js_line_terminator(character: char) -> bool {
     matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}')
 }
 
-impl Lexer<'_> {
+impl<'src> Lexer<'src> {
     #[allow(clippy::too_many_lines)]
-    fn run(mut self) -> Result<Vec<Token>, JsError> {
+    fn run(mut self) -> Result<Vec<Token<'src>>, JsError> {
         while let Some((kind, start)) = self.next_token()? {
             self.push(kind, start)?;
         }
@@ -283,7 +291,7 @@ impl Lexer<'_> {
     /// Scan the next token, skipping whitespace and comments first, and return
     /// its kind with its start offset. `None` once the source is exhausted.
     #[allow(clippy::too_many_lines)]
-    fn next_token(&mut self) -> Result<Option<(TokenKind, usize)>, JsError> {
+    fn next_token(&mut self) -> Result<Option<(TokenKind<'src>, usize)>, JsError> {
         while let Some(character) = self.peek() {
             // ECMA-262 WhiteSpace includes <ZWNBSP> (U+FEFF); source files
             // saved with a UTF-8 byte-order mark must still tokenize.
@@ -465,7 +473,7 @@ impl Lexer<'_> {
         Ok(None)
     }
 
-    fn single(&mut self, kind: TokenKind) -> TokenKind {
+    fn single(&mut self, kind: TokenKind<'src>) -> TokenKind<'src> {
         self.advance();
         kind
     }
@@ -489,7 +497,7 @@ impl Lexer<'_> {
                     | TokenKind::String(_)
                     | TokenKind::Number(_)
                     | TokenKind::BigInt(_)
-                    | TokenKind::RegexLiteral { .. }
+                    | TokenKind::RegexLiteral(_)
                     | TokenKind::Template(_)
                     | TokenKind::True
                     | TokenKind::False
@@ -566,7 +574,7 @@ impl Lexer<'_> {
             | TokenKind::String(_)
             | TokenKind::Number(_)
             | TokenKind::BigInt(_)
-            | TokenKind::RegexLiteral { .. }
+            | TokenKind::RegexLiteral(_)
             | TokenKind::Template(_)
             | TokenKind::True
             | TokenKind::False
@@ -648,7 +656,7 @@ impl Lexer<'_> {
                             .iter()
                             .rev()
                             .nth(reverse_index + 1)
-                            .map(|token| token.kind.clone());
+                            .map(|token| &token.kind);
                         let before_name = self
                             .tokens
                             .iter()
@@ -685,7 +693,7 @@ impl Lexer<'_> {
                                 ) || matches!(
                                     before_name,
                                     Some(TokenKind::Identifier(name))
-                                        if matches!(name.as_str(), "get" | "set" | "async" | "static")
+                                        if matches!(name.as_ref(), "get" | "set" | "async" | "static")
                                 )
                             }
                             _ => false,
@@ -701,7 +709,7 @@ impl Lexer<'_> {
 
     /// Scan a regex literal body plus flags. `/` inside a character class
     /// never terminates the literal, per the ECMAScript lexical grammar.
-    fn regex_literal(&mut self, start: usize) -> Result<TokenKind, JsError> {
+    fn regex_literal(&mut self, start: usize) -> Result<TokenKind<'src>, JsError> {
         self.advance();
         let mut pattern = String::new();
         let mut in_class = false;
@@ -755,10 +763,10 @@ impl Lexer<'_> {
         if self.peek().is_some_and(is_identifier_start) {
             return Err(JsError::syntax("invalid regex flag", start));
         }
-        Ok(TokenKind::RegexLiteral { pattern, flags })
+        Ok(TokenKind::RegexLiteral(Box::new((pattern, flags))))
     }
 
-    fn equals(&mut self) -> TokenKind {
+    fn equals(&mut self) -> TokenKind<'src> {
         self.advance();
         if self.peek() == Some('>') {
             self.advance();
@@ -776,7 +784,7 @@ impl Lexer<'_> {
         }
     }
 
-    fn bang(&mut self) -> TokenKind {
+    fn bang(&mut self) -> TokenKind<'src> {
         self.advance();
         if self.peek() != Some('=') {
             return TokenKind::Bang;
@@ -790,7 +798,7 @@ impl Lexer<'_> {
         }
     }
 
-    fn less(&mut self) -> TokenKind {
+    fn less(&mut self) -> TokenKind<'src> {
         self.advance();
         if self.peek() == Some('<') {
             self.advance();
@@ -808,7 +816,7 @@ impl Lexer<'_> {
         }
     }
 
-    fn greater(&mut self) -> TokenKind {
+    fn greater(&mut self) -> TokenKind<'src> {
         self.advance();
         if self.peek() == Some('>') {
             self.advance();
@@ -836,7 +844,7 @@ impl Lexer<'_> {
 
     /// Scan `#` followed by an identifier: a private name. The `#` itself is
     /// not part of the name; the class evaluator scopes names per class body.
-    fn private_name(&mut self, start: usize) -> Result<TokenKind, JsError> {
+    fn private_name(&mut self, start: usize) -> Result<TokenKind<'src>, JsError> {
         self.advance();
         let first = self.identifier_character(start)?;
         if !is_identifier_start(first) {
@@ -857,40 +865,57 @@ impl Lexer<'_> {
             }
             name.push(character);
         }
-        Ok(TokenKind::PrivateName(name))
+        Ok(TokenKind::PrivateName(name.into_boxed_str()))
     }
 
-    fn identifier(&mut self) -> Result<TokenKind, JsError> {
+    fn identifier(&mut self) -> Result<TokenKind<'src>, JsError> {
         let start = self.offset;
-        let first = self.identifier_character(start)?;
-        if !is_identifier_start(first) {
-            return Err(JsError::syntax("invalid identifier start", start));
-        }
-        let mut identifier = String::from(first);
-        while let Some(character) = self.peek() {
-            let character = if character == '\\' && self.peek_second() == Some('u') {
-                self.identifier_escape(start)?
-            } else if is_identifier_continue(character) {
-                self.advance();
-                character
+        // next_token has checked the first character. Scan unescaped names
+        // in place, including non-ASCII names, and avoid constructing a
+        // String even for keywords. Escaped names are uncommon.
+        let mut end = start;
+        while let Some(&byte) = self.source.as_bytes().get(end) {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') {
+                end += 1;
+            } else if !byte.is_ascii() {
+                let c = self.source[end..].chars().next().expect("non-empty suffix");
+                if !is_identifier_continue(c) {
+                    break;
+                }
+                end += c.len_utf8();
             } else {
                 break;
-            };
-            if !is_identifier_continue(character) {
-                return Err(JsError::syntax("invalid identifier character", start));
             }
-            identifier.push(character);
         }
-        // An escaped spelling is never a keyword (ECMA-262 12.7.2). Restricted
-        // words stay visible to the parser, which refuses them as identifiers.
-        if self.escaped_name {
-            return Ok(if ESCAPE_RESTRICTED_WORDS.contains(&identifier.as_str()) {
-                TokenKind::EscapedReserved(identifier)
+        self.offset = end;
+        let identifier = &self.source[start..end];
+        if self.source[end..].starts_with("\\u") {
+            let mut decoded = identifier.to_owned();
+            while let Some(character) = self.peek() {
+                let character = if character == '\\' && self.peek_second() == Some('u') {
+                    self.identifier_escape(start)?
+                } else if is_identifier_continue(character) {
+                    self.advance();
+                    character
+                } else {
+                    break;
+                };
+                if decoded.is_empty() && !is_identifier_start(character) {
+                    return Err(JsError::syntax("invalid identifier start", start));
+                }
+                if !is_identifier_continue(character) {
+                    return Err(JsError::syntax("invalid identifier character", start));
+                }
+                decoded.push(character);
+            }
+            // An escaped spelling is never a keyword (ECMA-262 12.7.2).
+            return Ok(if ESCAPE_RESTRICTED_WORDS.contains(&decoded.as_str()) {
+                TokenKind::EscapedReserved(decoded.into_boxed_str())
             } else {
-                TokenKind::Identifier(identifier)
+                TokenKind::Identifier(Cow::Owned(decoded))
             });
         }
-        Ok(match identifier.as_str() {
+        Ok(match identifier {
             "let" => TokenKind::Let,
             "const" => TokenKind::Const,
             "var" => TokenKind::Var,
@@ -920,7 +945,7 @@ impl Lexer<'_> {
             "false" => TokenKind::False,
             "null" => TokenKind::Null,
             "this" => TokenKind::This,
-            _ => TokenKind::Identifier(identifier),
+            _ => TokenKind::Identifier(Cow::Borrowed(identifier)),
         })
     }
 
@@ -991,7 +1016,7 @@ impl Lexer<'_> {
         clippy::cast_precision_loss,
         reason = "ECMAScript numeric literals are rounded to binary64 Number values"
     )]
-    fn number(&mut self) -> Result<TokenKind, JsError> {
+    fn number(&mut self) -> Result<TokenKind<'src>, JsError> {
         let start = self.offset;
         if self.peek() == Some('0') {
             let radix = match self.peek_second() {
@@ -1008,16 +1033,15 @@ impl Lexer<'_> {
                 if digits == 0 {
                     return Err(JsError::syntax("invalid numeric literal", start));
                 }
-                let text: String = self.source[digits_start..self.offset]
-                    .chars()
-                    .filter(|value| *value != '_')
-                    .collect();
+                let text = number_digits(&self.source[digits_start..self.offset]);
                 if self.peek() == Some('n') {
                     self.advance();
                     if self.peek().is_some_and(is_identifier_continue) {
                         return Err(JsError::syntax("invalid numeric literal", start));
                     }
-                    return bigint_literal(&text, radix, start).map(TokenKind::BigInt);
+                    return bigint_literal(&text, radix, start)
+                        .map(Box::new)
+                        .map(TokenKind::BigInt);
                 }
                 if self.peek().is_some_and(is_identifier_continue) {
                     return Err(JsError::syntax("invalid numeric literal", start));
@@ -1046,15 +1070,14 @@ impl Lexer<'_> {
             // makes `n` invalid. A leading zero before more digits is the legacy
             // octal form, which takes no suffix (`01n`, `08n`).
             let legacy_octal = self.source[start..].starts_with('0') && integer_digits > 1;
-            let text: String = self.source[start..self.offset]
-                .chars()
-                .filter(|value| *value != '_')
-                .collect();
+            let text = number_digits(&self.source[start..self.offset]);
             self.advance();
             if legacy_octal || self.peek().is_some_and(is_identifier_continue) {
                 return Err(JsError::syntax("invalid numeric literal", start));
             }
-            return bigint_literal(&text, 10, start).map(TokenKind::BigInt);
+            return bigint_literal(&text, 10, start)
+                .map(Box::new)
+                .map(TokenKind::BigInt);
         }
         if self.peek() == Some('.') {
             self.advance();
@@ -1074,10 +1097,7 @@ impl Lexer<'_> {
         }
         // NumericLiteralSeparator (ECMA-262 12.8.6): the underscores are not part
         // of the value.
-        let text: String = self.source[start..self.offset]
-            .chars()
-            .filter(|value| *value != '_')
-            .collect();
+        let text = number_digits(&self.source[start..self.offset]);
         text.parse::<f64>()
             .map(TokenKind::Number)
             .map_err(|_| JsError::syntax("invalid numeric literal", start))
@@ -1101,7 +1121,7 @@ impl Lexer<'_> {
         }
     }
 
-    fn string(&mut self, quote: char) -> Result<TokenKind, JsError> {
+    fn string(&mut self, quote: char) -> Result<TokenKind<'src>, JsError> {
         let start = self.offset;
         self.advance();
         // The value is a code-unit sequence (ECMA-262 6.1.4), so escapes push
@@ -1227,7 +1247,7 @@ impl Lexer<'_> {
             .map_err(|_| JsError::syntax("invalid hexadecimal escape", start))
     }
 
-    fn template(&mut self) -> Result<TokenKind, JsError> {
+    fn template(&mut self) -> Result<TokenKind<'src>, JsError> {
         let start = self.offset;
         self.advance();
         let mut parts = Vec::new();
@@ -1246,7 +1266,7 @@ impl Lexer<'_> {
                         cooked: JsString::from_unit_vec(text),
                         raw: self.template_raw_value(quasi_start, self.offset - 1),
                     });
-                    return Ok(TokenKind::Template(parts));
+                    return Ok(TokenKind::Template(parts.into_boxed_slice()));
                 }
                 '$' if self.peek() == Some('{') => {
                     // The quasi's raw value ends *before* the `${`, which is
@@ -1395,7 +1415,7 @@ impl Lexer<'_> {
         Err(JsError::syntax("unterminated block comment", start))
     }
 
-    fn push(&mut self, kind: TokenKind, offset: usize) -> Result<(), JsError> {
+    fn push(&mut self, kind: TokenKind<'src>, offset: usize) -> Result<(), JsError> {
         if self.tokens.len() >= self.max_tokens {
             return Err(JsError::new(
                 JsErrorKind::ResourceLimit,
@@ -1506,6 +1526,15 @@ fn bigint_literal(digits: &str, radix: u32, start: usize) -> Result<JsBigInt, Js
         .ok_or_else(|| JsError::syntax("invalid numeric literal", start))
 }
 
+/// Most literals have no separators and parse directly from the source.
+fn number_digits(text: &str) -> Cow<'_, str> {
+    if text.contains('_') {
+        Cow::Owned(text.replace('_', ""))
+    } else {
+        Cow::Borrowed(text)
+    }
+}
+
 fn is_identifier_start(character: char) -> bool {
     // ECMAScript IdentifierStart is UnicodeIDStart plus `$` and `_`.
     unicode_ident::is_xid_start(character) || matches!(character, '_' | '$')
@@ -1520,6 +1549,46 @@ fn is_identifier_continue(character: char) -> bool {
 mod tests {
     use super::{TemplatePart, TokenKind, tokenize};
     use crate::RuntimeLimits;
+
+    #[test]
+    fn ordinary_identifiers_borrow_the_source_and_only_escapes_need_owned_names() {
+        use std::borrow::Cow;
+
+        let text = r"$_value0 中文α1 name\u0061 \u0061\u{62}v";
+        let tokens = tokenize(text, &RuntimeLimits::default()).unwrap();
+        assert!(matches!(
+            &tokens[0].kind,
+            TokenKind::Identifier(Cow::Borrowed("$_value0"))
+        ));
+        assert!(matches!(
+            &tokens[1].kind,
+            TokenKind::Identifier(Cow::Borrowed("中文α1"))
+        ));
+        assert!(
+            matches!(&tokens[2].kind, TokenKind::Identifier(Cow::Owned(name)) if name == "namea")
+        );
+        assert!(
+            matches!(&tokens[3].kind, TokenKind::Identifier(Cow::Owned(name)) if name == "abv")
+        );
+        assert!(!tokens[1].escaped);
+        assert!(tokens[2].escaped);
+        assert!(tokens[3].escaped);
+        for spelling in [r"\u0030bad", r"prefix\u0020", r"\u{110000}"] {
+            assert!(
+                tokenize(spelling, &RuntimeLimits::default()).is_err(),
+                "{spelling}"
+            );
+        }
+    }
+
+    #[test]
+    fn numeric_separators_do_not_change_radix_or_exponent_values() {
+        let source = "10.25e1 1_0.2_5e1 0xF_F 0xFF 0b10_01n 9n 5_00n 500n";
+        let tokens = tokenize(source, &RuntimeLimits::default()).unwrap();
+        for pair in tokens[..8].chunks_exact(2) {
+            assert_eq!(pair[0].kind, pair[1].kind);
+        }
+    }
 
     #[test]
     fn accepts_large_radix_literals_and_rounds_ties_to_even() {
@@ -1563,7 +1632,7 @@ mod tests {
         assert!(
             tokens
                 .iter()
-                .any(|token| { token.kind == TokenKind::Identifier("getElementById".to_owned()) })
+                .any(|token| { token.kind == TokenKind::Identifier("getElementById".into()) })
         );
         assert!(
             tokens
@@ -1583,13 +1652,13 @@ mod tests {
         assert!(
             tokens
                 .iter()
-                .any(|token| token.kind == TokenKind::Identifier("a".to_owned()))
+                .any(|token| token.kind == TokenKind::Identifier("a".into()))
         );
         // An escaped spelling of a keyword is not that keyword (ECMA-262 12.7.2).
         assert!(
             tokens
                 .iter()
-                .any(|token| token.kind == TokenKind::EscapedReserved("if".to_owned()))
+                .any(|token| token.kind == TokenKind::EscapedReserved("if".into()))
         );
         assert!(!tokens.iter().any(|token| token.kind == TokenKind::If));
     }
@@ -1708,7 +1777,7 @@ mod tests {
             assert_eq!(
                 tokens
                     .iter()
-                    .filter(|token| matches!(token.kind, TokenKind::RegexLiteral { .. }))
+                    .filter(|token| matches!(token.kind, TokenKind::RegexLiteral(_)))
                     .count(),
                 1,
                 "{source}"
@@ -1732,7 +1801,7 @@ mod tests {
         assert_eq!(
             tokens
                 .iter()
-                .filter(|token| matches!(token.kind, TokenKind::RegexLiteral { .. }))
+                .filter(|token| matches!(token.kind, TokenKind::RegexLiteral(_)))
                 .count(),
             2
         );
