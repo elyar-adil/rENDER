@@ -10,7 +10,7 @@ use crate::css::properties::{
     Position, Size, TransformFunction, TransformList, TransformOrigin, TypedPropertyValue,
     Visibility, parse_typed_property,
 };
-use crate::dom::{Dom, DomRevision, NodeId};
+use crate::dom::{Dom, DomRevision, Namespace, NodeId, NodeKind};
 use crate::image::ImageResources;
 use crate::image::svg::parse_css_path_contours;
 use crate::layout::{
@@ -1260,7 +1260,9 @@ pub fn build_display_list_with_images_clip_paths_and_containers(
         deferred_positioned: Vec::new(),
         deferred_sequence: 0,
         debug_stacking: std::env::var_os("RENDER_DEBUG_STACKING").is_some(),
+        canvas_body: None,
     };
+    builder.paint_canvas();
     builder.paint_fragment(fragments.root(), PaintCoordinateSpace::Document, true);
     builder.paint_deferred_positioned();
     DisplayListBuildOutput {
@@ -1274,6 +1276,8 @@ pub fn build_display_list_with_images_clip_paths_and_containers(
 }
 
 struct Builder<'a> {
+    /// Body whose background color was propagated to the HTML canvas.
+    canvas_body: Option<NodeId>,
     dom: Option<&'a Dom>,
     fragments: &'a FragmentTree,
     formatting: &'a FormattingTree,
@@ -1684,16 +1688,97 @@ impl<'a> Builder<'a> {
 
     /// The palette for an element's used color scheme.
     ///
-    /// `color-scheme: normal` keeps the page color scheme; an explicit support
+    /// `color-scheme: normal` keeps the UA default. An explicit support
     /// list resolves against the page preference (CSS Color Adjustment 1
     /// §2.3). System colors and `light-dark()` both read this palette.
     fn palette_for(&self, style: Option<&ComputedStyle>) -> SystemPalette {
         let preferred_dark = self.options.palette.dark;
         let used_dark = match style.and_then(|style| style.typed("color-scheme")) {
             Some(TypedPropertyValue::ColorScheme(value)) => value.used_dark(preferred_dark),
-            _ => preferred_dark,
+            _ => false,
         };
         self.options.palette.for_scheme(used_dark)
+    }
+
+    /// CSS Backgrounds §2.11 and CSS Color Adjustment §2.3. Paint the
+    /// canvas before any root clips, transforms or opacity groups. Keeping
+    /// this in the display list also preserves it on scroll replay.
+    fn paint_canvas(&mut self) {
+        let Some(dom) = self.dom else { return };
+        let Some(view) = self.fragments.get(self.fragments.root()) else {
+            return;
+        };
+        let Some(root) = view
+            .children
+            .iter()
+            .find_map(|id| self.fragments.get(*id)?.source)
+        else {
+            return;
+        };
+        let is_html = |node, tag: &str| {
+            matches!(dom.node(node).map(crate::dom::Node::kind), Some(NodeKind::Element(e))
+                if e.namespace == Namespace::Html && e.local_name == tag)
+        };
+        if !is_html(root, "html") {
+            return;
+        }
+        let Some(style) = self.styles.get(&root) else {
+            return;
+        };
+        let palette = self.palette_for(Some(style));
+        let rect = PhysicalRect::new(
+            0.0,
+            0.0,
+            self.fragments.viewport.width,
+            self.fragments.viewport.height,
+        );
+        let fill = |builder: &mut Self, color| {
+            builder.push(
+                view,
+                PaintPhase::Background,
+                rect,
+                PaintCoordinateSpace::Viewport,
+                DisplayCommand::SolidRect { rect, color },
+            );
+        };
+        let can_propagate = |style: &ComputedStyle| {
+            !matches!(style.typed("contain"), Some(TypedPropertyValue::Contain(v)) if !v.is_none())
+                && !matches!(style.typed("background-image"), Some(TypedPropertyValue::BackgroundImage(s)) if s != "none")
+        };
+        let background = |s: &ComputedStyle, palette: SystemPalette| {
+            typed_color(s, "background-color").map_or(Color::TRANSPARENT, |c| {
+                palette.resolve(c, self.current_color(Some(s)))
+            })
+        };
+        let body = if can_propagate(style) && background(style, palette).alpha == 0 {
+            dom.children(root)
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .find(|id| is_html(*id, "body"))
+                .and_then(|id| {
+                    let s = self.styles.get(&id)?;
+                    if !can_propagate(s)
+                        || matches!(
+                            s.typed("display"),
+                            Some(TypedPropertyValue::Display(Display::Box(_)))
+                        )
+                    {
+                        return None;
+                    }
+                    let color = background(s, self.palette_for(Some(s)));
+                    (color.alpha > 0).then_some((id, color))
+                })
+        } else {
+            None
+        };
+        if palette.dark && !matches!(body, Some((_, color)) if color.alpha == 255) {
+            fill(self, palette.canvas);
+        }
+        if let Some((id, color)) = body {
+            fill(self, color);
+            self.canvas_body = Some(id);
+        }
     }
 
     fn current_color(&self, style: Option<&ComputedStyle>) -> Color {
@@ -1749,9 +1834,10 @@ impl<'a> Builder<'a> {
                 }),
             );
         }
-        if let Some(background) = style
-            .and_then(|style| typed_color(style, "background-color"))
-            .map(|color| palette.resolve(color, current_color))
+        if fragment.source != self.canvas_body
+            && let Some(background) = style
+                .and_then(|style| typed_color(style, "background-color"))
+                .map(|color| palette.resolve(color, current_color))
             && background.alpha > 0
         {
             self.push(

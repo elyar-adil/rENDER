@@ -59,7 +59,7 @@ impl Default for SystemPalette {
             canvas: Color::WHITE,
             canvas_text: Color::BLACK,
             dark: false,
-            dark_canvas: Color::BLACK,
+            dark_canvas: Color::rgb(18, 18, 18),
             dark_canvas_text: Color::WHITE,
         }
     }
@@ -268,7 +268,10 @@ mod tests {
             light.resolve(parsed("canvastext"), Color::WHITE),
             Color::BLACK
         );
-        assert_eq!(dark.resolve(parsed("canvas"), Color::WHITE), Color::BLACK);
+        assert_eq!(
+            dark.resolve(parsed("canvas"), Color::WHITE),
+            Color::rgb(18, 18, 18)
+        );
         assert_eq!(
             dark.resolve(parsed("canvastext"), Color::BLACK),
             Color::WHITE

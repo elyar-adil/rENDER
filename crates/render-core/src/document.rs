@@ -958,10 +958,8 @@ pub struct DocumentRenderOptions {
     /// How far into the CSS Animations timeline this frame samples, in seconds.
     /// `0.0` is the first frame; a caller with a clock passes the elapsed time.
     pub animation_time: f32,
-    /// The used color scheme for this render: `prefers-color-scheme` media
-    /// queries, the `light-dark()` function and the paint palette's system
-    /// colors all read it. It is a render input rather than a stylesheet
-    /// property because no `color-scheme` property is computed yet.
+    /// User preference for media queries and for elements supporting both
+    /// light and dark schemes. Unstyled content uses the default light canvas.
     pub color_scheme: ColorScheme,
     pub display_list: DisplayListBuilderOptions,
     pub raster_background: Color,
@@ -2543,8 +2541,7 @@ fn render_dom(
     let stage_timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
     let render_started = std::time::Instant::now();
     let mut options = options;
-    // The used color scheme is a single answer for the frame: media queries,
-    // `light-dark()` and the palette's system colors must not disagree.
+    // Each element resolves its own supported schemes against this preference.
     options.display_list.palette.dark = options.color_scheme == ColorScheme::Dark;
     let PreparedLayout {
         ua_sheet,
@@ -4542,19 +4539,65 @@ mod tests {
             "light canvas is white: {borders:?}"
         );
         assert!(
-            borders.contains(&Color::BLACK),
-            "dark canvas is black: {borders:?}"
+            borders.contains(&Color::rgb(18, 18, 18)),
+            "dark canvas uses the system palette: {borders:?}"
         );
     }
 
-    /// The used color scheme is one answer for the whole frame: it drives
-    /// `prefers-color-scheme`, `light-dark()`, and the paint palette.
+    #[test]
+    fn dark_preference_preserves_unstyled_ink_and_paints_opted_in_canvas() {
+        let render = |css| {
+            Document::parse(&format!("<!doctype html><style>{css}</style><p>Test</p>"))
+                .render_reference(DocumentRenderOptions {
+                    color_scheme: ColorScheme::Dark,
+                    ..DocumentRenderOptions::default()
+                })
+        };
+        for (css, background, ink) in [
+            ("", Color::WHITE, Color::BLACK),
+            (
+                "html { color-scheme:light dark }",
+                Color::rgb(18, 18, 18),
+                Color::WHITE,
+            ),
+        ] {
+            let frame = render(css);
+            assert_eq!(frame.raster.surface.pixel(0, 0), Some(background));
+            assert!(frame.display.list.items().iter().any(|item| {
+                matches!(&item.command, DisplayCommand::GlyphRun(run) if run.color == ink && !run.glyphs.is_empty())
+            }), "missing visible text with {css:?}");
+        }
+    }
+
+    #[test]
+    fn html_body_color_reaches_viewport_once_when_root_is_transparent() {
+        let render = |css| {
+            Document::parse(&format!(
+                "<!doctype html><style>body {{margin:10px;height:50px;background:rgba(255,0,0,0.5)}}{css}</style><body></body>"
+            )).render_reference(DocumentRenderOptions::default())
+        };
+        let frame = render("");
+        let edge = frame.raster.surface.pixel(0, 0);
+        assert_ne!(edge, Some(Color::WHITE));
+        assert_eq!(edge, frame.raster.surface.pixel(20, 20));
+        let frame = render("html {background:blue}");
+        assert_eq!(
+            frame.raster.surface.pixel(0, 0),
+            Some(Color::rgb(0, 0, 255))
+        );
+        assert_ne!(
+            frame.raster.surface.pixel(20, 20),
+            frame.raster.surface.pixel(0, 0)
+        );
+    }
+
+    /// Media queries read the preference even when the element uses normal.
     #[test]
     fn the_used_color_scheme_drives_media_and_light_dark() {
         let document = Document::parse(
             "<!doctype html><style>\
              html, body { margin:0 }\
-             #a { display:block; width:10px; height:10px; \
+             #a { display:block; width:10px; height:10px; color-scheme:light dark; \
                   background-color: light-dark(rgb(1 2 3), rgb(4 5 6)) }\
              #b { display:block; width:10px; height:10px; \
                   background-color: rgb(10 10 10) }\

@@ -1116,7 +1116,8 @@ impl ColorSchemeValue {
     #[must_use]
     pub fn used_dark(&self, preferred_dark: bool) -> bool {
         let Self::Supported { schemes, .. } = self else {
-            return preferred_dark;
+            // Normal opts into the UA default canvas, even with a dark UI.
+            return false;
         };
         let supports_light = schemes
             .iter()
@@ -5717,7 +5718,7 @@ mod tests {
         let TypedPropertyValue::ColorScheme(normal) = normal else {
             unreachable!();
         };
-        assert!(normal.used_dark(true));
+        assert!(!normal.used_dark(true));
         assert!(!normal.used_dark(false));
 
         let both = parse("color-scheme", "light dark");
