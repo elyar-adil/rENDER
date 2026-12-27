@@ -6044,11 +6044,12 @@ impl JsRuntime {
                         return Ok(value);
                     }
                 }
-                // DOM §4.4: the base URL. A document without a `base` element
-                // has the document URL as its base, which is the only base this
-                // engine resolves against.
+                // DOM §4.4: use the node document, which can change on adoption.
                 "baseURI" => {
-                    return Ok(JsValue::String((self.document_url_string()).into()));
+                    let base = self
+                        .reflection_base_for(dom, node_id)
+                        .map_or_else(|| self.document_url_string(), |url| url.to_string());
+                    return Ok(JsValue::String(base.into()));
                 }
                 "target" => {
                     if let Some(NodeKind::ProcessingInstruction { target, .. }) =
@@ -6305,7 +6306,12 @@ impl JsRuntime {
                     return Ok(JsValue::Object(self.realm.style_declaration_wrapper(node)));
                 }
                 "isConnected" => {
-                    return Ok(JsValue::Boolean(dom.is_connected(node)));
+                    // DOM connectedness includes documents that have no window.
+                    let root = dom.shadow_including_root(node);
+                    return Ok(JsValue::Boolean(matches!(
+                        dom.node(root).map(render_dom::Node::kind),
+                        Some(NodeKind::Document)
+                    )));
                 }
                 // `shadowRoot` exists on elements only, and is null unless the
                 // root is open (DOM §4.2.2).
@@ -7497,6 +7503,7 @@ impl JsRuntime {
                 | ObjectHost::PromiseConstructor
                 | ObjectHost::EventConstructor
                 | ObjectHost::DomConstructor
+                | ObjectHost::DomParserConstructor
                 | ObjectHost::CssStyleSheetConstructor
                 | ObjectHost::ImageConstructor
                 | ObjectHost::MediaSourceConstructor
@@ -7766,6 +7773,7 @@ impl JsRuntime {
             Some(ObjectHost::DomNodeConstructor(kind)) => {
                 self.construct_dom_node(dom, kind, arguments)
             }
+            Some(ObjectHost::DomParserConstructor) => self.construct_dom_parser(dom, &new_target),
             Some(ObjectHost::RangeConstructor) => self.range_constructor(dom),
             Some(ObjectHost::StaticRangeConstructor) => {
                 self.static_range_constructor(dom, arguments)
@@ -8161,6 +8169,9 @@ impl JsRuntime {
                 Some(ObjectHost::DomNodeConstructor(_)) => Err(JsError::type_error(
                     "Failed to construct a DOM node: please use the 'new' operator",
                 )),
+                Some(ObjectHost::DomParserConstructor) => {
+                    Err(JsError::type_error("DOMParser constructor requires 'new'"))
+                }
                 Some(ObjectHost::RangeConstructor | ObjectHost::StaticRangeConstructor) => {
                     Err(JsError::type_error(
                         "Failed to construct a Range: please use the 'new' operator",

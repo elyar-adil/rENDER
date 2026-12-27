@@ -598,6 +598,9 @@ pub struct Dom {
     named: named::NamedIndex,
     /// The loading state of each image element. See [`Dom::image_state`].
     image_states: BTreeMap<NodeId, ImageLoadState>,
+    /// The HTML script element's "already started" flag survives adoption and
+    /// cloning. Keep the cost off ordinary elements.
+    started_scripts: BTreeSet<NodeId>,
     input_checked_states: BTreeMap<NodeId, InputCheckedState>,
     /// Number of shadow roots in this arena. Shadow roots are only ever
     /// attached, so this is a cheap guard for consumers that would otherwise
@@ -634,6 +637,7 @@ impl Dom {
             selections: BTreeMap::new(),
             named: named::NamedIndex::default(),
             image_states: BTreeMap::new(),
+            started_scripts: BTreeSet::new(),
             input_checked_states: BTreeMap::new(),
             shadow_roots: 0,
         }
@@ -672,6 +676,8 @@ impl Dom {
             self.index_named(NodeId::from_index(index));
         }
         self.shadow_roots += grafted_shadow_roots;
+        self.started_scripts
+            .extend(other.started_scripts.into_iter().map(shift));
         self.document_content_types.extend(
             other
                 .document_content_types
@@ -685,6 +691,26 @@ impl Dom {
                 .map(|(node, state)| (shift(node), state)),
         );
         shift(other.document)
+    }
+
+    /// Number of allocated nodes, including detached trees and template contents.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Prevent an inert parser-created script from being prepared on insertion.
+    /// This internal flag is invisible to markup serialization and observers.
+    pub fn mark_script_started(&mut self, node: NodeId) {
+        if matches!(self.element_data(node), Some((_, "script"))) {
+            self.started_scripts.insert(node);
+        }
+    }
+
+    /// Whether a script has been marked as already started by its parser.
+    #[must_use]
+    pub fn script_already_started(&self, node: NodeId) -> bool {
+        self.started_scripts.contains(&node)
     }
 
     /// Whether this node is an HTML input element.

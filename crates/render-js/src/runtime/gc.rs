@@ -270,6 +270,8 @@ pub(super) fn mark_host(
         | ObjectHost::Event { .. }
         | ObjectHost::DomConstructor
         | ObjectHost::DomNodeConstructor(_)
+        | ObjectHost::DomParserConstructor
+        | ObjectHost::DomParser
         | ObjectHost::RangeConstructor
         | ObjectHost::StaticRangeConstructor
         | ObjectHost::Range(_)

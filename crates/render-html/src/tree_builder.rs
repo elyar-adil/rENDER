@@ -148,16 +148,28 @@ pub fn parse_document_with_scripting(input: &str, scripting_enabled: bool) -> Pa
     let input = normalize_newlines(input);
     let mut builder = TreeBuilder::new(&input);
     builder.scripting_disabled = !scripting_enabled;
-    builder.parse()
+    builder.run(usize::MAX);
+    builder.into_output()
+}
+
+/// Parse a detached HTML document for `DOMParser.parseFromString`. Scripting
+/// is disabled. Stop at the first token boundary beyond the caller's node
+/// budget, including implied elements and template contents. A partial tree
+/// is never exposed.
+#[must_use]
+pub fn parse_inert_html_document(input: &str, max_nodes: usize) -> Option<ParseOutput> {
+    let input = normalize_newlines(input);
+    let mut builder = TreeBuilder::new(&input);
+    builder.scripting_disabled = true;
+    builder.run(max_nodes);
+    (builder.dom.node_count() <= max_nodes).then(|| builder.into_output())
 }
 
 /// The HTML fragment parsing algorithm (13.4), with the scripting flag chosen by
 /// the caller.
 ///
-/// This is the one parser entry point that takes a context element, and it is
-/// the one `element.innerHTML = ...`, `setHTML`, `DOMParser.parseFromString` and
-/// `<template>` cloning all route through, so it is a capability a real page
-/// needs rather than a conformance exercise.
+/// Fragment parsing for `element.innerHTML` takes a context element. A
+/// `DOMParser` uses a full document parse, including implied head and body.
 ///
 /// The algorithm has three steps that a document parse does not have and that
 /// each produce a plausible wrong tree when they are skipped. All three are
@@ -326,8 +338,7 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
-    fn parse(mut self) -> ParseOutput {
-        self.run();
+    fn into_output(self) -> ParseOutput {
         let mut errors = self.tokenizer.into_errors();
         errors.extend(self.tree_errors);
         ParseOutput {
@@ -343,7 +354,7 @@ impl<'a> TreeBuilder<'a> {
     /// state*, not a different loop.
     fn parse_fragment(mut self, context: &FragmentContext) -> FragmentParseOutput {
         self.begin_fragment(context);
-        self.run();
+        self.run(usize::MAX);
         let fragment = self
             .root_insertion_target
             .expect("the fragment case always sets a root insertion target");
@@ -421,8 +432,8 @@ impl<'a> TreeBuilder<'a> {
         // whether the context element is itself a form or merely sits inside one.
     }
 
-    fn run(&mut self) {
-        loop {
+    fn run(&mut self, max_nodes: usize) {
+        while self.dom.node_count() <= max_nodes {
             // The very first token of a fragment can already be a CDATA
             // section when its context is an SVG or MathML element.
             self.tokenizer.set_allow_cdata(self.allows_cdata_section());
@@ -3602,6 +3613,11 @@ impl<'a> TreeBuilder<'a> {
         let element = self
             .dom
             .create_element_ns(Namespace::Html, tag.name.clone());
+        // Scripts in template contents have not been prepared. They can be
+        // activated when a clone of the contents is inserted in a live page.
+        if self.scripting_disabled && tag.name == "script" && self.template_modes.is_empty() {
+            self.dom.mark_script_started(element);
+        }
         self.apply_attributes(element, tag);
         let element = self.attach_element(element, push)?;
         self.associate_from_form_element_pointer(element);
@@ -3709,6 +3725,9 @@ impl<'a> TreeBuilder<'a> {
         namespace: &Namespace,
     ) -> Option<NodeId> {
         let element = self.dom.create_element_ns(namespace.clone(), name);
+        if self.scripting_disabled && name == "script" && self.template_modes.is_empty() {
+            self.dom.mark_script_started(element);
+        }
         for attribute in adjust_attributes(attributes, namespace) {
             if self
                 .dom

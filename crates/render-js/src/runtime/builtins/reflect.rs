@@ -332,7 +332,7 @@ impl JsRuntime {
             Reflection::Url => match attribute {
                 None => JsValue::String("".into()),
                 Some(value) => {
-                    let base = self.reflection_base(dom);
+                    let base = self.reflection_base_for(dom, node);
                     let resolved = match base.and_then(|base| base.join(&value).ok()) {
                         Some(url) => url.to_string(),
                         None => value,
@@ -429,19 +429,38 @@ impl JsRuntime {
     /// onto the document URL, else the document URL itself. The result is kept
     /// until the DOM changes, so a loop over `a.href` walks the tree once.
     pub(in crate::runtime) fn reflection_base(&mut self, dom: &Dom) -> Option<Url> {
+        let document = self.realm_document_node().unwrap_or(dom.document());
+        self.reflection_base_for(dom, document)
+    }
+
+    pub(in crate::runtime) fn reflection_base_for(
+        &mut self,
+        dom: &Dom,
+        node: NodeId,
+    ) -> Option<Url> {
+        let owner = dom.node_document(node).unwrap_or(dom.document());
         let revision = dom.revision();
-        if let Some((cached, base)) = &self.reflection_base_cache
+        if let Some((document, cached, base)) = &self.reflection_base_cache
+            && *document == owner
             && *cached == revision
         {
             return base.clone();
         }
-        let document_url = self.document_base_url();
-        let base = match (first_base_href(dom), document_url) {
+        let document_url = if let Some(created) = self.created_document(owner) {
+            Url::parse(&created.url).ok()
+        } else if owner != dom.document()
+            && let Some(realm) = self.realm_of_document(owner)
+        {
+            Some(self.contexts[realm.0].base.clone())
+        } else {
+            self.document_base_url()
+        };
+        let base = match (first_base_href(dom, owner), document_url) {
             (Some(href), Some(document)) => document.join(&href).ok().or(Some(document)),
             (Some(href), None) => Url::parse(&href).ok(),
             (None, document) => document,
         };
-        self.reflection_base_cache = Some((revision, base.clone()));
+        self.reflection_base_cache = Some((owner, revision, base.clone()));
         base
     }
 }
@@ -464,8 +483,8 @@ fn translate_enabled(dom: &Dom, node: NodeId) -> bool {
 }
 
 /// The `href` of the first `base` element in tree order that has one.
-fn first_base_href(dom: &Dom) -> Option<String> {
-    let mut pending = vec![dom.document()];
+fn first_base_href(dom: &Dom, document: NodeId) -> Option<String> {
+    let mut pending = vec![document];
     while let Some(node) = pending.pop() {
         if let Some(NodeKind::Element(element)) = dom.node(node).map(render_dom::Node::kind)
             && element.namespace == render_dom::Namespace::Html

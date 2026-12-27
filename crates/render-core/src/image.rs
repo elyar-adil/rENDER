@@ -1421,11 +1421,10 @@ fn collect_detached_images(
                 message: format!("image discovery node limit ({limit}) exceeded"),
             });
         }
-        if attached.contains(&node) {
-            continue;
-        }
         if let NodeKind::Element(element) = candidate.kind()
             && element.local_name == "img"
+            && dom.node_document(node) == Some(dom.document())
+            && !attached.contains(&node)
         {
             elements.push(node);
         }
@@ -1980,6 +1979,36 @@ mod tests {
         discovery = discover_images(&parsed.dom, &document_url, ImageLimits::default());
         assert_eq!(discovery.resources.len(), 2);
         assert_eq!(discovery.diagnostics, []);
+    }
+
+    #[test]
+    fn dom_parser_images_do_not_preload_until_adopted_into_the_live_document() {
+        let mut dom = parse_document("<!doctype html><body>").dom;
+        let document_url = Url::parse("https://example.test/path/").unwrap();
+        let mut runtime = render_js::JsRuntime::with_url(&dom, &document_url);
+        runtime
+            .execute(
+                &mut dom,
+                r#"
+            var d = new DOMParser().parseFromString(
+                '<img src="wanted.png"><img src="unused.png">', 'text/html');
+        "#,
+            )
+            .expect("parse images");
+        let discovery = discover_images(&dom, &document_url, ImageLimits::default());
+        assert!(discovery.resources.is_empty());
+        runtime
+            .execute(
+                &mut dom,
+                "document.body.appendChild(document.adoptNode(d.body.firstChild));",
+            )
+            .expect("adopt the first image");
+        let discovery = discover_images(&dom, &document_url, ImageLimits::default());
+        assert_eq!(discovery.resources.len(), 1);
+        assert_eq!(
+            discovery.resources[0].key.requested_url.as_str(),
+            "https://example.test/path/wanted.png"
+        );
     }
 
     #[test]

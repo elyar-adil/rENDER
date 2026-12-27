@@ -308,6 +308,7 @@ impl JsRuntime {
                 self.character_data_native(dom, function, receiver, arguments)
             }
             NativeFunction::ImplementationHasFeature => Ok(JsValue::Boolean(true)),
+            NativeFunction::ParseFromString => self.parse_from_string(dom, receiver, arguments),
             NativeFunction::ImplementationCreateDocument => {
                 self.implementation_document(receiver)?;
                 self.create_document_method(dom, arguments)
@@ -321,7 +322,14 @@ impl JsRuntime {
             NativeFunction::DocumentWriteln => self.document_writeln(dom, receiver, arguments),
             NativeFunction::DocumentOpen => self.document_open(dom, receiver, arguments),
             NativeFunction::DocumentClose => self.document_close(dom, receiver),
-            NativeFunction::DocumentCurrentScript => self.document_current_script(dom),
+            NativeFunction::DocumentCurrentScript => {
+                let document = self.require_document(receiver)?;
+                if self.created_document(document).is_some() {
+                    Ok(JsValue::Null)
+                } else {
+                    self.document_current_script(dom)
+                }
+            }
             NativeFunction::DialogShow
             | NativeFunction::DialogShowModal
             | NativeFunction::DialogClose
@@ -1528,6 +1536,9 @@ impl JsRuntime {
                     dom.set_attribute(copy, name, value)?;
                 }
                 dom.copy_input_checked_state_for_clone(node, copy);
+                if dom.script_already_started(node) {
+                    dom.mark_script_started(copy);
+                }
                 copy
             }
             CloneSource::Text(data) => {
@@ -1610,6 +1621,11 @@ impl JsRuntime {
                         element.local_name.clone(),
                     )
                 };
+                // Scripts produced by innerHTML and outerHTML are inert even
+                // if the application later adopts or clones them.
+                if element.local_name == "script" {
+                    target.mark_script_started(copy);
+                }
                 for attribute in &element.attributes {
                     if let Some(namespace) = &attribute.namespace {
                         target.set_attribute_ns(

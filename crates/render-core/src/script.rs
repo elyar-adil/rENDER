@@ -127,6 +127,7 @@ fn discover_dom_scripts(
         };
         if let NodeKind::Element(element) = node.kind()
             && element.local_name == "script"
+            && !dom.script_already_started(node_id)
         {
             state.inspect_script(dom, node_id, element, base_url, limits);
         }
@@ -467,6 +468,63 @@ mod tests {
 
     fn base_url() -> Url {
         Url::parse("https://example.test/path/page.html").expect("test URL")
+    }
+
+    #[test]
+    fn dom_parser_scripts_stay_inert_across_adoption_cloning_and_import() {
+        let mut document = Document::parse("<!doctype html><body><main></main>");
+        let mut js = render_js::JsRuntime::with_url(document.dom(), &base_url());
+        let output = js
+            .execute(
+                document.dom_mut(),
+                r#"
+            var d = new DOMParser().parseFromString(
+                '<section><script>window.unwanted = 1;</script>' +
+                '<script src="unwanted.js"></script>' +
+                '<script type="module">window.unwanted = 2;</script></section>',
+                'text/html');
+            var section = d.body.firstChild;
+            document.body.appendChild(document.importNode(section, true));
+            document.body.appendChild(section.cloneNode(true));
+            document.body.appendChild(document.adoptNode(section));
+            document.querySelector('main').innerHTML = '<script>window.unwanted = 3;</script>';
+            var active = document.createElement('script');
+            active.textContent = 'window.wanted = true;';
+            document.body.appendChild(active);
+            [document.querySelectorAll('script').length, typeof window.unwanted].join()
+        "#,
+            )
+            .expect("adopt parsed markup");
+        assert_eq!(output.value.to_js_string().to_lossy(), "11,undefined");
+        let discovery = discover_scripts(&document, &base_url(), ScriptDiscoveryLimits::default());
+        assert!(discovery.diagnostics.is_empty());
+        assert_eq!(discovery.scripts.len(), 1);
+        assert!(matches!(
+            &discovery.scripts[0].source,
+            ScriptSource::Inline { source } if source == "window.wanted = true;"
+        ));
+    }
+
+    #[test]
+    fn dom_parser_template_contents_become_active_when_instantiated() {
+        let mut document = Document::parse("<!doctype html><body>");
+        let mut js = render_js::JsRuntime::with_url(document.dom(), &base_url());
+        js.execute(
+            document.dom_mut(),
+            r"
+            var d = new DOMParser().parseFromString(
+                '<template><script>window.wanted = true;</script></template>', 'text/html');
+            var template = d.querySelector('template');
+            document.body.appendChild(template.content.cloneNode(true));
+        ",
+        )
+        .expect("instantiate template");
+        let discovery = discover_scripts(&document, &base_url(), ScriptDiscoveryLimits::default());
+        assert_eq!(discovery.scripts.len(), 1);
+        assert!(matches!(
+            &discovery.scripts[0].source,
+            ScriptSource::Inline { source } if source == "window.wanted = true;"
+        ));
     }
 
     #[test]

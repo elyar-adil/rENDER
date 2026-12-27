@@ -307,8 +307,9 @@ pub struct JsRuntime {
     click_in_progress: BTreeSet<NodeId>,
     event_handlers: BTreeMap<NodeId, BTreeMap<String, ObjectId>>,
     /// The document base URL that reflected URL attributes resolve against,
-    /// keyed by the DOM revision it was computed at (see `reflect.rs`).
-    reflection_base_cache: Option<(DomRevision, Option<url::Url>)>,
+    /// keyed by document and DOM revision (see `reflect.rs`). A parser can
+    /// create multiple independent documents at the same arena revision.
+    reflection_base_cache: Option<(NodeId, DomRevision, Option<url::Url>)>,
     /// Global lexical declarations of each realm, indexed by [`RealmId`].
     global_bindings: Vec<types::GlobalBindingMap>,
     /// Shared binding-name keys for the call-path bindings every function

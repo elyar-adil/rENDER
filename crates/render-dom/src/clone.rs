@@ -52,6 +52,9 @@ impl Dom {
                 }
                 self.index_named(copy);
                 self.copy_input_checked_state_for_clone(node, copy);
+                if self.script_already_started(node) {
+                    self.mark_script_started(copy);
+                }
                 copy
             }
         };

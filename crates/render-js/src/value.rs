@@ -1134,6 +1134,8 @@ pub(crate) enum NativeFunction {
     ImplementationCreateDocument,
     ImplementationCreateHtmlDocument,
     ImplementationHasFeature,
+    /// `DOMParser.prototype.parseFromString` (HTML dynamic markup insertion).
+    ParseFromString,
     /// The `implementation` getter of a document (DOM §4.5).
     DocumentImplementation,
     /// `HTMLDialogElement` (HTML §4.11.2): the open/close operations and the
@@ -2963,6 +2965,10 @@ pub(crate) enum ObjectHost {
     /// `Text`, `Comment` and `DocumentFragment`: the DOM interfaces a script can
     /// construct with `new`.
     DomNodeConstructor(DomNodeKind),
+    DomParserConstructor,
+    /// The interface brand distinguishes real parser instances from objects
+    /// with an inherited `parseFromString` method.
+    DomParser,
     /// `new Range()` (DOM §5.2).
     RangeConstructor,
     /// `new StaticRange(init)` (DOM §5.5).
@@ -3176,6 +3182,7 @@ impl ObjectHost {
                 | Self::DomConstructor
                 | Self::CssStyleSheetConstructor
                 | Self::DomNodeConstructor(_)
+                | Self::DomParserConstructor
                 | Self::RangeConstructor
                 | Self::StaticRangeConstructor
                 | Self::ImageConstructor
@@ -4516,6 +4523,7 @@ impl Realm {
                     | ObjectHost::DomConstructor
                     | ObjectHost::CssStyleSheetConstructor
                     | ObjectHost::DomNodeConstructor(_)
+                    | ObjectHost::DomParserConstructor
                     | ObjectHost::RangeConstructor
                     | ObjectHost::StaticRangeConstructor
                     | ObjectHost::ImageConstructor
@@ -6250,6 +6258,32 @@ impl Realm {
                 ("assignedNodes", NativeFunction::SlotAssignedNodes),
                 ("assignedElements", NativeFunction::SlotAssignedElements),
             ],
+        );
+        let parser = ObjectId(objects.len());
+        objects.push(JsObject {
+            prototype: Some(object_prototype),
+            ..JsObject::default()
+        });
+        Self::dom_interface(
+            objects,
+            global,
+            function_prototype,
+            "DOMParser",
+            parser,
+            None,
+            ObjectHost::DomParserConstructor,
+        );
+        prototypes.insert("DOMParser", parser);
+        let parse = ObjectId(objects.len());
+        objects.push(JsObject {
+            prototype: Some(function_prototype),
+            host: ObjectHost::NativeFunction(NativeFunction::ParseFromString),
+            properties: Self::function_metadata("parseFromString", 2.0),
+            ..JsObject::default()
+        });
+        objects[parser.0].properties.insert(
+            "parseFromString",
+            PropertyDescriptor::data(JsValue::Object(parse)),
         );
         // Collections and token lists are not Node subclasses. Each is an
         // interface whose prototype inherits from %Object.prototype%.

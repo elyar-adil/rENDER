@@ -908,6 +908,146 @@ fn legacy_document_colours_reflect_the_body_attributes() {
 }
 
 #[test]
+fn dom_parser_builds_a_separate_inert_html_document() {
+    let mut dom = parse_document(PAGE).dom;
+    let mut runtime = JsRuntime::new(&dom);
+    let revision = dom.revision();
+    let output = runtime
+        .execute(
+            &mut dom,
+            r"
+        var parsed = new DOMParser().parseFromString(
+            '<!doctype html><title>Alternative</title><body><p id=one>other' +
+            '<noscript><em>fallback</em></noscript><script>window.ran = true;</script>',
+            'text/html');
+        [parsed instanceof HTMLDocument, parsed instanceof Document,
+         parsed !== document, parsed.head.ownerDocument === parsed,
+         parsed.body.isConnected, parsed.defaultView === null,
+         parsed.location === null, parsed.currentScript === null, parsed.hidden,
+         parsed.readyState, parsed.compatMode, parsed.contentType,
+         parsed.doctype.name, parsed.title, document.title,
+         parsed.querySelector('noscript em').textContent, typeof window.ran,
+         parsed.getElementById('one') !== document.getElementById('one')].join()
+    ",
+        )
+        .expect("parse HTML");
+    assert_eq!(
+        output.value.to_js_string().to_lossy(),
+        "true,true,true,true,true,true,true,true,true,complete,CSS1Compat,text/html,html,Alternative,t,fallback,undefined,true"
+    );
+    assert_eq!(
+        dom.revision(),
+        revision,
+        "parsing must not invalidate the page"
+    );
+}
+
+#[test]
+fn dom_parser_adopts_a_template_without_losing_nodes_or_foreign_content() {
+    assert_eq!(
+        eval(
+            r#"
+        const parser = new DOMParser();
+        const parsed = parser.parseFromString(
+            '<div><span class="label">Original</span><svg viewBox="0 0 9 9"></svg>' +
+            '<table><tr><td>Cell</table></div>', 'text/html');
+        const separate = parser.parseFromString('<p>Independent', 'text/html');
+        const original = parsed.body.firstChild;
+        const label = original.querySelector('.label');
+        const host = document.adoptNode(original);
+        const detached = !host.isConnected;
+        host.querySelector('.label').textContent = 'Updated';
+        document.body.appendChild(host);
+        [parsed.compatMode, separate.body.textContent, parsed.body.firstChild === null,
+         host === original, detached, host.isConnected, label.ownerDocument === document,
+         host.querySelector('.label') === label, label.textContent,
+         host.querySelector('svg').namespaceURI, host.querySelector('svg').getAttribute('viewBox'),
+         host.querySelector('tbody td').textContent].join()
+    "#
+        ),
+        "BackCompat,Independent,true,true,true,true,true,true,Updated,http://www.w3.org/2000/svg,0 0 9 9,Cell"
+    );
+}
+
+#[test]
+fn dom_parser_enforces_web_idl_brand_arity_conversion_order_and_mime_types() {
+    assert_eq!(
+        eval(
+            r"
+        var parser = new DOMParser(), out = [];
+        var parse = DOMParser.prototype.parseFromString;
+        out.push(parser instanceof DOMParser, Object.prototype.toString.call(parser),
+                 DOMParser.length, parse.name, parse.length, Object.keys(DOMParser.prototype));
+        function check(fn) { try { fn(); } catch(e) { out.push(e.name); } }
+        var input = {toString() { out.push('input'); return '<p>ok'; }};
+        var mime = {toString() { out.push('mime'); return 'text/html'; }};
+        check(function(){ DOMParser(); });
+        check(function(){ parse.call(Object.create(DOMParser.prototype), input, mime); });
+        check(function(){ parser.parseFromString(input); });
+        check(function(){ parser.parseFromString('', 'TEXT/HTML'); });
+        check(function(){ parser.parseFromString('', 'text/html;charset=UTF-8'); });
+        check(function(){ parser.parseFromString('', 'application/xml'); });
+        check(function(){ parser.parseFromString(Symbol(), mime); });
+        var doc = parser.parseFromString(input, mime);
+        out.push(doc.body.firstChild.textContent);
+        out.join()
+    "
+        ),
+        "true,[object DOMParser],0,parseFromString,2,parseFromString,TypeError,TypeError,TypeError,TypeError,TypeError,NotSupportedError,TypeError,input,mime,ok"
+    );
+}
+
+#[test]
+fn dom_parser_node_budget_is_atomic_including_implied_elements() {
+    let mut dom = parse_document(PAGE).dom;
+    let limits = crate::RuntimeLimits {
+        max_dom_nodes_created: 4,
+        ..Default::default()
+    };
+    let mut runtime = JsRuntime::with_limits(&dom, limits);
+    let count = dom.node_count();
+    let error = runtime
+        .execute(
+            &mut dom,
+            "new DOMParser().parseFromString('<p>', 'text/html')",
+        )
+        .expect_err("document + html + head + body + p");
+    assert_eq!(error.kind(), crate::JsErrorKind::ResourceLimit);
+    assert_eq!(dom.node_count(), count);
+    runtime
+        .execute(&mut dom, "new DOMParser().parseFromString('', 'text/html')")
+        .expect("the four implicit nodes fit exactly");
+    assert_eq!(dom.node_count(), count + 4);
+}
+
+#[test]
+fn dom_parser_url_and_base_follow_the_node_document_on_adoption() {
+    let mut dom = parse_document("<base href='/page/'><body>").dom;
+    let url = url::Url::parse("https://example.test/root/index.html").unwrap();
+    let mut runtime = JsRuntime::with_url(&dom, &url);
+    let output = runtime
+        .execute(
+            &mut dom,
+            r#"
+        const d = new DOMParser().parseFromString(
+            '<base href="./other/"><a href="article">ok</a>', 'text/html');
+        const a = d.querySelector('a');
+        const values = [d.URL === document.URL, d.documentURI === document.documentURI,
+                        d.baseURI, a.href, a.pathname, a.baseURI === d.baseURI,
+                        document.baseURI];
+        document.adoptNode(a);
+        values.push(a.href, a.baseURI === document.baseURI);
+        values.join()
+    "#,
+        )
+        .expect("resolve a parsed hyperlink");
+    assert_eq!(
+        output.value.to_js_string().to_lossy(),
+        "true,true,https://example.test/root/other/,https://example.test/root/other/article,/root/other/article,true,https://example.test/page/,https://example.test/page/article,true"
+    );
+}
+
+#[test]
 fn create_html_document_builds_the_standard_skeleton() {
     assert_eq!(
         eval(

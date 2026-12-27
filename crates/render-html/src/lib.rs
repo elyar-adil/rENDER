@@ -19,5 +19,5 @@ pub use tokenizer::{
 };
 pub use tree_builder::{
     FragmentContext, FragmentParseOutput, ParseOutput, QuirksMode, parse_document,
-    parse_document_with_scripting, parse_html_fragment_with_scripting,
+    parse_document_with_scripting, parse_html_fragment_with_scripting, parse_inert_html_document,
 };

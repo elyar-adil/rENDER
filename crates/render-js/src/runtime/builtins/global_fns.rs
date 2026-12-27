@@ -894,6 +894,7 @@ impl JsRuntime {
             | NativeFunction::ImplementationCreateDocumentType
             | NativeFunction::ImplementationCreateDocument
             | NativeFunction::ImplementationCreateHtmlDocument
+            | NativeFunction::ParseFromString
             | NativeFunction::ImplementationHasFeature
             | NativeFunction::DocumentImplementation
             | NativeFunction::DocumentWrite

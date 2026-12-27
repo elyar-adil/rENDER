@@ -45,7 +45,7 @@ impl JsRuntime {
         let Some(href) = dom.attribute(node, "href")?.map(str::to_owned) else {
             return Ok(None);
         };
-        Ok(match self.reflection_base(dom) {
+        Ok(match self.reflection_base_for(dom, node) {
             Some(base) => base.join(&href).ok(),
             None => Url::parse(&href).ok(),
         })
