@@ -29,10 +29,21 @@ element, expose actual duration/dimensions, decode B-frames in PTS order,
 present pixels, and respond to play, pause and seek. Audio is not decoded:
 this is a **silent-video milestone**, not YouTube/Bilibili support.
 
-Dependency: [ps-rust_h264 0.5.0](https://docs.rs/crate/ps-rust_h264/0.5.0)
-(MIT OR Apache-2.0), pure Rust, pinned in Cargo.lock with registry SHA-256
+The workspace patches [ps-rust_h264 0.5.0](https://docs.rs/crate/ps-rust_h264/0.5.0)
+(MIT OR Apache-2.0) with a [local copy](../vendor/ps-rust_h264-0.5.0/).
+The original crates.io archive has SHA-256
 `dcb00c4856636fa729a6d913c71cf86c8d4761395b143f0554589c82d00412fa`.
-The exact published decoder source compiled directly with rustc 1.88.0.
+The local changes resolve reference list modifications against the entire
+decoded picture buffer, account for frame number wrap in progressive P
+references, memory management and type 2 picture order, and remove a rounding
+bias from 4:2:0 chroma DC dequantization.
+
+Run the decoder regressions separately from the workspace with
+`cargo test --manifest-path vendor/ps-rust_h264-0.5.0/Cargo.toml`.
+The published archive excludes upstream test media. Tests requiring those
+files can be run with `--features upstream-testdata` after restoring the
+upstream `testdata` directory. The generated picture tests run by default.
+
 The decoder has a picture-memory limit; the embedding bounds resource size,
 sample tables, retained and reorder pictures, and work per presentation turn.
 These bounds do not imply full adversarial-media certification.
