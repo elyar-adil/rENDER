@@ -168,6 +168,10 @@ pub(super) enum TemplatePart {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "token flags occupy padding and are read directly during parsing"
+)]
 pub(super) struct Token<'src> {
     pub kind: TokenKind<'src>,
     pub offset: usize,
@@ -187,6 +191,9 @@ pub(super) struct Token<'src> {
     /// chunk with an escape that only a tagged template may use. Strict code
     /// refuses the first two, and an untagged template refuses the last.
     pub legacy_syntax: bool,
+    /// Set only on a `(` whose matching `)` is followed by `=>`. A newline
+    /// before the arrow is still a syntax error, checked by the parser.
+    pub arrow_parameters: bool,
 }
 
 /// A large bundle would otherwise keep both a contiguous, overallocated
@@ -230,10 +237,17 @@ impl<'src> Tokens<'src> {
             .get(index % Self::BLOCK_LEN)
     }
 
+    fn mark_arrow_parameters(&mut self, index: usize) {
+        let opener = &mut self.blocks[index / Self::BLOCK_LEN][index % Self::BLOCK_LEN];
+        debug_assert!(matches!(opener.kind, TokenKind::LeftParen));
+        opener.arrow_parameters = true;
+    }
+
     pub(super) fn last(&self) -> Option<&Token<'src>> {
         self.blocks.last()?.last()
     }
 
+    #[cfg(test)]
     fn iter(&self) -> impl DoubleEndedIterator<Item = &Token<'src>> {
         self.blocks.iter().flatten()
     }
@@ -285,6 +299,7 @@ fn tokenize_source<'src>(
         tokens: Tokens::default(),
         max_tokens: limits.max_tokens,
         brace_stack: Vec::new(),
+        parens: Parentheses::default(),
         last_block_close: true,
         newline: false,
         escaped_name: false,
@@ -307,6 +322,7 @@ struct Lexer<'src> {
     /// control-flow body) instead of an object literal. Decides whether the
     /// matching `}` may be followed by a regex literal.
     brace_stack: Vec<bool>,
+    parens: Parentheses,
     /// Whether the most recently closed `{}` was a block.
     last_block_close: bool,
     /// Whether a line terminator was seen since the previous token.
@@ -319,6 +335,14 @@ struct Lexer<'src> {
     legacy_syntax: bool,
     /// Whether the source is module code, where `await` is a reserved operator.
     module_code: bool,
+}
+
+/// Match parentheses in one pass. The last match matters only when the
+/// preceding token is `)`, including when comments or whitespace intervene.
+#[derive(Default)]
+struct Parentheses {
+    open: Vec<usize>,
+    closed: Option<usize>,
 }
 
 /// ECMA-262 12.2 `WhiteSpace`: tab, vertical tab, form feed, space, no-break
@@ -377,8 +401,14 @@ impl<'src> Lexer<'src> {
                 '.' => self.single(TokenKind::Dot),
                 ',' => self.single(TokenKind::Comma),
                 ';' => self.single(TokenKind::Semicolon),
-                '(' => self.single(TokenKind::LeftParen),
-                ')' => self.single(TokenKind::RightParen),
+                '(' => {
+                    self.parens.open.push(self.tokens.len);
+                    self.single(TokenKind::LeftParen)
+                }
+                ')' => {
+                    self.parens.closed = self.parens.open.pop();
+                    self.single(TokenKind::RightParen)
+                }
                 '{' => {
                     self.advance();
                     self.enter_brace();
@@ -569,40 +599,23 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    /// Return whether the most recent `)` closes the condition of a control
-    /// statement rather than a function/method call.  This is the same
-    /// backwards matching used by `paren_opens_block`, but is needed at the
-    /// token immediately after the right parenthesis.
+    /// From a just-closed parenthesis, look back before its matching opener.
+    fn before_paren(&self, distance: usize) -> Option<&TokenKind<'src>> {
+        let index = self.parens.closed?.checked_sub(distance)?;
+        Some(&self.tokens[index].kind)
+    }
+
     fn paren_closes_control_head(&self) -> bool {
-        let mut depth = 0_usize;
-        for (reverse_index, token) in self.tokens.iter().rev().enumerate().skip(1) {
-            match token.kind {
-                TokenKind::RightParen => depth += 1,
-                TokenKind::LeftParen => {
-                    if depth == 0 {
-                        let before = self
-                            .tokens
-                            .iter()
-                            .rev()
-                            .nth(reverse_index + 1)
-                            .map(|token| &token.kind);
-                        return matches!(
-                            before,
-                            Some(
-                                TokenKind::If
-                                    | TokenKind::While
-                                    | TokenKind::For
-                                    | TokenKind::Switch
-                                    | TokenKind::Catch
-                            )
-                        );
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            }
-        }
-        false
+        matches!(
+            self.before_paren(1),
+            Some(
+                TokenKind::If
+                    | TokenKind::While
+                    | TokenKind::For
+                    | TokenKind::Switch
+                    | TokenKind::Catch
+            )
+        )
     }
 
     /// Record one `{` and classify it as a block or object literal opener.
@@ -703,66 +716,30 @@ impl<'src> Lexer<'src> {
     /// token before the matching `(` is such a keyword, and starts an object
     /// literal otherwise (e.g. `(cond) ? {a:1} : {b:2}` or `(value) {}`).
     fn paren_opens_block(&self) -> bool {
-        let mut depth = 0_usize;
-        for (reverse_index, token) in self.tokens.iter().rev().enumerate().skip(1) {
-            match token.kind {
-                TokenKind::RightParen => depth += 1,
-                TokenKind::LeftParen => {
-                    if depth == 0 {
-                        let before = self
-                            .tokens
-                            .iter()
-                            .rev()
-                            .nth(reverse_index + 1)
-                            .map(|token| &token.kind);
-                        let before_name = self
-                            .tokens
-                            .iter()
-                            .rev()
-                            .nth(reverse_index + 2)
-                            .map(|token| &token.kind);
-                        return matches!(
-                            before,
-                            Some(
-                                TokenKind::Function
-                                    | TokenKind::Catch
-                                    | TokenKind::If
-                                    | TokenKind::While
-                                    | TokenKind::For
-                                    | TokenKind::Switch
-                            )
-                        ) || match before {
-                            // `function name(`, `function* name(` and
-                            // `async function name(` open a function body,
-                            // not an object literal. The token before `(` is
-                            // the name, so the keyword is one token further
-                            // back.
-                            Some(TokenKind::Identifier(_) | TokenKind::PrivateName(_)) => {
-                                matches!(
-                                    before_name,
-                                    Some(
-                                        TokenKind::Function
-                                            | TokenKind::Star
-                                            | TokenKind::LeftBrace
-                                            | TokenKind::RightBrace
-                                            | TokenKind::Comma
-                                            | TokenKind::Semicolon
-                                    )
-                                ) || matches!(
-                                    before_name,
-                                    Some(TokenKind::Identifier(name))
-                                        if matches!(name.as_ref(), "get" | "set" | "async" | "static")
-                                )
-                            }
-                            _ => false,
-                        };
-                    }
-                    depth -= 1;
-                }
-                _ => {}
+        match self.before_paren(1) {
+            Some(TokenKind::Function) => true,
+            // Named functions and methods have a name between the keyword
+            // or member separator and the opening parenthesis.
+            Some(TokenKind::Identifier(_) | TokenKind::PrivateName(_)) => {
+                let before_name = self.before_paren(2);
+                matches!(
+                    before_name,
+                    Some(
+                        TokenKind::Function
+                            | TokenKind::Star
+                            | TokenKind::LeftBrace
+                            | TokenKind::RightBrace
+                            | TokenKind::Comma
+                            | TokenKind::Semicolon
+                    )
+                ) || matches!(
+                    before_name,
+                    Some(TokenKind::Identifier(name))
+                        if matches!(name.as_ref(), "get" | "set" | "async" | "static")
+                )
             }
+            _ => self.paren_closes_control_head(),
         }
-        false
     }
 
     /// Scan a regex literal body plus flags. `/` inside a character class
@@ -828,6 +805,13 @@ impl<'src> Lexer<'src> {
         self.advance();
         if self.peek() == Some('>') {
             self.advance();
+            if matches!(
+                self.tokens.last().map(|token| &token.kind),
+                Some(TokenKind::RightParen)
+            ) && let Some(index) = self.parens.closed
+            {
+                self.tokens.mark_arrow_parameters(index);
+            }
             return TokenKind::Arrow;
         }
         if self.peek() != Some('=') {
@@ -1397,6 +1381,7 @@ impl<'src> Lexer<'src> {
         let expression_start = self.offset;
         let outer_tokens = std::mem::take(&mut self.tokens);
         let outer_braces = std::mem::take(&mut self.brace_stack);
+        let outer_parens = std::mem::take(&mut self.parens);
         let outer_last_block_close = self.last_block_close;
         let outer_newline = std::mem::take(&mut self.newline);
         let outer_escaped = std::mem::take(&mut self.escaped_name);
@@ -1435,6 +1420,7 @@ impl<'src> Lexer<'src> {
         };
         self.tokens = outer_tokens;
         self.brace_stack = outer_braces;
+        self.parens = outer_parens;
         self.last_block_close = outer_last_block_close;
         self.newline = outer_newline;
         self.escaped_name = outer_escaped;
@@ -1488,6 +1474,7 @@ impl<'src> Lexer<'src> {
             after_newline: std::mem::take(&mut self.newline),
             escaped: std::mem::take(&mut self.escaped_name),
             legacy_syntax: std::mem::take(&mut self.legacy_syntax),
+            arrow_parameters: false,
         });
         Ok(())
     }
@@ -1607,6 +1594,26 @@ fn is_identifier_continue(character: char) -> bool {
 mod tests {
     use super::{TemplatePart, TokenKind, tokenize};
     use crate::RuntimeLimits;
+
+    #[test]
+    fn only_the_matching_parenthesis_of_an_arrow_is_marked() {
+        let source = "((x = (y) => y, z = `${(foo(1))}`) /* gap */ => x(z))(a); (b); c => c";
+        let tokens = tokenize(source, &RuntimeLimits::default()).unwrap();
+        let starts = tokens
+            .iter()
+            .filter(|token| token.arrow_parameters)
+            .map(|token| {
+                assert!(matches!(token.kind, TokenKind::LeftParen));
+                token.offset
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(starts, [1, source.find("(y)").unwrap()]);
+
+        let body = "call();".repeat(super::Tokens::BLOCK_LEN / 2);
+        let text = format!("(x = function() {{ {body} }}) => x");
+        let tokens = tokenize(&text, &RuntimeLimits::default()).unwrap();
+        assert!(tokens[0].arrow_parameters);
+    }
 
     #[test]
     fn releasing_token_blocks_preserves_absolute_indices_and_limits() {

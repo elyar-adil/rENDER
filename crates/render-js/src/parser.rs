@@ -295,6 +295,15 @@ pub(super) fn collect_binding_names(pattern: &BindingPattern, names: &mut Vec<St
     }
 }
 
+/// Destructuring parameters have a temporary argument slot and are lowered
+/// into binding statements after validating the body's directive prologue.
+#[derive(Default)]
+struct FormalParameters {
+    names: Vec<String>,
+    patterns: Vec<(usize, String, BindingPattern)>,
+    markers: Vec<Statement>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Statement {
     Variable {
@@ -1256,8 +1265,6 @@ impl<'src> Parser<'src> {
             in_async: false,
             in_generator: false,
             in_parameters: false,
-            speculative_parameters: false,
-            speculative_parameter_error: None,
             super_property_allowed: false,
             super_call_allowed: false,
             new_target_allowed: false,
@@ -1282,7 +1289,7 @@ struct Parser<'src> {
     previous_offset: usize,
     tokens: Tokens<'src>,
     cursor: usize,
-    /// A speculative arrow or for-head may still need earlier tokens.
+    /// A speculative for-head may still need earlier tokens.
     retain_tokens: bool,
     statement_count: usize,
     max_statements: usize,
@@ -1306,14 +1313,6 @@ struct Parser<'src> {
     /// Set while the formal parameters of a function are parsed. A `YieldExpression`
     /// or `AwaitExpression` there is an early error (ECMA-262 15.5.1, 15.8.1).
     in_parameters: bool,
-    /// Set while a parenthesised arrow head is parsed *speculatively*. The same
-    /// text may instead be a parenthesised expression (`(x = await 1)` inside
-    /// async code), so the early error is recorded rather than raised, and only
-    /// becomes an error once the `=>` confirms the head.
-    speculative_parameters: bool,
-    /// The first `await`/`yield` seen in a speculative arrow head, with the
-    /// message its confirmed head reports.
-    speculative_parameter_error: Option<(usize, &'static str)>,
     /// `super.name` and `super[expression]` are valid: inside a method, a class
     /// field initializer, or a static block, and in arrows nested in them
     /// (ECMA-262 13.3.7.1).
@@ -1369,8 +1368,8 @@ impl<'src> Parser<'src> {
         Ok((statements, strict))
     }
 
-    /// Nested functions in a candidate binding pattern or a default parameter
-    /// can finish many statements before the enclosing head has committed.
+    /// A nested function in a for-head binding pattern can finish many
+    /// statements before the enclosing head has committed.
     fn retaining_tokens<T>(&mut self, parse: fn(&mut Self) -> T) -> T {
         let previous = std::mem::replace(&mut self.retain_tokens, true);
         let result = parse(self);
@@ -3061,14 +3060,7 @@ impl<'src> Parser<'src> {
     /// operand of an operator: `void yield` is not a `YieldExpression`.
     fn yield_expression(&mut self) -> Result<Expr, JsError> {
         if self.in_parameters {
-            if self.speculative_parameters {
-                self.speculative_parameter_error.get_or_insert((
-                    self.current().offset,
-                    "yield expression is not allowed in formal parameters",
-                ));
-            } else {
-                return Err(self.error("yield expression is not allowed in formal parameters"));
-            }
+            return Err(self.error("yield expression is not allowed in formal parameters"));
         }
         let offset = self.current().offset;
         self.advance();
@@ -3171,173 +3163,88 @@ impl<'src> Parser<'src> {
         })
     }
 
-    /// Consume the `=>` that ends an arrow head. No line terminator may precede
-    /// it (ECMA-262 15.3), so a break before it is an early error.
-    fn take_arrow(&mut self) -> Result<bool, JsError> {
-        if !self.at(&TokenKind::Arrow) {
-            return Ok(false);
+    /// The lexer marks the opening parenthesis of a `(...) =>` head. This
+    /// avoids parsing `(x = expr)` as a default initializer and then reparsing
+    /// it as an assignment, which doubles the work at each level of nesting.
+    fn arrow_function(&mut self) -> Result<Option<Expr>, JsError> {
+        let is_async_arrow = match &self.current().kind {
+            TokenKind::LeftParen if self.current().arrow_parameters => false,
+            TokenKind::Identifier(_) if matches!(self.peek_kind(1), Some(TokenKind::Arrow)) => {
+                false
+            }
+            TokenKind::Identifier(name) if name == "async" && !self.current().escaped => {
+                let Some(next) = self.tokens.get(self.cursor + 1) else {
+                    return Ok(None);
+                };
+                if next.after_newline
+                    || !(next.arrow_parameters
+                        || matches!(next.kind, TokenKind::Identifier(_))
+                            && matches!(self.peek_kind(2), Some(TokenKind::Arrow)))
+                {
+                    return Ok(None);
+                }
+                true
+            }
+            _ => return Ok(None),
+        };
+        let start = self.current().offset;
+        if is_async_arrow {
+            self.advance();
         }
+        let FormalParameters {
+            names: parameters,
+            patterns,
+            mut markers,
+        } = if self.at(&TokenKind::LeftParen) {
+            self.formal_parameters()?
+        } else {
+            let TokenKind::Identifier(name) = self.advance().kind else {
+                return Err(self.error("expected an arrow parameter name"));
+            };
+            self.check_contextual_binding(&name)?;
+            FormalParameters {
+                names: vec![name.into_owned()],
+                ..FormalParameters::default()
+            }
+        };
         if self.current().after_newline {
             return Err(self.error("line terminator is not allowed before =>"));
         }
-        self.advance();
-        Ok(true)
-    }
+        self.require(&TokenKind::Arrow, "expected '=>' after arrow parameters")?;
 
-    /// The early errors of a confirmed arrow head: its bound names must be
-    /// valid binding names in this context, and an async arrow's head may not
-    /// use `await` (ECMA-262 15.3.1, 15.9.1).
-    fn validate_arrow_head(
-        &self,
-        parameters: &[String],
-        patterns: &[(usize, String, BindingPattern)],
-        markers: &[Statement],
-        is_async: bool,
-    ) -> Result<(), JsError> {
-        let mut names: Vec<String> = parameters
-            .iter()
-            .map(|parameter| parameter_binding_name(parameter).to_owned())
-            .collect();
-        for (_, _, pattern) in patterns {
-            collect_binding_names(pattern, &mut names);
+        // All non-simple lists have already had duplicate names checked by
+        // formal_parameters. Arrows also reject duplicate simple names.
+        if is_simple_parameter_list(&parameters) && has_duplicate_parameter(&parameters) {
+            return Err(self.error("duplicate parameter name in an arrow function"));
         }
-        for name in &names {
-            if is_async && name == "await" {
+        if is_async_arrow {
+            let mut bound_names = Vec::new();
+            let mut expressions = Vec::new();
+            for (_, _, pattern) in &patterns {
+                collect_binding_names(pattern, &mut bound_names);
+                push_pattern_parts(pattern, &mut expressions);
+            }
+            if parameters
+                .iter()
+                .any(|name| parameter_binding_name(name) == "await")
+                || bound_names.iter().any(|name| name == "await")
+            {
                 return Err(self.error("await cannot be a parameter of an async arrow function"));
             }
-            self.check_contextual_binding(name)?;
-        }
-        if is_async {
-            for marker in markers {
-                if let Statement::ParameterDefault { value, .. } = marker
-                    && reaches_in_context(value, is_await_reference)
-                {
-                    return Err(
-                        self.error("await cannot be used in an async arrow function's parameters")
-                    );
+            for marker in &markers {
+                if let Statement::ParameterDefault { value, .. } = marker {
+                    expressions.push(value);
                 }
             }
-        }
-        Ok(())
-    }
-
-    fn arrow_function(&mut self) -> Result<Option<Expr>, JsError> {
-        // A bare identifier is almost always a use, not an arrow head.
-        // Avoid allocating its name or touching speculative state in that case.
-        match &self.current().kind {
-            TokenKind::LeftParen => {}
-            TokenKind::Identifier(name)
-                if name == "async" || matches!(self.peek_kind(1), Some(TokenKind::Arrow)) => {}
-            _ => return Ok(None),
-        }
-        let checkpoint = self.cursor;
-        let start = self.current().offset;
-        let outer_parameter_error = self.speculative_parameter_error.take();
-        let mut is_async_arrow = false;
-        // Async arrows have the same callable shape in this synchronous
-        // runtime; consume the marker while retaining their parameter/body.
-        // `async` and its parameter stay on one line (ECMA-262 15.9.1): a line break
-        // after `async` makes it an ordinary identifier.
-        if matches!(&self.current().kind, TokenKind::Identifier(name) if name == "async")
-            && !self.current().escaped
-            && matches!(
-                self.tokens.get(self.cursor + 1).map(|token| &token.kind),
-                Some(TokenKind::LeftParen | TokenKind::Identifier(_))
-            )
-            && self
-                .tokens
-                .get(self.cursor + 1)
-                .is_some_and(|token| !token.after_newline)
-        {
-            self.advance();
-            is_async_arrow = true;
-        }
-        let mut patterns = Vec::new();
-        let mut markers: Vec<Statement> = Vec::new();
-        let parameters = if let TokenKind::Identifier(name) = &self.current().kind {
-            let name = name.to_string();
-            self.advance();
-            if self.take_arrow()? {
-                vec![name]
-            } else {
-                self.cursor = checkpoint;
-                self.speculative_parameter_error = outer_parameter_error;
-                return Ok(None);
+            if expressions
+                .into_iter()
+                .any(|value| reaches_in_context(value, is_await_reference))
+            {
+                return Err(
+                    self.error("await cannot be used in an async arrow function's parameters")
+                );
             }
-        } else if self.take(&TokenKind::LeftParen) {
-            let mut parameters = Vec::new();
-            if !self.at(&TokenKind::RightParen) {
-                loop {
-                    if self.take(&TokenKind::Ellipsis) {
-                        let TokenKind::Identifier(parameter) = self.advance().kind else {
-                            self.cursor = checkpoint;
-                            self.speculative_parameter_error = outer_parameter_error;
-                            return Ok(None);
-                        };
-                        parameters.push(format!("{PARAMETER_REST_MARKER}{parameter}"));
-                        break;
-                    }
-                    let parameter =
-                        if self.at(&TokenKind::LeftBrace) || self.at(&TokenKind::LeftBracket) {
-                            let Ok(pattern) = self.retaining_tokens(Self::binding_pattern) else {
-                                self.cursor = checkpoint;
-                                self.speculative_parameter_error = outer_parameter_error;
-                                return Ok(None);
-                            };
-                            let temporary = format!("\0arrow_param_{}", parameters.len());
-                            patterns.push((parameters.len(), temporary.clone(), pattern));
-                            temporary
-                        } else {
-                            let TokenKind::Identifier(parameter) = self.advance().kind else {
-                                self.cursor = checkpoint;
-                                self.speculative_parameter_error = outer_parameter_error;
-                                return Ok(None);
-                            };
-                            parameter.into_owned()
-                        };
-                    let has_default = self.take(&TokenKind::Equal);
-                    if has_default {
-                        // A default value is part of the formal parameters, so a
-                        // `yield` or `await` expression in it is an early error.
-                        let previous_parameters = std::mem::replace(&mut self.in_parameters, true);
-                        let previous_speculative =
-                            std::mem::replace(&mut self.speculative_parameters, true);
-                        let value = self.retaining_tokens(Self::assignment);
-                        self.in_parameters = previous_parameters;
-                        self.speculative_parameters = previous_speculative;
-                        markers.push(Statement::ParameterDefault {
-                            index: parameters.len(),
-                            value: value?,
-                            offset: self.previous_offset(),
-                        });
-                    }
-                    parameters.push(if has_default {
-                        format!("{PARAMETER_DEFAULT_MARKER}{parameter}")
-                    } else {
-                        parameter
-                    });
-                    if !self.take(&TokenKind::Comma) || self.at(&TokenKind::RightParen) {
-                        break;
-                    }
-                }
-            }
-            if !self.take(&TokenKind::RightParen) || !self.take_arrow()? {
-                self.cursor = checkpoint;
-                self.speculative_parameter_error = outer_parameter_error;
-                return Ok(None);
-            }
-            parameters
-        } else {
-            self.speculative_parameter_error = outer_parameter_error;
-            return Ok(None);
-        };
-        // The `=>` is confirmed, so a `yield`/`await` the speculative head
-        // recorded is an early error now, and the head's names and defaults are
-        // checked as arrow parameters (ECMA-262 15.3.1, 15.9.1).
-        if let Some((offset, message)) = self.speculative_parameter_error.take() {
-            return Err(JsError::syntax(message, offset));
         }
-        self.validate_arrow_head(&parameters, &patterns, &markers, is_async_arrow)?;
 
         // An arrow function has no `yield`, and its `await` is its own: it is
         // an operator only in an async arrow.
@@ -3382,19 +3289,6 @@ impl<'src> Parser<'src> {
         self.switch_depth = previous_switch_depth;
         self.static_block_await = previous_static_await;
         let mut body = body?;
-        // An arrow's parameter names are never duplicated, even in sloppy code
-        // (ECMA-262 15.3.1); destructured names count too.
-        let mut seen = BTreeSet::new();
-        let mut names: Vec<String> = parameters
-            .iter()
-            .map(|parameter| parameter_binding_name(parameter).to_owned())
-            .collect();
-        for (_, _, pattern) in &patterns {
-            collect_binding_names(pattern, &mut names);
-        }
-        if names.iter().any(|name| !seen.insert(name.as_str())) {
-            return Err(self.error("duplicate parameter name in an arrow function"));
-        }
         if !is_simple_parameter_list(&parameters) && has_use_strict_directive(&body) {
             return Err(self.error("'use strict' is not allowed with non-simple parameters"));
         }
@@ -3741,14 +3635,7 @@ impl<'src> Parser<'src> {
         {
             // `await` has unary-expression precedence (ECMA-262 §15.8).
             if self.in_parameters {
-                if self.speculative_parameters {
-                    self.speculative_parameter_error.get_or_insert((
-                        self.current().offset,
-                        "await expression is not allowed in formal parameters",
-                    ));
-                } else {
-                    return Err(self.error("await expression is not allowed in formal parameters"));
-                }
+                return Err(self.error("await expression is not allowed in formal parameters"));
             }
             self.advance();
             return Ok(Expr::Await(Box::new(self.unary()?)));
@@ -4615,6 +4502,7 @@ impl<'src> Parser<'src> {
         // so it sees the same `await`/`yield`, private names and `import.meta`.
         parser.in_async = self.in_async;
         parser.in_generator = self.in_generator;
+        parser.in_parameters = self.in_parameters;
         parser.strict = self.strict;
         parser
             .private_references
@@ -4804,16 +4692,15 @@ impl<'src> Parser<'src> {
         Ok((parameters, body, strict))
     }
 
-    /// `super_call` is the call permission of the body; parameters never have it.
-    fn function_tail_inner(
-        &mut self,
-        super_call: bool,
-    ) -> Result<(Vec<String>, Vec<Statement>, bool), JsError> {
+    /// Parse the shared parenthesized parameter grammar of functions, methods
+    /// and arrows. Initializers always allow `in`, including in a for-head.
+    fn formal_parameters(&mut self) -> Result<FormalParameters, JsError> {
         self.require(
             &TokenKind::LeftParen,
             "expected '(' before function parameters",
         )?;
-        self.in_parameters = true;
+        let previous_parameters = std::mem::replace(&mut self.in_parameters, true);
+        let previous_no_in = std::mem::replace(&mut self.no_in, false);
         let mut parameters = Vec::new();
         let mut markers: Vec<Statement> = Vec::new();
         let mut patterns = Vec::new();
@@ -4832,6 +4719,7 @@ impl<'src> Parser<'src> {
                     let TokenKind::Identifier(parameter) = self.advance().kind else {
                         return Err(self.error("expected a rest parameter name"));
                     };
+                    self.check_contextual_binding(&parameter)?;
                     parameters.push(format!("{PARAMETER_REST_MARKER}{parameter}"));
                     break;
                 }
@@ -4885,7 +4773,25 @@ impl<'src> Parser<'src> {
             }
         }
         self.require(&TokenKind::RightParen, "expected ')' after parameters")?;
-        self.in_parameters = false;
+        self.in_parameters = previous_parameters;
+        self.no_in = previous_no_in;
+        Ok(FormalParameters {
+            names: parameters,
+            patterns,
+            markers,
+        })
+    }
+
+    /// `super_call` is the call permission of the body; parameters never have it.
+    fn function_tail_inner(
+        &mut self,
+        super_call: bool,
+    ) -> Result<(Vec<String>, Vec<Statement>, bool), JsError> {
+        let FormalParameters {
+            names: parameters,
+            patterns,
+            mut markers,
+        } = self.formal_parameters()?;
         self.super_call_allowed = super_call;
         self.require(&TokenKind::LeftBrace, "expected '{' before function body")?;
         let previous_function_depth = self.function_depth;
@@ -5837,6 +5743,9 @@ fn is_simple_target(expression: &Expr) -> bool {
 /// parameters are recorded under the `\0`-prefixed temporaries of the lowering.
 /// Whether two parameters bind the same name.
 fn has_duplicate_parameter(parameters: &[String]) -> bool {
+    if parameters.len() < 2 {
+        return false;
+    }
     let mut seen = BTreeSet::new();
     parameters
         .iter()
@@ -6635,15 +6544,16 @@ mod tests {
             panic!("expected arrow");
         };
         assert_eq!(source.as_str(), arrow);
-        // These heads must rewind even though their nested function has
-        // already finished a body that spans several token blocks.
+        // These expressions must still parse when their nested functions
+        // finish bodies spanning several token blocks.
         for text in [
             format!("(a = function() {{ {body} }});"),
+            format!("(a = function() {{ {body} }}) => a;"),
             format!("([a = function() {{ {body} }}] = []);"),
             format!("for (let [a = function() {{ {body} }}] = []; false;) {{}}"),
         ] {
             let tokens = tokenize(&text, &limits).unwrap();
-            parse(Arc::from(text.as_str()), tokens, &limits).expect("speculative head rewinds");
+            parse(Arc::from(text.as_str()), tokens, &limits).expect("nested function in a head");
         }
     }
 
@@ -7035,6 +6945,58 @@ mod tests {
         assert!(script_is_syntax_error("async (a) => { let a; };"));
         assert!(script_is_syntax_error("({ m(a) { let a; } });"));
         assert!(script_is_syntax_error("class C { m(a) { let a; } }"));
+    }
+
+    #[test]
+    fn nested_assignments_charge_each_statement_once() {
+        let text = format!(
+            "var x={}function(){{return 1;}}{};",
+            "(a=".repeat(17),
+            ")".repeat(17)
+        );
+        let limits = RuntimeLimits {
+            max_statements: 2,
+            ..RuntimeLimits::default()
+        };
+        let tokens = tokenize(&text, &limits).unwrap();
+        parse(Arc::from(text.as_str()), tokens, &limits).unwrap();
+        let limits = RuntimeLimits {
+            max_statements: 1,
+            ..limits
+        };
+        let tokens = tokenize(&text, &limits).unwrap();
+        let error = parse(Arc::from(text.as_str()), tokens, &limits).unwrap_err();
+        assert_eq!(error.kind(), crate::JsErrorKind::ResourceLimit);
+    }
+
+    #[test]
+    fn arrow_heads_use_formal_parameters_even_in_nested_contexts() {
+        for source in [
+            "(...[x, y]) => x + y;",
+            "async (...{length}) => length;",
+            "async => async;",
+            "var f = (x = (y) => y, z = `${(foo(1))}`) /* gap */ => x(z);",
+            "for (var f = (x = 'x' in {}) => x; false;) {}",
+            "for (var f = function(x = 'x' in {}) {}; false;) {}",
+            "async function f() { (x = await 1); (x = async () => await 1) => x; }",
+        ] {
+            assert!(!script_is_syntax_error(source), "{source}");
+        }
+        for source in [
+            "(...[x],) => x;",
+            "(...[x,x]) => x;",
+            "(x, ...[x]) => x;",
+            "async ({x = await}) => x;",
+            "async ({[await]: x}) => x;",
+            "async (...[await]) => 1;",
+            "async function f() { ([x = await 1]) => x; }",
+            "function* g() { ({x = yield 1}) => x; }",
+            "async function f() { (x = `${await 1}`) => x; }",
+            "(a + b) => a;",
+            "((x)) => x;",
+        ] {
+            assert!(script_is_syntax_error(source), "{source}");
+        }
     }
 
     #[test]
