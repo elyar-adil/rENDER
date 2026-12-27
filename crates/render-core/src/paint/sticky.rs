@@ -255,6 +255,44 @@ mod tests {
     }
 
     #[test]
+    fn nested_scroller_reuses_the_sticky_layer_from_html() {
+        use crate::paint::{FontInstanceId, GlyphId, GlyphMask, GlyphMaskProvider};
+
+        struct TestMasks;
+        impl GlyphMaskProvider for TestMasks {
+            fn mask(&self, _: FontInstanceId, _: GlyphId, _: f32) -> Option<GlyphMask> {
+                Some(GlyphMask {
+                    width: 2,
+                    height: 2,
+                    left: 0,
+                    top: 2,
+                    coverage: vec![255, 64, 0, 192],
+                })
+            }
+        }
+        let (_, output) = render(NESTED_SCROLLER_PAGE);
+        let cache = crate::paint::CompositorCache::from_display_list(
+            std::sync::Arc::new(output.display.list.clone()),
+            WHITE,
+        )
+        .expect("the overflow clip enclosing the sticky box is retainable");
+        for y in [950.0, 1000.0, 1040.0, 1080.0, 1110.0, 950.0] {
+            let origin = PhysicalPoint { x: 0.0, y };
+            let frame = cache.render(origin, &TestMasks, None, None);
+            assert!(frame.diagnostics.is_empty());
+            let full =
+                CpuRasterizer.rasterize_viewport(&output.display.list, WHITE, &TestMasks, origin);
+            assert!(full.diagnostics.is_empty());
+            assert!(
+                frame.surface == full.surface,
+                "nested scroll differs at y={y}"
+            );
+        }
+        assert_eq!(cache.stats().bands_rasterized, 1);
+        assert_eq!(cache.stats().last_frame_bands, 0);
+    }
+
+    #[test]
     fn a_sticky_box_inside_another_sticky_box_is_constrained_after_it_moves() {
         let (_, output) = render(NESTED_STICKY_PAGE);
         let surface = raster_at(&output, 500.0);

@@ -59,8 +59,9 @@ use super::display_list::{
 };
 use super::raster::{
     CpuRasterOutput, CpuRasterizer, FilterOutset, GlyphMaskProvider, RasterControl, Surface,
-    apply_layer_effects, clip_shape_bounds, composite_surface, composite_surface_with_clip_shapes,
-    composite_surface_with_source_clip, filter_outset, translate_clip_shape,
+    apply_layer_effects, clip_shape_bounds, composite_cached_surface, composite_surface,
+    composite_surface_with_clip_shapes, composite_surface_with_source_clip, filter_outset,
+    translate_clip_shape,
 };
 use super::sticky::sticky_displacement;
 
@@ -198,10 +199,29 @@ type BandKey = (u8, usize, u32);
 const MAX_BAND_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BANDS: usize = 4096;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct CachedBand {
     surface: Surface,
+    offset: PhysicalPoint,
+    opaque: bool,
     reused: bool,
+}
+
+impl CachedBand {
+    fn new(mut surface: Surface, trim: bool, check_opacity: bool) -> Self {
+        let offset = if trim {
+            surface.trim_transparent_edges()
+        } else {
+            PhysicalPoint::default()
+        };
+        let opaque = check_opacity && surface.pixels().iter().all(|color| color.alpha == u8::MAX);
+        Self {
+            surface,
+            offset,
+            opaque,
+            reused: false,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -213,19 +233,19 @@ struct BandCache {
 }
 
 impl BandCache {
-    fn get(&mut self, key: BandKey) -> Option<&Surface> {
+    fn get(&mut self, key: BandKey) -> Option<&CachedBand> {
         let band = self.entries.get_mut(&key)?;
         band.reused = true;
-        Some(&band.surface)
+        Some(band)
     }
 
     /// Called only on a miss. Give recently reused bands a second chance
     /// without moving queue entries on every scroll frame.
-    fn insert(&mut self, key: BandKey, surface: Surface, budget: usize) -> Cow<'_, Surface> {
-        let bytes = size_of_val(surface.pixels());
+    fn insert(&mut self, key: BandKey, band: CachedBand, budget: usize) -> Cow<'_, CachedBand> {
+        let bytes = size_of_val(band.surface.pixels());
         if bytes > budget {
             // A large fixed layer can still be composited this frame.
-            return Cow::Owned(surface);
+            return Cow::Owned(band);
         }
         while self.bytes > budget - bytes || self.entries.len() >= MAX_BANDS {
             let oldest = self.order.pop_front().expect("one queue slot per band");
@@ -240,11 +260,7 @@ impl BandCache {
         }
         self.order.push_back(key);
         self.bytes += bytes;
-        let band = self.entries.entry(key).or_insert(CachedBand {
-            surface,
-            reused: false,
-        });
-        Cow::Borrowed(&band.surface)
+        Cow::Borrowed(self.entries.entry(key).or_insert(band))
     }
 }
 
@@ -342,8 +358,15 @@ impl CompositorCache {
                     // a stacking context inside it would need the outer
                     // displacement when rebasing the inner transform pivot, so
                     // keep those on the complete-raster path for now.
-                    if clip_depth != 0 || space != PaintCoordinateSpace::Document {
-                        compositor_refuse!("sticky scope inside a clip or viewport space");
+                    // A document clip opened outside the sticky scope follows
+                    // the page, not the displaced box. Pixel-aligned rectangles
+                    // can be intersected at composite time without changing
+                    // antialiasing or applying fractional coverage twice.
+                    if space != PaintCoordinateSpace::Document || active_clips.iter().any(|clip| {
+                        clip.space != PaintCoordinateSpace::Document
+                            || !matches!(clip.shape, ClipShape::Rect(rect) if rect_is_pixel_aligned(rect))
+                    }) {
+                        compositor_refuse!("sticky scope in viewport space or under an unsupported clip");
                     }
                     let Some(end) = matching_sticky_pop(items, index) else {
                         compositor_refuse!("sticky scope has no matching pop");
@@ -390,12 +413,13 @@ impl CompositorCache {
                         sticky: Some(**constraint),
                         filter: None,
                         mask: None,
-                        clips: Vec::new(),
+                        clips: active_clips.clone(),
                     });
                     ops.push(LayerOp::Layer(layer));
                     index = end + 1;
                     root_start = index;
                     root_space = None;
+                    root_clips.clone_from(&active_clips);
                 }
                 DisplayCommand::PushStackingContext(context) => {
                     // A context inside an ambient clip would need that clip
@@ -812,6 +836,7 @@ impl CompositorCache {
         // the translation, in destination coordinates. The source bands stay
         // unchanged across scroll offsets and only this clip moves.
         let deferred_clip_shapes = if kind == 1
+            && sticky.is_none()
             && !clips.is_empty()
             && transform.is_translation()
             && clips.iter().all(|clip| {
@@ -973,6 +998,7 @@ impl CompositorCache {
                 };
                 let bake_clips = space == PaintCoordinateSpace::Document
                     && !clips.is_empty()
+                    && sticky.is_none()
                     && deferred_clip_shapes.is_none();
                 let raster = if bake_clips {
                     let inherited = clips
@@ -1044,9 +1070,27 @@ impl CompositorCache {
                     }
                     continue;
                 }
-                state.bands.insert(key, raster.surface, self.band_budget)
+                // Fixed sources stay on the viewport grid across scrolls.
+                // Keep the original padding for warped sources: transparent
+                // neighbors participate in bilinear sampling at their edges.
+                let trim = space == PaintCoordinateSpace::Viewport && transform.is_identity();
+                let band = CachedBand::new(
+                    raster.surface,
+                    trim,
+                    opacity >= 1.0 && transform.is_translation(),
+                );
+                state.bands.insert(key, band, self.band_budget)
             };
-            let source = source.as_ref();
+            let band = source.as_ref();
+            let source = &band.surface;
+            if source.pixels().is_empty() {
+                continue;
+            }
+            let mapped = Transform2D {
+                translate_x: mapped.translate_x + band.offset.x,
+                translate_y: mapped.translate_y + band.offset.y,
+                ..mapped
+            };
             let clip = Some(composite_clip);
             // A transformed stacking context is painted into a viewport-sized
             // offscreen by the complete raster before it is warped. The layer's
@@ -1093,7 +1137,15 @@ impl CompositorCache {
                     control,
                 )
             } else {
-                composite_surface(output, source, mapped, opacity, clip, control)
+                composite_cached_surface(
+                    output,
+                    source,
+                    band.opaque,
+                    mapped,
+                    opacity,
+                    clip,
+                    control,
+                )
             };
             if !composited {
                 break;
@@ -1308,7 +1360,11 @@ impl CompositorCache {
             );
             state.stats.bands_rasterized = state.stats.bands_rasterized.saturating_add(1);
             rasterized = 1;
-            state.bands.insert(key, surface, self.band_budget)
+            state.bands.insert(
+                key,
+                CachedBand::new(surface, false, false),
+                self.band_budget,
+            )
         };
         let composite_clip = if layer.clips.is_empty() {
             viewport_rect
@@ -1322,7 +1378,7 @@ impl CompositorCache {
         let mapped = to_viewport.then(&transform.then(&to_source));
         if !composite_surface(
             output,
-            source.as_ref(),
+            &source.surface,
             mapped,
             layer.opacity,
             Some(composite_clip),
@@ -1573,6 +1629,16 @@ fn push_segment(
     ops: &mut Vec<LayerOp>,
 ) -> Option<()> {
     if start >= end {
+        return Some(());
+    }
+    // Splitting around a clipped layer can leave just the ancestor's clip
+    // commands on either side. The extraction walk already tracked them.
+    if items[start..end].iter().all(|item| {
+        matches!(
+            item.command,
+            DisplayCommand::PushClip(_) | DisplayCommand::PopClip
+        )
+    }) {
         return Some(());
     }
     let Some(space) = space else {
@@ -2195,7 +2261,11 @@ mod tests {
         let mut bands = super::BandCache::default();
         for index in 0..=super::MAX_BANDS {
             let surface = super::Surface::new(1, 1, Color::BLACK);
-            let _ = bands.insert((1, index, 0), surface, super::MAX_BAND_BYTES);
+            let _ = bands.insert(
+                (1, index, 0),
+                super::CachedBand::new(surface, false, false),
+                super::MAX_BAND_BYTES,
+            );
         }
         assert_eq!(bands.evictions, 1);
         assert_eq!(bands.entries.len(), super::MAX_BANDS);
@@ -2431,6 +2501,87 @@ mod tests {
     }
 
     #[test]
+    fn fixed_bands_keep_only_painted_pixels_and_reuse_empty_results() {
+        let viewport = PhysicalSize {
+            width: 320.0,
+            height: 240.0,
+        };
+        for color in [
+            Color::BLACK,
+            Color::rgba(10, 30, 50, 123),
+            Color::TRANSPARENT,
+        ] {
+            let mut fixed = item(
+                0,
+                PhysicalRect::new(0.0, 0.0, 320.0, 240.0),
+                rect(271.0, 208.0, 37.0, 12.0, color),
+            );
+            fixed.coordinate_space = PaintCoordinateSpace::Viewport;
+            let display = Arc::new(list(viewport, vec![fixed]));
+            let mut cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+                .expect("fixed source");
+            cache.band_budget = 37 * 12 * size_of::<Color>();
+            for y in [0.0, 83.0, 300.0] {
+                assert_matches_complete_raster(
+                    &cache,
+                    &display,
+                    Color::WHITE,
+                    PhysicalPoint { x: 7.0, y },
+                    "fixed",
+                );
+                assert_eq!(
+                    cache.stats().cached_bytes,
+                    if color.alpha == 0 {
+                        0
+                    } else {
+                        cache.band_budget
+                    }
+                );
+                assert_eq!(cache.stats().bands_rasterized, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_trimmed_fixed_opacity_layer_keeps_its_origin_and_transparent_holes() {
+        let viewport = PhysicalSize {
+            width: 70.0,
+            height: 60.0,
+        };
+        let bounds = PhysicalRect::new(9.0, 19.0, 60.0, 41.0);
+        let mut items = vec![
+            item(
+                0,
+                bounds,
+                DisplayCommand::PushStackingContext(context(Transform2D::default(), 0.5)),
+            ),
+            item(1, bounds, rect(9.0, 19.0, 30.0, 5.0, Color::BLACK)),
+            item(
+                2,
+                bounds,
+                rect(40.0, 45.0, 29.0, 16.0, Color::rgb(20, 40, 90)),
+            ),
+            item(3, bounds, DisplayCommand::PopStackingContext),
+        ];
+        for item in &mut items {
+            item.coordinate_space = PaintCoordinateSpace::Viewport;
+        }
+        let display = Arc::new(list(viewport, items));
+        let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+            .expect("fixed opacity layer");
+        for y in [0.0, 45.0, 900.0] {
+            assert_matches_complete_raster(
+                &cache,
+                &display,
+                Color::WHITE,
+                PhysicalPoint { x: 0.0, y },
+                "fixed opacity",
+            );
+            assert_eq!(cache.stats().cached_bytes, 60 * 41 * size_of::<Color>());
+        }
+    }
+
+    #[test]
     fn fixed_content_is_retained_in_viewport_space() {
         let viewport = PhysicalSize {
             width: 80.0,
@@ -2525,6 +2676,67 @@ mod tests {
                 "transform {transform:?} differs from the complete raster"
             );
         }
+    }
+
+    #[test]
+    fn ancestor_clips_scroll_independently_of_a_retained_sticky_header() {
+        let viewport = PhysicalSize {
+            width: 80.0,
+            height: 60.0,
+        };
+        let header = PhysicalRect::new(0.0, 20.0, 80.0, 16.0);
+        let outer = PhysicalRect::new(5.0, 15.0, 68.0, 107.0);
+        let inner = PhysicalRect::new(2.0, 24.0, 60.0, 90.0);
+        let constraint = crate::layout::StickyConstraint {
+            margin_rect: header,
+            containing_block: PhysicalRect::new(0.0, 0.0, 80.0, 120.0),
+            insets: crate::layout::StickyInsets {
+                top: Some(0.0),
+                ..crate::layout::StickyInsets::default()
+            },
+            scrollport: viewport,
+            scrollport_origin: PhysicalPoint::default(),
+            scroll_container: None,
+        };
+        let mut items = vec![
+            item(0, outer, DisplayCommand::PushClip(ClipShape::Rect(outer))),
+            item(1, inner, DisplayCommand::PushClip(ClipShape::Rect(inner))),
+            item(2, header, DisplayCommand::PushSticky(Box::new(constraint))),
+            item(3, header, rect(0.0, 20.0, 80.0, 16.0, Color::BLACK)),
+            item(4, header, DisplayCommand::PopSticky),
+            item(5, inner, DisplayCommand::PopClip),
+            item(
+                6,
+                PhysicalRect::new(0.0, 85.0, 80.0, 4.0),
+                rect(0.0, 85.0, 80.0, 4.0, Color::rgb(30, 90, 240)),
+            ),
+            item(7, outer, DisplayCommand::PopClip),
+            item(
+                8,
+                PhysicalRect::new(0.0, 93.0, 80.0, 2.0),
+                rect(0.0, 93.0, 80.0, 2.0, Color::BLACK),
+            ),
+        ];
+        let display = Arc::new(list(viewport, items.clone()));
+        let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+            .expect("aligned document clips can be applied after sticky displacement");
+        assert_eq!(cache.layer_count(), 2, "no surface for the clip pushes");
+        for y in [0.0, 19.0, 32.0, 66.0, 103.0, 109.0, 117.0, 124.0, 0.0] {
+            assert_matches_complete_raster(
+                &cache,
+                &display,
+                Color::WHITE,
+                PhysicalPoint { x: 0.0, y },
+                "clipped sticky",
+            );
+        }
+        assert_eq!(cache.stats().bands_rasterized, 2);
+        items[1].command =
+            DisplayCommand::PushClip(ClipShape::Rect(PhysicalRect::new(2.5, 24.0, 60.0, 90.0)));
+        assert!(
+            CompositorCache::from_display_list(Arc::new(list(viewport, items)), Color::WHITE)
+                .is_none()
+        );
     }
 
     #[test]

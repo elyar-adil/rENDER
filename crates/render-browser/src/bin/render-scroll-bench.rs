@@ -259,6 +259,8 @@ fn main() {
     );
     json.insert("initial_bands", initial.bands_rasterized.to_string());
     json.insert("final_bands", final_stats.bands_rasterized.to_string());
+    json.insert("initial_cached_bytes", initial.cached_bytes.to_string());
+    json.insert("final_cached_bytes", final_stats.cached_bytes.to_string());
     json.insert(
         "scroll_bands_rasterized",
         (final_stats.bands_rasterized - initial.bands_rasterized).to_string(),
@@ -283,6 +285,8 @@ fn main() {
         "full_raster_us_per_frame",
         "initial_bands",
         "final_bands",
+        "initial_cached_bytes",
+        "final_cached_bytes",
         "scroll_bands_rasterized",
         "scroll_frames_without_new_bands",
     ];

@@ -447,6 +447,36 @@ impl Surface {
         self.content_bounds_in(None)
     }
 
+    /// Remove transparent margins from an already painted, pixel-aligned
+    /// source. Derive the extent from pixels so glyph overhangs and shadows
+    /// survive even when they extend beyond display-item bounds.
+    pub(super) fn trim_transparent_edges(&mut self) -> PhysicalPoint {
+        let Some((x, y, width, height)) = self.content_bounds() else {
+            *self = Self::new(0, 0, Color::TRANSPARENT);
+            return PhysicalPoint::default();
+        };
+        if (width, height) == (self.width, self.height) {
+            return PhysicalPoint::default();
+        }
+        // Move rows upwards in place. No unread row can overlap an earlier
+        // destination, and copy_within handles overlap within a row.
+        for row in 0..height as usize {
+            let start = (y as usize + row) * self.width as usize + x as usize;
+            let dest = row * width as usize;
+            if start != dest {
+                self.pixels.copy_within(start..start + width as usize, dest);
+            }
+        }
+        self.pixels.truncate(width as usize * height as usize);
+        self.pixels.shrink_to_fit();
+        self.width = width;
+        self.height = height;
+        PhysicalPoint {
+            x: u32_to_f32(x),
+            y: u32_to_f32(y),
+        }
+    }
+
     /// Tight non-transparent bounds inside `area` (or the whole surface when
     /// `None`).
     ///
@@ -2113,6 +2143,7 @@ impl<'a> RasterState<'a> {
                 parent,
                 &layer,
                 bounds,
+                false,
                 translate_x,
                 translate_y,
                 opacity,
@@ -5241,6 +5272,36 @@ pub fn composite_surface(
     )
 }
 
+/// A retained band can prove opacity once when it enters the cache. Only
+/// whole-pixel translations at full opacity can skip checking each row.
+pub(super) fn composite_cached_surface(
+    destination: &mut Surface,
+    source: &Surface,
+    opaque: bool,
+    transform: Transform2D,
+    opacity: f32,
+    clip: Option<PhysicalRect>,
+    control: Option<&dyn RasterControl>,
+) -> bool {
+    if opaque
+        && opacity >= 1.0
+        && let Some((x, y)) = integer_translation(&transform)
+    {
+        return blit_translated(
+            destination,
+            source,
+            (0, 0, source.width(), source.height()),
+            true,
+            x,
+            y,
+            opacity,
+            clip,
+            control,
+        );
+    }
+    composite_surface(destination, source, transform, opacity, clip, control)
+}
+
 /// Composites one cached layer surface and limits bilinear sampling to
 /// `source_clip`, a rectangle in the reference offscreen's coordinates.
 ///
@@ -5278,6 +5339,7 @@ pub fn composite_surface_with_source_clip(
             destination,
             source,
             bounds,
+            false,
             x + source_offset.x as i64,
             y + source_offset.y as i64,
             opacity,
@@ -5375,11 +5437,14 @@ fn rectangle_clip_cells(clip: &ClipRegion) -> Option<PhysicalRect> {
     {
         return None;
     }
-    let mut rect = clip.rect;
-    rect.origin.x = rect.origin.x.ceil();
-    rect.origin.y = rect.origin.y.ceil();
-    rect.size.width = rect.right().ceil() - rect.origin.x;
-    rect.size.height = rect.bottom().ceil() - rect.origin.y;
+    let left = clip.rect.origin.x.ceil();
+    let top = clip.rect.origin.y.ceil();
+    let rect = PhysicalRect::new(
+        left,
+        top,
+        clip.rect.right().ceil() - left,
+        clip.rect.bottom().ceil() - top,
+    );
     (rect.size.width > 0.0 && rect.size.height > 0.0).then_some(rect)
 }
 
@@ -5467,6 +5532,7 @@ fn composite_clip_shapes_translated(
             destination,
             source,
             (0, 0, source.width(), source.height()),
+            false,
             translate_x,
             translate_y,
             opacity,
@@ -5671,6 +5737,7 @@ fn blit_translated(
     destination: &mut Surface,
     source: &Surface,
     source_bounds: (u32, u32, u32, u32),
+    known_opaque: bool,
     translate_x: i64,
     translate_y: i64,
     opacity: f32,
@@ -5707,7 +5774,7 @@ fn blit_translated(
     let source_width = usize::try_from(source_width).expect("source width fits usize");
     let copy_width = usize::try_from(column_end - column_start).expect("blit width fits usize");
     for source_y in row_start..row_end {
-        if control.is_some_and(|control| control.is_cancelled() && source_y % 64 == 0) {
+        if source_y % 64 == 0 && control.is_some_and(RasterControl::is_cancelled) {
             return false;
         }
         let destination_y = source_y + translate_y;
@@ -5722,7 +5789,8 @@ fn blit_translated(
         let source_row = &source.pixels()[source_start..source_start + copy_width];
         let destination_row =
             &mut destination.pixels_mut()[destination_start..destination_start + copy_width];
-        if opacity >= 1.0 && source_row.iter().all(|color| color.alpha == u8::MAX) {
+        if opacity >= 1.0 && (known_opaque || source_row.iter().all(|color| color.alpha == u8::MAX))
+        {
             destination_row.copy_from_slice(source_row);
             continue;
         }
@@ -8693,6 +8761,30 @@ mod tests {
                 .iter()
                 .all(|pixel| *pixel == Color::WHITE)
         );
+    }
+
+    #[test]
+    fn deferred_rectangle_clips_round_each_original_edge_independently() {
+        let source = Surface::new(10, 10, Color::BLACK);
+        let mut destination = Surface::new(10, 10, Color::WHITE);
+        let shapes = [ClipShape::Rect(PhysicalRect::new(1.25, 2.25, 4.5, 3.5))];
+        assert!(super::composite_surface_with_clip_shapes(
+            &mut destination,
+            &source,
+            Transform2D::default(),
+            1.0,
+            &shapes,
+            None,
+        ));
+        for y in 0..10 {
+            for x in 0..10 {
+                let inside = (2..6).contains(&x) && (3..6).contains(&y);
+                assert_eq!(
+                    destination.pixel(x, y),
+                    Some(if inside { Color::BLACK } else { Color::WHITE })
+                );
+            }
+        }
     }
 
     /// An integer translation is blitted directly, so the fast row path must

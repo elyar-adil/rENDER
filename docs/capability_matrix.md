@@ -194,16 +194,43 @@ while scroll jobs run on a separate thread and commit only the presentable surfa
 longer waits behind a full render. Top-level `filter` and `mask` layers are retained too: a
 filtered/masked layer becomes one effect surface (not independent bands) so blur/drop-shadow can
 cross band boundaries, and its filter, mask, transform and opacity are applied in complete-raster
-order. Non-normal blending, ambient clips crossing a layer, nested sticky, and effects beyond the
-8192x4096/4.2M-pixel safety ceiling still use the complete raster. Twelve core tests compare
+order. A sticky layer can inherit pixel-aligned document rectangles. The clip moves with the
+page while the sticky offset follows the containing block. Nested sticky scopes, other clip
+shapes around sticky content, non-normal blending, and effects beyond the 8192x4096/4.2M-pixel
+safety ceiling still use the complete raster. Core tests compare
 composited pixels with a full raster, pin band reuse over twenty 16px scroll frames, and cover
 fixed content away from the origin, sticky displacement at five scroll offsets, scale/rotation,
 blur across band boundaries, gradient masks, filter+opacity+transform, and viewport-space
 filter/mask layers. One dedicated-worker test runs twenty scroll frames on a non-caller thread and
 records per-frame timing; a browser test blocks the render worker for the whole test and still
-commits a scroll frame. `cargo run --release -p render-browser --bin render-scroll-bench` reports
-**2.23ms/frame retained vs 5.87ms/frame full raster** with **116/120 frames rasterizing no new
-band**. The compositor worker presents through a `PlatformPresenter` sink directly:
+commits a scroll frame. The desktop worker replays the accepted paint scene for fractional
+physical offsets to preserve glyph and clip coverage.
+
+**Retained pixel storage.** Fixed layers with an identity transform and no effects keep
+only the nontransparent bounding box after the initial raster. Empty bands retain metadata
+only. The compositor checks opacity when caching a translation layer so a full-opacity
+integer translation can copy opaque rows directly. Transformed sources keep the padding
+needed for interpolation.
+
+Run `cargo run --locked --release -p render-browser --bin render-scroll-bench` to reproduce
+the 800 × 600 scene with a fixed header, sticky bar, opacity and rotated layers. The benchmark
+warms the first frame and scrolls 120 frames in 16-pixel steps. A local Windows comparison
+on 2026-12-28 used nine alternating runs of each build. Times are medians of the per-run
+means. Both builds rasterized four additional bands during the scroll.
+
+| Metric | Before | After |
+|---|---:|---:|
+| Retained composition per frame | 1.473 ms | 0.909 ms |
+| Complete raster per frame | 1.973 ms | 2.001 ms |
+| Pixel bytes after warm-up (`initial_cached_bytes`) | 6,360,404 | 4,619,604 |
+| Pixel bytes after scrolling (`final_cached_bytes`) | 12,627,220 | 10,886,420 |
+
+The byte counts exclude transient surfaces and metadata. The first raster still uses a
+viewport-sized fixed surface. In seven separate alternating runs, the median peak working
+set of the benchmark process fell from 20,832,256 to 19,111,936 bytes. This fixture does
+not measure whole-browser memory or native presentation latency.
+
+The compositor worker presents through a `PlatformPresenter` sink directly.
 `cargo run --release -p render-browser --bin render-compositor-bench` completes and presents
 **120/120 scroll frames during a 500ms simulated render-worker block** (mean 1.72ms, mean platform
 present 253us). A real shell page containing a fixed header, a sticky nav and a rotated card logs
