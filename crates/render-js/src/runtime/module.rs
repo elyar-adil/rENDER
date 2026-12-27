@@ -36,6 +36,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::Arc;
 
 /// The host's source of modules (ECMA-262 16.2.1.10 `HostLoadImportedModule`).
 ///
@@ -116,9 +117,9 @@ pub(super) struct ImportRef {
 #[derive(Debug)]
 pub(super) struct ModuleRecord {
     pub(super) environment: Environment,
-    info: ModuleInfo,
-    statements: Rc<Vec<Statement>>,
-    source: Rc<str>,
+    info: Arc<ModuleInfo>,
+    statements: Arc<Vec<Statement>>,
+    source: Arc<str>,
     /// Module specifier as written -> key of the module it resolves to.
     resolutions: BTreeMap<String, String>,
     status: Status,
@@ -250,15 +251,14 @@ impl JsRuntime {
             }
         }
         let environment: Environment = Rc::new(RefCell::new(record));
-        let statements = Rc::new(script.statements.clone());
-        let has_tla = statements_have_suspend(&statements);
+        let has_tla = statements_have_suspend(&script.statements);
         self.modules_mut().insert(
             key.to_owned(),
             ModuleRecord {
                 environment: environment.clone(),
                 info,
-                statements: statements.clone(),
-                source: Rc::from(script.source()),
+                statements: Arc::clone(&script.statements),
+                source: Arc::clone(&script.source),
                 resolutions,
                 status: Status::Unlinked,
                 evaluation_error: None,
@@ -277,7 +277,7 @@ impl JsRuntime {
         );
         let suspended = self.suspend_scopes();
         let saved = std::mem::replace(&mut self.environment, vec![environment]);
-        let result = self.instantiate_statements(&statements);
+        let result = self.instantiate_statements(&script.statements);
         self.environment = saved;
         self.resume_scopes(suspended);
         result
@@ -965,15 +965,11 @@ impl JsRuntime {
     /// `InitializeEnvironment` (ECMA-262 16.2.1.6.4): every indirect export and
     /// named import must resolve to one binding, and namespace imports are bound.
     fn initialize_environment(&mut self, key: &str) -> Result<(), JsError> {
-        let (indirect, imports, environment) = {
+        let (info, environment) = {
             let record = &self.modules()[key];
-            (
-                record.info.indirect_exports.clone(),
-                record.info.imports.clone(),
-                record.environment.clone(),
-            )
+            (Arc::clone(&record.info), Rc::clone(&record.environment))
         };
-        for export in &indirect {
+        for export in &info.indirect_exports {
             match self.resolve_export(key, &export.exported, &mut Vec::new()) {
                 Resolution::Null | Resolution::Ambiguous => {
                     return Err(JsError::syntax(
@@ -990,7 +986,7 @@ impl JsRuntime {
                 Resolution::Binding { .. } => {}
             }
         }
-        for entry in &imports {
+        for entry in &info.imports {
             let target = self.modules()[key].resolutions[&entry.request].clone();
             if entry.phase == ImportPhase::Source {
                 return Err(JsError::syntax(
@@ -1499,5 +1495,44 @@ pub(super) fn read_binding(environment: &Environment, local: &str) -> Result<JsV
             "cannot access {local} before initialization"
         ))),
         BindingRead::Absent => Err(JsError::reference(format!("{local} is not defined"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Arc, BTreeMap, CompiledScript, JsRuntime, Rc};
+    use crate::RuntimeLimits;
+    use render_html::parse_document;
+
+    #[test]
+    fn declared_modules_share_compiled_code_but_own_their_bindings() {
+        let mut parsed = parse_document("<!doctype html>");
+        let mut runtime = JsRuntime::new(&parsed.dom);
+        let script = CompiledScript::compile_module(
+            "export let count = 0; count += 1;",
+            &RuntimeLimits::default(),
+        )
+        .unwrap();
+        for key in ["first", "second"] {
+            runtime
+                .declare_module(key, &script, BTreeMap::new())
+                .unwrap();
+            let record = &runtime.modules()[key];
+            assert!(Arc::ptr_eq(&record.info, script.module.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(&record.statements, &script.statements));
+            assert!(Arc::ptr_eq(&record.source, &script.source));
+        }
+        assert!(!Rc::ptr_eq(
+            &runtime.modules()["first"].environment,
+            &runtime.modules()["second"].environment
+        ));
+        drop(script);
+        for key in ["first", "second"] {
+            runtime.evaluate_module(&mut parsed.dom, key).unwrap();
+            assert_eq!(
+                super::read_binding(&runtime.modules()[key].environment, "count").unwrap(),
+                crate::JsValue::Number(1.0)
+            );
+        }
     }
 }

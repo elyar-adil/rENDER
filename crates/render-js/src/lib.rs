@@ -294,13 +294,15 @@ pub struct CompiledScript {
     /// Original source text, retained so runtimes can resolve error
     /// byte offsets into line/column positions.
     source: Arc<str>,
-    statements: Vec<Statement>,
+    /// Share the parser's existing allocation across module graphs and realms.
+    /// A slice conversion would copy the entire top-level statement buffer.
+    statements: Arc<Vec<Statement>>,
     /// Whether the script's own code is strict mode code (a `"use strict"`
     /// directive prologue, or a module). Strict code throws on assignments that
     /// sloppy code ignores.
     strict: bool,
     /// Import/export tables; `Some` only for scripts compiled as modules.
-    module: Option<module::ModuleInfo>,
+    module: Option<Arc<module::ModuleInfo>>,
     /// The URL the script was loaded from, when the embedder knows it. It
     /// names the script in uncaught-error events and stack frames.
     source_name: Option<String>,
@@ -319,7 +321,7 @@ impl CompiledScript {
         let (statements, strict) = parser::parse(Arc::clone(&source), tokens, limits)?;
         Ok(Self {
             source,
-            statements,
+            statements: Arc::new(statements),
             strict,
             module: None,
             source_name: None,
@@ -338,10 +340,10 @@ impl CompiledScript {
         let (statements, module) = parser::parse_module(Arc::clone(&source), tokens, limits)?;
         Ok(Self {
             source,
-            statements,
+            statements: Arc::new(statements),
             // Module code is always strict (ECMA-262 11.2.2).
             strict: true,
-            module: Some(module),
+            module: Some(Arc::new(module)),
             source_name: None,
         })
     }
@@ -467,19 +469,28 @@ mod tests {
     }
 
     #[test]
-    fn compiled_script_shares_source_with_its_functions_and_clones() {
+    fn compiled_script_clones_share_code_but_keep_independent_source_names() {
+        use std::sync::Arc;
+
         let text = "/* 文 */ function f(名) { return 名; } // ignored";
         let limits = RuntimeLimits::default();
         for script in [
             CompiledScript::compile(text, &limits).unwrap(),
             CompiledScript::compile_module(text, &limits).unwrap(),
         ] {
-            let cloned = script.clone();
-            assert!(std::sync::Arc::ptr_eq(&script.source, &cloned.source));
+            let mut cloned = script.clone();
+            cloned.set_source_name("https://example.org/copy.js");
+            assert_eq!(script.source_name(), None);
+            assert_eq!(cloned.source_name(), Some("https://example.org/copy.js"));
+            assert!(Arc::ptr_eq(&script.source, &cloned.source));
+            assert!(Arc::ptr_eq(&script.statements, &cloned.statements));
+            if let Some(info) = &script.module {
+                assert!(Arc::ptr_eq(info, cloned.module.as_ref().unwrap()));
+            }
             let [super::Statement::Function { source, .. }] = cloned.statements.as_slice() else {
                 panic!("expected a single function");
             };
-            assert!(std::sync::Arc::ptr_eq(&script.source, &source.text));
+            assert!(Arc::ptr_eq(&script.source, &source.text));
             assert_eq!(source.as_str(), "function f(名) { return 名; }");
         }
     }
