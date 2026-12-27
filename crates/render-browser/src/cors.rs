@@ -13,7 +13,7 @@
 
 use render_core::js::{FetchCredentials, FetchOutcome, PendingFetch};
 use render_net::FetchResponse;
-use render_net::{FetchRequest, Header, HttpMethod, Url};
+use render_net::{ByteRange, FetchRequest, Header, HttpMethod, Url};
 
 /// What a page's promise rejects with when CORS refuses a response.
 pub const BLOCKED_MESSAGE: &str = "network: blocked by the CORS policy";
@@ -312,6 +312,7 @@ pub struct Policy {
     origin: String,
     credentials: FetchCredentials,
     inline_media: bool,
+    media: bool,
     unsafe_names: Vec<String>,
 }
 
@@ -349,6 +350,24 @@ impl Transfer {
             .then(|| preflight_request(&url, &origin, method, &unsafe_names));
         let mut actual = FetchRequest::new(method, url.clone()).with_accept("*/*");
         for (name, value) in headers {
+            if media && name.eq_ignore_ascii_case("range") {
+                // Only native media loads supply this bounded interval. A
+                // typed range bypasses the full-entity cache and survives
+                // redirects without duplicating the Range header.
+                let Some((start, end)) =
+                    value.strip_prefix("bytes=").and_then(|s| s.split_once('-'))
+                else {
+                    return Err("network: invalid media range".into());
+                };
+                let range = start
+                    .parse::<u64>()
+                    .ok()
+                    .zip(end.parse::<u64>().ok())
+                    .and_then(|(start, end)| ByteRange::inclusive(start, end).ok())
+                    .ok_or("network: invalid media range")?;
+                actual = actual.with_byte_range(range);
+                continue;
+            }
             actual = if name.eq_ignore_ascii_case("accept") {
                 actual.with_accept(value)
             } else {
@@ -369,6 +388,7 @@ impl Transfer {
             credentials: pending.credentials,
             unsafe_names,
             inline_media,
+            media,
         };
         if policy.use_cookies(cross) {
             actual = decorate(actual);
@@ -434,10 +454,33 @@ impl Policy {
                 return Err(BLOCKED_MESSAGE.to_owned());
             }
         }
+        let headers = if self.media {
+            // Internal media consumers need byte offsets and validators,
+            // including when a CORS-authorized server does not expose them
+            // to script. No response headers are forwarded to page code.
+            response
+                .headers
+                .iter()
+                .filter(|header| {
+                    matches!(
+                        header.name.to_ascii_lowercase().as_str(),
+                        "content-range" | "etag" | "last-modified"
+                    )
+                })
+                .map(|header| {
+                    (
+                        header.name.clone(),
+                        String::from_utf8_lossy(&header.value).into_owned(),
+                    )
+                })
+                .collect()
+        } else {
+            exposed_headers(&response.headers, cross, include)
+        };
         Ok(FetchOutcome {
             status: response.status.as_u16(),
             status_text: String::new(),
-            headers: exposed_headers(&response.headers, cross, include),
+            headers,
             body: response.body,
         })
     }
@@ -490,6 +533,86 @@ mod tests {
         ));
         let repeated = vec![("Accept".to_owned(), "a".repeat(128)); 9];
         assert_eq!(preflight_header_names(&repeated), ["accept"]);
+    }
+
+    #[test]
+    fn native_media_ranges_bypass_cache_without_changing_author_fetch_visibility() {
+        let page = Url::parse("https://app.example.test/page").unwrap();
+        let request = PendingFetch {
+            id: 1,
+            url: "https://video.example.test/movie.mp4".into(),
+            method: "GET".into(),
+            headers: pairs(&[("Range", "bytes=1024-2047")]),
+            body: None,
+            credentials: FetchCredentials::SameOrigin,
+        };
+        let transfer = Transfer::prepare(&page, &request, true, |request| request).unwrap();
+        assert!(transfer.preflight.is_none());
+        assert_eq!(
+            transfer.actual.byte_range,
+            Some(ByteRange::Inclusive {
+                start: 1024,
+                end: 2047
+            })
+        );
+        assert!(
+            !transfer
+                .actual
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("range"))
+        );
+        let headers = [
+            header("Content-Range", "bytes 1024-2047/4096"),
+            header("ETag", "opaque"),
+        ];
+        assert!(exposed_headers(&headers, true, false).is_empty());
+        let url = Url::parse(&request.url).unwrap();
+        let mut response = FetchResponse {
+            requested_url: url.clone(),
+            final_url: url.clone(),
+            redirect_chain: vec![url],
+            redirects: vec![],
+            status: render_net::HttpStatus::from_u16(206),
+            headers: headers.to_vec(),
+            content_type: None,
+            body: vec![0; 1024],
+        };
+        assert_eq!(
+            transfer
+                .policy
+                .finish(response.clone(), |_, _| {})
+                .unwrap_err(),
+            BLOCKED_MESSAGE
+        );
+        response
+            .headers
+            .push(header("Access-Control-Allow-Origin", "*"));
+        response
+            .headers
+            .push(header("Set-Cookie", "not-for-script=1"));
+        let native = transfer
+            .policy
+            .finish(response.clone(), |_, _| {
+                panic!("cross-origin credentials omitted")
+            })
+            .unwrap();
+        assert_eq!(
+            native.headers,
+            pairs(&[
+                ("Content-Range", "bytes 1024-2047/4096"),
+                ("ETag", "opaque")
+            ])
+        );
+        let author = Transfer::prepare(&page, &request, false, |request| request).unwrap();
+        assert!(
+            author
+                .policy
+                .finish(response, |_, _| {})
+                .unwrap()
+                .headers
+                .is_empty()
+        );
     }
 
     #[test]

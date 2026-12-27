@@ -50,6 +50,7 @@ pub mod decoder;
 pub mod demuxer;
 pub mod fragmented;
 pub mod present;
+pub(crate) mod progressive;
 pub mod source_buffer;
 pub mod source_registry;
 pub mod stream;
@@ -248,6 +249,7 @@ pub struct VideoPipeline {
     audio: Option<audio_output::PlaybackAudio>,
     track: DemuxedTrack,
     container: Vec<u8>,
+    progressive: Option<progressive::RangeWindow>,
     /// A fragmented stream owns its retained bytes inside the incremental
     /// parser. Progressive MP4 retains the original container instead.
     fragmented: Option<FragmentedVideoParser>,
@@ -345,6 +347,7 @@ impl VideoPipeline {
             audio: None,
             track,
             container,
+            progressive: None,
             fragmented,
             next_sample: 0,
             flushed: false,
@@ -661,7 +664,11 @@ impl VideoPipeline {
             samples_without_picture += 1;
             let index = self.next_sample;
             let sample = self.track.samples[index];
-            let start = usize::try_from(sample.offset).map_err(|_| {
+            if self.progressive_starved() {
+                return Ok(None);
+            }
+            let base = self.progressive.as_ref().map_or(0, |window| window.start);
+            let start = usize::try_from(sample.offset - base).map_err(|_| {
                 VideoError::Container("sample offset exceeds addressable bytes".to_owned())
             })?;
             let container = self
@@ -677,7 +684,7 @@ impl VideoPipeline {
                         sample.size
                     ))
                 })?;
-            let payload = container[start..end].to_vec();
+            let payload = &container[start..end];
             if !self.decoder_ready {
                 self.decoder.configure(self.track.avc_config()?)?;
                 self.decoder_ready = true;
@@ -690,7 +697,7 @@ impl VideoPipeline {
                 .map(Vec::as_slice)
                 .collect();
             let access_unit =
-                avc::avcc_sample_to_annex_b(&payload, config.nal_length_size, &parameter_sets)?;
+                avc::avcc_sample_to_annex_b(payload, config.nal_length_size, &parameter_sets)?;
             let pictures = self.decoder.decode(&access_unit, sample)?;
             self.store_pictures(pictures)?;
             self.next_sample += 1;

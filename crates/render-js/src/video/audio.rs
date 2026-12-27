@@ -122,9 +122,10 @@ impl AudioTrack {
         self.rate
     }
 
-    fn decode(&mut self, bytes: &[u8], index: usize) -> Option<()> {
+    fn decode(&mut self, bytes: &[u8], base: usize, index: usize) -> Option<()> {
         let sample = self.samples.get(index)?;
-        let data = bytes.get(sample.offset..sample.offset.checked_add(sample.size)?)?;
+        let start = sample.offset.checked_sub(base)?;
+        let data = bytes.get(start..start.checked_add(sample.size)?)?;
         if data.is_empty() || data[0] >> 5 == 7 {
             // A packet starting with ID_END contains no channel element.
             return None;
@@ -154,12 +155,28 @@ impl AudioTrack {
         Some(())
     }
 
-    pub(crate) fn render(&mut self, bytes: &[u8], start_seconds: f64, frames: usize) -> Vec<f32> {
+    #[cfg(test)]
+    fn render(&mut self, bytes: &[u8], start_seconds: f64, frames: usize) -> Vec<f32> {
+        self.render_window(bytes, 0, start_seconds, frames)
+    }
+
+    pub(super) fn render_window(
+        &mut self,
+        bytes: &[u8],
+        base: u64,
+        start_seconds: f64,
+        frames: usize,
+    ) -> Vec<f32> {
         let frames = frames.min(MAX_FRAMES);
         // Match the video decoder boundary. A panicking codec must never be
         // reused after unwinding over a malformed stream.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.render_inner(bytes, start_seconds, frames)
+            self.render_inner(
+                bytes,
+                usize::try_from(base).unwrap_or(usize::MAX),
+                start_seconds,
+                frames,
+            )
         }))
         .unwrap_or_else(|_| {
             self.samples.clear();
@@ -168,7 +185,13 @@ impl AudioTrack {
         })
     }
 
-    fn render_inner(&mut self, bytes: &[u8], start_seconds: f64, frames: usize) -> Vec<f32> {
+    fn render_inner(
+        &mut self,
+        bytes: &[u8],
+        base: usize,
+        start_seconds: f64,
+        frames: usize,
+    ) -> Vec<f32> {
         let mut output = vec![0.0; frames * 2];
         if !start_seconds.is_finite() || frames == 0 {
             return output;
@@ -200,7 +223,12 @@ impl AudioTrack {
                 continue;
             }
             let unit = &self.samples[index];
-            if unit.offset.saturating_add(unit.size) > bytes.len() {
+            if unit
+                .offset
+                .checked_sub(base)
+                .and_then(|start| start.checked_add(unit.size))
+                .is_none_or(|end| end > bytes.len())
+            {
                 self.cached = None;
                 continue;
             }
@@ -211,10 +239,10 @@ impl AudioTrack {
                     self.decoder.reset();
                     self.cached = None;
                     for prior in index.saturating_sub(2)..index {
-                        let _ = self.decode(bytes, prior);
+                        let _ = self.decode(bytes, base, prior);
                     }
                 }
-                if self.decode(bytes, index).is_none() {
+                if self.decode(bytes, base, index).is_none() {
                     self.cached = None;
                     continue;
                 }

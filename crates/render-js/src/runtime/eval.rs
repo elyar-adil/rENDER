@@ -6518,7 +6518,8 @@ impl JsRuntime {
                     });
                 }
                 "paused" | "ended" | "currentTime" | "duration" | "readyState" | "volume"
-                | "playbackRate" | "muted" | "autoplay" | "loop" | "controls"
+                | "networkState" | "currentSrc" | "seeking" | "error" | "videoWidth"
+                | "videoHeight" | "playbackRate" | "muted" | "autoplay" | "loop" | "controls"
                     if super::nested::is_html_element(dom, node, "video")
                         || super::nested::is_html_element(dom, node, "audio") =>
                 {
@@ -6526,11 +6527,15 @@ impl JsRuntime {
                         |name: &str| dom.attribute(node, name).ok().flatten().is_some();
                     return Ok(match property {
                         "paused" => JsValue::Boolean(true),
-                        "ended" | "loop" => JsValue::Boolean(false),
+                        "ended" | "seeking" => JsValue::Boolean(false),
+                        "loop" => JsValue::Boolean(boolean_attribute("loop")),
+                        "error" => JsValue::Null,
+                        "currentSrc" => JsValue::String("".into()),
                         "muted" => JsValue::Boolean(boolean_attribute("muted")),
                         "autoplay" => JsValue::Boolean(boolean_attribute("autoplay")),
                         "controls" => JsValue::Boolean(boolean_attribute("controls")),
-                        "currentTime" | "readyState" => JsValue::Number(0.0),
+                        "currentTime" | "readyState" | "networkState" | "videoWidth"
+                        | "videoHeight" => JsValue::Number(0.0),
                         "duration" => JsValue::Number(f64::NAN),
                         "volume" | "playbackRate" => JsValue::Number(1.0),
                         _ => JsValue::Undefined,

@@ -547,6 +547,10 @@ impl super::VideoPipeline {
         Ok(())
     }
 
+    pub(crate) const fn uses_background_decode(&self) -> bool {
+        self.background_enabled
+    }
+
     pub(crate) fn abort_background_decode(&mut self) {
         if self.background_enabled {
             self.background = None;
@@ -558,7 +562,9 @@ impl super::VideoPipeline {
         if !self.background_enabled {
             return Ok(match self.decode_next_frame()? {
                 Some(frame) => FramePoll::Frame(frame),
-                None if self.is_fragmented_open() => FramePoll::Starved,
+                None if self.is_fragmented_open() || self.progressive_starved() => {
+                    FramePoll::Starved
+                }
                 None => FramePoll::Exhausted,
             });
         }
@@ -674,6 +680,9 @@ impl super::VideoPipeline {
         {
             return Ok(FramePoll::Pending);
         }
+        if self.progressive_starved() {
+            return Ok(FramePoll::Starved);
+        }
         if self.next_sample >= self.track.samples.len() {
             if self.is_fragmented_open() {
                 return Ok(FramePoll::Starved);
@@ -705,7 +714,11 @@ impl super::VideoPipeline {
                 break;
             }
             let sample = self.track.samples[self.next_sample];
-            let start = usize::try_from(sample.offset).map_err(|_| {
+            if self.progressive_starved() {
+                break;
+            }
+            let base = self.progressive.as_ref().map_or(0, |window| window.start);
+            let start = usize::try_from(sample.offset - base).map_err(|_| {
                 VideoError::Container("sample offset exceeds addressable bytes".into())
             })?;
             let container = self.fragmented.as_ref().map_or(
@@ -992,6 +1005,48 @@ mod tests {
             frames.push(frame);
         }
         frames
+    }
+
+    #[test]
+    fn ranged_background_avc_resumes_after_starvation_and_matches_the_complete_file() {
+        use crate::video::progressive::MediaRange;
+        let _guard = TEST_WORKERS.lock().unwrap();
+        let movie = include_bytes!("../../tests/fixtures/progressive-avc-silent.mp4");
+        let mut synchronous = VideoPipeline::open(movie).unwrap();
+        let count = synchronous.track().samples[1].offset as usize;
+        let reference = collect_sync(&mut synchronous);
+        let initial = MediaRange {
+            start: 0,
+            end: count as u64 - 1,
+            total: movie.len() as u64,
+        };
+        let mut worker = VideoPipeline::open_progressive_range(
+            movie[..count].to_vec(),
+            initial,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        worker.start_playback();
+        let mut actual = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(Instant::now() < deadline);
+            match worker.poll_presentation_frame().unwrap() {
+                FramePoll::Frame(frame) => actual.push(packed_readback(frame)),
+                FramePoll::Pending => thread::sleep(Duration::from_millis(1)),
+                FramePoll::Exhausted => panic!("missing data cannot be EOS"),
+                FramePoll::Starved => break,
+            }
+        }
+        let request = worker.request_media_range().unwrap();
+        assert_eq!(request.start, count as u64);
+        worker
+            .supply_media_range(request, movie[count..].to_vec(), None)
+            .unwrap();
+        actual.extend(collect_background(&mut worker));
+        assert_eq!(actual, reference);
     }
 
     #[test]

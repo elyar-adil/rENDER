@@ -613,7 +613,13 @@ impl VideoPipeline {
                     self.presentation.exhausted = true;
                     return true;
                 }
-                Err(_) => {
+                Err(error) => {
+                    if self.presentation.profile.is_some() {
+                        eprintln!(
+                            "render-video-profile decode error at sample {}: {error}",
+                            self.next_sample
+                        );
+                    }
                     self.background = None;
                     self.presentation.failed = true;
                     return false;

@@ -3253,9 +3253,13 @@ pub(crate) struct VideoElementState {
     /// `play()` promises awaiting media readiness, resolved (or rejected)
     /// when the pending load settles. GC roots through `mark_host`.
     pub(super) pending_play_promises: Vec<VideoPlayPromise>,
-    pub(super) mse_initial_seek: bool,
-    pub(super) mse_waiting: bool,
-    pub(super) mse_playing_task_queued: bool,
+    /// First decoder preroll is not a script-visible seek.
+    pub(super) initial_seek: bool,
+    /// Only the next metadata request is retained; no copy of the prefix.
+    pub(super) index_probe: Option<crate::video::progressive::MetadataProbe>,
+    pub(super) waiting_for_media: bool,
+    pub(super) autoplay_cancelled: bool,
+    pub(super) playing_task: Option<u64>,
 }
 
 /// One `play()` promise awaiting media readiness: the promise record index
@@ -5975,6 +5979,44 @@ impl Realm {
             "buffered",
             crate::runtime::builtins::media_source::MseOp::VideoBuffered,
         );
+        Self::mse_getter(
+            objects,
+            function_prototype,
+            media_element,
+            "seekable",
+            crate::runtime::builtins::media_source::MseOp::VideoSeekable,
+        );
+        if let Some(JsValue::Object(constructor)) = objects[media_element.0]
+            .properties
+            .get("constructor")
+            .map(|descriptor| descriptor.value.clone())
+        {
+            for (name, value) in [
+                ("NETWORK_EMPTY", 0.0),
+                ("NETWORK_IDLE", 1.0),
+                ("NETWORK_LOADING", 2.0),
+                ("NETWORK_NO_SOURCE", 3.0),
+                ("HAVE_NOTHING", 0.0),
+                ("HAVE_METADATA", 1.0),
+                ("HAVE_CURRENT_DATA", 2.0),
+                ("HAVE_FUTURE_DATA", 3.0),
+                ("HAVE_ENOUGH_DATA", 4.0),
+            ] {
+                for target in [constructor, media_element] {
+                    objects[target.0].properties.insert(
+                        name.to_owned(),
+                        PropertyDescriptor {
+                            getter: None,
+                            setter: None,
+                            value: JsValue::Number(value),
+                            writable: false,
+                            enumerable: true,
+                            configurable: false,
+                        },
+                    );
+                }
+            }
+        }
         for (interface, _) in HTML_ELEMENT_INTERFACES {
             if *interface == "HTMLMediaElement" {
                 continue;

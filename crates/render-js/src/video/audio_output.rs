@@ -23,7 +23,7 @@ pub(super) struct PlaybackAudio {
 impl VideoPipeline {
     pub(crate) fn install_audio(&mut self, open: AudioOutputFactory) {
         if self.fragmented.is_none()
-            && let Some(track) = AudioTrack::open(&self.container)
+            && let Some(track) = self.progressive_metadata().and_then(AudioTrack::open)
         {
             self.audio = Some(PlaybackAudio {
                 track,
@@ -81,7 +81,10 @@ impl VideoPipeline {
         if frames == 0 {
             return;
         }
-        let samples = audio.track.render(&self.container, next, frames);
+        let base = self.progressive.as_ref().map_or(0, |window| window.start);
+        let samples = audio
+            .track
+            .render_window(&self.container, base, next, frames);
         device.write(&samples);
         audio.next = Some(next + frames as f64 / f64::from(rate));
     }
@@ -111,6 +114,39 @@ mod tests {
         fn clear(&mut self) {
             OUTPUT.with(|v| v.borrow_mut().1.clear());
         }
+    }
+
+    #[test]
+    fn aac_and_avc_share_the_same_progressive_window() {
+        use crate::video::progressive::MediaRange;
+        let bytes = super::super::audio::test_signal();
+        let count = super::super::demux_h264_track(&bytes).unwrap().samples[1].offset as usize;
+        let initial = MediaRange {
+            start: 0,
+            end: count as u64 - 1,
+            total: bytes.len() as u64,
+        };
+        let mut video = VideoPipeline::open_progressive_range(
+            bytes[..count].to_vec(),
+            initial,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        video.install_audio(|_| Some(Box::new(Capture)));
+        video.start_playback();
+        video.seek_to(0.0);
+        let request = video.request_media_range().unwrap();
+        video
+            .supply_media_range(request, bytes[count..].to_vec(), None)
+            .unwrap();
+        video.advance_playback(std::time::Duration::ZERO, false);
+        assert!(video.current_frame_timestamp().is_some());
+        Capture.clear();
+        video.advance_audio(1.0);
+        OUTPUT.with(|output| assert!(output.borrow().1.iter().any(|s| s.abs() > 0.01)));
+        video.pause_playback();
     }
 
     #[test]

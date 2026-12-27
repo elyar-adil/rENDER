@@ -303,7 +303,7 @@ pub struct JsRuntime {
     audio_output: Option<crate::video::AudioOutputFactory>,
     media_source_registry: crate::video::source_registry::MediaSourceRegistry,
     media_source_observed_revision: Option<DomRevision>,
-    media_source_constructed: bool,
+    media_tasks_active: bool,
     /// Per-event dispatch state, present only while the event is dispatched.
     event_flags: BTreeMap<ObjectId, types::EventFlags>,
     click_in_progress: BTreeSet<NodeId>,
@@ -616,7 +616,7 @@ impl JsRuntime {
             audio_output: None,
             media_source_registry: crate::video::source_registry::MediaSourceRegistry::default(),
             media_source_observed_revision: None,
-            media_source_constructed: false,
+            media_tasks_active: false,
             event_flags: BTreeMap::new(),
             click_in_progress: BTreeSet::new(),
             event_handlers: BTreeMap::new(),
@@ -923,11 +923,11 @@ impl JsRuntime {
         std::mem::take(&mut self.pending_microtasks)
     }
 
-    /// Only a document that has actually constructed a media source needs
-    /// to trace MSE jobs in its ready task queue (including after detach).
+    /// Only documents that have queued media work need to trace jobs on the
+    /// media task source, including events that survive a detach.
     #[must_use]
     pub const fn uses_media_source_tasks(&self) -> bool {
-        self.media_source_constructed
+        self.media_tasks_active
     }
 
     /// A pending MSE job requires a media task wake, even on an idle page.
@@ -1662,10 +1662,10 @@ impl JsRuntime {
                 .dispatch_mse_event(dom, target, &event_type)
                 .map(|()| JsValue::Undefined),
             JsMicrotask::MediaSourceVideoEvent(receiver, generation, event_type) => self
-                .dispatch_mse_video_event(dom, receiver, generation, &event_type)
+                .dispatch_video_task(dom, receiver, generation, &event_type)
                 .map(|()| JsValue::Undefined),
             JsMicrotask::MediaSourcePlaying(receiver, generation) => self
-                .notify_mse_playing(dom, receiver, generation)
+                .notify_video_playing(dom, receiver, generation)
                 .map(|()| JsValue::Undefined),
             JsMicrotask::MediaSourceAppend(buffer) => self
                 .complete_mse_append(dom, buffer)

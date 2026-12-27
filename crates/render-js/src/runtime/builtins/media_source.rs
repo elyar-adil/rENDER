@@ -23,6 +23,7 @@ pub(crate) enum MseOp {
     RangeStart,
     RangeEnd,
     VideoBuffered,
+    VideoSeekable,
 }
 
 // Explicit experimental native-only AV1 admission. Verify a bounded
@@ -193,7 +194,7 @@ impl JsRuntime {
         self.media_source_registry
             .register(source, realm)
             .map_err(|e| self.mse_registry_error(e))?;
-        self.media_source_constructed = true;
+        self.media_tasks_active = true;
         for (name, active) in [("sourceBuffers", false), ("activeSourceBuffers", true)] {
             let list = self
                 .realm
@@ -644,15 +645,14 @@ impl JsRuntime {
                     end
                 }))
             }
-            MseOp::VideoBuffered => {
+            MseOp::VideoBuffered | MseOp::VideoSeekable => {
                 let range = self.video_pipeline(receiver).and_then(|pipeline| {
                     let p = pipeline.borrow();
-                    p.fragmented_buffered_range().or_else(|| {
-                        (!p.is_fragmented())
-                            .then_some(p.track().info.duration_seconds)
-                            .flatten()
-                            .map(|duration| (0.0, duration))
-                    })
+                    if operation == MseOp::VideoSeekable {
+                        p.seekable_range()
+                    } else {
+                        p.buffered_range()
+                    }
                 });
                 self.mse_time_ranges(range)
             }
