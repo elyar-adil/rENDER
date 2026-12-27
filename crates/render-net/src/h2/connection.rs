@@ -285,6 +285,9 @@ pub struct H2Connection<S> {
     /// timeout in the middle of a frame leaves the partial bytes here, and the
     /// next poll resumes at the same frame boundary.
     read_buffer: Vec<u8>,
+    /// Frames already consumed from the prefix. Compact only when another
+    /// socket read is needed, even when a TLS record holds many small frames.
+    read_offset: usize,
     goaway: Option<(StreamId, ErrorCode, Vec<u8>)>,
     stats: H2Stats,
 }
@@ -322,6 +325,7 @@ impl<S: Read + Write> H2Connection<S> {
             conn_recv_window: INITIAL_CONNECTION_WINDOW,
             pending_inbound: None,
             read_buffer: Vec::new(),
+            read_offset: 0,
             goaway: None,
             stats: H2Stats::default(),
         };
@@ -391,6 +395,7 @@ impl<S: Read + Write> H2Connection<S> {
     ///
     /// Frames for other multiplexed streams are decoded into their own buffers
     /// and are available to later `read_response` calls for those streams.
+    /// Like `take_response`, this consumes the completed stream.
     ///
     /// # Errors
     ///
@@ -405,10 +410,15 @@ impl<S: Read + Write> H2Connection<S> {
             )));
         }
         loop {
-            if let Some(response) = self.completed_response(stream_id)? {
+            if let Some(response) = self.take_response(stream_id)? {
                 return Ok(response);
             }
-            self.pump_one_frame()?;
+            if !self.poll_frame()? {
+                self.state = ConnectionState::Closed;
+                return Err(H2Error::Io(
+                    "timed out waiting for the next HTTP/2 frame".to_owned(),
+                ));
+            }
         }
     }
 
@@ -431,10 +441,12 @@ impl<S: Read + Write> H2Connection<S> {
     /// a protocol error) that makes the whole connection unusable.
     pub fn poll_frame(&mut self) -> Result<bool, H2Error> {
         self.ensure_open()?;
-        let Some(frame) = self.try_read_frame()? else {
-            return Ok(false);
+        let result = match self.try_read_frame() {
+            Ok(None) => return Ok(false),
+            Ok(Some(frame)) => self.handle_frame(&frame),
+            Err(error) => Err(error),
         };
-        match self.handle_frame(&frame) {
+        match result {
             Ok(()) => Ok(true),
             Err(error) => {
                 self.report_error(&error);
@@ -468,11 +480,27 @@ impl<S: Read + Write> H2Connection<S> {
             self.streams.remove(&stream_id);
             return Err(error);
         }
-        let Some(response) = self.completed_response(stream_id)? else {
-            return Ok(None);
+        let std::collections::hash_map::Entry::Occupied(entry) = self.streams.entry(stream_id)
+        else {
+            return Err(H2Error::InvalidRequest(format!("unknown {stream_id}")));
         };
-        self.streams.remove(&stream_id);
-        Ok(Some(response))
+        if !entry.get().end_stream_received {
+            return Ok(None);
+        }
+        // Move the buffers out of the map under the pool lock. Copying a large
+        // response here would also block unrelated streams on this connection.
+        let stream = entry.remove();
+        let status = stream.response_status.ok_or_else(|| H2Error::Stream {
+            stream_id,
+            code: ErrorCode::ProtocolError,
+            detail: "response ended without a final :status".to_owned(),
+        })?;
+        Ok(Some(H2Response {
+            stream_id,
+            status,
+            headers: stream.response_headers,
+            body: stream.body,
+        }))
     }
 
     /// The response status once the final response headers have arrived.
@@ -778,10 +806,11 @@ impl<S: Read + Write> H2Connection<S> {
     /// connection owns the unparsed prefix instead.
     fn try_read_frame(&mut self) -> Result<Option<Frame>, H2Error> {
         loop {
-            if self.read_buffer.len() >= 9 {
-                let length = (u32::from(self.read_buffer[0]) << 16)
-                    | (u32::from(self.read_buffer[1]) << 8)
-                    | u32::from(self.read_buffer[2]);
+            let unread = &self.read_buffer[self.read_offset..];
+            if unread.len() >= 9 {
+                let length = (u32::from(unread[0]) << 16)
+                    | (u32::from(unread[1]) << 8)
+                    | u32::from(unread[2]);
                 if length > self.config.max_frame_size {
                     self.state = ConnectionState::Closed;
                     return Err(H2Error::Frame(FrameError::connection(
@@ -793,15 +822,19 @@ impl<S: Read + Write> H2Connection<S> {
                     )));
                 }
                 let total = 9 + usize::try_from(length).unwrap_or(usize::MAX);
-                if self.read_buffer.len() >= total {
-                    let bytes: Vec<u8> = self.read_buffer.drain(..total).collect();
+                if unread.len() >= total {
+                    self.read_offset += total;
                     self.stats.frames_read += 1;
-                    let frame = Frame::decode(&bytes, self.config.max_frame_size)
+                    let frame = Frame::decode(&unread[..total], self.config.max_frame_size)
                         .map_err(H2Error::Frame)?;
                     return Ok(Some(frame));
                 }
             }
 
+            if self.read_offset != 0 {
+                self.read_buffer.drain(..self.read_offset);
+                self.read_offset = 0;
+            }
             let mut chunk = [0_u8; 16 * 1024];
             match self.io.read(&mut chunk) {
                 Ok(0) => {
@@ -1255,29 +1288,6 @@ impl<S: Read + Write> H2Connection<S> {
             other => other,
         };
         Ok(())
-    }
-
-    fn completed_response(&self, stream_id: StreamId) -> Result<Option<H2Response>, H2Error> {
-        let stream = self
-            .streams
-            .get(&stream_id)
-            .ok_or_else(|| H2Error::InvalidRequest(format!("unknown {stream_id}")))?;
-        if !stream.end_stream_received {
-            return Ok(None);
-        }
-        let Some(status) = stream.response_status else {
-            return Err(H2Error::Stream {
-                stream_id,
-                code: ErrorCode::ProtocolError,
-                detail: "response ended without a final :status".to_owned(),
-            });
-        };
-        Ok(Some(H2Response {
-            stream_id,
-            status,
-            headers: stream.response_headers.clone(),
-            body: stream.body.clone(),
-        }))
     }
 
     fn report_error(&mut self, error: &H2Error) {

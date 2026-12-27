@@ -275,6 +275,7 @@ fn loopback_get_returns_huffman_headers_and_body() {
         Some(&b"huffman"[..])
     );
     assert_eq!(response.body, b"hello h2");
+    assert!(client.streams.is_empty(), "a read consumes the stream");
     assert!(client.stats().frames_read > 0);
     assert_eq!(client.stats().priority_frames_ignored, 1);
     assert_eq!(client.stats().goaway_sent, 0);
@@ -516,6 +517,102 @@ fn multiplexes_two_requests_with_out_of_order_responses() {
     assert_eq!(second_response.body, b"second");
 
     server.join().expect("server thread");
+}
+
+#[test]
+fn blocking_reads_route_other_streams_errors_and_release_their_buffers() {
+    let (address, server) = spawn_server(|stream| {
+        let mut server = TestServer::new(stream);
+        server.handshake(&[]);
+        let (first, _, _) = server.read_request();
+        let (second, _, _) = server.read_request();
+        server.write_frame(&Frame::rst_stream(second, ErrorCode::Cancel));
+        server.send_response(first, 200, &[], &[b"still open"], false);
+        server.drain_window_updates(1);
+    });
+    let mut client = connect(address);
+    let first = client
+        .send_request(&H2Request::get("example.test", "/a"))
+        .unwrap();
+    let second = client
+        .send_request(&H2Request::get("example.test", "/b"))
+        .unwrap();
+    assert_eq!(client.read_response(first).unwrap().body, b"still open");
+    assert_eq!(
+        client.read_response(second),
+        Err(H2Error::StreamReset {
+            stream_id: second,
+            code: ErrorCode::Cancel,
+        })
+    );
+    assert!(client.stream_errors.is_empty());
+    assert!(client.streams.is_empty());
+    assert!(!client.is_closed());
+    server.join().unwrap();
+}
+
+#[test]
+fn polling_keeps_partial_frames_and_moves_the_completed_body() {
+    // Deterministic boundaries: the first read holds two frames and part of a
+    // third, then one timeout splits its header and another splits its data.
+    struct SplitReads(std::collections::VecDeque<Vec<u8>>);
+    impl Read for SplitReads {
+        fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+            let bytes = self.0.pop_front().expect("unexpected read");
+            if bytes.is_empty() {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            dst[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+    }
+    impl Write for SplitReads {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let id = StreamId::new(1);
+    let mut bytes = Vec::new();
+    Frame::settings(Vec::new()).write_to(&mut bytes).unwrap();
+    Frame::headers(id, false, true, None, vec![0x88])
+        .write_to(&mut bytes)
+        .unwrap();
+    let start = bytes.len();
+    Frame::data(id, true, b"abcdef".to_vec())
+        .write_to(&mut bytes)
+        .unwrap();
+    let io = SplitReads(
+        [
+            bytes[..start + 4].to_vec(),
+            Vec::new(),
+            bytes[start + 4..start + 10].to_vec(),
+            Vec::new(),
+            bytes[start + 10..].to_vec(),
+        ]
+        .into(),
+    );
+    let mut client = H2Connection::connect(io, H2Config::default()).unwrap();
+    assert_eq!(
+        client
+            .send_request(&H2Request::get("example.test", "/"))
+            .unwrap(),
+        id
+    );
+    assert!(client.poll_frame().unwrap());
+    assert_eq!(client.response_status(id), Some(200));
+    for _ in 0..2 {
+        assert!(!client.poll_frame().unwrap());
+        assert!(client.take_response(id).unwrap().is_none());
+    }
+    assert!(client.poll_frame().unwrap());
+    let buffer = client.streams[&id].body.as_ptr();
+    let response = client.take_response(id).unwrap().unwrap();
+    assert_eq!(response.body, b"abcdef");
+    assert_eq!(buffer, response.body.as_ptr());
+    assert!(client.streams.is_empty());
 }
 
 #[test]

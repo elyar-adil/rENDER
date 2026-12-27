@@ -812,7 +812,7 @@ fn decode_frame(
     let (header, kind) = match frame_type {
         FrameType::Data => {
             validate_stream(stream_id, frame_type)?;
-            let data = strip_padding(flags, &payload)?;
+            let data = strip_padding(flags, payload)?;
             (
                 FrameHeader {
                     length,
@@ -825,7 +825,7 @@ fn decode_frame(
         }
         FrameType::Headers => {
             validate_stream(stream_id, frame_type)?;
-            let body = strip_padding(flags, &payload)?;
+            let body = strip_padding(flags, payload)?;
             let (priority, fragment) = parse_priority(flags, stream_id, body)?;
             (
                 FrameHeader {
@@ -927,7 +927,7 @@ fn decode_frame(
         }
         FrameType::PushPromise => {
             validate_stream(stream_id, frame_type)?;
-            let body = strip_padding(flags, &payload)?;
+            let body = strip_padding(flags, payload)?;
             if body.len() < 4 {
                 return Err(FrameError::connection(
                     ErrorCode::FrameSizeError,
@@ -1099,9 +1099,9 @@ fn require_length(length: u32, expected: u32, frame_type: FrameType) -> Result<(
     }
 }
 
-fn strip_padding(flags: u8, payload: &[u8]) -> Result<Vec<u8>, FrameError> {
+fn strip_padding(flags: u8, mut payload: Vec<u8>) -> Result<Vec<u8>, FrameError> {
     if flags & FLAG_PADDED == 0 {
-        return Ok(payload.to_vec());
+        return Ok(payload);
     }
     let Some((&padding_length, rest)) = payload.split_first() else {
         return Err(FrameError::connection(
@@ -1116,7 +1116,10 @@ fn strip_padding(flags: u8, payload: &[u8]) -> Result<Vec<u8>, FrameError> {
             "padding is longer than the frame payload",
         ));
     }
-    Ok(rest[..rest.len() - padding_length].to_vec())
+    let len = rest.len() - padding_length;
+    payload.copy_within(1..=len, 0);
+    payload.truncate(len);
+    Ok(payload)
 }
 
 fn parse_priority(
