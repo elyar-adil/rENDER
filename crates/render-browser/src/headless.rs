@@ -44,8 +44,8 @@ use render_core::image::{
 use render_core::import_map::ImportMap;
 use render_core::interaction::{FormEnctype, FormMethod, plan_form_submission};
 use render_core::js::{
-    DocumentReadyState, DynamicModuleUnit, ElementRect, FetchCredentials, FetchOutcome,
-    FormSubmissionRequest, HistoryRequest, PendingFetch,
+    DocumentReadyState, DynamicModuleUnit, ElementRect, FetchCredentials, FormSubmissionRequest,
+    HistoryRequest, PendingFetch,
 };
 use render_core::layout::{LayoutOptions, PhysicalSize};
 use render_core::module_graph::{ModuleGraph, module_key};
@@ -55,9 +55,10 @@ use render_core::paint::{CompositorCache, Surface};
 use render_core::script::ScriptDiscoveryLimits;
 use render_net::{
     BatchOptions, CancelToken, CookieJar, DEFAULT_PER_ORIGIN_CONCURRENCY, FetchConfig,
-    FetchRequest, FetchResult, Header, HttpMethod, HttpProxyConfig, HttpTransport, Url,
+    FetchRequest, FetchResult, HttpMethod, HttpProxyConfig, HttpTransport, Url,
 };
 
+use crate::cors;
 use crate::font_backend::SystemFontBackend;
 use crate::font_faces::{
     DocumentFontLoader, FontFetchPlan, SystemFontFaceInstaller, apply_font_batch,
@@ -286,14 +287,17 @@ pub fn write_surface_png(surface: &Surface, path: &Path) -> io::Result<()> {
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
+// Keep the initiating document's policy with the response until settlement.
+type PageFetchResult = Result<(cors::Policy, render_net::FetchResponse), render_net::FetchError>;
+
 /// Keep at most one HTTP/1.1 origin's worth of response bodies alive, including
 /// completed transfers waiting for earlier cookies to be committed. A session
 /// may host many documents, each with its own fetch id namespace.
 struct PageFetchQueue {
     waiting: VecDeque<PendingFetch>,
     active: VecDeque<PageFetch>,
-    sender: mpsc::Sender<(u64, FetchResult)>,
-    receiver: mpsc::Receiver<(u64, FetchResult)>,
+    sender: mpsc::Sender<(u64, PageFetchResult)>,
+    receiver: mpsc::Receiver<(u64, PageFetchResult)>,
     cancel: CancelToken,
 }
 
@@ -313,7 +317,7 @@ impl Default for PageFetchQueue {
 impl PageFetchQueue {
     /// Cookie writes (including redirect hops) are committed in submission
     /// order. Independent responses can pass an earlier stalled connection.
-    fn take_ready(&mut self, wait: Duration) -> Option<(u64, FetchCredentials, FetchResult)> {
+    fn take_ready(&mut self, wait: Duration) -> Option<(u64, PageFetchResult)> {
         if self.active.is_empty() {
             return None;
         }
@@ -323,7 +327,7 @@ impl PageFetchQueue {
                 fetch.result.as_ref().is_some_and(|result| {
                     i == 0
                         || fetch.credentials == FetchCredentials::Omit
-                        || !result.as_ref().is_ok_and(|response| {
+                        || !result.as_ref().is_ok_and(|(_, response)| {
                             response
                                 .headers
                                 .iter()
@@ -333,7 +337,7 @@ impl PageFetchQueue {
                 })
             }) {
                 let fetch = self.active.remove(index)?;
-                return Some((fetch.id, fetch.credentials, fetch.result?));
+                return Some((fetch.id, fetch.result?));
             }
             let (id, result) = self.receiver.recv_timeout(delay).ok()?;
             self.active.iter_mut().find(|fetch| fetch.id == id)?.result = Some(result);
@@ -351,7 +355,7 @@ impl Drop for PageFetchQueue {
 struct PageFetch {
     id: u64,
     credentials: FetchCredentials,
-    result: Option<FetchResult>,
+    result: Option<PageFetchResult>,
 }
 
 struct HeadlessSession {
@@ -1300,7 +1304,7 @@ impl HeadlessSession {
             let id = request.id;
             let credentials = request.credentials;
             let result = self
-                .start_page_fetch(request)
+                .start_page_fetch(&request)
                 .err()
                 .map(|error| Err(render_net::FetchError::Transport(error)));
             self.fetch_queue.active.push_back(PageFetch {
@@ -1312,13 +1316,21 @@ impl HeadlessSession {
         }
         let mut wait = wait.min(self.deadline.saturating_duration_since(Instant::now()));
         while !self.expired() {
-            let Some((id, credentials, result)) = self.fetch_queue.take_ready(wait) else {
+            let Some((id, result)) = self.fetch_queue.take_ready(wait) else {
                 break;
             };
             if self.expired() {
                 break;
             }
-            let outcome = self.page_fetch_outcome(id, credentials, result);
+            let outcome =
+                result
+                    .map_err(|error| error.to_string())
+                    .and_then(|(policy, response)| {
+                        policy.finish(response, |url, field| {
+                            let _ = self.cookies.set_cookie(url, field);
+                        })
+                    });
+            self.sync_cookies();
             wait = Duration::ZERO;
             if let Err(error) = self.page.settle_fetch(id, outcome) {
                 self.script_runtime_errors = self.script_runtime_errors.saturating_add(1);
@@ -1335,83 +1347,36 @@ impl HeadlessSession {
         activity
     }
 
-    fn start_page_fetch(&self, request: PendingFetch) -> Result<(), String> {
-        let target = Url::parse(&request.url)
-            .map_err(|error| format!("fetch URL {:?} is invalid: {error}", request.url))?;
-        let method = HttpMethod::from_wire(&request.method)
-            .ok_or_else(|| format!("unsupported fetch method {:?}", request.method))?;
-        let same_origin = self.base_url.origin() == target.origin();
-        let mut outgoing = FetchRequest::new(method, target).with_accept("*/*");
-        for (name, value) in request.headers {
-            if !is_forbidden_request_header(&name) {
-                outgoing = outgoing.with_header(name, value);
-            }
-        }
-        if !same_origin {
-            outgoing = outgoing.with_header("Origin", self.base_url.origin().ascii_serialization());
-        }
-        if let Some(body) = request.body {
-            outgoing = outgoing.with_body(body.into_bytes());
-        }
-        let send_cookies = match request.credentials {
-            FetchCredentials::Omit => false,
-            FetchCredentials::SameOrigin => same_origin,
-            FetchCredentials::Include => true,
-        };
-        if send_cookies {
-            outgoing = self.cookies.decorate_request(outgoing);
-        }
+    fn start_page_fetch(&self, request: &PendingFetch) -> Result<(), String> {
+        let id = request.id;
+        let transfer = cors::Transfer::prepare(
+            &self.base_url,
+            request,
+            self.page.runtime().is_pending_video_fetch(request.id),
+            |outgoing| self.cookies.decorate_request(outgoing),
+        )?;
         let sender = self.fetch_queue.sender.clone();
         let transport = self.transport.clone();
         let cancel = self.fetch_queue.cancel.clone();
         std::thread::Builder::new()
             .name("headless-fetch".to_owned())
             .spawn(move || {
-                let _ = sender.send((request.id, transport.fetch(&outgoing, &cancel)));
+                let result = (|| {
+                    if let Some(options) = transfer.preflight {
+                        let response = transport.fetch(&options, &cancel)?;
+                        if !transfer.policy.permits(&response, &transfer.actual) {
+                            return Err(render_net::FetchError::Transport(
+                                cors::BLOCKED_MESSAGE.to_owned(),
+                            ));
+                        }
+                    }
+                    let response = transport.fetch(&transfer.actual, &cancel)?;
+                    Ok((transfer.policy, response))
+                })();
+                let _ = sender.send((id, result));
             })
             .map_err(|error| error.to_string())?;
         Ok(())
-    }
-
-    fn page_fetch_outcome(
-        &mut self,
-        id: u64,
-        credentials: FetchCredentials,
-        result: FetchResult,
-    ) -> Result<FetchOutcome, String> {
-        let response = result.map_err(|error| error.to_string())?;
-        let origin = self.base_url.origin();
-        let include = credentials == FetchCredentials::Include;
-        let inline_media = response.requested_url.scheme() == "data"
-            && self.page.runtime().is_pending_video_fetch(id);
-        let mut cross_origin = false;
-        for (url, headers) in response
-            .redirects
-            .iter()
-            .map(|hop| (&hop.url, &hop.headers))
-            .chain(std::iter::once((&response.final_url, &response.headers)))
-        {
-            cross_origin |= !inline_media && url.origin() != origin;
-            if include || (!cross_origin && credentials == FetchCredentials::SameOrigin) {
-                for header in headers {
-                    if header.name.eq_ignore_ascii_case("set-cookie")
-                        && let Ok(value) = std::str::from_utf8(&header.value)
-                    {
-                        let _ = self.cookies.set_cookie(url, value);
-                    }
-                }
-            }
-            if cross_origin && !cors_response_allows(headers, &self.base_url, include) {
-                return Err(BLOCKED_BY_CORS.to_owned());
-            }
-        }
-        self.sync_cookies();
-        Ok(FetchOutcome {
-            status: response.status.as_u16(),
-            status_text: String::new(),
-            headers: exposed_response_headers(&response.headers, cross_origin, include),
-            body: response.body,
-        })
     }
 
     fn service_dynamic_imports(&mut self) -> bool {
@@ -2371,112 +2336,6 @@ fn module_outcome(result: FetchResult) -> Result<(Url, String), String> {
         )),
         Err(error) => Err(error.to_string()),
     }
-}
-
-fn is_forbidden_request_header(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.starts_with("proxy-")
-        || name.starts_with("sec-")
-        || matches!(
-            name.as_str(),
-            "accept-charset"
-                | "accept-encoding"
-                | "access-control-request-headers"
-                | "access-control-request-method"
-                | "connection"
-                | "content-length"
-                | "cookie"
-                | "cookie2"
-                | "date"
-                | "dnt"
-                | "expect"
-                | "host"
-                | "keep-alive"
-                | "origin"
-                | "referer"
-                | "set-cookie"
-                | "te"
-                | "trailer"
-                | "transfer-encoding"
-                | "upgrade"
-                | "via"
-        )
-}
-
-const BLOCKED_BY_CORS: &str = "network: blocked by the CORS policy";
-
-fn cors_response_allows(headers: &[Header], page_url: &Url, include: bool) -> bool {
-    let single_value = |name: &str| {
-        let mut values = headers
-            .iter()
-            .filter(|header| header.name.eq_ignore_ascii_case(name));
-        let first = std::str::from_utf8(&values.next()?.value).ok()?.trim();
-        values.next().is_none().then_some(first)
-    };
-    match single_value("access-control-allow-origin") {
-        Some("*") => !include,
-        Some(origin) if origin == page_url.origin().ascii_serialization() => {
-            !include || single_value("access-control-allow-credentials") == Some("true")
-        }
-        _ => false,
-    }
-}
-
-fn exposed_response_headers(
-    headers: &[Header],
-    cross_origin: bool,
-    include: bool,
-) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .filter(|header| {
-            !header.name.eq_ignore_ascii_case("set-cookie")
-                && !header.name.eq_ignore_ascii_case("set-cookie2")
-        })
-        .filter(|header| {
-            !cross_origin
-                || is_safelisted_response_header(&header.name)
-                || list_allows(
-                    headers,
-                    "access-control-expose-headers",
-                    &header.name,
-                    !include,
-                )
-        })
-        .map(|header| {
-            (
-                header.name.clone(),
-                String::from_utf8_lossy(&header.value).into_owned(),
-            )
-        })
-        .collect()
-}
-
-fn is_safelisted_response_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "cache-control"
-            | "content-language"
-            | "content-length"
-            | "content-type"
-            | "expires"
-            | "last-modified"
-            | "pragma"
-    )
-}
-
-fn list_allows(headers: &[Header], list_name: &str, item: &str, wildcard: bool) -> bool {
-    headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case(list_name))
-        .flat_map(|header| {
-            String::from_utf8_lossy(&header.value)
-                .split(',')
-                .map(str::trim)
-                .map(str::to_owned)
-                .collect::<Vec<_>>()
-        })
-        .any(|candidate| (wildcard && candidate == "*") || candidate.eq_ignore_ascii_case(item))
 }
 
 fn runtime_limits() -> render_core::js::RuntimeLimits {

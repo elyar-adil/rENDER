@@ -2950,6 +2950,7 @@ fn headless_app_with_render_worker(
         activity: render_browser::home::HomeActivity::default(),
         popup: None,
         tabs,
+        closed_tabs: std::collections::VecDeque::new(),
         pages: HashMap::new(),
         fonts,
         render_worker,
@@ -3126,6 +3127,102 @@ fn browser_shortcuts_focus_the_address_and_accept_ime_after_page_editing() {
     app.handle_keyboard(&pressed_character("w"));
     assert_eq!(app.tabs.active_id(), first);
     assert_eq!(app.editor.text(), PAGE_URL);
+}
+
+#[test]
+fn reopen_tab_shortcut_uses_fresh_documents_and_original_positions() {
+    use render_browser::model::TabIntent;
+    let (mut app, first, _) = headless_search_app();
+    click_search_box(&mut app);
+    app.handle_keyboard(&pressed_character("s"));
+    app.handle_tab_intent(TabIntent::New);
+    let middle = app.tabs.active_id();
+    app.navigate_target(middle, NavigationTarget::Settings, HistoryMode::Push);
+    app.handle_tab_intent(TabIntent::New);
+    let last = app.tabs.active_id();
+    app.handle_tab_intent(TabIntent::Close(middle));
+    app.handle_tab_intent(TabIntent::Close(first));
+    assert_eq!(app.tabs.active_id(), last);
+
+    app.modifiers = browser_primary() | ModifiersState::SHIFT | ModifiersState::ALT;
+    app.handle_keyboard(&pressed_character("T"));
+    assert_eq!(app.tabs.tabs().len(), 1);
+    app.modifiers = browser_primary() | ModifiersState::SHIFT;
+    app.handle_keyboard(&pressed_character("T"));
+    let restored = app.tabs.active_id();
+    assert_ne!(restored, first);
+    assert_eq!(app.editor.text(), PAGE_URL);
+    assert!(app.content_editor.is_none());
+    assert_eq!(app.pages[&restored].history.len(), 1);
+    assert_ne!(
+        app.pages[&restored].navigation.committed().html,
+        SEARCH_PAGE_HTML
+    );
+
+    app.handle_keyboard(&pressed_character("t"));
+    let settings = app.tabs.active_id();
+    assert_ne!(settings, middle);
+    assert_eq!(app.editor.text(), "render://settings");
+    assert_eq!(app.pages[&settings].history.len(), 1);
+    assert_eq!(
+        app.tabs.tabs().iter().map(|tab| tab.id).collect::<Vec<_>>(),
+        [restored, settings, last]
+    );
+    app.handle_keyboard(&pressed_character("t"));
+    assert_eq!(app.tabs.active_id(), settings);
+    assert_eq!(app.tabs.tabs().len(), 3);
+}
+
+#[test]
+fn reopen_tab_menu_skips_empty_history_and_restores_the_last_tab() {
+    let (mut app, tab) = headless_app_with("<p>one");
+    install_pointer_fixture(&mut app, tab, 1.0);
+    let serial = app.pages[&tab].document_serial;
+    for empty in [true, false] {
+        app.modifiers = ModifiersState::ALT;
+        app.handle_keyboard(&pressed_character("f"));
+        app.modifiers = ModifiersState::empty();
+        for _ in 0..3 {
+            app.handle_keyboard(&pressed_named(NamedKey::ArrowDown));
+        }
+        app.handle_keyboard(&pressed_named(NamedKey::Enter));
+        if empty {
+            // With no closed tabs and no history the third enabled row reloads.
+            assert_ne!(app.pages[&tab].document_serial, serial);
+            app.modifiers = browser_primary();
+            app.handle_keyboard(&pressed_character("w"));
+        }
+    }
+    assert!(app.popup.is_none());
+    assert!(app.closed_tabs.is_empty());
+    assert_ne!(app.tabs.active_id(), tab);
+    assert_eq!(app.editor.text(), PAGE_URL);
+}
+
+#[test]
+fn reopen_tab_keeps_bounded_routes_and_skips_credentials_or_inline_data() {
+    use render_browser::model::TabIntent;
+    let (mut app, _) = headless_app_with("<p>start");
+    let mut close = |address: &str| {
+        let tab = app.tabs.active_id();
+        app.pages.get_mut(&tab).unwrap().navigation.committed.target =
+            NavigationTarget::Url(Url::parse(address).unwrap());
+        app.handle_tab_intent(TabIntent::Close(tab));
+    };
+    for i in 0..18 {
+        close(&format!("https://example.test/app?q={i}#route"));
+    }
+    close("https://user:password@example.test/private");
+    close("data:text/plain,secret");
+    assert_eq!(app.closed_tabs.len(), 16);
+    assert_eq!(
+        app.closed_tabs.front().unwrap().1.display_address(),
+        "https://example.test/app?q=2#route"
+    );
+    assert_eq!(
+        app.closed_tabs.back().unwrap().1.display_address(),
+        "https://example.test/app?q=17#route"
+    );
 }
 
 #[test]

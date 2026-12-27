@@ -9,7 +9,6 @@ mod app_tests;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod audio;
 mod content_interaction;
-mod cors;
 mod diagnostics;
 mod fetch_handles;
 mod frame;

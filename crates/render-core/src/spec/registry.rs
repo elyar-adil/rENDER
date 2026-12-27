@@ -854,18 +854,11 @@ pub static CURRENT_FEATURES: &[FeatureDefinition] = &[
         specification: "Fetch Standard",
         section: "Fetching, CORS and HTTP-network fetch",
         status: SupportStatus::Partial,
-        notes: "`fetch` and `XMLHttpRequest` are implemented over a pooled transport \
-                that reuses connections, sets `.encoding` rather than relying on the \
-                brotli reader draining the length-delimited body, and reports a \
-                terminal outcome naming its phase and elapsed time for every request. \
-                CORS covers simple and preflighted requests with no credentials, \
-                checked on the final response of a redirect chain rather than at each \
-                hop. Not implemented: credentialed requests, `no-cors` semantics, \
-                preflight caching, streaming request and response bodies. HTTP/2 is \
-                rejected rather \
-                than absent: a pooled connection is removed from the pool while in use \
-                and `run` holds it for the whole request, so one connection carries one \
-                in-flight request, which is the exact inverse of multiplexing.",
+        notes: "Desktop and headless fetch and XMLHttpRequest share CORS preflight, \
+                credential and response header checks. Recorded redirect hops are checked \
+                after transport follows the chain. Redirect preflights, origin tainting, \
+                no-cors, preflight caching and streaming bodies remain incomplete. \
+                Direct HTTPS can use multiplexed HTTP/2 via ALPN with HTTP/1.1 fallback.",
         dependencies: &[EVENT_LOOP, URL_PARSER],
         tests: &[],
     },

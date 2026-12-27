@@ -90,6 +90,7 @@ impl BrowserApp {
             &[
                 (Command::NewTab, true),
                 (Command::CloseTab, true),
+                (Command::ReopenTab, !self.closed_tabs.is_empty()),
                 back,
                 forward,
                 reload,
@@ -143,6 +144,7 @@ impl BrowserApp {
         self.dismiss_popup();
         match command {
             Some(Command::NewTab) => self.handle_tab_intent(TabIntent::New),
+            Some(Command::ReopenTab) => self.reopen_closed_tab(),
             Some(Command::CloseTab) => {
                 self.handle_tab_intent(TabIntent::Close(self.tabs.active_id()));
             }

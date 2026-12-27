@@ -10,7 +10,6 @@ use crate::content_interaction;
 use crate::content_interaction::ContentNavigation;
 use crate::content_interaction::content_text_input_value;
 use crate::content_interaction::content_wrapper_control;
-use crate::cors;
 use crate::diagnostics::dump_debug_frame;
 use crate::diagnostics::log_completed_frame_debug;
 use crate::diagnostics::report_image_diagnostics;
@@ -83,6 +82,7 @@ use render_browser::compositor::CompositorWorker;
 use render_browser::compositor::PlatformPresenter;
 use render_browser::compositor::SharedPresenter;
 use render_browser::compositor::present_page;
+use render_browser::cors;
 use render_browser::editor::AddressCommand;
 use render_browser::editor::AddressEditor;
 use render_browser::editor::Clipboard;
@@ -149,6 +149,7 @@ use render_net::ProxyConfigErrorKind;
 use render_net::Url;
 use softbuffer::Context;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 pub(super) mod compiler;
 mod menus;
 pub(super) mod native_input;
@@ -236,21 +237,10 @@ pub(super) enum SettingsAction {
 
 /// What a page transfer does when the request it is waiting on completes.
 pub(super) enum PageFetchStage {
-    /// The response answers the page. For a cross-origin request, `origin` is
-    /// the page's origin, and the response is read only if CORS allows it.
-    Response {
-        origin: Option<String>,
-        /// Whether the exchange carried credentials (cookies).
-        credentials: bool,
-    },
-    /// A preflight for a cross-origin request that is not simple. The actual
-    /// request is sent only if the preflight allows it.
+    Response(cors::Policy),
     Preflight {
-        origin: String,
-        method: HttpMethod,
-        headers: Vec<(String, String)>,
+        policy: cors::Policy,
         actual: Box<FetchRequest>,
-        credentials: bool,
     },
 }
 
@@ -288,6 +278,9 @@ impl PresentationRetry {
     }
 }
 
+/// Window-local, memory-only. Each URL is also subject to the history byte limit.
+const CLOSED_TAB_LIMIT: usize = 16;
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "each flag tracks an independent input-pipeline stage: pointer, selection, focus"
@@ -296,6 +289,7 @@ pub(super) struct BrowserApp {
     pub(super) activity: render_browser::home::HomeActivity,
     pub(super) popup: Option<menus::OpenMenu>,
     pub(super) tabs: TabModel,
+    pub(super) closed_tabs: VecDeque<(usize, NavigationTarget)>,
     pub(super) pages: HashMap<TabId, PageState>,
     pub(super) fonts: Arc<SystemFontBackend>,
     pub(super) render_worker: PageRenderWorker,
@@ -544,6 +538,7 @@ impl BrowserApp {
             activity: render_browser::home::HomeActivity::default(),
             popup: None,
             tabs,
+            closed_tabs: VecDeque::new(),
             pages: HashMap::from([(active, PageState::new(initial))]),
             fonts,
             render_worker,
@@ -2385,6 +2380,7 @@ impl BrowserApp {
                     worker.cancel_tab(id.as_u64());
                 }
                 if let Some(mut page) = self.pages.remove(&id) {
+                    self.remember_closed_tab(id, &page.navigation.committed().target);
                     page.sync_local_storage(&mut self.storage);
                     page.sync_indexed_db(&mut self.storage);
                     page.cancel_pending();
@@ -2407,6 +2403,35 @@ impl BrowserApp {
             }
         }
         self.request_redraw();
+    }
+
+    /// Save the committed destination only. Never retain the document, history
+    /// state, pending form submission, embedded credentials or inline data.
+    fn remember_closed_tab(&mut self, id: TabId, target: &NavigationTarget) {
+        if let NavigationTarget::Url(url) = target
+            && (!matches!(url.scheme(), "http" | "https" | "file")
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.as_str().len()
+                    > render_core::navigation::NavigationLimits::default().max_url_bytes)
+        {
+            return;
+        }
+        let Some(index) = self.tabs.tabs().iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        if self.closed_tabs.len() == CLOSED_TAB_LIMIT {
+            self.closed_tabs.pop_front();
+        }
+        self.closed_tabs.push_back((index, target.clone()));
+    }
+
+    fn reopen_closed_tab(&mut self) {
+        let Some((index, target)) = self.closed_tabs.pop_back() else {
+            return;
+        };
+        self.address_menu = None;
+        self.open_destination_tab(target, index);
     }
 
     pub(super) fn sync_active_address(&mut self) {
@@ -2607,16 +2632,43 @@ impl BrowserApp {
         {
             return;
         }
+        self.open_destination_tab(NavigationTarget::Url(url), self.tabs.tabs().len());
+    }
+
+    fn open_destination_tab(&mut self, target: NavigationTarget, index: usize) {
         self.invalidate_native_input();
         self.close_content_editor();
         let id = self
             .tabs
             .apply(TabIntent::New)
             .expect("new tab creates an id");
-        let source = crate::page_source::network_start_source(url.clone());
+        if index < self.tabs.tabs().len() - 1 {
+            self.tabs.apply(TabIntent::Move { tab: id, index });
+        }
+        let source = match &target {
+            NavigationTarget::Home => self.session_home(),
+            NavigationTarget::Settings => settings_source(self.cache_clear_state, &self.proxy_ui),
+            NavigationTarget::Url(url) => crate::page_source::network_start_source(url.clone()),
+        };
+        self.tabs
+            .update(id, source.title.clone(), target.display_address());
         self.pages.insert(id, PageState::new(source));
-        self.start_network_navigation(id, url);
-        self.relayout_and_render(false);
+        match target {
+            NavigationTarget::Url(url) if url.scheme() == "file" => {
+                self.navigate_target(id, NavigationTarget::Url(url), HistoryMode::Current);
+            }
+            NavigationTarget::Url(url) => {
+                self.start_network_navigation(id, url);
+                self.relayout_and_render(false);
+            }
+            NavigationTarget::Home | NavigationTarget::Settings => {
+                self.sync_active_address();
+                if target == NavigationTarget::Home {
+                    self.select_address();
+                }
+                self.relayout_and_render(true);
+            }
+        }
         self.request_redraw();
     }
 
@@ -2775,135 +2827,43 @@ impl BrowserApp {
     /// The transport carries all standard methods with custom headers and
     /// request bodies.
     pub(super) fn submit_page_fetch(&mut self, tab: TabId, request: &PendingFetch) {
-        let Ok(url) = Url::parse(&request.url) else {
-            let Some(page) = self.pages.get_mut(&tab) else {
+        let Some(page) = self.pages.get_mut(&tab) else {
+            return;
+        };
+        let page_url = page.navigation.committed().target.history_url();
+        let transfer = cors::Transfer::prepare(
+            &page_url,
+            request,
+            page.page.runtime().is_pending_video_fetch(request.id),
+            |outgoing| self.cookies.decorate_request(outgoing),
+        );
+        let cors::Transfer {
+            policy,
+            actual,
+            preflight,
+        } = match transfer {
+            Ok(transfer) => transfer,
+            Err(error) => {
+                let _ = page.page.settle_fetch(request.id, Err(error));
                 return;
-            };
-            let _ = page
-                .page
-                .settle_fetch(request.id, Err("network: invalid request URL".to_owned()));
-            return;
-        };
-        let Some(method) = HttpMethod::from_wire(&request.method) else {
-            let Some(page) = self.pages.get_mut(&tab) else {
-                return;
-            };
-            let _ = page.page.settle_fetch(
-                request.id,
-                Err(format!("network: unknown method {}", request.method)),
-            );
-            return;
-        };
-        let Some(page_url) = self
-            .pages
-            .get(&tab)
-            .map(|page| page.navigation.committed().target.history_url())
-        else {
-            return;
-        };
-        let headers = cors::author_headers(&request.headers);
-        let mut fetch_request = FetchRequest::new(method, url.clone());
-        for (name, value) in &headers {
-            fetch_request = if name.eq_ignore_ascii_case("accept") {
-                fetch_request.with_accept(value.clone())
-            } else {
-                fetch_request.with_header(name.clone(), value.clone())
-            };
-        }
-        if let Some(body) = &request.body {
-            fetch_request = fetch_request.with_body(body.clone().into_bytes());
-        }
-        // Inline data media is consumed only by the internal decoder, not
-        // exposed as a script-readable cross-origin Fetch response.
-        let inline_media = url.scheme() == "data"
-            && self
-                .pages
-                .get(&tab)
-                .is_some_and(|page| page.page.runtime().is_pending_video_fetch(request.id));
-        let cross_origin = !inline_media && cors::is_cross_origin(&page_url, &url);
-        let include_credentials = match request.credentials {
-            render_core::js::FetchCredentials::Include => true,
-            render_core::js::FetchCredentials::SameOrigin => !cross_origin,
-            render_core::js::FetchCredentials::Omit => false,
-        };
-        if !cross_origin {
-            self.submit_local_page_fetch(tab, request.id, fetch_request, inline_media);
-            return;
-        }
-        // The default referrer policy is strict-origin-when-cross-origin:
-        // same-origin requests send the full URL, cross-origin ones only the
-        // origin. Cross-origin APIs behind bot protection commonly reject
-        // requests without it.
-        fetch_request = fetch_request.with_header("Referer", cors::referer(&page_url, &url));
-        // A cross-origin request sends cookies only when the page asked for
-        // credentials (XHR `withCredentials`, fetch `credentials: "include"`).
-        if include_credentials {
-            fetch_request = self.cookies.decorate_request(fetch_request);
-        }
-        if env::var_os("RENDER_DEBUG_FRAME").is_some() {
-            eprintln!(
-                "render-browser page fetch {url} credentials={:?} cookie={:?} headers={:?}",
-                request.credentials, fetch_request.cookie, fetch_request.headers
-            );
-            // A credentialed cross-origin request with no matching cookie is
-            // the shape that silently fails against cookie-gated APIs, so dump
-            // the jar to show whether the problem is the request or the store.
-            if include_credentials && fetch_request.cookie.is_none() {
-                eprintln!("render-browser cookie jar: {}", self.cookies.debug_dump());
             }
-        }
-        let origin = cors::page_origin(&page_url);
-        let fetch_request = fetch_request.with_header("Origin", origin.clone());
-        if cors::is_simple(method, &headers) {
-            let handle = self.submit_cached_fetch(fetch_request);
-            self.pending_fetches.push(PendingPageFetch {
-                tab,
-                id: request.id,
-                handle,
-                stage: PageFetchStage::Response {
-                    origin: Some(origin),
-                    credentials: include_credentials,
-                },
-            });
-        } else {
-            let preflight = cors::preflight_request(&url, &origin, method, &headers);
-            let handle = self.submit_cached_fetch(preflight);
-            self.pending_fetches.push(PendingPageFetch {
-                tab,
-                id: request.id,
-                handle,
-                stage: PageFetchStage::Preflight {
-                    origin,
-                    method,
-                    headers,
-                    actual: Box::new(fetch_request),
-                    credentials: include_credentials,
-                },
-            });
-        }
-    }
-
-    fn submit_local_page_fetch(
-        &mut self,
-        tab: TabId,
-        id: u64,
-        fetch_request: FetchRequest,
-        inline_media: bool,
-    ) {
-        let fetch_request = if inline_media {
-            fetch_request
-        } else {
-            self.cookies.decorate_request(fetch_request)
         };
-        let handle = self.submit_cached_fetch(fetch_request);
+        let (first, stage) = match preflight {
+            Some(options) => (
+                options,
+                PageFetchStage::Preflight {
+                    policy,
+                    actual: Box::new(actual),
+                },
+            ),
+            None => (actual, PageFetchStage::Response(policy)),
+        };
+        let handle = self.submit_cached_fetch(first);
         self.pending_fetches.push(PendingPageFetch {
             tab,
-            id,
+            id: request.id,
             handle,
-            stage: PageFetchStage::Response {
-                origin: None,
-                credentials: !inline_media,
-            },
+            stage,
         });
     }
 
@@ -4200,32 +4160,14 @@ impl BrowserApp {
                 Err(TryRecvError::Disconnected) => Err("network worker stopped".to_owned()),
             };
             match (pending.stage, completion) {
-                (
-                    PageFetchStage::Preflight {
-                        origin,
-                        method,
-                        headers,
-                        actual,
-                        credentials,
-                    },
-                    Ok(response),
-                ) => {
-                    if cors::preflight_allows(
-                        response.status.as_u16(),
-                        &response.headers,
-                        &origin,
-                        method,
-                        &headers,
-                    ) {
+                (PageFetchStage::Preflight { policy, actual }, Ok(response)) => {
+                    if policy.permits(&response, &actual) {
                         let handle = self.submit_cached_fetch(*actual);
                         waiting.push(PendingPageFetch {
                             tab: pending.tab,
                             id: pending.id,
                             handle,
-                            stage: PageFetchStage::Response {
-                                origin: Some(origin),
-                                credentials,
-                            },
+                            stage: PageFetchStage::Response(policy),
                         });
                     } else {
                         settled.push((
@@ -4235,20 +4177,15 @@ impl BrowserApp {
                         ));
                     }
                 }
-                (
-                    PageFetchStage::Response {
-                        origin,
-                        credentials,
-                    },
-                    Ok(response),
-                ) => {
-                    let outcome = self.page_fetch_outcome(origin.as_deref(), credentials, response);
+                (PageFetchStage::Response(policy), Ok(response)) => {
+                    let outcome = policy.finish(response, |url, field| {
+                        if let Err(issue) = self.cookies.set_cookie(url, field) {
+                            eprintln!("browser cookie rejected: {}", issue.message);
+                        }
+                    });
                     settled.push((pending.tab, pending.id, outcome));
                 }
-                (
-                    PageFetchStage::Preflight { .. } | PageFetchStage::Response { .. },
-                    Err(error),
-                ) => {
+                (_, Err(error)) => {
                     settled.push((pending.tab, pending.id, Err(error)));
                 }
             }
@@ -4267,10 +4204,6 @@ impl BrowserApp {
         errors
     }
 
-    /// What a page transfer settles with. A same-origin response updates the
-    /// cookie jar, as a navigation's does. A cross-origin response is refused
-    /// unless CORS allows the page to read it, and then exposes only the headers
-    /// CORS allows.
     /// Logs one completed page fetch, including the response body. Failures are
     /// always logged while frame debugging is on because they explain the page;
     /// successful exchanges are opt-in through `RENDER_DEBUG_FETCH` so a normal
@@ -4310,35 +4243,6 @@ impl BrowserApp {
                 );
             }
         }
-    }
-
-    fn page_fetch_outcome(
-        &mut self,
-        origin: Option<&str>,
-        credentials: bool,
-        response: FetchResponse,
-    ) -> Result<FetchOutcome, String> {
-        if let Some(origin) = origin {
-            let allowed = if credentials {
-                cors::response_allows_credentials(&response.headers, origin)
-            } else {
-                cors::response_allows(&response.headers, origin)
-            };
-            if !allowed {
-                return Err(cors::BLOCKED_MESSAGE.to_owned());
-            }
-        }
-        if origin.is_none() || credentials {
-            for issue in self.cookies.absorb_response(&response) {
-                eprintln!("browser cookie rejected: {}", issue.message);
-            }
-        }
-        Ok(FetchOutcome {
-            status: response.status.as_u16(),
-            status_text: String::new(),
-            headers: cors::exposed_headers(&response.headers, origin.is_some()),
-            body: response.body,
-        })
     }
 
     /// Drain dynamic `import()` requests, fetch their module graphs through
@@ -6647,6 +6551,10 @@ impl BrowserApp {
             }
             Key::Named(NamedKey::ArrowRight) if modifiers == ModifiersState::ALT => {
                 NavigationIntent::Forward
+            }
+            _ if modifiers == (primary | ModifiersState::SHIFT) && key_character_is(key, "t") => {
+                self.reopen_closed_tab();
+                return true;
             }
             _ if modifiers != primary => return false,
             _ if key_character_is(key, "r") => NavigationIntent::Reload,

@@ -79,11 +79,6 @@ impl ProfileCookies {
         self.jar.set_cookie(url, assignment)
     }
 
-    /// The persisted form of the jar, for diagnostics only.
-    pub(super) fn debug_dump(&self) -> String {
-        self.jar.to_store_text(unix_now())
-    }
-
     /// Absorb the `Set-Cookie` fields of a response, marking the store dirty only
     /// when the response actually carried one.
     pub(super) fn absorb_response(&mut self, response: &FetchResponse) -> Vec<CookieIssue> {

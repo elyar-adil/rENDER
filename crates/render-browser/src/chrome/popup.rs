@@ -10,6 +10,7 @@ use super::{
 pub enum Command {
     NewTab,
     CloseTab,
+    ReopenTab,
     Back,
     Forward,
     Reload,
@@ -26,6 +27,7 @@ impl Command {
         match self {
             Self::NewTab => "新建标签页",
             Self::CloseTab => "关闭标签页",
+            Self::ReopenTab => "恢复标签页",
             Self::Back => "后退",
             Self::Forward => "前进",
             Self::Reload => "刷新",
@@ -42,6 +44,7 @@ impl Command {
         let (mac, other) = match self {
             Self::NewTab => ("⌘T", "Ctrl+T"),
             Self::CloseTab => ("⌘W", "Ctrl+W"),
+            Self::ReopenTab => ("⇧⌘T", "Ctrl+Shift+T"),
             Self::Reload => ("⌘R", "Ctrl+R"),
             Self::Copy => ("⌘C", "Ctrl+C"),
             Self::Back => ("⌥←", "Alt+←"),
@@ -57,7 +60,7 @@ impl Command {
 
     fn group(self) -> u8 {
         match self {
-            Self::NewTab | Self::CloseTab => 0,
+            Self::NewTab | Self::CloseTab | Self::ReopenTab => 0,
             Self::Back | Self::Forward | Self::Reload | Self::Home => 1,
             Self::Copy | Self::CopyLink | Self::OpenLink => 2,
             Self::CopyAddress | Self::Settings => 3,
@@ -335,6 +338,19 @@ fn paint_icon(canvas: &mut Canvas<'_>, command: Command, bounds: Rect, scale: f3
             stroke(&[(4.5, -4.5), (-4.5, 4.5)]);
             return;
         }
+        Command::ReopenTab => {
+            stroke(&[(-2.0, -6.0), (-5.5, -2.5), (-2.0, 1.0)]);
+            stroke(&[
+                (-5.5, -2.5),
+                (1.5, -2.5),
+                (4.0, -1.5),
+                (5.0, 1.0),
+                (4.0, 3.5),
+                (1.5, 4.5),
+                (-3.0, 4.5),
+            ]);
+            return;
+        }
         Command::Copy => {
             stroke(&[
                 (-3.0, -3.0),
@@ -373,6 +389,16 @@ fn paint_icon(canvas: &mut Canvas<'_>, command: Command, bounds: Rect, scale: f3
             return;
         }
     };
+    paint_menu_toolbar_icon(canvas, button, center, scale, color);
+}
+
+fn paint_menu_toolbar_icon(
+    canvas: &mut Canvas<'_>,
+    button: ToolbarButton,
+    center: Point,
+    scale: f32,
+    color: u32,
+) {
     let rect = Rect {
         x: center.x - 8.0 * scale,
         y: center.y - 8.0 * scale,
@@ -397,6 +423,7 @@ mod tests {
     const ROWS: &[(Command, bool)] = &[
         (Command::NewTab, true),
         (Command::CloseTab, true),
+        (Command::ReopenTab, false),
         (Command::Back, false),
         (Command::Forward, false),
         (Command::Reload, true),
@@ -452,7 +479,7 @@ mod tests {
             x: menu.rows[i].bounds.x + 2.0,
             y: menu.rows[i].bounds.y + 2.0,
         };
-        let (enabled, disabled) = (item(5), item(3));
+        let (enabled, disabled) = (item(6), item(2));
         assert!(menu.hover(enabled));
         assert!(!menu.hover(enabled));
         assert_eq!(menu.selected(), Some(Command::Home));

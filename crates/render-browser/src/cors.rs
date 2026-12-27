@@ -7,24 +7,21 @@
 //! simple, refuses a response the page's origin may not read, and exposes only
 //! the response headers the page may see.
 //!
-//! Credentials: `fetch()` and XHR have no credentials mode yet
-//! (`withCredentials` is always false), so a cross-origin request never carries
-//! cookies. That is the protocol's "omit" mode, and under it the wildcard
-//! `Access-Control-Allow-Origin: *` is allowed.
-//!
-//! Redirects: the transport follows them and these checks run on the final
-//! response. The standard checks every hop, so a redirect that crosses origins
-//! is judged more leniently here than the standard requires.
+//! Desktop and headless use the same policy, including for responses after
+//! redirects. Transport follows redirects before exposing the recorded hops.
+//! Redirect preflight and origin tainting are still incomplete.
 
+use render_core::js::{FetchCredentials, FetchOutcome, PendingFetch};
+use render_net::FetchResponse;
 use render_net::{FetchRequest, Header, HttpMethod, Url};
 
 /// What a page's promise rejects with when CORS refuses a response.
-pub(super) const BLOCKED_MESSAGE: &str = "network: blocked by the CORS policy";
+pub const BLOCKED_MESSAGE: &str = "network: blocked by the CORS policy";
 
 /// Request headers that pages cannot set (Fetch standard, section 2.2.2). They
 /// are dropped rather than sent, so a page cannot attach its own cookies or
 /// spoof the origin it is running in.
-pub(super) fn is_forbidden_request_header(name: &str) -> bool {
+fn is_forbidden_request_header(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     if name.starts_with("proxy-") || name.starts_with("sec-") {
         return true;
@@ -56,7 +53,7 @@ pub(super) fn is_forbidden_request_header(name: &str) -> bool {
 }
 
 /// The request headers a page may send, in the order it set them.
-pub(super) fn author_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
+fn author_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
     headers
         .iter()
         .filter(|(name, _)| !is_forbidden_request_header(name))
@@ -66,54 +63,82 @@ pub(super) fn author_headers(headers: &[(String, String)]) -> Vec<(String, Strin
 
 /// Whether `request` leaves the page's origin. An opaque origin, such as a
 /// `file:` document, is never the same origin as anything, including itself.
-pub(super) fn is_cross_origin(page: &Url, request: &Url) -> bool {
+fn is_cross_origin(page: &Url, request: &Url) -> bool {
     page.origin() != request.origin()
 }
 
 /// The page's origin as the `Origin` header writes it. An opaque origin is
 /// `null`.
-pub(super) fn page_origin(page: &Url) -> String {
+fn page_origin(page: &Url) -> String {
     page.origin().ascii_serialization()
 }
 
-/// Whether a request is "simple" (Fetch standard, section 2.2.2): one a browser
-/// sends without a preflight. Such a request uses GET, HEAD or POST and only
-/// headers whose values a cross-origin form could also have sent.
-/// The `Referer` value for a request made by `page_url`, under the default
-/// `strict-origin-when-cross-origin` policy: the full URL (without fragment)
-/// for a same-origin target, the serialized origin for a cross-origin one.
-pub(super) fn referer(page_url: &Url, target: &Url) -> String {
-    if is_cross_origin(page_url, target) {
-        let mut origin = page_origin(page_url);
-        if !origin.ends_with('/') {
-            origin.push('/');
-        }
-        origin
-    } else {
-        let mut referer = page_url.clone();
-        referer.set_fragment(None);
-        referer.to_string()
+fn referer(page: &Url, target: &Url) -> Option<String> {
+    if !matches!(page.scheme(), "http" | "https")
+        || !matches!(target.scheme(), "http" | "https")
+        || (page.scheme() == "https" && target.scheme() == "http")
+    {
+        return None;
     }
+    if is_cross_origin(page, target) {
+        return Some(format!("{}/", page_origin(page)));
+    }
+    let mut url = page.clone();
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_fragment(None);
+    Some(url.to_string())
 }
 
-pub(super) fn is_simple(method: HttpMethod, headers: &[(String, String)]) -> bool {
+fn is_simple(method: HttpMethod, unsafe_names: &[String]) -> bool {
     matches!(
         method,
         HttpMethod::Get | HttpMethod::Head | HttpMethod::Post
-    ) && headers
-        .iter()
-        .all(|(name, value)| is_safelisted_request_header(name, value))
+    ) && unsafe_names.is_empty()
 }
 
+// Fetch, "CORS-safelisted request-header". Single range requests allow
+// streaming media to read byte intervals without an extra round trip.
 fn is_safelisted_request_header(name: &str, value: &str) -> bool {
+    if value.len() > 128 {
+        return false;
+    }
+    let unsafe_byte =
+        |b: u8| (b < 0x20 && b != b'\t') || b == 0x7f || b"\"():<>?@[\\]{}".contains(&b);
     match name.to_ascii_lowercase().as_str() {
-        "accept" | "accept-language" | "content-language" => true,
-        "content-type" => matches!(
-            media_type(value).as_str(),
-            "text/plain" | "multipart/form-data" | "application/x-www-form-urlencoded"
-        ),
+        "accept" => !value.bytes().any(unsafe_byte),
+        "accept-language" | "content-language" => value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" *,-.;=".contains(&b)),
+        "content-type" => {
+            !value.bytes().any(unsafe_byte)
+                && matches!(
+                    media_type(value).as_str(),
+                    "text/plain" | "multipart/form-data" | "application/x-www-form-urlencoded"
+                )
+        }
+        "range" => simple_range(value),
         _ => false,
     }
+}
+
+fn simple_range(value: &str) -> bool {
+    let Some((unit, range)) = value.split_once('=') else {
+        return false;
+    };
+    let Some((start, end)) = range.split_once('-') else {
+        return false;
+    };
+    if !unit.eq_ignore_ascii_case("bytes")
+        || start.is_empty()
+        || !start.bytes().chain(end.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    // Decimal positions may exceed the platform integer width.
+    let a = start.trim_start_matches('0');
+    let b = end.trim_start_matches('0');
+    end.is_empty() || (a.len(), a) <= (b.len(), b)
 }
 
 fn media_type(value: &str) -> String {
@@ -128,9 +153,14 @@ fn media_type(value: &str) -> String {
 /// The lowercase names of the headers that make a request non-simple, sorted and
 /// without duplicates. They are the `Access-Control-Request-Headers` value.
 fn preflight_header_names(headers: &[(String, String)]) -> Vec<String> {
+    let total = headers
+        .iter()
+        .filter(|(k, v)| is_safelisted_request_header(k, v))
+        .map(|(_, v)| v.len())
+        .sum::<usize>();
     let mut names: Vec<String> = headers
         .iter()
-        .filter(|(name, value)| !is_safelisted_request_header(name, value))
+        .filter(|(name, value)| total > 1024 || !is_safelisted_request_header(name, value))
         .map(|(name, _)| name.to_ascii_lowercase())
         .collect();
     names.sort();
@@ -141,16 +171,15 @@ fn preflight_header_names(headers: &[(String, String)]) -> Vec<String> {
 /// The preflight for a cross-origin request that is not simple (Fetch standard,
 /// section 4.8). It asks the target whether the origin, method and headers are
 /// allowed, and carries no cookies and no body.
-pub(super) fn preflight_request(
+fn preflight_request(
     url: &Url,
     origin: &str,
     method: HttpMethod,
-    headers: &[(String, String)],
+    names: &[String],
 ) -> FetchRequest {
     let mut request = FetchRequest::new(HttpMethod::Options, url.clone())
         .with_header("Origin", origin)
         .with_header("Access-Control-Request-Method", method.as_str());
-    let names = preflight_header_names(headers);
     if !names.is_empty() {
         request = request.with_header("Access-Control-Request-Headers", names.join(","));
     }
@@ -158,14 +187,15 @@ pub(super) fn preflight_request(
 }
 
 /// Whether a preflight response lets the actual request go ahead.
-pub(super) fn preflight_allows(
+fn preflight_allows(
     status: u16,
     headers: &[Header],
     origin: &str,
     method: HttpMethod,
-    request_headers: &[(String, String)],
+    unsafe_names: &[String],
+    include: bool,
 ) -> bool {
-    if !(200..300).contains(&status) || !allows_origin(headers, origin) {
+    if !(200..300).contains(&status) || !allows_origin(headers, origin, include) {
         return false;
     }
     let method_allowed = matches!(
@@ -176,47 +206,59 @@ pub(super) fn preflight_allows(
         "access-control-allow-methods",
         method.as_str(),
         false,
+        !include,
     );
     method_allowed
-        && preflight_header_names(request_headers)
-            .iter()
-            .all(|name| list_allows(headers, "access-control-allow-headers", name, true))
-}
-
-/// Whether a response to a cross-origin request may be read by the page.
-pub(super) fn response_allows(headers: &[Header], origin: &str) -> bool {
-    allows_origin(headers, origin)
-}
-
-/// A credentialed CORS response must also name the exact origin and allow
-/// credentials; `Access-Control-Allow-Origin: *` is not enough when cookies
-/// are attached.
-pub(super) fn response_allows_credentials(headers: &[Header], origin: &str) -> bool {
-    let names_origin = headers.iter().any(|header| {
-        header
-            .name
-            .eq_ignore_ascii_case("access-control-allow-origin")
-            && String::from_utf8_lossy(&header.value).trim() == origin
-    });
-    names_origin
-        && headers.iter().any(|header| {
-            header
-                .name
-                .eq_ignore_ascii_case("access-control-allow-credentials")
-                && String::from_utf8_lossy(&header.value).trim() == "true"
+        && unsafe_names.iter().all(|name| {
+            list_allows(
+                headers,
+                "access-control-allow-headers",
+                name,
+                true,
+                !include && name != "authorization",
+            )
         })
+}
+
+fn allows_origin(headers: &[Header], origin: &str, include: bool) -> bool {
+    let single_value = |name: &str| {
+        let mut values = headers
+            .iter()
+            .filter(|header| header.name.eq_ignore_ascii_case(name));
+        let first = std::str::from_utf8(&values.next()?.value)
+            .ok()?
+            .trim_matches([' ', '\t']);
+        values.next().is_none().then_some(first)
+    };
+    match single_value("access-control-allow-origin") {
+        Some("*") => !include,
+        Some(value) if value == origin => {
+            !include || single_value("access-control-allow-credentials") == Some("true")
+        }
+        _ => false,
+    }
 }
 
 /// The response headers a page may read. A same-origin response exposes all of
 /// its headers. A cross-origin one exposes the CORS-safelisted set, plus what
 /// `Access-Control-Expose-Headers` names.
-pub(super) fn exposed_headers(headers: &[Header], cross_origin: bool) -> Vec<(String, String)> {
+fn exposed_headers(headers: &[Header], cross_origin: bool, include: bool) -> Vec<(String, String)> {
     headers
         .iter()
         .filter(|header| {
+            !header.name.eq_ignore_ascii_case("set-cookie")
+                && !header.name.eq_ignore_ascii_case("set-cookie2")
+        })
+        .filter(|header| {
             !cross_origin
                 || is_safelisted_response_header(&header.name)
-                || list_allows(headers, "access-control-expose-headers", &header.name, true)
+                || list_allows(
+                    headers,
+                    "access-control-expose-headers",
+                    &header.name,
+                    true,
+                    !include,
+                )
         })
         .map(|header| {
             (
@@ -240,50 +282,165 @@ fn is_safelisted_response_header(name: &str) -> bool {
     )
 }
 
-/// `Access-Control-Allow-Origin` must be present exactly once and name either
-/// the page's origin or `*`. A response that names no origin, or names two,
-/// is refused.
-fn allows_origin(headers: &[Header], origin: &str) -> bool {
-    let values: Vec<String> = headers
+fn list_allows(
+    headers: &[Header],
+    list_name: &str,
+    item: &str,
+    case_insensitive: bool,
+    wildcard: bool,
+) -> bool {
+    headers
         .iter()
-        .filter(|header| {
-            header
-                .name
-                .eq_ignore_ascii_case("access-control-allow-origin")
+        .filter(|h| h.name.eq_ignore_ascii_case(list_name))
+        .any(|h| {
+            String::from_utf8_lossy(&h.value)
+                .split(',')
+                .map(str::trim)
+                .any(|candidate| {
+                    (wildcard && candidate == "*")
+                        || if case_insensitive {
+                            candidate.eq_ignore_ascii_case(item)
+                        } else {
+                            candidate == item
+                        }
+                })
         })
-        .map(|header| String::from_utf8_lossy(&header.value).trim().to_owned())
-        .collect();
-    matches!(values.as_slice(), [value] if value == "*" || value == origin)
 }
 
-/// Whether a comma-separated header list allows `item`. Header names compare
-/// case-insensitively and methods exactly. `*` allows any item, except that it
-/// never covers `authorization`, which the standard keeps out of the wildcard.
-fn list_allows(headers: &[Header], list_name: &str, item: &str, case_insensitive: bool) -> bool {
-    let same = |candidate: &str| {
-        if case_insensitive {
-            candidate.eq_ignore_ascii_case(item)
+/// One document's policy for a page-initiated transfer.
+pub struct Policy {
+    origin: String,
+    credentials: FetchCredentials,
+    inline_media: bool,
+    unsafe_names: Vec<String>,
+}
+
+pub struct Transfer {
+    pub policy: Policy,
+    pub actual: FetchRequest,
+    pub preflight: Option<FetchRequest>,
+}
+
+impl Transfer {
+    /// Build requests without attaching ambient credentials to OPTIONS.
+    ///
+    /// # Errors
+    /// Reject malformed URLs and unsupported methods.
+    pub fn prepare(
+        page: &Url,
+        pending: &PendingFetch,
+        media: bool,
+        decorate: impl FnOnce(FetchRequest) -> FetchRequest,
+    ) -> Result<Self, String> {
+        let url =
+            Url::parse(&pending.url).map_err(|_| "network: invalid request URL".to_owned())?;
+        let method =
+            HttpMethod::from_wire(&pending.method).ok_or("network: invalid request method")?;
+        let inline_media = media && url.scheme() == "data";
+        let cross = !inline_media && is_cross_origin(page, &url);
+        let origin = page_origin(page);
+        let headers = author_headers(&pending.headers);
+        let unsafe_names = if cross {
+            preflight_header_names(&headers)
         } else {
-            candidate == item
+            Vec::new()
+        };
+        let preflight = (cross && !is_simple(method, &unsafe_names))
+            .then(|| preflight_request(&url, &origin, method, &unsafe_names));
+        let mut actual = FetchRequest::new(method, url.clone()).with_accept("*/*");
+        for (name, value) in headers {
+            actual = if name.eq_ignore_ascii_case("accept") {
+                actual.with_accept(value)
+            } else {
+                actual.with_header(name, value)
+            };
         }
-    };
-    let mut wildcard = false;
-    for header in headers
-        .iter()
-        .filter(|header| header.name.eq_ignore_ascii_case(list_name))
-    {
-        for candidate in String::from_utf8_lossy(&header.value)
-            .split(',')
-            .map(str::trim)
+        if let Some(body) = &pending.body {
+            actual = actual.with_body(body.as_bytes().to_vec());
+        }
+        if let Some(value) = referer(page, &url) {
+            actual = actual.with_header("Referer", value);
+        }
+        if cross || !matches!(method, HttpMethod::Get | HttpMethod::Head) {
+            actual = actual.with_header("Origin", &origin);
+        }
+        let policy = Policy {
+            origin,
+            credentials: pending.credentials,
+            unsafe_names,
+            inline_media,
+        };
+        if policy.use_cookies(cross) {
+            actual = decorate(actual);
+        }
+        Ok(Self {
+            policy,
+            actual,
+            preflight,
+        })
+    }
+}
+
+impl Policy {
+    fn use_cookies(&self, cross: bool) -> bool {
+        !self.inline_media
+            && (self.credentials == FetchCredentials::Include
+                || (!cross && self.credentials == FetchCredentials::SameOrigin))
+    }
+
+    #[must_use]
+    pub fn permits(&self, preflight: &FetchResponse, actual: &FetchRequest) -> bool {
+        preflight.redirects.is_empty()
+            && preflight_allows(
+                preflight.status.as_u16(),
+                &preflight.headers,
+                &self.origin,
+                actual.method,
+                &self.unsafe_names,
+                self.credentials == FetchCredentials::Include,
+            )
+    }
+
+    /// Filter each recorded response, preserving cookie order and never
+    /// exposing Set-Cookie through fetch or XHR response headers.
+    ///
+    /// # Errors
+    /// A cross-origin hop must grant access to the requesting document.
+    pub fn finish(
+        &self,
+        response: FetchResponse,
+        mut set_cookie: impl FnMut(&Url, &str),
+    ) -> Result<FetchOutcome, String> {
+        let include = self.credentials == FetchCredentials::Include;
+        let mut cross = false;
+        for (url, headers) in response
+            .redirects
+            .iter()
+            .map(|r| (&r.url, &r.headers))
+            .chain(std::iter::once((&response.final_url, &response.headers)))
         {
-            if candidate == "*" {
-                wildcard = true;
-            } else if same(candidate) {
-                return true;
+            cross |= !self.inline_media
+                && (self.origin == "null" || url.origin().ascii_serialization() != self.origin);
+            if self.use_cookies(cross) {
+                for h in headers {
+                    if h.name.eq_ignore_ascii_case("set-cookie")
+                        && let Ok(v) = std::str::from_utf8(&h.value)
+                    {
+                        set_cookie(url, v);
+                    }
+                }
+            }
+            if cross && !allows_origin(headers, &self.origin, include) {
+                return Err(BLOCKED_MESSAGE.to_owned());
             }
         }
+        Ok(FetchOutcome {
+            status: response.status.as_u16(),
+            status_text: String::new(),
+            headers: exposed_headers(&response.headers, cross, include),
+            body: response.body,
+        })
     }
-    wildcard && !(case_insensitive && item.eq_ignore_ascii_case("authorization"))
 }
 
 #[cfg(test)]
@@ -302,6 +459,98 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn byte_ranges_and_header_values_follow_fetch_safelisting() {
+        for range in ["bytes=0-", "bytes=100-150", "BYTES=05-5", "bytes=1-0004"] {
+            assert!(is_safelisted_request_header("Range", range), "{range}");
+        }
+        for range in [
+            "bytes=-1",
+            "bytes=-",
+            "bytes=2-1",
+            "bytes=1-2,4-5",
+            "bytes= 0-1",
+            "bytes=1-2-",
+            "bytes=0 -",
+            "points=0-2",
+        ] {
+            assert!(!is_safelisted_request_header("range", range), "{range}");
+        }
+        assert!(!is_safelisted_request_header("Accept", &"x".repeat(129)));
+        assert!(!is_safelisted_request_header(
+            "Content-Type",
+            "text/plain; charset=\"utf-8\""
+        ));
+        assert!(!is_safelisted_request_header("Accept-Language", "en_US"));
+        assert!(is_safelisted_request_header(
+            "Accept-Language",
+            "zh-CN,en;q=0.5"
+        ));
+        let repeated = vec![("Accept".to_owned(), "a".repeat(128)); 9];
+        assert_eq!(preflight_header_names(&repeated), ["accept"]);
+    }
+
+    #[test]
+    fn credentialed_preflight_and_exposure_require_explicit_permission() {
+        let origin = "https://app.example.test";
+        let mut headers = vec![
+            header("Access-Control-Allow-Origin", origin),
+            header("Access-Control-Allow-Credentials", "true"),
+            header("Access-Control-Allow-Headers", "*"),
+            header("Access-Control-Expose-Headers", "*"),
+            header("X-Detail", "extra"),
+            header("Set-Cookie", "a=1"),
+        ];
+        let request = ["x-detail".to_owned()];
+        assert!(!preflight_allows(
+            204,
+            &headers,
+            origin,
+            HttpMethod::Get,
+            &request,
+            true
+        ));
+        assert!(exposed_headers(&headers, true, true).is_empty());
+        assert!(
+            !exposed_headers(&headers, true, false)
+                .iter()
+                .any(|(k, _)| k == "Set-Cookie")
+        );
+        headers.push(header("Access-Control-Allow-Headers", "X-Detail"));
+        assert!(preflight_allows(
+            204,
+            &headers,
+            origin,
+            HttpMethod::Get,
+            &request,
+            true
+        ));
+        headers.push(header("Access-Control-Allow-Origin", origin));
+        assert!(!allows_origin(&headers, origin, true));
+    }
+
+    #[test]
+    fn omitted_credentials_skip_cookie_decoration_and_referrer_downgrades() {
+        let page = Url::parse("https://example.test/page#anchor").unwrap();
+        let request = PendingFetch {
+            id: 0,
+            url: "https://example.test/resource".into(),
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: None,
+            credentials: FetchCredentials::Omit,
+        };
+        let transfer = Transfer::prepare(&page, &request, false, |_| {
+            panic!("unexpected cookie access")
+        })
+        .unwrap();
+        assert!(transfer.actual.cookie.is_none());
+        assert_eq!(
+            referer(&page, &Url::parse("http://example.test/").unwrap()),
+            None
+        );
     }
 
     #[test]
@@ -333,19 +582,22 @@ mod tests {
         assert!(is_simple(HttpMethod::Get, &[]));
         assert!(is_simple(
             HttpMethod::Post,
-            &pairs(&[("Content-Type", "text/plain; charset=utf-8")])
+            &preflight_header_names(&pairs(&[("Content-Type", "text/plain; charset=utf-8")]))
         ));
         assert!(is_simple(
             HttpMethod::Get,
-            &pairs(&[("Accept", "application/json")])
+            &preflight_header_names(&pairs(&[("Accept", "application/json")]))
         ));
         assert!(!is_simple(HttpMethod::Put, &[]));
         assert!(!is_simple(HttpMethod::Options, &[]));
         assert!(!is_simple(
             HttpMethod::Post,
-            &pairs(&[("Content-Type", "application/json")])
+            &preflight_header_names(&pairs(&[("Content-Type", "application/json")]))
         ));
-        assert!(!is_simple(HttpMethod::Get, &pairs(&[("X-Token", "t")])));
+        assert!(!is_simple(
+            HttpMethod::Get,
+            &preflight_header_names(&pairs(&[("X-Token", "t")]))
+        ));
     }
 
     #[test]
@@ -357,8 +609,12 @@ mod tests {
             ("x-token", "again"),
             ("Accept", "*/*"),
         ]);
-        let preflight =
-            preflight_request(&url, "https://app.example.test", HttpMethod::Put, &headers);
+        let preflight = preflight_request(
+            &url,
+            "https://app.example.test",
+            HttpMethod::Put,
+            &preflight_header_names(&headers),
+        );
         assert_eq!(preflight.method, HttpMethod::Options);
         assert!(preflight.body.is_none());
         assert_eq!(preflight.cookie, None);
@@ -384,7 +640,8 @@ mod tests {
             &allowed,
             origin,
             HttpMethod::Put,
-            &headers
+            &preflight_header_names(&headers),
+            false
         ));
 
         assert!(!preflight_allows(
@@ -392,14 +649,16 @@ mod tests {
             &[header("Access-Control-Allow-Origin", "https://evil.test")],
             origin,
             HttpMethod::Put,
-            &headers
+            &preflight_header_names(&headers),
+            false
         ));
         assert!(!preflight_allows(
             403,
             &allowed,
             origin,
             HttpMethod::Put,
-            &headers
+            &preflight_header_names(&headers),
+            false
         ));
         assert!(!preflight_allows(
             204,
@@ -410,7 +669,8 @@ mod tests {
             ],
             origin,
             HttpMethod::Put,
-            &headers
+            &preflight_header_names(&headers),
+            false
         ));
         assert!(!preflight_allows(
             204,
@@ -420,7 +680,8 @@ mod tests {
             ],
             origin,
             HttpMethod::Put,
-            &headers
+            &preflight_header_names(&headers),
+            false
         ));
     }
 
@@ -437,43 +698,50 @@ mod tests {
             &wildcard,
             origin,
             HttpMethod::Delete,
-            &pairs(&[("X-Token", "t")])
+            &preflight_header_names(&pairs(&[("X-Token", "t")])),
+            false
         ));
         assert!(!preflight_allows(
             200,
             &wildcard,
             origin,
             HttpMethod::Delete,
-            &pairs(&[("Authorization", "Bearer t")])
+            &preflight_header_names(&pairs(&[("Authorization", "Bearer t")])),
+            false
         ));
     }
 
     #[test]
     fn a_response_names_exactly_one_allowed_origin() {
         let origin = "https://app.example.test";
-        assert!(response_allows(
+        assert!(allows_origin(
             &[header("Access-Control-Allow-Origin", origin)],
-            origin
+            origin,
+            false
         ));
-        assert!(response_allows(
+        assert!(allows_origin(
             &[header("access-control-allow-origin", "*")],
-            origin
+            origin,
+            false
         ));
-        assert!(!response_allows(&[], origin));
-        assert!(!response_allows(
+        assert!(!allows_origin(&[], origin, false));
+        assert!(!allows_origin(
             &[header("Access-Control-Allow-Origin", "https://evil.test")],
-            origin
+            origin,
+            false
         ));
-        assert!(!response_allows(
+        assert!(!allows_origin(
             &[
                 header("Access-Control-Allow-Origin", origin),
                 header("Access-Control-Allow-Origin", origin),
             ],
-            origin
+            origin,
+            false
         ));
-        assert!(!response_allows(
+        assert!(!allows_origin(
             &[header("Access-Control-Allow-Origin", "null")],
-            origin
+            origin,
+            false
         ));
     }
 
@@ -485,17 +753,18 @@ mod tests {
             header("X-Request-Id", "abc"),
             header("Access-Control-Expose-Headers", "X-Request-Id"),
         ];
-        let cross: Vec<String> = exposed_headers(&headers, true)
+        let cross: Vec<String> = exposed_headers(&headers, true, false)
             .into_iter()
             .map(|(name, _)| name)
             .collect();
         assert_eq!(cross, ["Content-Type", "X-Request-Id"]);
 
-        let same: Vec<String> = exposed_headers(&headers, false)
+        let same: Vec<String> = exposed_headers(&headers, false, false)
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        assert_eq!(same.len(), headers.len());
+        assert!(!same.iter().any(|n| n == "Set-Cookie"));
+        assert_eq!(same.len(), headers.len() - 1);
     }
 
     #[test]
@@ -505,14 +774,14 @@ mod tests {
             header("Access-Control-Allow-Origin", origin),
             header("Access-Control-Allow-Credentials", "true"),
         ];
-        assert!(response_allows_credentials(&allowed, origin));
+        assert!(allows_origin(&allowed, origin, true));
         let wildcard = [
             header("Access-Control-Allow-Origin", "*"),
             header("Access-Control-Allow-Credentials", "true"),
         ];
-        assert!(!response_allows_credentials(&wildcard, origin));
+        assert!(!allows_origin(&wildcard, origin, true));
         let missing = [header("Access-Control-Allow-Origin", origin)];
-        assert!(!response_allows_credentials(&missing, origin));
+        assert!(!allows_origin(&missing, origin, true));
     }
 
     #[test]
@@ -522,15 +791,17 @@ mod tests {
             referer(
                 &page,
                 &Url::parse("https://www.jd.com/item").expect("same-origin URL")
-            ),
-            "https://www.jd.com/search?q=1"
+            )
+            .as_deref(),
+            Some("https://www.jd.com/search?q=1")
         );
         assert_eq!(
             referer(
                 &page,
                 &Url::parse("https://api.m.jd.com/api").expect("cross-origin URL")
-            ),
-            "https://www.jd.com/"
+            )
+            .as_deref(),
+            Some("https://www.jd.com/")
         );
     }
 

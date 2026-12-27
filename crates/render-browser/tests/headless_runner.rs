@@ -765,6 +765,70 @@ fetch('/data').then(function(r) {return r.text()}).then(function(t) {
 }
 
 #[test]
+fn headless_checks_preflight_before_dispatch_and_avoids_it_for_single_ranges() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let other = TestServer::with_handler(move |stream, path, request| {
+        let method = request.split_whitespace().next().unwrap();
+        log.lock().unwrap().push(format!("{method} {path}"));
+        let headers = request.to_ascii_lowercase();
+        let valid = match (method, path) {
+            ("OPTIONS", _) => {
+                headers.contains("access-control-request-headers: x-detail")
+                    && headers.contains("access-control-request-method: get")
+                    && !headers.contains("\r\ncookie:")
+            }
+            ("GET", "/range") => headers.contains("range: bytes=0-3"),
+            ("GET", "/allowed") => headers.contains("x-detail: yes"),
+            _ => false,
+        };
+        let grant = if !valid {
+            ""
+        } else if path == "/denied" {
+            "Access-Control-Allow-Origin: *\r\n"
+        } else {
+            "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: X-Detail\r\n"
+        };
+        reply(stream, "200 OK", "text/plain", grant, b"read");
+    });
+    let html = format!(
+        r#"<!doctype html><p id="out">pending</p><script>
+const base = '{}';
+function get(path, headers) {{
+    return fetch(base + path, {{headers}}).then(r => r.text(), () => 'blocked');
+}}
+Promise.all([get('range', {{Range: 'bytes=0-3'}}), get('allowed', {{'X-Detail':'yes'}}),
+             get('denied', {{'X-Detail':'yes'}})])
+    .then(values => document.getElementById('out').textContent = values.join('-'));
+</script>"#,
+        other.url()
+    );
+    let server = TestServer::with_handler(move |stream, _, _| {
+        reply(stream, "200 OK", "text/html", "", html.as_bytes());
+    });
+    let run = run_server_fixture("preflight", &server, "/", 4_000);
+    let mut requests = seen.lock().unwrap().clone();
+    requests.sort();
+    assert_eq!(
+        requests,
+        [
+            "GET /allowed",
+            "GET /range",
+            "OPTIONS /allowed",
+            "OPTIONS /denied"
+        ]
+    );
+    assert!(
+        run.dom.contains(">read-read-blocked</p>"),
+        "{}\n{}",
+        run.stderr,
+        run.dom
+    );
+    assert_eq!(health_number(&run.stdout, "page_fetches"), Some(3));
+    run.finish();
+}
+
+#[test]
 fn headless_fetches_enforce_cors_per_request() {
     let other = TestServer::with_handler(|stream, path, _| {
         let header = if path == "/denied" {
