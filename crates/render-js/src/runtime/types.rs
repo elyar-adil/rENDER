@@ -450,6 +450,9 @@ pub(super) struct ActivationPlan {
     /// source order. The declarations are instantiated from the body itself,
     /// so the plan does not copy their parameter lists or nested bodies.
     pub(super) functions: Vec<usize>,
+    /// Local bindings that no nested code can read or write once the call
+    /// returns. Only computed for a call whose environment actually escapes.
+    pub(super) dead_after_return: std::cell::OnceCell<Box<[BindingKey]>>,
 }
 
 /// The function context that `this` and the other per-function bindings come

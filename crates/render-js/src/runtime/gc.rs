@@ -880,6 +880,105 @@ mod tests {
     use render_html::parse_document;
 
     #[test]
+    fn accessors_share_their_bindings_without_retaining_temporary_objects() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                r#"
+                    var descriptor, args, state = {count: 40};
+                    function observe(object, key) {
+                        var old = Object.getOwnPropertyDescriptor(object, key);
+                        descriptor = old;
+                        args = arguments;
+                        let value = old.value;
+                        Object.defineProperty(object, key, {
+                            get: function() { return value; },
+                            set: function(next) { value = next; }
+                        });
+                    }
+                    observe(state, "count");
+                "#,
+            )
+            .expect("install shared accessors");
+        let discarded = ["args", "descriptor"].map(|key| {
+            let Some(JsValue::Object(object)) = runtime.realm.global(key) else {
+                panic!("missing temporary object {key}");
+            };
+            assert!(runtime.realm.set_global(key, JsValue::Null));
+            object
+        });
+        runtime.collect_garbage();
+        for object in discarded {
+            assert!(runtime.realm.object(object).is_none());
+        }
+        assert_eq!(
+            runtime
+                .execute(&mut dom, "state.count += 2; state.count")
+                .expect("getter and setter still share their mutable binding")
+                .value,
+            JsValue::Number(42.0)
+        );
+    }
+
+    #[test]
+    fn mapped_arguments_and_nested_lexical_lookups_survive_caller_return() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                r#"
+                    function mapped(x, y) {
+                        var y;
+                        return [arguments, () => x, n => x = n];
+                    }
+                    function outer() {
+                        var name = "n", shared = 4, fallback = 5, data = {n: 6};
+                        function nested() {
+                            return ({[name]: n = fallback} = data) => ++shared + n;
+                        }
+                        return [nested, () => arguments[0], () => this.name];
+                    }
+                    function dynamic() {
+                        var captured = 13;
+                        return () => () => eval("captured");
+                    }
+                    function makeWith() {
+                        var captured = 14;
+                        with ({}) { return function() { return captured; }; }
+                    }
+                    function throwing() {
+                        const secret = 15;
+                        throw () => secret;
+                    }
+                    var m = mapped(1, 2), c = outer.call({name: "abc"}, 11);
+                    var d = dynamic(), w = makeWith(), escaped;
+                    try { throwing(); } catch (fn) { escaped = fn; }
+                "#,
+            )
+            .expect("create escaping functions");
+        runtime.collect_garbage();
+        let result = runtime
+            .execute(
+                &mut dom,
+                r#"
+                    m[0][0] = 9;
+                    var a = m[1]();
+                    m[2](10);
+                    [a, m[0][0], m[0][1], c[0]()(), c[0]()({}), c[1](), c[2](),
+                     d()(), w(), escaped()].join(",");
+                "#,
+            )
+            .expect("access captured state after collection");
+        assert_eq!(
+            result.value,
+            JsValue::String("9,10,2,11,11,11,abc,13,14,15".into())
+        );
+    }
+
+    #[test]
     fn repeated_collections_reuse_slots_and_reject_stale_handles() {
         let dom = parse_document("<body>").dom;
         let mut runtime = JsRuntime::new(&dom);

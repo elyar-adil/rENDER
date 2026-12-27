@@ -2492,10 +2492,43 @@ fn geometry_host_reads_once_per_dirty_dom_revision() {
         2,
         "clean property reads cannot trigger extra layout"
     );
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        var detached = document.createElement('div');
+        detached.style.width = '10px';
+        detached.appendChild(document.createElement('span'));
+        p.offsetWidth
+    ",
+        )
+        .unwrap();
+    assert_eq!(outcome.value, JsValue::Number(200.0));
+    assert_eq!(calls.get(), 2);
+    assert_eq!(runtime.computed_styles_revision(), parsed.dom.revision());
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            "document.body.appendChild(detached); p.offsetWidth",
+        )
+        .unwrap();
+    assert_eq!(outcome.value, JsValue::Number(300.0));
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            "detached.remove(); detached.id = 'off'; p.offsetWidth",
+        )
+        .unwrap();
+    assert_eq!(outcome.value, JsValue::Number(400.0));
+    parsed.dom.set_mutation_journal_capacity(0);
+    let outcome = runtime
+        .execute(&mut parsed.dom, "detached.id = 'again'; p.offsetWidth")
+        .unwrap();
+    assert_eq!(outcome.value, JsValue::Number(500.0));
     runtime.invalidate_element_geometry();
     let outcome = runtime.execute(&mut parsed.dom, "p.clientWidth").unwrap();
-    assert_eq!(outcome.value, JsValue::Number(292.0));
-    assert_eq!(calls.get(), 3);
+    assert_eq!(outcome.value, JsValue::Number(592.0));
+    assert_eq!(calls.get(), 6);
 }
 
 #[test]

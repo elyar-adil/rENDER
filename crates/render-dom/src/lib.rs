@@ -810,6 +810,22 @@ impl Dom {
         }
     }
 
+    /// Whether every change since this snapshot was outside the document.
+    /// A removal or move records a child-list change on the old parent too.
+    /// If that parent has since been detached, its own removal is in the
+    /// same interval, up to an ancestor that is still connected.
+    #[must_use]
+    pub fn only_detached_mutations_since(&self, revision: DomRevision) -> bool {
+        revision >= self.oldest_available_revision
+            && revision <= self.revision()
+            && self
+                .mutation_journal
+                .iter()
+                .rev()
+                .take_while(|record| record.revision > revision)
+                .all(|record| !self.is_connected(record.kind.target()))
+    }
+
     /// Return every retained mutation newer than `revision` without consuming
     /// it, so style, layout, accessibility, and JS observers can advance
     /// independently.
@@ -2799,6 +2815,38 @@ mod tests {
     }
 
     #[test]
+    fn detached_mutations_exclude_moves_out_of_the_document_and_shadow_edits() {
+        let mut dom = Dom::new();
+        let host = dom.create_element("div");
+        let child = dom.create_element("span");
+        let fragment = dom.create_document_fragment();
+        dom.append_child(dom.document(), host).unwrap();
+        let base = dom.revision();
+        dom.append_child(fragment, child).unwrap();
+        dom.set_attribute(child, "style", "width: 42px").unwrap();
+        assert!(dom.only_detached_mutations_since(base));
+        dom.append_child(host, child).unwrap();
+        assert!(!dom.only_detached_mutations_since(base));
+        let connected = dom.revision();
+        dom.append_child(fragment, child).unwrap();
+        assert!(!dom.only_detached_mutations_since(connected));
+        let root = dom
+            .attach_shadow(
+                host,
+                super::ShadowRootMode::Open,
+                false,
+                super::SlotAssignmentMode::Named,
+            )
+            .unwrap();
+        let with_shadow = dom.revision();
+        dom.append_child(root, child).unwrap();
+        assert!(!dom.only_detached_mutations_since(with_shadow));
+        let edit = dom.revision();
+        dom.set_attribute(child, "class", "new").unwrap();
+        assert!(!dom.only_detached_mutations_since(edit));
+    }
+
+    #[test]
     fn bounded_mutation_history_fails_closed_when_a_consumer_falls_behind() {
         let mut dom = Dom::new();
         dom.set_mutation_journal_capacity(1);
@@ -2811,6 +2859,7 @@ mod tests {
             dom.mutations_since(base),
             Err(MutationHistoryError::HistoryDiscarded { .. })
         ));
+        assert!(!dom.only_detached_mutations_since(base));
         let latest_base = super::DomRevision(dom.revision().as_u64() - 1);
         assert_eq!(dom.mutations_since(latest_base).unwrap().records.len(), 1);
     }

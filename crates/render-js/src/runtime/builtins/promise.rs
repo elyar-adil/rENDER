@@ -211,6 +211,22 @@ impl JsRuntime {
             PromiseState::Rejected(value.clone())
         };
         let reactions = std::mem::take(&mut record.reactions);
+        // This is a settlement trace, not an unhandled-rejection event. A
+        // handler may still be installed later in this very checkpoint.
+        if !fulfilled && reactions.is_empty() {
+            static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *TRACE.get_or_init(|| std::env::var_os("RENDER_TRACE_REJECTIONS").is_some())
+                && let Some(message) = self.error_message(value)
+            {
+                let frames = self.debug_call_stack();
+                let message: String = message.chars().take(300).collect();
+                eprintln!(
+                    "render-js rejected promise {promise} offset={} message={message:?} frames={:?}",
+                    self.last_statement_offset,
+                    &frames[frames.len().saturating_sub(6)..]
+                );
+            }
+        }
         for reaction in reactions {
             self.enqueue_reaction(&reaction, value.clone(), fulfilled);
         }

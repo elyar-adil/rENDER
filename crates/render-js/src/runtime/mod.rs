@@ -1378,8 +1378,19 @@ impl JsRuntime {
     /// refreshes the entire snapshot once for the current DOM revision.
     fn ensure_element_geometry(&mut self, dom: &Dom) {
         let revision = dom.revision();
-        if self.element_geometry_revision == Some(revision) {
-            return;
+        if let Some(previous) = self.element_geometry_revision {
+            if previous == revision {
+                return;
+            }
+            // A detached subtree has no boxes. Reuse only a matching style
+            // and geometry pair, preserving scroll projections as well.
+            if self.computed_styles_revision == previous
+                && dom.only_detached_mutations_since(previous)
+            {
+                self.element_geometry_revision = Some(revision);
+                self.computed_styles_revision = revision;
+                return;
+            }
         }
         self.viewport_geometry_projection = None;
         self.projected_geometry = None;

@@ -951,6 +951,67 @@ pub(crate) fn body_observes_arguments(body: &[Statement]) -> bool {
         .any(|statement| statement_reaches(statement, is_arguments_or_eval))
 }
 
+/// Names that may be looked up from a closure after this invocation returns.
+/// A shadowing declaration can only make this set larger. Walk the body and
+/// its closures separately so that a temporary read by the body itself does
+/// not keep the temporary alive for the lifetime of the closures.
+///
+/// Dynamic lookup, class code and excessively large functions keep the full
+/// environment. The budget bounds analysis work on deeply nested bundles.
+pub(super) fn closure_references(body: &[Statement]) -> Option<BTreeSet<&str>> {
+    let mut references = BTreeSet::new();
+    let mut statements = Vec::new();
+    let mut expressions = Vec::new();
+    let mut nested = Vec::new();
+    let mut remaining = 2048_usize;
+    statements.extend(body);
+    for inside_closure in [false, true] {
+        statements.append(&mut nested);
+        while !statements.is_empty() || !expressions.is_empty() {
+            remaining = remaining.checked_sub(1)?;
+            if let Some(statement) = statements.pop() {
+                match statement {
+                    Statement::Function { body, .. } => {
+                        if inside_closure {
+                            statements.extend(body.iter());
+                        } else {
+                            nested.extend(body.iter());
+                        }
+                        continue;
+                    }
+                    Statement::With { .. } | Statement::Class { .. } => return None,
+                    Statement::ForIn { name, .. } | Statement::ForOf { name, .. }
+                        if inside_closure =>
+                    {
+                        references.insert(name.as_str());
+                    }
+                    _ => {}
+                }
+                push_statement_parts(statement, &mut expressions, &mut statements);
+            } else if let Some(expression) = expressions.pop() {
+                match expression {
+                    Expr::Identifier(name) if name == "eval" => return None,
+                    Expr::Identifier(name) if inside_closure => {
+                        references.insert(name.as_str());
+                    }
+                    Expr::Function { body, .. } | Expr::Arrow { body, .. } => {
+                        if inside_closure {
+                            statements.extend(body.iter());
+                        } else {
+                            nested.extend(body.iter());
+                        }
+                        continue;
+                    }
+                    Expr::Class { .. } => return None,
+                    _ => {}
+                }
+                push_expression_parts(expression, &mut expressions, &mut statements);
+            }
+        }
+    }
+    Some(references)
+}
+
 fn is_arguments_or_eval(expression: &Expr) -> bool {
     matches!(expression, Expr::Identifier(name) if name == "arguments" || name == "eval")
 }

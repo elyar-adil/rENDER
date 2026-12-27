@@ -655,6 +655,7 @@ impl JsRuntime {
                 .map(|name| Rc::from(name.as_str()))
                 .collect(),
             functions: scan.functions,
+            dead_after_return: std::cell::OnceCell::new(),
         })
     }
 
@@ -9017,6 +9018,23 @@ impl JsRuntime {
             self.environment_pool.push(finished_chain);
         }
         let call_environment_uncaptured = Rc::strong_count(&call_environment) == 1;
+        if !call_environment_uncaptured
+            && !function.arrow
+            && function.kind == FunctionKind::Normal
+            && function.simple_parameters
+            && function.class.is_none()
+            && let Some(plan) = &function.activation
+        {
+            let dead = plan
+                .dead_after_return
+                .get_or_init(|| self.dead_closure_bindings(&function, plan));
+            if !dead.is_empty() {
+                let mut environment = call_environment.borrow_mut();
+                for name in dead {
+                    environment.bindings.remove(name);
+                }
+            }
+        }
         let outcome = result.and_then(|completion| match completion {
             Completion::Normal(_) if constructor => Ok(final_this.unwrap_or(JsValue::Undefined)),
             Completion::Normal(_) => Ok(JsValue::Undefined),
@@ -9046,6 +9064,35 @@ impl JsRuntime {
             }
         }
         outcome
+    }
+
+    /// Keep all parameter bindings: a mapped arguments object may have
+    /// escaped even if no closure names the parameter. Only release locals
+    /// declared by this activation and its implicit arguments object. All
+    /// closures still share one record for the remaining mutable bindings.
+    fn dead_closure_bindings(
+        &self,
+        function: &UserFunction,
+        plan: &ActivationPlan,
+    ) -> Box<[types::BindingKey]> {
+        let Some(references) = crate::parser::closure_references(&function.body) else {
+            return Box::default();
+        };
+        plan.vars
+            .iter()
+            .chain(plan.lexical.iter().map(|(name, _)| name))
+            .chain(
+                function
+                    .uses_arguments
+                    .then_some(&self.arguments_binding_key),
+            )
+            .filter(|name| {
+                !name.starts_with('\0')
+                    && !references.contains(name.as_ref())
+                    && !function.parameters.contains(name)
+            })
+            .cloned()
+            .collect()
     }
 
     /// `CreateMappedArgumentsObject` (ECMA-262 10.4) for a sloppy function with a
