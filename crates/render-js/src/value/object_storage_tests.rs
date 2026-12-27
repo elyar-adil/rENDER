@@ -205,3 +205,40 @@ fn retained_arguments_storage() {
     );
     std::hint::black_box(realm);
 }
+
+/// Retain values in dense array storage and in the interpreter's usual
+/// `Vec<JsValue>` representation, then read the last slot of each array.
+#[test]
+#[ignore = "manual dense array and primitive value memory benchmark"]
+fn retained_value_storage() {
+    const LEN: usize = 32_768;
+    const ARRAYS: usize = 64;
+    let mut realm = fresh_realm();
+    let begin = std::time::Instant::now();
+    let mut values = Vec::with_capacity(LEN * ARRAYS);
+    let mut arrays = Vec::new();
+    for _ in 0..ARRAYS {
+        let array = realm.create_array();
+        for i in 0..LEN {
+            let value = JsValue::Number(f64::from(u32::try_from(i).unwrap()));
+            realm.push_array_literal_element(array, Some(value.clone()));
+            values.push(value);
+        }
+        realm.finish_array_literal(array);
+        arrays.push(array);
+    }
+    let created = begin.elapsed();
+    let begin = std::time::Instant::now();
+    for array in arrays {
+        assert_eq!(
+            realm.dense_array_data(array, LEN - 1),
+            values.last().cloned()
+        );
+    }
+    eprintln!(
+        "values={} created={created:?} arrays={ARRAYS} traced={:?}",
+        values.len(),
+        begin.elapsed()
+    );
+    std::hint::black_box((values, realm));
+}

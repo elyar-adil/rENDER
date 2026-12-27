@@ -20,6 +20,7 @@
 )]
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 /// Largest magnitude, in bits, that any operation may produce.
 pub(crate) const MAX_BITS: u64 = 1 << 20;
@@ -34,32 +35,58 @@ pub(crate) fn digit_count_fits(count: usize) -> bool {
 }
 
 /// A `BigInt` value: an exact integer of any size up to [`MAX_BITS`].
+/// Small magnitudes fit in the enum itself. Larger values are immutable and
+/// share their limbs across assignments, calls and property reads.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct JsBigInt {
-    negative: bool,
-    limbs: Vec<u32>,
+pub struct JsBigInt(Repr);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Repr {
+    Inline {
+        negative: bool,
+        len: u8,
+        limbs: [u32; 3],
+    },
+    Large {
+        negative: bool,
+        limbs: Arc<Vec<u32>>,
+    },
 }
 
 impl JsBigInt {
     /// The `BigInt` `0n`.
     #[must_use]
     pub fn zero() -> Self {
-        Self {
-            negative: false,
-            limbs: Vec::new(),
-        }
+        Self::from_u64(0)
     }
 
     /// The exact `BigInt` for a signed 64-bit integer.
     #[must_use]
     pub fn from_i64(value: i64) -> Self {
-        Self::from_parts(value < 0, Self::from_u64(value.unsigned_abs()).limbs)
+        Self::inline(value < 0, value.unsigned_abs())
     }
 
     /// The exact `BigInt` for an unsigned 64-bit integer.
     #[must_use]
     pub fn from_u64(value: u64) -> Self {
-        Self::from_parts(false, vec![value as u32, (value >> 32) as u32])
+        Self::inline(false, value)
+    }
+
+    fn inline(negative: bool, value: u64) -> Self {
+        let high = (value >> 32) as u32;
+        let len = u8::from(value != 0) + u8::from(high != 0);
+        Self(Repr::Inline {
+            negative,
+            len,
+            limbs: [value as u32, high, 0],
+        })
+    }
+
+    fn limbs(&self) -> &[u32] {
+        match &self.0 {
+            Repr::Inline { len, limbs, .. } => &limbs[..usize::from(*len)],
+            Repr::Large { limbs, .. } => limbs,
+        }
     }
 
     /// The exact `BigInt` for an integral, finite Number. `None` for a
@@ -84,9 +111,9 @@ impl JsBigInt {
         // An integral value has no set bits below the binary point, so a
         // right shift by the negative exponent drops only zeros.
         let magnitude = if exponent >= 0 {
-            shl_magnitude(&Self::from_u64(mantissa).limbs, exponent as u64)
+            shl_magnitude(Self::from_u64(mantissa).limbs(), exponent as u64)
         } else {
-            shr_magnitude(&Self::from_u64(mantissa).limbs, exponent.unsigned_abs())
+            shr_magnitude(Self::from_u64(mantissa).limbs(), exponent.unsigned_abs())
         };
         Some(Self::from_parts(negative, magnitude))
     }
@@ -121,20 +148,22 @@ impl JsBigInt {
     /// Whether this value is `0n`.
     #[must_use]
     pub fn is_zero(&self) -> bool {
-        self.limbs.is_empty()
+        self.limbs().is_empty()
     }
 
     /// Whether this value is strictly below zero.
     #[must_use]
     pub const fn is_negative(&self) -> bool {
-        self.negative
+        match &self.0 {
+            Repr::Inline { negative, .. } | Repr::Large { negative, .. } => *negative,
+        }
     }
 
     /// The value as a `u64`, for a magnitude that fits one. Used for shift
     /// counts and bit widths, where anything larger is out of range anyway.
     #[must_use]
     pub fn magnitude_u64(&self) -> Option<u64> {
-        match self.limbs.as_slice() {
+        match self.limbs() {
             [] => Some(0),
             [low] => Some(u64::from(*low)),
             [low, high] => Some((u64::from(*high) << 32) | u64::from(*low)),
@@ -156,13 +185,13 @@ impl JsBigInt {
             chunk *= radix;
             width += 1;
         }
-        let mut limbs = self.limbs.clone();
+        let mut limbs = self.limbs().to_vec();
         let mut groups = Vec::new();
         while !limbs.is_empty() {
             groups.push(div_small(&mut limbs, chunk));
         }
         let mut output = String::new();
-        if self.negative {
+        if self.is_negative() {
             output.push('-');
         }
         // The most significant group carries no leading zeros; every lower
@@ -186,7 +215,7 @@ impl JsBigInt {
     /// `Number(bigint)`). Values past the Number range become infinities.
     #[must_use]
     pub fn to_f64(&self) -> f64 {
-        let bits = bit_length(&self.limbs);
+        let bits = bit_length(self.limbs());
         let magnitude = if bits <= 64 {
             self.magnitude_u64().unwrap_or(0) as f64
         } else {
@@ -194,19 +223,23 @@ impl JsBigInt {
             if shift > 1023 {
                 f64::INFINITY
             } else {
-                let top = shr_magnitude(&self.limbs, shift);
+                let top = shr_magnitude(self.limbs(), shift);
                 let top = top.first().copied().unwrap_or(0) as u64
                     | (u64::from(top.get(1).copied().unwrap_or(0)) << 32);
                 // Any bit below the 64-bit window is folded into bit 0. That
                 // is below the rounding bit of the 53-bit result, so it
                 // breaks ties exactly as the discarded bits would.
-                let sticky = (0..shift).any(|index| bit(&self.limbs, index));
+                let sticky = (0..shift).any(|index| bit(self.limbs(), index));
                 let mantissa = top | u64::from(sticky);
                 // 2^shift is exact as a binary64 power of two.
                 mantissa as f64 * f64::from_bits((shift + 1023) << 52)
             }
         };
-        if self.negative { -magnitude } else { magnitude }
+        if self.is_negative() {
+            -magnitude
+        } else {
+            magnitude
+        }
     }
 
     /// The exact ordering of this integer against a Number. `None` when the
@@ -235,20 +268,35 @@ impl JsBigInt {
     /// `-self`.
     #[must_use]
     pub fn negate(&self) -> Self {
-        Self::from_parts(!self.negative, self.limbs.clone())
+        let mut result = self.clone();
+        if !self.is_zero() {
+            match &mut result.0 {
+                Repr::Inline { negative, .. } | Repr::Large { negative, .. } => {
+                    *negative = !*negative;
+                }
+            }
+        }
+        result
     }
 
     /// `self + other`.
     #[must_use]
     pub fn add(&self, other: &Self) -> Self {
-        if self.negative == other.negative {
-            return Self::from_parts(self.negative, add_magnitude(&self.limbs, &other.limbs));
+        if self.is_negative() == other.is_negative() {
+            return Self::from_parts(
+                self.is_negative(),
+                add_magnitude(self.limbs(), other.limbs()),
+            );
         }
-        match cmp_magnitude(&self.limbs, &other.limbs) {
-            Ordering::Less => {
-                Self::from_parts(other.negative, sub_magnitude(&other.limbs, &self.limbs))
-            }
-            _ => Self::from_parts(self.negative, sub_magnitude(&self.limbs, &other.limbs)),
+        match cmp_magnitude(self.limbs(), other.limbs()) {
+            Ordering::Less => Self::from_parts(
+                other.is_negative(),
+                sub_magnitude(other.limbs(), self.limbs()),
+            ),
+            _ => Self::from_parts(
+                self.is_negative(),
+                sub_magnitude(self.limbs(), other.limbs()),
+            ),
         }
     }
 
@@ -262,8 +310,8 @@ impl JsBigInt {
     #[must_use]
     pub fn mul(&self, other: &Self) -> Self {
         Self::from_parts(
-            self.negative != other.negative,
-            mul_magnitude(&self.limbs, &other.limbs),
+            self.is_negative() != other.is_negative(),
+            mul_magnitude(self.limbs(), other.limbs()),
         )
     }
 
@@ -274,10 +322,10 @@ impl JsBigInt {
         if other.is_zero() {
             return None;
         }
-        let (quotient, remainder) = divmod_magnitude(&self.limbs, &other.limbs);
+        let (quotient, remainder) = divmod_magnitude(self.limbs(), other.limbs());
         Some((
-            Self::from_parts(self.negative != other.negative, quotient),
-            Self::from_parts(self.negative, remainder),
+            Self::from_parts(self.is_negative() != other.is_negative(), quotient),
+            Self::from_parts(self.is_negative(), remainder),
         ))
     }
 
@@ -290,18 +338,18 @@ impl JsBigInt {
         }
         // |base| of 0 or 1 keeps the magnitude fixed, so the exponent can be
         // any size: only its parity matters for -1.
-        if self.is_zero() || self.limbs.as_slice() == [1] {
-            let odd = exponent.limbs.first().is_some_and(|low| low & 1 == 1);
-            return Some(if self.negative && odd {
-                self.clone()
+        if self.is_zero() || self.limbs() == [1] {
+            let odd = exponent.limbs().first().is_some_and(|low| low & 1 == 1);
+            return Some(if self.is_negative() && !odd {
+                self.negate()
             } else {
-                Self::from_parts(false, self.limbs.clone())
+                self.clone()
             });
         }
         let mut exponent = exponent.magnitude_u64()?;
         // With |base| >= 2 the result has at least `exponent` more bits than
         // the bit length of the base's magnitude, so this bound is exact enough.
-        let base_bits = u128::from(bit_length(&self.limbs));
+        let base_bits = u128::from(bit_length(self.limbs()));
         if base_bits * u128::from(exponent) > u128::from(MAX_BITS) {
             return None;
         }
@@ -326,28 +374,28 @@ impl JsBigInt {
         if self.is_zero() {
             return Some(Self::zero());
         }
-        if count.negative {
+        if count.is_negative() {
             // Past the width of the value a right shift yields 0 or -1, so an
             // oversized count can clamp to the largest representable one.
             return Some(self.shift_right(count.magnitude_u64().unwrap_or(u64::MAX)));
         }
         let bits = count.magnitude_u64()?;
-        if bit_length(&self.limbs).saturating_add(bits) > MAX_BITS {
+        if bit_length(self.limbs()).saturating_add(bits) > MAX_BITS {
             return None;
         }
         Some(Self::from_parts(
-            self.negative,
-            shl_magnitude(&self.limbs, bits),
+            self.is_negative(),
+            shl_magnitude(self.limbs(), bits),
         ))
     }
 
     /// Floor division by `2^bits`: `self >> bits` with arithmetic semantics.
     fn shift_right(&self, bits: u64) -> Self {
-        if !self.negative {
-            return Self::from_parts(false, shr_magnitude(&self.limbs, bits));
+        if !self.is_negative() {
+            return Self::from_parts(false, shr_magnitude(self.limbs(), bits));
         }
         // floor(-m / 2^k) = -(floor((m - 1) / 2^k) + 1) for m >= 1.
-        let shifted = shr_magnitude(&sub_magnitude(&self.limbs, &[1]), bits);
+        let shifted = shr_magnitude(&sub_magnitude(self.limbs(), &[1]), bits);
         Self::from_parts(true, add_magnitude(&shifted, &[1]))
     }
 
@@ -382,7 +430,7 @@ impl JsBigInt {
         if bits == 0 {
             return Some(Self::zero());
         }
-        if !self.negative && bit_length(&self.limbs) <= bits {
+        if !self.is_negative() && bit_length(self.limbs()) <= bits {
             return Some(self.clone());
         }
         if bits > MAX_BITS {
@@ -402,16 +450,16 @@ impl JsBigInt {
         }
         // A value already in range has fewer than `bits` bits, where a
         // negative value counts its magnitude minus one (two's complement).
-        let width = if self.negative {
-            bit_length(&sub_magnitude(&self.limbs, &[1]))
+        let width = if self.is_negative() {
+            bit_length(&sub_magnitude(self.limbs(), &[1]))
         } else {
-            bit_length(&self.limbs)
+            bit_length(self.limbs())
         };
         if width < bits {
             return Some(self.clone());
         }
         let wrapped = self.as_uint_n(bits)?;
-        if bit_length(&wrapped.limbs) == bits {
+        if bit_length(wrapped.limbs()) == bits {
             Some(wrapped.sub(&Self::from_parts(false, shl_magnitude(&[1], bits))))
         } else {
             Some(wrapped)
@@ -420,7 +468,7 @@ impl JsBigInt {
 
     fn bitwise(&self, other: &Self, operation: impl Fn(u32, u32) -> u32) -> Self {
         // One limb past the longer operand holds the sign extension of both.
-        let length = self.limbs.len().max(other.limbs.len()) + 1;
+        let length = self.limbs().len().max(other.limbs().len()) + 1;
         let left = self.twos_complement(length);
         let right = other.twos_complement(length);
         Self::from_twos_complement(
@@ -434,13 +482,13 @@ impl JsBigInt {
     /// The low `length` limbs of this value in two's complement. `length`
     /// must cover the value's magnitude plus one sign limb.
     fn twos_complement(&self, length: usize) -> Vec<u32> {
-        let mut limbs = if self.negative {
-            sub_magnitude(&self.limbs, &[1])
+        let mut limbs = if self.is_negative() {
+            sub_magnitude(self.limbs(), &[1])
         } else {
-            self.limbs.clone()
+            self.limbs().to_vec()
         };
         limbs.resize(length, 0);
-        if self.negative {
+        if self.is_negative() {
             for limb in &mut limbs {
                 *limb = !*limb;
             }
@@ -463,20 +511,30 @@ impl JsBigInt {
     /// never negative.
     fn from_parts(negative: bool, mut limbs: Vec<u32>) -> Self {
         trim(&mut limbs);
-        Self {
-            negative: negative && !limbs.is_empty(),
-            limbs,
+        if limbs.len() <= 3 {
+            let mut inline = [0; 3];
+            inline[..limbs.len()].copy_from_slice(&limbs);
+            Self(Repr::Inline {
+                negative: negative && !limbs.is_empty(),
+                len: limbs.len() as u8,
+                limbs: inline,
+            })
+        } else {
+            Self(Repr::Large {
+                negative,
+                limbs: Arc::new(limbs),
+            })
         }
     }
 }
 
 impl Ord for JsBigInt {
     fn cmp(&self, other: &Self) -> Ordering {
-        match (self.negative, other.negative) {
+        match (self.is_negative(), other.is_negative()) {
             (false, true) => Ordering::Greater,
             (true, false) => Ordering::Less,
-            (false, false) => cmp_magnitude(&self.limbs, &other.limbs),
-            (true, true) => cmp_magnitude(&other.limbs, &self.limbs),
+            (false, false) => cmp_magnitude(self.limbs(), other.limbs()),
+            (true, true) => cmp_magnitude(other.limbs(), self.limbs()),
         }
     }
 }
@@ -754,6 +812,32 @@ mod tests {
         if negative { value.negate() } else { value }
     }
 
+    #[test]
+    fn inline_and_shared_magnitudes_are_canonical_across_the_storage_boundary() {
+        use std::collections::HashSet;
+
+        let one = JsBigInt::from_u64(1);
+        let high = int("79228162514264337593543950336"); // 2^96
+        let low = int("79228162514264337593543950335");
+        assert!(matches!(low.0, Repr::Inline { len: 3, .. }));
+        assert!(matches!(high.0, Repr::Large { .. }));
+        assert_eq!(low.add(&one), high);
+        assert_eq!(high.sub(&one), low);
+        let values: HashSet<_> = [
+            high.negate().negate(),
+            low.add(&one),
+            high.clone(),
+            one.shift(&JsBigInt::from_u64(96)).unwrap(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(values.len(), 1);
+        assert_eq!(high.add(&high.negate()), JsBigInt::zero());
+        assert_eq!(JsBigInt::zero().negate(), JsBigInt::zero());
+        assert_eq!(JsBigInt::from_i64(i64::MIN), int("-9223372036854775808"));
+        assert_eq!(JsBigInt::from_u64(u64::MAX), int("18446744073709551615"));
+    }
+
     /// A small deterministic generator for the division tests.
     struct Lcg(u64);
 
@@ -797,11 +881,11 @@ mod tests {
                 "{dividend:?} / {divisor:?}"
             );
             assert_eq!(
-                cmp_magnitude(&remainder.limbs, &divisor.limbs),
+                cmp_magnitude(remainder.limbs(), divisor.limbs()),
                 Ordering::Less,
                 "{dividend:?} % {divisor:?}"
             );
-            assert!(remainder.is_zero() || remainder.negative == dividend.negative);
+            assert!(remainder.is_zero() || remainder.is_negative() == dividend.is_negative());
         }
     }
 

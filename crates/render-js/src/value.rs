@@ -65,11 +65,13 @@ pub enum JsValue {
     Object(ObjectId),
 }
 
-/// A JavaScript symbol primitive. The description text rides inline so
-/// string conversion stays a pure operation; identity compares `id` alone,
-/// and the description is a function of the id for any given symbol.
+/// A symbol and its immutable description share one allocation across copies.
+/// This keeps the symbol payload in `JsValue` to a single pointer.
 #[derive(Clone, Debug, PartialEq)]
-pub struct JsSymbol {
+pub struct JsSymbol(Arc<SymbolData>);
+
+#[derive(Debug, PartialEq)]
+struct SymbolData {
     id: u64,
     description: Option<JsString>,
 }
@@ -79,8 +81,8 @@ pub struct JsSymbol {
 pub(crate) const FIRST_DYNAMIC_SYMBOL_ID: u64 = 1_000;
 
 impl JsSymbol {
-    pub(crate) const fn new(id: u64, description: Option<JsString>) -> Self {
-        Self { id, description }
+    pub(crate) fn new(id: u64, description: Option<JsString>) -> Self {
+        Self(Arc::new(SymbolData { id, description }))
     }
 
     /// The well-known symbol whose registry key is `name` ("@@iterator",
@@ -109,27 +111,26 @@ impl JsSymbol {
             _ => return Self::new(0, None),
         };
         let slot = usize::try_from(id - 1).unwrap_or(0);
-        let description = WELL_KNOWN_SYMBOL_DESCRIPTIONS[slot]
-            .get_or_init(|| JsString::from(text))
-            .clone();
-        Self::new(u64::from(id), Some(description))
+        WELL_KNOWN_SYMBOLS[slot]
+            .get_or_init(|| Self::new(u64::from(id), Some(JsString::from(text))))
+            .clone()
     }
 
     #[must_use]
     pub fn id(&self) -> u64 {
-        self.id
+        self.0.id
     }
 
     #[must_use]
     pub fn description(&self) -> Option<&JsString> {
-        self.description.as_ref()
+        self.0.description.as_ref()
     }
 
     /// The canonical string form (`Symbol(description)` / `Symbol()`), as code
     /// units so a lone surrogate in the description survives.
     #[must_use]
     pub fn to_display(&self) -> JsString {
-        match &self.description {
+        match &self.0.description {
             Some(description) => JsString::from("Symbol(")
                 .concat(description)
                 .concat(&JsString::from(")")),
@@ -165,7 +166,7 @@ static OBJECT_TEXT: OnceLock<JsString> = OnceLock::new();
 // Well-known symbols are queried on every iterator-result and arguments-object
 // creation; their descriptions are constants, not a fresh format!/UTF-16
 // allocation each time.
-static WELL_KNOWN_SYMBOL_DESCRIPTIONS: [OnceLock<JsString>; 15] = [const { OnceLock::new() }; 15];
+static WELL_KNOWN_SYMBOLS: [OnceLock<JsSymbol>; 15] = [const { OnceLock::new() }; 15];
 
 fn cached_js_string(slot: &'static OnceLock<JsString>, text: &str) -> JsString {
     slot.get_or_init(|| JsString::from(text)).clone()
