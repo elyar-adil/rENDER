@@ -2309,6 +2309,12 @@ fn expanded_declaration(name: &str, value: &str) -> Vec<(String, String)> {
             .map(|property| (property.clone(), value.to_owned()))
             .collect();
     }
+    if name.eq_ignore_ascii_case("word-wrap") {
+        // CSS Text 3 §5.3: `word-wrap` is a legacy name alias for
+        // `overflow-wrap`, not a shorthand. Resolving it to the canonical
+        // property keeps the cascade, computed style and serialization single.
+        return vec![("overflow-wrap".to_owned(), value.to_owned())];
+    }
     if name.eq_ignore_ascii_case("container") {
         return expand_container_shorthand(value);
     }

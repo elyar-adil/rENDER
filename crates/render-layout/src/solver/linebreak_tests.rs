@@ -593,6 +593,119 @@ fn an_inline_blocks_min_content_is_the_widest_run_across_its_inline_boxes() {
 }
 
 #[test]
+fn overflow_wrap_break_word_breaks_an_overflowing_word_without_changing_min_content() {
+    let document = "<!doctype html><body><p id='p' style='width:32px'>abcdefgh</p></body>";
+    let (normal_output, _, normal) = pipeline(document, RESET, 400.0);
+    let normal_text = normal_output
+        .dom
+        .children(find(&normal_output.dom, "#p"))
+        .unwrap()[0];
+    assert_eq!(lines(&normal, normal_text), ["abcdefgh"]);
+
+    let (break_output, _, break_word) = pipeline(
+        document,
+        &format!("{RESET} #p {{ overflow-wrap: break-word }}"),
+        400.0,
+    );
+    let break_text = break_output
+        .dom
+        .children(find(&break_output.dom, "#p"))
+        .unwrap()[0];
+    assert_eq!(lines(&break_word, break_text), ["abcd", "efgh"]);
+
+    // `break-word` wraps lines, but its min-content width remains the whole
+    // word, so the shrink-to-fit inline-block stays wider than the 40px row.
+    let (ib_output, _, ib_layout) = pipeline(
+        "<!doctype html><body><p id='row' style='width:40px'>\
+         <span id='ib' style='display:inline-block'>internationalization</span></p></body>",
+        &format!("{RESET} #ib {{ overflow-wrap: break-word }}"),
+        400.0,
+    );
+    let ib = box_rect(&ib_layout, find(&ib_output.dom, "#ib"));
+    assert_eq!(ib.size.width, 160.0, "{ib:?}");
+}
+
+#[test]
+fn overflow_wrap_anywhere_changes_min_content_for_text_and_inline_sequences() {
+    let (text_output, _, text_layout) = pipeline(
+        "<!doctype html><body><p id='row' style='width:40px'>\
+         <span id='ib' style='display:inline-block'>internationalization</span></p></body>",
+        &format!("{RESET} #ib {{ overflow-wrap: anywhere }}"),
+        400.0,
+    );
+    let text_ib = box_rect(&text_layout, find(&text_output.dom, "#ib"));
+    assert_eq!(text_ib.size.width, 40.0, "{text_ib:?}");
+
+    // Inline box boundaries are invisible to line breaking, so the min-content
+    // path for a whole inline sequence has to see `anywhere` too.
+    let (span_output, _, span_layout) = pipeline(
+        "<!doctype html><body><p id='row' style='width:20px'>\
+         <span id='ib' style='display:inline-block'>aaa<b>bbb</b>ccc</span></p></body>",
+        &format!("{RESET} #ib {{ overflow-wrap: anywhere }}"),
+        400.0,
+    );
+    let span_ib = box_rect(&span_layout, find(&span_output.dom, "#ib"));
+    assert_eq!(span_ib.size.width, 20.0, "{span_ib:?}");
+
+    // Break-word keeps the whole 72px sequence as the minimum.
+    let (break_output, _, break_layout) = pipeline(
+        "<!doctype html><body><p id='row' style='width:20px'>\
+         <span id='ib' style='display:inline-block'>aaa<b>bbb</b>ccc</span></p></body>",
+        &format!("{RESET} #ib {{ overflow-wrap: break-word }}"),
+        400.0,
+    );
+    let break_ib = box_rect(&break_layout, find(&break_output.dom, "#ib"));
+    assert_eq!(break_ib.size.width, 72.0, "{break_ib:?}");
+}
+
+#[test]
+fn word_break_break_word_is_overflow_wrap_anywhere_and_overrides_its_value() {
+    let document = "<!doctype html><body><p id='p' style='width:32px'>abcdefgh</p></body>";
+    let (output, _, layout) = pipeline(
+        document,
+        &format!("{RESET} #p {{ overflow-wrap: normal; word-break: break-word }}"),
+        400.0,
+    );
+    let text = output.dom.children(find(&output.dom, "#p")).unwrap()[0];
+    assert_eq!(lines(&layout, text), ["abcd", "efgh"]);
+
+    let (ib_output, _, ib_layout) = pipeline(
+        "<!doctype html><body><p id='row' style='width:40px'>\
+         <span id='ib' style='display:inline-block'>internationalization</span></p></body>",
+        &format!("{RESET} #ib {{ overflow-wrap: normal; word-break: break-word }}"),
+        400.0,
+    );
+    let ib = box_rect(&ib_layout, find(&ib_output.dom, "#ib"));
+    assert_eq!(
+        ib.size.width, 40.0,
+        "break-word also contributes anywhere opportunities to min-content: {ib:?}"
+    );
+}
+
+#[test]
+fn overflow_wrap_inherits_and_respects_white_space_nowrap() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><p id='p' style='width:32px'>\
+         <span id='child'>abcdefgh</span></p></body>",
+        &format!("{RESET} #p {{ overflow-wrap: anywhere }}"),
+        400.0,
+    );
+    let text = output.dom.children(find(&output.dom, "#child")).unwrap()[0];
+    assert_eq!(lines(&layout, text), ["abcd", "efgh"]);
+
+    let (nowrap_output, _, nowrap) = pipeline(
+        "<!doctype html><body><p id='p' style='width:32px'>abcdefgh</p></body>",
+        &format!("{RESET} #p {{ overflow-wrap: anywhere; white-space: nowrap }}"),
+        400.0,
+    );
+    let nowrap_text = nowrap_output
+        .dom
+        .children(find(&nowrap_output.dom, "#p"))
+        .unwrap()[0];
+    assert_eq!(lines(&nowrap, nowrap_text), ["abcdefgh"]);
+}
+
+#[test]
 fn an_inline_sequence_measures_a_minimum_across_a_break_it_does_not_take() {
     // The same floor read through a table cell, which is the other consumer of
     // min-content: §17.5.2.2 gives an auto column a minimum of the largest cell

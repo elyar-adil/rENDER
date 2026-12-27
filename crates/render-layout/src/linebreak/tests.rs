@@ -17,7 +17,8 @@
 #![allow(clippy::float_cmp, reason = "exact small widths from a table")]
 
 use super::{
-    Break, LineBreakOptions, LineBreakStrictness, WordBreak, opportunities, widest_unbreakable_run,
+    Break, LineBreakOptions, LineBreakStrictness, OverflowWrap, WordBreak, opportunities,
+    widest_unbreakable_run,
 };
 
 /// The classes UAX #14 §6 names in a rule's own summary: an ideograph, a small
@@ -272,6 +273,66 @@ fn lb30a_keeps_regional_indicator_pairs_together() {
         marks(&format!("{flag}{flag}"), plain()),
         "\u{d7}\u{d7}\u{f7}\u{d7}"
     );
+}
+
+#[test]
+fn regional_indicator_parity_restarts_after_text_and_ignores_attached_marks() {
+    let text = characters("a🇨🇳🇯🇵z🇫🇷");
+    let breaks = opportunities(&text, plain());
+    for i in [2, 4, 7] {
+        assert_eq!(breaks[i], Break::Prohibited);
+    }
+    assert_eq!(breaks[3], Break::Allowed);
+    let marked = characters("x🇨\u{301}🇳🇯🇵");
+    let breaks = opportunities(&marked, plain());
+    assert_eq!(breaks[3], Break::Prohibited);
+    assert_eq!(breaks[4], Break::Allowed);
+    assert_eq!(breaks[5], Break::Prohibited);
+}
+
+#[test]
+fn wrap_modes_preserve_attached_units_and_flag_pairs() {
+    for text in ["a\u{301}", "☝🏻", "🇨🇳", "👩\u{200d}💻", "\r\n"] {
+        let chars = characters(text);
+        let anywhere = plain().with_overflow_wrap(OverflowWrap::Anywhere);
+        let emergency = super::emergency_break_opportunities_with(&chars, |_| anywhere);
+        assert!(emergency.iter().all(|&allowed| !allowed), "{text:?}");
+        for breaks in [
+            opportunities(&chars, plain()),
+            opportunities(&chars, strictness(LineBreakStrictness::Anywhere)),
+            super::min_content_opportunities(&chars, anywhere),
+        ] {
+            assert!(
+                breaks[1..chars.len()].iter().all(|b| !b.is_break()),
+                "{text:?} {breaks:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn styled_breaks_resolve_once_and_keep_emergency_boundaries_separate() {
+    use std::cell::Cell;
+    let text = characters("abcd");
+    let calls = Cell::new(0);
+    let context = super::Context::resolve(&text, |index| {
+        calls.set(calls.get() + 1);
+        match index {
+            1 => plain().with_overflow_wrap(OverflowWrap::BreakWord),
+            2 => plain().with_overflow_wrap(OverflowWrap::Anywhere),
+            3 => LineBreakOptions {
+                wrap: false,
+                ..word_break(WordBreak::BreakWord)
+            },
+            _ => plain(),
+        }
+    });
+    for i in 0..text.len() {
+        assert_eq!(context.opportunity(i, false), Break::Prohibited);
+        assert_eq!(context.opportunity(i, true).is_break(), i == 2);
+        assert_eq!(context.emergency(i), matches!(i, 1 | 2));
+    }
+    assert_eq!(calls.get(), text.len());
 }
 
 #[test]
@@ -644,4 +705,76 @@ fn an_empty_run_measures_zero() {
         [Break::Prohibited],
         "LB2 at the start"
     );
+}
+
+#[test]
+fn overflow_wrap_never_adds_ordinary_soft_wrap_opportunities() {
+    // §5.3: `break-word` and `anywhere` only break when an otherwise
+    // unbreakable sequence would overflow. The normal opportunity set must not
+    // gain a break inside a Latin word, or line breaking would split it before
+    // trying the normal soft wrap opportunities on the line.
+    let break_word = plain().with_overflow_wrap(OverflowWrap::BreakWord);
+    let anywhere = plain().with_overflow_wrap(OverflowWrap::Anywhere);
+    assert!(unbroken_inside("internationalization", break_word));
+    assert!(unbroken_inside("internationalization", anywhere));
+    assert_eq!(
+        opportunities(&characters("ab cd"), anywhere),
+        opportunities(&characters("ab cd"), plain())
+    );
+}
+
+#[test]
+fn overflow_wrap_anywhere_changes_min_content_while_break_word_does_not() {
+    let text = characters("abcd");
+    let measure = |run: &str| run.chars().count() as f32;
+    assert_eq!(widest_unbreakable_run(&text, plain(), measure), 4.0);
+    assert_eq!(
+        widest_unbreakable_run(
+            &text,
+            plain().with_overflow_wrap(OverflowWrap::BreakWord),
+            measure
+        ),
+        4.0,
+        "break-word does not affect min-content sizing"
+    );
+    assert_eq!(
+        widest_unbreakable_run(
+            &text,
+            plain().with_overflow_wrap(OverflowWrap::Anywhere),
+            measure
+        ),
+        1.0,
+        "anywhere contributes a break before every typographic character unit"
+    );
+    assert_eq!(
+        widest_unbreakable_run(&text, word_break(WordBreak::BreakWord), measure),
+        1.0,
+        "word-break: break-word is equivalent to overflow-wrap: anywhere"
+    );
+}
+
+#[test]
+fn overflow_wrap_anywhere_keeps_combining_marks_with_their_base() {
+    // A combining acute accent (U+0301) is attached to the preceding `a`, so
+    // `anywhere` must not split the grapheme cluster. The widest unbreakable
+    // run of `a◌́bc` is the two-code-point `a◌́`.
+    let text = characters("a\u{0301}bc");
+    let width = widest_unbreakable_run(
+        &text,
+        plain().with_overflow_wrap(OverflowWrap::Anywhere),
+        |run| run.chars().count() as f32,
+    );
+    assert_eq!(width, 2.0);
+}
+
+#[test]
+fn overflow_wrap_anywhere_still_respects_nowrap() {
+    let nowrap = LineBreakOptions {
+        wrap: false,
+        ..plain().with_overflow_wrap(OverflowWrap::Anywhere)
+    };
+    let width = widest_unbreakable_run(&characters("abcd"), nowrap, |run| {
+        run.chars().count() as f32
+    });
+    assert_eq!(width, 4.0);
 }

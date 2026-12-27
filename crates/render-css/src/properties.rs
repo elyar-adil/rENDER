@@ -1162,6 +1162,15 @@ keyword_enum!(LineBreak {
     Strict => "strict",
     Anywhere => "anywhere",
 });
+// CSS Text 3 §5.3. `normal` never breaks inside a word to avoid overflow,
+// `break-word` permits emergency breaks without affecting intrinsic sizing,
+// and `anywhere` permits them and also adds every typographic character unit
+// boundary to the soft wrap opportunities used for min-content sizing.
+keyword_enum!(OverflowWrap {
+    Normal => "normal",
+    BreakWord => "break-word",
+    Anywhere => "anywhere",
+});
 keyword_enum!(BorderStyle {
     None => "none",
     Hidden => "hidden",
@@ -1698,6 +1707,7 @@ pub enum TypedPropertyValue {
     ColorScheme(ColorSchemeValue),
     WordBreak(WordBreak),
     LineBreak(LineBreak),
+    OverflowWrap(OverflowWrap),
     Order(i32),
     Gap(Gap),
     ColumnCount(ColumnCount),
@@ -1766,6 +1776,7 @@ impl TypedPropertyValue {
             Self::ColorScheme(_) => "color-scheme",
             Self::WordBreak(_) => "word-break",
             Self::LineBreak(_) => "line-break",
+            Self::OverflowWrap(_) => "overflow-wrap",
             Self::Order(_) => "order",
             Self::Gap(_) => "gap",
             Self::ColumnCount(_) => "column-count",
@@ -1833,6 +1844,7 @@ impl TypedPropertyValue {
             Self::ColorScheme(value) => value.to_css(),
             Self::WordBreak(value) => value.as_str().to_owned(),
             Self::LineBreak(value) => value.as_str().to_owned(),
+            Self::OverflowWrap(value) => value.as_str().to_owned(),
             Self::Order(value) => value.to_string(),
             Self::Gap(value) => value.to_css(),
             Self::ColumnCount(value) => value.to_css(),
@@ -2200,6 +2212,7 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "color-scheme",
     "word-break",
     "line-break",
+    "overflow-wrap",
     "order",
     "row-gap",
     "column-gap",
@@ -2442,6 +2455,9 @@ fn parse_property<'i>(
         "color-scheme" => parse_color_scheme(input).map(TypedPropertyValue::ColorScheme),
         "word-break" => parse_keyword(input, WordBreak::parse).map(TypedPropertyValue::WordBreak),
         "line-break" => parse_keyword(input, LineBreak::parse).map(TypedPropertyValue::LineBreak),
+        "overflow-wrap" => {
+            parse_keyword(input, OverflowWrap::parse).map(TypedPropertyValue::OverflowWrap)
+        }
         "order" => parse_integer(input).map(TypedPropertyValue::Order),
         "row-gap" | "column-gap" => parse_gap(input).map(TypedPropertyValue::Gap),
         "column-count" => parse_column_count(input).map(TypedPropertyValue::ColumnCount),
@@ -7194,6 +7210,35 @@ mod tests {
                 .expect("supported")
                 .is_err(),
             "padding cannot be negative"
+        );
+    }
+
+    #[test]
+    fn parses_overflow_wrap_keywords_and_resolves_the_word_wrap_alias() {
+        for value in ["normal", "break-word", "anywhere"] {
+            let parsed = parse("overflow-wrap", value);
+            assert_eq!(parsed.kind(), "overflow-wrap");
+            assert_eq!(parsed.to_css(), value);
+        }
+        for invalid in ["wrap", "auto", "break-all", "normal anywhere"] {
+            assert!(
+                parse_typed_property("overflow-wrap", invalid)
+                    .expect("supported")
+                    .is_err(),
+                "unexpectedly accepted {invalid}"
+            );
+        }
+        assert!(
+            parse_typed_property("word-wrap", "break-word").is_none(),
+            "word-wrap is an alias expanded by the cascade, not a separate longhand"
+        );
+        assert_eq!(
+            crate::cascade::expand_shorthand("word-wrap", "break-word"),
+            vec![("overflow-wrap".to_owned(), "break-word".to_owned())]
+        );
+        assert_eq!(
+            crate::cascade::expand_shorthand("WORD-WRAP", "inherit"),
+            vec![("overflow-wrap".to_owned(), "inherit".to_owned())]
         );
     }
 }

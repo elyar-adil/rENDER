@@ -71,7 +71,6 @@
 //! measurement depends on which opportunity was taken.
 //!
 //! [`UAX14`]: https://www.unicode.org/reports/tr14/
-
 mod tables;
 
 #[cfg(test)]
@@ -290,9 +289,24 @@ pub enum WordBreak {
     /// line-break settings other than anywhere)".
     KeepAll,
     /// The deprecated keyword, which §5.1 defines as `normal` plus
-    /// `overflow-wrap: anywhere`. `overflow-wrap` is not implemented, so this
-    /// resolves to the opportunities [`Self::Normal`] produces.
+    /// `overflow-wrap: anywhere`, regardless of the actual `overflow-wrap`
+    /// value. The layout pass resolves it to those two options.
     BreakWord,
+}
+
+/// CSS Text 3 §5.3's `overflow-wrap`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverflowWrap {
+    /// "Lines may break only at allowed break points."
+    #[default]
+    Normal,
+    /// "An otherwise unbreakable sequence of characters may be broken at an
+    /// arbitrary point if there are no otherwise-acceptable break points in
+    /// the line", without affecting min-content intrinsic sizes.
+    BreakWord,
+    /// Like `break-word`, but the additional soft wrap opportunities are also
+    /// considered when calculating min-content intrinsic sizes.
+    Anywhere,
 }
 
 /// CSS Text 3 §5.2's `line-break`: the levels of kinsoku shori.
@@ -336,6 +350,7 @@ impl LineBreakStrictness {
 pub struct LineBreakOptions {
     pub word_break: WordBreak,
     pub line_break: LineBreakStrictness,
+    pub overflow_wrap: OverflowWrap,
     pub wrap: bool,
 }
 
@@ -346,7 +361,34 @@ impl LineBreakOptions {
         Self {
             word_break,
             line_break,
+            overflow_wrap: OverflowWrap::Normal,
             wrap: true,
+        }
+    }
+
+    /// The same options with `overflow-wrap` set.
+    #[must_use]
+    pub const fn with_overflow_wrap(mut self, overflow_wrap: OverflowWrap) -> Self {
+        self.overflow_wrap = overflow_wrap;
+        self
+    }
+
+    /// `word-break: break-word` is `normal` plus `overflow-wrap: anywhere`,
+    /// regardless of the declared `overflow-wrap` value.
+    const fn effective_word_break(self) -> WordBreak {
+        match self.word_break {
+            WordBreak::BreakWord => WordBreak::Normal,
+            other => other,
+        }
+    }
+
+    /// The effective `overflow-wrap` after resolving the legacy
+    /// `word-break: break-word` equivalence.
+    #[must_use]
+    pub const fn effective_overflow_wrap(self) -> OverflowWrap {
+        match self.word_break {
+            WordBreak::BreakWord => OverflowWrap::Anywhere,
+            _ => self.overflow_wrap,
         }
     }
 }
@@ -382,10 +424,12 @@ struct Unit {
     /// example is that tailoring written out: "Tailor to prevent line breaks
     /// from falling within default grapheme clusters".
     attached: bool,
+    /// True for the first indicator of each flag pair in a consecutive run.
+    odd_indicator: bool,
 }
 
 /// The resolved units of a text run, from which every boundary is decided.
-struct Context {
+pub(crate) struct Context {
     units: Vec<Unit>,
     /// The options that apply at each position, from `options_with`. There is
     /// one entry per unit; the end of the text reuses the last.
@@ -396,48 +440,47 @@ impl Context {
     /// UAX #14 rules `LB1` and `LB9`: assign a class to every code point, then
     /// "treat X (`CM` | `ZWJ`)* as if it were X", with rule `LB10` handling a
     /// combining mark that has no base to attach to.
-    ///
-    /// `options_for` supplies the tailoring for each character, because CSS
-    /// Text 3 §5.1 and §5.2 both apply to "text" and an inline formatting
-    /// context can contain several elements with different values. A run with
-    /// one value throughout passes [`Self::uniform`].
     fn resolve(characters: &[char], options_for: impl Fn(usize) -> LineBreakOptions) -> Self {
-        let mut units: Vec<Unit> = Vec::with_capacity(characters.len());
-        let mut options: Vec<LineBreakOptions> = Vec::with_capacity(characters.len());
+        Self::from_styled(
+            characters
+                .iter()
+                .enumerate()
+                .map(|(i, &ch)| (ch, options_for(i))),
+        )
+    }
+
+    /// Read the inline sequence directly, without a parallel character buffer.
+    pub(crate) fn from_styled(
+        input: impl ExactSizeIterator<Item = (char, LineBreakOptions)>,
+    ) -> Self {
+        let mut units = Vec::with_capacity(input.len());
+        let mut options = Vec::with_capacity(input.len());
+        let mut odd_indicator = false;
         // The class of the sequence currently open, which is what a following
         // combining mark joins. `None` is start of text, where LB10 applies.
         let mut open: Option<LineBreakClass> = None;
-        for (index, &character) in characters.iter().enumerate() {
+        for (character, style) in input {
             let class = line_break_class(character);
             let combined = matches!(class, LineBreakClass::Cm | LineBreakClass::Zwj);
-            let unit = if combined {
-                match open {
-                    Some(base) if base.absorbs_combining() => Unit {
-                        character,
-                        class: base,
-                        attached: true,
-                    },
-                    // LB10: "Treat any remaining CM or ZWJ as if it had the
-                    // properties of U+0041 A LATIN CAPITAL LETTER A".
-                    _ => {
-                        open = Some(LineBreakClass::Al);
-                        Unit {
-                            character,
-                            class: LineBreakClass::Al,
-                            attached: false,
-                        }
-                    }
-                }
-            } else {
-                open = Some(class);
-                Unit {
-                    character,
-                    class,
-                    attached: false,
-                }
+            let (class, attached) = match open {
+                Some(base) if combined && base.absorbs_combining() => (base, true),
+                // LB10 assigns AL to a combining mark with no eligible base.
+                _ if combined => (LineBreakClass::Al, false),
+                _ => (class, false),
             };
-            units.push(unit);
-            options.push(options_for(index));
+            open = Some(class);
+            // LB30a counts indicators since the last non-indicator. An
+            // attached mark inherits its base class without adding a flag.
+            if !attached {
+                odd_indicator = class == LineBreakClass::Ri && !odd_indicator;
+            }
+            units.push(Unit {
+                character,
+                class,
+                attached,
+                odd_indicator,
+            });
+            options.push(style);
         }
         let mut context = Self { units, options };
         context.tailor();
@@ -456,24 +499,14 @@ impl Context {
     /// box boundaries and out-of-flow elements must be ignored." The adjacency
     /// is one sequence; the values are not.
     fn tailor(&mut self) {
-        let strictness: Vec<LineBreakStrictness> = self
-            .options
-            .iter()
-            .map(|options| options.line_break.normal())
-            .collect();
-        let break_all: Vec<bool> = self
-            .options
-            .iter()
-            .map(|options| options.word_break == WordBreak::BreakAll)
-            .collect();
-        for (index, unit) in self.units.iter_mut().enumerate() {
+        for (unit, options) in self.units.iter_mut().zip(&self.options) {
             if unit.attached {
                 // A combining mark is not a character a break can land next to,
                 // and §5.1 and §5.2 both speak about characters a line can end
                 // beside, so it takes its base's class unchanged.
                 continue;
             }
-            if break_all[index]
+            if options.effective_word_break() == WordBreak::BreakAll
                 && matches!(
                     unit.class,
                     LineBreakClass::Al | LineBreakClass::Hl | LineBreakClass::Nu
@@ -485,7 +518,8 @@ impl Context {
                 // classes §5.1 counts as a letter.
                 unit.class = LineBreakClass::Id;
             }
-            match strictness[index] {
+            let strictness = options.line_break.normal();
+            match strictness {
                 // §5.2 forbids breaking before "Japanese small kana or the
                 // Katakana-Hiragana prolonged sound mark, i.e. characters from
                 // the Unicode line breaking class CJ" for `normal` and
@@ -499,7 +533,7 @@ impl Context {
                     // before U+301C and U+30A0 "if the writing system is Chinese
                     // or Japanese". Those two characters are `NS`, so allowing
                     // the break is exactly the class change below.
-                    if strictness[index] == LineBreakStrictness::Normal
+                    if strictness == LineBreakStrictness::Normal
                         && matches!(unit.character, '\u{301c}' | '\u{30a0}')
                     {
                         unit.class = LineBreakClass::Id;
@@ -587,16 +621,27 @@ impl Context {
         seen_digit
     }
 
-    /// Rule `LB30a`'s parity: `sot (RI RI)* RI × RI` and `[^RI] (RI RI)* RI × RI`
-    /// both break, so the question is whether the run of regional indicators
-    /// immediately before the position has even length.
-    fn preceded_by_even_regional_indicators(&self, at: usize) -> bool {
-        self.units[..at]
-            .iter()
-            .take_while(|unit| unit.class == LineBreakClass::Ri)
-            .count()
-            % 2
-            == 0
+    /// Boundaries shared by intrinsic sizing and emergency wrapping.
+    fn unit_boundary(&self, at: usize) -> bool {
+        self.previous(at)
+            .zip(self.next(at))
+            .is_some_and(|(prev, next)| {
+                if next.attached || prev.character == '\u{200d}' {
+                    return false;
+                }
+                match (prev.class, next.class) {
+                    (LineBreakClass::Eb, LineBreakClass::Em)
+                    | (LineBreakClass::Cr, LineBreakClass::Lf) => false,
+                    (LineBreakClass::Ri, LineBreakClass::Ri) => !prev.odd_indicator,
+                    _ => true,
+                }
+            })
+    }
+
+    pub(crate) fn emergency(&self, at: usize) -> bool {
+        self.options.get(at).is_some_and(|options| {
+            options.wrap && options.effective_overflow_wrap() != OverflowWrap::Normal
+        }) && self.unit_boundary(at)
     }
 }
 
@@ -708,7 +753,7 @@ fn decide(context: &Context, at: usize) -> Break {
         return Break::Allowed;
     }
     // LB8a: do not break after a zero width joiner.
-    if before == LineBreakClass::Zwj {
+    if previous.character == '\u{200d}' {
         return Break::Prohibited;
     }
     // LB11 and LB12: do not break before or after a word joiner, and do not
@@ -956,10 +1001,10 @@ fn decide(context: &Context, at: usize) -> Break {
     // the odd case. Two indicators are therefore one flag and the break falls
     // between flags.
     if before == LineBreakClass::Ri && after == LineBreakClass::Ri {
-        return if context.preceded_by_even_regional_indicators(at) {
-            Break::Allowed
-        } else {
+        return if previous.odd_indicator {
             Break::Prohibited
+        } else {
+            Break::Allowed
         };
     }
     // LB30b: do not break between an emoji base and an emoji modifier.
@@ -998,69 +1043,127 @@ pub fn opportunities_with(
     characters: &[char],
     options_for: impl Fn(usize) -> LineBreakOptions,
 ) -> Vec<Break> {
+    opportunities_inner(characters, options_for, false)
+}
+
+/// Every soft wrap opportunity used for min-content intrinsic sizing.
+///
+/// This is [`opportunities_with`] plus the opportunities CSS Text 3 §5.3 gives
+/// `overflow-wrap: anywhere` (and therefore the legacy `word-break: break-word`
+/// equivalence): a boundary before any typographic character unit that is not
+/// attached to its base, even where normal line breaking prohibits one.
+/// `overflow-wrap: break-word` deliberately contributes nothing here.
+#[must_use]
+pub fn min_content_opportunities_with(
+    characters: &[char],
+    options_for: impl Fn(usize) -> LineBreakOptions,
+) -> Vec<Break> {
+    opportunities_inner(characters, options_for, true)
+}
+
+/// [`min_content_opportunities_with`] with one set of options for the text.
+#[must_use]
+pub fn min_content_opportunities(characters: &[char], options: LineBreakOptions) -> Vec<Break> {
+    min_content_opportunities_with(characters, |_| options)
+}
+
+fn opportunities_inner(
+    characters: &[char],
+    options_for: impl Fn(usize) -> LineBreakOptions,
+    intrinsic: bool,
+) -> Vec<Break> {
     let context = Context::resolve(characters, options_for);
-    if !context.options.last().is_some_and(|options| options.wrap) {
-        return vec![Break::Prohibited; characters.len() + 1];
-    }
     (0..=characters.len())
-        .map(|at| {
-            // A `white-space` that forbids wrapping removes the opportunity in
-            // front of its own text only: a run of `nowrap` text in a wrapping
-            // paragraph still breaks where the wrapping text resumes.
-            let wraps = context
-                .options
-                .get(at)
-                .or_else(|| context.options.last())
-                .is_some_and(|options| options.wrap);
-            if !wraps {
-                return Break::Prohibited;
-            }
-            let break_at = decide(&context, at);
-            if context
-                .options
-                .get(at)
-                .is_some_and(|options| options.line_break == LineBreakStrictness::Anywhere)
-            {
-                // §5.2: a soft wrap opportunity around every typographic
-                // character unit, "disregarding any prohibition against line
-                // breaks, even those introduced by characters with the GL, WJ,
-                // or ZWJ line breaking classes or mandated by the word-break
-                // property". A prohibition is what it disregards, so a
-                // mandatory break - which mandates one - is untouched, as is
-                // LB2's "never break at the start of text".
-                return match (at, break_at) {
-                    (0, _) => Break::Prohibited,
-                    (_, Break::Mandatory) => Break::Mandatory,
-                    _ => Break::Allowed,
-                };
-            }
-            if !break_at.is_break() || at == 0 || at == characters.len() {
-                return break_at;
-            }
+        .map(|at| context.opportunity(at, intrinsic))
+        .collect()
+}
+
+impl Context {
+    pub(crate) fn opportunity(&self, at: usize, intrinsic: bool) -> Break {
+        // A `white-space` that forbids wrapping removes the opportunity in
+        // front of its own text only: a run of `nowrap` text in a wrapping
+        // paragraph still breaks where the wrapping text resumes.
+        let options = self
+            .options
+            .get(at)
+            .or_else(|| self.options.last())
+            .copied();
+        let wraps = options.is_some_and(|options| options.wrap);
+        if !wraps {
+            return Break::Prohibited;
+        }
+        let break_at = decide(self, at);
+        if options.is_some_and(|options| options.line_break == LineBreakStrictness::Anywhere) {
+            // §5.2: a soft wrap opportunity around every typographic
+            // character unit, "disregarding any prohibition against line
+            // breaks, even those introduced by characters with the GL, WJ,
+            // or ZWJ line breaking classes or mandated by the word-break
+            // property". A prohibition is what it disregards, so a
+            // mandatory break - which mandates one - is untouched, as is
+            // LB2's "never break at the start of text".
+            return match (at, break_at) {
+                (0, _) => Break::Prohibited,
+                (_, Break::Mandatory) => Break::Mandatory,
+                _ if at < self.units.len() && !self.unit_boundary(at) => Break::Prohibited,
+                _ => Break::Allowed,
+            };
+        }
+        let mut result = break_at;
+        if result.is_break() && at > 0 && at < self.units.len() {
             // §5.1's `keep-all`: implicit soft wrap opportunities between
             // typographic letter units "are suppressed, i.e. breaks are
             // prohibited between pairs of such characters (regardless of
-            // line-break settings other than anywhere)". A mandatory break is
-            // not an implicit opportunity, so a hard line break still ends the
-            // line, and `anywhere` is already out of this branch.
+            // line-break settings other than anywhere)". A mandatory break
+            // is not an implicit opportunity, so a hard line break still
+            // ends the line, and `anywhere` is already out of this branch.
             let pair_is_letter_like =
-                context
-                    .previous(at)
-                    .zip(context.next(at))
+                self.previous(at)
+                    .zip(self.next(at))
                     .is_some_and(|(previous, next)| {
                         is_letter_like(previous.class) && is_letter_like(next.class)
                     });
-            if context
-                .options
-                .get(at)
-                .is_some_and(|options| options.word_break == WordBreak::KeepAll)
+            if options.is_some_and(|options| options.effective_word_break() == WordBreak::KeepAll)
                 && pair_is_letter_like
             {
-                Break::Prohibited
-            } else {
-                break_at
+                result = Break::Prohibited;
             }
-        })
+        }
+        if intrinsic
+            && !result.is_break()
+            && at > 0
+            && at < self.units.len()
+            && options
+                .is_some_and(|options| options.effective_overflow_wrap() == OverflowWrap::Anywhere)
+            && self.unit_boundary(at)
+        {
+            // §5.3: `anywhere` allows a break "at any point" in an
+            // otherwise unbreakable sequence, and counts those points for
+            // min-content sizing. A combining mark stays attached to its
+            // base, and a zero width joiner keeps the following character
+            // in the same typographic character unit.
+            result = Break::Allowed;
+        }
+        result
+    }
+}
+
+/// Whether CSS Text 3 §5.3 permits an emergency break before each character:
+/// entry `i` is true for `characters[i]` when its own `overflow-wrap` is
+/// `break-word` or `anywhere`, wrapping is allowed at that position, and the
+/// position falls between typographic character units.
+///
+/// These are deliberately separate from [`opportunities_with`]: an emergency
+/// break is only taken when the line would otherwise overflow, so putting it in
+/// the ordinary opportunity set would split a word before trying the normal
+/// opportunities later on the line.
+#[must_use]
+pub fn emergency_break_opportunities_with(
+    characters: &[char],
+    options_for: impl Fn(usize) -> LineBreakOptions,
+) -> Vec<bool> {
+    let context = Context::resolve(characters, options_for);
+    (0..characters.len())
+        .map(|at| context.emergency(at))
         .collect()
 }
 
@@ -1084,7 +1187,7 @@ pub fn widest_unbreakable_run(
     options: LineBreakOptions,
     mut measure: impl FnMut(&str) -> f32,
 ) -> f32 {
-    let breaks = opportunities(characters, options);
+    let breaks = min_content_opportunities(characters, options);
     let mut widest = 0.0_f32;
     let mut start = 0_usize;
     for (at, break_at) in breaks.iter().enumerate().skip(1) {

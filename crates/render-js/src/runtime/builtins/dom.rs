@@ -968,6 +968,17 @@ pub(in crate::runtime) fn is_valid_property_name(name: &str) -> bool {
             .is_some_and(|first| first.is_ascii_alphabetic() || first == '-')
 }
 
+/// Resolve CSS property name aliases that CSSOM exposes under both spellings.
+/// CSS Text 3 §5.3 makes `word-wrap` a legacy name alias for `overflow-wrap`;
+/// it is not a separate longhand and serializes under the canonical name.
+pub(in crate::runtime) fn canonical_property_name(name: &str) -> String {
+    if name.eq_ignore_ascii_case("word-wrap") {
+        "overflow-wrap".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
 /// Map a camelCase style member (`backgroundColor`) to its CSS property name.
 pub(in crate::runtime) fn css_prop_from_member(property: &str) -> String {
     // CSSOM's legacy `cssFloat` member is the one camelCase name that does not
@@ -984,7 +995,7 @@ pub(in crate::runtime) fn css_prop_from_member(property: &str) -> String {
             mapped.push(character);
         }
     }
-    mapped
+    canonical_property_name(&mapped)
 }
 
 /// Map a `dataset` member (`sentryConfig`) to its `data-*` attribute name

@@ -17,6 +17,7 @@ use crate::JsError;
 use crate::JsValue;
 use crate::ObjectId;
 use crate::runtime::JsRuntime;
+use crate::runtime::builtins::dom::canonical_property_name;
 use crate::runtime::builtins::dom::is_valid_property_name;
 use crate::runtime::builtins::dom_exception::DomExceptionName;
 use crate::runtime::convert::required_argument;
@@ -34,6 +35,31 @@ use render_dom::Dom;
 use render_dom::DomError;
 use render_dom::NodeId;
 use std::sync::OnceLock;
+
+/// Canonicalize aliased property names and collapse declarations of the same
+/// property the way CSSOM's declaration block does: an important declaration
+/// beats a normal one, and among equal importance the later declaration wins.
+fn normalize_declarations(
+    declarations: Vec<(String, String, bool)>,
+) -> Vec<(String, String, bool)> {
+    let mut normalized: Vec<(String, String, bool)> = Vec::with_capacity(declarations.len());
+    for (name, value, important) in declarations {
+        let name = canonical_property_name(&name);
+        if let Some(existing) = normalized
+            .iter_mut()
+            .find(|(existing, _, _)| *existing == name)
+        {
+            if existing.2 && !important {
+                continue;
+            }
+            existing.1 = value;
+            existing.2 = important;
+        } else {
+            normalized.push((name, value, important));
+        }
+    }
+    normalized
+}
 
 impl JsRuntime {
     pub(in crate::runtime) fn dispatch_style_native(
@@ -270,11 +296,13 @@ impl JsRuntime {
         let Ok(Some(source)) = dom.attribute(node, "style") else {
             return Vec::new();
         };
-        parse_declaration_list(source)
-            .0
-            .into_iter()
-            .map(|declaration| (declaration.name, declaration.value, declaration.important))
-            .collect()
+        normalize_declarations(
+            parse_declaration_list(source)
+                .0
+                .into_iter()
+                .map(|declaration| (declaration.name, declaration.value, declaration.important))
+                .collect(),
+        )
     }
 
     /// Serialize the element's inline declarations back into attribute text.
@@ -286,6 +314,7 @@ impl JsRuntime {
         if declarations.is_empty() {
             dom.remove_attribute(node, "style")
         } else {
+            let declarations = normalize_declarations(declarations.to_vec());
             let source = declarations
                 .iter()
                 .map(|(name, value, important)| {
@@ -376,7 +405,7 @@ impl JsRuntime {
         pseudo: ComputedPseudo,
         property: &str,
     ) -> String {
-        let property = property.trim().to_ascii_lowercase();
+        let property = canonical_property_name(&property.trim().to_ascii_lowercase());
         if property.is_empty() {
             return String::new();
         }
@@ -454,7 +483,7 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let requested = required_argument(arguments, 0, "getPropertyValue")?.to_js_string();
-        let requested = requested.to_lossy().trim().to_ascii_lowercase();
+        let requested = canonical_property_name(&requested.to_lossy().trim().to_ascii_lowercase());
         match self.realm.host(receiver) {
             Some(ObjectHost::CssStyleDeclaration(node)) => Ok(JsValue::String(
                 (Self::inline_declarations(dom, node)
@@ -495,6 +524,7 @@ impl JsRuntime {
         if !is_valid_property_name(&name) {
             return Err(JsError::dom(format!("invalid CSS property name {name:?}")));
         }
+        let name = canonical_property_name(&name);
         let mut value = arguments
             .get(1)
             .unwrap_or(&JsValue::Undefined)
@@ -528,11 +558,13 @@ impl JsRuntime {
             return Ok(JsValue::String((String::new()).into()));
         }
         let node = self.require_style_declaration(receiver)?;
-        let name = required_argument(arguments, 0, "removeProperty")?
-            .to_js_string()
-            .to_lossy()
-            .trim()
-            .to_ascii_lowercase();
+        let name = canonical_property_name(
+            &required_argument(arguments, 0, "removeProperty")?
+                .to_js_string()
+                .to_lossy()
+                .trim()
+                .to_ascii_lowercase(),
+        );
         let previous = Self::inline_declarations(dom, node)
             .into_iter()
             .find(|(existing, _, _)| *existing == name)

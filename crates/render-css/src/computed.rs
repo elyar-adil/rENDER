@@ -125,6 +125,10 @@ impl PropertyRegistry {
             // alone and must look at the property.
             ("word-break", "normal"),
             ("line-break", "auto"),
+            // CSS Text 3 §5.3: `overflow-wrap` is inherited and its initial
+            // value is `normal`. The legacy `word-wrap` name is an alias for
+            // the same property, handled where declarations are expanded.
+            ("overflow-wrap", "normal"),
             ("word-spacing", "normal"),
             // The CSS 2.1 table properties that *inherit*: `border-spacing`
             // (§17.6.1), `border-collapse` (§17.6), `empty-cells` (§17.6.2)
@@ -3468,6 +3472,72 @@ mod tests {
                 "{property}"
             );
         }
+    }
+
+    #[test]
+    fn overflow_wrap_is_inherited_and_word_wrap_aliases_it() {
+        let output = parse_document(
+            "<!doctype html><html id='root'><body>\
+             <div id='parent'><span id='child'></span></div>\
+             <div id='anywhere'></div><div id='var'></div><div id='invalid'></div>\
+             </body></html>",
+        );
+        let sheet = parse_stylesheet(
+            "html { --wrap: anywhere } \
+             #parent { word-wrap: break-word } \
+             #anywhere { overflow-wrap: anywhere } \
+             #var { word-wrap: var(--wrap) } \
+             #invalid { overflow-wrap: wrap }",
+        );
+        let styles = compute_document_styles(
+            &output.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let parent = &styles[&target_id(&output.dom, "#parent")];
+        let child = &styles[&target_id(&output.dom, "#child")];
+        assert_eq!(
+            parent
+                .get("overflow-wrap")
+                .map(super::ComputedValue::css_text),
+            Some("break-word")
+        );
+        assert_eq!(
+            parent
+                .typed("overflow-wrap")
+                .map(TypedPropertyValue::to_css),
+            Some("break-word".to_owned())
+        );
+        assert_eq!(
+            child.typed("overflow-wrap").map(TypedPropertyValue::to_css),
+            Some("break-word".to_owned()),
+            "overflow-wrap inherits"
+        );
+        assert_eq!(
+            styles[&target_id(&output.dom, "#anywhere")]
+                .typed("overflow-wrap")
+                .map(TypedPropertyValue::to_css),
+            Some("anywhere".to_owned())
+        );
+        assert_eq!(
+            styles[&target_id(&output.dom, "#var")]
+                .typed("overflow-wrap")
+                .map(TypedPropertyValue::to_css),
+            Some("anywhere".to_owned()),
+            "a var() alias substitutes and computes"
+        );
+        assert_eq!(
+            styles[&target_id(&output.dom, "#invalid")]
+                .typed("overflow-wrap")
+                .map(TypedPropertyValue::to_css),
+            Some("normal".to_owned()),
+            "an invalid value falls back to the initial value"
+        );
     }
 
     #[test]

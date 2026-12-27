@@ -824,6 +824,14 @@ struct FlexIntrinsicKey {
     minimum: bool,
 }
 
+/// Emergency opportunities matter only after the complete run overflows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InlineBreak {
+    Prohibited,
+    Normal,
+    Emergency,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct InlineAtom<'a> {
     formatting_node: FormattingNodeId,
@@ -839,7 +847,7 @@ pub(super) struct InlineAtom<'a> {
     /// pass over it: a position the forbidden-line-start or forbidden-line-end
     /// classes prohibit is simply not an opportunity, so the line filler below
     /// moves to the next one and no measurement changes.
-    break_before: bool,
+    break_before: InlineBreak,
     atomic: Option<FormattingNodeId>,
     /// The text properties that decide this unit's own break opportunities.
     /// CSS Text 3 §1.5 ignores inline box boundaries when determining adjacency

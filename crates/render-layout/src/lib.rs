@@ -29,8 +29,8 @@ pub use geometry::{
     PhysicalSize, WritingMode,
 };
 pub use linebreak::{
-    Break, LineBreakClass, LineBreakOptions, LineBreakStrictness, WordBreak, opportunities,
-    widest_unbreakable_run,
+    Break, LineBreakClass, LineBreakOptions, LineBreakStrictness, OverflowWrap, WordBreak,
+    emergency_break_opportunities_with, opportunities, widest_unbreakable_run,
 };
 pub use scrollport::{ClipMode, ScrollportGeometry};
 pub use solver::{

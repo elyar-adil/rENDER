@@ -290,6 +290,13 @@ pub enum PropertySupport {
 #[must_use]
 pub fn property_support(property: &str) -> PropertySupport {
     let name = property.to_ascii_lowercase();
+    // `word-wrap` is a legacy name alias for `overflow-wrap`, so a question
+    // about the alias has the same answer as one about the canonical name.
+    let name = if name == "word-wrap" {
+        "overflow-wrap".to_owned()
+    } else {
+        name
+    };
     if DECLARED_GRAMMARS.contains(&name.as_str()) {
         return PropertySupport::Grammar;
     }
@@ -792,6 +799,15 @@ mod tests {
         assert!(!evaluates("(display:)"));
     }
 
+    #[test]
+    fn overflow_wrap_and_word_wrap_answer_the_same_support_question() {
+        use super::{PropertySupport, property_support};
+
+        assert_eq!(property_support("overflow-wrap"), PropertySupport::Grammar);
+        assert_eq!(property_support("word-wrap"), PropertySupport::Grammar);
+        assert_eq!(property_support("WORD-WRAP"), PropertySupport::Grammar);
+    }
+
     /// §6.1: "implementations must implement all parts of the value in order to
     /// consider the declaration supported." A shorthand has no grammar of its
     /// own, so the answer has to be the conjunction over its longhands - which
@@ -810,6 +826,14 @@ mod tests {
         assert!(evaluates("(flex: 1 1 auto)"));
         assert!(evaluates("(gap: 1px 2px)"));
         assert!(evaluates("(grid-row: 1 / 3)"));
+        assert!(evaluates("(overflow-wrap: break-word)"));
+        assert!(evaluates("(overflow-wrap: anywhere)"));
+        assert!(evaluates("(overflow-wrap: normal)"));
+        assert!(!evaluates("(overflow-wrap: wrap)"));
+        // CSS Text 3 §5.3's legacy alias is answered through the same grammar.
+        assert!(evaluates("(word-wrap: break-word)"));
+        assert!(evaluates("(word-wrap: var(--wrap))"));
+        assert!(!evaluates("(word-wrap: wrap)"));
         // `font` expands to a `font-family` this engine has no grammar and no
         // metadata for, so the compound value is not fully implemented and the
         // whole declaration is unsupported. A browser with a font backend says

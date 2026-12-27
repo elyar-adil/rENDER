@@ -9,13 +9,15 @@ use crate::fragment::StoredFontRequest;
 use crate::fragment::TextFragmentData;
 use crate::geometry::PhysicalRect;
 use crate::geometry::PhysicalSize;
-use crate::linebreak::Break;
+use crate::linebreak::Context as BreakContext;
 use crate::linebreak::LineBreakOptions;
 use crate::linebreak::LineBreakStrictness;
+use crate::linebreak::OverflowWrap;
 use crate::linebreak::WordBreak;
 use crate::solver::FloatArea;
 use crate::solver::InlineAtom;
 use crate::solver::InlineBidiPlacement;
+use crate::solver::InlineBreak;
 use crate::solver::LayoutDiagnostic;
 use crate::solver::LayoutDiagnosticCode;
 use crate::solver::PreviousUnit;
@@ -42,6 +44,7 @@ use render_css::properties::Float;
 use render_css::properties::JustifyContent;
 use render_css::properties::LineBreak;
 use render_css::properties::Overflow;
+use render_css::properties::OverflowWrap as OverflowWrapProperty;
 use render_css::properties::Size;
 use render_css::properties::TextAlign;
 use render_css::properties::TypedPropertyValue;
@@ -218,7 +221,7 @@ pub(super) fn inline_segment_end(atoms: &[InlineAtom], start: usize) -> usize {
             || next.atomic.is_some()
             || previous.atomic.is_some()
             || next.character.is_whitespace()
-            || next.break_before
+            || next.break_before == InlineBreak::Normal
         {
             break;
         }
@@ -227,7 +230,7 @@ pub(super) fn inline_segment_end(atoms: &[InlineAtom], start: usize) -> usize {
     end
 }
 
-/// The soft wrap opportunities of a whole inline sequence, as one flag per atom.
+/// Resolve Unicode classes once for the entire inline sequence.
 ///
 /// CSS Text 3 §1.5: "For the purpose of determining adjacency for text
 /// processing (such as ... line-breaking ...), intervening inline box boundaries
@@ -240,12 +243,25 @@ pub(super) fn inline_segment_end(atoms: &[InlineAtom], start: usize) -> usize {
 /// indices line up; their own boundaries are decided by the surrounding rules
 /// anyway, and the two `is_some` arms of [`inline_segment_end`] are what the
 /// solver uses for them.
-pub(super) fn inline_break_opportunities(atoms: &[InlineAtom]) -> Vec<bool> {
-    let characters: Vec<char> = atoms.iter().map(|atom| atom.character).collect();
-    crate::linebreak::opportunities_with(&characters, |index| atoms[index].line_breaking)
-        .into_iter()
-        .map(Break::is_break)
-        .collect()
+fn inline_break_context(atoms: &[InlineAtom]) -> BreakContext {
+    BreakContext::from_styled(
+        atoms
+            .iter()
+            .map(|atom| (atom.character, atom.line_breaking)),
+    )
+}
+
+fn assign_inline_breaks(atoms: &mut [InlineAtom]) {
+    let context = inline_break_context(atoms);
+    for (at, atom) in atoms.iter_mut().enumerate() {
+        atom.break_before = if context.opportunity(at, false).is_break() {
+            InlineBreak::Normal
+        } else if context.emergency(at) {
+            InlineBreak::Emergency
+        } else {
+            InlineBreak::Prohibited
+        };
+    }
 }
 
 /// The character CSS Overflow 3 §3.1 substitutes for clipped inline text.
@@ -656,10 +672,7 @@ impl<'a> Solver<'a> {
         // between the atoms. `break_before` is a field rather than a separate
         // array so that the line filler below reads the opportunity and the
         // character from one place.
-        let opportunities = inline_break_opportunities(&atoms);
-        for (atom, break_before) in atoms.iter_mut().zip(opportunities) {
-            atom.break_before = break_before;
-        }
+        assign_inline_breaks(&mut atoms);
         let atoms = atoms;
         // CSS 2.1 §9.4.2: a line box exists only for in-flow inline content.
         // An out-of-flow box keeps an atom so it can be laid out at its static
@@ -946,25 +959,9 @@ impl<'a> Solver<'a> {
                         previous_unit.as_ref(),
                     )
                 });
-            // CSS 2.1 §9.4.2 and CSS Text 3 §5: when a line cannot take the
-            // whole of an unbreakable run it overflows rather than breaking it.
-            // The run here is `segment`, which ends at the first break
-            // opportunity, so it is unbreakable exactly when nothing inside it
-            // is one. A run that *does* contain an opportunity is left to the
-            // character loop below, which breaks at the last candidate that
-            // fits - which is what kinsoku requires, because a forbidden line
-            // start simply is not a candidate and the break moves on to the
-            // next one.
-            //
-            // A `white-space` that forbids wrapping is not a wrapping
-            // opportunity at all (§3: `pre` and `nowrap` "do not allow
-            // wrapping"), so it must not reach this at all: the run overflows
-            // rather than starting a new line.
-            let breakable_inside = atoms[cursor + 1..segment_end]
-                .iter()
-                .any(|atom| atom.break_before);
+            // inline_segment_end stops at the first ordinary opportunity.
+            // Try the entire segment on a new line before emergency wrapping.
             if segment[0].line_breaking.wrap
-                && !breakable_inside
                 && line_x > line_left
                 && line_x + space_width + segment_width > line_right
             {
@@ -1057,8 +1054,15 @@ impl<'a> Solver<'a> {
                 // ellipsis reservation makes overflow happen at a word
                 // boundary that would otherwise have fit, so forgetting this
                 // check turned every clipped `nowrap` line into several lines.
-                let wraps =
-                    atom.line_breaking.wrap && atom.break_before && overflows && line_x > line_left;
+                // CSS Text 3 §5.3: `overflow-wrap: break-word` and `anywhere`
+                // allow an emergency break inside an otherwise unbreakable run
+                // when it would overflow the line. The normal soft-wrap
+                // opportunities were already computed without them, so this
+                // break only happens here, when the run really does not fit.
+                let wraps = atom.line_breaking.wrap
+                    && overflows
+                    && line_x > line_left
+                    && atom.break_before != InlineBreak::Prohibited;
                 let width;
                 let leading_spacing;
                 if wraps {
@@ -1374,8 +1378,12 @@ impl<'a> Solver<'a> {
     /// * `word-break` is §5.1 and `line-break` is §5.2; both are read as the
     ///   registered typed value, and both inherit, so a descendant of a
     ///   `word-break: keep-all` ancestor keeps it without a declaration.
+    /// * `overflow-wrap` is §5.3 and inherits the same way. The legacy
+    ///   `word-break: break-word` is resolved here as its spec equivalent,
+    ///   `word-break: normal` plus `overflow-wrap: anywhere`, overriding any
+    ///   declared `overflow-wrap`.
     ///
-    /// The three are read together because §5 and §5.1 do not treat them
+    /// These are read together because §5 and §5.1 do not treat them
     /// independently: §5.1's `keep-all` is stated to hold "regardless of
     /// line-break settings other than anywhere", and §5.2's `anywhere`
     /// disregards what `word-break` mandates. Returning one value keeps that
@@ -1384,19 +1392,32 @@ impl<'a> Solver<'a> {
         let Some(style) = source.and_then(|source| self.styles.get(&source)) else {
             return LineBreakOptions::default();
         };
-        let word_break = match style.typed("word-break") {
+        let word_break_property = style.typed("word-break");
+        let word_break = match word_break_property {
             Some(TypedPropertyValue::WordBreak(WordBreakProperty::KeepAll)) => WordBreak::KeepAll,
             Some(TypedPropertyValue::WordBreak(WordBreakProperty::BreakAll)) => WordBreak::BreakAll,
-            Some(TypedPropertyValue::WordBreak(WordBreakProperty::BreakWord)) => {
-                WordBreak::BreakWord
-            }
-            // §5.1's initial value, and the value of a `word-break` this
-            // document declared that the grammar rejected: the computed stage
-            // falls back to the initial value in that case.
-            Some(TypedPropertyValue::WordBreak(WordBreakProperty::Normal)) | None => {
-                WordBreak::Normal
-            }
+            // Legacy break-word uses normal boundaries and enables
+            // overflow-wrap: anywhere below.
             _ => WordBreak::Normal,
+        };
+        let overflow_wrap = if matches!(
+            word_break_property,
+            Some(TypedPropertyValue::WordBreak(WordBreakProperty::BreakWord))
+        ) {
+            OverflowWrap::Anywhere
+        } else {
+            match style.typed("overflow-wrap") {
+                Some(TypedPropertyValue::OverflowWrap(OverflowWrapProperty::BreakWord)) => {
+                    OverflowWrap::BreakWord
+                }
+                Some(TypedPropertyValue::OverflowWrap(OverflowWrapProperty::Anywhere)) => {
+                    OverflowWrap::Anywhere
+                }
+                Some(TypedPropertyValue::OverflowWrap(OverflowWrapProperty::Normal)) | None => {
+                    OverflowWrap::Normal
+                }
+                _ => OverflowWrap::Normal,
+            }
         };
         let line_break = match style.typed("line-break") {
             Some(TypedPropertyValue::LineBreak(LineBreak::Loose)) => LineBreakStrictness::Loose,
@@ -1423,6 +1444,7 @@ impl<'a> Solver<'a> {
         LineBreakOptions {
             word_break,
             line_break,
+            overflow_wrap,
             wrap,
         }
     }
@@ -2012,7 +2034,7 @@ impl<'a> Solver<'a> {
                 source,
                 character,
                 forced_break: false,
-                break_before: false,
+                break_before: InlineBreak::Prohibited,
                 atomic: None,
                 line_breaking,
                 style: typography.style,
@@ -2076,7 +2098,7 @@ impl<'a> Solver<'a> {
                 source: node.source,
                 character: '\0',
                 forced_break: false,
-                break_before: true,
+                break_before: InlineBreak::Normal,
                 atomic: Some(node_id),
                 line_breaking,
                 style: typography.style,
@@ -2097,7 +2119,7 @@ impl<'a> Solver<'a> {
                 source: node.source,
                 character: '\n',
                 forced_break: true,
-                break_before: false,
+                break_before: InlineBreak::Prohibited,
                 atomic: None,
                 line_breaking,
                 style: typography.style,
@@ -2113,7 +2135,7 @@ impl<'a> Solver<'a> {
                 source: node.source,
                 character: '\0',
                 forced_break: false,
-                break_before: true,
+                break_before: InlineBreak::Normal,
                 atomic: Some(node_id),
                 line_breaking,
                 style: typography.style,
@@ -2819,7 +2841,7 @@ impl<'a> Solver<'a> {
                     source: node.source,
                     character,
                     forced_break: false,
-                    break_before: false,
+                    break_before: InlineBreak::Prohibited,
                     atomic: None,
                     line_breaking,
                     style: typography.style,
@@ -2836,7 +2858,7 @@ impl<'a> Solver<'a> {
                 source: node.source,
                 character: '\n',
                 forced_break: true,
-                break_before: false,
+                break_before: InlineBreak::Prohibited,
                 atomic: None,
                 line_breaking,
                 style: typography.style,
@@ -2855,7 +2877,7 @@ impl<'a> Solver<'a> {
                 // atomic inline ends every run it is in and starts the next.
                 character: '\0',
                 forced_break: false,
-                break_before: true,
+                break_before: InlineBreak::Normal,
                 atomic: Some(node_id),
                 line_breaking,
                 style: typography.style,
@@ -2898,11 +2920,11 @@ impl<'a> Solver<'a> {
         if atoms.is_empty() {
             return 0.0;
         }
-        let opportunities = inline_break_opportunities(atoms);
+        let context = inline_break_context(atoms);
         let mut widest = 0.0_f32;
         let mut start = 0_usize;
         for at in 1..atoms.len() {
-            if opportunities[at]
+            if context.opportunity(at, true).is_break()
                 || atoms[at].forced_break
                 || atoms[at].atomic.is_some()
                 || atoms[at - 1].atomic.is_some()
