@@ -567,8 +567,16 @@ pub(super) enum Expr {
         object: Box<Self>,
         offset: usize,
     },
-    Object(Vec<ObjectProperty>),
-    Array(Vec<Self>),
+    // A trailing comma is valid after spread in literals but illegal after
+    // rest when the same syntax becomes a destructuring assignment target.
+    Object {
+        properties: Vec<ObjectProperty>,
+        trailing_comma: bool,
+    },
+    Array {
+        elements: Vec<Self>,
+        trailing_comma: bool,
+    },
     Spread(Box<Self>),
     Unary {
         operator: UnaryOp,
@@ -1039,7 +1047,7 @@ fn push_expression_parts<'a>(
         } => expressions.push(operand),
         Expr::SuperComputedMember { property, .. } => expressions.push(property),
         Expr::SuperCall { arguments, .. } => expressions.extend(arguments.iter()),
-        Expr::Object(properties) => {
+        Expr::Object { properties, .. } => {
             for property in properties {
                 if let PropertyKey::Computed(key) = &property.key {
                     expressions.push(key);
@@ -1047,7 +1055,10 @@ fn push_expression_parts<'a>(
                 expressions.push(&property.value);
             }
         }
-        Expr::Array(items) | Expr::Sequence(items) => expressions.extend(items.iter()),
+        Expr::Array {
+            elements: items, ..
+        }
+        | Expr::Sequence(items) => expressions.extend(items.iter()),
         Expr::Binary { left, right, .. } => {
             expressions.push(left);
             expressions.push(right);
@@ -2350,8 +2361,12 @@ impl<'src> Parser<'src> {
             let mut rest = None;
             while !self.at(&TokenKind::RightBrace) && !self.at(&TokenKind::Eof) {
                 if self.take(&TokenKind::Ellipsis) {
-                    rest = Some(Box::new(self.binding_pattern()?));
-                    let _ = self.take(&TokenKind::Comma);
+                    // A BindingRestProperty requires a BindingIdentifier.
+                    let TokenKind::Identifier(name) = self.advance().kind else {
+                        return Err(self.error("expected a name after object rest"));
+                    };
+                    self.check_contextual_binding(&name)?;
+                    rest = Some(Box::new(BindingPattern::Identifier(name.into_owned())));
                     break;
                 }
                 // `PropertyName : AssignmentElement`, so a computed key may
@@ -2399,7 +2414,6 @@ impl<'src> Parser<'src> {
                 }
                 if self.take(&TokenKind::Ellipsis) {
                     rest = Some(Box::new(self.binding_pattern()?));
-                    let _ = self.take(&TokenKind::Comma);
                     break;
                 }
                 let mut pattern = self.binding_pattern()?;
@@ -2859,7 +2873,7 @@ impl<'src> Parser<'src> {
                 self.loop_depth = self.loop_depth.saturating_sub(1);
                 let offset = self.previous_offset();
                 let body = body?;
-                if !matches!(expression, Expr::Object(_) | Expr::Array(_)) {
+                if !matches!(expression, Expr::Object { .. } | Expr::Array { .. }) {
                     return Ok(Statement::ForInExpr {
                         offset,
                         target: expression,
@@ -3311,7 +3325,7 @@ impl<'src> Parser<'src> {
         }
         // A parenthesized literal is a PrimaryExpression, not an ObjectLiteral or
         // ArrayLiteral, so it cannot become a destructuring pattern (ECMA-262 13.15.1).
-        if parenthesized_target && matches!(target, Expr::Array(_) | Expr::Object(_)) {
+        if parenthesized_target && matches!(target, Expr::Array { .. } | Expr::Object { .. }) {
             return Err(self.error("a parenthesized literal is not a destructuring pattern"));
         }
         self.validate_assignment_target(&target)?;
@@ -3334,7 +3348,9 @@ impl<'src> Parser<'src> {
 
     fn validate_assignment_target(&self, target: &Expr) -> Result<(), JsError> {
         match target {
-            Expr::Array(_) | Expr::Object(_) => self.validate_destructuring_target(target, false),
+            Expr::Array { .. } | Expr::Object { .. } => {
+                self.validate_destructuring_target(target, false)
+            }
             _ if is_simple_target(target) => self.validate_simple_target(target),
             _ => Err(self.error("invalid assignment target")),
         }
@@ -3364,8 +3380,14 @@ impl<'src> Parser<'src> {
         allow_default: bool,
     ) -> Result<(), JsError> {
         match target {
-            Expr::Array(elements) => self.validate_array_pattern(elements),
-            Expr::Object(properties) => self.validate_object_pattern(properties),
+            Expr::Array {
+                elements,
+                trailing_comma,
+            } => self.validate_array_pattern(elements, *trailing_comma),
+            Expr::Object {
+                properties,
+                trailing_comma,
+            } => self.validate_object_pattern(properties, *trailing_comma),
             Expr::Assignment { target: inner, .. } if allow_default => {
                 self.validate_destructuring_target(inner, false)
             }
@@ -3375,12 +3397,16 @@ impl<'src> Parser<'src> {
     }
 
     /// Array pattern elements: a rest element is the last one and has no
-    /// initializer. An elision is a hole, which the parser records as `undefined`.
-    fn validate_array_pattern(&self, elements: &[Expr]) -> Result<(), JsError> {
+    /// initializer or trailing comma (ECMA-262 13.15.5).
+    fn validate_array_pattern(
+        &self,
+        elements: &[Expr],
+        trailing_comma: bool,
+    ) -> Result<(), JsError> {
         for (index, element) in elements.iter().enumerate() {
             match element {
                 Expr::Spread(rest) => {
-                    if index + 1 != elements.len() {
+                    if trailing_comma || index + 1 != elements.len() {
                         return Err(self.error("rest element must be last in a pattern"));
                     }
                     self.validate_destructuring_target(rest, false)?;
@@ -3394,13 +3420,17 @@ impl<'src> Parser<'src> {
 
     /// Object pattern properties: a rest property is the last one and takes a
     /// simple target only.
-    fn validate_object_pattern(&self, properties: &[ObjectProperty]) -> Result<(), JsError> {
+    fn validate_object_pattern(
+        &self,
+        properties: &[ObjectProperty],
+        trailing_comma: bool,
+    ) -> Result<(), JsError> {
         for (index, property) in properties.iter().enumerate() {
             if property.method || property.accessor.is_some() {
                 return Err(self.error("a method cannot be an assignment target"));
             }
             if property.key == PropertyKey::Spread {
-                if index + 1 != properties.len() {
+                if trailing_comma || index + 1 != properties.len() {
                     return Err(self.error("rest property must be last in a pattern"));
                 }
                 if !is_simple_target(&property.value) {
@@ -4814,14 +4844,23 @@ impl<'src> Parser<'src> {
         // Member values are `[+In]` even inside a for-loop initializer.
         self.in_allowed(|parser| {
             let mut properties = Vec::new();
+            let mut trailing_comma = false;
             while !parser.at(&TokenKind::RightBrace) {
-                properties.push(parser.object_member()?);
-                if !parser.take(&TokenKind::Comma) {
+                let property = parser.object_member()?;
+                trailing_comma = parser.take(&TokenKind::Comma);
+                if properties.is_empty() {
+                    properties.reserve_exact(if trailing_comma { 2 } else { 1 });
+                }
+                properties.push(property);
+                if !trailing_comma {
                     break;
                 }
             }
             parser.require(&TokenKind::RightBrace, "expected '}' after object literal")?;
-            Ok(Expr::Object(properties))
+            Ok(Expr::Object {
+                properties,
+                trailing_comma,
+            })
         })
     }
 
@@ -5023,6 +5062,7 @@ impl<'src> Parser<'src> {
 
     fn array_literal(&mut self) -> Result<Expr, JsError> {
         let mut elements = Vec::new();
+        let mut trailing_comma = false;
         // Elisions (`[, ,]`) produce holes.
         while !self.at(&TokenKind::RightBracket) && !self.at(&TokenKind::Eof) {
             if self.take(&TokenKind::Comma) {
@@ -5038,13 +5078,20 @@ impl<'src> Parser<'src> {
             } else {
                 self.assignment()?
             };
+            trailing_comma = self.take(&TokenKind::Comma);
+            if elements.is_empty() {
+                elements.reserve_exact(if trailing_comma { 2 } else { 1 });
+            }
             elements.push(element);
-            if !self.take(&TokenKind::Comma) {
+            if !trailing_comma {
                 break;
             }
         }
         self.require(&TokenKind::RightBracket, "expected ']' after array literal")?;
-        Ok(Expr::Array(elements))
+        Ok(Expr::Array {
+            elements,
+            trailing_comma,
+        })
     }
 
     /// ECMA-262 13.2.5 `PropertyName`: a literal name, or `[ AssignmentExpression ]`
@@ -5519,13 +5566,13 @@ fn validate_strict_expression(expression: &Expr) -> Result<(), JsError> {
             validate_strict_parameters(parameters)?;
             validate_strict_statements(body)
         }
-        Expr::Object(properties) => properties.iter().try_for_each(|property| {
+        Expr::Object { properties, .. } => properties.iter().try_for_each(|property| {
             if let PropertyKey::Computed(key) = &property.key {
                 validate_strict_expression(key)?;
             }
             validate_strict_expression(&property.value)
         }),
-        Expr::Array(elements) => elements.iter().try_for_each(validate_strict_expression),
+        Expr::Array { elements, .. } => elements.iter().try_for_each(validate_strict_expression),
         Expr::Spread(expression)
         | Expr::OptionalChain(expression)
         | Expr::OptionalGuard(expression)
@@ -5689,9 +5736,9 @@ fn is_cover_initialized(property: &ObjectProperty) -> bool {
 /// object) is not counted, so the caller reports it.
 fn pattern_cover_count(expression: &Expr) -> usize {
     match expression {
-        Expr::Array(elements) => elements.iter().map(pattern_cover_count).sum(),
+        Expr::Array { elements, .. } => elements.iter().map(pattern_cover_count).sum(),
         Expr::Spread(rest) => pattern_cover_count(rest),
-        Expr::Object(properties) => properties
+        Expr::Object { properties, .. } => properties
             .iter()
             .map(|property| {
                 usize::from(is_cover_initialized(property)) + pattern_cover_count(&property.value)
@@ -6050,7 +6097,7 @@ fn validate_reserved_expression(
             }
             validate_reserved_class(elements)?;
         }
-        Expr::Object(properties) => {
+        Expr::Object { properties, .. } => {
             for property in properties {
                 if let PropertyKey::Computed(key) = &property.key {
                     validate_reserved_expression(key, context)?;
@@ -6058,7 +6105,7 @@ fn validate_reserved_expression(
                 validate_reserved_expression(&property.value, context)?;
             }
         }
-        Expr::Array(elements) => {
+        Expr::Array { elements, .. } => {
             for element in elements {
                 validate_reserved_expression(element, context)?;
             }
@@ -6554,7 +6601,7 @@ mod tests {
         );
         let [
             Statement::ParameterDefault { index: 0, .. },
-            Statement::Return(Some(Expr::Object(properties))),
+            Statement::Return(Some(Expr::Object { properties, .. })),
         ] = body.as_ref()
         else {
             panic!("expected default marker and return value");
@@ -6921,6 +6968,37 @@ mod tests {
         assert!(script_is_syntax_error("async (a) => { let a; };"));
         assert!(script_is_syntax_error("({ m(a) { let a; } });"));
         assert!(script_is_syntax_error("class C { m(a) { let a; } }"));
+    }
+
+    #[test]
+    fn only_literal_spread_accepts_a_trailing_comma() {
+        for source in [
+            "const a = [...xs,], b = {...obj,};",
+            "const [head, ...[second]] = xs;",
+            "const {x, ...rest} = obj;",
+            "[a, b,] = arr; ({a, b,} = obj);",
+            "for ([a, ...b] of arr) {}",
+            "for (const {x, ...rest} of arr) {}",
+            "for ([x = [...ys,]] of arr) {}",
+        ] {
+            assert!(!script_is_syntax_error(source), "{source}");
+        }
+        for source in [
+            "[...x,] = arr;",
+            "([...x,] = arr);",
+            "({ ...x, } = obj);",
+            "[{ a: [...x,] }] = arr;",
+            "for ([...x,] in arr) {}",
+            "for ([...x,] of arr) {}",
+            "for (const [...x,] of arr) {}",
+            "const [...x,] = arr;",
+            "const { ...x, } = obj;",
+            "const { ...[x] } = obj;",
+            "function f([...rest,]) {}",
+            "({ ...rest, }) => 1;",
+        ] {
+            assert!(script_is_syntax_error(source), "{source}");
+        }
     }
 
     #[test]

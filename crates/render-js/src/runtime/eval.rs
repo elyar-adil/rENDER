@@ -2215,8 +2215,8 @@ impl JsRuntime {
                 let object = self.evaluate(dom, object)?;
                 self.private_in(&object, name).map(JsValue::Boolean)
             }
-            Expr::Object(properties) => self.evaluate_object_literal(dom, properties),
-            Expr::Array(elements) => self.evaluate_array_literal(dom, elements),
+            Expr::Object { properties, .. } => self.evaluate_object_literal(dom, properties),
+            Expr::Array { elements, .. } => self.evaluate_array_literal(dom, elements),
             Expr::Spread(expression) => self.evaluate(dom, expression),
             // Outside a coroutine (a module's top level, which is not yet run
             // as one) suspension is unavailable, so the operand is evaluated
@@ -2488,7 +2488,7 @@ impl JsRuntime {
                 parenthesized_target,
                 ..
             } => {
-                if matches!(target.as_ref(), Expr::Array(_) | Expr::Object(_)) {
+                if matches!(target.as_ref(), Expr::Array { .. } | Expr::Object { .. }) {
                     let value = self.evaluate(dom, value)?;
                     self.assign_destructuring_target(dom, target, value.clone())?;
                     return Ok(value);
@@ -2964,7 +2964,9 @@ impl JsRuntime {
                 };
                 self.assign_destructuring_target(dom, target, value)
             }
-            Expr::Array(targets) => {
+            Expr::Array {
+                elements: targets, ..
+            } => {
                 // Like a binding pattern, an assignment pattern takes only the
                 // values its elements need, and closes the iterator if it stops
                 // before the source is done (ECMA-262 13.15.5.5).
@@ -3001,7 +3003,7 @@ impl JsRuntime {
                 }
                 outcome
             }
-            Expr::Object(properties) => {
+            Expr::Object { properties, .. } => {
                 // `DestructuringAssignmentEvaluation` for an object pattern
                 // starts with `RequireObjectCoercible`, which throws for
                 // `null` and `undefined` while a primitive boxes into its
@@ -9459,8 +9461,8 @@ pub(super) fn expr_offset(expression: &Expr) -> Option<usize> {
         | Expr::Elision
         | Expr::This
         | Expr::Identifier(_)
-        | Expr::Object(_)
-        | Expr::Array(_)
+        | Expr::Object { .. }
+        | Expr::Array { .. }
         | Expr::Spread(_)
         | Expr::OptionalChain(_)
         | Expr::OptionalGuard(_)

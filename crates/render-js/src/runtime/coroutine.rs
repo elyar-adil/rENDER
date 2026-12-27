@@ -384,8 +384,10 @@ pub(super) fn expr_has_suspend(expression: &Expr) -> bool {
         Expr::PrivateMember { object, .. } | Expr::PrivateIn { object, .. } => {
             expr_has_suspend(object)
         }
-        Expr::Object(properties) => properties_have_suspend(properties),
-        Expr::Array(elements) | Expr::Sequence(elements) => elements.iter().any(expr_has_suspend),
+        Expr::Object { properties, .. } => properties_have_suspend(properties),
+        Expr::Array { elements, .. } | Expr::Sequence(elements) => {
+            elements.iter().any(expr_has_suspend)
+        }
         Expr::Spread(inner) | Expr::OptionalChain(inner) | Expr::OptionalGuard(inner) => {
             expr_has_suspend(inner)
         }
@@ -1387,7 +1389,13 @@ impl Compiler {
                     offset: *offset,
                 })
             }
-            Expr::Array(elements) => Ok(Expr::Array(self.explode_list(elements)?)),
+            Expr::Array {
+                elements,
+                trailing_comma,
+            } => Ok(Expr::Array {
+                elements: self.explode_list(elements)?,
+                trailing_comma: *trailing_comma,
+            }),
             Expr::Sequence(expressions) => {
                 let mut residual = Expr::Literal(JsValue::Undefined);
                 let last = expressions.len().saturating_sub(1);
@@ -1401,7 +1409,10 @@ impl Compiler {
                 }
                 Ok(residual)
             }
-            Expr::Object(properties) => {
+            Expr::Object {
+                properties,
+                trailing_comma,
+            } => {
                 let mut exploded = Vec::with_capacity(properties.len());
                 // A property suspends through its computed key or its value. Every
                 // key and value before the last suspending one is computed first, in
@@ -1439,7 +1450,10 @@ impl Compiler {
                         method: property.method,
                     });
                 }
-                Ok(Expr::Object(exploded))
+                Ok(Expr::Object {
+                    properties: exploded,
+                    trailing_comma: *trailing_comma,
+                })
             }
             Expr::Assignment {
                 target,
