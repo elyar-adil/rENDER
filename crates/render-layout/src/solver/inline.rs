@@ -2334,7 +2334,7 @@ impl<'a> Solver<'a> {
         self.apply_min_max_width(
             style.as_ref(),
             width,
-            containing_width,
+            Some(containing_width),
             source,
             padding + border,
             box_sizing,
@@ -2695,10 +2695,7 @@ impl<'a> Solver<'a> {
         {
             return width.max(0.0);
         }
-        node.children
-            .into_iter()
-            .map(|child| self.max_content_width(child))
-            .fold(0.0_f32, f32::max)
+        self.block_intrinsic_width(&node.children, false, 0)
     }
 
     /// CSS 2.1 §17.5.2.2: a table's max-content width is the sum of its column
@@ -2738,7 +2735,7 @@ impl<'a> Solver<'a> {
         width
     }
 
-    fn min_content_width_at(&mut self, node_id: FormattingNodeId, depth: usize) -> f32 {
+    pub(super) fn min_content_width_at(&mut self, node_id: FormattingNodeId, depth: usize) -> f32 {
         if depth > self.options.limits.max_depth {
             return 0.0;
         }
@@ -2794,10 +2791,7 @@ impl<'a> Solver<'a> {
             // the `<b>` and the answer is all nine characters wide.
             return self.inline_sequence_min_content_width(&node.children, depth);
         }
-        node.children
-            .into_iter()
-            .map(|child| self.min_content_width_at(child, depth.saturating_add(1)))
-            .fold(0.0_f32, f32::max)
+        self.block_intrinsic_width(&node.children, true, depth)
     }
 
     /// The atoms an inline sequence contributes to an intrinsic width
@@ -3146,7 +3140,7 @@ impl<'a> Solver<'a> {
         self.apply_min_max_width(
             style.as_ref(),
             content_width,
-            basis,
+            Some(basis),
             source,
             non_content,
             box_sizing,

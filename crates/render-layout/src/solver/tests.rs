@@ -465,6 +465,73 @@ fn absolutely_positioned_inline_child_does_not_contribute_to_shrink_to_fit_width
 }
 
 #[test]
+fn positioned_shrink_to_fit_includes_nested_minimum_and_outer_edges() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=host><div id=panel><div id=frame>\
+         <div id=content></div><div id=overlay></div></div></div></div></body>",
+        "html,body,div {display:block;margin:0} #host {position:relative;width:50px}\
+         #panel {position:absolute;left:50%} #frame {border:1px solid;max-width:100%}\
+         #content {box-sizing:border-box;min-width:359px;padding:20px}\
+         #overlay {position:absolute;width:900px}",
+        800.0,
+    );
+    for (id, width) in [("#panel", 361.0), ("#frame", 361.0), ("#content", 359.0)] {
+        assert_eq!(
+            fragment(&layout, find(&output.dom, id)).rect.size.width,
+            width
+        );
+    }
+}
+
+#[test]
+fn positioned_shrink_to_fit_accounts_for_insets_and_cyclic_maximum() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=start>aaaa aaaa aaaa aaaa aaaa aaaa</div>\
+         <div id=end>aaaa aaaa aaaa aaaa aaaa aaaa</div>\
+         <div id=outer><div id=inner></div></div></body>",
+        "html,body,div {display:block;margin:0} body>div {position:absolute}\
+         #start {left:40px} #end {right:30px}\
+         #inner {width:70px;max-width:100%;padding:4px;margin:3px}",
+        180.0,
+    );
+    for (id, width) in [("#start", 140.0), ("#end", 150.0), ("#outer", 84.0)] {
+        assert_eq!(
+            fragment(&layout, find(&output.dom, id)).rect.size.width,
+            width
+        );
+    }
+}
+
+#[test]
+fn row_stretch_uses_clamped_height_for_nested_alignment_and_percentages() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=row><div id=box><div id=item></div></div></div></body>",
+        "html,body,div {display:block;margin:0} #row {display:flex;height:135px;min-height:155px}\
+         #box {display:flex;width:100%;align-items:flex-end}\
+         #item {height:50%;margin-bottom:10px;width:80px}",
+        800.0,
+    );
+    let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+    assert_eq!(rect("#box").size.height, 155.0);
+    assert_eq!(rect("#item").size.height, 77.5);
+    assert_eq!(rect("#item").origin.y, 67.5);
+}
+
+#[test]
+fn stretched_row_item_honors_own_edges_and_maximum_before_child_layout() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=row><div id=box><div id=item></div></div></div></body>",
+        "html,body,div {display:block;margin:0} #row {display:flex;height:200px;max-height:160px}\
+         #box {width:100%;margin:10px;padding:5px;box-sizing:border-box;max-height:120px}\
+         #item {height:50%}",
+        800.0,
+    );
+    let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+    assert_eq!(rect("#box").size.height, 120.0);
+    assert_eq!(rect("#item").size.height, 55.0);
+}
+
+#[test]
 fn border_box_min_max_width_constrain_the_border_box() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='min'></div><div id='max'></div></body>",

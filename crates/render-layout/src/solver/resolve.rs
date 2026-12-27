@@ -566,8 +566,20 @@ impl Solver<'_> {
                 self.atomic_inline_intrinsic_width(node)
             };
         }
+        self.block_intrinsic_width(&entry.children.clone(), minimum, 0)
+    }
+
+    /// An in-flow block contributes its margin box to its parent's intrinsic
+    /// size. Apply its constraints once, at that boundary, including through
+    /// intermediate auto-width wrappers.
+    pub(super) fn block_intrinsic_width(
+        &mut self,
+        children: &[FormattingNodeId],
+        minimum: bool,
+        depth: usize,
+    ) -> f32 {
         let mut widest = 0.0_f32;
-        for child in entry.children.clone() {
+        for &child in children {
             if self.is_out_of_flow(child) {
                 continue;
             }
@@ -590,14 +602,14 @@ impl Solver<'_> {
                 let width = match self.resolve_node_width(child, style, None, source) {
                     Some(value) if sizing == BoxSizing::BorderBox => (value - extras).max(0.0),
                     Some(value) => value,
-                    None if minimum => self.min_content_width(child),
+                    None if minimum => self.min_content_width_at(child, depth.saturating_add(1)),
                     None => self.max_content_width(child),
                 };
-                self.apply_min_max_width(style, width, 0.0, source, extras, sizing, None)
+                self.apply_min_max_width(style, width, None, source, extras, sizing, None)
                     + extras
                     + margins
             } else if minimum {
-                self.min_content_width(child)
+                self.min_content_width_at(child, depth.saturating_add(1))
             } else {
                 self.max_content_width(child)
             };
@@ -611,7 +623,7 @@ impl Solver<'_> {
         &mut self,
         style: Option<&ComputedStyle>,
         width: f32,
-        basis: f32,
+        basis: Option<f32>,
         node: Option<NodeId>,
         non_content: f32,
         box_sizing: BoxSizing,
@@ -622,19 +634,22 @@ impl Solver<'_> {
             BoxSizing::BorderBox => (value - non_content).max(0.0),
         };
         let min = match style.and_then(|style| style.typed("min-width")) {
-            Some(TypedPropertyValue::Size(Size::LengthPercentage(value))) => {
-                to_content_width(self.resolve_length(value, basis, node, "min-width"))
-            }
+            Some(TypedPropertyValue::Size(Size::LengthPercentage(value))) => to_content_width(
+                self.resolve_length(value, basis.unwrap_or(0.0), node, "min-width"),
+            ),
             Some(TypedPropertyValue::Size(keyword @ (Size::MinContent | Size::MaxContent))) => {
                 formatting_node.map_or(0.0, |id| self.intrinsic_width_limit(id, style, keyword))
             }
             _ => 0.0,
         };
         let max = match style.and_then(|style| style.typed("max-width")) {
-            Some(TypedPropertyValue::MaxSize(MaxSize::Size(Size::LengthPercentage(value)))) => {
+            // A cyclic percentage maximum is treated as none for intrinsic sizing.
+            Some(TypedPropertyValue::MaxSize(MaxSize::Size(Size::LengthPercentage(value))))
+                if basis.is_some() || !length_depends_on_percentage(value) =>
+            {
                 Some(to_content_width(self.resolve_length(
                     value,
-                    basis,
+                    basis.unwrap_or(0.0),
                     node,
                     "max-width",
                 )))

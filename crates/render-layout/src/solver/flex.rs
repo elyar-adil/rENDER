@@ -4,6 +4,7 @@ use crate::fragment::FragmentId;
 use crate::geometry::PhysicalRect;
 use crate::solver::FlexItem;
 use crate::solver::Solver;
+use crate::solver::block::FlexHeight;
 use crate::solver::inline::align_offset;
 use crate::solver::inline::justify_offsets;
 use crate::solver::resolve::count_as_f32;
@@ -1214,11 +1215,23 @@ impl Solver<'_> {
                     container_rtl,
                 )
             };
-            let ratio_height = self
-                .flex_ratio(item_style, containing.size.width, item.source)
-                .filter(|_| self.flex_cross_is_auto(item.node, "height"))
-                .map(|ratio| ratio.transfer(forced_content_width, false))
-                .filter(|height| height.is_finite());
+            // CSS Flexbox §9.4: a single line with a definite cross size can
+            // lay out stretched items at their final height on the first pass.
+            let forced_height = if !self.flex_cross_is_auto(item.node, "height") {
+                None
+            } else if horizontal
+                && item_align == AlignItems::Stretch
+                && !item.auto_cross_before
+                && !item.auto_cross_after
+                && let Some(height) = specified_height
+            {
+                Some(FlexHeight::StretchMarginBox(height))
+            } else {
+                self.flex_ratio(item_style, containing.size.width, item.source)
+                    .map(|ratio| ratio.transfer(forced_content_width, false))
+                    .filter(|height| height.is_finite())
+                    .map(FlexHeight::Content)
+            };
             let result = match self.formatting.get(item.node).map(|node| &node.kind) {
                 Some(FormattingNodeKind::BlockContainer { .. }) => self
                     .layout_block_with_containing_height(
@@ -1243,7 +1256,7 @@ impl Solver<'_> {
                         // children (CSS Flexbox §4).
                         specified_height.is_some(),
                         false,
-                        ratio_height,
+                        forced_height,
                         None,
                         item.trim,
                     ),
@@ -1341,7 +1354,7 @@ impl Solver<'_> {
                     Some(forced_content_width),
                     true,
                     false,
-                    Some(content_height),
+                    Some(FlexHeight::Content(content_height)),
                     None,
                     items[index].trim,
                 ) {
@@ -1415,7 +1428,11 @@ impl Solver<'_> {
                 cursor += auto_main_margin;
             }
             if horizontal {
-                if item_align == AlignItems::Stretch && self.flex_cross_is_auto(item.node, "height")
+                if specified_height.is_none()
+                    && item_align == AlignItems::Stretch
+                    && !item.auto_cross_before
+                    && !item.auto_cross_after
+                    && self.flex_cross_is_auto(item.node, "height")
                 {
                     self.stretch_fragment_outer_height(fragment, line_cross);
                 }
@@ -2195,7 +2212,7 @@ impl Solver<'_> {
                 self.apply_min_max_width(
                     style.as_ref(),
                     content,
-                    basis,
+                    Some(basis),
                     entry.source,
                     non_content,
                     box_sizing,
@@ -2253,7 +2270,7 @@ impl Solver<'_> {
                     self.apply_min_max_width(
                         style.as_ref(),
                         specified,
-                        basis,
+                        Some(basis),
                         entry.source,
                         non_content,
                         box_sizing,

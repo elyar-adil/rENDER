@@ -142,6 +142,12 @@ labelled as a deviation with its reason, not disguised as conformance.
 
 ## Priority 5: Layout and Painting Gaps
 
+### Pending verification for positioned siblings (2026-12-28)
+
+- [ ] Rebuild both release binaries with `cargo build --locked --release -p render-browser --bin render-headless --bin render-browser`. The last live run predates the paint-order change. Compare the Bilibili homepage against Chrome at 1440 × 900 CSS pixels and DPR 1. Check that the banner logo and active carousel image remain visible through a slide change. The reduced pixel test `equal_stack_levels_paint_in_tree_order_across_layout_passes` passed.
+- [ ] Recheck initial load and scrolling past the zero-height marker and back. Before the paint change, the initial duplicate channel bar was gone, the popup measured 361 px, and the logo box started at y = 67.5 px. Compare the header spacing and grid at equal content widths. Chrome reserved 15 px for its scrollbar in the reference capture.
+- [ ] Run `cargo test --locked --workspace` on the combined changes. The focused layout, painting and observer tests passed.
+
 - Continue improving flex, grid, replaced elements, transforms, sticky positioning, and pseudo-elements through generic tests.
 - Add more interoperable handling for intrinsic sizing and shrink-to-fit behavior.
 - Improve SVG-as-image support and other replaced content behavior.

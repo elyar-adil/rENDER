@@ -36,6 +36,13 @@ use render_dom::NodeId;
 
 use crate::scrollport::ClipMode;
 
+/// A definite flex item height, before applying the item's min/max limits.
+#[derive(Clone, Copy)]
+pub(super) enum FlexHeight {
+    Content(f32),
+    StretchMarginBox(f32),
+}
+
 /// The computed `contain` value, or the initial `none`.
 pub(super) fn declared_containment(style: Option<&ComputedStyle>) -> Containment {
     match style.and_then(|style| style.typed("contain")) {
@@ -378,11 +385,7 @@ impl Solver<'_> {
         // table cells establish independent formatting contexts and pass
         // `false` (CSS 2.1 §8.3.1, Flexbox §4, Grid §6).
         collapse_children: bool,
-        // A flex item in a column has a used main size before its children are
-        // laid out; this supplies that content height so absolutely positioned
-        // and percentage-height descendants resolve against the final size
-        // instead of the zero tentative height of an auto-height parent.
-        forced_content_height: Option<f32>,
+        forced_height: Option<FlexHeight>,
         // Direct out-of-flow children of a flex container use its content-box
         // alignment for auto insets, not the ancestor positioning CB.
         flex_static_alignment: Option<FlexStaticAlignment>,
@@ -491,6 +494,13 @@ impl Solver<'_> {
             self.resolve_edge(style, "margin-bottom", basis, node.source)
         };
         let (border, padding) = self.resolve_box_edges(style, basis, node.source);
+        let forced_content_height = forced_height.map(|height| match height {
+            FlexHeight::Content(value) => value,
+            FlexHeight::StretchMarginBox(value) => {
+                (value - margin_top - margin_bottom - padding.vertical() - border.vertical())
+                    .max(0.0)
+            }
+        });
         let box_sizing = match style.and_then(|style| style.typed("box-sizing")) {
             Some(TypedPropertyValue::BoxSizing(value)) => *value,
             _ => BoxSizing::ContentBox,
@@ -594,9 +604,11 @@ impl Solver<'_> {
         // (an out-of-flow inline inside a zero-width shrink-to-fit parent).
         let shrink_to_fit_width =
             if out_of_flow && specified_width.is_none() && positioned_content_width.is_none() {
-                let available =
-                    (containing.size.width - non_content - margin_left.value - margin_right.value)
-                        .max(0.0);
+                let available = (containing.size.width
+                    - left.or(right).unwrap_or(0.0)
+                    - non_content
+                    - fixed_margins)
+                    .max(0.0);
                 let preferred = self.max_content_width(node_id);
                 let preferred_minimum = self.min_content_width(node_id);
                 Some(preferred.min(preferred_minimum.max(available)))
@@ -620,7 +632,7 @@ impl Solver<'_> {
         content_width = self.apply_min_max_width(
             style,
             content_width,
-            basis,
+            Some(basis),
             node.source,
             non_content,
             box_sizing,
@@ -822,6 +834,20 @@ impl Solver<'_> {
                     }
                 })
         });
+        // Definite constraints affect the percentage basis and flex alignment
+        // before child layout. Intrinsic limits still need the final pass.
+        let specified_content_height = specified_content_height.map(|height| {
+            self.apply_min_max_height(
+                style,
+                height,
+                height,
+                containing.size.height,
+                containing_height_definite,
+                node.source,
+                padding.vertical() + border.vertical(),
+                box_sizing,
+            )
+        });
         // A specified (or replaced) content height is definite, so in-flow
         // children may resolve percentage heights against it; a content-sized
         // parent is indefinite (CSS 2 §10.5) and only contributes a tentative
@@ -919,7 +945,7 @@ impl Solver<'_> {
         let mut positioned_children = Vec::new();
         // CSS Containment 2 §4.1: hidden content produces no child fragments.
         if !content_hidden {
-            for child in node.children {
+            for &child in &node.children {
                 if self.is_out_of_flow(child) {
                     positioned_children.push((child, flow_children.len(), None::<f32>));
                 } else {
@@ -1470,6 +1496,17 @@ impl Solver<'_> {
                 content_height + padding.vertical(),
             )
         };
+        // Absolute boxes are appended after layout. Recover their tree order
+        // relative to in-flow positioned siblings for equal stacking levels.
+        // Flex and grid items paint in order-modified document order.
+        let source_order = (!positioned_children.is_empty() && !children.is_empty()).then(|| {
+            node.children
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(index, child)| (child, index))
+                .collect::<std::collections::HashMap<_, _>>()
+        });
         for (child, _, static_y) in positioned_children {
             if let Some(result) = self.layout_block_like(
                 child,
@@ -1495,8 +1532,29 @@ impl Solver<'_> {
         // border) behind higher positioned content, and a sticky box behind the
         // in-flow siblings it can overlap, while preserving source order within
         // a layer.
-        // The key walks each child's subtree, so it is computed once per child.
-        children.sort_by_cached_key(|child| self.paint_layer(*child));
+        if let Some(source_order) = source_order {
+            children.sort_by_cached_key(|&child| {
+                let layer = self.paint_layer(child);
+                if !layer.1 {
+                    return (layer, 0, 0);
+                }
+                let order = if matches!(
+                    context,
+                    FormattingContextKind::Flex | FormattingContextKind::Grid
+                ) && let Some(TypedPropertyValue::Order(order)) = self
+                    .fragment_style(child)
+                    .and_then(|style| style.typed("order"))
+                {
+                    *order
+                } else {
+                    0
+                };
+                let node = self.fragments[child.as_u32() as usize].formatting_node;
+                (layer, order, source_order.get(&node).copied().unwrap_or(0))
+            });
+        } else {
+            children.sort_by_cached_key(|child| self.paint_layer(*child));
+        }
         self.set_children(fragment, children);
         if position == Position::Relative {
             self.translate_fragment_subtree(fragment, relative_offset.0, relative_offset.1);

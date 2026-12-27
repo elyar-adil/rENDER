@@ -22,6 +22,35 @@ fn target_id(document: &Document, id: &str) -> render_core::dom::NodeId {
 }
 
 #[test]
+fn equal_stack_levels_paint_in_tree_order_across_layout_passes() {
+    let document = Document::parse(
+        "<!doctype html><style>body {margin:0} section {position:relative;height:40px}\
+         div {width:60px;height:40px;position:relative;background:blue}\
+         .back {position:absolute;left:0;top:0;background:red}\
+         .raised {z-index:1} .negative div {z-index:-1}</style>\
+         <section><div class=back></div><div></div></section>\
+         <section><div></div><div class=back></div></section>\
+         <section><div class='back raised'></div><div></div></section>\
+         <section class=negative><div class=back></div><div></div></section>\
+         <section style='display:flex'><div class=back></div><div></div></section>\
+         <section style='display:flex'><div class=back></div><div style='order:-1'></div></section>",
+    );
+    let render = document.render_reference(DocumentRenderOptions::default());
+    let red = Color::rgb(255, 0, 0);
+    let blue = Color::rgb(0, 0, 255);
+    for (y, color) in [
+        (20, blue),
+        (60, red),
+        (100, red),
+        (140, blue),
+        (180, blue),
+        (220, red),
+    ] {
+        assert_eq!(render.raster.surface.pixel(10, y), Some(color), "y={y}");
+    }
+}
+
+#[test]
 fn visibility_hidden_skips_own_paint_but_allows_visible_descendants() {
     let document = Document::parse(
         "<!doctype html><style>\

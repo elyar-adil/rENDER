@@ -1106,16 +1106,13 @@ impl JsRuntime {
         dom: &Dom,
         target: NodeId,
     ) -> Result<JsValue, JsError> {
-        let document_rect = self
-            .element_geometry
-            .get(&target.as_u64())
-            .copied()
-            .unwrap_or(ElementRect {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 0.0,
-            });
+        let geometry = self.element_geometry.get(&target.as_u64()).copied();
+        let document_rect = geometry.unwrap_or(ElementRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        });
         let left = document_rect.x.max(self.viewport.x);
         let top = document_rect.y.max(self.viewport.y);
         let right =
@@ -1130,9 +1127,13 @@ impl JsRuntime {
         };
         let area = document_rect.width.max(0.0) * document_rect.height.max(0.0);
         let intersection_area = intersection.width * intersection.height;
-        let is_intersecting = intersection.width > 0.0 && intersection.height > 0.0;
+        // Intersection Observer §3.2.10 includes edge-adjacent rectangles.
+        // A missing layout box must not act like a point at the origin.
+        let is_intersecting = geometry.is_some() && right >= left && bottom >= top;
         let ratio = if area > 0.0 {
             intersection_area / area
+        } else if is_intersecting {
+            1.0
         } else {
             0.0
         };
@@ -1224,6 +1225,43 @@ mod tests {
                     .invoke_microtask(dom, task)
                     .expect("ResizeObserver delivery should execute");
             }
+        }
+    }
+
+    #[test]
+    fn intersection_observer_distinguishes_empty_boxes_from_missing_geometry() {
+        let mut parsed = parse_document("<!doctype html><p></p>");
+        let target = paragraph(&parsed.dom);
+        let mut runtime = JsRuntime::new(&parsed.dom);
+        runtime.install_viewport(800.0, 600.0, 0.0, 100.0);
+        runtime
+            .execute(
+                &mut parsed.dom,
+                r#"
+            var result;
+            new IntersectionObserver(function(entries) {
+                result = entries[0].isIntersecting + ":" + entries[0].intersectionRatio;
+            }).observe(document.querySelector("p"));
+        "#,
+            )
+            .unwrap();
+        for (rect, expected) in [
+            (None, "false:0"),
+            (Some((20.0, 180.0, 800.0, 0.0)), "true:1"),
+            (Some((20.0, 99.0, 800.0, 0.0)), "false:0"),
+            (Some((800.0, 700.0, 0.0, 0.0)), "true:1"),
+            (Some((800.0, 200.0, 20.0, 20.0)), "true:0"),
+            (Some((790.0, 200.0, 20.0, 20.0)), "true:0.5"),
+        ] {
+            if let Some((x, y, width, height)) = rect {
+                install_rect(&mut runtime, target, x, y, width, height);
+            }
+            drain(&mut runtime, &mut parsed.dom);
+            assert_eq!(
+                runtime.execute(&mut parsed.dom, "result").unwrap().value,
+                JsValue::String(expected.into()),
+                "{rect:?}"
+            );
         }
     }
 

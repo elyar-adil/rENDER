@@ -1516,7 +1516,9 @@ impl<'a> Builder<'a> {
                 negative_positioned.push((z_index, child));
             }
         }
-        negative_positioned.sort_by_key(|(z_index, child)| (*z_index, child.as_u32()));
+        // Keep layout's tree order on ties. Fragment ids reflect allocation
+        // order, which puts out-of-flow boxes after their in-flow siblings.
+        negative_positioned.sort_by_key(|(z_index, _)| *z_index);
         for (_, child) in negative_positioned {
             self.paint_fragment(child, coordinate_space, false);
         }
@@ -1540,7 +1542,7 @@ impl<'a> Builder<'a> {
             }
             self.paint_fragment(child, coordinate_space, child_hoist);
         }
-        local_positioned.sort_by_key(|(z_index, child)| (*z_index, child.as_u32()));
+        local_positioned.sort_by_key(|(z_index, _)| *z_index);
         for (_, child) in local_positioned {
             self.paint_fragment(child, coordinate_space, false);
         }

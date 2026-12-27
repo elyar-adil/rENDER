@@ -354,7 +354,7 @@ fn a_positioned_descendant_resolves_against_the_grown_table_width() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><table id='t' style='width:50px;position:relative'>\
            <tr><td id='a'>aaaaaaaaaa</td>\
-             <td id='host'><span id='abs' style='position:absolute;left:0;right:0'>x</span></td></tr>\
+             <td id='host'>x<span id='abs' style='position:absolute;left:0;right:0'>longer</span></td></tr>\
          </table></body>",
         TABLE_CSS,
         900.0,
@@ -362,7 +362,7 @@ fn a_positioned_descendant_resolves_against_the_grown_table_width() {
     let dom = &output.dom;
     let table = rect(&layout, find(dom, "#t"));
     let absolute = rect(&layout, find(dom, "#abs"));
-    // The columns need 80 + 8, so the table grows from 50 to 88 and the absolute
+    // Only the in-flow text contributes 80 + 8. The table grows to 88 and the absolute
     // box spans the grown width. Before the growth reached the containing rect it
     // was laid out against the 50px that was asked for.
     assert!(near(table.size.width, 88.0), "{table:?}");
