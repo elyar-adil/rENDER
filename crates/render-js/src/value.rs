@@ -21,6 +21,8 @@ use crate::runtime::types::ArgumentsMap;
 use crate::runtime::types::ElementRect;
 use crate::utf16::JsString;
 
+mod dense_element;
+use dense_element::{DenseElement, PropertyRef};
 mod id_map;
 use id_map::IdMap;
 mod object_slots;
@@ -365,13 +367,13 @@ impl PropertyDescriptor {
 /// mapped index of an arguments object reads its parameter, as the arguments
 /// object's `[[GetOwnProperty]]` does, so the stored value stands only for an
 /// unmapped property.
-fn stored_value(target: &JsObject, key: &str, property: &PropertyDescriptor) -> JsValue {
+fn stored_value(target: &JsObject, key: &str, property: PropertyRef<'_>) -> JsValue {
     if let ObjectHost::Arguments(Some(map)) = &target.host
         && let Some(value) = map.mapped_value(key)
     {
         return value;
     }
-    property.value.clone()
+    property.value().clone()
 }
 
 /// The descriptor of the own property `property` of `target` under `key`, with
@@ -379,11 +381,9 @@ fn stored_value(target: &JsObject, key: &str, property: &PropertyDescriptor) -> 
 fn stored_descriptor(
     target: &JsObject,
     key: &str,
-    property: &PropertyDescriptor,
+    property: PropertyRef<'_>,
 ) -> PropertyDescriptor {
-    let mut descriptor = property.clone();
-    descriptor.value = stored_value(target, key, property);
-    descriptor
+    property.with_value(stored_value(target, key, property))
 }
 
 /// Largest canonical index held in an Array's dense element vector. Real
@@ -407,13 +407,13 @@ fn dense_array_index(target: &JsObject, key: &str) -> Option<usize> {
 
 /// Borrow the own property descriptor under `key`, consulting an Array's
 /// dense elements before the named-property map.
-fn own_descriptor_ref<'a>(target: &'a JsObject, key: &str) -> Option<&'a PropertyDescriptor> {
+fn own_descriptor_ref<'a>(target: &'a JsObject, key: &str) -> Option<PropertyRef<'a>> {
     if let Some(index) = dense_array_index(target, key)
-        && let Some(descriptor) = target.elements.get(index).and_then(Option::as_ref)
+        && let Some(Some(element)) = target.elements.get(index)
     {
-        return Some(descriptor);
+        return Some(element.property());
     }
-    target.properties.get(key)
+    target.properties.get(key).map(PropertyRef::Detailed)
 }
 
 /// ECMAScript `SameValue` for two JavaScript values: `NaN` equals itself and
@@ -3482,7 +3482,7 @@ pub struct JsObject {
     /// key String or paying a `BTreeMap` lookup for every access. `None` is a
     /// hole; sparse indices at or above the cap stay in `properties` as plain
     /// canonical-index keys.
-    pub(crate) elements: Vec<Option<PropertyDescriptor>>,
+    elements: Vec<Option<DenseElement>>,
     /// Symbol-keyed properties, keyed by symbol id with the owning symbol
     /// kept alongside so descriptions survive (`getOwnPropertySymbols`).
     symbols: IdMap<(JsSymbol, PropertyDescriptor)>,
@@ -3532,7 +3532,7 @@ impl JsObject {
     /// Trace all strong references directly into the collector's marking
     /// worklist. Accessors hold getter and setter references instead of data.
     pub(crate) fn visit_property_object_references(&self, mut visit: impl FnMut(ObjectId)) {
-        let mut descriptor = |property: &PropertyDescriptor| {
+        fn visit_descriptor(property: &PropertyDescriptor, visit: &mut impl FnMut(ObjectId)) {
             if property.is_accessor() {
                 if let Some(id) = property.getter {
                     visit(id);
@@ -3543,15 +3543,21 @@ impl JsObject {
             } else if let JsValue::Object(id) = property.value {
                 visit(id);
             }
-        };
+        }
         for (_, property) in &self.properties {
-            descriptor(property);
+            visit_descriptor(property, &mut visit);
         }
-        for property in self.elements.iter().flatten() {
-            descriptor(property);
+        for element in self.elements.iter().flatten() {
+            match element {
+                DenseElement::Value(JsValue::Object(id)) => visit(*id),
+                DenseElement::Value(_) => {}
+                DenseElement::Detailed(property) => visit_descriptor(property, &mut visit),
+            }
         }
-        self.symbols.visit(|(_, property)| descriptor(property));
-        self.private_methods.visit(descriptor);
+        self.symbols
+            .visit(|(_, property)| visit_descriptor(property, &mut visit));
+        self.private_methods
+            .visit(|property| visit_descriptor(property, &mut visit));
         self.private_fields.visit(|value| {
             if let JsValue::Object(id) = value {
                 visit(*id);
@@ -12543,7 +12549,7 @@ impl Realm {
         symbols.insert(iterator_symbol.id(), (iterator_symbol, iterator_descriptor));
         let elements = arguments
             .iter()
-            .map(|value| Some(PropertyDescriptor::data(value.clone())))
+            .map(|value| Some(DenseElement::Value(value.clone())))
             .collect();
         self.allocate(JsObject {
             properties,
@@ -12593,7 +12599,7 @@ impl Realm {
     /// temporary slots vector.
     pub(crate) fn push_array_literal_element(&mut self, object: ObjectId, slot: Option<JsValue>) {
         if let Some(target) = self.objects.get_mut(object.0) {
-            target.elements.push(slot.map(PropertyDescriptor::data));
+            target.elements.push(slot.map(DenseElement::Value));
         }
     }
 
@@ -12616,9 +12622,9 @@ impl Realm {
             return;
         };
         target.elements.clear();
-        for slot in slots {
-            target.elements.push(slot.map(PropertyDescriptor::data));
-        }
+        target
+            .elements
+            .extend(slots.into_iter().map(|slot| slot.map(DenseElement::Value)));
         let length = u32::try_from(target.elements.len()).unwrap_or(u32::MAX);
         if let Some(length_property) = target.properties.get_mut("length") {
             length_property.value = JsValue::Number(f64::from(length));
@@ -12640,14 +12646,14 @@ impl Realm {
             return Err(value);
         };
         if let Some(index) = dense_array_index(target, key) {
-            if let Some(Some(property)) = target.elements.get_mut(index) {
-                if !property.writable || property.is_accessor() {
+            if let Some(Some(element)) = target.elements.get_mut(index) {
+                let Some(slot) = element.writable_data() else {
                     return Err(value);
-                }
+                };
                 if let ObjectHost::Arguments(Some(map)) = &target.host {
                     map.store(key, &value);
                 }
-                property.value = value;
+                *slot = value;
                 return Ok(());
             }
             return Err(value);
@@ -12701,11 +12707,17 @@ impl Realm {
         let dense_index = dense_array_index(target, key_text)
             .filter(|_| !target.properties.contains_key(key_text));
         let existing = match dense_index {
-            Some(index) => target.elements.get(index).and_then(Option::as_ref),
-            None => target.properties.get(key_text),
+            Some(index) => target
+                .elements
+                .get(index)
+                .and_then(Option::as_ref)
+                .map(DenseElement::property),
+            None => target.properties.get(key_text).map(PropertyRef::Detailed),
         };
-        if let Some(current) = existing {
-            if !current.configurable && !non_configurable_redefinition_allowed(current, &descriptor)
+        if let Some(property) = existing {
+            if let Some(current) = property.detailed()
+                && !current.configurable
+                && !non_configurable_redefinition_allowed(current, &descriptor)
             {
                 return false;
             }
@@ -12736,7 +12748,7 @@ impl Realm {
             if target.elements.len() <= index {
                 target.elements.resize_with(index + 1, || None);
             }
-            target.elements[index] = Some(descriptor);
+            target.elements[index] = Some(descriptor.into());
             return true;
         }
         target.properties.define(key, descriptor);
@@ -13265,8 +13277,8 @@ impl Realm {
         if !matches!(target.host, ObjectHost::Array) {
             return None;
         }
-        let descriptor = target.elements.get(index)?.as_ref()?;
-        (!descriptor.is_accessor()).then(|| descriptor.value.clone())
+        let property = target.elements.get(index)?.as_ref()?.property();
+        (!property.is_accessor()).then(|| property.value().clone())
     }
 
     /// Store `value` at dense Array index `index`, growing the array's
@@ -13288,14 +13300,14 @@ impl Realm {
         if !matches!(target.host, ObjectHost::Array) {
             return None;
         }
-        if let Some(Some(descriptor)) = target.elements.get_mut(index) {
-            if descriptor.is_accessor() {
+        if let Some(Some(element)) = target.elements.get_mut(index) {
+            if element.property().is_accessor() {
                 return None;
             }
-            if !descriptor.writable {
+            let Some(slot) = element.writable_data() else {
                 return Some(Err(()));
-            }
-            descriptor.value = value;
+            };
+            *slot = value;
             return Some(Ok(()));
         }
         if !target.extensible {
@@ -13323,7 +13335,7 @@ impl Realm {
         if target.elements.len() <= index {
             target.elements.resize_with(index + 1, || None);
         }
-        target.elements[index] = Some(PropertyDescriptor::data(value));
+        target.elements[index] = Some(DenseElement::Value(value));
         if let Some(current) = current_length
             && f64::from(u32::try_from(index).unwrap_or(u32::MAX)) >= current
             && let Some(length) = target.properties.get_mut("length")
@@ -13431,6 +13443,7 @@ impl Realm {
         self.objects
             .get(object.0)
             .and_then(|record| own_descriptor_ref(record, key))
+            .and_then(PropertyRef::detailed)
             .is_some_and(|property| property.is_accessor() && property.setter.is_none())
     }
 
@@ -13439,19 +13452,16 @@ impl Realm {
     /// is cloned.
     pub(crate) fn own_writable_data(&self, object: ObjectId, key: &str) -> Option<bool> {
         let property = own_descriptor_ref(self.objects.get(object.0)?, key)?;
-        (!property.is_accessor()).then_some(property.writable)
+        (!property.is_accessor()).then(|| property.detailed().is_none_or(|slot| slot.writable))
     }
 
     /// The getter of the own accessor `key` of `object`, or `None` when the
     /// property is a data property, has no getter, or is absent. No descriptor
     /// is cloned.
     pub(crate) fn own_getter(&self, object: ObjectId, key: &str) -> Option<ObjectId> {
-        let property = own_descriptor_ref(self.objects.get(object.0)?, key)?;
-        if property.is_accessor() {
-            property.getter
-        } else {
-            None
-        }
+        own_descriptor_ref(self.objects.get(object.0)?, key)?
+            .detailed()?
+            .getter
     }
 
     /// Whether `object` has an own property named `key`, without cloning it.
@@ -13704,7 +13714,7 @@ impl Realm {
             let current = self.objects.get(id.0)?;
             if let Some(descriptor) = own_descriptor_ref(current, key) {
                 if descriptor.is_accessor() {
-                    if let Some(getter) = descriptor.getter {
+                    if let Some(getter) = descriptor.detailed()?.getter {
                         return Some(getter);
                     }
                 } else {
@@ -13884,7 +13894,9 @@ impl Realm {
         };
         if let Some(index) = dense_array_index(target, key) {
             match target.elements.get_mut(index) {
-                Some(Some(descriptor)) if !descriptor.configurable => return false,
+                Some(Some(DenseElement::Detailed(descriptor))) if !descriptor.configurable => {
+                    return false;
+                }
                 Some(slot @ Some(_)) => {
                     *slot = None;
                     if let ObjectHost::Arguments(Some(map)) = &mut target.host {
@@ -13966,14 +13978,14 @@ impl Realm {
             return false;
         };
         if let Some(index) = dense_array_index(target, key) {
-            if let Some(Some(property)) = target.elements.get_mut(index) {
-                if !property.writable || property.is_accessor() {
+            if let Some(Some(element)) = target.elements.get_mut(index) {
+                let Some(slot) = element.writable_data() else {
                     return false;
-                }
+                };
                 if let ObjectHost::Arguments(Some(map)) = &target.host {
                     map.store(key, &value);
                 }
-                property.value = value;
+                *slot = value;
                 return true;
             }
             if !target.properties.contains_key(key) {
@@ -13983,7 +13995,7 @@ impl Realm {
                 if target.elements.len() <= index {
                     target.elements.resize_with(index + 1, || None);
                 }
-                target.elements[index] = Some(PropertyDescriptor::data(value));
+                target.elements[index] = Some(DenseElement::Value(value));
                 return true;
             }
         }

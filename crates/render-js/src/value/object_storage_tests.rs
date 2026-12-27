@@ -112,7 +112,7 @@ fn tracing_includes_dense_symbol_accessor_and_private_references() {
     object.properties.insert("accessor", accessor(2));
     object
         .elements
-        .extend([None, Some(data(4)), Some(accessor(5))]);
+        .extend([None, Some(data(4).into()), Some(accessor(5).into())]);
     object
         .symbols
         .insert(1, (JsSymbol::well_known("@@iterator"), data(7)));
@@ -122,6 +122,60 @@ fn tracing_includes_dense_symbol_accessor_and_private_references() {
     object.visit_property_object_references(|id| visited.push(id.0));
     visited.sort_unstable();
     assert_eq!(visited, (1..=10).collect::<Vec<_>>());
+}
+
+#[test]
+fn dense_slots_keep_holes_distinct_from_undefined_across_descriptor_changes() {
+    let mut realm = fresh_realm();
+    let array = realm.create_array();
+    let getter = realm.arrow_function(0, "get 0", 0);
+    realm.store_array_elements(array, [Some(JsValue::Undefined), None, Some(JsValue::Null)]);
+    assert!(realm.has_own_string_key(array, "0"));
+    assert!(!realm.has_own_string_key(array, "1"));
+    assert_eq!(
+        realm.own_property_names(array).unwrap(),
+        ["0", "2", "length"]
+    );
+    let accessor = PropertyDescriptor {
+        getter: Some(getter),
+        writable: false,
+        ..PropertyDescriptor::builtin(JsValue::Undefined)
+    };
+    assert!(realm.define_property(array, "0", accessor.clone()));
+    assert_eq!(realm.own_property(array, "0"), Some(accessor));
+    assert_eq!(realm.own_getter(array, "0"), Some(getter));
+    assert_eq!(realm.dense_array_data(array, 0), None);
+    assert_eq!(realm.set_dense_array_data(array, 0, JsValue::Null), None);
+    assert!(realm.define_property(array, "0", PropertyDescriptor::data(JsValue::Boolean(true))));
+    assert_eq!(realm.own_getter(array, "0"), None);
+    assert_eq!(
+        realm.dense_array_data(array, 0),
+        Some(JsValue::Boolean(true))
+    );
+    assert!(realm.prevent_extensions(array));
+    assert_eq!(
+        realm.set_dense_array_data(array, 0, JsValue::Null),
+        Some(Ok(()))
+    );
+    assert_eq!(
+        realm.set_dense_array_data(array, 1, JsValue::Null),
+        Some(Err(()))
+    );
+    let frozen = PropertyDescriptor {
+        writable: false,
+        configurable: false,
+        ..PropertyDescriptor::data(JsValue::Null)
+    };
+    assert!(realm.define_property(array, "2", frozen.clone()));
+    assert!(!realm.delete_property(array, "2"));
+    assert_eq!(
+        realm.set_dense_array_data(array, 2, JsValue::Undefined),
+        Some(Err(()))
+    );
+    assert!(!realm.define_property(array, "2", PropertyDescriptor::data(JsValue::Undefined)));
+    assert_eq!(realm.own_property(array, "2"), Some(frozen));
+    assert!(realm.delete_property(array, "0"));
+    assert!(!realm.has_own_string_key(array, "0"));
 }
 
 /// Compare private bytes of the test process while retaining representative
