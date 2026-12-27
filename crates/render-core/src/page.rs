@@ -76,6 +76,12 @@ pub enum PageTask {
     CompiledParserScript(CompiledScript, NodeId),
     /// Declare and evaluate a module and the modules it imports.
     Module(ModuleEntry),
+    /// A completed transfer. Its promise, XHR or media callbacks run at the
+    /// networking task's normal checkpoint, including any host time slices.
+    FetchResponse {
+        id: u64,
+        outcome: Result<FetchOutcome, String>,
+    },
     JsMicrotask(JsMicrotask),
     /// Fire one registered script timer (timeout, interval, or animation
     /// frame callback). Ids are the runtime's timer identities.
@@ -1495,7 +1501,7 @@ impl Page {
 
     /// Drain network transfers queued by `fetch()`/`XMLHttpRequest` since the
     /// last call. The embedding executes each request on its own transport
-    /// and completes it by id through [`Self::settle_fetch`].
+    /// and completes it by id through [`Self::queue_fetch_response`].
     #[must_use]
     pub fn take_pending_fetch_requests(&mut self) -> Vec<PendingFetch> {
         self.runtime.take_pending_fetch_requests()
@@ -1541,6 +1547,24 @@ impl Page {
         self.runtime.reject_dynamic_import(id, message);
     }
 
+    /// Schedule a completed network transfer without executing JavaScript on
+    /// the network poller's stack. The runtime roots outstanding requests
+    /// until the corresponding task runs. Dropping the page drops the task.
+    ///
+    /// # Errors
+    ///
+    /// Returns the scheduler's queue limit error when no task slot is free.
+    pub fn queue_fetch_response(
+        &mut self,
+        id: u64,
+        outcome: Result<FetchOutcome, String>,
+    ) -> Result<TaskId, PageQueueError> {
+        self.queue_task(
+            TaskSource::Networking,
+            PageTask::FetchResponse { id, outcome },
+        )
+    }
+
     /// Complete one queued network transfer previously drained from
     /// [`Self::take_pending_fetch_requests`].
     ///
@@ -1548,7 +1572,8 @@ impl Page {
     /// queueing and settling. Settlement callbacks (promise reactions and
     /// XHR completion events) run synchronously here, exactly as a microtask
     /// cascade would, so the page is never left with stalled microtask state
-    /// between turns.
+    /// between turns. Hosts with a time budget should use
+    /// [`Self::queue_fetch_response`] instead.
     ///
     /// # Errors
     ///
@@ -1559,14 +1584,7 @@ impl Page {
         id: u64,
         outcome: Result<FetchOutcome, String>,
     ) -> Result<(), JsError> {
-        // Video media loads settle through their own demux path.
-        if self.runtime.is_pending_video_fetch(id) {
-            self.runtime
-                .settle_video_fetch(self.document.dom_mut(), id, outcome);
-        } else {
-            self.runtime
-                .settle_fetch(self.document.dom_mut(), id, outcome);
-        }
+        deliver_fetch_response(&mut self.runtime, self.document.dom_mut(), id, outcome);
         while let Some(microtask) = self.runtime.take_next_microtask() {
             self.runtime
                 .invoke_microtask(self.document.dom_mut(), microtask)?;
@@ -2284,6 +2302,19 @@ fn timer_delay_duration(delay_ms: f64) -> Duration {
     Duration::from_secs_f64(clamped / 1000.0)
 }
 
+fn deliver_fetch_response(
+    runtime: &mut JsRuntime,
+    dom: &mut Dom,
+    id: u64,
+    outcome: Result<FetchOutcome, String>,
+) {
+    if runtime.is_pending_video_fetch(id) {
+        runtime.settle_video_fetch(dom, id, outcome);
+    } else {
+        runtime.settle_fetch(dom, id, outcome);
+    }
+}
+
 fn execute_task(
     runtime: &mut JsRuntime,
     dom: &mut crate::dom::Dom,
@@ -2305,6 +2336,15 @@ fn execute_task(
                 }
             }
             runtime.evaluate_module(dom, &entry.key)
+        }
+        PageTask::FetchResponse { id, outcome } => {
+            let from_revision = dom.revision();
+            deliver_fetch_response(runtime, dom, id, outcome);
+            Ok(ScriptOutcome {
+                value: JsValue::Undefined,
+                from_revision,
+                to_revision: dom.revision(),
+            })
         }
         PageTask::JsMicrotask(microtask) => {
             let from_revision = dom.revision();
@@ -2661,6 +2701,66 @@ mod tests {
         assert_eq!(stopped.task_results[0].0, watched);
         let remaining = page.pump_at_most_without_render(Duration::ZERO, 8).unwrap();
         assert_eq!(remaining.task_results[0].0, last);
+    }
+
+    #[test]
+    fn queued_fetch_resumes_the_same_checkpoint_before_other_network_or_timer_tasks() {
+        let url = Url::parse("https://example.test/").unwrap();
+        let mut page = Page::with_url("<p id=log></p>", &url);
+        page.queue_script(
+            "const log = document.getElementById('log');
+             fetch('/ok').then(function(response) {
+                 log.textContent += response.status;
+                 queueMicrotask(function() { log.textContent += 'M'; });
+                 setTimeout(function() { log.textContent += 'T'; }, 0);
+             });
+             fetch('/err').catch(function() { log.textContent += 'E'; });",
+        )
+        .unwrap();
+        page.run_one_turn_without_render().unwrap().unwrap();
+        let requests = page.take_pending_fetch_requests();
+        assert_eq!(requests.len(), 2);
+        let first = page
+            .queue_fetch_response(
+                requests[0].id,
+                Ok(crate::js::FetchOutcome {
+                    status: 200,
+                    status_text: "OK".into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                }),
+            )
+            .unwrap();
+        let second = page
+            .queue_fetch_response(requests[1].id, Err("offline".into()))
+            .unwrap();
+        assert_eq!(text_of(page.document().dom(), "log"), "");
+        for expected in ["", "200"] {
+            page.runtime_mut().collect_garbage();
+            let slice = page
+                .pump_at_most_without_render_until(
+                    Duration::ZERO,
+                    8,
+                    Some(std::time::Instant::now()),
+                )
+                .unwrap();
+            assert_eq!(slice.executed_turns, 0);
+            assert!(page.has_suspended_checkpoint());
+            assert_eq!(text_of(page.document().dom(), "log"), expected);
+        }
+        page.runtime_mut().collect_garbage();
+        let complete = page.run_one_turn_without_render().unwrap().unwrap();
+        assert_eq!(complete.event_loop.task.id, first);
+        assert_eq!(
+            complete.event_loop.task.source,
+            crate::event_loop::TaskSource::Networking
+        );
+        assert_eq!(text_of(page.document().dom(), "log"), "200M");
+        let rest = page
+            .pump_until_idle_without_render(Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(rest.task_results[0].0, second);
+        assert_eq!(text_of(page.document().dom(), "log"), "200MET");
     }
 
     #[test]

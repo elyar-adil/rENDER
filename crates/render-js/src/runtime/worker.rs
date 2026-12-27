@@ -380,28 +380,23 @@ impl JsRuntime {
             .and_then(|loader| loader.load_text(url))
     }
 
-    /// Completes a worker-script transfer queued by `run_worker_load`. Returns
-    /// whether `id` named a worker script rather than a page fetch.
+    /// Completes a worker-script transfer queued by `run_worker_load`.
     pub(super) fn settle_worker_script_fetch(
         &mut self,
         dom: &mut Dom,
-        id: u64,
+        worker: WorkerId,
         outcome: Result<crate::FetchOutcome, String>,
-    ) -> bool {
-        let Some(worker) = self.pending_worker_scripts.remove(&id) else {
-            return false;
-        };
-        self.pending_fetch_targets.remove(&id);
+    ) {
         let Some(record) = self.workers.get(&worker) else {
-            return true;
+            return;
         };
         if record.state != WorkerState::Loading {
-            return true;
+            return;
         }
         let url = record.url.clone();
         match outcome {
             Ok(response) if (200..300).contains(&response.status) => {
-                let source = String::from_utf8_lossy(&response.body).into_owned();
+                let source = String::from_utf8_lossy(&response.body);
                 self.start_worker(dom, worker, &source, &url);
             }
             Ok(response) => {
@@ -418,7 +413,6 @@ impl JsRuntime {
                 self.fail_worker_load(dom, worker, &format!("worker script {url}: {message}"));
             }
         }
-        true
     }
 
     /// Runs the loaded classic script in the worker's own realm, then flushes

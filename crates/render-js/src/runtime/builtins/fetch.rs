@@ -497,8 +497,8 @@ impl JsRuntime {
     /// Materialize a `Response` instance for a successful transfer.
     pub(in crate::runtime) fn build_response_value(
         &mut self,
-        outcome: &FetchOutcome,
-    ) -> Result<JsValue, JsError> {
+        outcome: FetchOutcome,
+    ) -> Result<ObjectId, JsError> {
         let constructor = match self.realm.global("Response") {
             Some(JsValue::Object(constructor)) => constructor,
             _ => return Err(JsError::type_error("Response constructor is unavailable")),
@@ -509,11 +509,11 @@ impl JsRuntime {
         self.install_response_state(
             response,
             outcome.status,
-            outcome.status_text.clone(),
-            outcome.headers.clone(),
-            outcome.body.clone(),
+            outcome.status_text,
+            outcome.headers,
+            outcome.body,
         );
-        Ok(JsValue::Object(response))
+        Ok(response)
     }
 
     /// `new Response(body)`: a fulfilled response without a transfer.
@@ -1026,6 +1026,80 @@ mod tests {
                     .expect("microtask should execute");
             }
         }
+    }
+
+    #[test]
+    fn collection_while_decoding_an_unreferenced_xhr_keeps_the_listener() {
+        let mut dom = parse_document("<p></p>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                "
+            var seen = '';
+            (function() {
+                const xhr = new XMLHttpRequest();
+                xhr.open('GET', 'https://example.test/data');
+                xhr.responseType = 'json';
+                xhr.onload = e => seen = e.target.response.ok;
+                xhr.send();
+            })();
+        ",
+            )
+            .unwrap();
+        let requests = runtime.take_pending_fetch_requests();
+        let junk = runtime.realm.create_object(None);
+        runtime.gc_threshold_objects = 0;
+        runtime.settle_fetch(
+            &mut dom,
+            requests[0].id,
+            Ok(FetchOutcome {
+                status: 200,
+                status_text: "OK".into(),
+                headers: Vec::new(),
+                body: br#"{"ok":true}"#.to_vec(),
+            }),
+        );
+        assert!(runtime.realm.object(junk).is_none());
+        assert!(runtime.transient_roots.is_empty());
+        drain(&mut runtime, &mut dom);
+        assert_eq!(runtime.realm.global("seen"), Some(JsValue::Boolean(true)));
+    }
+
+    #[test]
+    fn collection_while_settling_an_unreferenced_fetch_keeps_the_reactions() {
+        let mut dom = parse_document("<p></p>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                "var seen = '';
+                 fetch('https://example.test/ok').then(r => seen += r.status);
+                 fetch('https://example.test/err').catch(e => seen += e.name);",
+            )
+            .unwrap();
+        let requests = runtime.take_pending_fetch_requests();
+        assert_eq!(requests.len(), 2);
+        for (request, outcome) in requests.into_iter().zip([
+            Ok(FetchOutcome {
+                status: 200,
+                status_text: "OK".into(),
+                headers: Vec::new(),
+                body: Vec::new(),
+            }),
+            Err("network failure".into()),
+        ]) {
+            let junk = runtime.realm.create_object(None);
+            runtime.gc_threshold_objects = 0;
+            runtime.settle_fetch(&mut dom, request.id, outcome);
+            assert!(runtime.realm.object(junk).is_none());
+            assert!(runtime.transient_roots.is_empty());
+            drain(&mut runtime, &mut dom);
+        }
+        assert_eq!(
+            runtime.realm.global("seen"),
+            Some(JsValue::String("200TypeError".into()))
+        );
     }
 
     #[test]

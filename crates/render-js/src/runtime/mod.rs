@@ -1247,7 +1247,9 @@ impl JsRuntime {
         // A worker script is fetched through the same transfer queue as
         // `fetch()`, but its response starts a realm rather than settling a
         // promise or XHR object.
-        if self.settle_worker_script_fetch(dom, id, outcome.clone()) {
+        if let Some(worker) = self.pending_worker_scripts.remove(&id) {
+            self.pending_fetch_targets.remove(&id);
+            self.settle_worker_script_fetch(dom, worker, outcome);
             return;
         }
         let promise_index = self.pending_fetch_promises.remove(&id);
@@ -1258,37 +1260,36 @@ impl JsRuntime {
         // realm, not in whichever realm the embedding polled from.
         let realm = self.realm.object_realm(target);
         let previous_realm = self.realm.enter_realm(realm);
-        match self.realm.host(target) {
-            Some(ObjectHost::Promise(_)) => {
-                let Some(promise_index) = promise_index else {
-                    return;
-                };
-                match outcome {
-                    Ok(outcome) => match self.build_response_value(&outcome) {
-                        Ok(value) => {
-                            let _ = self.resolve_promise_with(dom, promise_index, &value);
+        // Once detached from pending_fetch_targets neither an XHR nor the
+        // fetch promise need be reachable from script. Decoding JSON, building
+        // the Response or reading a custom `then` accessor can collect.
+        self.with_transient_roots(&[target], |runtime| {
+            match (runtime.realm.host_ref(target), promise_index) {
+                (Some(ObjectHost::Promise(_)), Some(index)) => match outcome {
+                    Ok(outcome) => {
+                        let settled = runtime.build_response_value(outcome).and_then(|response| {
+                            runtime.with_transient_roots(&[response], |runtime| {
+                                runtime.resolve_promise_with(dom, index, &JsValue::Object(response))
+                            })
+                        });
+                        if let Err(error) = settled {
+                            let reason = runtime.error_value(&error);
+                            runtime.reject_promise(index, &reason);
                         }
-                        Err(error) => {
-                            let reason = error
-                                .thrown_value()
-                                .cloned()
-                                .unwrap_or_else(|| JsValue::String((error.to_string()).into()));
-                            self.reject_promise(promise_index, &reason);
-                        }
-                    },
-                    Err(message) => {
-                        let reason = self
-                            .construct_standard_error(ErrorKind::TypeError, &message)
-                            .unwrap_or_else(|_| JsValue::String((message.clone()).into()));
-                        self.reject_promise(promise_index, &reason);
                     }
+                    Err(message) => {
+                        let reason = runtime
+                            .construct_standard_error(ErrorKind::TypeError, &message)
+                            .unwrap_or_else(|_| JsValue::String(message.into()));
+                        runtime.reject_promise(index, &reason);
+                    }
+                },
+                (Some(ObjectHost::XmlHttpRequest(_)), _) => {
+                    runtime.complete_xml_http_request(target, outcome);
                 }
+                _ => {}
             }
-            Some(ObjectHost::XmlHttpRequest(_)) => {
-                self.complete_xml_http_request(target, outcome);
-            }
-            _ => {}
-        }
+        });
         self.realm.enter_realm(previous_realm);
     }
 

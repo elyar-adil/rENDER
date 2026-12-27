@@ -129,7 +129,7 @@ use render_core::interaction::hit_test::PointerDownMode;
 use render_core::navigation::HistoryEntry;
 
 use render_core::import_map::ImportMapMiss;
-use render_core::js::{DynamicModuleUnit, FetchOutcome, HistoryRequest, PendingFetch};
+use render_core::js::{DynamicModuleUnit, HistoryRequest, PendingFetch};
 use render_core::js::{JsValue, RuntimeLimits};
 use render_core::layout::PhysicalPoint;
 use render_core::module_graph::{ModuleGraph, module_key};
@@ -223,9 +223,11 @@ const NETWORK_QUEUE_FULL_MESSAGE: &str = "network worker queue is full";
 /// A `fetch()` or XHR transfer the shell carries out for a page.
 pub(super) struct PendingPageFetch {
     tab: TabId,
+    /// Fetch ids are local to the document and can be reused after navigation.
+    document_serial: u64,
     id: u64,
-    handle: CachedRequestHandle,
-    stage: PageFetchStage,
+    /// Local validation failures wait for a task slot just like network errors.
+    transfer: Result<(CachedRequestHandle, PageFetchStage), String>,
 }
 
 /// A privileged action on the built-in settings page.
@@ -2830,6 +2832,7 @@ impl BrowserApp {
         let Some(page) = self.pages.get_mut(&tab) else {
             return;
         };
+        let document_serial = page.document_serial;
         let page_url = page.navigation.committed().target.history_url();
         let transfer = cors::Transfer::prepare(
             &page_url,
@@ -2837,33 +2840,30 @@ impl BrowserApp {
             page.page.runtime().is_pending_video_fetch(request.id),
             |outgoing| self.cookies.decorate_request(outgoing),
         );
-        let cors::Transfer {
-            policy,
-            actual,
-            preflight,
-        } = match transfer {
-            Ok(transfer) => transfer,
-            Err(error) => {
-                let _ = page.page.settle_fetch(request.id, Err(error));
-                return;
-            }
-        };
-        let (first, stage) = match preflight {
-            Some(options) => (
-                options,
-                PageFetchStage::Preflight {
-                    policy,
-                    actual: Box::new(actual),
-                },
-            ),
-            None => (actual, PageFetchStage::Response(policy)),
-        };
-        let handle = self.submit_cached_fetch(first);
+        let transfer = transfer.map(
+            |cors::Transfer {
+                 policy,
+                 actual,
+                 preflight,
+             }| {
+                let (first, stage) = match preflight {
+                    Some(options) => (
+                        options,
+                        PageFetchStage::Preflight {
+                            policy,
+                            actual: Box::new(actual),
+                        },
+                    ),
+                    None => (actual, PageFetchStage::Response(policy)),
+                };
+                (self.submit_cached_fetch(first), stage)
+            },
+        );
         self.pending_fetches.push(PendingPageFetch {
             tab,
+            document_serial,
             id: request.id,
-            handle,
-            stage,
+            transfer,
         });
     }
 
@@ -3529,13 +3529,7 @@ impl BrowserApp {
         for (tab, request) in new_fetches {
             self.submit_page_fetch(tab, &request);
         }
-        for pending in &mut self.pending_fetches {
-            pending.handle.retry_deferred(resubmit);
-        }
-        let settlement_errors = self.poll_pending_fetch_settlements();
-        for error in settlement_errors {
-            eprintln!("render-browser fetch settlement callback failed: {error}");
-        }
+        self.poll_pending_fetch_settlements(resubmit);
         for (id, completion) in completed_documents {
             let requested_url = self
                 .pages
@@ -4132,76 +4126,89 @@ impl BrowserApp {
         }
     }
 
-    /// Polls in-flight `fetch()`/XHR transfers. A transfer either moves on to
-    /// the next stage or settles its runtime. Returns per-transfer settlement
-    /// callback errors for the caller to log (a throwing callback must not abort
-    /// the polling loop).
-    fn poll_pending_fetch_settlements(&mut self) -> Vec<String> {
+    /// Transfer completions enter the page's networking task source. Running
+    /// arbitrary promise chains here would bypass the native time slice and
+    /// hold up unrelated tabs, input, and completed frames.
+    fn poll_pending_fetch_settlements(
+        &mut self,
+        resubmit: &mut dyn FnMut(
+            FetchRequest,
+            CancelToken,
+        ) -> render_net::RequestHandle<FetchResult>,
+    ) {
         let mut waiting = Vec::new();
-        let mut settled: Vec<(TabId, u64, Result<FetchOutcome, String>)> = Vec::new();
         for mut pending in std::mem::take(&mut self.pending_fetches) {
-            if self
+            let Some(page) = self
                 .pages
-                .get(&pending.tab)
-                .is_some_and(|page| page.page.has_suspended_checkpoint())
+                .get_mut(&pending.tab)
+                .filter(|page| page.document_serial == pending.document_serial)
+            else {
+                if let Ok((handle, _)) = &pending.transfer {
+                    handle.cancel();
+                }
+                continue;
+            };
+            if let Ok((handle, _)) = &mut pending.transfer {
+                handle.retry_deferred(resubmit);
+            }
+            // Leave the receiver untouched if there is no room for another
+            // task. This keeps the body with its original bounded transfer.
+            let scheduler = page.page.event_loop();
+            if page.page.has_suspended_checkpoint()
+                || scheduler.pending_task_count() >= scheduler.limits().max_pending_tasks
             {
                 waiting.push(pending);
                 continue;
             }
-            let completion = match pending.handle.try_recv() {
+            let (mut handle, stage) = match pending.transfer {
+                Ok(transfer) => transfer,
+                Err(error) => {
+                    if let Err(error) = page.page.queue_fetch_response(pending.id, Err(error)) {
+                        eprintln!("render-browser could not queue fetch rejection: {error}");
+                    }
+                    continue;
+                }
+            };
+            let completion = match handle.try_recv() {
                 Ok(completed) => {
                     Self::debug_log_fetch_exchange(&completed.request, &completed.result);
                     completed.result.map_err(|error| error.to_string())
                 }
                 Err(TryRecvError::Empty) => {
+                    pending.transfer = Ok((handle, stage));
                     waiting.push(pending);
                     continue;
                 }
                 Err(TryRecvError::Disconnected) => Err("network worker stopped".to_owned()),
             };
-            match (pending.stage, completion) {
+            let outcome = match (stage, completion) {
                 (PageFetchStage::Preflight { policy, actual }, Ok(response)) => {
                     if policy.permits(&response, &actual) {
                         let handle = self.submit_cached_fetch(*actual);
                         waiting.push(PendingPageFetch {
                             tab: pending.tab,
+                            document_serial: pending.document_serial,
                             id: pending.id,
-                            handle,
-                            stage: PageFetchStage::Response(policy),
+                            transfer: Ok((handle, PageFetchStage::Response(policy))),
                         });
-                    } else {
-                        settled.push((
-                            pending.tab,
-                            pending.id,
-                            Err(cors::BLOCKED_MESSAGE.to_owned()),
-                        ));
+                        continue;
                     }
+                    Err(cors::BLOCKED_MESSAGE.to_owned())
                 }
                 (PageFetchStage::Response(policy), Ok(response)) => {
-                    let outcome = policy.finish(response, |url, field| {
+                    policy.finish(response, |url, field| {
                         if let Err(issue) = self.cookies.set_cookie(url, field) {
                             eprintln!("browser cookie rejected: {}", issue.message);
                         }
-                    });
-                    settled.push((pending.tab, pending.id, outcome));
+                    })
                 }
-                (_, Err(error)) => {
-                    settled.push((pending.tab, pending.id, Err(error)));
-                }
+                (_, Err(error)) => Err(error),
+            };
+            if let Err(error) = page.page.queue_fetch_response(pending.id, outcome) {
+                eprintln!("render-browser could not queue fetch response: {error}");
             }
         }
         self.pending_fetches = waiting;
-
-        let mut errors = Vec::new();
-        for (tab, id, outcome) in settled {
-            let Some(page) = self.pages.get_mut(&tab) else {
-                continue;
-            };
-            if let Err(error) = page.page.settle_fetch(id, outcome) {
-                errors.push(error.to_string());
-            }
-        }
-        errors
     }
 
     /// Logs one completed page fetch, including the response body. Failures are

@@ -5555,6 +5555,109 @@ fn drain_page_fetches(app: &mut BrowserApp) {
 }
 
 #[test]
+fn polling_a_response_leaves_javascript_to_the_page_pump() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let peer = std::thread::spawn(move || {
+        serve_requests(&listener, 1, |_| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into()
+        })
+    });
+    let (mut app, tab) = headless_app_with("<p>page</p>");
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.set_source(PageSource {
+        html: "<title>before</title>".into(),
+        title: "before".into(),
+        target: NavigationTarget::Url(url),
+    });
+    page.page
+        .queue_script(
+            "fetch('/api').then(function(r){return r.text()}).then(function(s){document.title=s})",
+        )
+        .unwrap();
+    page.page.run_one_turn_without_render().unwrap().unwrap();
+    app.poll_network();
+    drain_page_fetches(&mut app);
+    peer.join().unwrap();
+    let page = app.pages.get_mut(&tab).unwrap();
+    assert_eq!(page.page.document_title().as_deref(), Some("before"));
+    assert!(page.page.has_pending_immediate_work());
+    page.page
+        .pump_until_idle_without_render(Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(page.page.document_title().as_deref(), Some("ok"));
+}
+
+#[test]
+fn a_full_page_queue_defers_rejections_without_losing_them() {
+    use render_core::page::{Page, PageOptions};
+
+    let (mut app, tab) = headless_app_with("<p>page</p>");
+    let page = app.pages.get_mut(&tab).unwrap();
+    let url = Url::parse("https://example.test/").unwrap();
+    let mut options = PageOptions::default();
+    options.event_loop_limits.max_pending_tasks = 1;
+    page.page = Page::with_options_and_url("<title>1</title>", options, &url);
+    page.page
+        .queue_script(
+            "fetch('/a', {method: 'UNSUPPORTED'}).catch(e => document.title += 'A' + e.name);
+         fetch('/b', {method: 'UNSUPPORTED'}).catch(e => document.title += 'B' + e.name);",
+        )
+        .unwrap();
+    page.page.run_one_turn_without_render().unwrap().unwrap();
+    page.page.queue_script("document.title += '2'").unwrap();
+    for (remaining, expected) in [
+        (2, "12"),
+        (1, "12ATypeError"),
+        (0, "12ATypeErrorBTypeError"),
+    ] {
+        app.poll_network();
+        assert_eq!(app.pending_fetches.len(), remaining);
+        let page = app.pages.get_mut(&tab).unwrap();
+        page.page.run_one_turn_without_render().unwrap().unwrap();
+        assert_eq!(page.page.document_title().as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn navigation_discards_a_ready_response_from_the_previous_document() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let peer = std::thread::spawn(move || {
+        serve_requests(&listener, 1, |_| {
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into()
+        })
+    });
+    let (mut app, tab) = headless_app_with("<p>page</p>");
+    let page = app.pages.get_mut(&tab).unwrap();
+    let source = PageSource {
+        html: "<title>initial</title>".into(),
+        title: "initial".into(),
+        target: NavigationTarget::Url(url),
+    };
+    page.set_source(source.clone());
+    page.page.queue_script("fetch('/previous')").unwrap();
+    page.page.run_one_turn_without_render().unwrap().unwrap();
+    let request = page.page.take_pending_fetch_requests().pop().unwrap();
+    app.submit_page_fetch(tab, &request);
+    peer.join().unwrap();
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.set_source(source);
+    page.page
+        .queue_script("fetch('/new').then(function(){document.title='stale'})")
+        .unwrap();
+    page.page.run_one_turn_without_render().unwrap().unwrap();
+    let new_request = page.page.take_pending_fetch_requests().pop().unwrap();
+    assert_eq!(request.id, new_request.id);
+    drain_page_fetches(&mut app);
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page
+        .pump_until_idle_without_render(Duration::from_secs(1))
+        .unwrap();
+    assert_eq!(page.page.document_title().as_deref(), Some("initial"));
+}
+
+#[test]
 fn a_same_origin_fetch_stores_the_cookies_its_response_sets() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind page origin");
     let port = listener.local_addr().expect("local address").port();
