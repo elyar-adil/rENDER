@@ -1252,7 +1252,6 @@ impl<'src> Parser<'src> {
             source,
             tokens,
             cursor: 0,
-            retain_tokens: false,
             previous_offset: 0,
             statement_count: 0,
             max_statements: limits.max_statements,
@@ -1289,8 +1288,6 @@ struct Parser<'src> {
     previous_offset: usize,
     tokens: Tokens<'src>,
     cursor: usize,
-    /// A speculative for-head may still need earlier tokens.
-    retain_tokens: bool,
     statement_count: usize,
     max_statements: usize,
     function_depth: usize,
@@ -1368,15 +1365,6 @@ impl<'src> Parser<'src> {
         Ok((statements, strict))
     }
 
-    /// A nested function in a for-head binding pattern can finish many
-    /// statements before the enclosing head has committed.
-    fn retaining_tokens<T>(&mut self, parse: fn(&mut Self) -> T) -> T {
-        let previous = std::mem::replace(&mut self.retain_tokens, true);
-        let result = parse(self);
-        self.retain_tokens = previous;
-        result
-    }
-
     fn statement_list(&mut self, until_right_brace: bool) -> Result<Vec<Statement>, JsError> {
         let mut statements = Vec::new();
         // Only the top level of a module admits import and export declarations
@@ -1397,11 +1385,9 @@ impl<'src> Parser<'src> {
             } else {
                 statements.push(self.statement()?);
             }
-            // Source spans and bare-identifier checks can still look back
-            // one token after a nested statement list returns.
-            if !self.retain_tokens {
-                self.tokens.discard_before(self.cursor.saturating_sub(1));
-            }
+            // Source spans can still look back one token after a nested
+            // statement list returns. No production rewinds the cursor.
+            self.tokens.discard_before(self.cursor.saturating_sub(1));
         }
         if until_right_brace && self.at(&TokenKind::Eof) {
             return Err(self.error("unterminated block statement"));
@@ -1448,17 +1434,15 @@ impl<'src> Parser<'src> {
             if next.is_some_and(|next| matches!(next.kind, TokenKind::LeftBracket)) {
                 return Err(self.error("'let [' is not allowed in statement position"));
             }
-            if let Some(next) = next {
-                if !next.after_newline
-                    && matches!(next.kind, TokenKind::Identifier(_) | TokenKind::LeftBrace)
-                {
+            if let Some(next) = next
+                && matches!(next.kind, TokenKind::Identifier(_) | TokenKind::LeftBrace)
+            {
+                if !next.after_newline || self.strict {
                     return Err(self.error("declaration is not allowed in statement position"));
                 }
-                if next.after_newline && matches!(next.kind, TokenKind::Identifier(_)) {
-                    self.advance();
-                    self.end_statement()?;
-                    return Ok(Statement::Expression(Expr::Identifier("let".to_owned())));
-                }
+                self.advance();
+                self.end_statement()?;
+                return Ok(Statement::Expression(Expr::Identifier("let".to_owned())));
             }
         }
         let statement = self.statement()?;
@@ -1669,12 +1653,12 @@ impl<'src> Parser<'src> {
         if let Some((kind, width)) = self.using_declaration_start(false) {
             self.check_await_using_allowed(kind)?;
             self.advance_by(width);
-            return self.variable_declaration(kind, true);
+            return self.variable_declaration(kind);
         }
         if !self.at_let_expression()
             && let Some(kind) = self.take_variable_kind()
         {
-            return self.variable_declaration(kind, true);
+            return self.variable_declaration(kind);
         }
         let expression = self.expression()?;
         self.end_statement()?;
@@ -2263,6 +2247,11 @@ impl<'src> Parser<'src> {
             self.advance_by(width);
             return Ok(Some(kind));
         }
+        // A sloppy `let` can be an identifier in a three-part or for-in
+        // head, e.g. `for (let = 0; ...)` or `for (let in obj)`.
+        if self.at_let_expression() {
+            return Ok(None);
+        }
         Ok(self.take_variable_kind())
     }
 
@@ -2278,66 +2267,75 @@ impl<'src> Parser<'src> {
         Ok(())
     }
 
-    fn variable_declaration(
+    fn declaration_binding(&mut self, kind: VariableKind) -> Result<BindingPattern, JsError> {
+        if self.at(&TokenKind::LeftBrace) || self.at(&TokenKind::LeftBracket) {
+            if kind.is_disposable() {
+                return Err(self.error("using declarations cannot destructure"));
+            }
+            return self.in_allowed(Self::binding_pattern);
+        }
+        let name = match self.advance().kind {
+            TokenKind::Identifier(name) => name.into_owned(),
+            // `var let` is a sloppy-mode binding (ECMA-262 14.3.2.1).
+            TokenKind::Let if kind == VariableKind::Var && !self.strict => "let".to_owned(),
+            _ => return Err(self.error("expected a binding after declaration keyword")),
+        };
+        self.check_contextual_binding(&name)?;
+        Ok(BindingPattern::Identifier(name))
+    }
+
+    fn variable_declaration(&mut self, kind: VariableKind) -> Result<Statement, JsError> {
+        let first = self.declaration_binding(kind)?;
+        let statement = self.declaration_after_binding(kind, first)?;
+        self.end_statement()?;
+        Ok(statement)
+    }
+
+    /// A `for` head only reveals whether it is a declaration list or a
+    /// for-in/of binding after parsing the first name or pattern. Continue
+    /// from that binding, keeping nested functions and their statements once.
+    fn declaration_after_binding(
         &mut self,
         kind: VariableKind,
-        end_statement: bool,
+        mut binding: BindingPattern,
     ) -> Result<Statement, JsError> {
         let mut declarations = Vec::new();
         loop {
-            if self.at(&TokenKind::LeftBrace) || self.at(&TokenKind::LeftBracket) {
-                // A `using` binding is a plain identifier (ECMA-262 14.3.1.1).
-                if kind.is_disposable() {
-                    return Err(self.error("using declarations cannot destructure"));
-                }
-                let pattern = self.binding_pattern()?;
-                self.require(
-                    &TokenKind::Equal,
-                    "destructuring declarations require an initializer",
-                )?;
-                let initializer = self.assignment()?;
-                declarations.push((BindingTarget::Pattern(pattern), Some(initializer)));
-            } else {
-                let name = match self.advance().kind {
-                    TokenKind::Identifier(name) => name.into_owned(),
-                    // `var let` is a sloppy-mode binding (ECMA-262 14.3.2.1).
-                    TokenKind::Let if kind == VariableKind::Var && !self.strict => "let".to_owned(),
-                    _ => return Err(self.error("expected a binding after declaration keyword")),
-                };
-                self.check_contextual_binding(&name)?;
-                let value = if self.take(&TokenKind::Equal) {
-                    Some(self.assignment()?)
+            let value = if self.take(&TokenKind::Equal) {
+                Some(self.assignment()?)
+            } else if !matches!(binding, BindingPattern::Identifier(_)) {
+                return Err(self.error("destructuring declarations require an initializer"));
+            } else if kind.is_immutable() {
+                return Err(self.error(if kind.is_disposable() {
+                    "using declarations require an initializer"
                 } else {
-                    None
-                };
-                if kind.is_immutable() && value.is_none() {
-                    return Err(self.error(if kind.is_disposable() {
-                        "using declarations require an initializer"
-                    } else {
-                        "const declarations require an initializer"
-                    }));
+                    "const declarations require an initializer"
+                }));
+            } else {
+                None
+            };
+            let more = self.take(&TokenKind::Comma);
+            let target = match binding {
+                // The usual single name needs no temporary declarations vector.
+                BindingPattern::Identifier(name) if declarations.is_empty() && !more => {
+                    return Ok(Statement::Variable {
+                        offset: self.previous_offset(),
+                        kind,
+                        name,
+                        value,
+                    });
                 }
-                declarations.push((BindingTarget::Name(name), value));
+                BindingPattern::Identifier(name) => BindingTarget::Name(name),
+                pattern => BindingTarget::Pattern(pattern),
+            };
+            if declarations.is_empty() {
+                declarations.reserve_exact(if more { 2 } else { 1 });
             }
-            if !self.take(&TokenKind::Comma) {
+            declarations.push((target, value));
+            if !more {
                 break;
             }
-        }
-        if end_statement {
-            self.end_statement()?;
-        }
-        // A single plain name keeps the compact `Statement::Variable` shape,
-        // which the for-loop head and several early-error checks match on.
-        if declarations.len() == 1
-            && matches!(declarations.first(), Some((BindingTarget::Name(_), _)))
-            && let (BindingTarget::Name(name), value) = declarations.pop().expect("one exists")
-        {
-            return Ok(Statement::Variable {
-                offset: self.previous_offset(),
-                kind,
-                name,
-                value,
-            });
+            binding = self.declaration_binding(kind)?;
         }
         Ok(Statement::VariableList {
             offset: self.previous_offset(),
@@ -2711,23 +2709,7 @@ impl<'src> Parser<'src> {
             None
         } else if let Some(kind) = self.take_for_head_declaration_kind()? {
             let declaration_start = self.cursor;
-            let pattern = if self.at(&TokenKind::LeftBrace) || self.at(&TokenKind::LeftBracket) {
-                if kind.is_disposable() {
-                    return Err(self.error("using declarations cannot destructure"));
-                }
-                Some(self.retaining_tokens(Self::binding_pattern)?)
-            } else {
-                let name = match self.advance().kind {
-                    TokenKind::Identifier(name) => name.into_owned(),
-                    // `for (var let …)` binds `let` in sloppy code (ECMA-262 14.3.2.1).
-                    TokenKind::Let if kind == VariableKind::Var && !self.strict => "let".to_owned(),
-                    _ => {
-                        return Err(self.error("expected an identifier after declaration keyword"));
-                    }
-                };
-                self.check_contextual_binding(&name)?;
-                Some(BindingPattern::Identifier(name))
-            };
+            let pattern = self.declaration_binding(kind)?;
             if self.take(&TokenKind::In) {
                 // `for (using x in …)` has no `for-in` form (ECMA-262 14.7.5.1).
                 if kind.is_disposable() {
@@ -2743,10 +2725,10 @@ impl<'src> Parser<'src> {
                 let body = body?;
                 if kind != VariableKind::Var {
                     let mut names = Vec::new();
-                    collect_binding_names(pattern.as_ref().expect("pattern parsed"), &mut names);
+                    collect_binding_names(&pattern, &mut names);
                     validate_head_against_body(&names, &body)?;
                 }
-                return Ok(match pattern.expect("pattern parsed") {
+                return Ok(match pattern {
                     BindingPattern::Identifier(name) => Statement::ForIn {
                         offset,
                         kind,
@@ -2799,7 +2781,6 @@ impl<'src> Parser<'src> {
                 let body = self.statement_in(BodyPosition::LoopBody);
                 self.loop_depth = self.loop_depth.saturating_sub(1);
                 let body = body?;
-                let pattern = pattern.expect("pattern parsed");
                 if kind != VariableKind::Var {
                     let mut names = Vec::new();
                     collect_binding_names(&pattern, &mut names);
@@ -2852,14 +2833,15 @@ impl<'src> Parser<'src> {
                     is_await,
                 });
             }
-            self.cursor = declaration_start;
-            let statement = self.variable_declaration(kind, false)?;
+            let statement = self.declaration_after_binding(kind, pattern)?;
             self.require(&TokenKind::Semicolon, "expected ';' after for initializer")?;
             Some(Box::new(statement))
         } else {
             let covers_before = self.pending_covers;
             // The left side may be a destructuring pattern (`for ({ a = 1 } of xs)`),
             // which is known only once `in` or `of` follows.
+            let starts_with_let = self.at(&TokenKind::Let);
+            let starts_with_async = self.at_contextual("async");
             self.pattern_candidate = true;
             let expression = self.expression()?;
             let covers = self.pending_covers.saturating_sub(covers_before);
@@ -2906,16 +2888,11 @@ impl<'src> Parser<'src> {
                 // `for (async of …)` is not a for-of head: the head may not begin with
                 // the unescaped identifier `async` (ECMA-262 14.7.5.1). A parenthesized
                 // `(async)` is not the bare identifier, so it is still allowed.
-                let bare_async = self
-                    .cursor
-                    .checked_sub(1)
-                    .and_then(|index| self.tokens.get(index))
-                    .is_some_and(|token| {
-                        matches!(&token.kind, TokenKind::Identifier(name) if name == "async")
-                            && !token.escaped
-                    });
+                if starts_with_let {
+                    return Err(self.error("for-of head may not begin with let"));
+                }
                 if !is_await
-                    && bare_async
+                    && starts_with_async
                     && matches!(&expression, Expr::Identifier(name) if name == "async")
                 {
                     return Err(self.error("for-of head may not begin with async"));
@@ -3266,7 +3243,7 @@ impl<'src> Parser<'src> {
             self.function_depth = self.function_depth.saturating_add(1);
             self.loop_depth = 0;
             self.strict = body_strict;
-            let body = self.statement_list(true);
+            let body = self.in_allowed(|parser| parser.statement_list(true));
             strict = self.strict;
             self.function_depth = previous_function_depth;
             self.loop_depth = previous_loop_depth;
@@ -3442,7 +3419,7 @@ impl<'src> Parser<'src> {
         if !self.take(&TokenKind::Question) {
             return Ok(condition);
         }
-        let consequent = self.assignment()?;
+        let consequent = self.in_allowed(Self::assignment)?;
         self.require(&TokenKind::Colon, "expected ':' in conditional expression")?;
         let alternate = self.assignment()?;
         Ok(Expr::Conditional {
@@ -3716,7 +3693,7 @@ impl<'src> Parser<'src> {
                     };
                 } else if self.take(&TokenKind::LeftBracket) {
                     // `MemberExpression [ Expression ]` admits a comma expression.
-                    let property = self.expression()?;
+                    let property = self.in_allowed(Self::expression)?;
                     self.require(
                         &TokenKind::RightBracket,
                         "expected ']' after computed property",
@@ -3793,7 +3770,7 @@ impl<'src> Parser<'src> {
                     };
                 } else if self.take(&TokenKind::LeftBracket) {
                     // `MemberExpression [ Expression ]` admits a comma expression.
-                    let property = self.expression()?;
+                    let property = self.in_allowed(Self::expression)?;
                     self.require(
                         &TokenKind::RightBracket,
                         "expected ']' after computed property",
@@ -3836,7 +3813,7 @@ impl<'src> Parser<'src> {
                 };
             } else if self.take(&TokenKind::LeftBracket) {
                 // `MemberExpression [ Expression ]` admits a comma expression.
-                let property = self.expression()?;
+                let property = self.in_allowed(Self::expression)?;
                 self.require(
                     &TokenKind::RightBracket,
                     "expected ']' after computed property",
@@ -4130,7 +4107,7 @@ impl<'src> Parser<'src> {
             TokenKind::Null => Ok(Expr::Literal(JsValue::Null)),
             TokenKind::Function => self.function_expression(false, token.offset),
             TokenKind::LeftBrace => self.object_literal(),
-            TokenKind::LeftBracket => self.array_literal(),
+            TokenKind::LeftBracket => self.in_allowed(Self::array_literal),
             TokenKind::LeftParen => {
                 // Parentheses restore normal `in` handling ([+In] context).
                 let expression = self.in_allowed(Self::expression)?;
@@ -4167,7 +4144,7 @@ impl<'src> Parser<'src> {
             return Ok(Expr::SuperMember { property, offset });
         }
         if self.take(&TokenKind::LeftBracket) {
-            let property = self.assignment()?;
+            let property = self.in_allowed(Self::expression)?;
             self.require(
                 &TokenKind::RightBracket,
                 "expected ']' after computed super property",
@@ -5224,7 +5201,6 @@ impl<'src> Parser<'src> {
 
     fn current(&self) -> &Token<'src> {
         // The lexer appends EOF and neither advance nor take crosses it.
-        // All rewinds retain their checkpoint until they commit.
         &self.tokens[self.cursor]
     }
 
@@ -6529,7 +6505,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn source_spans_and_speculative_heads_survive_multiple_token_blocks() {
+    fn source_spans_and_declarations_survive_multiple_token_blocks() {
         let body = "call();".repeat(super::Tokens::BLOCK_LEN / 2 + 1);
         let arrow = format!("() => {{ {body} }}");
         let text = format!("let a = {arrow}; let b = 1;");
@@ -6945,6 +6921,66 @@ mod tests {
         assert!(script_is_syntax_error("async (a) => { let a; };"));
         assert!(script_is_syntax_error("({ m(a) { let a; } });"));
         assert!(script_is_syntax_error("class C { m(a) { let a; } }"));
+    }
+
+    #[test]
+    fn for_head_patterns_do_not_parse_their_initializers_twice() {
+        let text = "for (let [x = function() { return 1; }] = [], y = 1; false;) {}";
+        let limits = RuntimeLimits {
+            max_statements: 2,
+            ..RuntimeLimits::default()
+        };
+        let tokens = tokenize(text, &limits).unwrap();
+        let (statements, _) = parse(Arc::from(text), tokens, &limits).unwrap();
+        let [
+            Statement::For {
+                initializer: Some(initializer),
+                ..
+            },
+        ] = statements.as_slice()
+        else {
+            panic!("expected a for statement");
+        };
+        assert!(
+            matches!(initializer.as_ref(), Statement::VariableList { declarations, .. } if declarations.len() == 2)
+        );
+        let limits = RuntimeLimits {
+            max_statements: 1,
+            ..limits
+        };
+        let tokens = tokenize(text, &limits).unwrap();
+        let error = parse(Arc::from(text), tokens, &limits).unwrap_err();
+        assert_eq!(error.kind(), crate::JsErrorKind::ResourceLimit);
+    }
+
+    #[test]
+    fn loop_heads_restore_in_for_nested_expressions_and_allow_sloppy_let() {
+        for source in [
+            "for (let = 1; false;) {}",
+            "for (let in obj) {}",
+            "for (let.x in obj) {}",
+            "for (var x in null) let\n{}",
+            "for ([x = 'k' in obj] of [[]]) {}",
+            "for (const [x = 'k' in obj] of [[]]) {}",
+            "for (let {x = 'k' in obj} = {}; false;) {}",
+            "for (x['k' in obj]; false;) {}",
+            "for (x?.['k' in obj]; false;) {}",
+            "for (new x['k' in obj](); false;) {}",
+            "for (let y = ok ? 'k' in obj : false; false;) {}",
+            "for (let f = () => { return 'k' in obj; }; false;) {}",
+        ] {
+            assert!(!script_is_syntax_error(source), "{source}");
+        }
+        for source in [
+            "for (let of []) {}",
+            "for (let.x of []) {}",
+            "for (let [x]; false;) {}",
+            "for (let x = 1 in obj) {}",
+            "'use strict'; for (let in obj) {}",
+            "'use strict'; for (var x in null) let\n{}",
+        ] {
+            assert!(script_is_syntax_error(source), "{source}");
+        }
     }
 
     #[test]
