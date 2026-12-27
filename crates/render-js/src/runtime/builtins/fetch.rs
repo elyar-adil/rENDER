@@ -601,7 +601,7 @@ impl JsRuntime {
             _ => return Err(JsError::type_error("incompatible Response method receiver")),
         };
         let buffer = self.array_buffer_from_bytes(bytes)?;
-        let (promise, value) = self.create_promise()?;
+        let (promise, value) = self.with_transient_roots(&[buffer], Self::create_promise)?;
         self.resolve_promise(promise, &JsValue::Object(buffer));
         Ok(value)
     }
@@ -633,27 +633,29 @@ impl JsRuntime {
             Some(ObjectHost::Response(state)) => String::from_utf8_lossy(&state.body).into_owned(),
             _ => return Err(JsError::type_error("incompatible Response method receiver")),
         };
-        let (promise, value) = self.create_promise()?;
-        let input = JsString::from(body.as_str());
-        match JsonParser::new(input.units()).parse() {
-            Ok(node) => match self.json_node_to_value(node) {
-                Ok(parsed) => self.resolve_promise(promise, &parsed),
-                Err(error) => {
-                    let reason = JsValue::String((error.to_string()).into());
-                    self.reject_promise(promise, &reason);
+        let (promise, object) = self.create_promise_record()?;
+        self.with_transient_roots(&[object], |runtime| {
+            let input = JsString::from(body.as_str());
+            match JsonParser::new(input.units()).parse() {
+                Ok(node) => match runtime.json_node_to_value(node) {
+                    Ok(parsed) => runtime.resolve_promise(promise, &parsed),
+                    Err(error) => {
+                        let reason = JsValue::String((error.to_string()).into());
+                        runtime.reject_promise(promise, &reason);
+                    }
+                },
+                Err(message) => {
+                    let reason = runtime
+                        .construct_standard_error(
+                            ErrorKind::SyntaxError,
+                            &format!("Failed to parse response body as JSON: {message}"),
+                        )
+                        .unwrap_or(JsValue::String((message).into()));
+                    runtime.reject_promise(promise, &reason);
                 }
-            },
-            Err(message) => {
-                let reason = self
-                    .construct_standard_error(
-                        ErrorKind::SyntaxError,
-                        &format!("Failed to parse response body as JSON: {message}"),
-                    )
-                    .unwrap_or(JsValue::String((message).into()));
-                self.reject_promise(promise, &reason);
             }
-        }
-        Ok(value)
+        });
+        Ok(JsValue::Object(object))
     }
 
     fn response_headers_get(
@@ -1026,6 +1028,49 @@ mod tests {
                     .expect("microtask should execute");
             }
         }
+    }
+
+    #[test]
+    fn collection_while_decoding_a_response_keeps_its_result_promise() {
+        let mut dom = parse_document("<p></p>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        let rows = (0..96)
+            .map(|id| format!(r#"{{"id":{id}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        runtime
+            .execute(
+                &mut dom,
+                &format!(
+                    r#"var result;
+               var response = new Response('{{"rows":[{rows}]}}');"#
+                ),
+            )
+            .unwrap();
+        let Some(JsValue::Object(response)) = runtime.realm.global("response") else {
+            panic!("response not installed")
+        };
+        let junk = runtime.realm.create_object(None);
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 32;
+        let value = runtime.response_json(response).unwrap();
+        assert!(runtime.realm.object(junk).is_none());
+        assert!(runtime.transient_roots.is_empty());
+        let JsValue::Object(result) = value else {
+            panic!("missing promise")
+        };
+        assert!(matches!(
+            runtime.realm.host_ref(result),
+            Some(ObjectHost::Promise(_))
+        ));
+        runtime.realm.set_property_str(response, "result", value);
+        runtime
+            .execute(
+                &mut dom,
+                "response.result.then(data => result = data.rows[0].id + data.rows[95].id)",
+            )
+            .unwrap();
+        drain(&mut runtime, &mut dom);
+        assert_eq!(runtime.realm.global("result"), Some(JsValue::Number(95.0)));
     }
 
     #[test]

@@ -450,11 +450,14 @@ impl JsRuntime {
         let Some(reviver) = reviver else {
             return self.json_node_to_value(node);
         };
-        let (value, record) = self.json_build(node, true)?;
-        self.ensure_heap_capacity(1)?;
-        let root = self.realm.create_ordinary_object();
-        self.realm.set_property(root, String::new(), value);
-        self.json_internalize(dom, root, "", reviver, record.as_ref(), &text)
+        self.with_transient_roots(&[reviver], |runtime| {
+            runtime.ensure_heap_capacity(1)?;
+            let root = runtime.realm.create_ordinary_object();
+            runtime.transient_roots.push(root);
+            let (value, record) = runtime.json_build(node, true)?;
+            runtime.realm.set_property(root, String::new(), value);
+            runtime.json_internalize(dom, root, "", reviver, record.as_ref(), &text)
+        })
     }
 
     /// ECMA-262 25.5.1.1 `InternalizeJSONProperty`, with the `context` argument of
@@ -471,48 +474,54 @@ impl JsRuntime {
         text: &JsString,
     ) -> Result<JsValue, JsError> {
         let value = self.get_member(dom, holder, name)?;
-        self.ensure_heap_capacity(1)?;
-        let context = self.realm.create_ordinary_object();
-        let record = record.filter(|record| same_value(&record.value, &value));
-        if let Some(range) = record.and_then(|record| record.source.clone()) {
-            let source = text.units()[range].to_vec();
-            self.realm.set_property(
-                context,
-                "source".to_owned(),
-                JsValue::String(JsString::from_unit_vec(source)),
-            );
-        }
-        if let JsValue::Object(object) = value {
-            if self.is_array_value(&value)? {
-                let length = self.get_member(dom, object, "length")?;
-                let length = self.to_length_value(dom, &length)?;
-                let mut index = 0.0;
-                while index < length {
-                    let key = number_to_string(index);
-                    let child = record.and_then(|record| record.elements.get(index as usize));
-                    self.json_revive_member(dom, object, key, reviver, child, text)?;
-                    index += 1.0;
-                }
-            } else {
-                for key in self.json_enumerable_keys(dom, object)? {
-                    let child = record.and_then(|record| {
-                        record
-                            .entries
-                            .iter()
-                            .rev()
-                            .find(|(name, _)| *name == key)
-                            .map(|(_, child)| child)
-                    });
-                    self.json_revive_member(dom, object, key, reviver, child, text)?;
+        // A getter can return a fresh object. A child reviver can also remove
+        // its parent from the graph before this invocation has finished.
+        self.with_transient_roots(&[], |runtime| {
+            runtime.pin_value(&value);
+            runtime.ensure_heap_capacity(1)?;
+            let context = runtime.realm.create_ordinary_object();
+            runtime.transient_roots.push(context);
+            let record = record.filter(|record| same_value(&record.value, &value));
+            if let Some(range) = record.and_then(|record| record.source.clone()) {
+                let source = text.units()[range].to_vec();
+                runtime.realm.set_property(
+                    context,
+                    "source".to_owned(),
+                    JsValue::String(JsString::from_unit_vec(source)),
+                );
+            }
+            if let JsValue::Object(object) = value {
+                if runtime.is_array_value(&value)? {
+                    let length = runtime.get_member(dom, object, "length")?;
+                    let length = runtime.to_length_value(dom, &length)?;
+                    let mut index = 0.0;
+                    while index < length {
+                        let key = number_to_string(index);
+                        let child = record.and_then(|record| record.elements.get(index as usize));
+                        runtime.json_revive_member(dom, object, key, reviver, child, text)?;
+                        index += 1.0;
+                    }
+                } else {
+                    for key in runtime.json_enumerable_keys(dom, object)? {
+                        let child = record.and_then(|record| {
+                            record
+                                .entries
+                                .iter()
+                                .rev()
+                                .find(|(name, _)| *name == key)
+                                .map(|(_, child)| child)
+                        });
+                        runtime.json_revive_member(dom, object, key, reviver, child, text)?;
+                    }
                 }
             }
-        }
-        let arguments = [
-            JsValue::String(JsString::from_key(name)),
-            value,
-            JsValue::Object(context),
-        ];
-        self.call_with_this(dom, reviver, &arguments, JsValue::Object(holder))
+            let arguments = [
+                JsValue::String(JsString::from_key(name)),
+                value,
+                JsValue::Object(context),
+            ];
+            runtime.call_with_this(dom, reviver, &arguments, JsValue::Object(holder))
+        })
     }
 
     /// One member step of `InternalizeJSONProperty`: revive it, then delete it
@@ -592,40 +601,53 @@ impl JsRuntime {
                 Ok((value, record))
             }
             JsonNode::Array(nodes) => {
-                let mut values = Vec::with_capacity(nodes.len());
-                let mut elements = Vec::new();
-                for node in nodes {
-                    let (value, record) = self.json_build(node, keep)?;
-                    values.push(value);
-                    elements.extend(record);
+                if u32::try_from(nodes.len()).is_err() {
+                    return Err(JsError::resource(
+                        "JSON array exceeds the supported u32 range",
+                    ));
                 }
-                let value = JsValue::Object(self.create_array_from_values(&values)?);
-                let record = keep.then(|| JsonRecord {
-                    value: value.clone(),
-                    source: None,
-                    elements,
-                    entries: Vec::new(),
-                });
-                Ok((value, record))
+                self.ensure_heap_capacity(1)?;
+                let array = self.realm.create_array();
+                // Store each child directly in the rooted container. A later
+                // sibling can allocate enough to collect the entire heap.
+                self.with_transient_roots(&[array], |runtime| {
+                    let mut elements = Vec::new();
+                    for node in nodes {
+                        let (value, record) = runtime.json_build(node, keep)?;
+                        runtime.realm.push_array_literal_element(array, Some(value));
+                        elements.extend(record);
+                    }
+                    runtime.realm.finish_array_literal(array);
+                    let value = JsValue::Object(array);
+                    let record = keep.then(|| JsonRecord {
+                        value: value.clone(),
+                        source: None,
+                        elements,
+                        entries: Vec::new(),
+                    });
+                    Ok((value, record))
+                })
             }
             JsonNode::Object(members) => {
                 self.ensure_heap_capacity(1)?;
                 let object = self.realm.create_ordinary_object();
-                let mut entries = Vec::new();
-                for (name, node) in members {
-                    let (value, record) = self.json_build(node, keep)?;
-                    let key = name.to_key();
-                    self.realm.set_property(object, key.clone(), value);
-                    entries.extend(record.map(|record| (key, record)));
-                }
-                let value = JsValue::Object(object);
-                let record = keep.then(|| JsonRecord {
-                    value: value.clone(),
-                    source: None,
-                    elements: Vec::new(),
-                    entries,
-                });
-                Ok((value, record))
+                self.with_transient_roots(&[object], |runtime| {
+                    let mut entries = Vec::new();
+                    for (name, node) in members {
+                        let (value, record) = runtime.json_build(node, keep)?;
+                        let key = name.to_key();
+                        runtime.realm.set_property_str(object, &key, value);
+                        entries.extend(record.map(|record| (key, record)));
+                    }
+                    let value = JsValue::Object(object);
+                    let record = keep.then(|| JsonRecord {
+                        value: value.clone(),
+                        source: None,
+                        elements: Vec::new(),
+                        entries,
+                    });
+                    Ok((value, record))
+                })
             }
         }
     }
@@ -928,5 +950,56 @@ impl JsRuntime {
             .set_property(object, "rawJSON".to_owned(), JsValue::String(text));
         self.set_integrity_level(dom, object, true)?;
         Ok(JsValue::Object(object))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use render_html::parse_document;
+
+    #[test]
+    fn json_parse_retains_completed_children_across_collection() {
+        let mut dom = parse_document("<body>").dom;
+        let rows = (0..96)
+            .map(|id| format!(r#"{{"id":{id},"data":[{id}]}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let input = JsValue::String(format!(r#"{{"rows":[{rows}]}}"#).into());
+        for (threshold, revive) in [(32, false), (32, true), (210, true)] {
+            let mut runtime = JsRuntime::new(&dom);
+            let reviver = if revive {
+                runtime
+                    .execute(&mut dom, "var revive = (key, value) => value; revive")
+                    .unwrap()
+                    .value
+            } else {
+                JsValue::Undefined
+            };
+            let junk = runtime.realm.create_object(None);
+            runtime.gc_threshold_objects = runtime.realm.object_count() + threshold;
+            let result = runtime
+                .json_parse(&mut dom, &[input.clone(), reviver])
+                .unwrap();
+            let JsValue::Object(result) = result else {
+                panic!("expected a parsed object")
+            };
+            let Some(JsValue::Object(array)) = runtime.realm.get_property(result, "rows") else {
+                panic!("the parsed rows array was lost")
+            };
+            let mut sum = 0.;
+            for index in ["0", "32", "95"] {
+                let Some(JsValue::Object(item)) = runtime.realm.get_property(array, index) else {
+                    panic!("missing row {index}")
+                };
+                let Some(JsValue::Number(id)) = runtime.realm.get_property(item, "id") else {
+                    panic!("missing id at row {index}")
+                };
+                sum += id;
+            }
+            assert_eq!(sum, 127.0);
+            assert!(runtime.realm.object(junk).is_none());
+            assert!(runtime.transient_roots.is_empty());
+        }
     }
 }
