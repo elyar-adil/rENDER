@@ -1,3 +1,9 @@
+# 交接文档 (2026-12-27) — 伪元素 `attr()` 生成内容
+
+- `render-css/src/pseudo.rs` 新增 `generated_content_for`，在保留字符串 `content` 语义的同时解析字符串片段与无类型 `attr(name)` 片段，并从起源元素读取属性值。未知的 `counter()`、引号状态和带类型 `attr()` 继续保守地不生成内容，避免伪造像素。
+- `render-layout/src/tree.rs` 的 `::before`/`::after` 生成路径现在传入起源 DOM 节点。新增回归测试覆盖 `content: '[' attr(data-label) ']'`，验证结果进入格式化树并保持原有样式与布局路径。
+- 验证：`cargo check -p render-css -p render-layout`、`cargo fmt --all --check`、`git diff --check` 通过；`render-layout` **498 passed, 1 ignored**。`render-browser` 回归 **297 passed, 1 failed**，唯一失败是既有 compositor fractional 性能阈值波动，像素与几何断言均通过，未由本轮伪元素改动引入。
+
 # 交接文档 (2026-12-24) — macOS Intel 打包依赖复用
 
 - Desktop #1 Intel job 159222816394 因 Homebrew 无条件把 runner 已安装的 dav1d 1.5.4 升级为 1.5.5，连带源码构建 openssl@4、cmake、python@3.15 等依赖最终被超时取消。新 setup 脚本先验证现有 dav1d >=1.3.0、dylib、目标架构、pkg-config 文件、有效 license，再复用；仅在缺失/过旧/错误架构/缺 license 时安装或重装，关闭不必要的 auto-update。没有绕过验收或移除头/桌面 smoke。

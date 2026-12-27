@@ -856,7 +856,7 @@ impl Builder<'_> {
         let Some(style) = self.styles.get(&style_source) else {
             return;
         };
-        let Some(content) = pseudo::generated_content(style) else {
+        let Some(content) = pseudo::generated_content_for(style, self.dom, host) else {
             return;
         };
         let display = display(style);
@@ -1708,6 +1708,25 @@ mod tests {
             })
             .collect();
         assert_eq!(text, "PASS");
+    }
+
+    #[test]
+    fn generated_content_resolves_attr_from_the_originating_element() {
+        let output =
+            parse_document("<!doctype html><body><div id='host' data-label='Ready'></div></body>");
+        let styles = styles(
+            &output.dom,
+            "html,body,div{display:block} #host::before{content:'[' attr(data-label) ']'}",
+        );
+        let tree = build_formatting_tree(&output.dom, &styles, &FormattingLimits::default());
+        let text: String = tree
+            .iter()
+            .filter_map(|node| match &node.kind {
+                FormattingNodeKind::Text(value) => Some(value.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.contains("[Ready]"));
     }
 
     #[test]

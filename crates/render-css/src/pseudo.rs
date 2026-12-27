@@ -7,7 +7,7 @@
 //! formatting tree probes the two ids of every element and turns the ones with
 //! a generating `content` into boxes.
 
-use render_dom::NodeId;
+use render_dom::{Dom, NodeId};
 
 use crate::computed::ComputedStyle;
 
@@ -71,6 +71,73 @@ pub fn generated_content(style: &ComputedStyle) -> Option<String> {
         return None;
     }
     Some(unescape_css_string(&text[1..text.len() - 1]))
+}
+
+/// Resolve the string-producing subset of CSS `content` against an originating
+/// element.  Keeping this separate from [`generated_content`] preserves the
+/// style-only helper used by cascade tests while allowing layout to resolve
+/// `attr(...)` at the point where the host DOM node is available.
+#[must_use]
+pub fn generated_content_for(style: &ComputedStyle, dom: &Dom, host: NodeId) -> Option<String> {
+    let text = style.get("content")?.css_text().trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("none") || text.eq_ignore_ascii_case("normal") {
+        return None;
+    }
+    let mut output = String::new();
+    let mut input = text.chars().peekable();
+    let mut had_item = false;
+    while let Some(character) = input.peek().copied() {
+        if character.is_whitespace() {
+            input.next();
+            continue;
+        }
+        if matches!(character, '\'' | '"') {
+            let quote = input.next().expect("peeked quote");
+            let mut raw = String::new();
+            let mut closed = false;
+            while let Some(next) = input.next() {
+                if next == quote {
+                    closed = true;
+                    break;
+                }
+                if next == '\\' {
+                    let Some(escaped) = input.next() else { break };
+                    raw.push('\\');
+                    raw.push(escaped);
+                } else {
+                    raw.push(next);
+                }
+            }
+            if !closed {
+                return None;
+            }
+            output.push_str(&unescape_css_string(&raw));
+            had_item = true;
+            continue;
+        }
+        let mut token = String::new();
+        while let Some(next) = input.peek().copied() {
+            if next.is_whitespace() {
+                break;
+            }
+            token.push(next);
+            input.next();
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower.starts_with("attr(") && token.ends_with(')') {
+            let name = token[5..token.len() - 1].trim();
+            if name.is_empty() || name.contains(char::is_whitespace) {
+                return None;
+            }
+            output.push_str(dom.attribute(host, name).ok().flatten().unwrap_or_default());
+            had_item = true;
+            continue;
+        }
+        // Counters, quotes and typed attr() values require state that is not
+        // available in this small resolver. Do not guess their rendered text.
+        return None;
+    }
+    had_item.then_some(output)
 }
 
 /// CSS Syntax 3 §4.3.5: a backslash escapes the next character, a hex escape
