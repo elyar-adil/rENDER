@@ -35,7 +35,7 @@
 //! publications the paint phase keys to the connected DOM `<video>` node.
 //! Detached legacy `Video` objects retain the older URL-binding fallback.
 //!
-//! Audio is deliberately not implemented: this runtime has no audio device.
+//! Progressive AAC-LC audio requires a sink supplied by the embedding.
 //!
 //! Media elements are `EventTarget`s: `addEventListener` registrations are
 //! kept in a runtime map and receive the same queued events as the `on<event>`
@@ -47,10 +47,8 @@ use crate::JsValue;
 use crate::ObjectId;
 use crate::runtime::JsRuntime;
 use crate::runtime::builtins::dom_exception::DomExceptionName;
-use crate::runtime::convert::required_argument;
 use crate::runtime::types::FetchOutcome;
 use crate::runtime::types::JsMicrotask;
-use crate::runtime::types::Listener;
 use crate::runtime::types::PendingFetch;
 use crate::utf16::JsString;
 use crate::value::NativeFunction;
@@ -66,7 +64,6 @@ use render_dom::Namespace;
 use render_dom::NodeId;
 use render_dom::NodeKind;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
@@ -111,19 +108,10 @@ impl JsRuntime {
             }
             NativeFunction::VideoCanPlayType => {
                 if self.node_media_element(dom, receiver).is_some() {
-                    Ok(Self::node_media_can_play_type(arguments))
+                    Ok(self.node_media_can_play_type(arguments))
                 } else {
                     self.video_can_play_type(receiver, arguments)
                 }
-            }
-            NativeFunction::VideoAddEventListener => {
-                self.media_add_event_listener(receiver, arguments)
-            }
-            NativeFunction::VideoRemoveEventListener => {
-                self.media_remove_event_listener(receiver, arguments)
-            }
-            NativeFunction::VideoDispatchEvent => {
-                self.media_dispatch_event(dom, receiver, arguments)
             }
             other => self.dispatch_events_native(dom, other, receiver, arguments),
         }
@@ -257,7 +245,7 @@ impl JsRuntime {
             }
     }
 
-    fn dom_video_source(dom: &Dom, node: NodeId) -> String {
+    fn dom_video_source(&self, dom: &Dom, node: NodeId) -> String {
         if let Ok(Some(source)) = dom.attribute(node, "src") {
             return source.to_owned();
         }
@@ -270,7 +258,8 @@ impl JsRuntime {
             }
             let mime = dom.attribute(*child, "type").ok().flatten().unwrap_or("");
             if !mime.is_empty()
-                && Self::node_media_can_play_type(&[JsValue::String(mime.into())])
+                && self
+                    .node_media_can_play_type(&[JsValue::String(mime.into())])
                     .to_js_string()
                     .is_empty()
             {
@@ -305,7 +294,7 @@ impl JsRuntime {
             return Ok(false);
         }
         self.dom_video_states.entry(receiver).or_default();
-        let source = Self::dom_video_source(dom, node);
+        let source = self.dom_video_source(dom, node);
         let resolved = self
             .resolve_fetch_url(&source)
             .ok()
@@ -345,7 +334,7 @@ impl JsRuntime {
         Ok(value)
     }
 
-    fn node_media_can_play_type(arguments: &[JsValue]) -> JsValue {
+    fn node_media_can_play_type(&self, arguments: &[JsValue]) -> JsValue {
         let requested = arguments
             .first()
             .map(JsValue::to_js_string)
@@ -364,7 +353,8 @@ impl JsRuntime {
             match (mime, codecs) {
                 ("video/mp4", None) => "maybe",
                 ("video/mp4", Some(codecs))
-                    if codecs.is_empty() || supports_avc(codecs.as_str()) =>
+                    if codecs.is_empty()
+                        || supports_avc(codecs.as_str(), self.audio_output.is_some()) =>
                 {
                     "maybe"
                 }
@@ -574,7 +564,7 @@ impl JsRuntime {
         let Some((_, url)) = self.media_source_registry.attachment(receiver) else {
             return false;
         };
-        matches!(self.realm.host_ref(receiver), Some(ObjectHost::Node(node)) if dom.is_connected(*node) && Self::dom_video_source(dom, *node) == url)
+        matches!(self.realm.host_ref(receiver), Some(ObjectHost::Node(node)) if dom.is_connected(*node) && self.dom_video_source(dom, *node) == url)
     }
 
     fn attach_mse_video(
@@ -775,6 +765,12 @@ impl JsRuntime {
     /// media retain deterministic synchronous virtual-clock behavior.
     pub fn set_native_background_mse(&mut self, enabled: bool) {
         self.native_background_mse = enabled;
+    }
+
+    /// Supply a stereo output factory for progressive MP4 with AAC-LC.
+    /// The device opens only when a track is playing and audible.
+    pub fn set_audio_output(&mut self, factory: crate::video::AudioOutputFactory) {
+        self.audio_output = Some(factory);
     }
 
     /// Native media results may arrive between video frame deadlines.
@@ -1030,7 +1026,7 @@ impl JsRuntime {
                 "incompatible Video method receiver (entry point VideoCanPlayType)",
             ));
         }
-        Ok(Self::node_media_can_play_type(arguments))
+        Ok(self.node_media_can_play_type(arguments))
     }
 
     /// Queue one media transfer for `receiver` and record it as the
@@ -1125,6 +1121,9 @@ impl JsRuntime {
                                 "AVC decoder failed during initial frame",
                             );
                             return;
+                        }
+                        if let Some(factory) = self.audio_output {
+                            pipeline.install_audio(factory);
                         }
                         let first_ready = pipeline.current_frame_timestamp().is_some();
                         let media = VideoMedia::new(pipeline);
@@ -1406,6 +1405,22 @@ impl JsRuntime {
             );
             let was_seeking = pipeline.borrow().is_seeking();
             let signals = pipeline.borrow_mut().advance_playback(now, looping);
+            if self.audio_output.is_some() {
+                let muted = self.realm.get_property(element, "muted").map_or_else(
+                    || {
+                        dom_node.is_some_and(|node| {
+                            dom.attribute(node, "muted").ok().flatten().is_some()
+                        })
+                    },
+                    |value| value.is_truthy(),
+                );
+                let gain = match self.realm.get_property(element, "volume") {
+                    _ if muted => 0.0,
+                    Some(JsValue::Number(v)) if v.is_finite() => v.clamp(0.0, 1.0) as f32,
+                    _ => 1.0,
+                };
+                pipeline.borrow_mut().advance_audio(gain);
+            }
             let seek_finished = was_seeking && !pipeline.borrow().is_seeking();
             let initial_mse_seek = self
                 .with_video_state(element, |state| state.mse_initial_seek)
@@ -1499,7 +1514,7 @@ impl JsRuntime {
         ) {
             return false;
         }
-        let source = Self::dom_video_source(dom, node);
+        let source = self.dom_video_source(dom, node);
         !source.is_empty()
             && self
                 .resolve_fetch_url(&source)
@@ -1573,174 +1588,7 @@ impl JsRuntime {
             .map(|(element, _)| *element)
     }
 
-    /// `HTMLMediaElement.addEventListener`. Media elements are not nodes, so
-    /// the registration lives in `media_event_listeners` instead of the DOM
-    /// event table.
-    fn media_add_event_listener(
-        &mut self,
-        receiver: ObjectId,
-        arguments: &[JsValue],
-    ) -> Result<JsValue, JsError> {
-        self.require_media_target(receiver, "addEventListener")?;
-        let event_type = required_argument(arguments, 0, "addEventListener")?.to_js_string();
-        let Some(listener) = self.listener_from_arguments(arguments, "addEventListener", false)?
-        else {
-            return Ok(JsValue::Undefined);
-        };
-        Self::insert_listener(
-            self.media_event_listeners
-                .entry(receiver)
-                .or_default()
-                .entry((event_type).to_key())
-                .or_default(),
-            listener,
-        );
-        Ok(JsValue::Undefined)
-    }
-
-    /// `HTMLMediaElement.removeEventListener`.
-    fn media_remove_event_listener(
-        &mut self,
-        receiver: ObjectId,
-        arguments: &[JsValue],
-    ) -> Result<JsValue, JsError> {
-        self.require_media_target(receiver, "removeEventListener")?;
-        let event_type = required_argument(arguments, 0, "removeEventListener")?.to_js_string();
-        let Some(listener) =
-            self.listener_from_arguments(arguments, "removeEventListener", false)?
-        else {
-            return Ok(JsValue::Undefined);
-        };
-        Self::remove_media_listener(
-            &mut self.media_event_listeners,
-            receiver,
-            &(event_type).to_key(),
-            &listener,
-        );
-        Ok(JsValue::Undefined)
-    }
-
-    /// `HTMLMediaElement.dispatchEvent`: synchronous delivery at the element,
-    /// with no capture or bubble phase (a media element has no parent in the
-    /// DOM tree).
-    pub(in crate::runtime) fn media_dispatch_event(
-        &mut self,
-        dom: &mut Dom,
-        receiver: ObjectId,
-        arguments: &[JsValue],
-    ) -> Result<JsValue, JsError> {
-        self.require_media_target(receiver, "dispatchEvent")?;
-        let JsValue::Object(event) = required_argument(arguments, 0, "dispatchEvent")? else {
-            return Err(JsError::type_error(
-                "dispatchEvent argument is not an Event",
-            ));
-        };
-        let event = *event;
-        let event_type = self
-            .realm
-            .get_property(event, "type")
-            .map(|value| value.to_js_string())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| JsError::type_error("dispatchEvent argument is not an Event"))?;
-        let key = (event_type).to_key();
-        self.realm
-            .set_property(event, "target".to_owned(), JsValue::Object(receiver));
-        self.realm
-            .set_property(event, "currentTarget".to_owned(), JsValue::Object(receiver));
-        let listeners = self
-            .media_event_listeners
-            .get(&receiver)
-            .and_then(|listeners| listeners.get(&key))
-            .cloned()
-            .unwrap_or_default();
-        for listener in &listeners {
-            if listener.once {
-                Self::remove_media_listener(
-                    &mut self.media_event_listeners,
-                    receiver,
-                    &key,
-                    listener,
-                );
-            }
-            self.call_listener(dom, listener, event, receiver, &event_type.to_lossy())?;
-        }
-        self.invoke_media_handler(dom, receiver, &key, event)?;
-        let mut canceled = false;
-        self.with_event_flags(event, |flag, _| canceled = *flag);
-        Ok(JsValue::Boolean(!canceled))
-    }
-
-    /// Calls the `on<type>` property handler, if the script installed one.
-    /// Dispatch continues when it throws (DOM §2.10).
-    fn invoke_media_handler(
-        &mut self,
-        dom: &mut Dom,
-        receiver: ObjectId,
-        event_type: &str,
-        event: ObjectId,
-    ) -> Result<(), JsError> {
-        let Some(JsValue::Object(callback)) = self
-            .realm
-            .get_property(receiver, &format!("on{event_type}"))
-        else {
-            return Ok(());
-        };
-        if !Self::is_callable_object(callback, &self.realm) {
-            return Ok(());
-        }
-        match self.call_with_this(
-            dom,
-            callback,
-            &[JsValue::Object(event)],
-            JsValue::Object(receiver),
-        ) {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind() == crate::JsErrorKind::ResourceLimit => Err(error),
-            Err(error) => {
-                self.report_uncaught_error(dom, &error);
-                Ok(())
-            }
-        }
-    }
-
-    /// Removes one registration from a media element's listener table, matching
-    /// on callback and capture exactly like `removeEventListener`.
-    fn remove_media_listener(
-        listeners: &mut BTreeMap<ObjectId, BTreeMap<String, Vec<Listener>>>,
-        receiver: ObjectId,
-        event_type: &str,
-        listener: &Listener,
-    ) {
-        if let Some(registered) = listeners
-            .get_mut(&receiver)
-            .and_then(|by_type| by_type.get_mut(event_type))
-        {
-            registered.retain(|candidate| {
-                !(candidate.callback == listener.callback && candidate.capture == listener.capture)
-            });
-        }
-    }
-
-    fn require_media_target(&self, receiver: ObjectId, method: &str) -> Result<(), JsError> {
-        if matches!(
-            self.realm.host(receiver),
-            Some(
-                ObjectHost::VideoElement(_)
-                    | ObjectHost::MediaSource
-                    | ObjectHost::SourceBuffer
-                    | ObjectHost::SourceBufferList { .. }
-            )
-        ) {
-            return Ok(());
-        }
-        Err(JsError::type_error(format!(
-            "incompatible HTMLMediaElement method receiver ({method})"
-        )))
-    }
-
-    /// Queue the `on<type>` property callback and every `addEventListener`
-    /// registration of a media element as microtasks with a minimal event
-    /// object, mirroring XHR completion.
+    /// Resolve the actual registrations at delivery time.
     pub(in crate::runtime) fn queue_video_event(&mut self, receiver: ObjectId, event_type: &str) {
         if let Some(ObjectHost::Node(node)) = self.realm.host(receiver) {
             if self.media_source_registry.attachment(receiver).is_some() {
@@ -1759,74 +1607,8 @@ impl JsRuntime {
             }
             return;
         }
-        let handler = match self
-            .realm
-            .get_property(receiver, &format!("on{event_type}"))
-        {
-            Some(JsValue::Object(callback))
-                if JsRuntime::is_callable_object(callback, &self.realm) =>
-            {
-                Some(callback)
-            }
-            _ => None,
-        };
-        let listeners = self
-            .media_event_listeners
-            .get(&receiver)
-            .and_then(|listeners| listeners.get(event_type))
-            .cloned()
-            .unwrap_or_default();
-        if handler.is_none() && listeners.is_empty() {
-            return;
-        }
-        if self.ensure_heap_capacity(2 + listeners.len()).is_err() {
-            return;
-        }
-        let event = self.realm.create_ordinary_object();
-        for (name, value) in [
-            ("type", JsValue::String((event_type.to_owned()).into())),
-            ("target", JsValue::Object(receiver)),
-            ("currentTarget", JsValue::Object(receiver)),
-        ] {
-            self.realm.set_property(event, name.to_owned(), value);
-        }
-        for listener in &listeners {
-            if listener.once {
-                Self::remove_media_listener(
-                    &mut self.media_event_listeners,
-                    receiver,
-                    event_type,
-                    listener,
-                );
-            }
-            let (callback, this) = if JsRuntime::is_callable_object(listener.callback, &self.realm)
-            {
-                (listener.callback, receiver)
-            } else {
-                match self.realm.get_property(listener.callback, "handleEvent") {
-                    Some(JsValue::Object(method))
-                        if JsRuntime::is_callable_object(method, &self.realm) =>
-                    {
-                        (method, listener.callback)
-                    }
-                    _ => continue,
-                }
-            };
-            let bound = self.realm.bound_callable(
-                callback,
-                JsValue::Object(this),
-                vec![JsValue::Object(event)],
-            );
-            self.pending_microtasks.push(JsMicrotask::Callback(bound));
-        }
-        if let Some(callback) = handler {
-            let bound = self.realm.bound_callable(
-                callback,
-                JsValue::Object(receiver),
-                vec![JsValue::Object(event)],
-            );
-            self.pending_microtasks.push(JsMicrotask::Callback(bound));
-        }
+        self.pending_microtasks
+            .push(JsMicrotask::ObjectEvent(receiver, event_type.to_owned()));
     }
 
     fn with_video_state<T>(
@@ -1888,15 +1670,22 @@ impl JsRuntime {
 
 /// Whether a `codecs=` parameter value names an H.264 codec this build can
 /// demux (`avc1...`, `avc3...`, or `h264`).
-fn supports_avc(codecs: &str) -> bool {
-    !codecs.trim().is_empty()
-        && codecs.split(',').map(str::trim).all(|codec| {
-            codec == "avc1"
-                || codec == "avc3"
-                || codec.starts_with("avc1.")
-                || codec.starts_with("avc3.")
-                || codec == "h264"
-        })
+fn supports_avc(codecs: &str, audio: bool) -> bool {
+    let mut avc = false;
+    let mut aac = false;
+    for codec in codecs.split(',').map(str::trim) {
+        if matches!(codec, "avc1" | "avc3" | "h264")
+            || codec.starts_with("avc1.")
+            || codec.starts_with("avc3.")
+        {
+            avc = true;
+        } else if audio && !aac && codec == "mp4a.40.2" {
+            aac = true;
+        } else {
+            return false;
+        }
+    }
+    avc
 }
 
 #[cfg(test)]
@@ -2078,6 +1867,21 @@ mod tests {
         );
         // Image-style legacy call without `new` also constructs.
         assert_eq!(harness.string("typeof Video()"), "object");
+    }
+
+    #[test]
+    fn progressive_avc_aac_requires_an_output_backend_and_a_video_codec() {
+        let mut h = Harness::new();
+        h.execute("var v = document.createElement('video')");
+        let query = r#"v.canPlayType('video/mp4; codecs="avc1.42001E, mp4a.40.2"')"#;
+        assert_eq!(h.string(query), "");
+        h.runtime.set_audio_output(|_| None);
+        assert_eq!(h.string(query), "maybe");
+        assert_eq!(h.string("v.canPlayType('video/mp4; codecs=mp4a.40.2')"), "");
+        assert_eq!(
+            h.string("v.canPlayType('video/mp4; codecs=avc1.42001E,mp4a.40.5')"),
+            ""
+        );
     }
 
     #[test]

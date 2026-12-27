@@ -426,7 +426,7 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let constructor = self.regexp_species_constructor(dom, rx)?;
         let flags = self.regexp_flags(dom, rx)?;
-        let matcher = self.construct_dispatch(
+        let matcher = self.construct(
             dom,
             constructor,
             &[JsValue::Object(rx), JsValue::String((flags.clone()).into())],
@@ -906,7 +906,7 @@ impl JsRuntime {
         } else {
             format!("{flags}y")
         };
-        let splitter = self.construct_dispatch(
+        let splitter = self.construct(
             dom,
             constructor,
             &[JsValue::Object(rx), JsValue::String((new_flags).into())],

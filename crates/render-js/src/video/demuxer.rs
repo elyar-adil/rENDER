@@ -236,7 +236,7 @@ fn pick_dimension(sample_description: u32, track_header: u32, sps: u32) -> u32 {
 
 /// Resolve `stsz`/`stco`/`stsc`/`stts`/`stss`/`ctts` into absolute sample
 /// locations with decode and composition timestamps.
-fn build_sample_table(
+pub(super) fn build_sample_table(
     track: &mp4parse::Track,
     timescale: u64,
 ) -> Result<Vec<VideoSample>, VideoError> {

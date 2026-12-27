@@ -28,7 +28,7 @@ use url::Url;
 use super::builtins::dom_exception::DomExceptionName;
 use super::builtins::structured_clone::TransferMap;
 use super::nested::{BrowsingContextRecord, InternalTask};
-use super::types::{EventFlags, Listener, ListenerKind};
+use super::types::Stop;
 use super::{INTRINSICS_PRELUDE_SOURCE, JsRuntime};
 use crate::CompiledScript;
 use crate::runtime::build_line_starts;
@@ -88,12 +88,6 @@ impl JsRuntime {
         match function {
             NativeFunction::WorkerPostMessage => self.worker_post_message(dom, receiver, arguments),
             NativeFunction::WorkerTerminate => self.worker_terminate(receiver),
-            NativeFunction::WorkerAddEventListener => {
-                self.worker_add_event_listener(receiver, arguments)
-            }
-            NativeFunction::WorkerRemoveEventListener => {
-                self.worker_remove_event_listener(receiver, arguments)
-            }
             NativeFunction::WorkerScopePostMessage => {
                 self.worker_scope_post_message(dom, receiver, arguments)
             }
@@ -229,69 +223,6 @@ impl JsRuntime {
         };
         self.terminate_worker(worker);
         Ok(JsValue::Undefined)
-    }
-
-    /// `Worker.prototype.addEventListener` / `removeEventListener`. A worker
-    /// is an `EventTarget` but not a DOM node, so its registrations are kept
-    /// outside the DOM event table.
-    pub(super) fn worker_add_event_listener(
-        &mut self,
-        receiver: ObjectId,
-        arguments: &[JsValue],
-    ) -> Result<JsValue, JsError> {
-        self.require_worker_target(receiver, "addEventListener")?;
-        let event_type =
-            crate::runtime::convert::required_argument(arguments, 0, "addEventListener")?
-                .to_js_string();
-        let Some(listener) = self.listener_from_arguments(arguments, "addEventListener", false)?
-        else {
-            return Ok(JsValue::Undefined);
-        };
-        Self::insert_listener(
-            self.worker_event_listeners
-                .entry(receiver)
-                .or_default()
-                .entry(event_type.to_key())
-                .or_default(),
-            listener,
-        );
-        Ok(JsValue::Undefined)
-    }
-
-    pub(super) fn worker_remove_event_listener(
-        &mut self,
-        receiver: ObjectId,
-        arguments: &[JsValue],
-    ) -> Result<JsValue, JsError> {
-        self.require_worker_target(receiver, "removeEventListener")?;
-        let event_type =
-            crate::runtime::convert::required_argument(arguments, 0, "removeEventListener")?
-                .to_js_string();
-        let Some(listener) =
-            self.listener_from_arguments(arguments, "removeEventListener", false)?
-        else {
-            return Ok(JsValue::Undefined);
-        };
-        if let Some(listeners) = self
-            .worker_event_listeners
-            .get_mut(&receiver)
-            .and_then(|listeners| listeners.get_mut(&event_type.to_key()))
-        {
-            listeners.retain(|candidate| {
-                !(candidate.callback == listener.callback && candidate.capture == listener.capture)
-            });
-        }
-        Ok(JsValue::Undefined)
-    }
-
-    fn require_worker_target(&self, receiver: ObjectId, method: &str) -> Result<(), JsError> {
-        if matches!(self.realm.host(receiver), Some(ObjectHost::Worker(_))) {
-            Ok(())
-        } else {
-            Err(JsError::type_error(format!(
-                "Worker.{method} called on an incompatible receiver"
-            )))
-        }
     }
 
     /// `DedicatedWorkerGlobalScope.postMessage(message, transfer)`.
@@ -571,7 +502,9 @@ impl JsRuntime {
         self.with_realm(realm, |runtime| {
             let event = runtime.create_message_event("message")?;
             runtime.realm.set_property(event, "data".to_owned(), data);
-            runtime.dispatch_worker_global_event(dom, realm, event, "message")
+            runtime
+                .dispatch_at_target(dom, Stop::Window(realm), event, "message")
+                .map(|_| ())
         })
     }
 
@@ -600,7 +533,9 @@ impl JsRuntime {
             runtime
                 .realm
                 .set_property(event, "origin".to_owned(), JsValue::String(origin.into()));
-            runtime.dispatch_worker_object_event(dom, object, event, "message")
+            runtime
+                .dispatch_at_target(dom, Stop::Object(object), event, "message")
+                .map(|_| ())
         })
     }
 
@@ -610,99 +545,6 @@ impl JsRuntime {
         } else {
             self.create_event_object(event_type, false, false, false, true)
         }
-    }
-
-    /// Direct dispatch at a worker's global object: its `addEventListener`
-    /// registrations followed by its `on<type>` handler.
-    fn dispatch_worker_global_event(
-        &mut self,
-        dom: &mut Dom,
-        realm: RealmId,
-        event: ObjectId,
-        event_type: &str,
-    ) -> Result<(), JsError> {
-        let global = self.realm.global_of(realm);
-        self.realm
-            .set_property(event, "target".to_owned(), JsValue::Object(global));
-        self.realm
-            .set_property(event, "currentTarget".to_owned(), JsValue::Object(global));
-        self.event_flags.insert(event, EventFlags::default());
-        let listeners = self.window_event_handlers[realm.0]
-            .get(event_type)
-            .cloned()
-            .unwrap_or_default();
-        for listener in listeners {
-            if listener.once
-                && let Some(listeners) = self.window_event_handlers[realm.0].get_mut(event_type)
-            {
-                listeners.retain(|candidate| {
-                    !(candidate.callback == listener.callback
-                        && candidate.capture == listener.capture)
-                });
-            }
-            self.call_listener(dom, &listener, event, global, event_type)?;
-        }
-        self.invoke_worker_handler(dom, global, event, event_type)
-    }
-
-    /// Direct dispatch at the page-side `Worker` object.
-    fn dispatch_worker_object_event(
-        &mut self,
-        dom: &mut Dom,
-        target: ObjectId,
-        event: ObjectId,
-        event_type: &str,
-    ) -> Result<(), JsError> {
-        self.realm
-            .set_property(event, "target".to_owned(), JsValue::Object(target));
-        self.realm
-            .set_property(event, "currentTarget".to_owned(), JsValue::Object(target));
-        self.event_flags.insert(event, EventFlags::default());
-        let listeners = self
-            .worker_event_listeners
-            .get(&target)
-            .and_then(|listeners| listeners.get(event_type))
-            .cloned()
-            .unwrap_or_default();
-        for listener in listeners {
-            if listener.once
-                && let Some(listeners) = self
-                    .worker_event_listeners
-                    .get_mut(&target)
-                    .and_then(|listeners| listeners.get_mut(event_type))
-            {
-                listeners.retain(|candidate| {
-                    !(candidate.callback == listener.callback
-                        && candidate.capture == listener.capture)
-                });
-            }
-            self.call_listener(dom, &listener, event, target, event_type)?;
-        }
-        self.invoke_worker_handler(dom, target, event, event_type)
-    }
-
-    fn invoke_worker_handler(
-        &mut self,
-        dom: &mut Dom,
-        target: ObjectId,
-        event: ObjectId,
-        event_type: &str,
-    ) -> Result<(), JsError> {
-        let name = format!("on{event_type}");
-        let Some(JsValue::Object(callback)) = self.realm.get_property(target, &name) else {
-            return Ok(());
-        };
-        if !Self::is_callable_object(callback, &self.realm) {
-            return Ok(());
-        }
-        let listener = Listener {
-            callback,
-            capture: false,
-            once: false,
-            passive: false,
-            kind: ListenerKind::Regular,
-        };
-        self.call_listener(dom, &listener, event, target, event_type)
     }
 
     /// Stops a worker: no future messages, timers, or script tasks run. The
@@ -750,7 +592,7 @@ impl JsRuntime {
             self.pending_worker_scripts.remove(&id);
             self.pending_fetch_targets.remove(&id);
         }
-        self.worker_event_listeners.remove(&object);
+        self.object_event_listeners.remove(&object);
     }
 
     /// Reports a load failure at the `Worker` object and stops the worker.
@@ -814,7 +656,8 @@ impl JsRuntime {
             _ => crate::utf16::JsString::from(error.message()),
         };
         let event = self.create_worker_error_event(filename, message, error, error_value)?;
-        self.dispatch_worker_object_event(dom, object, event, "error")
+        self.dispatch_at_target(dom, Stop::Object(object), event, "error")
+            .map(|_| ())
     }
 
     fn dispatch_worker_error_message(
@@ -833,7 +676,8 @@ impl JsRuntime {
             &JsError::dom(message.to_owned()),
             error_value,
         )?;
-        self.dispatch_worker_object_event(dom, object, event, "error")
+        self.dispatch_at_target(dom, Stop::Object(object), event, "error")
+            .map(|_| ())
     }
 
     fn create_worker_error_event(

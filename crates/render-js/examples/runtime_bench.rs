@@ -87,6 +87,10 @@ fn run_bundle(path: &str) {
 fn cases() -> Vec<(&'static str, &'static str)> {
     vec![
         (
+            "string_bytes",
+            "var bytes = Uint8Array.from('abc'.repeat(12000), c => c.charCodeAt(0)); bytes.length + bytes[35999]",
+        ),
+        (
             "small_calls",
             r"
             function add3(a, b, c) {
@@ -263,6 +267,44 @@ fn cases() -> Vec<(&'static str, &'static str)> {
                 return total;
             }
             run();
+            ",
+        ),
+        (
+            "indexed_cache",
+            r"
+            function update() {
+                var seen = new Set(), byId = new Map(), total = 0;
+                for (var i = 0; i < 1200; i++) {
+                    var item = {id: i, count: i + 1};
+                    byId.set(item.id, item);
+                    seen.add(item);
+                }
+                for (var j = 0; j < 1200; j++) {
+                    var row = byId.get(j);
+                    if (seen.has(row)) total += row.count;
+                }
+                return total;
+            }
+            update();
+            ",
+        ),
+        (
+            "dependency_map",
+            r"
+            var targetMap = new WeakMap();
+            function track(target, key, effect) {
+                var depsMap = targetMap.get(target);
+                if (!depsMap) targetMap.set(target, depsMap = new Map());
+                var dep = depsMap.get(key);
+                if (!dep) depsMap.set(key, dep = new Set());
+                if (!dep.has(effect)) dep.add(effect);
+            }
+            var obj = {}, total = 0;
+            for (var c = 0; c < 4; c++) {
+                for (var i = 0; i < 800; i++) track(obj, 'name' + i, c);
+                total += targetMap.get(obj).size;
+            }
+            total;
             ",
         ),
         (

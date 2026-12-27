@@ -65,14 +65,14 @@ impl JsRuntime {
     }
 
     fn set_size(&self, set: ObjectId) -> usize {
-        match self.realm.host(set) {
+        match self.realm.host_ref(set) {
             Some(ObjectHost::Collection { entries, .. }) => entries.len(),
             _ => 0,
         }
     }
 
     fn set_value_at(&self, set: ObjectId, index: usize) -> Option<JsValue> {
-        match self.realm.host(set) {
+        match self.realm.host_ref(set) {
             Some(ObjectHost::Collection { entries, .. }) => {
                 entries.get(index).map(|(key, _)| key.clone())
             }
@@ -81,7 +81,7 @@ impl JsRuntime {
     }
 
     fn set_values(&self, set: ObjectId) -> Vec<JsValue> {
-        match self.realm.host(set) {
+        match self.realm.host_ref(set) {
             Some(ObjectHost::Collection { entries, .. }) => {
                 entries.iter().map(|(key, _)| key.clone()).collect()
             }
@@ -90,12 +90,8 @@ impl JsRuntime {
     }
 
     fn set_has(&self, set: ObjectId, value: &JsValue) -> bool {
-        match self.realm.host(set) {
-            Some(ObjectHost::Collection { entries, .. }) => {
-                entries.iter().any(|(key, _)| same_value_zero(key, value))
-            }
-            _ => false,
-        }
+        self.branded_entry_index(set, CollectionKind::Set, value)
+            .is_ok_and(|position| position.is_some())
     }
 
     /// `GetSetRecord`: the `size`, `has` and `keys` of a set-like, each checked as
@@ -188,8 +184,9 @@ impl JsRuntime {
             _ => None,
         };
         let set = self.realm.collection(CollectionKind::Set, prototype);
-        if let Some(ObjectHost::Collection { entries, .. }) = self.realm.host_mut(set) {
+        if let Some(ObjectHost::Collection { entries, index, .. }) = self.realm.host_mut(set) {
             entries.extend(values.into_iter().map(|value| (value.clone(), value)));
+            *index = crate::value::CollectionIndex::build(entries);
         }
         Ok(JsValue::Object(set))
     }

@@ -68,57 +68,46 @@ impl JsRuntime {
     /// `catch (e) { if (e.name === "InvalidCharacterError") ... }` - the form
     /// every base64 wrapper in the wild uses - take the right branch, and what
     /// makes `e instanceof DOMException` true instead of false.
-    fn base64_decode(&mut self, text: &str) -> Result<String, JsError> {
+    fn base64_decode(&mut self, text: &JsString) -> Result<JsString, JsError> {
         let invalid = |runtime: &mut Self| {
             runtime.dom_exception(
                 DomExceptionName::InvalidCharacter,
                 "The string to be decoded contains invalid characters",
             )
         };
-        let compact = text
-            .chars()
-            .filter(|character| !character.is_ascii_whitespace())
-            .collect::<String>();
-        if compact.is_empty() {
-            return Ok(String::new());
+        // Infra allows missing padding. Explicit padding must finish a quartet.
+        // Stream directly from UTF-16 into Latin-1 code units, discarding tail bits.
+        let mut decoded = Vec::with_capacity(text.len() / 4 * 3 + 2);
+        let (mut accumulator, mut bits, mut padding) = (0_u16, 0_u8, 0_u8);
+        for &unit in text.units() {
+            let Ok(byte) = u8::try_from(unit) else {
+                return Err(invalid(self));
+            };
+            let digit = match byte {
+                b'\t' | b'\n' | 0x0c | b'\r' | b' ' => continue,
+                b'=' if padding < 2 => {
+                    padding += 1;
+                    continue;
+                }
+                _ if padding != 0 => return Err(invalid(self)),
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return Err(invalid(self)),
+            };
+            accumulator = (accumulator << 6) | u16::from(digit);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                decoded.push((accumulator >> bits) & 255);
+            }
         }
-        if compact.len() % 4 != 0 {
+        if bits == 6 || (padding != 0 && bits != padding * 2) {
             return Err(invalid(self));
         }
-        let value = |character: u8| -> Option<u8> {
-            match character {
-                b'A'..=b'Z' => Some(character - b'A'),
-                b'a'..=b'z' => Some(character - b'a' + 26),
-                b'0'..=b'9' => Some(character - b'0' + 52),
-                b'+' => Some(62),
-                b'/' => Some(63),
-                _ => None,
-            }
-        };
-        let bytes = compact.as_bytes();
-        let mut decoded = Vec::with_capacity(bytes.len() / 4 * 3);
-        for chunk in bytes.as_chunks::<4>().0 {
-            let Some(first) = value(chunk[0]) else {
-                return Err(invalid(self));
-            };
-            let Some(second) = value(chunk[1]) else {
-                return Err(invalid(self));
-            };
-            decoded.push((first << 2) | (second >> 4));
-            if chunk[2] != b'=' {
-                let Some(third) = value(chunk[2]) else {
-                    return Err(invalid(self));
-                };
-                decoded.push((second << 4) | (third >> 2));
-                if chunk[3] != b'=' {
-                    let Some(fourth) = value(chunk[3]) else {
-                        return Err(invalid(self));
-                    };
-                    decoded.push((third << 6) | fourth);
-                }
-            }
-        }
-        Ok(decoded.into_iter().map(char::from).collect())
+        Ok(JsString::from_unit_vec(decoded))
     }
 
     pub(in crate::runtime) fn dispatch_residual_native(
@@ -196,8 +185,9 @@ impl JsRuntime {
             | NativeFunction::XhrSend
             | NativeFunction::XhrGetResponseHeader
             | NativeFunction::XhrGetAllResponseHeaders
-            | NativeFunction::XhrAddEventListener
-            | NativeFunction::XhrRemoveEventListener
+            | NativeFunction::AbortSignalAborted
+            | NativeFunction::AbortSignalReason
+            | NativeFunction::AbortControllerSignal
             | NativeFunction::AbortControllerAbort
             | NativeFunction::FormDataAppend
             | NativeFunction::FormDataGet
@@ -280,10 +270,7 @@ impl JsRuntime {
             NativeFunction::VideoPlay
             | NativeFunction::VideoPause
             | NativeFunction::VideoLoad
-            | NativeFunction::VideoCanPlayType
-            | NativeFunction::VideoAddEventListener
-            | NativeFunction::VideoRemoveEventListener
-            | NativeFunction::VideoDispatchEvent => {
+            | NativeFunction::VideoCanPlayType => {
                 self.dispatch_video_native(dom, function, receiver, arguments)
             }
             // The 2D canvas surface is dispatched in `canvas.rs`.
@@ -293,7 +280,9 @@ impl JsRuntime {
                 self.dispatch_canvas_native(dom, function, receiver, arguments)
             }
             NativeFunction::AddEventListener => self.add_event_listener(dom, receiver, arguments),
-            NativeFunction::RemoveEventListener => self.remove_event_listener(receiver, arguments),
+            NativeFunction::RemoveEventListener => {
+                self.remove_event_listener(dom, receiver, arguments)
+            }
             NativeFunction::DispatchEvent => self.dispatch_event(dom, receiver, arguments),
             NativeFunction::LocationToString => match self.realm.host(receiver) {
                 Some(ObjectHost::Location(url)) => Ok(JsValue::String((url.to_string()).into())),
@@ -499,7 +488,7 @@ impl JsRuntime {
             )),
             NativeFunction::StrIterator => self.string_iterator(dom, receiver),
             NativeFunction::WindowPostMessage => self.window_post_message(receiver, arguments),
-            NativeFunction::WindowOpen => self.window_open(arguments, receiver),
+            NativeFunction::WindowOpen => self.window_open(dom, arguments, receiver),
             NativeFunction::WindowScrollTo
             | NativeFunction::WindowScrollBy
             | NativeFunction::WindowScroll => self.window_scroll(dom, arguments, function),
@@ -570,9 +559,8 @@ impl JsRuntime {
                 Ok(JsValue::String(js_unescape(text.units())))
             }
             NativeFunction::GlobalAtob => {
-                let text = required_argument(arguments, 0, "atob")?.to_js_string();
-                self.base64_decode(&text.to_lossy())
-                    .map(|decoded| JsValue::String(JsString::from(decoded)))
+                let text = self.to_string_value(dom, required_argument(arguments, 0, "atob")?)?;
+                self.base64_decode(&text).map(JsValue::String)
             }
             NativeFunction::GlobalRandomBytes => {
                 // The prelude's `crypto.getRandomValues` and `randomUUID` draw
@@ -638,7 +626,7 @@ impl JsRuntime {
                 Ok(JsValue::Object(self.create_array_from_values(&values)?))
             }
             NativeFunction::GlobalBtoa => {
-                let text = required_argument(arguments, 0, "btoa")?.to_js_string();
+                let text = self.to_string_value(dom, required_argument(arguments, 0, "btoa")?)?;
                 // Infra §"base64 encode": "If the code point value of any
                 // character in data is greater than 255, then throw an
                 // `InvalidCharacterError` `DOMException`."
@@ -1802,18 +1790,6 @@ impl JsRuntime {
             NativeFunction::UrlToString => {
                 self.dispatch_url_native(dom, NativeFunction::UrlToString, receiver, arguments)
             }
-            NativeFunction::WindowAddEventListener => self.dispatch_events_native(
-                dom,
-                NativeFunction::WindowAddEventListener,
-                receiver,
-                arguments,
-            ),
-            NativeFunction::WindowRemoveEventListener => self.dispatch_events_native(
-                dom,
-                NativeFunction::WindowRemoveEventListener,
-                receiver,
-                arguments,
-            ),
             NativeFunction::BigIntAsIntN
             | NativeFunction::BigIntAsUintN
             | NativeFunction::BigIntToString
@@ -1824,8 +1800,6 @@ impl JsRuntime {
             // listing them keeps this match exhaustive.
             NativeFunction::WorkerPostMessage
             | NativeFunction::WorkerTerminate
-            | NativeFunction::WorkerAddEventListener
-            | NativeFunction::WorkerRemoveEventListener
             | NativeFunction::WorkerScopePostMessage
             | NativeFunction::WorkerScopeImportScripts
             | NativeFunction::WorkerScopeClose => {

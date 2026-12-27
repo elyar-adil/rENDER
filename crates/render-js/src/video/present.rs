@@ -25,9 +25,8 @@
 //! position, and reports which DOM events (`timeupdate`, `ended`, `error`)
 //! the element layer must queue.
 //!
-//! Audio is deliberately out of scope: this runtime has no audio device, so
-//! audio tracks are ignored end to end and playback runs on the presentation
-//! clock alone (no audio-video synchronization).
+//! The optional progressive audio stream follows this clock. Clear queued
+//! audio when pausing or moving to another point on the media timeline.
 //!
 //! `playbackRate` stays fixed at 1.0; the script-visible property slot exists
 //! and variable-rate support can later plug into the clock's anchoring model
@@ -271,6 +270,7 @@ impl VideoPipeline {
     /// Pause playback, freezing the position at the last published instant.
     pub fn pause_playback(&mut self) {
         self.presentation.clock.pause();
+        self.flush_audio();
     }
 
     /// Whether the presentation clock is running.
@@ -416,6 +416,7 @@ impl VideoPipeline {
         if !position.is_finite() || self.presentation.failed {
             return;
         }
+        self.flush_audio();
         let end = self.end_of_media();
         let clamped = position.clamp(0.0, if end.is_finite() { end } else { f64::MAX });
         let keyframe = self

@@ -1038,6 +1038,10 @@ impl JsRuntime {
             patterns,
             body,
             captured_environment: Rc::from(self.environment.as_slice()),
+            lexical_new_target: match (arrow, self.new_target_stack.last()) {
+                (true, Some(JsValue::Object(id))) => Some(*id),
+                _ => None,
+            },
             arrow,
             strict,
             class,
@@ -2157,10 +2161,13 @@ impl JsRuntime {
                 // The parent runs with the derived class's `new.target`
                 // (ECMA-262 §13.3.7.1), so a plain-function or class parent
                 // can tell which constructor the instance is for.
-                self.super_call_pending = true;
-                let instance = self.construct(dom, super_constructor, &values);
-                self.super_call_pending = false;
-                let instance = instance?;
+                let target = self
+                    .new_target_stack
+                    .last()
+                    .cloned()
+                    .unwrap_or(JsValue::Object(super_constructor));
+                let instance =
+                    self.construct_with_target(dom, super_constructor, &values, target)?;
                 let JsValue::Object(instance) = instance else {
                     return Err(JsError::type_error(
                         "super constructor returned a non-object",
@@ -3329,6 +3336,31 @@ impl JsRuntime {
         iterator: ObjectId,
         next: ObjectId,
     ) -> Result<Option<JsValue>, JsError> {
+        // The intrinsic creates a fresh ordinary result with own data properties.
+        // No script can observe this intermediate object. Preserve the charges
+        // for the call and the done/value reads, and keep custom next observable.
+        if matches!(
+            self.realm.host_ref(next),
+            Some(ObjectHost::NativeFunction(NativeFunction::IteratorHostNext))
+        ) && matches!(
+            self.realm.host_ref(iterator),
+            Some(ObjectHost::CollectionIterator { .. })
+        ) && self.realm.object_realm(next) == self.realm.current_realm()
+        {
+            self.consume_step()?;
+            self.check_call_depth()?;
+            let Some(ObjectHost::CollectionIterator { source, index }) =
+                self.realm.host_mut(iterator)
+            else {
+                unreachable!()
+            };
+            let value = source.advance(index);
+            self.consume_step()?;
+            if value.is_some() {
+                self.consume_step()?;
+            }
+            return Ok(value);
+        }
         let result = self.call_with_this(dom, next, &[], JsValue::Object(iterator))?;
         let JsValue::Object(result) = result else {
             return Err(JsError::type_error("iterator result is not an object"));
@@ -3928,17 +3960,7 @@ impl JsRuntime {
         for argument in arguments {
             self.evaluate_argument(dom, argument, &mut values)?;
         }
-        // A `new` expression constructs with its own new.target: the
-        // constructor being evaluated. Push it so a nested `new` inside
-        // another constructor's body does not inherit the enclosing
-        // construction's new.target — that leak gave the nested instance the
-        // outer prototype and tripped transpiled `_classCallCheck` guards
-        // ("Cannot call a class as a function"). `super()` keeps using the
-        // stack top because it must construct the parent with the derived
-        // new.target.
-        self.new_target_stack.push(JsValue::Object(constructor));
         let constructed = self.construct(dom, constructor, &values);
-        self.new_target_stack.pop();
         constructed.map_err(|error| self.locate_error(error, offset, constructor_expr))
     }
 
@@ -5895,16 +5917,12 @@ impl JsRuntime {
         let inherited = self
             .realm
             .get_property_descriptor_with_origin(object, property);
-        // Weak collections synthesize no host members before a real
-        // interface-prototype property. Own data/accessors and inherited
-        // proxies have already answered above, so return the same inherited
-        // descriptor that the slow path would otherwise return below. Avoid
-        // deep-cloning a growing entry vector on every m.get/m.set. A missing
-        // property or Object.prototype fallback keeps the full slow path,
-        // including named access on unusual prototype chains.
+        // Collection methods and iterator methods live on their prototypes.
+        // Avoid copying the full entry vector and lookup index on every read.
+        // Own properties and proxy prototypes have already answered above.
         if matches!(
             self.realm.host_ref(object),
-            Some(ObjectHost::Collection { kind, .. }) if kind.is_weak()
+            Some(ObjectHost::Collection { .. } | ObjectHost::CollectionIterator { .. })
         ) && let Some((descriptor, holder)) = &inherited
             && *holder != self.realm.object_prototype_id()
         {
@@ -6858,10 +6876,10 @@ impl JsRuntime {
             (Some(ObjectHost::SymbolConstructor), "keyFor") => Some(NativeFunction::SymbolKeyFor),
             (Some(ObjectHost::Promise(_)), "catch") => Some(NativeFunction::PromiseCatch),
             (_, "addEventListener") if object == self.realm.global_object() => {
-                Some(NativeFunction::WindowAddEventListener)
+                Some(NativeFunction::AddEventListener)
             }
             (_, "removeEventListener") if object == self.realm.global_object() => {
-                Some(NativeFunction::WindowRemoveEventListener)
+                Some(NativeFunction::RemoveEventListener)
             }
             (Some(ObjectHost::Document(_)), "getElementById") => {
                 Some(NativeFunction::GetElementById)
@@ -7466,9 +7484,11 @@ impl JsRuntime {
                 | ObjectHost::TextEncoderConstructor
                 | ObjectHost::TextDecoderConstructor,
             ) => true,
-            // Iterator is an abstract constructor: `new Iterator()` throws,
-            // but a subclass's `super()` constructs through it.
-            Some(ObjectHost::NativeFunction(NativeFunction::IteratorConstructor)) => true,
+            // Both abstract constructors have [[Construct]]. A direct
+            // construction throws only after argument evaluation.
+            Some(ObjectHost::NativeFunction(
+                NativeFunction::IteratorConstructor | NativeFunction::TypedArrayIntrinsic,
+            )) => true,
             // Only ordinary functions and class constructors have [[Construct]];
             // generators and async functions do not (ECMA-262 27.3.1, 27.7.1, 15.8.1).
             Some(ObjectHost::UserFunction(index)) => {
@@ -7487,6 +7507,30 @@ impl JsRuntime {
     }
 
     pub(super) fn construct(
+        &mut self,
+        dom: &mut Dom,
+        constructor: ObjectId,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        self.construct_with_target(dom, constructor, arguments, JsValue::Object(constructor))
+    }
+
+    // ECMA-262 Construct is also used by species constructors inside builtins.
+    // Scope the target here so nested calls and abrupt completions restore it.
+    pub(super) fn construct_with_target(
+        &mut self,
+        dom: &mut Dom,
+        constructor: ObjectId,
+        arguments: &[JsValue],
+        target: JsValue,
+    ) -> Result<JsValue, JsError> {
+        self.new_target_stack.push(target);
+        let result = self.construct_in_realm(dom, constructor, arguments);
+        self.new_target_stack.pop();
+        result
+    }
+
+    fn construct_in_realm(
         &mut self,
         dom: &mut Dom,
         constructor: ObjectId,
@@ -7567,18 +7611,7 @@ impl JsRuntime {
         result
     }
 
-    /// The `new.target` a constructor runs with: itself, except when it is the
-    /// parent of a `super()` call, where it inherits the derived class's.
-    fn dispatch_new_target(&mut self, constructor: ObjectId) -> JsValue {
-        if std::mem::take(&mut self.super_call_pending)
-            && let Some(top) = self.new_target_stack.last().cloned()
-        {
-            return top;
-        }
-        JsValue::Object(constructor)
-    }
-
-    pub(super) fn construct_dispatch(
+    fn construct_dispatch(
         &mut self,
         dom: &mut Dom,
         constructor: ObjectId,
@@ -7605,6 +7638,20 @@ impl JsRuntime {
                     JsValue::Object(prototype) => Some(prototype),
                     _ => None,
                 })
+        };
+        let ordinary_prototype = |runtime: &mut Self, dom: &mut Dom| -> Result<ObjectId, JsError> {
+            let target = match &new_target {
+                JsValue::Object(id) => *id,
+                _ => constructor,
+            };
+            if let JsValue::Object(prototype) = runtime.get_member(dom, target, "prototype")? {
+                return Ok(prototype);
+            }
+            let realm = runtime.realm.object_realm(target);
+            let previous = runtime.realm.enter_realm(realm);
+            let prototype = runtime.realm.object_prototype();
+            runtime.realm.enter_realm(previous);
+            Ok(prototype)
         };
         match self.realm.host(constructor) {
             Some(ObjectHost::ObjectConstructor) => self.object_constructor(arguments),
@@ -7674,7 +7721,7 @@ impl JsRuntime {
             Some(ObjectHost::Canvas(
                 crate::runtime::builtins::canvas::CanvasObject::Constructor(kind),
             )) => self.canvas_construct(dom, kind, arguments),
-            Some(ObjectHost::EventConstructor) => self.event_constructor(arguments),
+            Some(ObjectHost::EventConstructor) => self.event_constructor(dom, arguments),
             Some(ObjectHost::DomNodeConstructor(kind)) => {
                 self.construct_dom_node(dom, kind, arguments)
             }
@@ -7788,13 +7835,11 @@ impl JsRuntime {
                         Err(JsError::type_error("class method is not a constructor"))
                     }
                     Some(class) => {
-                        let new_target = self.dispatch_new_target(constructor);
-                        self.new_target_stack.push(new_target);
-                        let result = if class.derived {
+                        if class.derived {
                             // A derived constructor receives `this` from its
                             // `super()` call; call_user returns the final
                             // `this` on normal completion.
-                            let result = self.call_user(
+                            let result = self.invoke_user_body(
                                 dom,
                                 constructor,
                                 index,
@@ -7816,10 +7861,10 @@ impl JsRuntime {
                             }
                         } else {
                             self.ensure_heap_capacity(1)?;
-                            let prototype = instance_prototype(self);
+                            let prototype = Some(ordinary_prototype(self, dom)?);
                             let instance = self.realm.create_object(prototype);
                             self.run_instance_fields(dom, &class, instance)?;
-                            let result = self.call_user(
+                            let result = self.invoke_user_body(
                                 dom,
                                 constructor,
                                 index,
@@ -7832,17 +7877,13 @@ impl JsRuntime {
                             } else {
                                 Ok(JsValue::Object(instance))
                             }
-                        };
-                        self.new_target_stack.pop();
-                        result
+                        }
                     }
                     None => {
                         self.ensure_heap_capacity(1)?;
-                        let prototype = instance_prototype(self);
+                        let prototype = Some(ordinary_prototype(self, dom)?);
                         let instance = self.realm.create_object(prototype);
-                        let new_target = self.dispatch_new_target(constructor);
-                        self.new_target_stack.push(new_target);
-                        let result = self.call_user(
+                        let result = self.invoke_user_body(
                             dom,
                             constructor,
                             index,
@@ -7850,7 +7891,6 @@ impl JsRuntime {
                             JsValue::Object(instance),
                             true,
                         );
-                        self.new_target_stack.pop();
                         let result = result?;
                         if matches!(result, JsValue::Object(_)) {
                             Ok(result)
@@ -7902,10 +7942,7 @@ impl JsRuntime {
             .filter(|value| **value != JsValue::Object(constructor))
             .cloned()
             .unwrap_or(JsValue::Object(target));
-        self.new_target_stack.push(new_target);
-        let constructed = self.construct_dispatch(dom, target, &combined);
-        self.new_target_stack.pop();
-        constructed
+        self.construct_with_target(dom, target, &combined, new_target)
     }
 
     pub(super) fn call(
@@ -8626,7 +8663,39 @@ impl JsRuntime {
     /// Call the user function object `callee`, whose code is `index`. The
     /// callee is needed when the call starts a generator: its `prototype`
     /// property becomes the generator object's prototype.
-    pub(super) fn call_user(
+    fn call_user(
+        &mut self,
+        dom: &mut Dom,
+        callee: ObjectId,
+        index: usize,
+        arguments: &[JsValue],
+        receiver: JsValue,
+        create_arguments_binding: bool,
+    ) -> Result<JsValue, JsError> {
+        // Ordinary calls hide the caller's new.target. An arrow can outlive
+        // its declaring constructor, so restore its captured target instead.
+        let lexical = self.functions.get(index).and_then(|f| f.lexical_new_target);
+        let scoped =
+            lexical.is_some() || matches!(self.new_target_stack.last(), Some(JsValue::Object(_)));
+        if scoped {
+            self.new_target_stack
+                .push(lexical.map_or(JsValue::Undefined, JsValue::Object));
+        }
+        let result = self.invoke_user_body(
+            dom,
+            callee,
+            index,
+            arguments,
+            receiver,
+            create_arguments_binding,
+        );
+        if scoped {
+            self.new_target_stack.pop();
+        }
+        result
+    }
+
+    fn invoke_user_body(
         &mut self,
         dom: &mut Dom,
         callee: ObjectId,

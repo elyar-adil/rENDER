@@ -83,11 +83,19 @@ impl JsRuntime {
                 self.xhr_get_response_header(receiver, arguments)
             }
             NativeFunction::XhrGetAllResponseHeaders => self.xhr_get_all_response_headers(receiver),
-            NativeFunction::XhrAddEventListener => {
-                self.xhr_add_event_listener(dom, receiver, arguments)
-            }
-            NativeFunction::XhrRemoveEventListener => {
-                self.xhr_remove_event_listener(dom, receiver, arguments)
+            NativeFunction::AbortControllerSignal => match self.realm.host_ref(receiver) {
+                Some(ObjectHost::AbortController(signal)) => Ok(JsValue::Object(*signal)),
+                _ => Err(JsError::type_error("incompatible AbortController receiver")),
+            },
+            NativeFunction::AbortSignalReason | NativeFunction::AbortSignalAborted => {
+                let Some(ObjectHost::AbortSignal { reason }) = self.realm.host_ref(receiver) else {
+                    return Err(JsError::type_error("incompatible AbortSignal receiver"));
+                };
+                Ok(if function == NativeFunction::AbortSignalReason {
+                    reason.clone()
+                } else {
+                    JsValue::Boolean(self.signal_aborted(receiver))
+                })
             }
             other => self.dispatch_dom_native(dom, other, receiver, arguments),
         }
@@ -149,23 +157,20 @@ impl JsRuntime {
                 };
             }
             if let Some(JsValue::Object(candidate)) = self.realm.get_property(*init, "signal")
-                && matches!(self.realm.host(candidate), Some(ObjectHost::AbortSignal))
+                && matches!(
+                    self.realm.host(candidate),
+                    Some(ObjectHost::AbortSignal { .. })
+                )
             {
                 signal = Some(candidate);
             }
         }
         let (promise, value) = self.create_promise()?;
         if let Some(signal) = signal {
-            if self
-                .realm
-                .get_property(signal, "aborted")
-                .is_some_and(|value| value.is_truthy())
+            if let Some(ObjectHost::AbortSignal { reason }) = self.realm.host_ref(signal)
+                && !matches!(reason, JsValue::Undefined)
             {
-                let reason = self
-                    .realm
-                    .get_property(signal, "reason")
-                    .filter(|value| !matches!(value, JsValue::Undefined))
-                    .unwrap_or_else(|| self.abort_reason());
+                let reason = reason.clone();
                 self.reject_promise(promise, &reason);
                 return Ok(value);
             }
@@ -247,7 +252,7 @@ impl JsRuntime {
         constructor: ObjectId,
     ) -> Result<JsValue, JsError> {
         let prototype = self.constructor_prototype(constructor)?;
-        self.ensure_heap_capacity(2)?;
+        self.ensure_heap_capacity(5)?;
         let controller = self.realm.create_object(Some(prototype));
         let signal = self.realm.create_ordinary_object();
         // An `AbortSignal` is an `EventTarget`; the prelude supplies the
@@ -264,15 +269,33 @@ impl JsRuntime {
         *self
             .realm
             .host_mut(controller)
-            .expect("new controller has host") = ObjectHost::AbortController;
-        *self.realm.host_mut(signal).expect("new signal has host") = ObjectHost::AbortSignal;
+            .expect("new controller has host") = ObjectHost::AbortController(signal);
+        *self.realm.host_mut(signal).expect("new signal has host") = ObjectHost::AbortSignal {
+            reason: JsValue::Undefined,
+        };
+        for (target, name, function) in [
+            (controller, "signal", NativeFunction::AbortControllerSignal),
+            (signal, "aborted", NativeFunction::AbortSignalAborted),
+            (signal, "reason", NativeFunction::AbortSignalReason),
+        ] {
+            let getter = self.realm.native_object(function);
+            self.realm.define_property(
+                target,
+                name,
+                PropertyDescriptor {
+                    getter: Some(getter),
+                    writable: false,
+                    ..PropertyDescriptor::data(JsValue::Undefined)
+                },
+            );
+        }
         self.realm
-            .set_property(signal, "aborted".to_owned(), JsValue::Boolean(false));
-        self.realm
-            .set_property(signal, "reason".to_owned(), JsValue::Undefined);
-        self.realm
-            .set_property(controller, "signal".to_owned(), JsValue::Object(signal));
+            .set_property(signal, "onabort".to_owned(), JsValue::Null);
         Ok(JsValue::Object(controller))
+    }
+
+    pub(in crate::runtime) fn signal_aborted(&self, signal: ObjectId) -> bool {
+        matches!(self.realm.host_ref(signal), Some(ObjectHost::AbortSignal { reason }) if !matches!(reason, JsValue::Undefined))
     }
 
     fn abort_controller_abort(
@@ -281,17 +304,10 @@ impl JsRuntime {
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        if !matches!(self.realm.host(receiver), Some(ObjectHost::AbortController)) {
+        let Some(ObjectHost::AbortController(signal)) = self.realm.host(receiver) else {
             return Err(JsError::type_error("incompatible AbortController receiver"));
-        }
-        let Some(JsValue::Object(signal)) = self.realm.get_property(receiver, "signal") else {
-            return Err(JsError::type_error("AbortController signal is missing"));
         };
-        if self
-            .realm
-            .get_property(signal, "aborted")
-            .is_some_and(|value| value.is_truthy())
-        {
+        if self.signal_aborted(signal) {
             return Ok(JsValue::Undefined);
         }
         let reason = arguments
@@ -299,10 +315,10 @@ impl JsRuntime {
             .filter(|value| !matches!(value, JsValue::Undefined))
             .cloned()
             .unwrap_or_else(|| self.abort_reason());
-        self.realm
-            .set_property(signal, "aborted".to_owned(), JsValue::Boolean(true));
-        self.realm
-            .set_property(signal, "reason".to_owned(), reason.clone());
+        if let Some(ObjectHost::AbortSignal { reason: stored }) = self.realm.host_mut(signal) {
+            *stored = reason.clone();
+        }
+        self.abort_event_listeners(signal);
         let aborted: Vec<_> = self
             .pending_fetch_targets
             .iter()
@@ -320,22 +336,7 @@ impl JsRuntime {
                 self.reject_promise(promise, &reason);
             }
         }
-        if let Some(JsValue::Object(callback)) = self.realm.get_property(signal, "onabort")
-            && Self::is_callable_object(callback, &self.realm)
-        {
-            self.call_with_this(dom, callback, &[], JsValue::Object(signal))?;
-        }
-        if let Some(JsValue::Object(dispatch)) = self.realm.get_property(signal, "dispatchEvent")
-            && Self::is_callable_object(dispatch, &self.realm)
-        {
-            let event = self.create_event_object("abort", false, false, false, true)?;
-            self.call_with_this(
-                dom,
-                dispatch,
-                &[JsValue::Object(event)],
-                JsValue::Object(signal),
-            )?;
-        }
+        self.fire_object_event(dom, signal, "abort")?;
         Ok(JsValue::Undefined)
     }
 
@@ -900,107 +901,10 @@ impl JsRuntime {
         Ok(JsValue::String((result).into()))
     }
 
-    fn xhr_listeners(&mut self, receiver: ObjectId) -> Result<ObjectId, JsError> {
-        if !matches!(
-            self.realm.host(receiver),
-            Some(ObjectHost::XmlHttpRequest(_))
-        ) {
-            return Err(JsError::type_error(
-                "incompatible XMLHttpRequest method receiver",
-            ));
-        }
-        if let Some(JsValue::Object(listeners)) =
-            self.realm.get_property(receiver, "__renderXhrListeners")
-        {
-            return Ok(listeners);
-        }
-        self.ensure_heap_capacity(1)?;
-        let listeners = self.realm.create_ordinary_object();
-        self.realm.define_property(
-            receiver,
-            "__renderXhrListeners",
-            PropertyDescriptor {
-                value: JsValue::Object(listeners),
-                writable: false,
-                enumerable: false,
-                configurable: false,
-                getter: None,
-                setter: None,
-            },
-        );
-        Ok(listeners)
-    }
-
-    fn xhr_event_callbacks(
-        &mut self,
-        dom: &mut Dom,
-        listeners: ObjectId,
-        event_type: &str,
-    ) -> Result<Vec<ObjectId>, JsError> {
-        let Some(JsValue::Object(array)) = self.realm.get_property(listeners, event_type) else {
-            return Ok(Vec::new());
-        };
-        Ok(self
-            .array_elements_for(dom, array)?
-            .into_iter()
-            .filter_map(|value| match value {
-                JsValue::Object(callback) => Some(callback),
-                _ => None,
-            })
-            .collect())
-    }
-
-    fn xhr_add_event_listener(
-        &mut self,
-        dom: &mut Dom,
-        receiver: ObjectId,
-        arguments: &[JsValue],
-    ) -> Result<JsValue, JsError> {
-        let event_type = required_argument(arguments, 0, "addEventListener")?.to_js_string();
-        let listeners = self.xhr_listeners(receiver)?;
-        let Some(callback_value) = arguments.get(1) else {
-            return Ok(JsValue::Undefined);
-        };
-        if matches!(callback_value, JsValue::Null | JsValue::Undefined) {
-            return Ok(JsValue::Undefined);
-        }
-        let callback = Self::require_callable_object(callback_value, &self.realm)?;
-        let mut callbacks = self.xhr_event_callbacks(dom, listeners, &(event_type).to_key())?;
-        if !callbacks.contains(&callback) {
-            callbacks.push(callback);
-            let values: Vec<_> = callbacks.into_iter().map(JsValue::Object).collect();
-            let array = self.create_array_from_values(&values)?;
-            self.realm
-                .set_property(listeners, (event_type).to_key(), JsValue::Object(array));
-        }
-        Ok(JsValue::Undefined)
-    }
-
-    fn xhr_remove_event_listener(
-        &mut self,
-        dom: &mut Dom,
-        receiver: ObjectId,
-        arguments: &[JsValue],
-    ) -> Result<JsValue, JsError> {
-        let event_type = required_argument(arguments, 0, "removeEventListener")?.to_js_string();
-        let listeners = self.xhr_listeners(receiver)?;
-        let Some(JsValue::Object(callback)) = arguments.get(1) else {
-            return Ok(JsValue::Undefined);
-        };
-        let mut callbacks = self.xhr_event_callbacks(dom, listeners, &(event_type).to_key())?;
-        callbacks.retain(|candidate| *candidate != *callback);
-        let values: Vec<_> = callbacks.into_iter().map(JsValue::Object).collect();
-        let array = self.create_array_from_values(&values)?;
-        self.realm
-            .set_property(listeners, (event_type).to_key(), JsValue::Object(array));
-        Ok(JsValue::Undefined)
-    }
-
     /// Transition one XHR to readyState 4 and queue its completion callbacks
     /// as microtasks. Transport failures keep status 0 and fire `error`.
     pub(in crate::runtime) fn complete_xml_http_request(
         &mut self,
-        dom: &mut Dom,
         receiver: ObjectId,
         outcome: Result<FetchOutcome, String>,
     ) {
@@ -1057,54 +961,8 @@ impl JsRuntime {
             ["readystatechange", "load", "loadend"]
         };
         for event_type in events {
-            self.queue_xhr_event(dom, receiver, event_type);
-        }
-    }
-
-    /// Queue one `on<type>` XHR callback as a microtask bound to the XHR
-    /// instance, with a minimal event object as its argument.
-    fn queue_xhr_event(&mut self, dom: &mut Dom, receiver: ObjectId, event_type: &str) {
-        let listeners = self
-            .realm
-            .get_property(receiver, "__renderXhrListeners")
-            .and_then(|value| match value {
-                JsValue::Object(object) => Some(object),
-                _ => None,
-            });
-        let mut callbacks = listeners
-            .and_then(|list| self.xhr_event_callbacks(dom, list, event_type).ok())
-            .unwrap_or_default();
-        if let Some(JsValue::Object(handler)) = self
-            .realm
-            .get_property(receiver, &format!("on{event_type}"))
-            && Self::is_callable_object(handler, &self.realm)
-        {
-            callbacks.push(handler);
-        }
-        if callbacks.is_empty() {
-            return;
-        }
-        if self
-            .ensure_heap_capacity(callbacks.len().saturating_add(1))
-            .is_err()
-        {
-            return;
-        }
-        let event = self.realm.create_ordinary_object();
-        for (name, value) in [
-            ("type", JsValue::String((event_type.to_owned()).into())),
-            ("target", JsValue::Object(receiver)),
-            ("currentTarget", JsValue::Object(receiver)),
-        ] {
-            self.realm.set_property(event, name.to_owned(), value);
-        }
-        for callback in callbacks {
-            let bound = self.realm.bound_callable(
-                callback,
-                JsValue::Object(receiver),
-                vec![JsValue::Object(event)],
-            );
-            self.pending_microtasks.push(JsMicrotask::Callback(bound));
+            self.pending_microtasks
+                .push(JsMicrotask::ObjectEvent(receiver, event_type.to_owned()));
         }
     }
 

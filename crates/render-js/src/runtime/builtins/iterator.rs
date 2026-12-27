@@ -1104,7 +1104,7 @@ impl JsRuntime {
         dom: &mut Dom,
         receiver: ObjectId,
     ) -> Result<JsValue, JsError> {
-        match self.realm.host(receiver) {
+        match self.realm.host_ref(receiver) {
             Some(ObjectHost::CollectionIterator { .. }) => self.collection_iterator_next(receiver),
             Some(ObjectHost::ArrayIterator { .. }) => self.array_iterator_next(dom, receiver),
             Some(ObjectHost::IteratorHelper(_)) => self.iterator_helper_next(dom, receiver),

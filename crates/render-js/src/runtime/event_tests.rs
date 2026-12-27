@@ -849,3 +849,167 @@ fn checkbox_brand_is_not_a_mutable_prototype() {
         "false,true"
     );
 }
+
+#[test]
+fn signal_removes_registrations_before_abort_observers_and_skips_aborted_signals() {
+    assert_eq!(
+        run(r"
+        var c = new AbortController(), bus = new EventTarget();
+        var targets = [leaf, document, window, bus, new XMLHttpRequest(), new Audio()];
+        function deliver() { targets.forEach(function(t) { t.dispatchEvent(new Event('tick')); }); }
+        c.signal.addEventListener('abort', function(e) {
+            log.push(e.target === c.signal, e.isTrusted, c.signal.reason);
+            deliver();
+            e.stopImmediatePropagation();
+        });
+        targets.forEach(function(t, i) {
+            t.addEventListener('tick', function() { log.push(i); }, {signal:c.signal});
+        });
+        deliver();
+        c.abort('done');
+        c.abort('again');
+        targets.forEach(function(t) {
+            t.addEventListener('tick', function() { log.push('late'); }, {signal:c.signal});
+        });
+        deliver();
+    "),
+        "0,1,2,3,4,5,true,true,done"
+    );
+}
+
+#[test]
+fn abort_during_dispatch_and_remove_then_readd_use_registration_identity() {
+    assert_eq!(
+        run(r"
+        var c = new AbortController(), d = new AbortController();
+        function skip() { log.push('removed'); }
+        function keep() { log.push('kept'); }
+        function again() { log.push('again'); }
+        leaf.addEventListener('x', function() {
+            c.abort();
+            leaf.removeEventListener('x', again);
+            leaf.addEventListener('x', again);
+        }, {once:true});
+        leaf.addEventListener('x', skip, {signal:c.signal});
+        leaf.addEventListener('x', again);
+        leaf.addEventListener('x', keep, {signal:d.signal});
+        leaf.addEventListener('x', keep, {signal:c.signal, once:true});
+        leaf.dispatchEvent(new Event('x'));
+        log.push('/');
+        leaf.dispatchEvent(new Event('x'));
+        d.abort();
+        leaf.dispatchEvent(new Event('x'));
+    "),
+        "kept,/,kept,again,again"
+    );
+}
+
+#[test]
+fn signal_brand_getters_and_remove_options_follow_web_idl() {
+    assert_eq!(
+        run(r"
+        var options = {
+            get signal() { log.push('signal'); return undefined; },
+            get passive() { log.push('passive'); return true; },
+            get capture() { log.push('capture'); return true; },
+            get once() { log.push('once'); return false; }
+        };
+        function hit(e) { log.push('hit'); e.returnValue = false; e.preventDefault(); }
+        leaf.addEventListener('x', hit, options);
+        log.push(leaf.dispatchEvent(new Event('x', {cancelable:true})));
+        leaf.removeEventListener('x', hit, options);
+        [null, {}, Object.create(AbortSignal.prototype)].forEach(function(value) {
+            try { leaf.addEventListener('x', hit, {signal:value}); }
+            catch (e) { log.push(e.name); }
+        });
+        try { leaf.addEventListener('x', hit, {get signal(){ throw 'getter'; }}); }
+        catch (e) { log.push(e); }
+        leaf.dispatchEvent(new Event('x'));
+    "),
+        "capture,once,passive,signal,hit,true,capture,TypeError,TypeError,TypeError,getter"
+    );
+}
+
+#[test]
+fn non_node_targets_share_capture_passive_and_dispatch_state() {
+    assert_eq!(
+        run(r"
+        var bus = new EventTarget();
+        [window, bus].forEach(function(t) {
+            var event = new Event('x', {cancelable:true});
+            t.addEventListener('x', function(e) {
+                e.stopPropagation();
+                e.preventDefault();
+                e.returnValue = false;
+                log.push(e.composedPath().length, this === t, e.target === t, e.eventPhase);
+                try { t.dispatchEvent(e); } catch (error) { log.push(error.name); }
+            }, {passive:true,once:true});
+            t.addEventListener('x', function(e) { log.push('capture'); }, {capture:true,once:true});
+            t.addEventListener('x', function(e) { log.push('next'); }, {once:true});
+            log.push(t.dispatchEvent(event), event.eventPhase, event.currentTarget === null, event.cancelBubble);
+        });
+    "),
+        "capture,1,true,true,2,InvalidStateError,next,true,0,true,false,capture,1,true,true,2,InvalidStateError,next,true,0,true,false"
+    );
+}
+
+#[test]
+fn initialized_empty_type_is_valid_but_uninitialized_and_fake_events_fail() {
+    assert_eq!(
+        run(r"
+        leaf.addEventListener('', function(){ log.push('empty'); });
+        var e = document.createEvent('Event');
+        try { leaf.dispatchEvent(e); } catch (err) { log.push(err.name); }
+        e.initEvent('');
+        leaf.dispatchEvent(e);
+        leaf.dispatchEvent(new Event(''));
+        try { leaf.dispatchEvent({type:'x'}); } catch (err) { log.push(err.name); }
+    "),
+        "InvalidStateError,empty,empty,TypeError"
+    );
+}
+
+#[test]
+fn abort_signal_state_is_internal_and_survives_collection() {
+    let mut dom = parse_document("<body></body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime
+        .execute(
+            &mut dom,
+            r"
+        var c = new AbortController(), target = new EventTarget(), log = [];
+        target.addEventListener('x', function(){ log.push('run'); }, {signal:c.signal});
+        c.signal.onabort = function(e) { log.push(e.type, e.target === this, this.reason.msg); };
+        c.signal.aborted = true;
+    ",
+        )
+        .unwrap();
+    runtime.collect_garbage();
+    runtime
+        .execute(
+            &mut dom,
+            r"
+        target.dispatchEvent(new Event('x'));
+        c.abort({msg:'yes'});
+        c.signal.aborted = false;
+        c.signal.reason = 'no';
+        c.abort('no');
+    ",
+        )
+        .unwrap();
+    runtime.collect_garbage();
+    let result = runtime
+        .execute(
+            &mut dom,
+            r"
+        target.dispatchEvent(new Event('x'));
+        log.push(c.signal.aborted, c.signal.reason.msg);
+        log.join(',')
+    ",
+        )
+        .unwrap();
+    assert_eq!(
+        result.value.to_js_string().to_lossy(),
+        "run,abort,true,yes,true,yes"
+    );
+}

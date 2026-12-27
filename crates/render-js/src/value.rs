@@ -1035,8 +1035,6 @@ pub(crate) enum NativeFunction {
     NumValueOf,
     BoolToString,
     BoolValueOf,
-    WindowAddEventListener,
-    WindowRemoveEventListener,
     CompareDocumentPosition,
     /// `Element.prototype.attachShadow` (DOM §4.2.2).
     AttachShadow,
@@ -1289,8 +1287,6 @@ pub(crate) enum NativeFunction {
     /// `Worker` instance; the scope-side globals run in the worker's realm.
     WorkerPostMessage,
     WorkerTerminate,
-    WorkerAddEventListener,
-    WorkerRemoveEventListener,
     WorkerScopePostMessage,
     WorkerScopeImportScripts,
     WorkerScopeClose,
@@ -1672,9 +1668,10 @@ pub(crate) enum NativeFunction {
     XhrSend,
     XhrGetResponseHeader,
     XhrGetAllResponseHeaders,
-    XhrAddEventListener,
-    XhrRemoveEventListener,
     AbortControllerAbort,
+    AbortSignalAborted,
+    AbortSignalReason,
+    AbortControllerSignal,
     FormDataAppend,
     FormDataGet,
     FormDataSet,
@@ -1744,12 +1741,6 @@ pub(crate) enum NativeFunction {
     VideoPause,
     VideoLoad,
     VideoCanPlayType,
-    /// `HTMLMediaElement`'s `EventTarget` surface. Media elements are not DOM
-    /// nodes, so their listener registrations live in a runtime map and their
-    /// events never propagate.
-    VideoAddEventListener,
-    VideoRemoveEventListener,
-    VideoDispatchEvent,
     /// A method of the canvas 2D surface (`builtins/canvas.rs`).
     Canvas(crate::runtime::builtins::canvas::CanvasMethod),
     /// The getter of a canvas accessor.
@@ -2270,13 +2261,56 @@ pub(crate) enum CollectionKind {
     WeakSet,
 }
 
-/// Derived lookup index for object keys in a weak collection. The collection's
-/// entry vector remains authoritative (including for GC tracing); object IDs
-/// are stable arena identities, never moved or reused by the collector.
-/// Symbol keys still use the existing `SameValueZero` path.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct WeakObjectIndex {
-    pub(crate) positions: HashMap<ObjectId, usize>,
+/// Hashable `SameValueZero` key. Numeric zeros and NaNs each have a single
+/// representation. No property access, coercion or JS code runs here.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CollectionKey {
+    Undefined,
+    Null,
+    Boolean(bool),
+    Number(u64),
+    BigInt(JsBigInt),
+    String(JsString),
+    Symbol(u64),
+    Object(ObjectId),
+}
+
+impl From<&JsValue> for CollectionKey {
+    fn from(value: &JsValue) -> Self {
+        match value {
+            JsValue::Undefined => Self::Undefined,
+            JsValue::Null => Self::Null,
+            JsValue::Boolean(value) => Self::Boolean(*value),
+            JsValue::Number(number) if number.is_nan() => Self::Number(f64::NAN.to_bits()),
+            JsValue::Number(number) if *number == 0.0 => Self::Number(0),
+            JsValue::Number(number) => Self::Number(number.to_bits()),
+            JsValue::BigInt(integer) => Self::BigInt(integer.clone()),
+            JsValue::String(string) => Self::String(string.clone()),
+            JsValue::Symbol(symbol) => Self::Symbol(symbol.id()),
+            JsValue::Object(object) => Self::Object(*object),
+        }
+    }
+}
+
+/// The entry vector defines iteration and GC tracing. Keep tiny collections
+/// inline, then build a derived index once lookup would scan many entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CollectionIndex {
+    pub(crate) positions: HashMap<CollectionKey, usize>,
+}
+
+impl CollectionIndex {
+    pub(crate) fn build(entries: &[(JsValue, JsValue)]) -> Option<Box<Self>> {
+        if entries.len() < 8 {
+            return None;
+        }
+        let positions = entries
+            .iter()
+            .enumerate()
+            .map(|(position, (key, _))| (CollectionKey::from(key), position))
+            .collect();
+        Some(Box::new(Self { positions }))
+    }
 }
 
 impl CollectionKind {
@@ -2661,6 +2695,35 @@ pub(crate) struct IteratorHelperState {
     pub(crate) started: bool,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum IteratorSource {
+    Snapshot(Arc<[JsValue]>),
+    Text(JsString),
+}
+
+impl IteratorSource {
+    pub(crate) fn advance(&self, index: &mut usize) -> Option<JsValue> {
+        match self {
+            Self::Snapshot(values) => {
+                let value = values.get(*index)?.clone();
+                *index += 1;
+                Some(value)
+            }
+            Self::Text(text) => {
+                let unit = text.unit_at(*index)?;
+                let point = if text.code_point_at(*index) > 0xffff {
+                    *index += 2;
+                    text.substring(*index - 2, *index)
+                } else {
+                    *index += 1;
+                    JsString::from_unit(unit)
+                };
+                Some(JsValue::String(point))
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum ObjectHost {
     #[default]
@@ -2766,6 +2829,7 @@ pub(crate) enum ObjectHost {
     /// be set outside a dispatch and read the `cancelBubble`, `returnValue` and
     /// `defaultPrevented` accessors.
     Event {
+        initialized: bool,
         canceled: bool,
         stop_propagation: bool,
         mouse_activation: bool,
@@ -2933,7 +2997,7 @@ pub(crate) enum ObjectHost {
     Collection {
         kind: CollectionKind,
         entries: Vec<(JsValue, JsValue)>,
-        weak_objects: Option<Box<WeakObjectIndex>>,
+        index: Option<Box<CollectionIndex>>,
     },
     /// A live `Array` or `TypedArray` iterator (ECMA-262 23.1.5
     /// `CreateArrayIterator`). Each step reads the target's length, so a write or
@@ -2944,7 +3008,7 @@ pub(crate) enum ObjectHost {
         view: ArrayView,
     },
     CollectionIterator {
-        values: Vec<JsValue>,
+        source: IteratorSource,
         index: usize,
     },
     /// A `%RegExpStringIterator%` (ECMA-262 22.2.9): `matcher` is the `RegExp`
@@ -3015,8 +3079,10 @@ pub(crate) enum ObjectHost {
     /// One `XMLHttpRequest` instance with its captured request state.
     XmlHttpRequest(Box<XmlHttpRequestState>),
     AbortControllerConstructor,
-    AbortController,
-    AbortSignal,
+    AbortController(ObjectId),
+    AbortSignal {
+        reason: JsValue,
+    },
     FormDataConstructor,
     FormData {
         entries: Vec<(String, String)>,
@@ -5538,11 +5604,9 @@ impl Realm {
         for (name, function) in [
             ("postMessage", NativeFunction::WorkerPostMessage),
             ("terminate", NativeFunction::WorkerTerminate),
-            ("addEventListener", NativeFunction::WorkerAddEventListener),
-            (
-                "removeEventListener",
-                NativeFunction::WorkerRemoveEventListener,
-            ),
+            ("addEventListener", NativeFunction::AddEventListener),
+            ("removeEventListener", NativeFunction::RemoveEventListener),
+            ("dispatchEvent", NativeFunction::DispatchEvent),
         ] {
             let method = ObjectId(objects.len());
             objects.push(JsObject {
@@ -5792,6 +5856,16 @@ impl Realm {
             prototype: Some(object_prototype),
             ..JsObject::default()
         });
+        Self::install_builtin_methods(
+            objects,
+            function_prototype,
+            event_target,
+            &[
+                ("addEventListener", NativeFunction::AddEventListener),
+                ("removeEventListener", NativeFunction::RemoveEventListener),
+                ("dispatchEvent", NativeFunction::DispatchEvent),
+            ],
+        );
         let prototype = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(event_target),
@@ -5808,9 +5882,6 @@ impl Realm {
                 ("contains", NativeFunction::Contains),
                 ("querySelector", NativeFunction::QuerySelector),
                 ("querySelectorAll", NativeFunction::QuerySelectorAll),
-                ("addEventListener", NativeFunction::AddEventListener),
-                ("removeEventListener", NativeFunction::RemoveEventListener),
-                ("dispatchEvent", NativeFunction::DispatchEvent),
                 (
                     "getBoundingClientRect",
                     NativeFunction::GetBoundingClientRect,
@@ -8684,11 +8755,9 @@ impl Realm {
                 NativeFunction::RequestAnimationFrame,
             ),
             ("cancelAnimationFrame", NativeFunction::CancelAnimationFrame),
-            ("addEventListener", NativeFunction::WindowAddEventListener),
-            (
-                "removeEventListener",
-                NativeFunction::WindowRemoveEventListener,
-            ),
+            ("addEventListener", NativeFunction::AddEventListener),
+            ("removeEventListener", NativeFunction::RemoveEventListener),
+            ("dispatchEvent", NativeFunction::DispatchEvent),
         ] {
             Self::define_global_function(objects, global, name, function);
         }
@@ -11212,11 +11281,9 @@ impl Realm {
                 "getAllResponseHeaders",
                 NativeFunction::XhrGetAllResponseHeaders,
             ),
-            ("addEventListener", NativeFunction::XhrAddEventListener),
-            (
-                "removeEventListener",
-                NativeFunction::XhrRemoveEventListener,
-            ),
+            ("addEventListener", NativeFunction::AddEventListener),
+            ("removeEventListener", NativeFunction::RemoveEventListener),
+            ("dispatchEvent", NativeFunction::DispatchEvent),
         ] {
             let method = ObjectId(objects.len());
             objects.push(JsObject {
@@ -11604,21 +11671,6 @@ impl Realm {
             for (property, operation) in getters {
                 Self::mse_getter(objects, function_prototype, prototype, property, *operation);
             }
-            if name != "TimeRanges" {
-                Self::install_builtin_methods(
-                    objects,
-                    function_prototype,
-                    prototype,
-                    &[
-                        ("addEventListener", NativeFunction::VideoAddEventListener),
-                        (
-                            "removeEventListener",
-                            NativeFunction::VideoRemoveEventListener,
-                        ),
-                        ("dispatchEvent", NativeFunction::VideoDispatchEvent),
-                    ],
-                );
-            }
             if name == "MediaSource" {
                 Self::install_builtin_methods(
                     objects,
@@ -11657,12 +11709,9 @@ impl Realm {
             ("pause", NativeFunction::VideoPause),
             ("load", NativeFunction::VideoLoad),
             ("canPlayType", NativeFunction::VideoCanPlayType),
-            ("addEventListener", NativeFunction::VideoAddEventListener),
-            (
-                "removeEventListener",
-                NativeFunction::VideoRemoveEventListener,
-            ),
-            ("dispatchEvent", NativeFunction::VideoDispatchEvent),
+            ("addEventListener", NativeFunction::AddEventListener),
+            ("removeEventListener", NativeFunction::RemoveEventListener),
+            ("dispatchEvent", NativeFunction::DispatchEvent),
         ] {
             let method = ObjectId(objects.len());
             objects.push(JsObject {
@@ -14222,7 +14271,7 @@ impl Realm {
 
     /// The prototype of the DOM interface `interface`, which the install step
     /// registered for every interface this realm exposes.
-    fn dom_prototype(&self, interface: &str) -> ObjectId {
+    pub(crate) fn dom_prototype(&self, interface: &str) -> ObjectId {
         self.dom_prototypes
             .get(interface)
             .copied()
@@ -14873,7 +14922,7 @@ impl Realm {
             host: ObjectHost::Collection {
                 kind,
                 entries: Vec::new(),
-                weak_objects: kind.is_weak().then(Box::default),
+                index: None,
             },
             ..JsObject::default()
         })
@@ -14940,9 +14989,13 @@ impl Realm {
     }
 
     pub(crate) fn collection_iterator(&mut self, values: Vec<JsValue>) -> ObjectId {
+        self.source_iterator(IteratorSource::Snapshot(values.into()))
+    }
+
+    pub(crate) fn source_iterator(&mut self, source: IteratorSource) -> ObjectId {
         self.allocate(JsObject {
             prototype: Some(self.iterator_prototype),
-            host: ObjectHost::CollectionIterator { values, index: 0 },
+            host: ObjectHost::CollectionIterator { source, index: 0 },
             ..JsObject::default()
         })
     }

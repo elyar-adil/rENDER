@@ -194,7 +194,7 @@ impl JsRuntime {
                 let root = self.query_root(receiver)?;
                 let selectors = self.parse_selectors(dom, arguments, "querySelectorAll")?;
                 // A static NodeList: the matches at this moment, never updated.
-                let nodes = select_all(dom, root, &selectors, &query_context(dom, root));
+                let nodes = self.query_snapshot(dom, root, selectors);
                 self.ensure_heap_capacity(1)?;
                 Ok(JsValue::Object(self.realm.static_node_list_wrapper(nodes)))
             }
@@ -550,6 +550,9 @@ impl JsRuntime {
                 // DOM §4.5 `createEvent("Event")` makes an uninitialized event:
                 // its type is the empty string until `initEvent` sets it.
                 let event = self.create_event_object("", false, false, false, false)?;
+                if let Some(ObjectHost::Event { initialized, .. }) = self.realm.host_mut(event) {
+                    *initialized = false;
+                }
                 Ok(JsValue::Object(event))
             }
             NativeFunction::GetComputedStyle => {
@@ -1653,6 +1656,43 @@ impl JsRuntime {
         Ok(())
     }
 
+    fn query_snapshot(
+        &mut self,
+        dom: &Dom,
+        root: NodeId,
+        selectors: Rc<render_css::selector::SelectorList>,
+    ) -> Vec<NodeId> {
+        const MAX_ENTRIES: usize = 8;
+        const MAX_MATCHES: usize = 128;
+        let revision = dom.revision();
+        if let Some(hit) = self.query_snapshots.iter().rev().find(|entry| {
+            entry.revision == revision
+                && entry.root == root
+                && Rc::ptr_eq(&entry.selectors, &selectors)
+        }) {
+            return hit.nodes.clone();
+        }
+        let nodes = select_all(dom, root, &selectors, &query_context(dom, root));
+        // Only short selectors interned by parse_selectors have another owner.
+        // Never retain a live JS object or share the NodeList wrapper across calls.
+        if nodes.len() <= MAX_MATCHES
+            && Rc::strong_count(&selectors) > 1
+            && selectors.depends_only_on_tree()
+        {
+            if self.query_snapshots.len() == MAX_ENTRIES {
+                self.query_snapshots.pop_front();
+            }
+            self.query_snapshots
+                .push_back(crate::runtime::QuerySnapshot {
+                    revision,
+                    root,
+                    selectors,
+                    nodes: nodes.clone(),
+                });
+        }
+        nodes
+    }
+
     /// Convert the argument on every call, including cache hits. Web IDL
     /// string conversion can run page code and change the DOM or throw.
     fn parse_selectors(
@@ -1678,6 +1718,7 @@ impl JsRuntime {
         if cacheable {
             if self.selector_cache.len() >= MAX_ENTRIES {
                 self.selector_cache.clear();
+                self.query_snapshots.clear();
             }
             self.selector_cache.insert(key, Rc::clone(&list));
         }

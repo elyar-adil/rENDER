@@ -35,9 +35,12 @@ pub(super) fn gc_trace_enabled() -> bool {
 }
 
 pub(super) fn listener_values(
-    entry: &BTreeMap<String, Vec<super::types::Listener>>,
+    entry: &super::types::ListenerMap,
 ) -> impl Iterator<Item = &ObjectId> {
-    entry.values().flatten().map(|listener| &listener.callback)
+    entry
+        .values()
+        .flatten()
+        .flat_map(|listener| std::iter::once(&listener.callback).chain(listener.signal.iter()))
 }
 
 pub(super) fn mark_value(
@@ -124,6 +127,9 @@ pub(super) fn mark_function(
     let Some(function) = runtime.functions.get(function_index) else {
         return;
     };
+    if let Some(target) = function.lexical_new_target {
+        mark_object(runtime, marked, work, marked_environments, target);
+    }
     for environment in function.captured_environment.iter() {
         mark_environment(runtime, marked, work, marked_environments, environment);
     }
@@ -299,13 +305,17 @@ pub(super) fn mark_host(
         | ObjectHost::XmlHttpRequestConstructor
         | ObjectHost::XmlHttpRequest(_)
         | ObjectHost::AbortControllerConstructor
-        | ObjectHost::AbortController
-        | ObjectHost::AbortSignal
         | ObjectHost::Storage
         | ObjectHost::FormDataConstructor
         | ObjectHost::FormData { .. }
         | ObjectHost::ResponseConstructor
         | ObjectHost::Response(_) => {}
+        ObjectHost::AbortController(signal) => {
+            mark_object(runtime, marked, work, marked_environments, *signal);
+        }
+        ObjectHost::AbortSignal { reason } => {
+            mark_value(runtime, marked, work, marked_environments, reason);
+        }
         ObjectHost::Blob { .. }
         | ObjectHost::BlobConstructor
         | ObjectHost::WorkerConstructor
@@ -442,8 +452,15 @@ pub(super) fn mark_host(
             mark_object(runtime, marked, work, marked_environments, *target);
         }
         ObjectHost::ArrayIterator { target: None, .. } => {}
-        ObjectHost::CollectionIterator { values, .. } => {
-            for value in values {
+        ObjectHost::CollectionIterator {
+            source: crate::value::IteratorSource::Text(_),
+            ..
+        } => {}
+        ObjectHost::CollectionIterator {
+            source: crate::value::IteratorSource::Snapshot(values),
+            ..
+        } => {
+            for value in values.iter() {
                 mark_value(runtime, marked, work, marked_environments, value);
             }
         }
@@ -551,6 +568,15 @@ impl JsRuntime {
         for root in self.realm.gc_identity_roots() {
             mark_object(self, &mut marked, &mut work, &mut marked_environments, root);
         }
+        for value in &self.new_target_stack {
+            mark_value(
+                self,
+                &mut marked,
+                &mut work,
+                &mut marked_environments,
+                value,
+            );
+        }
         for root in &self.transient_roots {
             mark_object(
                 self,
@@ -587,31 +613,19 @@ impl JsRuntime {
                 *root,
             );
         }
-        for listeners in self
-            .media_event_listeners
-            .values()
-            .flat_map(listener_values)
-        {
+        for (event, flags) in &self.event_flags {
             mark_object(
                 self,
                 &mut marked,
                 &mut work,
                 &mut marked_environments,
-                *listeners,
+                *event,
             );
-        }
-        for listeners in self
-            .worker_event_listeners
-            .values()
-            .flat_map(listener_values)
-        {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *listeners,
-            );
+            for step in &flags.path {
+                for id in [step.object, step.target].into_iter().chain(step.related) {
+                    mark_object(self, &mut marked, &mut work, &mut marked_environments, id);
+                }
+            }
         }
         for worker in self.workers.values() {
             // A running worker stays alive until it terminates, even when the
@@ -652,13 +666,7 @@ impl JsRuntime {
                 *handler,
             );
         }
-        for handler in self
-            .window_event_handlers
-            .iter()
-            .flat_map(BTreeMap::values)
-            .flatten()
-            .map(|listener| &listener.callback)
-        {
+        for handler in self.window_event_handlers.iter().flat_map(listener_values) {
             mark_object(
                 self,
                 &mut marked,
@@ -805,7 +813,8 @@ impl JsRuntime {
                 // A queued close event names a node, which the DOM keeps
                 // alive; there is no object reference to mark.
                 JsMicrotask::DialogClosed(_) | JsMicrotask::MediaElementEvent(_, _) => {}
-                JsMicrotask::MediaSourceVideoEvent(observer, _, _)
+                JsMicrotask::ObjectEvent(observer, _)
+                | JsMicrotask::MediaSourceVideoEvent(observer, _, _)
                 | JsMicrotask::MediaSourcePlaying(observer, _)
                 | JsMicrotask::MediaSourceEvent(observer, _)
                 | JsMicrotask::MediaSourceAppend(observer)
@@ -947,16 +956,19 @@ impl JsRuntime {
                     prototype,
                 );
             }
+            if let Some(map) = self.object_event_listeners.get(&object) {
+                for id in listener_values(map) {
+                    mark_object(self, &mut marked, &mut work, &mut marked_environments, *id);
+                }
+            }
             for id in current.property_object_references() {
                 mark_object(self, &mut marked, &mut work, &mut marked_environments, id);
             }
         }
 
-        // A media element's registrations do not keep the element itself
-        // alive: a dead target's listeners go with it.
-        self.media_event_listeners
-            .retain(|object, _| marked.get(object.0).copied().unwrap_or(false));
-        self.worker_event_listeners
+        // Listener closures may refer back to their target. Only a reachable
+        // target keeps the records alive.
+        self.object_event_listeners
             .retain(|object, _| marked.get(object.0).copied().unwrap_or(false));
         self.media_source_registry
             .retain_marked(|object| marked.get(object.0).copied().unwrap_or(false));

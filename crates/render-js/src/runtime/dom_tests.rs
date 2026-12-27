@@ -28,6 +28,31 @@ fn eval(source: &str) -> String {
 }
 
 #[test]
+fn selector_snapshots_respect_scope_mutation_and_web_idl_conversion() {
+    assert_eq!(
+        eval(
+            r"
+        var list = $('list'), one = $('one'), three = $('three');
+        var a = list.querySelectorAll('.item'), b = list.querySelectorAll('.item');
+        var other = $('para').querySelectorAll('.item');
+        var calls = 0;
+        var key = {toString: function () {
+            if (++calls === 2) three.className = 'item';
+            return '.item';
+        }};
+        var before = list.querySelectorAll(key), after = list.querySelectorAll(key);
+        var query = ':scope > li:first-child, :scope > li:last-child';
+        var edges = list.querySelectorAll(query);
+        list.appendChild(one);
+        [a !== b, ids(a), ids(b), other.length, calls, ids(before), ids(after),
+            ids(edges), ids(list.querySelectorAll(query)), ids(list.querySelectorAll('.item'))].join('|')
+    "
+        ),
+        "true|one,two|one,two|0|2|one,two|one,two,three|one,three|two,one|two,three,one"
+    );
+}
+
+#[test]
 fn document_and_html_elements_expose_event_handler_idl_attributes() {
     assert_eq!(
         eval(

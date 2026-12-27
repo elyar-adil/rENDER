@@ -65,6 +65,8 @@ pub(in crate::runtime) enum DomExceptionName {
     NotSupported,
     /// `structuredClone` on a value the algorithm refuses to copy.
     DataClone,
+    /// A History API URL that the current document cannot use.
+    Security,
     /// `fetch`/`XMLHttpRequest` cancelled through an `AbortSignal`, and a
     /// `load()` that supersedes an in-flight media load.
     Abort,
@@ -112,6 +114,7 @@ impl DomExceptionName {
             Self::NoModificationAllowed => "NoModificationAllowedError",
             Self::NotSupported => "NotSupportedError",
             Self::DataClone => "DataCloneError",
+            Self::Security => "SecurityError",
             Self::Abort => "AbortError",
             Self::EcmascriptTypeError => "TypeError",
             Self::EcmascriptRangeError => "RangeError",

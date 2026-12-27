@@ -282,9 +282,15 @@ pub(super) enum ListenerKind {
     WindowLoadHandler,
 }
 
+pub(super) type ListenerMap = std::collections::BTreeMap<String, Vec<Listener>>;
+
 /// One registration in the event listener list (DOM Standard §2.7).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Listener {
+    /// Removing and re-adding the same callback creates a new registration,
+    /// invisible to an active invocation.
+    pub(super) id: u64,
+    pub(super) signal: Option<ObjectId>,
     /// A function, or an object whose `handleEvent` method is called.
     pub(super) callback: ObjectId,
     pub(super) capture: bool,
@@ -301,6 +307,8 @@ pub(super) enum Stop {
     Node(render_dom::NodeId),
     /// The window of a realm.
     Window(crate::RealmId),
+    /// An `EventTarget` without a DOM parent.
+    Object(ObjectId),
 }
 
 /// One step of an event's path (DOM §2.9), with what a script reads at it.
@@ -379,6 +387,8 @@ pub(super) struct UserFunction {
     /// Shared between the function's metadata and every call, which only needs
     /// to prepend its own call environment to it.
     pub(super) captured_environment: Rc<[Environment]>,
+    /// Only arrows inherit the surrounding constructor's new.target.
+    pub(super) lexical_new_target: Option<ObjectId>,
     /// Arrow functions do not bind their own `this`; they resolve the
     /// enclosing function's `this` binding lexically.
     pub(super) arrow: bool,
@@ -594,7 +604,8 @@ impl JsMicrotask {
     /// collector cannot see the embedding's container.
     pub(super) fn collect_object_roots(&self, roots: &mut Vec<ObjectId>) {
         match self {
-            Self::MediaSourceVideoEvent(object, _, _)
+            Self::ObjectEvent(object, _)
+            | Self::MediaSourceVideoEvent(object, _, _)
             | Self::MediaSourcePlaying(object, _)
             | Self::MediaSourceEvent(object, _)
             | Self::MediaSourceAppend(object)
@@ -651,6 +662,9 @@ pub enum JsMicrotask {
     DialogClosed(NodeId),
     /// Non-bubbling trusted DOM media lifecycle event.
     MediaElementEvent(NodeId, String),
+    /// Resolve listeners at delivery time so a queued event cannot revive
+    /// a registration removed by `abort()` or `removeEventListener()`.
+    ObjectEvent(ObjectId, String),
     MediaSourceEvent(ObjectId, String),
     MediaSourceAppend(ObjectId),
     MediaSourceVideoEvent(ObjectId, u64, String),

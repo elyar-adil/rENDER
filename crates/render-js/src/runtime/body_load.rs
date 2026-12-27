@@ -15,7 +15,7 @@ use crate::{CompiledScript, JsError, JsErrorKind, JsRuntime, JsValue, RealmId};
 
 /// Only the actual body child of an HTML document element, not nested markup,
 /// a detached alternative body, or an HTML element inside SVG.
-fn document_body(dom: &Dom, document: NodeId) -> Option<NodeId> {
+pub(super) fn document_body(dom: &Dom, document: NodeId) -> Option<NodeId> {
     dom.children(document)?
         .iter()
         .filter(|node| is_html_element(dom, **node, "html"))
@@ -59,11 +59,14 @@ impl JsRuntime {
         // The unique object is the registration identity, not the callable.
         // Clear/re-add during dispatch cannot revive the old snapshot entry.
         let registration = self.realm.create_object(None);
+        let id = self.allocate_listener_id();
         self.window_event_handlers[realm.0]
             .entry("load".to_owned())
             .or_default()
             .push(Listener {
                 callback: registration,
+                signal: None,
+                id,
                 capture: false,
                 once: false,
                 passive: false,

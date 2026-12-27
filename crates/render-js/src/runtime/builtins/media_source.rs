@@ -268,20 +268,7 @@ impl JsRuntime {
                 runtime.dispatch_mse_event(dom, target, event_type)
             });
         }
-        let event = self.create_event_object(event_type, false, false, false, true)?;
-        self.realm
-            .set_property(event, "eventPhase".to_owned(), JsValue::Number(2.0));
-        self.realm
-            .set_property(event, "srcElement".to_owned(), JsValue::Object(target));
-        let roots = self.transient_roots.len();
-        self.transient_roots.push(event);
-        let result = self.media_dispatch_event(dom, target, &[JsValue::Object(event)]);
-        self.transient_roots.truncate(roots);
-        self.realm
-            .set_property(event, "eventPhase".to_owned(), JsValue::Number(0.0));
-        self.realm
-            .set_property(event, "currentTarget".to_owned(), JsValue::Null);
-        result.map(|_| ())
+        self.fire_object_event(dom, target, event_type)
     }
 
     /// Update the live list identity when a real buffer is added or its video

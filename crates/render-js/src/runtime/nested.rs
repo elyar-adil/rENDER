@@ -477,7 +477,7 @@ impl JsRuntime {
         data: JsValue,
         origin: String,
     ) -> Result<(), JsError> {
-        let Some(document) = self.contexts[target.0].document else {
+        let Some(_) = self.contexts[target.0].document else {
             return Ok(());
         };
         let source_window = self.realm.global_of(source);
@@ -490,7 +490,7 @@ impl JsRuntime {
             runtime
                 .realm
                 .set_property(event, "source".to_owned(), JsValue::Object(source_window));
-            runtime.dispatch_prepared_event(dom, document, event, "message", false)
+            runtime.dispatch_at_target(dom, super::types::Stop::Window(target), event, "message")
         })?;
         Ok(())
     }
@@ -557,11 +557,11 @@ impl JsRuntime {
         self.contexts[realm.0].origin.clone()
     }
 
-    /// `window.open(url, target, features)` (HTML §7.2.2). This runtime has one
-    /// browsing context and no popup UI, so only a same-tab target navigates
-    /// the document that called it. `_blank` and named targets return `null`.
+    /// A trusted click may request one opener-free HTTP(S) tab. No `WindowProxy`
+    /// is exposed across native tabs. Named window reuse remains unsupported.
     pub(super) fn window_open(
         &mut self,
+        dom: &Dom,
         arguments: &[JsValue],
         receiver: ObjectId,
     ) -> Result<JsValue, JsError> {
@@ -572,10 +572,11 @@ impl JsRuntime {
         let target = arguments
             .get(1)
             .map_or_else(String::new, |value| value.to_js_string().to_lossy());
-        if !window_target_is_same_tab(&target) {
+        let same_tab = window_target_is_same_tab(&target);
+        if !same_tab && (!self.can_open_tab || self.requested_tab.is_some()) {
             return Ok(JsValue::Null);
         }
-        let base = self.document_base_url().ok_or_else(|| {
+        let base = self.reflection_base(dom).ok_or_else(|| {
             JsError::dom("window.open: the window has no document URL to resolve against")
         })?;
         let resolved = base.join(&requested).map_err(|error| {
@@ -584,6 +585,13 @@ impl JsRuntime {
                 format!("window.open: {requested:?} is not a valid URL: {error}"),
             )
         })?;
+        if !same_tab {
+            if matches!(resolved.scheme(), "https" | "http") {
+                self.can_open_tab = false;
+                self.requested_tab = Some(resolved);
+            }
+            return Ok(JsValue::Null);
+        }
         self.pending_navigations.push(NavigationRequest {
             url: resolved.to_string(),
             replace: false,

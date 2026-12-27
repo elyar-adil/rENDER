@@ -1137,12 +1137,7 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let (target, handler) = self.proxy_slots(proxy, "construct")?;
         let Some(trap) = self.proxy_trap(dom, handler, "construct")? else {
-            // `construct_dispatch` reads the instance prototype from the
-            // new-target stack top, so the caller's new target is pushed.
-            self.new_target_stack.push(new_target);
-            let constructed = self.construct_dispatch(dom, target, arguments);
-            self.new_target_stack.pop();
-            return constructed;
+            return self.construct_with_target(dom, target, arguments, new_target);
         };
         let argument_array = self.create_array_from_values(arguments)?;
         let trap_arguments = [
@@ -1190,13 +1185,7 @@ impl JsRuntime {
         };
         let list = required_argument(arguments, 1, "Reflect.construct")?;
         let arguments_list = self.create_list_from_array_like(dom, list)?;
-        // `construct_dispatch` derives the instance prototype from the
-        // new-target stack top, so push the caller-supplied `newTarget` for
-        // the duration of the construction.
-        self.new_target_stack.push(JsValue::Object(new_target));
-        let constructed = self.construct_dispatch(dom, target, &arguments_list);
-        self.new_target_stack.pop();
-        constructed
+        self.construct_with_target(dom, target, &arguments_list, JsValue::Object(new_target))
     }
 
     /// `CreateListFromArrayLike` (§7.3.18) restricted to the `length`-indexed

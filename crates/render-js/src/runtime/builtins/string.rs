@@ -1362,14 +1362,10 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let text = self.require_string_receiver(dom, receiver)?;
         self.ensure_heap_capacity(1)?;
-        // Each element is one code point, a surrogate pair or a lone unit, and
-        // is kept as code units so a lone surrogate reaches the loop intact.
-        let values = text
-            .code_point_strings()
-            .into_iter()
-            .map(JsValue::String)
-            .collect::<Vec<_>>();
-        Ok(JsValue::Object(self.realm.collection_iterator(values)))
+        Ok(JsValue::Object(
+            self.realm
+                .source_iterator(crate::value::IteratorSource::Text(text)),
+        ))
     }
 
     /// `String.prototype.replace` with `$&`, `$1`–`$9`, `` $` ``, `$'`, `$$`

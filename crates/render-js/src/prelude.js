@@ -129,20 +129,6 @@
   // ------------------------------------------------------------ EventTarget
   var nodePrototype = Node.prototype;
   var eventTargetPrototype = Object.getPrototypeOf(nodePrototype);
-  var listeners = new WeakMap();
-
-  function listenerOptions(options) {
-    if (options !== null && typeof options === 'object') {
-      return {
-        capture: !!options.capture,
-        once: !!options.once,
-        passive: !!options.passive,
-        signal: options.signal
-      };
-    }
-    return { capture: !!options, once: false, passive: false, signal: undefined };
-  }
-
   function EventTarget() {
     if (!(this instanceof EventTarget)) {
       throw new TypeError("Failed to construct 'EventTarget': Please use the 'new' operator");
@@ -159,76 +145,6 @@
   // of `Window` has the `EventTarget` interface object as its [[Prototype]].
   Object.setPrototypeOf(global.Window, EventTarget);
 
-  // These serve targets that are not DOM nodes (`new EventTarget()` and its
-  // subclasses); nodes and the window keep their native implementations, which
-  // shadow these on `Node.prototype`.
-  define(eventTargetPrototype, 'addEventListener', function addEventListener(type, callback, options) {
-    if (callback === null || callback === undefined) return;
-    var settings = listenerOptions(options);
-    if (settings.signal && settings.signal.aborted) return;
-    var byType = listeners.get(this);
-    if (!byType) {
-      byType = Object.create(null);
-      listeners.set(this, byType);
-    }
-    type = String(type);
-    var list = byType[type] || (byType[type] = []);
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].callback === callback && list[i].capture === settings.capture) return;
-    }
-    list.push({ callback: callback, capture: settings.capture, once: settings.once });
-    if (settings.signal) {
-      var target = this;
-      settings.signal.addEventListener('abort', function () {
-        target.removeEventListener(type, callback, settings.capture);
-      });
-    }
-  });
-  define(eventTargetPrototype, 'removeEventListener', function removeEventListener(type, callback, options) {
-    var byType = listeners.get(this);
-    var list = byType && byType[String(type)];
-    if (!list) return;
-    var capture = listenerOptions(options).capture;
-    for (var i = 0; i < list.length; i++) {
-      if (list[i].callback === callback && list[i].capture === capture) {
-        list.splice(i, 1);
-        return;
-      }
-    }
-  });
-  define(eventTargetPrototype, 'dispatchEvent', function dispatchEvent(event) {
-    if (event === null || typeof event !== 'object' || typeof event.type !== 'string') {
-      throw new TypeError("Failed to execute 'dispatchEvent': parameter 1 is not of type 'Event'.");
-    }
-    var byType = listeners.get(this);
-    var list = byType && byType[event.type];
-    event.target = this;
-    event.srcElement = this;
-    event.currentTarget = this;
-    event.eventPhase = 2;
-    if (list) {
-      var snapshot = list.slice();
-      for (var i = 0; i < snapshot.length; i++) {
-        var record = snapshot[i];
-        if (list.indexOf(record) === -1) continue;
-        if (record.once) list.splice(list.indexOf(record), 1);
-        try {
-          if (typeof record.callback === 'function') record.callback.call(this, event);
-          else if (record.callback && typeof record.callback.handleEvent === 'function') {
-            record.callback.handleEvent(event);
-          }
-        } catch (error) {
-          reportError(error);
-        }
-        // A non-node target has no propagation path, so the only flag that
-        // matters is the immediate one; `stopPropagation` shares the marker.
-        if (event.cancelBubble === true) break;
-      }
-    }
-    event.currentTarget = null;
-    event.eventPhase = 0;
-    return !event.defaultPrevented;
-  });
   define(global, 'reportError', function reportError(error) {
     setTimeout(function () { throw error; }, 0);
   });
@@ -847,17 +763,6 @@
   define(global, 'frames', global);
   define(global, 'origin', location.origin);
   define(global, 'isSecureContext', location.protocol === 'https:' || location.hostname === 'localhost');
-  // `window.dispatchEvent` dispatches on the document. The window reaches
-  // `EventTarget.prototype` now, whose method serves only targets that are not
-  // windows or nodes, so the window's own member is defined whenever the window
-  // holds none of its own. A `define` here would find the inherited method and
-  // leave the window's listeners unreached.
-  if (!Object.prototype.hasOwnProperty.call(global, 'dispatchEvent')) {
-    defineProperty(global, 'dispatchEvent', {
-      value: function dispatchEvent(event) { return document.dispatchEvent(event); },
-      writable: true, configurable: true, enumerable: false
-    });
-  }
   // No dialog, popup or print UI exists, so each behaves as in a browser that
   // has suppressed them: nothing is shown and the cancelling answer is given.
   define(global, 'alert', function alert() {});
@@ -2453,11 +2358,9 @@
       return btoa(binary);
     };
     var fileReaderFire = function (reader, type) {
-      var event = {
-        type: type, target: reader, currentTarget: reader,
-        bubbles: false, cancelable: false, defaultPrevented: false,
-        preventDefault: function () {}, stopPropagation: function () {}, stopImmediatePropagation: function () {}
-      };
+      var event = new Event(type);
+      event.target = reader;
+      event.currentTarget = reader;
       var handler = reader['on' + type];
       if (typeof handler === 'function') {
         try { handler.call(reader, event); }

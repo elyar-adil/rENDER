@@ -17,9 +17,8 @@
 //! backend boundary, the timestamped frame queue, and the presentation clock
 //! that drives decoded frames onto the screen.
 //!
-//! Audio is deliberately not implemented: this runtime has no audio device,
-//! so audio tracks are ignored and playback runs on the presentation clock
-//! alone (no audio-video synchronization).
+//! Progressive MP4 can carry a companion AAC-LC track. The embedding supplies
+//! the output device, and audio follows the video presentation clock.
 //!
 //! Phase scope (video playback phase 2 builds on phase 1):
 //! - `demux_h264_track` locates the H.264 video track in a progressive MP4
@@ -41,7 +40,10 @@
 //!   backend. Metadata remains attached to pictures through AVC reorder.
 //!   [`PlaceholderDecoder`] is retained only as an explicit negative test backend.
 
+mod audio;
+mod audio_output;
 pub(crate) mod av1_ipc;
+pub use audio_output::{AudioOutput, AudioOutputFactory};
 pub mod avc;
 mod background;
 pub mod decoder;
@@ -243,6 +245,7 @@ impl FrameQueue {
 /// [`Self::advance_playback`] drives that pull on the presentation clock.
 /// This is the object the `HTMLVideoElement` bindings retain.
 pub struct VideoPipeline {
+    audio: Option<audio_output::PlaybackAudio>,
     track: DemuxedTrack,
     container: Vec<u8>,
     /// A fragmented stream owns its retained bytes inside the incremental
@@ -339,6 +342,7 @@ impl VideoPipeline {
         let duration = track.info.duration_seconds;
         let presentation_order = Self::ordered_samples(&track.samples, 0);
         Self {
+            audio: None,
             track,
             container,
             fragmented,

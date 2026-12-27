@@ -246,8 +246,8 @@ impl JsRuntime {
         if let Some(host) = self.realm.host_mut(object) {
             *host = ObjectHost::Collection {
                 kind,
+                index: crate::value::CollectionIndex::build(&cloned),
                 entries: cloned,
-                weak_objects: None,
             };
         }
         Ok(JsValue::Object(object))

@@ -833,6 +833,30 @@ fn browser_constructor_aliases_and_screen_metrics_are_available() {
 }
 
 #[test]
+fn forgiving_base64_accepts_unpadded_tails_and_rejects_misplaced_padding() {
+    assert_eq!(
+        iterator_script_value(
+            r"
+        var s = {toString: function() { return 'Zg' }};
+        [atob(s), atob('Zm8'), atob(' Z\tg=\n= '), atob('/x').charCodeAt(0),
+         atob('Zm9vYg'), atob('Zm9vYg=='), atob('Zm9vYmE=')].join()
+    "
+        ),
+        "f,fo,f,255,foob,foob,fooba"
+    );
+    assert_eq!(
+        iterator_script_value(
+            r"
+        ['x', 'Zg=', 'Zg=a', 'Zg==YQ==', 'Zg===', '====', 'a\u000bb', '熵'].every(function(s) {
+            try { atob(s); return false } catch(e) { return e.name === 'InvalidCharacterError' }
+        })
+    "
+        ),
+        "true"
+    );
+}
+
+#[test]
 fn base64_globals_support_media_bootstrap_decoding() {
     let mut parsed = parse_document("<!doctype html><main></main>");
     let mut runtime = JsRuntime::new(&parsed.dom);
@@ -5066,6 +5090,25 @@ fn boxed_wrappers_survive_repeated_collections_during_a_builtin() {
 }
 
 #[test]
+fn lazy_string_iterator_preserves_code_points_cursor_and_custom_next() {
+    assert_eq!(
+        iterator_script_value(
+            r"
+        var it = 'a😀\uD800b'[Symbol.iterator]();
+        var first = it.next().value;
+        var codes = Uint32Array.from(it, x => x.codePointAt(0));
+        var other = 'abc'[Symbol.iterator](), n = 0;
+        other.next = function() { return {done: ++n > 2, value: n + 5} };
+        var data = Uint8Array.from(other);
+        [first, codes.length, codes[0], codes[1], codes[2], it.next().done,
+         it.next().done, data[0], data[1], n].join()
+    "
+        ),
+        "a,3,128512,55296,98,true,true,6,7,3"
+    );
+}
+
+#[test]
 fn string_prototype_symbol_iterator_yields_an_iterator_object() {
     let mut parsed = parse_document("<!doctype html><p></p>");
     let mut runtime = JsRuntime::new(&parsed.dom);
@@ -7700,6 +7743,84 @@ fn nested_new_inside_constructor_body_keeps_its_own_new_target() {
 }
 
 #[test]
+fn new_target_is_lexical_for_arrows_and_hidden_in_getters() {
+    let mut parsed = parse_document("<!doctype html>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let result = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        var getTarget;
+        class Parent { get attr() { return new.target; } }
+        class Child extends Parent {
+            constructor() {
+                super();
+                getTarget = () => new.target;
+                this.attrSeen = super.attr;
+            }
+        }
+        function Blank() {}
+        Blank.prototype = null;
+        new Child().attrSeen === undefined && getTarget() === Child &&
+            Object.getPrototypeOf(new Blank()) === Object.prototype;
+    ",
+        )
+        .unwrap();
+    assert_eq!(result.value, JsValue::Boolean(true));
+}
+
+#[test]
+fn abstract_typed_array_from_reads_source_before_construction_throws() {
+    let mut parsed = parse_document("<!doctype html>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let result = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        var C = Object.getPrototypeOf(Uint8Array);
+        var seen = false, threw = false;
+        try { C.from({ get length() { throw 123; } }); } catch (e) { seen = e === 123; }
+        try { C.from([]); } catch (e) { threw = e instanceof TypeError; }
+        seen && threw;
+    ",
+        )
+        .unwrap();
+    assert_eq!(result.value, JsValue::Boolean(true));
+}
+
+#[test]
+fn species_construction_scopes_new_target_and_restores_after_throw() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        var seen = [];
+        function Wrapper(buf, offset, size) {
+            seen.push(this instanceof Wrapper, new.target === Wrapper);
+            return new Uint8Array(buf, offset, size);
+        }
+        class Fault { constructor() { throw 42; } }
+        function Host() {
+            let data = new Uint8Array([1, 2, 3]);
+            data.constructor = { [Symbol.species]: Wrapper };
+            seen.push(data.subarray(1)[0] === 2);
+            try { new Fault(); } catch (e) { seen.push(e === 42); }
+            seen.push(new.target === Host);
+        }
+        new Host();
+        function Other() {}
+        function Parent() { seen.push(new.target === Other); }
+        seen.push(Reflect.construct(Parent, [], Other) instanceof Other);
+        seen.length === 7 && seen.every(x => x);
+    ",
+        )
+        .expect("species constructor runs with its own receiver");
+    assert_eq!(outcome.value, JsValue::Boolean(true));
+}
+
+#[test]
 fn nested_new_sees_its_own_new_target_inside_class_constructors() {
     // The instance created by a nested `new` links to the nested constructor's
     // `prototype`, never to the enclosing constructor's new.target prototype,
@@ -8079,6 +8200,45 @@ fn a_same_document_traversal_fires_popstate_with_the_state_and_keeps_the_script(
 }
 
 #[test]
+fn history_updates_are_synchronous_isolated_and_refresh_relative_links() {
+    let mut parsed = parse_document("<!doctype html><a id='link' href='child'></a>");
+    let url = Url::parse("https://example.test/start/").unwrap();
+    let mut runtime = JsRuntime::with_url(&parsed.dom, &url);
+    runtime.set_history_position(1, 5);
+    let value = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        const link = document.getElementById('link');
+        const before = link.href;
+        const state = {nested: {id: 7}};
+        history.pushState(state, '', '/new/#item');
+        state.nested.id = 99;
+        const after = link.href;
+        const id = history.state.nested.id;
+        history.replaceState({id: 8}, '', null);
+        let errorName;
+        try { history.pushState({}, '', 'https://other.test/'); }
+        catch (e) { errorName = e.name; }
+        [before, after, id, history.state.id, history.length, location.hash, errorName].join('|')
+    ",
+        )
+        .unwrap()
+        .value;
+    assert_eq!(value, JsValue::String(
+        "https://example.test/start/child|https://example.test/new/child|7|8|3|#item|SecurityError".into()
+    ));
+    assert_eq!(runtime.take_pending_history_requests().len(), 2);
+    runtime
+        .traverse_history(&mut parsed.dom, &url, None)
+        .unwrap();
+    assert_eq!(
+        runtime.execute(&mut parsed.dom, "link.href").unwrap().value,
+        JsValue::String("https://example.test/start/child".into())
+    );
+}
+
+#[test]
 fn history_length_is_the_embedding_count_and_state_round_trips_as_json() {
     let mut parsed = parse_document("<!doctype html><p></p>");
     let url = Url::parse("https://example.test/app/").expect("test URL");
@@ -8089,7 +8249,7 @@ fn history_length_is_the_embedding_count_and_state_round_trips_as_json() {
             &mut parsed.dom,
             r#"
                 history.pushState({ list: [1, "two"] }, "", "next");
-                if (history.length !== 3) { throw new Error("length " + history.length); }
+                if (history.length !== 4) { throw new Error("length " + history.length); }
             "#,
         )
         .expect("the length the embedding reported is visible");
@@ -9940,4 +10100,63 @@ fn cssom_viewport_projection_is_cached_by_exact_origin_and_revision() {
         .unwrap();
     assert_eq!(outcome.value, JsValue::String("79.75,1".into()));
     assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn indexed_collection_keys_use_same_value_zero_and_preserve_order() {
+    assert_eq!(
+        evaluate_script(
+            r"
+            var s = Symbol('same'), t = Symbol('same'), a = {}, b = {};
+            var keys = [undefined, null, true, false, -0, NaN, 0n, '0', s, t, a, b, 42, 42n, '\uD800', '\uD801'];
+            var m = new Map(), set = new Set();
+            keys.forEach(function (key, i) { m.set(key, i); set.add(key); });
+            m.set(+0, 44); m.set(0 / 0, 55);
+            set.add(+0); set.add(0 / 0);
+            var ok = m.size === keys.length && set.size === keys.length &&
+                m.get(-0) === 44 && m.get(NaN) === 55 &&
+                m.get(0n) === 6 && m.get('0') === 7 && m.get(s) === 8 && m.get(t) === 9 &&
+                m.get(a) === 10 && m.get(b) === 11 && m.get(42n) === 13 &&
+                m.get('\uD800') === 14 && m.get('\uD801') === 15 &&
+                !set.has({}) && !set.has(Symbol('same')) && !set.has('42');
+            m.delete(s); m.delete(false); m.delete(undefined); m.delete(42n);
+            m.set(s, 99); set.delete(a); set.add(a);
+            var order = Array.from(m.keys());
+            ok = ok && m.size === keys.length - 3 && m.get(b) === 11 && m.get(t) === 9 &&
+                !m.has(false) && !m.has(undefined) && !m.has(42n) && m.get(s) === 99 &&
+                order[0] === null && Object.is(order[2], +0) && order[order.length - 1] === s &&
+                Array.from(set).pop() === a && set.has(b);
+            m.clear(); set.clear();
+            m.set(a, 1); set.add(b);
+            ok && m.size === 1 && set.size === 1 && m.get(a) === 1 &&
+                !m.has(s) && !set.has(a) && set.has(b);
+            ",
+        ),
+        JsValue::Boolean(true)
+    );
+}
+
+#[test]
+fn indexed_collection_clones_derived_sets_and_getters_remain_observable() {
+    assert_eq!(
+        evaluate_script(
+            r"
+            var m = new Map(), s = new Set();
+            for (var i = 0; i < 40; i++) { m.set('k' + i, i); s.add(i); }
+            var cloned = structuredClone(m), joined = s.union(new Set([40, 41]));
+            var read = 0, proto = Object.create(Map.prototype);
+            Object.defineProperty(proto, 'get', { get: function() {
+                read++;
+                return function(k) { return this === m ? Map.prototype.get.call(this, k) : -1; };
+            }});
+            Object.setPrototypeOf(m, proto);
+            var ok = m.get('k39') === 39 && read === 1 && cloned.delete('k0') &&
+                     cloned.get('k39') === 39 && cloned.size === 39 && m.has('k0');
+            joined.delete(3);
+            ok && !joined.has(3) && joined.has(4) && joined.has(41) &&
+                  joined.size === 41 && !s.has(40);
+            ",
+        ),
+        JsValue::Boolean(true)
+    );
 }

@@ -19,7 +19,7 @@ use crate::ObjectId;
 use crate::runtime::JsRuntime;
 use crate::runtime::builtins::dom_exception::DomExceptionName;
 use crate::runtime::convert::required_argument;
-use crate::runtime::types::{EventFlags, Listener, ListenerKind, PathEntry, Stop};
+use crate::runtime::types::{EventFlags, Listener, ListenerKind, ListenerMap, PathEntry, Stop};
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
 use render_dom::Dom;
@@ -78,13 +78,8 @@ impl JsRuntime {
             // DOM §2.2: `returnValue = false` sets the canceled flag, but only
             // on a cancelable event, and `true` has no effect.
             NativeFunction::EventSetReturnValue => {
-                if !arguments.first().is_some_and(JsValue::is_truthy)
-                    && self
-                        .realm
-                        .get_property(receiver, "cancelable")
-                        .is_some_and(|value| value.is_truthy())
-                {
-                    self.with_event_flags(receiver, |canceled, _| *canceled = true);
+                if !arguments.first().is_some_and(JsValue::is_truthy) {
+                    self.event_prevent_default(receiver);
                 }
                 Ok(JsValue::Undefined)
             }
@@ -111,10 +106,6 @@ impl JsRuntime {
                     .map(JsValue::Object)
                     .collect();
                 Ok(JsValue::Object(self.create_array_from_values(&path)?))
-            }
-            NativeFunction::WindowAddEventListener => self.add_window_listener(receiver, arguments),
-            NativeFunction::WindowRemoveEventListener => {
-                self.remove_window_listener(receiver, arguments)
             }
             other => self.dispatch_array_native(dom, other, receiver, arguments),
         }
@@ -205,6 +196,7 @@ impl JsRuntime {
     pub(in crate::runtime) fn set_event_host(&mut self, event: ObjectId) {
         if let Some(host) = self.realm.host_mut(event) {
             *host = ObjectHost::Event {
+                initialized: true,
                 canceled: false,
                 stop_propagation: false,
                 mouse_activation: false,
@@ -350,6 +342,9 @@ impl JsRuntime {
             return Ok(JsValue::Undefined);
         }
         let event_type = required_argument(arguments, 0, "initEvent")?.to_js_string();
+        if let Some(ObjectHost::Event { initialized, .. }) = self.realm.host_mut(event) {
+            *initialized = true;
+        }
         let bubbles = arguments.get(1).is_some_and(JsValue::is_truthy);
         let cancelable = arguments.get(2).is_some_and(JsValue::is_truthy);
         self.with_event_flags(event, |canceled, stop| {
@@ -371,163 +366,242 @@ impl JsRuntime {
 
     pub(in crate::runtime) fn event_constructor(
         &mut self,
+        dom: &mut Dom,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let event_type = required_argument(arguments, 0, "Event")?.to_js_string();
-        if event_type.is_empty() {
-            return Err(JsError::type_error("Event type must not be empty"));
-        }
-        let options = arguments.get(1).and_then(|value| match value {
-            JsValue::Object(object) => Some(*object),
-            _ => None,
-        });
-        let flag = |runtime: &Self, name: &str| {
-            options
-                .and_then(|object| runtime.realm.get_property(object, name))
-                .is_some_and(|value| value.is_truthy())
+        let event_type = self.to_string_coerced(dom, required_argument(arguments, 0, "Event")?)?;
+        let (bubbles, cancelable, composed) = match arguments.get(1) {
+            Some(JsValue::Object(options)) => (
+                self.get_member(dom, *options, "bubbles")?.is_truthy(),
+                self.get_member(dom, *options, "cancelable")?.is_truthy(),
+                self.get_member(dom, *options, "composed")?.is_truthy(),
+            ),
+            None | Some(JsValue::Undefined | JsValue::Null) => (false, false, false),
+            _ => return Err(JsError::type_error("EventInit must be an object")),
         };
-        let event = self.create_event_object(
-            &(event_type).to_key(),
-            flag(self, "bubbles"),
-            flag(self, "cancelable"),
-            flag(self, "composed"),
-            false,
-        )?;
+        let event =
+            self.create_event_object(&event_type.to_key(), bubbles, cancelable, composed, false)?;
         Ok(JsValue::Object(event))
     }
 
-    pub(in crate::runtime) fn event_target_node(
-        &self,
-        receiver: ObjectId,
-    ) -> Result<NodeId, JsError> {
-        match self.realm.host(receiver) {
-            Some(ObjectHost::Document(node) | ObjectHost::Node(node)) => Ok(node),
+    fn event_target(&self, receiver: ObjectId) -> Result<Stop, JsError> {
+        match self.realm.host_ref(receiver) {
+            Some(ObjectHost::Document(node) | ObjectHost::Node(node)) => {
+                return Ok(Stop::Node(*node));
+            }
+            Some(
+                ObjectHost::Worker(_)
+                | ObjectHost::XmlHttpRequest(_)
+                | ObjectHost::VideoElement(_)
+                | ObjectHost::MediaSource
+                | ObjectHost::SourceBuffer
+                | ObjectHost::SourceBufferList { .. }
+                | ObjectHost::AbortSignal { .. },
+            ) => return Ok(Stop::Object(receiver)),
+            _ => {}
+        }
+        if let Some(realm) = self.realm_of_global(receiver) {
+            return Ok(Stop::Window(realm));
+        }
+        // The prelude constructs EventTarget and its subclasses as ordinary
+        // objects. Check the intrinsic prototype, independent of global rebinding.
+        let intrinsic = self.realm.dom_prototype("EventTarget");
+        let mut object = receiver;
+        while let Some(prototype) = self.realm.get_prototype(object) {
+            if prototype == intrinsic {
+                return Ok(Stop::Object(receiver));
+            }
+            object = prototype;
+        }
+        Err(JsError::type_error(
+            "incompatible EventTarget method receiver",
+        ))
+    }
+
+    fn is_default_passive_target(dom: &Dom, stop: Stop) -> bool {
+        match stop {
+            Stop::Window(_) => true,
+            Stop::Object(_) => false,
+            Stop::Node(target) => {
+                let Some(document) = dom.node_document(target) else {
+                    return false;
+                };
+                target == document
+                    || dom
+                        .children(document)
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|node| {
+                            matches!(
+                                dom.node(**node).map(render_dom::Node::kind),
+                                Some(NodeKind::Element(_))
+                            )
+                        })
+                        == Some(&target)
+                    || crate::runtime::body_load::document_body(dom, document) == Some(target)
+            }
+        }
+    }
+
+    pub(in crate::runtime) fn allocate_listener_id(&mut self) -> u64 {
+        self.next_listener_id += 1;
+        self.next_listener_id
+    }
+
+    fn listener_map_mut(&mut self, stop: Stop) -> &mut ListenerMap {
+        match stop {
+            Stop::Window(realm) => &mut self.window_event_handlers[realm.0],
+            Stop::Node(node) => self.event_listeners.entry(node).or_default(),
+            Stop::Object(object) => self.object_event_listeners.entry(object).or_default(),
+        }
+    }
+
+    fn stop_listeners(&self, stop: Stop, event_type: &str) -> &[Listener] {
+        let map = match stop {
+            Stop::Window(realm) => Some(&self.window_event_handlers[realm.0]),
+            Stop::Node(node) => self.event_listeners.get(&node),
+            Stop::Object(object) => self.object_event_listeners.get(&object),
+        };
+        map.and_then(|map| map.get(event_type))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn listener_callback(value: &JsValue) -> Result<Option<ObjectId>, JsError> {
+        match value {
+            JsValue::Null | JsValue::Undefined => Ok(None),
+            JsValue::Object(callback) => Ok(Some(*callback)),
             _ => Err(JsError::type_error(
-                "incompatible EventTarget method receiver",
+                "EventListener must be a function or an object",
             )),
         }
     }
 
-    /// Whether `target` is a node for which the default passive value applies:
-    /// the document, its root element or its body (DOM §2.10).
-    fn is_default_passive_target(&mut self, dom: &Dom, target: NodeId) -> Result<bool, JsError> {
-        let document = dom.document();
-        if target == document {
-            return Ok(true);
-        }
-        if self.find_element_by_tag(dom, document, "html")? == Some(target) {
-            return Ok(true);
-        }
-        Ok(self.find_element_by_tag(dom, document, "body")? == Some(target))
-    }
-
-    /// The `callback` and options of an `addEventListener` /
-    /// `removeEventListener` call. `Ok(None)` means "no callback": a no-op.
-    pub(in crate::runtime) fn listener_from_arguments(
-        &self,
-        arguments: &[JsValue],
-        method: &str,
-        passive_default: bool,
-    ) -> Result<Option<Listener>, JsError> {
-        let callback = match arguments.get(1) {
-            None | Some(JsValue::Null | JsValue::Undefined) => return Ok(None),
-            Some(JsValue::Object(object)) => *object,
-            Some(_) => {
-                return Err(JsError::type_error(format!(
-                    "{method}: the callback provided is not a function or an object"
-                )));
-            }
-        };
-        let (mut capture, mut once, mut passive) = (false, false, passive_default);
-        match arguments.get(2) {
+    fn listener_capture(
+        &mut self,
+        dom: &mut Dom,
+        option: Option<&JsValue>,
+    ) -> Result<bool, JsError> {
+        match option {
             Some(JsValue::Object(options)) => {
-                let read = |name: &str| {
-                    self.realm
-                        .get_property(*options, name)
-                        .is_some_and(|value| value.is_truthy())
-                };
-                capture = read("capture");
-                once = read("once");
-                // An absent (or undefined) `passive` member takes the default
-                // passive value; only an explicit value overrides it.
-                if let Some(value) = self.realm.get_property(*options, "passive")
-                    && !matches!(value, JsValue::Undefined)
-                {
-                    passive = value.is_truthy();
-                }
+                Ok(self.get_member(dom, *options, "capture")?.is_truthy())
             }
-            Some(other) => capture = other.is_truthy(),
-            None => {}
-        }
-        Ok(Some(Listener {
-            callback,
-            capture,
-            once,
-            passive,
-            kind: ListenerKind::Regular,
-        }))
-    }
-
-    /// Insert unless an identical (callback, capture) registration exists.
-    pub(in crate::runtime) fn insert_listener(listeners: &mut Vec<Listener>, listener: Listener) {
-        if !listeners.iter().any(|existing| {
-            existing.callback == listener.callback
-                && existing.capture == listener.capture
-                && existing.kind == listener.kind
-        }) {
-            listeners.push(listener);
+            other => Ok(other.is_some_and(JsValue::is_truthy)),
         }
     }
 
     pub(in crate::runtime) fn add_event_listener(
         &mut self,
-        dom: &Dom,
+        dom: &mut Dom,
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let target = self.event_target_node(receiver)?;
-        let event_type = required_argument(arguments, 0, "addEventListener")?.to_js_string();
-        let passive_default = default_passive_event_type(&event_type.to_lossy())
-            && self.is_default_passive_target(dom, target)?;
-        let Some(listener) =
-            self.listener_from_arguments(arguments, "addEventListener", passive_default)?
-        else {
+        let stop = self.event_target(receiver)?;
+        let callback = required_argument(arguments, 1, "addEventListener")?;
+        let key = self.to_string_coerced(dom, &arguments[0])?.to_key();
+        let callback = Self::listener_callback(callback)?;
+        // Web IDL converts the inherited dictionary members first, followed
+        // by the remaining members in lexicographic order. Getters may throw.
+        let capture = self.listener_capture(dom, arguments.get(2))?;
+        let mut once = false;
+        let mut passive = None;
+        let mut signal = None;
+        if let Some(JsValue::Object(options)) = arguments.get(2) {
+            once = self.get_member(dom, *options, "once")?.is_truthy();
+            let value = self.get_member(dom, *options, "passive")?;
+            if !matches!(value, JsValue::Undefined) {
+                passive = Some(value.is_truthy());
+            }
+            match self.get_member(dom, *options, "signal")? {
+                JsValue::Undefined => {}
+                JsValue::Object(object)
+                    if matches!(
+                        self.realm.host_ref(object),
+                        Some(ObjectHost::AbortSignal { .. })
+                    ) =>
+                {
+                    if self.signal_aborted(object) {
+                        return Ok(JsValue::Undefined);
+                    }
+                    signal = Some(object);
+                }
+                _ => return Err(JsError::type_error("signal must be an AbortSignal")),
+            }
+        }
+        let Some(callback) = callback else {
             return Ok(JsValue::Undefined);
         };
-        let listeners = self
-            .event_listeners
-            .entry(target)
-            .or_default()
-            .entry((event_type).to_key())
-            .or_default();
-        Self::insert_listener(listeners, listener);
+        let passive = passive.unwrap_or_else(|| {
+            default_passive_event_type(&key) && Self::is_default_passive_target(dom, stop)
+        });
+        if !self.stop_listeners(stop, &key).iter().any(|item| {
+            item.callback == callback
+                && item.capture == capture
+                && item.kind == ListenerKind::Regular
+        }) {
+            let id = self.allocate_listener_id();
+            self.listener_map_mut(stop)
+                .entry(key)
+                .or_default()
+                .push(Listener {
+                    id,
+                    callback,
+                    capture,
+                    once,
+                    passive,
+                    signal,
+                    kind: ListenerKind::Regular,
+                });
+        }
         Ok(JsValue::Undefined)
     }
 
     pub(in crate::runtime) fn remove_event_listener(
         &mut self,
+        dom: &mut Dom,
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let target = self.event_target_node(receiver)?;
-        let event_type = required_argument(arguments, 0, "removeEventListener")?.to_js_string();
-        let Some(listener) =
-            self.listener_from_arguments(arguments, "removeEventListener", false)?
-        else {
-            return Ok(JsValue::Undefined);
-        };
-        if let Some(listeners) = self
-            .event_listeners
-            .get_mut(&target)
-            .and_then(|listeners| listeners.get_mut(&event_type.to_key()))
+        let stop = self.event_target(receiver)?;
+        let callback = required_argument(arguments, 1, "removeEventListener")?;
+        let key = self.to_string_coerced(dom, &arguments[0])?.to_key();
+        let callback = Self::listener_callback(callback)?;
+        let capture = self.listener_capture(dom, arguments.get(2))?;
+        if let Some(callback) = callback
+            && let Some(index) = self.stop_listeners(stop, &key).iter().position(|item| {
+                item.callback == callback
+                    && item.capture == capture
+                    && item.kind == ListenerKind::Regular
+            })
         {
-            listeners.retain(|candidate| {
-                !(candidate.callback == listener.callback
-                    && candidate.capture == listener.capture
-                    && candidate.kind == listener.kind)
-            });
+            self.remove_listener_at(stop, &key, index);
         }
         Ok(JsValue::Undefined)
+    }
+
+    fn remove_listener_at(&mut self, stop: Stop, key: &str, index: usize) {
+        let map = self.listener_map_mut(stop);
+        if let Some(list) = map.get_mut(key) {
+            list.remove(index);
+            if list.is_empty() {
+                map.remove(key);
+            }
+        }
+    }
+
+    /// DOM §3.2 abort steps run before any script can observe the abort event.
+    /// A duplicate registration never replaces the original signal.
+    pub(in crate::runtime) fn abort_event_listeners(&mut self, signal: ObjectId) {
+        for map in self
+            .window_event_handlers
+            .iter_mut()
+            .chain(self.event_listeners.values_mut())
+            .chain(self.object_event_listeners.values_mut())
+        {
+            map.retain(|_, listeners| {
+                listeners.retain(|item| item.signal != Some(signal));
+                !listeners.is_empty()
+            });
+        }
     }
 
     pub(in crate::runtime) fn dispatch_event(
@@ -536,87 +610,104 @@ impl JsRuntime {
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let target = self.event_target_node(receiver)?;
+        let target = self.event_target(receiver)?;
         let event = Self::require_object(required_argument(arguments, 0, "dispatchEvent")?)?;
-        if self.event_flags.contains_key(&event) {
+        let Some(ObjectHost::Event { initialized, .. }) = self.realm.host_ref(event) else {
+            return Err(JsError::type_error(
+                "dispatchEvent argument is not an Event",
+            ));
+        };
+        if !initialized || self.event_flags.contains_key(&event) {
             return Err(self.dom_exception(
                 DomExceptionName::InvalidState,
-                "event is already being dispatched",
+                "event is uninitialized or already being dispatched",
             ));
         }
-        if matches!(self.realm.host_ref(event), Some(ObjectHost::Event { .. })) {
-            self.realm
-                .set_property(event, "isTrusted".to_owned(), JsValue::Boolean(false));
-        }
+        self.realm
+            .set_property(event, "isTrusted".to_owned(), JsValue::Boolean(false));
         let event_type = self
             .realm
             .get_property(event, "type")
-            .map(|value| value.to_js_string())
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| JsError::type_error("dispatchEvent argument is not an Event"))?;
-        let bubbles = self
-            .realm
-            .get_property(event, "bubbles")
-            .is_some_and(|value| value.is_truthy());
-        let not_canceled =
-            self.dispatch_prepared_event(dom, target, event, &(event_type).to_key(), bubbles)?;
-        Ok(JsValue::Boolean(not_canceled))
+            .unwrap_or(JsValue::Undefined)
+            .to_js_string()
+            .to_key();
+        let enabled = if let Stop::Node(node) = target {
+            let bubbles = self
+                .realm
+                .get_property(event, "bubbles")
+                .is_some_and(|value| value.is_truthy());
+            self.dispatch_prepared_event(dom, node, event, &event_type, bubbles)?
+        } else {
+            self.dispatch_at_target(dom, target, event, &event_type)?
+        };
+        Ok(JsValue::Boolean(enabled))
     }
 
-    pub(in crate::runtime) fn add_window_listener(
+    pub(in crate::runtime) fn fire_object_event(
         &mut self,
-        receiver: ObjectId,
-        arguments: &[JsValue],
-    ) -> Result<JsValue, JsError> {
-        let Some(realm) = self.realm_of_global(receiver) else {
-            return Err(JsError::type_error(
-                "window listeners must be added on the global object",
-            ));
-        };
-        let event_type = required_argument(arguments, 0, "addEventListener")?.to_js_string();
-        // The window is always an eligible target for the default passive value.
-        let passive_default = default_passive_event_type(&event_type.to_lossy());
-        let Some(listener) =
-            self.listener_from_arguments(arguments, "addEventListener", passive_default)?
-        else {
-            return Ok(JsValue::Undefined);
-        };
-        let listeners = self.window_event_handlers[realm.0]
-            .entry((event_type).to_key())
-            .or_default();
-        Self::insert_listener(listeners, listener);
-        Ok(JsValue::Undefined)
-    }
-
-    pub(in crate::runtime) fn remove_window_listener(
-        &mut self,
-        receiver: ObjectId,
-        arguments: &[JsValue],
-    ) -> Result<JsValue, JsError> {
-        let Some(realm) = self.realm_of_global(receiver) else {
-            return Err(JsError::type_error(
-                "window listeners must be removed from the global object",
-            ));
-        };
-        let event_type = required_argument(arguments, 0, "removeEventListener")?.to_js_string();
-        let Some(listener) =
-            self.listener_from_arguments(arguments, "removeEventListener", false)?
-        else {
-            return Ok(JsValue::Undefined);
-        };
-        if let Some(listeners) = self.window_event_handlers[realm.0].get_mut(&event_type.to_key()) {
-            listeners.retain(|candidate| {
-                !(candidate.callback == listener.callback
-                    && candidate.capture == listener.capture
-                    && candidate.kind == listener.kind)
+        dom: &mut Dom,
+        target: ObjectId,
+        event_type: &str,
+    ) -> Result<(), JsError> {
+        let realm = self.realm.object_realm(target);
+        if self.current_realm() != realm {
+            return self.with_realm(realm, |runtime| {
+                runtime.fire_object_event(dom, target, event_type)
             });
         }
-        Ok(JsValue::Undefined)
+        let event = self.create_event_object(event_type, false, false, false, true)?;
+        self.dispatch_at_target(dom, Stop::Object(target), event, event_type)
+            .map(|_| ())
+    }
+
+    pub(in crate::runtime) fn dispatch_at_target(
+        &mut self,
+        dom: &mut Dom,
+        stop: Stop,
+        event: ObjectId,
+        event_type: &str,
+    ) -> Result<bool, JsError> {
+        let object = self.stop_wrapper(dom, stop)?;
+        let error_event = self
+            .pending_error_event
+            .take_if(|pending| *pending == event)
+            .is_some();
+        self.realm
+            .set_property(event, "target".to_owned(), JsValue::Object(object));
+        self.realm
+            .set_property(event, "srcElement".to_owned(), JsValue::Object(object));
+        self.event_flags.insert(
+            event,
+            EventFlags {
+                error_event,
+                path: vec![PathEntry {
+                    stop,
+                    object,
+                    target: object,
+                    at_target: true,
+                    related: None,
+                    root_of_closed_tree: false,
+                }],
+                ..EventFlags::default()
+            },
+        );
+        let result = (|| {
+            for capture in [true, false] {
+                if !self.event_stop_propagation(event) {
+                    self.invoke_stop(dom, 0, event, event_type, AT_TARGET, capture)?;
+                }
+            }
+            Ok::<_, JsError>(())
+        })();
+        self.finish_dispatch(event);
+        result?;
+        Ok(!self.event_canceled(event))
     }
 
     fn stop_wrapper(&mut self, dom: &Dom, stop: Stop) -> Result<ObjectId, JsError> {
         match stop {
             Stop::Window(realm) => Ok(self.realm.global_of(realm)),
+            Stop::Object(object) => Ok(object),
             Stop::Node(node) if self.realm_of_document(node).is_some() => {
                 let realm = self.realm_of_document(node).expect("checked by the guard");
                 Ok(self.realm.document_of(realm))
@@ -626,47 +717,6 @@ impl JsRuntime {
                 let interface = super::dom::dom_interface_name(dom, node);
                 Ok(self.realm.node_wrapper(node, interface))
             }
-        }
-    }
-
-    fn stop_listeners(&self, stop: Stop, event_type: &str) -> Vec<Listener> {
-        match stop {
-            Stop::Window(realm) => self.window_event_handlers[realm.0].get(event_type),
-            Stop::Node(node) => self
-                .event_listeners
-                .get(&node)
-                .and_then(|listeners| listeners.get(event_type)),
-        }
-        .cloned()
-        .unwrap_or_default()
-    }
-
-    /// Whether `listener` is still registered on `stop`: a listener removed by
-    /// an earlier listener of the same dispatch must not run.
-    fn listener_is_registered(&self, stop: Stop, event_type: &str, listener: &Listener) -> bool {
-        self.stop_listeners(stop, event_type)
-            .iter()
-            .any(|candidate| {
-                candidate.callback == listener.callback
-                    && candidate.capture == listener.capture
-                    && candidate.kind == listener.kind
-            })
-    }
-
-    fn remove_listener_record(&mut self, stop: Stop, event_type: &str, listener: &Listener) {
-        let listeners = match stop {
-            Stop::Window(realm) => self.window_event_handlers[realm.0].get_mut(event_type),
-            Stop::Node(node) => self
-                .event_listeners
-                .get_mut(&node)
-                .and_then(|listeners| listeners.get_mut(event_type)),
-        };
-        if let Some(listeners) = listeners {
-            listeners.retain(|candidate| {
-                !(candidate.callback == listener.callback
-                    && candidate.capture == listener.capture
-                    && candidate.kind == listener.kind)
-            });
         }
     }
 
@@ -708,7 +758,21 @@ impl JsRuntime {
             self.realm
                 .set_property(event, "relatedTarget".to_owned(), JsValue::Object(related));
         }
-        for listener in self.stop_listeners(stop, event_type) {
+        // Snapshot the upper bound, not the vector. The common path advances
+        // one index per registration. If a callback removes itself or an earlier
+        // entry, recover the cursor by ordered id. Later additions are excluded.
+        let upper = self.next_listener_id;
+        let (mut index, mut previous) = (0, 0);
+        loop {
+            let list = self.stop_listeners(stop, event_type);
+            if index > 0 && list.get(index - 1).is_none_or(|item| item.id != previous) {
+                index = list.partition_point(|item| item.id <= previous);
+            }
+            let Some(listener) = list.get(index).filter(|item| item.id <= upper).cloned() else {
+                break;
+            };
+            previous = listener.id;
+            index += 1;
             if listener.capture != capture_pass {
                 continue;
             }
@@ -716,12 +780,12 @@ impl JsRuntime {
                 .event_flags
                 .get(&event)
                 .is_some_and(|flags| flags.stop_immediate)
-                || !self.listener_is_registered(stop, event_type, &listener)
             {
-                continue;
+                break;
             }
             if listener.once {
-                self.remove_listener_record(stop, event_type, &listener);
+                index -= 1;
+                self.remove_listener_at(stop, event_type, index);
             }
             if listener.kind == ListenerKind::WindowLoadHandler {
                 if let Some(JsValue::Object(callback)) = self.realm.get_property(current, "onload")
@@ -748,6 +812,8 @@ impl JsRuntime {
                 .is_some_and(|flags| flags.stop_immediate)
         {
             let listener = Listener {
+                id: 0,
+                signal: None,
                 callback,
                 capture: false,
                 once: false,
@@ -791,6 +857,25 @@ impl JsRuntime {
                 Some(current)
             }
             Stop::Node(node) if node == dom.document() => Some(current),
+            Stop::Object(object)
+                if matches!(
+                    self.realm.host_ref(object),
+                    Some(
+                        ObjectHost::Worker(_)
+                            | ObjectHost::VideoElement(_)
+                            | ObjectHost::XmlHttpRequest(_)
+                            | ObjectHost::MediaSource
+                            | ObjectHost::SourceBuffer
+                            | ObjectHost::SourceBufferList { .. }
+                    )
+                ) || event_type == "abort"
+                    && matches!(
+                        self.realm.host_ref(object),
+                        Some(ObjectHost::AbortSignal { .. })
+                    ) =>
+            {
+                Some(current)
+            }
             _ => None,
         };
         if !capture_pass
@@ -804,6 +889,8 @@ impl JsRuntime {
                 .is_some_and(|flags| flags.stop_immediate)
         {
             let listener = Listener {
+                id: 0,
+                signal: None,
                 callback,
                 capture: false,
                 once: false,
@@ -1027,7 +1114,9 @@ impl JsRuntime {
                 at_target: true,
                 root_of_closed_tree: false,
             });
-        } else if let (Some(realm), Some(last)) = (window, path.last().copied()) {
+        } else if event_type != "load"
+            && let (Some(realm), Some(last)) = (window, path.last().copied())
+        {
             let object = self.stop_wrapper(dom, Stop::Window(realm))?;
             let related_object = match related {
                 Some(node) => {
@@ -1045,7 +1134,6 @@ impl JsRuntime {
                 root_of_closed_tree: false,
             });
         }
-        let bubbles_to_window = bubbles || self.realm_of_document(target).is_some();
         self.event_flags.insert(
             event,
             EventFlags {
@@ -1099,8 +1187,7 @@ impl JsRuntime {
                 if stopped(self) {
                     return Ok(());
                 }
-                let is_window = matches!(entry.stop, Stop::Window(_));
-                if !(entry.at_target || bubbles || bubbles_to_window && is_window) {
+                if !(entry.at_target || bubbles) {
                     continue;
                 }
                 let phase = if entry.at_target {
@@ -1113,14 +1200,7 @@ impl JsRuntime {
             Ok(())
         })();
 
-        self.event_flags.remove(&event);
-        // DOM §2.10 (dispatch): the dispatch unsets the stop-propagation flag.
-        // The canceled flag stays set, so `defaultPrevented` reads true afterwards.
-        self.with_event_flags(event, |_, stop| *stop = false);
-        self.realm
-            .set_property(event, "currentTarget".to_owned(), JsValue::Null);
-        self.realm
-            .set_property(event, "eventPhase".to_owned(), JsValue::Number(0.0));
+        self.finish_dispatch(event);
         let canceled = self.event_canceled(event);
         if let Some((checked, indeterminate)) = checkbox_state
             && dom.is_checkbox(target)
@@ -1142,6 +1222,17 @@ impl JsRuntime {
         }
         result?;
         Ok(!canceled)
+    }
+
+    fn finish_dispatch(&mut self, event: ObjectId) {
+        self.event_flags.remove(&event);
+        // DOM §2.10 (dispatch): the dispatch unsets the stop-propagation flag.
+        // The canceled flag stays set, so `defaultPrevented` reads true afterwards.
+        self.with_event_flags(event, |_, stop| *stop = false);
+        self.realm
+            .set_property(event, "currentTarget".to_owned(), JsValue::Null);
+        self.realm
+            .set_property(event, "eventPhase".to_owned(), JsValue::Number(0.0));
     }
 
     pub(in crate::runtime) fn event_prevent_default(&mut self, receiver: ObjectId) -> JsValue {

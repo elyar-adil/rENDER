@@ -22,7 +22,7 @@ use crate::runtime::convert::same_value_zero;
 use crate::value::CollectionKind;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
-use crate::value::WeakObjectIndex;
+use crate::value::{CollectionIndex, CollectionKey};
 use render_dom::Dom;
 
 /// The entries of a collection, in insertion order.
@@ -180,39 +180,36 @@ impl JsRuntime {
         &mut self,
         receiver: ObjectId,
         brand: CollectionKind,
-    ) -> Result<(&mut Entries, &mut Option<Box<WeakObjectIndex>>), JsError> {
+    ) -> Result<(&mut Entries, &mut Option<Box<CollectionIndex>>), JsError> {
         match self.realm.host_mut(receiver) {
             Some(ObjectHost::Collection {
                 kind,
                 entries,
-                weak_objects,
-            }) if *kind == brand => Ok((entries, weak_objects)),
+                index,
+            }) if *kind == brand => Ok((entries, index)),
             _ => Err(JsError::type_error(format!(
                 "method called on an incompatible receiver; expected a {brand:?}"
             ))),
         }
     }
 
-    /// Look up an object in a weak collection by stable identity; strong
-    /// collections and weak symbol keys retain the exact existing comparison.
-    fn branded_entry_index(
+    pub(super) fn branded_entry_index(
         &self,
         receiver: ObjectId,
         brand: CollectionKind,
         key: &JsValue,
     ) -> Result<Option<usize>, JsError> {
         let entries = self.branded_entries(receiver, brand)?;
-        if let (
-            JsValue::Object(id),
-            Some(ObjectHost::Collection {
-                weak_objects: Some(index),
-                ..
-            }),
-        ) = (key, self.realm.host_ref(receiver))
+        if let Some(ObjectHost::Collection {
+            index: Some(index), ..
+        }) = self.realm.host_ref(receiver)
         {
-            let position = index.positions.get(id).copied();
-            debug_assert!(position.is_none_or(|position|
-                matches!(entries.get(position), Some((JsValue::Object(candidate), _)) if candidate == id)));
+            let position = index.positions.get(&CollectionKey::from(key)).copied();
+            debug_assert!(position.is_none_or(|p| {
+                entries
+                    .get(p)
+                    .is_some_and(|(candidate, _)| same_value_zero(candidate, key))
+            }));
             return Ok(position);
         }
         Ok(entries
@@ -486,14 +483,19 @@ impl JsRuntime {
         }
         let key = normalize_zero(key);
         let position = self.branded_entry_index(receiver, brand, &key)?;
-        let (entries, weak_objects) = self.branded_entries_mut(receiver, brand)?;
+        let (entries, index) = self.branded_entries_mut(receiver, brand)?;
         if let Some(position) = position {
             entries[position].1 = value;
         } else {
-            if let (JsValue::Object(id), Some(index)) = (&key, weak_objects) {
-                index.positions.insert(*id, entries.len());
+            if let Some(index) = index {
+                index
+                    .positions
+                    .insert(CollectionKey::from(&key), entries.len());
             }
             entries.push((key, value));
+            if index.is_none() {
+                *index = CollectionIndex::build(entries);
+            }
         }
         Ok(())
     }
@@ -587,18 +589,13 @@ impl JsRuntime {
         let Some(position) = self.branded_entry_index(receiver, brand, &key)? else {
             return Ok(JsValue::Boolean(false));
         };
-        let (entries, weak_objects) = self.branded_entries_mut(receiver, brand)?;
+        let (entries, index) = self.branded_entries_mut(receiver, brand)?;
         entries.remove(position);
-        if let Some(index) = weak_objects {
-            if let JsValue::Object(id) = key {
-                index.positions.remove(&id);
-            }
-            // Keep the original entry order and the authoritative trace vector.
-            // A symbol deletion also shifts the following object positions.
+        if let Some(index) = index {
+            index.positions.remove(&CollectionKey::from(&key));
+            // Deleting a key shifts later entries in insertion order.
             for (position, (key, _)) in entries.iter().enumerate().skip(position) {
-                if let JsValue::Object(id) = key {
-                    index.positions.insert(*id, position);
-                }
+                index.positions.insert(CollectionKey::from(key), position);
             }
         }
         Ok(JsValue::Boolean(true))
@@ -609,11 +606,9 @@ impl JsRuntime {
         receiver: ObjectId,
         brand: CollectionKind,
     ) -> Result<JsValue, JsError> {
-        let (entries, weak_objects) = self.branded_entries_mut(receiver, brand)?;
+        let (entries, index) = self.branded_entries_mut(receiver, brand)?;
         entries.clear();
-        if let Some(index) = weak_objects {
-            index.positions.clear();
-        }
+        *index = None;
         Ok(JsValue::Undefined)
     }
 
@@ -711,16 +706,14 @@ impl JsRuntime {
         receiver: ObjectId,
     ) -> Result<JsValue, JsError> {
         let value = {
-            let Some(ObjectHost::CollectionIterator { values, index }) =
+            let Some(ObjectHost::CollectionIterator { source, index }) =
                 self.realm.host_mut(receiver)
             else {
                 return Err(JsError::type_error(
                     "incompatible collection iterator receiver",
                 ));
             };
-            let value = values.get(*index).cloned();
-            *index = index.saturating_add(1);
-            value
+            source.advance(index)
         };
         self.ensure_heap_capacity(1)?;
         let result = self.realm.create_ordinary_object();

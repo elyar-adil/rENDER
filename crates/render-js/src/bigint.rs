@@ -34,7 +34,7 @@ pub(crate) fn digit_count_fits(count: usize) -> bool {
 }
 
 /// A `BigInt` value: an exact integer of any size up to [`MAX_BITS`].
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct JsBigInt {
     negative: bool,
     limbs: Vec<u32>,

@@ -538,7 +538,7 @@ impl JsRuntime {
             vec![JsValue::Object(slots)],
             2.0,
         );
-        let promise = self.construct_dispatch(dom, constructor, &[JsValue::Object(executor)])?;
+        let promise = self.construct(dom, constructor, &[JsValue::Object(executor)])?;
         let resolve = self.capability_slot(slots, "resolve")?;
         let reject = self.capability_slot(slots, "reject")?;
         Ok((promise, PromiseCapability::Functions { resolve, reject }))

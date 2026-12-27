@@ -144,6 +144,14 @@ struct ProjectedGeometryCache {
     metrics: BTreeMap<u64, ElementMetrics>,
 }
 
+#[derive(Debug)]
+struct QuerySnapshot {
+    root: NodeId,
+    revision: DomRevision,
+    selectors: Rc<render_css::selector::SelectorList>,
+    nodes: Vec<NodeId>,
+}
+
 /// A realm-owning interpreter instance. DOM wrappers retain stable `NodeId`
 /// identities, never Rust references, across calls to [`Self::execute`].
 // The bools are independent runtime states (strictness, prelude install,
@@ -218,8 +226,6 @@ pub struct JsRuntime {
     primitive_receiver: Option<JsValue>,
     /// `new.target` of each active construction, `Undefined` for plain calls.
     new_target_stack: Vec<JsValue>,
-    /// Set across the `construct` of a `super()` call; see `dispatch_new_target`.
-    super_call_pending: bool,
     /// Arrays being stringified right now, so a cycle ends instead of recursing.
     arrays_joining: Vec<ObjectId>,
     /// Counter allocating class-unique private-name ids.
@@ -247,16 +253,16 @@ pub struct JsRuntime {
     numeric_vm_enabled: bool,
     numeric_vm_stats_enabled: bool,
     numeric_vm_stats: numeric_vm::Stats,
-    event_listeners: BTreeMap<NodeId, BTreeMap<String, Vec<types::Listener>>>,
-    /// `HTMLMediaElement` listener registrations. Media elements are
-    /// `EventTarget`s but not nodes, so they neither capture, bubble nor join
-    /// a DOM event path; their events are dispatched directly at the target.
-    media_event_listeners: BTreeMap<ObjectId, BTreeMap<String, Vec<types::Listener>>>,
+    next_listener_id: u64,
+    event_listeners: BTreeMap<NodeId, types::ListenerMap>,
+    /// Standalone `EventTarget` instances share one registry. These keys are weak.
+    object_event_listeners: BTreeMap<ObjectId, types::ListenerMap>,
     /// DOM video wrappers retain their node identity while sharing the real
     /// media pipeline with the standalone media host implementation.
     dom_video_states: BTreeMap<ObjectId, crate::value::VideoElementState>,
     legacy_video_constructed: bool,
     native_background_mse: bool,
+    audio_output: Option<crate::video::AudioOutputFactory>,
     media_source_registry: crate::video::source_registry::MediaSourceRegistry,
     media_source_observed_revision: Option<DomRevision>,
     media_source_constructed: bool,
@@ -282,7 +288,11 @@ pub struct JsRuntime {
     next_atomics_waiter_id: u64,
     ready_state: DocumentReadyState,
     pending_history_requests: Vec<HistoryRequest>,
+    history_index: usize,
     pending_navigations: Vec<NavigationRequest>,
+    /// One opener-free auxiliary navigation can consume a host click.
+    can_open_tab: bool,
+    requested_tab: Option<Url>,
     pending_scroll_requests: Vec<ScrollRequest>,
     pending_form_submissions: Vec<FormSubmissionRequest>,
     /// Forms whose "firing submission events" flag is set (HTML §4.10.21.3):
@@ -313,10 +323,11 @@ pub struct JsRuntime {
     regex_cache: std::collections::HashMap<(String, String), std::rc::Rc<crate::regex::Compiled>>,
     /// Syntax only. Matches and scope belong to the current DOM operation.
     selector_cache: std::collections::HashMap<JsString, Rc<render_css::selector::SelectorList>>,
+    query_snapshots: std::collections::VecDeque<QuerySnapshot>,
     console_messages: Vec<ConsoleMessage>,
     /// Window listeners by event type, one map per realm, indexed by
     /// [`RealmId`]: a browsing context's `window` is not the page's.
-    window_event_handlers: Vec<BTreeMap<String, Vec<types::Listener>>>,
+    window_event_handlers: Vec<types::ListenerMap>,
     body_load_content: Vec<Option<body_load::BodyLoadContent>>,
     /// The browsing context each realm is, indexed by [`RealmId`].
     contexts: Vec<BrowsingContextRecord>,
@@ -340,9 +351,6 @@ pub struct JsRuntime {
     /// (see [`worker`] for the execution model).
     workers: BTreeMap<u64, worker::WorkerRecord>,
     next_worker_id: u64,
-    /// `Worker` object -> listeners. A worker is an `EventTarget` but not a DOM
-    /// node, so its registrations live here instead of the DOM event table.
-    worker_event_listeners: BTreeMap<ObjectId, BTreeMap<String, Vec<types::Listener>>>,
     /// Fetch id -> worker whose classic script that transfer loads.
     pending_worker_scripts: BTreeMap<u64, u64>,
     next_symbol_id: u64,
@@ -543,7 +551,6 @@ impl JsRuntime {
             boxed_receiver: None,
             primitive_receiver: None,
             new_target_stack: Vec::new(),
-            super_call_pending: false,
             arrays_joining: Vec::new(),
             next_private_id: 1,
             promises: Vec::new(),
@@ -562,10 +569,12 @@ impl JsRuntime {
             numeric_vm_stats_enabled: std::env::var_os("RENDER_JS_BYTECODE_STATS").is_some(),
             numeric_vm_stats: numeric_vm::Stats::default(),
             event_listeners: BTreeMap::new(),
-            media_event_listeners: BTreeMap::new(),
+            next_listener_id: 0,
+            object_event_listeners: BTreeMap::new(),
             dom_video_states: BTreeMap::new(),
             legacy_video_constructed: false,
             native_background_mse: false,
+            audio_output: None,
             media_source_registry: crate::video::source_registry::MediaSourceRegistry::default(),
             media_source_observed_revision: None,
             media_source_constructed: false,
@@ -583,7 +592,10 @@ impl JsRuntime {
             next_atomics_waiter_id: 1,
             ready_state: DocumentReadyState::Loading,
             pending_history_requests: Vec::new(),
+            history_index: 0,
             pending_navigations: Vec::new(),
+            can_open_tab: false,
+            requested_tab: None,
             pending_scroll_requests: Vec::new(),
             pending_form_submissions: Vec::new(),
             forms_firing_submission_events: Vec::new(),
@@ -598,6 +610,7 @@ impl JsRuntime {
             regexes: Vec::new(),
             regex_cache: std::collections::HashMap::new(),
             selector_cache: std::collections::HashMap::new(),
+            query_snapshots: std::collections::VecDeque::new(),
             console_messages: Vec::new(),
             window_event_handlers: vec![BTreeMap::new()],
             body_load_content: vec![None],
@@ -614,7 +627,6 @@ impl JsRuntime {
             document_loader: None,
             workers: BTreeMap::new(),
             next_worker_id: 1,
-            worker_event_listeners: BTreeMap::new(),
             pending_worker_scripts: BTreeMap::new(),
             next_symbol_id: crate::value::FIRST_DYNAMIC_SYMBOL_ID,
             global_symbol_registry: BTreeMap::new(),
@@ -951,26 +963,49 @@ impl JsRuntime {
         arguments: &[JsValue],
         replace: bool,
     ) -> Result<JsValue, JsError> {
+        use builtins::dom_exception::DomExceptionName;
+        let state = required_argument(arguments, 0, "History")?;
+        let _title = self.to_string_value(dom, required_argument(arguments, 1, "History")?)?;
+        let target = match arguments.get(2) {
+            None | Some(JsValue::Null | JsValue::Undefined) => None,
+            Some(value) => Some(self.to_string_value(dom, value)?.to_lossy()),
+        };
         let current = self
             .document_location_url()
             .ok_or_else(|| JsError::dom("the document has no location to change"))?;
-        let url = match arguments.get(2) {
-            None | Some(JsValue::Undefined) => current.clone(),
-            Some(value) => current
-                .join(&(value.to_js_string()).to_lossy())
-                .map_err(|error| JsError::dom(format!("invalid history URL: {error}")))?,
+        let url = match target.filter(|text| !text.is_empty()) {
+            None => current.clone(),
+            Some(value) => self
+                .reflection_base(dom)
+                .unwrap_or_else(|| current.clone())
+                .join(&value)
+                .map_err(|error| {
+                    self.dom_exception(
+                        DomExceptionName::Security,
+                        format!("SecurityError: invalid history URL: {error}"),
+                    )
+                })?,
         };
-        if !same_history_origin(&url, &current) {
-            return Err(JsError::dom(
-                "SecurityError: history cannot change the document to another origin",
+        if !same_history_origin(&url, &current)
+            || url.username() != current.username()
+            || url.password() != current.password()
+        {
+            return Err(self.dom_exception(
+                DomExceptionName::Security,
+                "SecurityError: history cannot change the document to another origin".to_owned(),
             ));
         }
-        let state = arguments.first().cloned().unwrap_or(JsValue::Null);
+        let state = self.structured_clone_value(state, &mut BTreeMap::new())?;
         let serialized = self.json_text_of(dom, &state)?;
         if let Some(JsValue::Object(history)) = self.realm.global("history") {
             self.realm.set_property(history, "state".to_owned(), state);
         }
         self.realm.set_location_url(url.clone());
+        self.reflection_base_cache = None;
+        if !replace {
+            self.history_index = self.history_index.saturating_add(1);
+            self.set_history_length(self.history_index.saturating_add(1));
+        }
         let url = url.to_string();
         self.pending_history_requests.push(if replace {
             HistoryRequest::Replace {
@@ -986,9 +1021,25 @@ impl JsRuntime {
         Ok(JsValue::Undefined)
     }
 
+    /// Install the serialized state before running a restored document's scripts.
+    ///
+    /// # Errors
+    /// Returns an error for malformed stored JSON.
+    pub fn restore_history_state(&mut self, state: Option<&str>) -> Result<JsValue, JsError> {
+        let state = match state {
+            Some(text) => self.json_value_of_text(text)?,
+            None => JsValue::Null,
+        };
+        if let Some(JsValue::Object(history)) = self.realm.global("history") {
+            self.realm
+                .set_property(history, "state".to_owned(), state.clone());
+        }
+        Ok(state)
+    }
+
     /// Applies a same-document session-history traversal: the location becomes
     /// `url`, `history.state` becomes the parsed `state`, and `popstate` fires at
-    /// the document. Nothing reloads, so script state survives. Returns whether
+    /// the window. Nothing reloads, so script state survives. Returns whether
     /// the event was not canceled.
     ///
     /// # Errors
@@ -1001,15 +1052,9 @@ impl JsRuntime {
         url: &Url,
         state: Option<&str>,
     ) -> Result<bool, JsError> {
-        let state = match state {
-            Some(text) => self.json_value_of_text(text)?,
-            None => JsValue::Null,
-        };
-        if let Some(JsValue::Object(history)) = self.realm.global("history") {
-            self.realm
-                .set_property(history, "state".to_owned(), state.clone());
-        }
+        let state = self.restore_history_state(state)?;
         self.realm.set_location_url(url.clone());
+        self.reflection_base_cache = None;
         let document = dom.document();
         self.dispatch_dom_event(
             dom,
@@ -1022,10 +1067,15 @@ impl JsRuntime {
         )
     }
 
-    /// Sets `history.length` to the embedding's session-history length. The
-    /// embedding calls it before each turn, so the value reflects the list as
-    /// of the turn's start.
+    /// Synchronize the cursor so a synchronous push drops the forward branch.
+    pub fn set_history_position(&mut self, index: usize, length: usize) {
+        self.set_history_length(length);
+        self.history_index = index.min(length.saturating_sub(1));
+    }
+
+    /// Set history length for a document at the end of the session list.
     pub fn set_history_length(&mut self, length: usize) {
+        self.history_index = length.saturating_sub(1);
         let length = f64::from(u32::try_from(length).unwrap_or(u32::MAX));
         if let Some(JsValue::Object(history)) = self.realm.global("history") {
             self.realm
@@ -1059,6 +1109,11 @@ impl JsRuntime {
     /// `href` writes) since the last call. The embedding performs the load.
     pub fn take_pending_navigations(&mut self) -> Vec<NavigationRequest> {
         std::mem::take(&mut self.pending_navigations)
+    }
+
+    /// The native shell drains this separately from same-document requests.
+    pub fn take_requested_tab(&mut self) -> Option<Url> {
+        self.requested_tab.take()
     }
 
     /// Drain scroll positions requested by script (`window.scrollTo`/
@@ -1191,7 +1246,7 @@ impl JsRuntime {
                 }
             }
             Some(ObjectHost::XmlHttpRequest(_)) => {
-                self.complete_xml_http_request(dom, target, outcome);
+                self.complete_xml_http_request(target, outcome);
             }
             _ => {}
         }
@@ -1477,7 +1532,7 @@ impl JsRuntime {
         // Native input uses the appropriate interface and inherited
         // prototype, unlike a script's generic Event constructor.
         let interface = match event_type {
-            "pointermove" | "pointerdown" | "pointerup" | "click" => "PointerEvent",
+            "pointermove" | "pointerdown" | "pointerup" | "click" | "contextmenu" => "PointerEvent",
             "mousemove" | "mousedown" | "mouseup" | "dblclick" => "MouseEvent",
             _ => "Event",
         };
@@ -1504,10 +1559,19 @@ impl JsRuntime {
         self.calls_active = 0;
         self.dom_nodes_created = 0;
         self.environment.clear();
-        let default_enabled = if event_type == "load"
+        let default_enabled = if event_type == "click" {
+            self.can_open_tab = true;
+            let result = self.dispatch_prepared_event(dom, target, event, event_type, bubbles);
+            self.can_open_tab = false;
+            result?
+        } else if event_type == "load"
             && let Some(realm) = self.realm_of_document(target)
         {
             self.dispatch_prepared_page_load(dom, target, event, realm)?
+        } else if event_type == "popstate"
+            && let Some(realm) = self.realm_of_document(target)
+        {
+            self.dispatch_at_target(dom, types::Stop::Window(realm), event, event_type)?
         } else {
             self.dispatch_prepared_event(dom, target, event, event_type, bubbles)?
         };
@@ -1547,6 +1611,9 @@ impl JsRuntime {
             JsMicrotask::MediaElementEvent(node, event_type) => self
                 .dispatch_dom_event(dom, node, &event_type, false, false, false, &[])
                 .map(|_| JsValue::Undefined),
+            JsMicrotask::ObjectEvent(target, event_type) => self
+                .fire_object_event(dom, target, &event_type)
+                .map(|()| JsValue::Undefined),
             JsMicrotask::MediaSourceEvent(target, event_type) => self
                 .dispatch_mse_event(dom, target, &event_type)
                 .map(|()| JsValue::Undefined),
@@ -1672,14 +1739,9 @@ impl JsRuntime {
         ] {
             self.realm.set_property(event, name.to_owned(), value);
         }
-        // Window-level dispatch: the document is the propagation target and
-        // `window_event_handlers` listeners run last, matching every other
-        // window event this runtime fires. Listener throws are ignored.
-        let document = self.contexts[self.realm.current_realm().0]
-            .document
-            .unwrap_or_else(|| dom.document());
+        let window = types::Stop::Window(self.current_realm());
         self.pending_error_event = Some(event);
-        let _ = self.dispatch_prepared_event(dom, document, event, "error", false);
+        let _ = self.dispatch_at_target(dom, window, event, "error");
     }
 
     /// The committed document URL, used as the `filename` field of window
