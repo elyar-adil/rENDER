@@ -1221,17 +1221,14 @@ pub fn build_display_list_with_images_clip_paths_and_containers(
     clip_path_resolver: Option<&dyn ClipPathResolver>,
     containers: Option<&ContainerContext>,
 ) -> DisplayListBuildOutput {
-    let parents = if images.is_some() {
-        let mut parents = BTreeMap::<FragmentId, FragmentId>::new();
-        for fragment in fragments.iter() {
-            for child in &fragment.children {
-                parents.insert(*child, fragment.id);
+    let mut parents = vec![None; fragments.iter().count()];
+    for fragment in fragments.iter() {
+        for child in &fragment.children {
+            if let Some(slot) = parents.get_mut(child.as_u32() as usize) {
+                *slot = Some(fragment.id);
             }
         }
-        parents
-    } else {
-        BTreeMap::new()
-    };
+    }
     // Text decoration propagation and list-marker resolution both walk
     // formatting ancestors, and `FormattingTree` only stores child links. A
     // flat arena-indexed parent table answers those walks in one step.
@@ -1262,6 +1259,7 @@ pub fn build_display_list_with_images_clip_paths_and_containers(
         limit_reported: false,
         deferred_positioned: Vec::new(),
         deferred_sequence: 0,
+        debug_stacking: std::env::var_os("RENDER_DEBUG_STACKING").is_some(),
     };
     builder.paint_fragment(fragments.root(), PaintCoordinateSpace::Document, true);
     builder.paint_deferred_positioned();
@@ -1287,7 +1285,7 @@ struct Builder<'a> {
     /// Query-container geometry from the layout that produced `fragments`,
     /// used only for container-relative transform lengths.
     containers: Option<&'a ContainerContext>,
-    parents: BTreeMap<FragmentId, FragmentId>,
+    parents: Vec<Option<FragmentId>>,
     formatting_parents: Vec<Option<FormattingNodeId>>,
     items: Vec<DisplayItem>,
     diagnostics: Vec<DisplayListDiagnostic>,
@@ -1298,6 +1296,7 @@ struct Builder<'a> {
     /// all in-flow content, in z-index order (CSS 2.1 Appendix E step 8/9).
     deferred_positioned: Vec<(i32, usize, FragmentId, PaintCoordinateSpace)>,
     deferred_sequence: usize,
+    debug_stacking: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -1325,11 +1324,23 @@ impl<'a> Builder<'a> {
             return;
         };
         let style = self.style_for(fragment);
-        let coordinate_space =
-            fragment_coordinate_space(style, parent_space, self.fixed_is_viewport(fragment.source));
+        let fixed = matches!(
+            style.and_then(|s| s.typed("position")),
+            Some(TypedPropertyValue::Position(Position::Fixed))
+        );
+        let coordinate_space = fragment_coordinate_space(
+            style,
+            parent_space,
+            fixed && self.fixed_is_viewport(fragment.source),
+        );
         let current_color = self.current_color(style);
         let palette = self.palette_for(style);
-        let opacity = fragment_opacity(style);
+        // Text and anonymous line boxes borrow a style for typography. An
+        // ancestor box with the same style source already groups their pixels.
+        // Keep the effect on inline text when there is no such painted box.
+        let owns_box = matches!(fragment.kind, FragmentKind::Box(_)) && fragment.source.is_some();
+        let effect_style = style.filter(|_| owns_box || !self.grouped_by_parent(fragment));
+        let opacity = fragment_opacity(effect_style);
         // Transforms are anchored to the border box: percentages in the
         // transform list and the default transform-origin resolve against
         // it (CSS Transforms Level 1 §4). Text fragments have no border
@@ -1345,9 +1356,7 @@ impl<'a> Builder<'a> {
         // times: a column-reverse `scaleY(-1)` list then paints mirrored or
         // outside its box because the parity is wrong. Only a box fragment
         // owned by an element applies the element's transform.
-        let transform_owner =
-            matches!(fragment.kind, FragmentKind::Box(_)) && fragment.source.is_some();
-        let transform = if transform_owner {
+        let transform = if owns_box {
             self.fragment_transform(style, border_rect, fragment.source)
         } else {
             None
@@ -1375,25 +1384,30 @@ impl<'a> Builder<'a> {
         // single stacking context carries them so rasterization only pays
         // for one offscreen group.
         let clip_reference_rect = clip_reference_rect(
-            style,
+            effect_style,
             match &fragment.kind {
                 FragmentKind::Box(geometry) => Some(geometry),
                 FragmentKind::Text(_) => None,
             },
             border_rect,
         );
-        let font_size = style.map_or(16.0, style_font_size);
+        let font_size = effect_style.map_or(16.0, style_font_size);
         let clip_path = clip_path_shape(
-            style,
+            effect_style,
             clip_reference_rect,
             font_size,
             self.fragments.viewport,
             self.clip_path_resolver,
             fragment.source,
         );
-        let filter = css_filter(style, font_size, self.fragments.viewport, current_color);
+        let filter = css_filter(
+            effect_style,
+            font_size,
+            self.fragments.viewport,
+            current_color,
+        );
         let mask = css_mask_image(
-            style,
+            effect_style,
             border_rect,
             palette,
             current_color,
@@ -1408,7 +1422,7 @@ impl<'a> Builder<'a> {
             clip_path.is_some(),
             filter,
             mask,
-            containment_stacking_context(style),
+            containment_stacking_context(effect_style),
         );
         if let Some(context) = stacking_context.clone() {
             self.push_scope(
@@ -1483,14 +1497,17 @@ impl<'a> Builder<'a> {
         // in-flow tree has painted; inside a stacking context (opacity,
         // transform), paint them locally after its in-flow children.
         let child_hoist = hoist_positioned && stacking_context.is_none();
-        let children = fragment.children.clone();
         // CSS 2.1 Appendix E: negative-z-index positioned descendants paint
         // after the stacking context's own background but before its in-flow
         // content. A generated `::after` pill (`z-index:-10`) belongs behind
         // the element's text, not on top of it.
         let mut negative_positioned: Vec<(i32, FragmentId)> = Vec::new();
-        for child in children.iter().copied() {
-            let (positioned, _, z_index) = self.fragment_paint_priority(child);
+        let mut positioned_children = Vec::new();
+        for child in fragment.children.iter().copied() {
+            let (positioned, hoistable, z_index) = self.fragment_paint_priority(child);
+            if positioned {
+                positioned_children.push((child, hoistable, z_index));
+            }
             if positioned && z_index < 0 {
                 negative_positioned.push((z_index, child));
             }
@@ -1500,9 +1517,9 @@ impl<'a> Builder<'a> {
             self.paint_fragment(child, coordinate_space, false);
         }
         let mut local_positioned: Vec<(i32, FragmentId)> = Vec::new();
-        for child in children {
-            let (positioned, hoistable, z_index) = self.fragment_paint_priority(child);
-            if positioned {
+        let mut positioned = positioned_children.into_iter().peekable();
+        for child in fragment.children.iter().copied() {
+            if let Some((_, hoistable, z_index)) = positioned.next_if(|(id, _, _)| *id == child) {
                 if z_index < 0 {
                     // Already painted ahead of the in-flow content.
                     continue;
@@ -2570,8 +2587,8 @@ impl<'a> Builder<'a> {
 
     fn parent_box(&self, fragment_id: FragmentId) -> Option<&Fragment> {
         self.parents
-            .get(&fragment_id)
-            .and_then(|parent| self.fragments.get(*parent))
+            .get(fragment_id.as_u32() as usize)
+            .and_then(|parent| self.fragments.get((*parent)?))
     }
 
     fn object_fit_rect(
@@ -2610,11 +2627,13 @@ impl<'a> Builder<'a> {
         let Some(style) = self.style_for(fragment) else {
             return (false, false, 0);
         };
-        let position = style.get("position").map_or_else(
-            || "static".to_owned(),
-            |value| value.css_text().trim().to_ascii_lowercase(),
-        );
-        let positioned = position != "static";
+        let position = style
+            .get("position")
+            .map_or("static", |value| value.css_text().trim());
+        let positioned = !position.eq_ignore_ascii_case("static");
+        if !positioned && !self.debug_stacking {
+            return (false, false, 0);
+        }
         let z_index = style
             .get("z-index")
             .and_then(|value| value.css_text().trim().parse::<i32>().ok())
@@ -2623,8 +2642,10 @@ impl<'a> Builder<'a> {
         // the root. Relative overlays and z-auto panels stay in their parent
         // (Bing's `tob_next` trend rail is an absolutely positioned, huge,
         // z-auto strip that must not float above the wallpaper).
-        let hoistable = z_index > 0 && matches!(position.as_str(), "fixed" | "absolute");
-        if std::env::var_os("RENDER_DEBUG_STACKING").is_some() {
+        let hoistable = z_index > 0
+            && (position.eq_ignore_ascii_case("fixed")
+                || position.eq_ignore_ascii_case("absolute"));
+        if self.debug_stacking {
             eprintln!(
                 "stacking source={:?} y={} position={position} z={z_index} positioned={positioned} hoistable={hoistable}",
                 fragment.source, fragment.rect.origin.y
@@ -2648,6 +2669,24 @@ impl<'a> Builder<'a> {
     /// the box scrolls with the document instead of staying viewport-attached.
     fn fixed_is_viewport(&self, source: Option<NodeId>) -> bool {
         fixed_is_viewport(self.dom, self.styles, source)
+    }
+
+    fn grouped_by_parent(&self, fragment: &Fragment) -> bool {
+        let Some(source) = self
+            .formatting
+            .get(fragment.formatting_node)
+            .and_then(|node| node.style_source)
+        else {
+            return false;
+        };
+        let mut parent = self.parent_box(fragment.id);
+        while let Some(ancestor) = parent {
+            if let Some(owner) = ancestor.source {
+                return owner == source;
+            }
+            parent = self.parent_box(ancestor.id);
+        }
+        false
     }
 
     fn style_for(&mut self, fragment: &Fragment) -> Option<&'a ComputedStyle> {
@@ -6144,6 +6183,23 @@ mod tests {
             "{:?}",
             clips("calc")
         );
+    }
+
+    #[test]
+    fn text_does_not_repeat_the_principal_box_effects() {
+        for effect in ["opacity:.5", "filter:blur(2px)", "clip-path:inset(2px)"] {
+            let (_, display) = paint_body(
+                "<p>one line of text</p>",
+                &format!("html,body,p{{display:block}} p{{{effect}}}"),
+            );
+            let count = display
+                .list
+                .items()
+                .iter()
+                .filter(|item| matches!(item.command, DisplayCommand::PushStackingContext(_)))
+                .count();
+            assert_eq!(count, 1, "{effect}");
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use render_dom::{Dom, Node, NodeId, NodeKind};
@@ -14,7 +15,7 @@ use super::container::{NoStyleQueries, StyleQueryEnvironment};
 use super::length::{LengthContext, resolve_length_expr};
 use super::properties::{
     expand_columns_shorthand, expand_flex_shorthand, expand_gap_shorthand,
-    expand_grid_axis_shorthand, parse_typed_property,
+    expand_grid_axis_shorthand, parse_typed_property, physical_size,
 };
 use super::selector::{
     ColorGamut, ColorScheme, ContrastPreference, DisplayMode, DynamicRange, Hover, MatchContext,
@@ -497,9 +498,32 @@ struct Priority {
 
 #[derive(Clone, Debug)]
 struct Candidate {
-    priority: Priority,
+    logical_size: Option<String>,
     value: CascadedValue,
     layer_key: Option<GlobalLayerKey>,
+}
+
+/// Unlike edges, both horizontal directions map a logical dimension to
+/// the same physical property. Select a single winner so that revert and
+/// revert-layer roll back declarations under either spelling. Preserve
+/// the winning name for the computed style's authored-property metadata.
+fn add_candidate(
+    candidates: &mut BTreeMap<String, Vec<Candidate>>,
+    name: String,
+    value: CascadedValue,
+    layer_key: Option<GlobalLayerKey>,
+) {
+    let physical = physical_size(&name);
+    let (key, logical_size) = if physical == name {
+        (name, None)
+    } else {
+        (physical.to_owned(), Some(name))
+    };
+    candidates.entry(key).or_default().push(Candidate {
+        logical_size,
+        value,
+        layer_key,
+    });
 }
 
 /// Select cascaded declaration winners for one element.
@@ -1156,14 +1180,14 @@ fn cascade_element_with_origins_impl(
                         source_order,
                         priority,
                     };
-                    candidates.entry(name).or_default().push(Candidate {
-                        priority,
+                    add_candidate(
+                        &mut candidates,
+                        name,
                         value,
-                        layer_key: rule
-                            .layer
+                        rule.layer
                             .as_ref()
                             .map(|layer| global_layer_key(layer, source_index)),
-                    });
+                    );
                 }
             }
             if let Some(started) = decl_started {
@@ -1203,9 +1227,10 @@ fn cascade_element_with_origins_impl(
             source_order,
         };
         for (name, specified_value) in cascaded_declaration(&declaration.name, &declaration.value) {
-            candidates.entry(name).or_default().push(Candidate {
-                priority,
-                value: CascadedValue {
+            add_candidate(
+                &mut candidates,
+                name,
+                CascadedValue {
                     value: specified_value,
                     important: false,
                     origin: CascadeOrigin::UserAgent,
@@ -1221,8 +1246,8 @@ fn cascade_element_with_origins_impl(
                     source_order,
                     priority,
                 },
-                layer_key: None,
-            });
+                None,
+            );
         }
     }
 
@@ -1250,9 +1275,10 @@ fn cascade_element_with_origins_impl(
             source_order,
         };
         for (name, specified_value) in cascaded_declaration(&declaration.name, &declaration.value) {
-            candidates.entry(name).or_default().push(Candidate {
-                priority,
-                value: CascadedValue {
+            add_candidate(
+                &mut candidates,
+                name,
+                CascadedValue {
                     value: specified_value,
                     important: declaration.important,
                     origin: CascadeOrigin::Author,
@@ -1263,17 +1289,15 @@ fn cascade_element_with_origins_impl(
                     source_order,
                     priority,
                 },
-                layer_key: None,
-            });
+                None,
+            );
         }
     }
 
     CascadedStyle {
         properties: candidates
             .into_iter()
-            .filter_map(|(property, candidates)| {
-                select_cascaded_candidate(candidates).map(|value| (property, value))
-            })
+            .filter_map(|(property, candidates)| select_cascaded_candidate(property, candidates))
             .collect(),
     }
 }
@@ -2137,7 +2161,8 @@ pub fn expand_shorthand(name: &str, value: &str) -> Vec<(String, String)> {
 pub(crate) fn is_shorthand(name: &str) -> bool {
     matches!(
         name,
-        "container"
+        "all"
+            | "container"
             | "background"
             | "margin"
             | "padding"
@@ -2213,6 +2238,30 @@ fn cascaded_declaration(name: &str, value: &str) -> Vec<(String, String)> {
 }
 
 fn expanded_declaration(name: &str, value: &str) -> Vec<(String, String)> {
+    if name == "all" {
+        if css_wide_keyword(value).is_none() {
+            return Vec::new();
+        }
+        // CSS Cascade 5 §3.2 excludes direction, unicode-bidi and custom
+        // properties. Each mapped size needs just one cascade candidate.
+        static LONGHANDS: OnceLock<Vec<String>> = OnceLock::new();
+        return LONGHANDS
+            .get_or_init(|| {
+                super::computed::PropertyRegistry::standard_baseline()
+                    .iter()
+                    .map(|(name, _)| name)
+                    .filter(|name| {
+                        !matches!(name.as_str(), "direction" | "unicode-bidi")
+                            && !name.starts_with("--")
+                            && physical_size(name) == name.as_str()
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .iter()
+            .map(|property| (property.clone(), value.to_owned()))
+            .collect();
+    }
     if name.eq_ignore_ascii_case("container") {
         return expand_container_shorthand(value);
     }
@@ -3380,8 +3429,19 @@ fn is_decoration_thickness_token(token: &str) -> bool {
         .is_some_and(|character| character.is_ascii_digit() || matches!(character, '.' | '+' | '-'))
 }
 
-fn select_cascaded_candidate(mut candidates: Vec<Candidate>) -> Option<CascadedValue> {
-    candidates.sort_by_key(|candidate| Reverse(candidate.priority));
+fn select_cascaded_candidate(
+    property: String,
+    mut candidates: Vec<Candidate>,
+) -> Option<(String, CascadedValue)> {
+    candidates.sort_by_key(|candidate| Reverse(candidate.value.priority));
+    // Only a contested dimension needs an early grammar check. A literal
+    // parse error must expose the next candidate. With var(), a failure at
+    // computed-value time must instead unset the winning property.
+    let contested_size = candidates.len() > 1
+        && matches!(
+            property.as_str(),
+            "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height"
+        );
     let mut reverted_origins = HashSet::new();
     let mut reverted_layers = HashSet::new();
 
@@ -3409,7 +3469,14 @@ fn select_cascaded_candidate(mut candidates: Vec<Candidate>) -> Option<CascadedV
                     candidate.layer_key,
                 ));
             }
-            _ => return Some(candidate.value),
+            None if contested_size
+                && matches!(
+                    parse_typed_property(&property, &candidate.value.value),
+                    Some(Err(_))
+                )
+                && !(mentions_variable(&candidate.value.value)
+                    && super::computed::has_valid_variable_reference(&candidate.value.value)) => {}
+            _ => return Some((candidate.logical_size.unwrap_or(property), candidate.value)),
         }
     }
     None

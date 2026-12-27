@@ -86,6 +86,49 @@ fn the_root_direction_sets_the_initial_containing_block_direction() {
 }
 
 #[test]
+fn logical_sizes_constrain_border_boxes_in_both_inline_directions() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body>\
+           <div><div id='ltr'></div></div>\
+           <div style='direction:rtl'><div id='rtl'></div></div></body>",
+        &format!(
+            "{RESET} body > div {{ inline-size:200px; block-size:100px; --offset:5px }} \
+             @supports (inline-size: 1px) and (max-block-size: none) {{ \
+               #ltr, #rtl {{ box-sizing:border-box; padding:4px; border:1px solid; \
+                  inline-size:calc(50% - var(--offset)); block-size:50% }} \
+               #ltr {{ min-inline-size:120px; max-block-size:30px }} \
+               #rtl {{ max-inline-size:80px; min-block-size:60px }} \
+             }}"
+        ),
+        400.0,
+    );
+    assert_eq!(
+        rect(&layout, find(&output.dom, "#ltr")),
+        PhysicalRect::new(0.0, 0.0, 120.0, 30.0)
+    );
+    assert_eq!(
+        rect(&layout, find(&output.dom, "#rtl")),
+        PhysicalRect::new(120.0, 100.0, 80.0, 60.0)
+    );
+}
+
+#[test]
+fn logical_sizes_resolve_relative_to_the_correct_axis() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='parent'><div id='child'></div></div></body>",
+        &format!(
+            "{RESET} #parent {{ width:240px; height:100px; direction:rtl; --inset:5px }} \
+             #child {{ inline-size:calc(50% - var(--inset)); block-size:25% }}"
+        ),
+        400.0,
+    );
+    assert_eq!(
+        rect(&layout, find(&output.dom, "#child")),
+        PhysicalRect::new(125.0, 0.0, 115.0, 25.0)
+    );
+}
+
+#[test]
 fn logical_float_sides_follow_the_declaring_elements_direction() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='rtl'><div id='start'></div><div id='end'></div></div></body>",

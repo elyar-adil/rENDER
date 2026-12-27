@@ -44,6 +44,7 @@ use super::cascade::{
 use super::container::{StyleFeature, StyleQueryEnvironment, parse_container_names};
 use super::properties::{
     Direction, TypedPropertyValue, parse_typed_property, physical_longhand_for_logical,
+    physical_size,
 };
 use super::pseudo::{self, PseudoElement};
 use super::registered::{PropertyRegistration, RegisteredSyntax, SyntaxKind, SyntaxMultiplier};
@@ -184,6 +185,12 @@ impl PropertyRegistry {
             ("min-height", "auto"),
             ("max-width", "none"),
             ("max-height", "none"),
+            ("inline-size", "auto"),
+            ("block-size", "auto"),
+            ("min-inline-size", "auto"),
+            ("min-block-size", "auto"),
+            ("max-inline-size", "none"),
+            ("max-block-size", "none"),
             ("margin-top", "0px"),
             ("margin-right", "0px"),
             ("margin-bottom", "0px"),
@@ -523,6 +530,9 @@ impl ComputedStyle {
     /// call sites already read as "give me the value".
     #[must_use]
     pub fn get(&self, property: &str) -> Option<&ComputedValue> {
+        // Both spellings expose the winning dimension, including values
+        // obtained from the parent by explicit inheritance.
+        let property = physical_size(property);
         if property.starts_with("--") {
             self.custom_properties.get(property)
         } else {
@@ -670,6 +680,7 @@ impl ComputedStyle {
 
     #[must_use]
     pub fn typed(&self, property: &str) -> Option<&TypedPropertyValue> {
+        let property = physical_size(property);
         self.typed_properties
             .get(property)
             .map(AsRef::as_ref)
@@ -1123,6 +1134,21 @@ fn collect_dependencies(stream: &TokenStream, output: &mut BTreeSet<String>) -> 
         }
     }
     true
+}
+
+/// A value with a valid variable reference is grammar-checked after
+/// substitution. Reuse the resolver's argument and fallback validation.
+pub(crate) fn has_valid_variable_reference(css: &str) -> bool {
+    let Ok(stream) = tokenize(css, &ComputationLimits::default()) else {
+        return false;
+    };
+    let mut names = BTreeSet::new();
+    collect_dependencies(&stream, &mut names)
+        && !names.is_empty()
+        && !names.contains("--")
+        && !stream.0.iter().any(|value| {
+            matches!(value, ComponentValue::Token { source, .. } if matches!(source.as_str(), "!" | ";"))
+        })
 }
 
 fn find_cycles(
@@ -2518,9 +2544,7 @@ fn resolve_logical_box_properties(
         if specified.contains(logical_name) {
             specified.insert(physical_name.to_owned());
         }
-        // Track the same rank winner if a supported logical longhand maps
-        // onto a physical size. Unsupported logical size properties do not
-        // reach this branch and this metadata does not implement them.
+        // A winning logical size supersedes any physical attribute hint.
         let bit = physical_size_hint_bit(physical_name);
         if bit != 0 {
             *presentational_size_hints &= !bit;
@@ -2587,11 +2611,25 @@ fn compute_registered_property(
         Some(CssWideKeyword::Unset | CssWideKeyword::Revert | CssWideKeyword::RevertLayer) => {
             unset()
         }
-        None => tokenize(&value.value, limits)
-            .ok()
-            .and_then(|tokens| resolver.substitute(&tokens, 0))
-            .and_then(|tokens| ComputedValue::within_limits(tokens, limits))
-            .or_else(unset),
+        None => {
+            let computed = tokenize(&value.value, limits)
+                .ok()
+                .and_then(|tokens| resolver.substitute(&tokens, 0))
+                .and_then(|tokens| ComputedValue::within_limits(tokens, limits));
+            // A var() fallback may itself produce a CSS-wide keyword.
+            if value.value.contains('(')
+                && let Some(keyword) = computed
+                    .as_ref()
+                    .and_then(|v| css_wide_keyword(&v.parseable_css()))
+            {
+                return match keyword {
+                    CssWideKeyword::Inherit => inherited(),
+                    CssWideKeyword::Initial => initial(),
+                    _ => unset(),
+                };
+            }
+            computed.or_else(unset)
+        }
     }
 }
 
@@ -2785,8 +2823,62 @@ fn nearest_element_ancestor(dom: &Dom, node: NodeId) -> Option<NodeId> {
     None
 }
 
+/// Scoped to one traversal, so registry, limits and registered properties
+/// cannot change. Matching still runs for every element (including :has(),
+/// container queries and hints). Only the pure computed-value step is shared.
+struct StyleEntry {
+    parent: ComputedStyle,
+    cascade: CascadedStyle,
+    result: ComputedStyle,
+}
+
+impl StyleEntry {
+    fn matches(&self, parent: &ComputedStyle, cascade: &CascadedStyle) -> bool {
+        // Explicit inherit can read even non-inherited properties. Retain the
+        // Arc handles for the lifetime of this entry so addresses cannot be
+        // recycled. Full equality includes origin, priority and source order.
+        Arc::ptr_eq(&self.parent.properties, &parent.properties)
+            && Arc::ptr_eq(&self.parent.typed_properties, &parent.typed_properties)
+            && Arc::ptr_eq(
+                &self.parent.inherited_properties,
+                &parent.inherited_properties,
+            )
+            && Arc::ptr_eq(
+                &self.parent.inherited_typed_properties,
+                &parent.inherited_typed_properties,
+            )
+            && Arc::ptr_eq(&self.parent.custom_properties, &parent.custom_properties)
+            && Arc::ptr_eq(
+                &self.parent.invalid_custom_properties,
+                &parent.invalid_custom_properties,
+            )
+            && self.cascade == *cascade
+    }
+}
+
+/// A collision just evicts an entry. Limit retained declaration storage for
+/// pages with large inline data URLs or many one-off declaration lists.
+fn style_slot(parent: &ComputedStyle, cascade: &CascadedStyle) -> Option<usize> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let properties = cascade.properties();
+    if properties.len() > 64 {
+        return None;
+    }
+    let mut budget = 4096_usize;
+    let mut hash = DefaultHasher::new();
+    Arc::as_ptr(&parent.properties).hash(&mut hash);
+    for (name, declaration) in properties {
+        budget = budget.checked_sub(name.len() + declaration.value.len())?;
+        name.hash(&mut hash);
+        declaration.value.hash(&mut hash);
+    }
+    Some(usize::from(hash.finish().to_le_bytes()[0]))
+}
+
 #[allow(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "one shared walk serves the full document and incremental subtree passes"
 )]
 fn compute_styles_for_starts(
@@ -2845,6 +2937,7 @@ fn compute_styles_for_starts(
     });
     let mut stack = starts;
     let mut declaration_cache = DeclarationCache::new();
+    let mut shared = HashMap::<usize, StyleEntry>::new();
     let mut cascade_time = std::time::Duration::ZERO;
     let mut compute_time = std::time::Duration::ZERO;
     let mut pseudo_cascade_time = std::time::Duration::ZERO;
@@ -2885,15 +2978,35 @@ fn compute_styles_for_starts(
                 cascade_time += started.elapsed();
             }
             let compute_started = debug_index.then(std::time::Instant::now);
-            let style = compute_style_with_initials(
-                &cascaded,
-                parent_element.and_then(|parent| styles.get(&parent)),
-                registry,
-                limits,
-                &initials,
-                &registered,
-                &mut declaration_cache,
-            );
+            let parent = parent_element.and_then(|id| styles.get(&id));
+            let slot = parent.and_then(|p| style_slot(p, &cascaded).map(|key| (key, p)));
+            let style = if let Some((key, p)) = slot
+                && let Some(entry) = shared.get(&key)
+                && entry.matches(p, &cascaded)
+            {
+                entry.result.clone()
+            } else {
+                let result = compute_style_with_initials(
+                    &cascaded,
+                    parent,
+                    registry,
+                    limits,
+                    &initials,
+                    &registered,
+                    &mut declaration_cache,
+                );
+                if let Some((key, p)) = slot {
+                    shared.insert(
+                        key,
+                        StyleEntry {
+                            parent: p.clone(),
+                            cascade: cascaded,
+                            result: result.clone(),
+                        },
+                    );
+                }
+                result
+            };
             if let Some(started) = compute_started {
                 compute_time += started.elapsed();
             }
@@ -3110,6 +3223,39 @@ mod tests {
     fn target_id(dom: &render_dom::Dom, selector: &str) -> render_dom::NodeId {
         let selector = parse_selector_list(selector).expect("valid test selector");
         select_all(dom, dom.document(), &selector, &MatchContext::default())[0]
+    }
+
+    #[test]
+    fn repeated_styles_share_storage_without_sharing_mutations_or_crossing_parents() {
+        let output = parse_document(
+            "<!doctype html><div><p id=a></p><p id=b></p><p id=c></p></div><div class=other><p id=d></p></div>",
+        );
+        let sheet = parse_stylesheet(
+            "div {width:11px; --gap:2px} .other {width:22px; --gap:5px} p {width:inherit; margin-left:var(--gap)} p:last-child {height:9px}",
+        );
+        let mut styles = compute_document_styles(
+            &output.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let [a, b, c, d] = ["#a", "#b", "#c", "#d"].map(|id| target_id(&output.dom, id));
+        assert!(Arc::ptr_eq(&styles[&a].properties, &styles[&b].properties));
+        styles
+            .get_mut(&a)
+            .unwrap()
+            .set_animated_property("width", "42px");
+        assert_eq!(styles[&a].get("width").unwrap().css_text(), "42px");
+        assert_eq!(styles[&b].get("width").unwrap().css_text(), "11px");
+        assert_eq!(styles[&b].get("height").unwrap().css_text(), "auto");
+        assert_eq!(styles[&c].get("height").unwrap().css_text(), "9px");
+        assert_eq!(styles[&c].get("margin-left").unwrap().css_text(), "2px");
+        assert_eq!(styles[&d].get("margin-left").unwrap().css_text(), "5px");
+        assert_eq!(styles[&d].get("width").unwrap().css_text(), "22px");
     }
 
     #[test]
@@ -4261,13 +4407,11 @@ mod tests {
         assert!(!styles[&ua_id].dimension_has_presentational_hint("width"));
         assert!(!styles[&plain_id].dimension_has_presentational_hint("height"));
         assert!(!hint.dimension_has_presentational_hint("color"));
-        // Logical size longhands are not supported physical mappings today;
-        // they must not silently modify either computed width or provenance.
         assert!(logical.specified("inline-size") && logical.specified("block-size"));
-        assert_eq!(logical.typed("width"), hint.typed("width"));
-        assert_eq!(logical.typed("height"), hint.typed("height"));
-        assert!(logical.dimension_has_presentational_hint("width"));
-        assert!(logical.dimension_has_presentational_hint("height"));
+        assert_eq!(logical.typed("width").unwrap().to_css(), "90px");
+        assert_eq!(logical.typed("height").unwrap().to_css(), "70px");
+        assert!(!logical.dimension_has_presentational_hint("width"));
+        assert!(!logical.dimension_has_presentational_hint("height"));
 
         let mut sample = hint.clone();
         sample.set_animated_property("opacity", "0.5");
@@ -5226,6 +5370,56 @@ mod tests {
             Some("1"),
             "a higher-specificity normal declaration still beats the starting one"
         );
+    }
+
+    #[test]
+    fn logical_sizes_cascade_as_one_dimension_and_inherit_the_winning_value() {
+        let output = parse_document(
+            "<div id='parent'><div id='child'></div></div>\
+             <div id='rollback'></div><div id='reset'></div>\
+             <div id='syntax'></div><div id='variable'></div>",
+        );
+        let sheet = parse_stylesheet(
+            "@layer defaults { #rollback { inline-size: 80px } } \
+             #parent { direction: rtl; inline-size: 5px; width: 50px; block-size: 35px } \
+             #child { inline-size: var(--missing, inherit); height: inherit; min-width: 3px !important; min-inline-size: 4px } \
+             #rollback { width: 90px; inline-size: revert-layer; block-size: 12px; height: revert } \
+             #reset { direction: rtl; --kept: 6px; inline-size: 30px; max-height: 3px; all: unset; block-size: var(--kept) } \
+             #syntax { width: 11px; inline-size: -1px; inline-size: var(bad); max-block-size: 12px; max-height: auto } \
+             #variable { --bad: -1px; width: 11px; inline-size: var(--bad) }",
+        );
+        let styles = compute_document_styles(
+            &output.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        for (id, logical, physical, expected) in [
+            ("#parent", "inline-size", "width", "50px"),
+            ("#child", "inline-size", "width", "50px"),
+            ("#child", "block-size", "height", "35px"),
+            ("#child", "min-inline-size", "min-width", "3px"),
+            ("#rollback", "inline-size", "width", "80px"),
+            ("#rollback", "block-size", "height", "auto"),
+            ("#reset", "inline-size", "width", "auto"),
+            ("#reset", "block-size", "height", "6px"),
+            ("#reset", "max-block-size", "max-height", "none"),
+            ("#syntax", "inline-size", "width", "11px"),
+            ("#syntax", "max-block-size", "max-height", "12px"),
+            ("#variable", "inline-size", "width", "auto"),
+        ] {
+            let style = &styles[&target_id(&output.dom, id)];
+            for name in [logical, physical] {
+                assert_eq!(style.get(name).unwrap().css_text(), expected, "{id} {name}");
+                assert_eq!(style.typed(name).unwrap().to_css(), expected, "{id} {name}");
+            }
+        }
+        let reset = &styles[&target_id(&output.dom, "#reset")];
+        assert_eq!(reset.get("direction").unwrap().css_text(), "rtl");
     }
 
     /// Logical and physical declarations name the same side, so both the

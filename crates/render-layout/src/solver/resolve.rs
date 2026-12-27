@@ -11,6 +11,9 @@ use crate::solver::IntrinsicSizingRefusal;
 use crate::solver::LayoutDiagnostic;
 use crate::solver::LayoutDiagnosticCode;
 use crate::solver::Solver;
+use crate::tree::FormattingContextKind;
+use crate::tree::FormattingNodeId;
+use crate::tree::FormattingNodeKind;
 use render_css::computed::ComputedStyle;
 use render_css::properties::AutoLengthPercentage;
 use render_css::properties::BorderStyle;
@@ -527,6 +530,83 @@ impl Solver<'_> {
         }
     }
 
+    /// Measure the content box, not this box's own specified width. A
+    /// contribution lookup on the box itself would simply return that width
+    /// and make an intrinsic minimum or maximum have no effect.
+    fn intrinsic_width_limit(
+        &mut self,
+        node: FormattingNodeId,
+        style: Option<&ComputedStyle>,
+        keyword: &Size,
+    ) -> f32 {
+        if super::block::has_inline_size_containment(style) {
+            return 0.0;
+        }
+        let minimum = matches!(keyword, Size::MinContent);
+        let Some(entry) = self.formatting.get(node) else {
+            return 0.0;
+        };
+        if let Some(natural) = self.replaced_size(entry.source, None, None) {
+            return natural.width;
+        }
+        if self.is_table(node) {
+            return self.table_intrinsic_widths(node, style, self.options.viewport.width, minimum);
+        }
+        if !matches!(
+            entry.kind,
+            FormattingNodeKind::BlockContainer {
+                context: FormattingContextKind::Block
+            } | FormattingNodeKind::AtomicInline {
+                context: FormattingContextKind::Block
+            }
+        ) {
+            return if minimum {
+                self.atomic_inline_min_content_width(node)
+            } else {
+                self.atomic_inline_intrinsic_width(node)
+            };
+        }
+        let mut widest = 0.0_f32;
+        for child in entry.children.clone() {
+            if self.is_out_of_flow(child) {
+                continue;
+            }
+            let contribution = if let Some(entry) = self.formatting.get(child)
+                && matches!(entry.kind, FormattingNodeKind::BlockContainer { .. })
+            {
+                // A block's definite width and its outer edges contribute
+                // even when it is empty. Resolve percentage widths against
+                // an indefinite basis to avoid a cyclic contribution.
+                let source = entry.source;
+                let style = entry.style_source.and_then(|id| self.styles.get(&id));
+                let (border, padding) = self.resolve_box_edges(style, 0.0, source);
+                let extras = border.horizontal() + padding.horizontal();
+                let margins = self.resolve_edge(style, "margin-left", 0.0, source)
+                    + self.resolve_edge(style, "margin-right", 0.0, source);
+                let sizing = match style.and_then(|s| s.typed("box-sizing")) {
+                    Some(TypedPropertyValue::BoxSizing(value)) => *value,
+                    _ => BoxSizing::ContentBox,
+                };
+                let width = match self.resolve_node_width(child, style, None, source) {
+                    Some(value) if sizing == BoxSizing::BorderBox => (value - extras).max(0.0),
+                    Some(value) => value,
+                    None if minimum => self.min_content_width(child),
+                    None => self.max_content_width(child),
+                };
+                self.apply_min_max_width(style, width, 0.0, source, extras, sizing, None)
+                    + extras
+                    + margins
+            } else if minimum {
+                self.min_content_width(child)
+            } else {
+                self.max_content_width(child)
+            };
+            widest = widest.max(contribution);
+        }
+        widest
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_min_max_width(
         &mut self,
         style: Option<&ComputedStyle>,
@@ -535,6 +615,7 @@ impl Solver<'_> {
         node: Option<NodeId>,
         non_content: f32,
         box_sizing: BoxSizing,
+        formatting_node: Option<FormattingNodeId>,
     ) -> f32 {
         let to_content_width = |value: f32| match box_sizing {
             BoxSizing::ContentBox => value.max(0.0),
@@ -543,6 +624,9 @@ impl Solver<'_> {
         let min = match style.and_then(|style| style.typed("min-width")) {
             Some(TypedPropertyValue::Size(Size::LengthPercentage(value))) => {
                 to_content_width(self.resolve_length(value, basis, node, "min-width"))
+            }
+            Some(TypedPropertyValue::Size(keyword @ (Size::MinContent | Size::MaxContent))) => {
+                formatting_node.map_or(0.0, |id| self.intrinsic_width_limit(id, style, keyword))
             }
             _ => 0.0,
         };
@@ -555,6 +639,9 @@ impl Solver<'_> {
                     "max-width",
                 )))
             }
+            Some(TypedPropertyValue::MaxSize(MaxSize::Size(
+                keyword @ (Size::MinContent | Size::MaxContent),
+            ))) => formatting_node.map(|id| self.intrinsic_width_limit(id, style, keyword)),
             _ => None,
         };
         // CSS Sizing: a conflicting minimum wins over the maximum. This
@@ -567,6 +654,7 @@ impl Solver<'_> {
         &mut self,
         style: Option<&ComputedStyle>,
         height: f32,
+        intrinsic_height: f32,
         basis: f32,
         basis_definite: bool,
         node: Option<NodeId>,
@@ -586,6 +674,10 @@ impl Solver<'_> {
             {
                 to_content_height(self.resolve_length(value, basis, node, "min-height"))
             }
+            // CSS Sizing 3 §4.2. In unfragmented horizontal flow, both
+            // intrinsic block sizes are the auto content height at the
+            // resolved inline size. This already excludes border/padding.
+            Some(TypedPropertyValue::Size(Size::MinContent | Size::MaxContent)) => intrinsic_height,
             _ => 0.0,
         };
         let max = match style.and_then(|style| style.typed("max-height")) {
@@ -599,6 +691,9 @@ impl Solver<'_> {
                     "max-height",
                 )))
             }
+            Some(TypedPropertyValue::MaxSize(MaxSize::Size(
+                Size::MinContent | Size::MaxContent,
+            ))) => Some(intrinsic_height),
             _ => None,
         };
         max.map_or(height.max(min), |max| height.min(max).max(min))

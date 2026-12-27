@@ -484,6 +484,98 @@ fn border_box_min_max_width_constrain_the_border_box() {
 }
 
 #[test]
+fn intrinsic_block_limits_use_in_flow_contents_and_fixed_grid_tracks() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='min'><div class='child'></div></div>\
+         <div id='max'><div class='child'></div></div>\
+         <div id='grid-min'></div><div id='grid-max'></div>\
+         <div id='empty'><div class='positioned'></div></div></body>",
+        "html, body, div { display:block; margin:0 } .child { height: 65px } \
+         #min, #grid-min { height:0; min-block-size:max-content } \
+         #max, #grid-max, #empty { height:180px; max-height:min-content } \
+         #grid-min, #grid-max { display:grid; grid-template-rows:30px 20px; row-gap:8px } \
+         .positioned { position:absolute; width:100px; height:30px }",
+        400.0,
+    );
+    assert!(layout.diagnostics.is_empty(), "{:?}", layout.diagnostics);
+    for (selector, height) in [
+        ("#min", 65.0),
+        ("#max", 65.0),
+        ("#grid-min", 58.0),
+        ("#grid-max", 58.0),
+        ("#empty", 0.0),
+    ] {
+        assert_eq!(
+            fragment(&layout, find(&output.dom, selector))
+                .rect
+                .size
+                .height,
+            height,
+            "{selector}"
+        );
+    }
+}
+
+#[test]
+fn intrinsic_limits_ignore_the_preferred_size_and_account_for_box_edges_once() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='min'><div></div></div>\
+         <div id='max'><div></div></div><div id='conflict'><div></div></div></body>",
+        "html, body, div { display:block; margin:0 } \
+         body > div { position:absolute; padding:5px; border:1px solid; box-sizing:border-box } \
+         div > div { width:80px; height:45px; padding:4px; margin:0 2px; border:1px solid } \
+         #min { width:0; height:0; min-width:max-content; min-height:max-content } \
+         #max { width:200px; height:200px; max-inline-size:max-content; max-block-size:max-content } \
+         #conflict { width:120px; height:120px; max-width:30px; min-width:min-content; min-height:90px; max-height:max-content }",
+        400.0,
+    );
+    assert!(layout.diagnostics.is_empty(), "{:?}", layout.diagnostics);
+    for selector in ["#min", "#max", "#conflict"] {
+        let size = fragment(&layout, find(&output.dom, selector)).rect.size;
+        assert_eq!(size.width, 106.0, "{selector}");
+        assert_eq!(
+            size.height,
+            if selector == "#conflict" { 90.0 } else { 67.0 },
+            "{selector}"
+        );
+    }
+}
+
+#[test]
+fn intrinsic_limits_on_replaced_content_preserve_the_natural_size() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><img id='logo' src='x.png' width='80' height='55'></body>",
+        "html, body, img { display:block; margin:0 } \
+         img { width:180px; height:155px; max-width:max-content; max-height:max-content }",
+        400.0,
+    );
+    assert_eq!(
+        fragment(&layout, find(&output.dom, "#logo")).rect,
+        PhysicalRect::new(0.0, 0.0, 80.0, 55.0)
+    );
+}
+
+#[test]
+fn intrinsic_inline_limits_distinguish_breaks_and_exclude_positioned_children() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='min'>ab cdef</div>\
+         <div id='max'>ab cdef<div id='floating'></div></div></body>",
+        "html, body, div { display:block; margin:0; font-size:16px } \
+         #min { width:0; min-width:min-content } #max { width:240px; max-width:max-content } \
+         #floating { position:absolute; width:300px }",
+        400.0,
+    );
+    assert_eq!(
+        fragment(&layout, find(&output.dom, "#min")).rect.size.width,
+        32.0
+    );
+    assert_eq!(
+        fragment(&layout, find(&output.dom, "#max")).rect.size.width,
+        6.0 * 8.0 + 4.0 // Six narrow glyphs and one 0.25em proportional space.
+    );
+}
+
+#[test]
 fn block_height_applies_min_max_and_border_box_constraints() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id=min>x</div><div id=max>x</div><div id=conflict></div><div id=border></div></body>",

@@ -12,6 +12,7 @@ use render_dom::NodeId;
 
 use crate::animation::{interpolate_property, timing_function};
 use crate::computed::ComputedStyle;
+use crate::properties::physical_size;
 
 /// Per-document transition state, carried from one render to the next.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -511,7 +512,7 @@ enum PropertyList {
 
 impl TransitionPlan {
     fn from_style(style: &ComputedStyle) -> Self {
-        let properties = split_top_level_commas(
+        let mut properties = split_top_level_commas(
             &style
                 .get("transition-property")
                 .map_or_else(|| "all".to_owned(), |value| value.css_text().to_owned()),
@@ -521,6 +522,17 @@ impl TransitionPlan {
         } else if properties.len() == 1 && properties[0].eq_ignore_ascii_case("none") {
             PropertyList::None
         } else {
+            // A size has a single transition and a physical event name,
+            // even when the list includes both spellings.
+            for name in &mut properties {
+                if !name.starts_with("--") {
+                    name.make_ascii_lowercase();
+                }
+                let physical = physical_size(name);
+                if physical != name {
+                    *name = physical.to_owned();
+                }
+            }
             PropertyList::Named(properties)
         };
         let durations = time_list(
@@ -569,7 +581,7 @@ impl TransitionPlan {
     fn index_for(&self, property: &str) -> usize {
         match &self.properties {
             PropertyList::Named(names) => {
-                names.iter().position(|name| name == property).unwrap_or(0)
+                names.iter().rposition(|name| name == property).unwrap_or(0)
             }
             _ => 0,
         }
@@ -815,6 +827,30 @@ mod tests {
         assert_eq!(events[0].property, "opacity");
         assert!((events[0].elapsed_time - 1.0).abs() < 1.0e-6);
         assert!(!state.has_active());
+    }
+
+    #[test]
+    fn logical_and_physical_size_share_one_transition_and_use_the_last_duration() {
+        let node = NodeId::from_u64(1);
+        let base = |width: &str| {
+            style_with(&[
+                ("inline-size", width),
+                ("transition-property", "width, inline-size"),
+                ("transition-duration", "4s, 1s"),
+                ("transition-timing-function", "linear"),
+            ])
+        };
+        let mut styles = BTreeMap::from([(node, base("0"))]);
+        let mut state = TransitionState::default();
+        sample_transitions(&mut styles, &mut state, 0.0);
+        styles.insert(node, base("80px"));
+        let events = sample_transitions(&mut styles, &mut state, 0.0);
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.property == "width"));
+        styles.insert(node, base("80px"));
+        sample_transitions(&mut styles, &mut state, 0.5);
+        assert_eq!(styles[&node].get("inline-size").unwrap().css_text(), "40px");
+        assert_eq!(styles[&node].typed("width").unwrap().to_css(), "40px");
     }
 
     #[test]

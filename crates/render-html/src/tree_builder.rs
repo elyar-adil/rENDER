@@ -200,16 +200,11 @@ fn normalize_newlines(input: &str) -> Cow<'_, str> {
         return Cow::Borrowed(input);
     }
     let mut output = String::with_capacity(input.len());
-    let mut characters = input.chars().peekable();
-    while let Some(character) = characters.next() {
-        if character == '\r' {
-            if characters.peek() == Some(&'\n') {
-                characters.next();
-            }
-            output.push('\n');
-        } else {
-            output.push(character);
-        }
+    let mut runs = input.split('\r');
+    output.push_str(runs.next().unwrap_or_default());
+    for run in runs {
+        output.push('\n');
+        output.push_str(run.strip_prefix('\n').unwrap_or(run));
     }
     Cow::Owned(output)
 }
@@ -428,19 +423,35 @@ impl<'a> TreeBuilder<'a> {
 
     fn run(&mut self) {
         loop {
+            // The very first token of a fragment can already be a CDATA
+            // section when its context is an SVG or MathML element.
+            self.tokenizer.set_allow_cdata(self.allows_cdata_section());
+            // These insertion modes all delegate character tokens to "in
+            // body". Others (notably "in head" and "after body") need the
+            // tokenizer's usual whitespace boundaries to reprocess tokens.
+            if matches!(
+                self.mode,
+                InsertionMode::InBody
+                    | InsertionMode::InCaption
+                    | InsertionMode::InCell
+                    | InsertionMode::InTemplate
+            ) && let Some(data) = self.tokenizer.take_body_text()
+            {
+                self.process_body_text(data);
+                continue;
+            }
             let token = self.tokenizer.next();
+            // Only the immediately following token can lose a leading LF
+            // after pre, listing, or textarea, even if that token is ignored.
+            if !matches!(token, Token::Character(_)) {
+                self.ignore_next_line_feed = false;
+            }
             let is_eof = token == Token::Eof;
             loop {
                 if self.process(&token) == Action::Consumed {
                     break;
                 }
             }
-            // The "markup declaration open state" (13.2.5.42) needs the
-            // adjusted current node, which the tree builder owns, to decide
-            // whether `<![CDATA[` opens a CDATA section. The tree is only
-            // queried for the next token once the current one is fully
-            // processed, so that is where the answer is pushed in.
-            self.tokenizer.set_allow_cdata(self.allows_cdata_section());
             if is_eof {
                 break;
             }
@@ -926,49 +937,52 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
+    // "A character token that is one of U+0009 CHARACTER TABULATION,
+    // U+000A LINE FEED (LF), U+000C FORM FEED (FF), U+000D CARRIAGE
+    // RETURN (CR), or U+0020 SPACE: Reconstruct the active formatting
+    // elements, if any. Insert the token's character." and "Any other
+    // character token: Reconstruct the active formatting elements, if any.
+    // Insert the token's character."
+    // The two character-token rules differ in one step: "Any other
+    // character token" also sets the frameset-ok flag to "not ok", which
+    // is what makes a document that has produced any content at all
+    // ineligible to become a frameset.
+    fn process_body_text(&mut self, data: &str) {
+        let data = if self.ignore_next_line_feed {
+            self.ignore_next_line_feed = false;
+            data.strip_prefix('\n').unwrap_or(data)
+        } else {
+            data
+        };
+        // "A character token that is U+0000 NULL: Parse error. Ignore
+        // the token." A data-state NULL arrives as its own token, while
+        // a CDATA section can carry one inside a run; either way it is
+        // dropped and does not count as content for the frameset-ok
+        // flag.
+        let data = if data.contains('\0') {
+            self.parse_error(HtmlParseErrorCode::UnexpectedNullCharacter);
+            Cow::Owned(data.replace('\0', ""))
+        } else {
+            Cow::Borrowed(data)
+        };
+        let data = data.as_ref();
+        if !data.is_empty() {
+            self.reconstruct_active_formatting_elements();
+            self.insert_text(data);
+        }
+        if !is_all_html_whitespace(data) {
+            self.frameset_ok = false;
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn process_in_body(&mut self, token: &Token) -> Action {
         match token {
             // A CDATA section is character data (13.2.5.69); `process` maps one
             // that reaches an HTML insertion mode onto the character-token
-            // rules, so the arm is a spelling of the one below.
-            //
-            // "A character token that is one of U+0009 CHARACTER TABULATION,
-            // U+000A LINE FEED (LF), U+000C FORM FEED (FF), U+000D CARRIAGE
-            // RETURN (CR), or U+0020 SPACE: Reconstruct the active formatting
-            // elements, if any. Insert the token's character." and "Any other
-            // character token: Reconstruct the active formatting elements, if any.
-            // Insert the token's character."
-            // The two character-token rules differ in one step: "Any other
-            // character token" also sets the frameset-ok flag to "not ok", which
-            // is what makes a document that has produced any content at all
-            // ineligible to become a frameset.
+            // rules.
             Token::Character(data) | Token::Cdata(data) => {
-                let data = if self.ignore_next_line_feed {
-                    self.ignore_next_line_feed = false;
-                    data.strip_prefix('\n').unwrap_or(data)
-                } else {
-                    data.as_str()
-                };
-                // "A character token that is U+0000 NULL: Parse error. Ignore
-                // the token." A data-state NULL arrives as its own token, while
-                // a CDATA section can carry one inside a run; either way it is
-                // dropped and does not count as content for the frameset-ok
-                // flag.
-                let data = if data.contains('\0') {
-                    self.parse_error(HtmlParseErrorCode::UnexpectedNullCharacter);
-                    Cow::Owned(data.replace('\0', ""))
-                } else {
-                    Cow::Borrowed(data)
-                };
-                let data = data.as_ref();
-                if !data.is_empty() {
-                    self.reconstruct_active_formatting_elements();
-                    self.insert_text(data);
-                }
-                if !is_all_html_whitespace(data) {
-                    self.frameset_ok = false;
-                }
+                self.process_body_text(data);
                 Action::Consumed
             }
             Token::Comment(data) => {
@@ -5324,6 +5338,62 @@ mod tests {
             }
         }
         output
+    }
+
+    #[test]
+    fn body_text_runs_respect_mode_changes_references_and_foreign_content() {
+        let parsed = parse_document(
+            "<!doctype html><head> \r\n汉 a\tb &amp; c\0d<script>x</script> next word \
+             <svg> a\0b </svg><table><caption> c d </caption><tr><td> e f </td></tr></table>",
+        );
+        for (tag, expected) in [
+            ("head", " \n"),
+            ("body", "汉 a\tb & cdx next word  a\u{fffd}b  c d  e f "),
+            ("script", "x"),
+            ("caption", " c d "),
+            ("td", " e f "),
+        ] {
+            let node = find_element(&parsed.dom, parsed.dom.document(), tag).unwrap();
+            assert_eq!(text_content(&parsed.dom, node), expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn leading_lf_is_ignored_only_on_the_immediately_following_token() {
+        for (html, expected) in [
+            ("<pre>\r\na\r b\r\r\nc", "a\n b\n\nc"),
+            ("<listing>&#10;\n a", "\n a"),
+            ("<pre><!--comment-->\n a", "\n a"),
+            ("<pre><b>\n a", "\n a"),
+            ("<textarea></textarea>\n a", "\n a"),
+        ] {
+            let parsed = parse_document(html);
+            assert_eq!(
+                text_content(&parsed.dom, parsed.dom.document()),
+                expected,
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn fragment_context_controls_cdata_from_the_first_token() {
+        for context in [
+            foreign_context(Namespace::Svg, "svg"),
+            foreign_context(Namespace::MathMl, "math"),
+        ] {
+            let parsed = parse_html_fragment_with_scripting(
+                "<![CDATA[a <b> &amp;]]><![cdata[other]]>x",
+                &context,
+                true,
+            );
+            assert_eq!(text_content(&parsed.dom, parsed.fragment), "a <b> &amp;x");
+            assert_eq!(parsed.errors.len(), 1);
+            assert_eq!(
+                parsed.errors[0].code,
+                HtmlParseErrorCode::IncorrectlyOpenedComment
+            );
+        }
     }
 
     #[test]

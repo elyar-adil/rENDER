@@ -80,6 +80,36 @@ pub struct SelectorList {
 }
 
 impl SelectorList {
+    /// True only when a fixed scope and DOM revision determine the matches.
+    /// Dynamic and functional pseudo-classes stay on the full matching path.
+    #[must_use]
+    pub fn depends_only_on_tree(&self) -> bool {
+        self.selectors.iter().all(|selector| {
+            selector.compounds.iter().all(|compound| {
+                compound.pseudo_element.is_none()
+                    && compound.simple.iter().all(|simple| {
+                        matches!(
+                            simple,
+                            SimpleSelector::Class(_)
+                                | SimpleSelector::Id(_)
+                                | SimpleSelector::Attribute(_)
+                                | SimpleSelector::Pseudo(
+                                    PseudoClass::Root
+                                        | PseudoClass::Scope
+                                        | PseudoClass::Empty
+                                        | PseudoClass::FirstChild
+                                        | PseudoClass::LastChild
+                                        | PseudoClass::OnlyChild
+                                        | PseudoClass::FirstOfType
+                                        | PseudoClass::LastOfType
+                                        | PseudoClass::OnlyOfType
+                                )
+                        )
+                    })
+            })
+        })
+    }
+
     #[must_use]
     pub fn selectors(&self) -> &[ComplexSelector] {
         &self.selectors

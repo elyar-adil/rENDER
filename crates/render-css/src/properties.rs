@@ -2049,6 +2049,12 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "min-height",
     "max-width",
     "max-height",
+    "inline-size",
+    "block-size",
+    "min-inline-size",
+    "min-block-size",
+    "max-inline-size",
+    "max-block-size",
     "top",
     "right",
     "bottom",
@@ -2150,6 +2156,12 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
 /// this slice does not parse) and would make the block axis the inline axis, so
 /// it is deliberately out of scope rather than silently approximated.
 pub const LOGICAL_LONGHANDS: &[(&str, &str, &str)] = &[
+    ("inline-size", "width", "width"),
+    ("block-size", "height", "height"),
+    ("min-inline-size", "min-width", "min-width"),
+    ("min-block-size", "min-height", "min-height"),
+    ("max-inline-size", "max-width", "max-width"),
+    ("max-block-size", "max-height", "max-height"),
     ("margin-inline-start", "margin-left", "margin-right"),
     ("margin-inline-end", "margin-right", "margin-left"),
     ("margin-block-start", "margin-top", "margin-top"),
@@ -2224,15 +2236,32 @@ pub const LOGICAL_LONGHANDS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Horizontal writing modes map both directions to the same size axes.
+/// This can be resolved before the cascade, unlike inline start/end edges.
+#[inline]
+pub(crate) fn physical_size(property: &str) -> &str {
+    match property {
+        "inline-size" => "width",
+        "block-size" => "height",
+        "min-inline-size" => "min-width",
+        "min-block-size" => "min-height",
+        "max-inline-size" => "max-width",
+        "max-block-size" => "max-height",
+        _ => property,
+    }
+}
+
 /// The physical longhand a logical box property resolves to for
 /// `horizontal-tb` text in `direction`.
 ///
-/// This is the single mapping rule shared by computed-style resolution and the
-/// tests that pin it. `direction: rtl` swaps only the inline axis; the block
-/// axis remains top/bottom. Returns `None` for every property that is not a
-/// supported logical box longhand.
+/// `direction: rtl` swaps the two inline edges. The block edges and the
+/// physical dimensions stay the same. Returns `None` for every property
+/// that is not a supported logical box longhand.
 #[must_use]
 pub fn physical_longhand_for_logical(property: &str, direction: Direction) -> Option<&'static str> {
+    if !property.contains('-') {
+        return None;
+    }
     let is_rtl = matches!(direction, Direction::Rtl);
     LOGICAL_LONGHANDS.iter().find_map(|&(logical, ltr, rtl)| {
         (logical == property).then_some(if is_rtl { rtl } else { ltr })
@@ -2253,7 +2282,7 @@ pub fn parse_typed_property(
 
     let mut input = ParserInput::new(css);
     let mut parser = Parser::new(&mut input);
-    let parsed = parser.parse_entirely(|input| parse_property(property, input));
+    let parsed = parser.parse_entirely(|input| parse_property(physical_size(property), input));
     Some(parsed.map_err(|error| {
         let detail = match error.kind {
             ParseErrorKind::Custom(value) => value.detail,
@@ -3932,7 +3961,10 @@ fn parse_max_size<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, MaxSize> {
     {
         Ok(MaxSize::None)
     } else {
-        parse_size(input).map(MaxSize::Size)
+        match parse_size(input)? {
+            Size::Auto => Err(input.new_custom_error(())),
+            size => Ok(MaxSize::Size(size)),
+        }
     }
 }
 
@@ -6997,7 +7029,7 @@ mod tests {
     fn logical_box_longhands_parse_and_map_to_physical_sides() {
         use super::{Direction, LOGICAL_LONGHANDS, physical_longhand_for_logical};
 
-        assert_eq!(LOGICAL_LONGHANDS.len(), 24);
+        assert_eq!(LOGICAL_LONGHANDS.len(), 30);
         for &(logical, ltr_target, rtl_target) in LOGICAL_LONGHANDS {
             assert_eq!(
                 physical_longhand_for_logical(logical, Direction::Ltr),
@@ -7017,7 +7049,15 @@ mod tests {
                 "1px"
             };
             assert_eq!(parse(logical, value).kind(), {
-                if logical.starts_with("border-") {
+                if logical.ends_with("-size") {
+                    assert_eq!(super::physical_size(logical), ltr_target);
+                    assert_eq!(ltr_target, rtl_target);
+                    if logical.starts_with("max-") {
+                        "max-size"
+                    } else {
+                        "size"
+                    }
+                } else if logical.starts_with("border-") {
                     if logical.ends_with("-style") {
                         "border-style"
                     } else if logical.ends_with("-color") {

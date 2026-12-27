@@ -1862,10 +1862,12 @@ impl Solver<'_> {
                     entry.source,
                     non_content,
                     box_sizing,
+                    None,
                 )
             } else {
                 self.apply_min_max_height(
                     style.as_ref(),
+                    content,
                     content,
                     self.options.viewport.height,
                     false,
@@ -1918,6 +1920,7 @@ impl Solver<'_> {
                         entry.source,
                         non_content,
                         box_sizing,
+                        None,
                     )
                 } else {
                     specified

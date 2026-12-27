@@ -39,10 +39,11 @@ use std::sync::OnceLock;
 use cssparser::{ParseError, Parser, ParserInput, SourcePosition, Token};
 
 use super::at_rules::{AtRuleSupport, at_rule_support};
-use super::cascade::expand_shorthand;
-use super::computed::PropertyRegistry;
+use super::cascade::{expand_shorthand, is_shorthand, mentions_variable};
+use super::computed::{PropertyRegistry, has_valid_variable_reference};
 use super::properties::{DECLARED_GRAMMARS, parse_typed_property};
 use super::selector::parse_selector_list;
+use super::stylesheet::css_wide_keyword;
 
 /// A feature in a `@supports` condition that this crate cannot answer.
 ///
@@ -161,7 +162,11 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     // over the longhands the cascade actually stores, which is the same
     // expansion the cascade does. An unreadable value expands to nothing, and an
     // empty conjunction is not a supported declaration.
-    let longhands = expand_shorthand(property, value);
+    let property = property.to_ascii_lowercase();
+    if mentions_variable(value) && has_valid_variable_reference(value) {
+        return is_known_property(&property) || is_shorthand(&property);
+    }
+    let longhands = expand_shorthand(&property, value);
     !longhands.is_empty()
         && longhands
             .iter()
@@ -169,6 +174,9 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
 }
 
 fn supports_longhand(property: &str, value: &str) -> bool {
+    if css_wide_keyword(value).is_some() {
+        return is_known_property(property);
+    }
     match parse_typed_property(property, value) {
         // A grammar this engine claims accepted the value, so the declaration
         // survives into the cascade and is supported.
@@ -718,6 +726,26 @@ mod tests {
             evaluate_supports_condition(source),
             SupportsCondition::Invalid
         )
+    }
+
+    #[test]
+    fn logical_sizing_uses_the_physical_grammars_in_feature_queries() {
+        assert!(evaluates("(INLINE-size: calc(50% - 1px))"));
+        assert!(evaluates("(block-size: calc(50% - var(--size, 5px)))"));
+        assert!(!evaluates("(inline-size: var(bad))"));
+        assert!(!evaluates("(unknown-size: var(--size))"));
+        assert!(evaluates("(block-size: auto) and (min-inline-size: 1em)"));
+        assert!(evaluates(
+            "(max-inline-size: none) and (max-block-size: 5%)"
+        ));
+        assert!(evaluates(
+            "(min-block-size: inherit) and (inline-size: revert-layer)"
+        ));
+        assert!(evaluates("(all: unset)"));
+        assert!(!evaluates("(all: 50px)"));
+        assert!(!evaluates("(max-block-size: auto)"));
+        assert!(!evaluates("(min-inline-size: -1px)"));
+        assert!(!evaluates("(block-size: none)"));
     }
 
     /// CSS Conditional Rules 3 §6.1 defines support for a declaration, and

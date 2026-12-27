@@ -2326,6 +2326,7 @@ impl<'a> Solver<'a> {
             source,
             padding + border,
             box_sizing,
+            Some(node_id),
         )
     }
 
@@ -3155,6 +3156,7 @@ impl<'a> Solver<'a> {
             source,
             non_content,
             box_sizing,
+            None,
         ) + non_content
             + margin
     }

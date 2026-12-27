@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use crate::computed::ComputedStyle;
 use crate::properties::{
     CssColor, TransformFunction, TransformList, TypedPropertyValue, parse_typed_property,
+    physical_size,
 };
 use crate::stylesheet::KeyframesRule;
 
@@ -51,7 +52,7 @@ pub fn sample_animations(
         for frame in &rule.keyframes {
             for declaration in &frame.declarations {
                 if !declaration.important {
-                    properties.insert(declaration.name.clone(), ());
+                    properties.insert(physical_size(&declaration.name).to_owned(), ());
                 }
             }
         }
@@ -347,7 +348,9 @@ fn sample_property(
     let mut points = BTreeMap::<u32, String>::new();
     for frame in frames {
         for declaration in &frame.declarations {
-            if !declaration.important && declaration.name.eq_ignore_ascii_case(property) {
+            if !declaration.important
+                && physical_size(&declaration.name).eq_ignore_ascii_case(property)
+            {
                 points.insert(frame.offset, declaration.value.clone());
             }
         }
@@ -422,7 +425,7 @@ fn normalize_zero_length<'a>(property: &str, value: &'a str) -> std::borrow::Cow
 
 fn is_length_property(property: &str) -> bool {
     matches!(
-        property,
+        physical_size(property),
         "width"
             | "height"
             | "min-width"
@@ -817,6 +820,7 @@ mod tests {
                             declarations: vec![
                                 declaration("opacity", "0.5"),
                                 declaration("width", "10px"),
+                                declaration("block-size", "10px"),
                             ],
                         },
                         Keyframe {
@@ -824,6 +828,7 @@ mod tests {
                             declarations: vec![
                                 declaration("opacity", "1"),
                                 declaration("width", "30px"),
+                                declaration("height", "40px"),
                             ],
                         },
                     ],
@@ -837,6 +842,8 @@ mod tests {
             .collect();
         assert_eq!(sampled.get("opacity").map(String::as_str), Some("0.75"));
         assert_eq!(sampled.get("width").map(String::as_str), Some("20px"));
+        assert_eq!(sampled.get("height").map(String::as_str), Some("25px"));
+        assert!(!sampled.contains_key("block-size"));
     }
 
     #[test]
@@ -864,6 +871,10 @@ mod tests {
 
     #[test]
     fn unitless_zero_interpolates_to_a_length() {
+        assert_eq!(
+            interpolate_property("inline-size", "0", "100px", 0.5),
+            Some("50px".to_owned())
+        );
         assert_eq!(
             interpolate_property("width", "0", "100px", 0.5),
             Some("50px".to_owned())

@@ -323,6 +323,28 @@ impl<'a> Tokenizer<'a> {
         self.allow_cdata = allow_cdata;
     }
 
+    /// In HTML insertion modes that process whitespace and non-whitespace
+    /// together, hand the tree builder an input slice instead of allocating a
+    /// token for every word and separator. All delimiters are ASCII so the end
+    /// of the slice is always a UTF-8 boundary. Foreign content, queued tokens
+    /// (including a script's closing tag), and all other states use next().
+    pub(super) fn take_body_text(&mut self) -> Option<&'a str> {
+        if self.content_model != ContentModel::Data
+            || self.allow_cdata
+            || !self.pending.is_empty()
+            || self.emitted_eof
+        {
+            return None;
+        }
+        let remaining = self.remaining();
+        let len = remaining
+            .bytes()
+            .position(|b| matches!(b, b'<' | b'&' | 0))
+            .unwrap_or(remaining.len());
+        self.offset += len;
+        (len > 0).then_some(&remaining[..len])
+    }
+
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Token {
         // One input position can produce several tokens: the script data state
@@ -426,15 +448,16 @@ impl<'a> Tokenizer<'a> {
             }
             Some(_) => {
                 let start = self.offset;
-                while self.offset < self.input.len() {
-                    if self.is_appropriate_end_tag_at_current_offset()
-                        || self.peek_char() == Some('\0')
-                        || (self.content_model == ContentModel::Rcdata
-                            && self.peek_char() == Some('&'))
-                    {
-                        break;
+                let rcdata = self.content_model == ContentModel::Rcdata;
+                // Only ASCII delimiters leave RAWTEXT/RCDATA. Avoid decoding
+                // and checking for an end tag on every scalar in a stylesheet.
+                for byte in self.remaining().bytes() {
+                    match byte {
+                        0 => break,
+                        b'&' if rcdata => break,
+                        b'<' if self.is_appropriate_end_tag_at_current_offset() => break,
+                        _ => self.offset += 1,
                     }
-                    self.bump_char();
                 }
                 Token::Character(self.input[start..self.offset].to_owned())
             }
@@ -480,8 +503,19 @@ impl<'a> Tokenizer<'a> {
                         // "emits" it in the states where neither happens.
                         self.bump_char();
                         self.script_state = ScriptDataState::LessThan;
-                    } else {
+                    } else if character == '\0' {
                         self.push_script_character(&mut data, character);
+                    } else {
+                        // In this state only '<' and NULL need special handling.
+                        // Leave all escape and end-tag decisions to the state
+                        // machine, even when '<' is the last byte.
+                        let remaining = self.remaining();
+                        let len = remaining
+                            .bytes()
+                            .position(|b| matches!(b, b'<' | 0))
+                            .unwrap_or(remaining.len());
+                        data.push_str(&remaining[..len]);
+                        self.offset += len;
                     }
                 }
                 ScriptDataState::LessThan => {
@@ -1016,7 +1050,7 @@ impl<'a> Tokenizer<'a> {
                 self.offset += 2;
                 return self.consume_comment();
             }
-            if self.remaining_starts_ascii_case_insensitive("[CDATA[") {
+            if self.remaining().starts_with("[CDATA[") {
                 return self.consume_cdata_start(less_than_offset);
             }
             self.error_at(
@@ -1441,6 +1475,17 @@ impl<'a> Tokenizer<'a> {
         };
         let mut value = String::new();
         loop {
+            if let Some(delimiter) = quote {
+                // Only a matching quote, a reference or NULL can interrupt a
+                // quoted value. Copy ordinary bytes together, even across LF.
+                let remaining = self.remaining();
+                let len = remaining
+                    .bytes()
+                    .position(|b| matches!(b, b'&' | 0) || char::from(b) == delimiter)
+                    .unwrap_or(remaining.len());
+                value.push_str(&remaining[..len]);
+                self.offset += len;
+            }
             let Some(character) = self.peek_char() else {
                 self.error_at(self.offset, HtmlParseErrorCode::EofInTag);
                 break;
@@ -1992,7 +2037,7 @@ impl<'a> Tokenizer<'a> {
         after_open[name.len()..]
             .chars()
             .next()
-            .is_none_or(|character| {
+            .is_some_and(|character| {
                 is_ascii_whitespace(character) || matches!(character, '/' | '>')
             })
     }
@@ -2438,6 +2483,53 @@ mod tests {
         assert_eq!(doctype.system_id.as_deref(), Some("legacy.dtd"));
         assert_eq!(tokens[1], Token::Comment("ok".to_owned()));
         assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn incomplete_raw_text_end_tags_remain_text_at_eof() {
+        for (model, tag) in [
+            (ContentModel::RawText, "style"),
+            (ContentModel::Rcdata, "title"),
+        ] {
+            let input = format!("字<é</{tag}");
+            let mut tokenizer = Tokenizer::new(&input);
+            tokenizer.switch_to(model, Some(tag));
+            assert_eq!(tokenizer.next(), Token::Character(input.clone()));
+            assert_eq!(tokenizer.next(), Token::Eof);
+            assert_eq!(tokenizer.errors().len(), 1);
+            assert_eq!(
+                tokenizer.errors()[0].code,
+                HtmlParseErrorCode::EofInElementThatCanContainOnlyText
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_value_runs_stop_at_references_nulls_and_their_own_quote() {
+        let input = "<x a='中\"<&amp;\0ß\n💡' b=\"x'&y\">";
+        let mut tokenizer = Tokenizer::new(input);
+        let Token::StartTag(tag) = tokenizer.next() else {
+            panic!("expected x");
+        };
+        assert_eq!(tag.attributes[0].value, "中\"<&\u{fffd}ß\n💡");
+        assert_eq!(tag.attributes[1].value, "x'&y");
+        assert_eq!(tokenizer.errors().len(), 1);
+        assert_eq!(
+            tokenizer.errors()[0].code,
+            HtmlParseErrorCode::UnexpectedNullCharacter
+        );
+        assert_eq!(tokenizer.errors()[0].offset, input.find('\0').unwrap());
+    }
+
+    #[test]
+    fn script_runs_preserve_multibyte_text_and_null_diagnostics() {
+        let (tokens, errors) = tokenize_script("汉😀<2\0<!--文-->ß</sCrIPt>");
+        assert_eq!(
+            tokens[0],
+            Token::Character("汉😀<2\u{fffd}<!--文-->ß".to_owned())
+        );
+        assert!(matches!(&tokens[1], Token::EndTag(tag) if tag.name == "script"));
+        assert_eq!(errors, [HtmlParseErrorCode::UnexpectedNullCharacter]);
     }
 
     #[test]

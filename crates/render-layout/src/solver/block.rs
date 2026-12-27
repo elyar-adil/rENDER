@@ -585,6 +585,7 @@ impl Solver<'_> {
             node.source,
             non_content,
             box_sizing,
+            Some(node_id),
         );
         if context == FormattingContextKind::Table && forced_content_width.is_none() {
             // CSS 2.1 §17.5.2.2 and §17.5.2.5: a `display: table` box is sized
@@ -1201,6 +1202,7 @@ impl Solver<'_> {
                 let min_height = self.apply_min_max_height(
                     style,
                     0.0,
+                    flow_height.max(0.0),
                     containing.size.height,
                     containing_height_definite,
                     node.source,
@@ -1313,9 +1315,22 @@ impl Solver<'_> {
         } else {
             auto_height
         };
+        // Replaced content has no in-flow child fragments to measure.
+        // Its natural dimensions supply intrinsic limits independently
+        // of a preferred size that the limits may override.
+        let intrinsic_height = if replaced_size.is_some()
+            && (style.is_some_and(|s| s.specified("min-height") || s.specified("max-height")))
+            && !has_size_containment(style)
+        {
+            self.replaced_size(node.source, None, None)
+                .map_or(auto_height, |natural| natural.height)
+        } else {
+            auto_height
+        };
         let content_height = self.apply_min_max_height(
             style,
             specified_content_height.unwrap_or(auto_height),
+            intrinsic_height,
             containing.size.height,
             containing_height_definite,
             node.source,

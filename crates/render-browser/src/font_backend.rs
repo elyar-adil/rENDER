@@ -833,12 +833,14 @@ const FALLBACK_FAMILIES: &[&str] = &[
 /// this one walk, which is the mechanism that stops them disagreeing.
 #[derive(Clone, Copy, Debug)]
 struct CharMetrics {
+    glyph: GlyphId,
     advance: f32,
     ascent: f32,
     descent: f32,
 }
 
 struct ResolvedInstance {
+    id: FontInstanceId,
     /// The families §5 walked, each narrowed to the face it chose and to the
     /// synthesis §2.8 permits for it.
     walk: FamilyWalk,
@@ -1429,6 +1431,7 @@ impl SystemFontBackend {
             (
                 id,
                 Arc::new(ResolvedInstance {
+                    id,
                     walk: state.table.walk(request),
                     characters: RwLock::new(HashMap::new()),
                     metrics: RwLock::new(HashMap::new()),
@@ -1516,6 +1519,7 @@ impl SystemFontBackend {
         let resolved = if let Some((font, _, _)) = self.face_for(instance, character) {
             let (ascent, descent) = line_metrics(&font, font_size);
             Some(CharMetrics {
+                glyph: GlyphId(character as u32),
                 advance: advance_of(&font, character, font_size),
                 ascent,
                 descent,
@@ -1524,17 +1528,22 @@ impl SystemFontBackend {
             self.missing_glyph_face().map(|missing| {
                 let (ascent, descent) = line_metrics(&missing, font_size);
                 CharMetrics {
+                    glyph: GlyphId(MISSING_GLYPH),
                     advance: missing_advance(&missing, font_size),
                     ascent,
                     descent,
                 }
             })
         };
-        instance
+        // A page can animate through arbitrarily many distinct font sizes.
+        // Retain a bounded working set and compute other entries on demand.
+        let mut cache = instance
             .metrics
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, resolved);
+            .unwrap_or_else(PoisonError::into_inner);
+        if cache.len() < 16_384 {
+            cache.insert(key, resolved);
+        }
         resolved
     }
 
@@ -1821,26 +1830,17 @@ impl TextShaper for SystemFontBackend {
         }
         let instance = self.resolve(font);
         let mut x = origin.x;
-        let mut glyphs = Vec::new();
+        let mut glyphs = Vec::with_capacity(text.chars().count());
         for character in text.chars() {
-            let (glyph, advance) = if let Some((loaded, _, _)) = self.face_for(&instance, character)
-            {
-                (
-                    GlyphId(character as u32),
-                    advance_of(&loaded, character, font_size),
-                )
-            } else {
-                let Some(missing) = self.missing_glyph_face() else {
-                    continue;
-                };
-                (GlyphId(MISSING_GLYPH), missing_advance(&missing, font_size))
+            let Some(metrics) = self.char_metrics(&instance, character, font_size) else {
+                continue;
             };
             glyphs.push(GlyphInstance {
-                glyph,
+                glyph: metrics.glyph,
                 position: PhysicalPoint { x, y: origin.y },
-                advance,
+                advance: metrics.advance,
             });
-            x += advance;
+            x += metrics.advance;
         }
         if let Some(started) = started {
             STAT_SHAPE_NANOS.fetch_add(
@@ -1854,7 +1854,7 @@ impl TextShaper for SystemFontBackend {
             // that produced it. A face arriving between two runs gives the second
             // run a different id, so the second run cannot be painted with the
             // first run's glyphs.
-            font: self.instance_id_for(font),
+            font: instance.id,
             font_size,
             color,
             glyphs,
@@ -1940,10 +1940,8 @@ impl TextPainter for SystemFontBackend {
     fn measure(&self, text: &str, size: f32) -> f32 {
         let instance = self.resolve(&FontRequest::initial());
         text.chars()
-            .map(|character| {
-                self.face_for(&instance, character)
-                    .map_or(0.0, |(font, _, _)| advance_of(&font, character, size))
-            })
+            .filter_map(|ch| self.char_metrics(&instance, ch, size))
+            .map(|metrics| metrics.advance)
             .sum()
     }
 
@@ -1968,37 +1966,20 @@ impl TextPainter for SystemFontBackend {
         let instance = self.resolve(&FontRequest::initial());
         let mut x = origin.x;
         for character in text.chars() {
-            let Some((loaded, embolden, shear_degrees)) = self.face_for(&instance, character)
-            else {
+            let Some(metrics) = self.char_metrics(&instance, character, size) else {
                 continue;
             };
-            let (metrics, coverage) = loaded.rasterize(character, size);
-            let (Ok(width), Ok(height)) =
-                (u32::try_from(metrics.width), u32::try_from(metrics.height))
-            else {
-                continue;
-            };
-            let mut coverage = if embolden {
-                dilate_coverage(&coverage, width, height, SYNTHETIC_BOLD_DILATION_PX)
-            } else {
-                coverage
-            };
-            if shear_degrees.abs() > f32::EPSILON
-                && let Some(sheared) = shear_coverage(&coverage, width, height, shear_degrees)
-            {
-                coverage = sheared;
+            if let Some(mask) = self.shared_mask(instance.id, metrics.glyph, size) {
+                let top = origin.y + metrics.ascent - mask.top as f32;
+                canvas.blend_mask(
+                    (x.round() as i32).saturating_add(mask.left),
+                    top.round() as i32,
+                    mask.width,
+                    &mask.coverage,
+                    color,
+                );
             }
-            let (ascent, _) = line_metrics(&loaded, size);
-            let glyph_height = i32::try_from(metrics.height).unwrap_or(i32::MAX);
-            let top = origin.y + ascent - metrics.ymin.saturating_add(glyph_height) as f32;
-            canvas.blend_mask(
-                x.round() as i32 + metrics.xmin,
-                top.round() as i32,
-                width,
-                &coverage,
-                color,
-            );
-            x += metrics.advance_width;
+            x += metrics.advance;
         }
     }
 }
