@@ -734,6 +734,7 @@ struct BlockResult {
     reason = "each flag is one independent margin edge of the item"
 )]
 struct FlexItem {
+    trim: render_css::properties::MarginTrim,
     node: FormattingNodeId,
     source: Option<NodeId>,
     order: i32,

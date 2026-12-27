@@ -1247,6 +1247,49 @@ fn br_still_creates_a_line_when_collapsible_text_is_empty() {
 }
 
 #[test]
+fn flex_margin_trim_runs_before_grow_and_shrink_distribution() {
+    for width in [55, 170] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><main><div></div></main></body>",
+            &format!(
+                "html,body,div {{display:block;margin:0}} main {{display:flex;width:120px;margin-trim:inline}} div {{width:{width}px;flex:1 1 auto;margin-inline:15px;height:10px}}"
+            ),
+            300.0,
+        );
+        assert_eq!(
+            fragment(&layout, find(&output.dom, "div")).rect,
+            PhysicalRect::new(0.0, 0.0, 120.0, 10.0)
+        );
+    }
+}
+
+#[test]
+fn flex_margin_trim_uses_each_line_edges_and_keeps_interior_spacing() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><main><div id='a'></div><div id='b'></div><div id='c'></div><div id='d'></div></main></body>",
+        "html,body,div {display:block;margin:0} main {display:flex;width:100px;flex-wrap:wrap;margin-trim:block inline} div {width:40px;height:20px;margin:5px 10px}",
+        300.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#a"), PhysicalRect::new(0.0, 0.0, 40.0, 20.0));
+    assert_eq!(rect("#b"), PhysicalRect::new(60.0, 0.0, 40.0, 20.0));
+    assert_eq!(rect("#c"), PhysicalRect::new(0.0, 30.0, 40.0, 20.0));
+    assert_eq!(rect("#d"), PhysicalRect::new(60.0, 30.0, 40.0, 20.0));
+}
+
+#[test]
+fn flex_margin_trim_respects_order_reverse_and_rtl() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><main><div id='a'></div><div id='b'></div></main></body>",
+        "html,body,div {display:block;margin:0} main {display:flex;width:120px;direction:rtl;flex-direction:row-reverse;margin-trim:inline-start} div {width:30px;height:12px;margin-right:10px} #a {order:2;flex-grow:1}",
+        300.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#b"), PhysicalRect::new(0.0, 0.0, 30.0, 12.0));
+    assert_eq!(rect("#a"), PhysicalRect::new(40.0, 0.0, 80.0, 12.0));
+}
+
+#[test]
 fn grid_margin_trim_preserves_inner_edges_and_uses_container_direction() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>",

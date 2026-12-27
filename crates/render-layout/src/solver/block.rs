@@ -1019,6 +1019,16 @@ impl Solver<'_> {
                 // without either being counted twice.
                 let mut cursor_y = content_y;
                 let mut pending = MarginStrut::ZERO;
+                // CSS Box 4: trim the adjoining group at each requested edge,
+                // including empty boxes that collapse through. The container's
+                // own margins never participate in this trimming.
+                let child_trim = match style.and_then(|s| s.typed("margin-trim")) {
+                    Some(TypedPropertyValue::MarginTrim(value)) => *value,
+                    _ => MarginTrim::default(),
+                };
+                let trim_start = child_trim.contains(MarginTrim::BLOCK_START);
+                let trim_end = child_trim.contains(MarginTrim::BLOCK_END);
+                let mut trailing_group = 0;
                 let mut children = Vec::new();
                 let mut floats = Vec::new();
                 let mut last_in_flow: Option<BlockResult> = None;
@@ -1134,9 +1144,27 @@ impl Solver<'_> {
                             // top margin above its border edge. Reposition it
                             // to the collapsed group of that margin and the
                             // pending margins from preceding siblings.
-                            let child_top = MarginStrut::from_margin(result.margin_top);
+                            let trimming_top =
+                                trim_start && all_in_flow_collapse_through && !had_clearance;
+                            let child_top = if trimming_top {
+                                self.trim_block_edges(
+                                    result.fragment,
+                                    true,
+                                    result.collapses_through,
+                                );
+                                MarginStrut::ZERO
+                            } else {
+                                MarginStrut::from_margin(result.margin_top)
+                            };
                             let collapsed_top = pending.merge(child_top).value();
-                            let shift = collapsed_top - result.margin_top;
+                            let shift = if trimming_top && result.collapses_through {
+                                // A through-collapsed result reports the merged
+                                // strut, not the position of the empty border.
+                                self.fragment_outer_rect(result.fragment)
+                                    .map_or(0.0, |rect| cursor_y - rect.origin.y)
+                            } else {
+                                collapsed_top - result.margin_top
+                            };
                             if shift != 0.0 {
                                 self.translate_fragment_subtree_for_margin(
                                     result.fragment,
@@ -1156,6 +1184,7 @@ impl Solver<'_> {
                                     first_in_flow_had_clearance = had_clearance;
                                 }
                                 pending = MarginStrut::from_margin(result.margin_bottom);
+                                trailing_group = children.len() - 1;
                             }
                             last_in_flow = Some(result);
                             in_flow_count += 1;
@@ -1189,6 +1218,7 @@ impl Solver<'_> {
                         ) {
                             floats.push(area);
                             children.push(fragment);
+                            trailing_group = children.len();
                         }
                     }
                     if spans {
@@ -1196,6 +1226,23 @@ impl Solver<'_> {
                         set_start = children.len();
                         set_top = cursor_y;
                     }
+                }
+                if trim_end {
+                    // Only the last nonempty child's bottom edge and the
+                    // following through-collapsed boxes adjoin block-end.
+                    // An interior sibling margin was already consumed above.
+                    for (offset, &id) in children[trailing_group..].iter().enumerate() {
+                        let through = offset > 0 || all_in_flow_collapse_through;
+                        self.trim_block_edges(id, through, true);
+                        if through && let Some(rect) = self.fragment_outer_rect(id) {
+                            self.translate_fragment_subtree_for_margin(
+                                id,
+                                0.0,
+                                cursor_y - rect.origin.y,
+                            );
+                        }
+                    }
+                    pending = MarginStrut::ZERO;
                 }
                 if track_static_y && in_flow_count > 0 && !all_in_flow_collapse_through {
                     // Positioned children after the last normal-flow child
@@ -1656,6 +1703,19 @@ impl Solver<'_> {
             outer_height: height,
             flow_height: height,
         })
+    }
+
+    fn trim_block_edges(&mut self, id: FragmentId, top: bool, bottom: bool) {
+        if let Some(FragmentKind::Box(geometry)) =
+            self.fragment_mut(id).map(|fragment| &mut fragment.kind)
+        {
+            if top {
+                geometry.margin.top = 0.0;
+            }
+            if bottom {
+                geometry.margin.bottom = 0.0;
+            }
+        }
     }
 
     pub(super) fn source_is_out_of_flow(&self, source: Option<NodeId>) -> bool {

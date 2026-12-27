@@ -21,6 +21,50 @@ fn rect(layout: &LayoutOutput, source: NodeId) -> PhysicalRect {
 }
 
 #[test]
+fn margin_trim_removes_adjoining_groups_but_retains_parent_and_sibling_margins() {
+    for edge in ["", "padding-block:3px", "display:flow-root"] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='parent'><div id='first'></div><div id='a'></div><div id='b'></div><div id='last'></div></div><div id='after'></div></body>",
+            &format!(
+                "{RESET} #parent {{ margin:7px 0 11px; margin-trim:block; {edge} }}
+             #first,#last {{ margin:55px 0 -9px; height:0 }}
+             #a {{ margin:25px 0 12px; height:20px }}
+             #b {{ margin:8px 0 30px; height:15px }} #after {{height:1px}}"
+            ),
+            300.0,
+        );
+        let rect = |selector| rect(&layout, find(&output.dom, selector));
+        let padding = if edge.starts_with("padding") {
+            3.0
+        } else {
+            0.0
+        };
+        assert_eq!(rect("#parent").origin.y, 7.0);
+        assert_eq!(rect("#first").origin.y, 7.0 + padding);
+        assert_eq!(rect("#a").origin.y, 7.0 + padding);
+        assert_eq!(rect("#b").origin.y, 39.0 + padding);
+        assert_eq!(rect("#last").origin.y, 54.0 + padding);
+        assert_eq!(rect("#after").origin.y, 65.0 + 2.0 * padding);
+    }
+}
+
+#[test]
+fn margin_trim_at_one_edge_preserves_the_opposite_group() {
+    for (edge, top, after) in [("block-start", 5.0, 60.0), ("block-end", 25.0, 52.0)] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='outer'><div id='inner'></div></div><div id='after'></div></body>",
+            &format!(
+                "{RESET} #outer {{ margin:5px 0 7px; margin-trim:{edge} }}
+             #inner {{ margin:25px 0 35px; height:20px }} #after {{height:2px}}"
+            ),
+            300.0,
+        );
+        assert_eq!(rect(&layout, find(&output.dom, "#inner")).origin.y, top);
+        assert_eq!(rect(&layout, find(&output.dom, "#after")).origin.y, after);
+    }
+}
+
+#[test]
 fn adjacent_siblings_collapse_to_the_largest_positive_margin() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='a'></div><div id='b'></div></body>",

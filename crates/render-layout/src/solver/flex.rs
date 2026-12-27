@@ -23,10 +23,41 @@ use render_css::properties::FlexBasis;
 use render_css::properties::FlexDirection;
 use render_css::properties::FlexWrap;
 use render_css::properties::JustifyContent;
+use render_css::properties::MarginTrim;
 use render_css::properties::MaxSize;
 use render_css::properties::Size;
 use render_css::properties::TypedPropertyValue;
 use render_dom::NodeId;
+
+fn requested_trim(style: Option<&ComputedStyle>) -> MarginTrim {
+    match style.and_then(|s| s.typed("margin-trim")) {
+        Some(TypedPropertyValue::MarginTrim(trim)) => *trim,
+        _ => MarginTrim::default(),
+    }
+}
+
+/// CSS Box 4: an item touches a main edge within its own line and
+/// a cross edge only when its line touches that container edge.
+fn trim_at_edges(
+    mut trim: MarginTrim,
+    horizontal: bool,
+    reverse: bool,
+    index: usize,
+    count: usize,
+) -> MarginTrim {
+    let (start, end) = if horizontal {
+        (MarginTrim::INLINE_START, MarginTrim::INLINE_END)
+    } else {
+        (MarginTrim::BLOCK_START, MarginTrim::BLOCK_END)
+    };
+    if index != 0 {
+        trim.remove(if reverse { end } else { start });
+    }
+    if index + 1 != count {
+        trim.remove(if reverse { start } else { end });
+    }
+    trim
+}
 
 /// Physical alignment of a flex container's static-position rectangle for an
 /// out-of-flow child's margin box. It is not a positioning containing block.
@@ -576,6 +607,7 @@ impl Solver<'_> {
             depth,
             container_style,
             container_source,
+            requested_trim(container_style),
         )
     }
 
@@ -618,6 +650,11 @@ impl Solver<'_> {
         });
         let mut lines: Vec<Vec<FormattingNodeId>> = vec![Vec::new()];
         let mut line_width = 0.0;
+        let trim = requested_trim(container_style);
+        let reverse = matches!(
+            container_style.and_then(|s| s.typed("flex-direction")),
+            Some(TypedPropertyValue::FlexDirection(FlexDirection::RowReverse))
+        );
         for node in ordered {
             let source = self.formatting.get(node).and_then(|node| node.source);
             let style = self
@@ -640,16 +677,27 @@ impl Solver<'_> {
             // CSS Flexbox §9.3: collect items into lines using their outer
             // hypothetical main sizes, not the unclamped flex bases.
             let outer = (basis + extras).max(0.0).clamp(minimum, maximum);
+            // A candidate may trim its end edge for the fit test. Once
+            // another item follows it that end margin becomes interior.
+            let (start, end) = self.flex_wrap_trim(
+                style,
+                source,
+                containing.size.width,
+                trim,
+                true,
+                reverse,
+                is_rtl(container_style),
+            );
             let next_width = if lines.last().is_some_and(Vec::is_empty) {
-                outer
+                outer - start
             } else {
                 line_width + column_gap + outer
             };
-            if next_width > containing.size.width
+            if next_width - end > containing.size.width
                 && lines.last().is_some_and(|line| !line.is_empty())
             {
                 lines.push(Vec::new());
-                line_width = outer;
+                line_width = outer - start;
             } else {
                 line_width = next_width;
             }
@@ -657,7 +705,7 @@ impl Solver<'_> {
         }
 
         let mut laid_out = Vec::with_capacity(lines.len());
-        for line in &lines {
+        for (index, line) in lines.iter().enumerate() {
             // A line is sized against the full inline size. The cross size is
             // initially intrinsic; after all lines have been measured a
             // definite container can distribute extra cross space to them.
@@ -670,6 +718,7 @@ impl Solver<'_> {
                 depth,
                 container_style,
                 container_source,
+                trim_at_edges(trim, false, wrap_reverse, index, lines.len()),
             );
             laid_out.push((fragments, height));
         }
@@ -765,6 +814,13 @@ impl Solver<'_> {
         let mut columns: Vec<Vec<FormattingNodeId>> = vec![Vec::new()];
         let mut column_widths = vec![0.0_f32];
         let mut column_height = 0.0;
+        let trim = requested_trim(container_style);
+        let reverse = matches!(
+            container_style.and_then(|s| s.typed("flex-direction")),
+            Some(TypedPropertyValue::FlexDirection(
+                FlexDirection::ColumnReverse
+            ))
+        );
         for node in ordered {
             let source = self.formatting.get(node).and_then(|node| node.source);
             let style = self
@@ -786,17 +842,26 @@ impl Solver<'_> {
                 vertical_extras,
             );
             let outer_height = (basis + vertical_extras).max(0.0).clamp(minimum, maximum);
+            let (start, end) = self.flex_wrap_trim(
+                style,
+                source,
+                containing.size.width,
+                trim,
+                false,
+                reverse,
+                false,
+            );
             let next_height = if columns.last().is_some_and(Vec::is_empty) {
-                outer_height
+                outer_height - start
             } else {
                 column_height + row_gap + outer_height
             };
-            if next_height > specified_height
+            if next_height - end > specified_height
                 && columns.last().is_some_and(|column| !column.is_empty())
             {
                 columns.push(Vec::new());
                 column_widths.push(0.0);
-                column_height = outer_height;
+                column_height = outer_height - start;
             } else {
                 column_height = next_height;
             }
@@ -810,6 +875,38 @@ impl Solver<'_> {
                 .push(node);
         }
 
+        // Cross-axis edge adjacency becomes known only after the last
+        // column has been collected.
+        if trim.contains(MarginTrim::INLINE_START) || trim.contains(MarginTrim::INLINE_END) {
+            for (index, column) in columns.iter().enumerate() {
+                let edges = trim_at_edges(trim, true, wrap_reverse, index, columns.len());
+                if edges.contains(MarginTrim::INLINE_START)
+                    || edges.contains(MarginTrim::INLINE_END)
+                {
+                    let mut widest = 0.0_f32;
+                    for &node in column {
+                        let entry = self.formatting.get(node);
+                        let source = entry.and_then(|n| n.source);
+                        let style = entry
+                            .and_then(|n| n.style_source)
+                            .and_then(|id| self.styles.get(&id));
+                        let (start, end) = self.flex_wrap_trim(
+                            style,
+                            source,
+                            containing.size.width,
+                            edges,
+                            true,
+                            false,
+                            is_rtl(container_style),
+                        );
+                        let width = self.intrinsic_flex_size(node, true, containing.size.width, 0)
+                            + self.flex_outer_extras(style, true, containing.size.width, source);
+                        widest = widest.max(width - start - end);
+                    }
+                    column_widths[index] = widest;
+                }
+            }
+        }
         let total_width = column_widths.iter().sum::<f32>()
             + column_gap * count_as_f32(columns.len().saturating_sub(1));
         let free_cross = (containing.size.width - total_width).max(0.0);
@@ -826,7 +923,8 @@ impl Solver<'_> {
         let cross_reverse = wrap_reverse != container_rtl;
         let mut cursor = offset;
         let mut fragments = Vec::new();
-        for (column, natural_width) in columns.into_iter().zip(column_widths) {
+        let count = columns.len();
+        for (index, (column, natural_width)) in columns.into_iter().zip(column_widths).enumerate() {
             let width = natural_width + extra_per_column;
             let x = if cross_reverse {
                 containing.origin.x + used_width - cursor - width
@@ -842,6 +940,7 @@ impl Solver<'_> {
                 depth,
                 container_style,
                 container_source,
+                trim_at_edges(trim, true, wrap_reverse, index, count),
             );
             fragments.extend(column_fragments);
             cursor += width + column_gap + extra_gap;
@@ -880,6 +979,7 @@ impl Solver<'_> {
         depth: usize,
         container_style: Option<&ComputedStyle>,
         container_source: Option<NodeId>,
+        line_trim: MarginTrim,
     ) -> (Vec<FragmentId>, f32) {
         let direction = match container_style.and_then(|style| style.typed("flex-direction")) {
             Some(TypedPropertyValue::FlexDirection(value)) => *value,
@@ -986,6 +1086,7 @@ impl Solver<'_> {
                     order,
                     grow,
                     shrink,
+                    trim: MarginTrim::default(),
                     base_outer,
                     base_content: basis,
                     outer_extras: extras,
@@ -1003,7 +1104,8 @@ impl Solver<'_> {
             })
             .collect::<Vec<_>>();
         items.sort_by_key(|item| item.order);
-        for item in &mut items {
+        let count = items.len();
+        for (index, item) in items.iter_mut().enumerate() {
             let node = item.node;
             let source = item.source;
             let style = self
@@ -1012,6 +1114,45 @@ impl Solver<'_> {
                 .and_then(|node| node.style_source)
                 .and_then(|source| self.styles.get(&source))
                 .cloned();
+            if line_trim != MarginTrim::default() {
+                item.trim = trim_at_edges(line_trim, horizontal, main_reverse, index, count);
+                let (start, end) = self.flex_wrap_trim(
+                    style.as_ref(),
+                    source,
+                    containing.size.width,
+                    item.trim,
+                    horizontal,
+                    main_reverse,
+                    container_rtl,
+                );
+                item.outer_extras -= start + end;
+                item.base_outer = item.base_content + item.outer_extras;
+                let (before, after, cross_before, cross_after) = if horizontal {
+                    (
+                        MarginTrim::INLINE_START,
+                        MarginTrim::INLINE_END,
+                        MarginTrim::BLOCK_START,
+                        MarginTrim::BLOCK_END,
+                    )
+                } else {
+                    (
+                        MarginTrim::BLOCK_START,
+                        MarginTrim::BLOCK_END,
+                        MarginTrim::INLINE_START,
+                        MarginTrim::INLINE_END,
+                    )
+                };
+                item.auto_main_before &=
+                    !item
+                        .trim
+                        .contains(if main_reverse { after } else { before });
+                item.auto_main_after &=
+                    !item
+                        .trim
+                        .contains(if main_reverse { before } else { after });
+                item.auto_cross_before &= !item.trim.contains(cross_before);
+                item.auto_cross_after &= !item.trim.contains(cross_after);
+            }
             let (minimum, maximum, automatic_minimum) = self.flex_main_outer_bounds(
                 node,
                 style.as_ref(),
@@ -1032,6 +1173,7 @@ impl Solver<'_> {
                     ratio,
                     horizontal,
                     cross_hint,
+                    main_axis_definite.then_some(main_size),
                     containing.size.width,
                     align,
                 );
@@ -1058,28 +1200,20 @@ impl Solver<'_> {
                 .and_then(|node| node.style_source)
                 .and_then(|source| self.styles.get(&source));
             let item_align = self.flex_item_align(item.node, align);
-            let cross_outer = if horizontal {
-                containing.size.width
+            let (outer_width, forced_content_width) = if horizontal {
+                (
+                    item.target_outer,
+                    (item.target_outer - item.outer_extras).max(0.0),
+                )
             } else {
-                self.flex_cross_outer_size(
-                    item.node,
+                self.flex_column_widths(
+                    item,
                     item_style,
-                    cross_hint.unwrap_or(containing.size.width),
+                    containing.size.width,
                     item_align,
-                    item.source,
+                    container_rtl,
                 )
             };
-            let outer_width = if horizontal {
-                item.target_outer
-            } else {
-                cross_outer
-            };
-            let forced_content_width = self.flex_content_width(
-                item_style,
-                outer_width,
-                containing.size.width,
-                item.source,
-            );
             let ratio_height = self
                 .flex_ratio(item_style, containing.size.width, item.source)
                 .filter(|_| self.flex_cross_is_auto(item.node, "height"))
@@ -1111,7 +1245,7 @@ impl Solver<'_> {
                         false,
                         ratio_height,
                         None,
-                        render_css::properties::MarginTrim::default(),
+                        item.trim,
                     ),
                 _ => self.layout_anonymous_block(
                     item.node,
@@ -1166,30 +1300,27 @@ impl Solver<'_> {
         // resizing the fragment afterwards would leave them on the tentative
         // auto height computed in the measuring pass.
         if !horizontal {
-            let resized: Vec<(usize, FormattingNodeId, Option<NodeId>, f32)> = items
+            let resized: Vec<(usize, FormattingNodeId, f32)> = items
                 .iter()
                 .enumerate()
                 .filter(|(_, item)| (item.target_outer - item.base_outer).abs() > 0.01)
-                .map(|(index, item)| (index, item.node, item.source, item.target_outer))
+                .map(|(index, item)| (index, item.node, item.target_outer))
                 .collect();
-            for (index, node, source, target_outer) in resized {
+            for (index, node, target_outer) in resized {
                 let item_style = self
                     .formatting
                     .get(node)
                     .and_then(|node| node.style_source)
                     .and_then(|style_source| self.styles.get(&style_source));
                 let item_align = self.flex_item_align(node, align);
-                let outer_width = self.flex_cross_outer_size(
-                    node,
+                let (outer_width, forced_content_width) = self.flex_column_widths(
+                    &items[index],
                     item_style,
                     containing.size.width,
                     item_align,
-                    source,
+                    container_rtl,
                 );
-                let forced_content_width =
-                    self.flex_content_width(item_style, outer_width, containing.size.width, source);
-                let vertical_extras =
-                    self.flex_outer_extras(item_style, false, containing.size.width, source);
+                let vertical_extras = items[index].outer_extras;
                 let content_height = (target_outer - vertical_extras).max(0.0);
                 if matches!(
                     self.formatting.get(node).map(|node| &node.kind),
@@ -1212,7 +1343,7 @@ impl Solver<'_> {
                     false,
                     Some(content_height),
                     None,
-                    render_css::properties::MarginTrim::default(),
+                    items[index].trim,
                 ) {
                     // Keep the original fragment identity: the embedding's
                     // geometry index is keyed by the fragment the first pass
@@ -1431,6 +1562,7 @@ impl Solver<'_> {
         ratio: FlexRatio,
         horizontal: bool,
         cross_basis: Option<f32>,
+        main_basis: Option<f32>,
         inline_basis: f32,
         align: AlignItems,
     ) {
@@ -1440,10 +1572,21 @@ impl Solver<'_> {
         } else {
             ("height", "width", "min-width", "max-width")
         };
-        if !self.flex_cross_is_auto(item.node, main) {
-            return;
-        }
         let source = item.source;
+        let auto_main = self.flex_cross_is_auto(item.node, main);
+        // A preferred main size fixes the auto basis but still permits
+        // a smaller transferred minimum when the cross size is definite.
+        let specified = if auto_main {
+            None
+        } else {
+            if !item.min_is_auto {
+                return;
+            }
+            let Some(size) = self.resolve_size_against(style, main, main_basis, source) else {
+                return;
+            };
+            Some(self.flex_basis_content_box(style, size, horizontal, inline_basis, source))
+        };
         let minimum = self
             .resolve_size_against(style, min_cross, cross_basis, source)
             .map(|size| {
@@ -1472,14 +1615,25 @@ impl Solver<'_> {
                 {
                     return None;
                 }
-                let edges = self.flex_outer_extras(style, !horizontal, inline_basis, source);
+                let (start, end) = self.flex_wrap_trim(
+                    style,
+                    source,
+                    inline_basis,
+                    item.trim,
+                    !horizontal,
+                    false,
+                    false,
+                );
+                let edges =
+                    self.flex_outer_extras(style, !horizontal, inline_basis, source) - start - end;
                 Some((available - edges).max(0.0))
             });
         let transferred = cross_size
             .or(minimum)
             .map(|size| ratio.transfer(size.clamp(minimum.unwrap_or(0.0), maximum), horizontal))
             .filter(|size| size.is_finite());
-        if let Some(size) = transferred
+        if auto_main
+            && let Some(size) = transferred
             && matches!(
                 style.and_then(|s| s.typed("flex-basis")),
                 None | Some(TypedPropertyValue::FlexBasis(
@@ -1502,6 +1656,7 @@ impl Solver<'_> {
                 content
                     .max(transferred.unwrap_or(0.0))
                     .min(ratio.transfer(maximum, horizontal))
+                    .min(specified.unwrap_or(f32::INFINITY))
             } else {
                 0.0
             };
@@ -1547,7 +1702,18 @@ impl Solver<'_> {
             .and_then(|style| style.typed(min_property))
             .is_none_or(|value| matches!(value, TypedPropertyValue::Size(Size::Auto)));
         let minimum = if automatic {
-            if horizontal {
+            if horizontal
+                && self.formatting.get(node).is_some_and(|n| {
+                    n.children.is_empty()
+                        && matches!(n.kind, FormattingNodeKind::BlockContainer { .. })
+                })
+                && self.replaced_size(source, None, None).is_none()
+            {
+                // An empty non-replaced item has no min-content contribution.
+                // Its specified width is a cap, not a floor (Flexbox §4.5).
+                // Preferred ratios are applied separately in apply_flex_ratio.
+                0.0
+            } else if horizontal {
                 self.flex_intrinsic_size(node, true, main_size, 0, true)
             } else {
                 self.intrinsic_flex_size(node, false, main_size, 0)
@@ -2119,6 +2285,47 @@ impl Solver<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    fn flex_wrap_trim(
+        &mut self,
+        style: Option<&ComputedStyle>,
+        source: Option<NodeId>,
+        basis: f32,
+        trim: MarginTrim,
+        horizontal: bool,
+        reverse: bool,
+        rtl: bool,
+    ) -> (f32, f32) {
+        if trim == MarginTrim::default() {
+            return (0.0, 0.0);
+        }
+        let mut edge = |edge, name| {
+            if trim.contains(edge) {
+                self.resolve_edge(style, name, basis, source).max(0.0)
+            } else {
+                0.0
+            }
+        };
+        let (start, end) = if horizontal {
+            (
+                edge(
+                    MarginTrim::INLINE_START,
+                    if rtl { "margin-right" } else { "margin-left" },
+                ),
+                edge(
+                    MarginTrim::INLINE_END,
+                    if rtl { "margin-left" } else { "margin-right" },
+                ),
+            )
+        } else {
+            (
+                edge(MarginTrim::BLOCK_START, "margin-top"),
+                edge(MarginTrim::BLOCK_END, "margin-bottom"),
+            )
+        };
+        if reverse { (end, start) } else { (start, end) }
+    }
+
     pub(super) fn flex_outer_extras(
         &mut self,
         style: Option<&ComputedStyle>,
@@ -2184,26 +2391,20 @@ impl Solver<'_> {
         }
     }
 
-    pub(super) fn flex_content_width(
+    fn flex_column_widths(
         &mut self,
-        style: Option<&ComputedStyle>,
-        outer_width: f32,
-        basis: f32,
-        source: Option<NodeId>,
-    ) -> f32 {
-        (outer_width - self.flex_outer_extras(style, true, basis, source)).max(0.0)
-    }
-
-    pub(super) fn flex_cross_outer_size(
-        &mut self,
-        node: FormattingNodeId,
+        item: &FlexItem,
         style: Option<&ComputedStyle>,
         available: f32,
         align: AlignItems,
-        source: Option<NodeId>,
-    ) -> f32 {
-        let extras = self.flex_outer_extras(style, true, available, source);
-        if align == AlignItems::Stretch && self.flex_cross_is_auto(node, "width") {
+        rtl: bool,
+    ) -> (f32, f32) {
+        let node = item.node;
+        let source = item.source;
+        let (start, end) =
+            self.flex_wrap_trim(style, source, available, item.trim, true, false, rtl);
+        let extras = self.flex_outer_extras(style, true, available, source) - start - end;
+        let outer = if align == AlignItems::Stretch && self.flex_cross_is_auto(node, "width") {
             available
         } else {
             let border_box = matches!(
@@ -2235,7 +2436,8 @@ impl Solver<'_> {
                     ) + extras
                 }
             }
-        }
+        };
+        (outer, (outer - extras).max(0.0))
     }
 
     pub(super) fn flex_basis_is_auto(style: Option<&ComputedStyle>) -> bool {
@@ -2288,6 +2490,33 @@ fn aligned_cross_offset(
 #[cfg(test)]
 mod flex_ratio_tests {
     use crate::solver::tests::{find, fragment, pipeline};
+
+    #[test]
+    fn empty_ratio_items_clamp_the_automatic_minimum_to_the_specified_width() {
+        for (item, expected) in [
+            ("height:100px", 100.0),
+            ("height:60px", 60.0),
+            ("height:150px", 100.0),
+            ("height:50%", 50.0),
+            ("height:auto", 100.0),
+            ("height:100px;min-width:0", 0.0),
+            ("height:100px;overflow:hidden", 0.0),
+            ("height:70px;flex-basis:20px", 70.0),
+        ] {
+            let (parsed, _, layout) = pipeline(
+                "<main><div></div></main>",
+                &format!(
+                    "main{{display:flex;width:0;height:100px}}div{{display:block;width:100px;aspect-ratio:1;{item}}}"
+                ),
+                400.0,
+            );
+            let rect = fragment(&layout, find(&parsed.dom, "div")).rect;
+            assert!(
+                (rect.size.width - expected).abs() < 0.01,
+                "{item}: {rect:?}"
+            );
+        }
+    }
 
     #[test]
     fn definite_cross_size_and_content_both_contribute_to_the_automatic_minimum() {
