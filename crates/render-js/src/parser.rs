@@ -3121,47 +3121,35 @@ impl<'src> Parser<'src> {
             self.pending_covers = self.pending_covers.saturating_sub(covers);
             return self.assignment_value(target, None, parenthesized_target);
         }
-        // Any other operator, or a plain expression that no enclosing literal
-        // turns into a pattern, leaves a cover member as an early error.
-        if covers > 0 && (!pattern_candidate || self.at_compound_assignment()) {
+        // A shorthand initializer must belong to a destructuring pattern.
+        let operator = match self.current().kind {
+            TokenKind::PlusEqual => BinaryOp::Add,
+            TokenKind::MinusEqual => BinaryOp::Subtract,
+            TokenKind::StarStarEqual => BinaryOp::Exponentiate,
+            TokenKind::StarEqual => BinaryOp::Multiply,
+            TokenKind::SlashEqual => BinaryOp::Divide,
+            TokenKind::PercentEqual => BinaryOp::Remainder,
+            TokenKind::AmpersandEqual => BinaryOp::BitwiseAnd,
+            TokenKind::CaretEqual => BinaryOp::BitwiseXor,
+            TokenKind::PipeEqual => BinaryOp::BitwiseOr,
+            TokenKind::LeftShiftEqual => BinaryOp::LeftShift,
+            TokenKind::RightShiftEqual => BinaryOp::RightShift,
+            TokenKind::UnsignedRightShiftEqual => BinaryOp::UnsignedRightShift,
+            TokenKind::AndAndEqual => BinaryOp::LogicalAnd,
+            TokenKind::OrOrEqual => BinaryOp::LogicalOr,
+            TokenKind::QuestionQuestionEqual => BinaryOp::Nullish,
+            _ if covers == 0 || pattern_candidate => return Ok(target),
+            _ => return Err(self.error("invalid shorthand property initializer")),
+        };
+        if covers > 0 {
             return Err(self.error("invalid shorthand property initializer"));
         }
-        if self.take(&TokenKind::PlusEqual) {
-            self.assignment_value(target, Some(BinaryOp::Add), parenthesized_target)
-        } else if self.take(&TokenKind::MinusEqual) {
-            self.assignment_value(target, Some(BinaryOp::Subtract), parenthesized_target)
-        } else if self.take(&TokenKind::StarStarEqual) {
-            self.assignment_value(target, Some(BinaryOp::Exponentiate), parenthesized_target)
-        } else if self.take(&TokenKind::StarEqual) {
-            self.assignment_value(target, Some(BinaryOp::Multiply), parenthesized_target)
-        } else if self.take(&TokenKind::SlashEqual) {
-            self.assignment_value(target, Some(BinaryOp::Divide), parenthesized_target)
-        } else if self.take(&TokenKind::PercentEqual) {
-            self.assignment_value(target, Some(BinaryOp::Remainder), parenthesized_target)
-        } else if self.take(&TokenKind::AmpersandEqual) {
-            self.assignment_value(target, Some(BinaryOp::BitwiseAnd), parenthesized_target)
-        } else if self.take(&TokenKind::CaretEqual) {
-            self.assignment_value(target, Some(BinaryOp::BitwiseXor), parenthesized_target)
-        } else if self.take(&TokenKind::PipeEqual) {
-            self.assignment_value(target, Some(BinaryOp::BitwiseOr), parenthesized_target)
-        } else if self.take(&TokenKind::LeftShiftEqual) {
-            self.assignment_value(target, Some(BinaryOp::LeftShift), parenthesized_target)
-        } else if self.take(&TokenKind::RightShiftEqual) {
-            self.assignment_value(target, Some(BinaryOp::RightShift), parenthesized_target)
-        } else if self.take(&TokenKind::UnsignedRightShiftEqual) {
-            self.assignment_value(
-                target,
-                Some(BinaryOp::UnsignedRightShift),
-                parenthesized_target,
-            )
-        } else if self.take(&TokenKind::AndAndEqual) {
-            self.logical_assignment_value(target, BinaryOp::LogicalAnd)
-        } else if self.take(&TokenKind::OrOrEqual) {
-            self.logical_assignment_value(target, BinaryOp::LogicalOr)
-        } else if self.take(&TokenKind::QuestionQuestionEqual) {
-            self.logical_assignment_value(target, BinaryOp::Nullish)
-        } else {
-            Ok(target)
+        self.cursor += 1;
+        match operator {
+            BinaryOp::LogicalAnd | BinaryOp::LogicalOr | BinaryOp::Nullish => {
+                self.logical_assignment_value(target, operator)
+            }
+            _ => self.assignment_value(target, Some(operator), parenthesized_target),
         }
     }
 
@@ -3181,28 +3169,6 @@ impl<'src> Parser<'src> {
             operator,
             value: Box::new(value),
         })
-    }
-
-    /// Whether the current token is an assignment operator other than `=`.
-    fn at_compound_assignment(&self) -> bool {
-        matches!(
-            self.current().kind,
-            TokenKind::PlusEqual
-                | TokenKind::MinusEqual
-                | TokenKind::StarStarEqual
-                | TokenKind::StarEqual
-                | TokenKind::SlashEqual
-                | TokenKind::PercentEqual
-                | TokenKind::AmpersandEqual
-                | TokenKind::CaretEqual
-                | TokenKind::PipeEqual
-                | TokenKind::LeftShiftEqual
-                | TokenKind::RightShiftEqual
-                | TokenKind::UnsignedRightShiftEqual
-                | TokenKind::AndAndEqual
-                | TokenKind::OrOrEqual
-                | TokenKind::QuestionQuestionEqual
-        )
     }
 
     /// Consume the `=>` that ends an arrow head. No line terminator may precede
@@ -3657,76 +3623,67 @@ impl<'src> Parser<'src> {
         self.logical_and_rest(first)
     }
 
+    /// Use precedence climbing for the left-associative binary productions
+    /// (ECMA-262 13.7–13.12). A simple operand goes directly to exponentiation.
+    /// Short-circuiting, coalescing and right-associative exponentiation keep
+    /// their separate grammar rules.
     fn bitwise_or(&mut self) -> Result<Expr, JsError> {
-        self.binary_level(
-            Self::bitwise_xor,
-            &[(&TokenKind::Pipe, BinaryOp::BitwiseOr)],
-        )
+        self.binary_expression(1)
     }
 
-    fn bitwise_xor(&mut self) -> Result<Expr, JsError> {
-        self.binary_level(
-            Self::bitwise_and,
-            &[(&TokenKind::Caret, BinaryOp::BitwiseXor)],
-        )
-    }
-
-    fn bitwise_and(&mut self) -> Result<Expr, JsError> {
-        self.binary_level(
-            Self::equality,
-            &[(&TokenKind::Ampersand, BinaryOp::BitwiseAnd)],
-        )
-    }
-
-    fn equality(&mut self) -> Result<Expr, JsError> {
-        self.binary_level(
-            Self::comparison,
-            &[
-                (&TokenKind::EqualEqualEqual, BinaryOp::StrictEqual),
-                (&TokenKind::BangEqualEqual, BinaryOp::StrictNotEqual),
-                (&TokenKind::EqualEqual, BinaryOp::Equal),
-                (&TokenKind::BangEqual, BinaryOp::NotEqual),
-            ],
-        )
-    }
-
-    /// `RelationalExpression` (ECMA-262 13.10). `#name in ShiftExpression` starts one,
-    /// and its right operand is a `ShiftExpression`, so `#x in a + b` tests `a + b`.
-    fn comparison(&mut self) -> Result<Expr, JsError> {
+    fn binary_expression(&mut self, minimum: u8) -> Result<Expr, JsError> {
+        const RELATIONAL: u8 = 5;
         let mut expression = match &self.current().kind {
+            // A private identifier may begin a RelationalExpression. Its
+            // right operand is a ShiftExpression (e.g. `#x in a + b`).
             TokenKind::PrivateName(name)
-                if !self.no_in
-                    && matches!(
-                        self.tokens.get(self.cursor + 1).map(|token| &token.kind),
-                        Some(TokenKind::In)
-                    ) =>
+                if minimum <= RELATIONAL
+                    && !self.no_in
+                    && matches!(self.peek_kind(1), Some(TokenKind::In)) =>
             {
                 let offset = self.current().offset;
                 let name = name.to_string();
                 self.private_reference(&name, offset)?;
                 self.advance();
                 self.advance();
-                let object = self.shift()?;
                 Expr::PrivateIn {
                     name,
-                    object: Box::new(object),
+                    object: Box::new(self.binary_expression(RELATIONAL + 1)?),
                     offset,
                 }
             }
-            _ => self.shift()?,
+            _ => self.exponent()?,
         };
         loop {
-            let operator = match self.current().kind {
-                TokenKind::LessEqual => BinaryOp::LessEqual,
-                TokenKind::GreaterEqual => BinaryOp::GreaterEqual,
-                TokenKind::Less => BinaryOp::Less,
-                TokenKind::Greater => BinaryOp::Greater,
-                TokenKind::Instanceof => BinaryOp::Instanceof,
-                TokenKind::In if !self.no_in => BinaryOp::In,
+            let (precedence, operator) = match self.current().kind {
+                TokenKind::Pipe => (1, BinaryOp::BitwiseOr),
+                TokenKind::Caret => (2, BinaryOp::BitwiseXor),
+                TokenKind::Ampersand => (3, BinaryOp::BitwiseAnd),
+                TokenKind::EqualEqualEqual => (4, BinaryOp::StrictEqual),
+                TokenKind::BangEqualEqual => (4, BinaryOp::StrictNotEqual),
+                TokenKind::EqualEqual => (4, BinaryOp::Equal),
+                TokenKind::BangEqual => (4, BinaryOp::NotEqual),
+                TokenKind::LessEqual => (RELATIONAL, BinaryOp::LessEqual),
+                TokenKind::GreaterEqual => (RELATIONAL, BinaryOp::GreaterEqual),
+                TokenKind::Less => (RELATIONAL, BinaryOp::Less),
+                TokenKind::Greater => (RELATIONAL, BinaryOp::Greater),
+                TokenKind::Instanceof => (RELATIONAL, BinaryOp::Instanceof),
+                TokenKind::In if !self.no_in => (RELATIONAL, BinaryOp::In),
+                TokenKind::LeftShift => (6, BinaryOp::LeftShift),
+                TokenKind::RightShift => (6, BinaryOp::RightShift),
+                TokenKind::UnsignedRightShift => (6, BinaryOp::UnsignedRightShift),
+                TokenKind::Plus => (7, BinaryOp::Add),
+                TokenKind::Minus => (7, BinaryOp::Subtract),
+                TokenKind::Star => (8, BinaryOp::Multiply),
+                TokenKind::Slash => (8, BinaryOp::Divide),
+                TokenKind::Percent => (8, BinaryOp::Remainder),
                 _ => break,
             };
+            if precedence < minimum {
+                break;
+            }
             self.advance();
-            let right = self.shift()?;
+            let right = self.binary_expression(precedence + 1)?;
             expression = Expr::Binary {
                 offset: self.previous_offset(),
                 operator,
@@ -3735,38 +3692,6 @@ impl<'src> Parser<'src> {
             };
         }
         Ok(expression)
-    }
-
-    fn shift(&mut self) -> Result<Expr, JsError> {
-        self.binary_level(
-            Self::term,
-            &[
-                (&TokenKind::LeftShift, BinaryOp::LeftShift),
-                (&TokenKind::RightShift, BinaryOp::RightShift),
-                (&TokenKind::UnsignedRightShift, BinaryOp::UnsignedRightShift),
-            ],
-        )
-    }
-
-    fn term(&mut self) -> Result<Expr, JsError> {
-        self.binary_level(
-            Self::factor,
-            &[
-                (&TokenKind::Plus, BinaryOp::Add),
-                (&TokenKind::Minus, BinaryOp::Subtract),
-            ],
-        )
-    }
-
-    fn factor(&mut self) -> Result<Expr, JsError> {
-        self.binary_level(
-            Self::exponent,
-            &[
-                (&TokenKind::Star, BinaryOp::Multiply),
-                (&TokenKind::Slash, BinaryOp::Divide),
-                (&TokenKind::Percent, BinaryOp::Remainder),
-            ],
-        )
     }
 
     fn exponent(&mut self) -> Result<Expr, JsError> {
@@ -3789,25 +3714,6 @@ impl<'src> Parser<'src> {
             left: Box::new(left),
             right: Box::new(self.exponent()?),
         })
-    }
-
-    fn binary_level(
-        &mut self,
-        next: fn(&mut Self) -> Result<Expr, JsError>,
-        operators: &[(&TokenKind, BinaryOp)],
-    ) -> Result<Expr, JsError> {
-        let mut expression = next(self)?;
-        while let Some((_, operator)) = operators.iter().find(|(token, _)| self.at(token)) {
-            self.advance();
-            let right = next(self)?;
-            expression = Expr::Binary {
-                offset: self.previous_offset(),
-                operator: *operator,
-                left: Box::new(expression),
-                right: Box::new(right),
-            };
-        }
-        Ok(expression)
     }
 
     /// Whether the token at the cursor starts a unary expression that is not an
@@ -3847,41 +3753,34 @@ impl<'src> Parser<'src> {
             self.advance();
             return Ok(Expr::Await(Box::new(self.unary()?)));
         }
-        let update_operator = if self.take(&TokenKind::PlusPlus) {
-            Some(BinaryOp::Add)
-        } else if self.take(&TokenKind::MinusMinus) {
-            Some(BinaryOp::Subtract)
-        } else {
-            None
-        };
-        if let Some(operator) = update_operator {
-            let target = self.unary()?;
-            self.validate_assignment_target(&target)?;
-            return Ok(Expr::Update {
-                offset: self.previous_offset(),
-                target: Box::new(target),
-                operator,
-                prefix: true,
-            });
-        }
-        let operator = if self.take(&TokenKind::Bang) {
-            Some(UnaryOp::Not)
-        } else if self.take(&TokenKind::Delete) {
-            Some(UnaryOp::Delete)
-        } else if self.take(&TokenKind::Typeof) {
-            Some(UnaryOp::Typeof)
-        } else if self.take(&TokenKind::Void) {
-            Some(UnaryOp::Void)
-        } else if self.take(&TokenKind::Plus) {
-            Some(UnaryOp::Plus)
-        } else if self.take(&TokenKind::Minus) {
-            Some(UnaryOp::Minus)
-        } else if self.take(&TokenKind::Tilde) {
-            Some(UnaryOp::BitwiseNot)
-        } else {
-            None
+        let operator = match self.current().kind {
+            TokenKind::PlusPlus | TokenKind::MinusMinus => {
+                let operator = if self.at(&TokenKind::PlusPlus) {
+                    BinaryOp::Add
+                } else {
+                    BinaryOp::Subtract
+                };
+                self.cursor += 1;
+                let target = self.unary()?;
+                self.validate_assignment_target(&target)?;
+                return Ok(Expr::Update {
+                    offset: self.previous_offset(),
+                    target: Box::new(target),
+                    operator,
+                    prefix: true,
+                });
+            }
+            TokenKind::Bang => Some(UnaryOp::Not),
+            TokenKind::Delete => Some(UnaryOp::Delete),
+            TokenKind::Typeof => Some(UnaryOp::Typeof),
+            TokenKind::Void => Some(UnaryOp::Void),
+            TokenKind::Plus => Some(UnaryOp::Plus),
+            TokenKind::Minus => Some(UnaryOp::Minus),
+            TokenKind::Tilde => Some(UnaryOp::BitwiseNot),
+            _ => None,
         };
         if let Some(operator) = operator {
+            self.cursor += 1;
             let operand = self.unary()?;
             // ECMA-262 13.5.1.1: a private reference cannot be deleted. Parentheses
             // leave no node, so `delete (this.#x)` is caught here too.
@@ -7413,6 +7312,54 @@ mod tests {
         assert!(!module_is_syntax_error(
             "export { \"foo\" as \"bar\" } from './x.js';"
         ));
+    }
+
+    #[test]
+    fn binary_operators_preserve_precedence_and_associativity() {
+        fn shape(expr: &Expr) -> String {
+            match expr {
+                Expr::Identifier(name) => name.clone(),
+                Expr::Binary {
+                    operator,
+                    left,
+                    right,
+                    ..
+                } => {
+                    format!("({} {operator:?} {})", shape(left), shape(right))
+                }
+                _ => panic!("unexpected expression: {expr:?}"),
+            }
+        }
+        let limits = RuntimeLimits::default();
+        for (source, expected) in [
+            (
+                "a | b ^ c & d == e < f << g + h * i ** j",
+                "(a BitwiseOr (b BitwiseXor (c BitwiseAnd (d Equal (e Less (f LeftShift (g Add (h Multiply (i Exponentiate j)))))))))",
+            ),
+            (
+                "a - b + c * d / e % f",
+                "((a Subtract b) Add (((c Multiply d) Divide e) Remainder f))",
+            ),
+            ("a ** b ** c", "(a Exponentiate (b Exponentiate c))"),
+            ("a >>> b >> c", "((a UnsignedRightShift b) RightShift c)"),
+            (
+                "a in b === c instanceof d",
+                "((a In b) StrictEqual (c Instanceof d))",
+            ),
+            (
+                "a || b | c && d",
+                "(a LogicalOr ((b BitwiseOr c) LogicalAnd d))",
+            ),
+            ("a ?? b | c", "(a Nullish (b BitwiseOr c))"),
+            ("(a + b) * c", "((a Add b) Multiply c)"),
+        ] {
+            let tokens = tokenize(source, &limits).unwrap();
+            let (statements, _) = parse(Arc::from(source), tokens, &limits).unwrap();
+            let [Statement::Expression(expression)] = statements.as_slice() else {
+                panic!("expected expression: {source}");
+            };
+            assert_eq!(shape(expression), expected, "{source}");
+        }
     }
 
     #[test]
