@@ -1075,6 +1075,7 @@ impl Solver<'_> {
                         false,
                         None,
                         None,
+                        render_css::properties::MarginTrim::default(),
                     ),
                 _ => self.layout_anonymous_block(
                     item.node,
@@ -1175,6 +1176,7 @@ impl Solver<'_> {
                     false,
                     Some(content_height),
                     None,
+                    render_css::properties::MarginTrim::default(),
                 ) {
                     // Keep the original fragment identity: the embedding's
                     // geometry index is keyed by the fragment the first pass

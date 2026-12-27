@@ -28,6 +28,7 @@ use render_css::properties::GridTrack;
 use render_css::properties::GridTrackBreadth;
 use render_css::properties::JustifyContent;
 use render_css::properties::LengthPercentage;
+use render_css::properties::MarginTrim;
 use render_css::properties::Size;
 use render_css::properties::TypedPropertyValue;
 use render_dom::NodeId;
@@ -275,16 +276,51 @@ impl<'a> Solver<'a> {
             );
         }
 
+        // CSS Box 4: determine edge adjacency after placement and auto-fit
+        // collapse, before sizing. A spanning item's end is its last track.
+        let requested = match container_style.and_then(|s| s.typed("margin-trim")) {
+            Some(TypedPropertyValue::MarginTrim(trim)) => *trim,
+            _ => MarginTrim::default(),
+        };
+        let edges = |tracks: &[TrackSizing]| {
+            let active = |track: &TrackSizing| *track != TrackSizing::Collapsed;
+            (
+                tracks.iter().position(active),
+                tracks.iter().rposition(active),
+            )
+        };
+        let (first_row, last_row) = edges(&rows);
+        let (first_column, last_column) = edges(&columns);
+        let item_trim = |spec: &GridItemSpec, row: usize, column: usize| {
+            let mut trim = requested;
+            if Some(row) != first_row {
+                trim.remove(MarginTrim::BLOCK_START);
+            }
+            if Some(row + spec.row_span - 1) != last_row {
+                trim.remove(MarginTrim::BLOCK_END);
+            }
+            if Some(column) != first_column {
+                trim.remove(MarginTrim::INLINE_START);
+            }
+            if Some(column + spec.column_span - 1) != last_column {
+                trim.remove(MarginTrim::INLINE_END);
+            }
+            trim
+        };
         // Auto-sized implicit columns take their width from the largest item
         // in the column, exactly as the row axis takes its height from the
         // row's tallest item.
         let mut column_contributions = vec![0.0_f32; columns.len()];
         for (spec, placement) in specs.iter().zip(&placements) {
-            let Some((_, column)) = *placement else {
+            let Some((row, column)) = *placement else {
                 continue;
             };
-            let contribution =
-                self.grid_item_max_content_outer_width(spec.node, containing.size.width);
+            let contribution = self.grid_item_max_content_outer_width(
+                spec.node,
+                containing.size.width,
+                item_trim(spec, row, column),
+                container_rtl,
+            );
             let column_end = column.saturating_add(spec.column_span);
             let current = column_contributions[column..column_end].iter().sum::<f32>()
                 + column_gap * count_as_f32(spec.column_span.saturating_sub(1));
@@ -345,12 +381,22 @@ impl<'a> Solver<'a> {
             let track_width = column_width(column, column_span);
             let track_x = column_origin(column, column_span);
             let item_source = self.formatting.get(node).and_then(|node| node.source);
+            let trim = item_trim(spec, row, column);
             // Track stretch enlarges the grid area, not an item's authored
             // width. A definite item width is resolved by the block solver
             // against its grid area, retaining box-sizing and inline margins.
             // Only an auto-width item uses the existing stretch path.
             let forced_content_width = self.grid_item_axis_is_auto(node, "width").then(|| {
-                self.flex_content_width(item_style, track_width, containing.size.width, item_source)
+                let extras =
+                    self.flex_non_margin_extras(item_style, true, track_width, item_source);
+                let margins = self.grid_inline_margins(
+                    item_style,
+                    track_width,
+                    item_source,
+                    trim,
+                    container_rtl,
+                );
+                (track_width - extras - margins).max(0.0)
             });
             let result = match self.formatting.get(node).map(|node| &node.kind) {
                 Some(FormattingNodeKind::BlockContainer { .. }) => self
@@ -378,6 +424,7 @@ impl<'a> Solver<'a> {
                         false,
                         None,
                         None,
+                        trim,
                     ),
                 _ => self.layout_anonymous_block(
                     node,
@@ -588,6 +635,29 @@ impl<'a> Solver<'a> {
             .and_then(|source| self.styles.get(&source))
     }
 
+    fn grid_inline_margins(
+        &mut self,
+        style: Option<&ComputedStyle>,
+        basis: f32,
+        source: Option<NodeId>,
+        trim: MarginTrim,
+        rtl: bool,
+    ) -> f32 {
+        let (start, end) = if rtl {
+            ("margin-right", "margin-left")
+        } else {
+            ("margin-left", "margin-right")
+        };
+        [
+            (MarginTrim::INLINE_START, start),
+            (MarginTrim::INLINE_END, end),
+        ]
+        .into_iter()
+        .filter(|(edge, _)| !trim.contains(*edge))
+        .map(|(_, name)| self.resolve_edge(style, name, basis, source))
+        .sum()
+    }
+
     /// The margin-box max-content width of a grid item, used as an auto
     /// track's intrinsic contribution. A specified border-box width already
     /// contains its padding and border, so only a content-box or an auto width
@@ -596,12 +666,13 @@ impl<'a> Solver<'a> {
         &mut self,
         node: FormattingNodeId,
         available: f32,
+        trim: MarginTrim,
+        rtl: bool,
     ) -> f32 {
         let source = self.formatting.get(node).and_then(|node| node.source);
         let style = self.grid_item_style(node).cloned();
         let content = self.max_content_width(node);
-        let margin = self.resolve_edge(style.as_ref(), "margin-left", available, source)
-            + self.resolve_edge(style.as_ref(), "margin-right", available, source);
+        let margin = self.grid_inline_margins(style.as_ref(), available, source, trim, rtl);
         let padding = self.resolve_edge(style.as_ref(), "padding-left", available, source)
             + self.resolve_edge(style.as_ref(), "padding-right", available, source);
         let border = self.resolve_border(style.as_ref(), "border-left-width", available, source)

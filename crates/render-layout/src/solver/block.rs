@@ -28,6 +28,7 @@ use render_css::properties::ContentVisibility;
 use render_css::properties::Display;
 use render_css::properties::DisplayInside;
 use render_css::properties::Float;
+use render_css::properties::MarginTrim;
 use render_css::properties::Overflow;
 use render_css::properties::Position;
 use render_css::properties::TypedPropertyValue;
@@ -279,6 +280,7 @@ impl Solver<'_> {
                     true,
                     None,
                     flex_static_alignment,
+                    render_css::properties::MarginTrim::default(),
                 )
             }
             FormattingNodeKind::AtomicInline { .. } => self.layout_block_with_containing_height(
@@ -294,6 +296,7 @@ impl Solver<'_> {
                 true,
                 None,
                 flex_static_alignment,
+                render_css::properties::MarginTrim::default(),
             ),
             FormattingNodeKind::Root => None,
         }
@@ -332,6 +335,7 @@ impl Solver<'_> {
             true,
             None,
             None,
+            render_css::properties::MarginTrim::default(),
         )
     }
 
@@ -367,6 +371,7 @@ impl Solver<'_> {
         // Direct out-of-flow children of a flex container use its content-box
         // alignment for auto insets, not the ancestor positioning CB.
         flex_static_alignment: Option<FlexStaticAlignment>,
+        trim: MarginTrim,
     ) -> Option<BlockResult> {
         let node = self.formatting.get(node_id)?.clone();
         let style = node
@@ -449,8 +454,27 @@ impl Solver<'_> {
         }
         let mut margin_left = self.resolve_auto_edge(style, "margin-left", basis, node.source);
         let mut margin_right = self.resolve_auto_edge(style, "margin-right", basis, node.source);
-        let margin_top = self.resolve_edge(style, "margin-top", basis, node.source);
-        let margin_bottom = self.resolve_edge(style, "margin-bottom", basis, node.source);
+        let (start, end) = if containing_rtl {
+            (&mut margin_right, &mut margin_left)
+        } else {
+            (&mut margin_left, &mut margin_right)
+        };
+        if trim.contains(MarginTrim::INLINE_START) {
+            *start = crate::solver::AutoEdge::default();
+        }
+        if trim.contains(MarginTrim::INLINE_END) {
+            *end = crate::solver::AutoEdge::default();
+        }
+        let margin_top = if trim.contains(MarginTrim::BLOCK_START) {
+            0.0
+        } else {
+            self.resolve_edge(style, "margin-top", basis, node.source)
+        };
+        let margin_bottom = if trim.contains(MarginTrim::BLOCK_END) {
+            0.0
+        } else {
+            self.resolve_edge(style, "margin-bottom", basis, node.source)
+        };
         let (border, padding) = self.resolve_box_edges(style, basis, node.source);
         let box_sizing = match style.and_then(|style| style.typed("box-sizing")) {
             Some(TypedPropertyValue::BoxSizing(value)) => *value,
@@ -1579,6 +1603,7 @@ impl Solver<'_> {
                 false,
                 None,
                 None,
+                render_css::properties::MarginTrim::default(),
             );
         }
         let fragment = self.allocate_fragment(
@@ -1750,6 +1775,7 @@ impl Solver<'_> {
                 false,
                 None,
                 None,
+                render_css::properties::MarginTrim::default(),
             )?;
             let outer = self.fragment_outer_rect(result.fragment)?;
             if outer.size.width <= available || available >= containing.size.width {

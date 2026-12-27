@@ -460,6 +460,7 @@ impl Solver<'_> {
                     false,
                     None,
                     None,
+                    render_css::properties::MarginTrim::default(),
                 ) else {
                     continue;
                 };

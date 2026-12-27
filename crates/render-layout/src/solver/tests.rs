@@ -1200,6 +1200,23 @@ fn br_still_creates_a_line_when_collapsible_text_is_empty() {
 }
 
 #[test]
+fn grid_margin_trim_preserves_inner_edges_and_uses_container_direction() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>",
+        "html,body,div { display:block; margin:0 }
+         #grid { display:grid; direction:rtl; width:120px; grid-template-columns:60px 60px;
+                 grid-template-rows:40px 40px; margin-trim:block inline }
+         #grid > div { direction:ltr; margin:5px 6px 7px 8px }
+         #c { grid-column:span 2 }",
+        120.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#a"), PhysicalRect::new(68.0, 0.0, 52.0, 33.0));
+    assert_eq!(rect("#b"), PhysicalRect::new(0.0, 0.0, 54.0, 33.0));
+    assert_eq!(rect("#c"), PhysicalRect::new(0.0, 45.0, 120.0, 35.0));
+}
+
+#[test]
 fn explicit_grid_tracks_auto_place_items_with_gaps_and_box_model() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='grid'><div id='a'></div><div id='b'></div><div id='c'></div><div id='d'></div></div></body>",

@@ -813,6 +813,73 @@ keyword_enum!(BoxSizing {
     ContentBox => "content-box",
     BorderBox => "border-box",
 });
+
+/// Logical edges selected by CSS Box 4 `margin-trim`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MarginTrim(u8);
+
+impl MarginTrim {
+    pub const BLOCK_START: Self = Self(1);
+    pub const INLINE_START: Self = Self(2);
+    pub const BLOCK_END: Self = Self(4);
+    pub const INLINE_END: Self = Self(8);
+    const BLOCK: Self = Self(5);
+    const INLINE: Self = Self(10);
+
+    #[must_use]
+    pub fn contains(self, edge: Self) -> bool {
+        self.0 & edge.0 == edge.0
+    }
+
+    pub fn remove(&mut self, edge: Self) {
+        self.0 &= !edge.0;
+    }
+
+    fn to_css(self) -> String {
+        match self {
+            Self(0) => "none".into(),
+            Self::BLOCK => "block".into(),
+            Self::INLINE => "inline".into(),
+            Self(15) => "block inline".into(),
+            _ => [
+                (Self::BLOCK_START, "block-start"),
+                (Self::INLINE_START, "inline-start"),
+                (Self::BLOCK_END, "block-end"),
+                (Self::INLINE_END, "inline-end"),
+            ]
+            .into_iter()
+            .filter_map(|(edge, name)| self.contains(edge).then_some(name))
+            .collect::<Vec<_>>()
+            .join(" "),
+        }
+    }
+
+    fn parse<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, Self> {
+        let location = input.current_source_location();
+        let mut value = Self::default();
+        let mut axes = None;
+        loop {
+            let (edge, axis) = match input.expect_ident()?.to_ascii_lowercase().as_str() {
+                "none" if axes.is_none() => return Ok(value),
+                "block" => (Self::BLOCK, true),
+                "inline" => (Self::INLINE, true),
+                "block-start" => (Self::BLOCK_START, false),
+                "block-end" => (Self::BLOCK_END, false),
+                "inline-start" => (Self::INLINE_START, false),
+                "inline-end" => (Self::INLINE_END, false),
+                _ => return Err(location.new_custom_error(())),
+            };
+            if axes.is_some_and(|previous| previous != axis) || value.contains(edge) {
+                return Err(location.new_custom_error(()));
+            }
+            axes = Some(axis);
+            value.0 |= edge.0;
+            if input.is_exhausted() {
+                return Ok(value);
+            }
+        }
+    }
+}
 keyword_enum!(Overflow {
     Visible => "visible",
     Hidden => "hidden",
@@ -1586,6 +1653,7 @@ pub enum TypedPropertyValue {
     Float(Float),
     Clear(Clear),
     BoxSizing(BoxSizing),
+    MarginTrim(MarginTrim),
     Overflow(Overflow),
     Visibility(Visibility),
     Contain(Containment),
@@ -1653,6 +1721,7 @@ impl TypedPropertyValue {
             Self::Float(_) => "float",
             Self::Clear(_) => "clear",
             Self::BoxSizing(_) => "box-sizing",
+            Self::MarginTrim(_) => "margin-trim",
             Self::Overflow(_) => "overflow",
             Self::Visibility(_) => "visibility",
             Self::Contain(_) => "contain",
@@ -1720,6 +1789,7 @@ impl TypedPropertyValue {
             Self::Float(value) => value.as_str().to_owned(),
             Self::Clear(value) => value.as_str().to_owned(),
             Self::BoxSizing(value) => value.as_str().to_owned(),
+            Self::MarginTrim(value) => value.to_css(),
             Self::Overflow(value) => value.as_str().to_owned(),
             Self::Visibility(value) => value.as_str().to_owned(),
             Self::Contain(value) => value.to_css(),
@@ -2037,6 +2107,7 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "float",
     "clear",
     "box-sizing",
+    "margin-trim",
     "contain",
     "overflow-x",
     "overflow-y",
@@ -2340,6 +2411,7 @@ fn parse_property<'i>(
         "float" => parse_keyword(input, Float::parse).map(TypedPropertyValue::Float),
         "clear" => parse_keyword(input, Clear::parse).map(TypedPropertyValue::Clear),
         "box-sizing" => parse_keyword(input, BoxSizing::parse).map(TypedPropertyValue::BoxSizing),
+        "margin-trim" => MarginTrim::parse(input).map(TypedPropertyValue::MarginTrim),
         "overflow-x" | "overflow-y" => parse_overflow(input).map(TypedPropertyValue::Overflow),
         "visibility" => parse_keyword(input, Visibility::parse).map(TypedPropertyValue::Visibility),
         "contain" => parse_containment(input).map(TypedPropertyValue::Contain),
@@ -5210,6 +5282,34 @@ mod tests {
         parse_typed_property(name, css)
             .expect("supported property")
             .expect("valid value")
+    }
+
+    #[test]
+    fn margin_trim_parses_axes_or_distinct_edges() {
+        for (source, expected) in [
+            ("none", "none"),
+            ("inline block", "block inline"),
+            ("block-end block-start", "block"),
+            ("inline-end inline-start", "inline"),
+            (
+                "block-end inline-start block-start",
+                "block-start inline-start block-end",
+            ),
+        ] {
+            assert_eq!(parse("margin-trim", source).to_css(), expected);
+        }
+        for invalid in [
+            "none block",
+            "inline none",
+            "block inline-start",
+            "inline inline",
+            "block-start block-start",
+        ] {
+            assert!(matches!(
+                parse_typed_property("margin-trim", invalid),
+                Some(Err(_))
+            ));
+        }
     }
 
     fn srgb(css: &str) -> (u8, u8, u8, f32) {

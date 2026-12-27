@@ -243,6 +243,7 @@ impl PropertyRegistry {
             ("overflow-x", "visible"),
             ("overflow-y", "visible"),
             ("box-sizing", "content-box"),
+            ("margin-trim", "none"),
             ("z-index", "auto"),
             ("flex-direction", "row"),
             ("flex-wrap", "nowrap"),
