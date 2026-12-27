@@ -351,23 +351,30 @@ impl ComplexSelector {
                 SimpleSelector::Attribute(attribute) => {
                     keys.push(SubjectKey::Attribute(attribute.name.to_ascii_lowercase()));
                 }
-                SimpleSelector::Pseudo(
-                    PseudoClass::Is(selectors) | PseudoClass::Where(selectors),
-                ) => {
-                    for selector in selectors.selectors() {
-                        selector.subject_keys(keys);
-                    }
-                }
-                SimpleSelector::Pseudo(
-                    PseudoClass::NthChild(expression) | PseudoClass::NthLastChild(expression),
-                ) => {
-                    if let Some(selectors) = expression.of.as_ref() {
-                        for selector in selectors.selectors() {
-                            selector.subject_keys(keys);
+                SimpleSelector::Pseudo(pseudo) => {
+                    let alternatives = match pseudo {
+                        PseudoClass::Is(list) | PseudoClass::Where(list) => Some(list),
+                        PseudoClass::NthChild(expr) | PseudoClass::NthLastChild(expr) => {
+                            expr.of.as_ref()
                         }
+                        _ => None,
+                    };
+                    if let Some(list) = alternatives {
+                        // One unkeyed alternative can match without any
+                        // sibling branch's keys. Keep outer compound keys.
+                        let mut combined = Vec::new();
+                        for branch in list.selectors() {
+                            let mut branch_keys = Vec::new();
+                            branch.subject_keys(&mut branch_keys);
+                            if branch_keys.is_empty() {
+                                combined.clear();
+                                break;
+                            }
+                            combined.extend(branch_keys);
+                        }
+                        keys.extend(combined);
                     }
                 }
-                SimpleSelector::Pseudo(_) => {}
             }
         }
         keys.sort_unstable();

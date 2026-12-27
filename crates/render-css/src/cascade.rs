@@ -66,6 +66,10 @@ pub struct CascadeInput<'a> {
 #[derive(Debug, Default)]
 pub(crate) struct CascadeRuleIndex {
     sources: Vec<RuleBuckets>,
+    /// Only selectors that can supply generated content. An empty subject
+    /// key makes the entire pseudo context eligible for a full cascade.
+    generated: HashMap<String, ContextBuckets>,
+    ancestor_contexts: HashSet<String>,
     /// The document-wide `@layer` order per origin, which every element's
     /// cascade compares against. Building it once keeps a page with many
     /// elements from cloning every layer name per element.
@@ -218,6 +222,7 @@ impl CascadeRuleIndex {
             indexed.rules += source.sheet.rules.len();
             for (rule_index, rule) in source.sheet.rules.iter().enumerate() {
                 let single_selector = rule.selectors.selectors().len() == 1;
+                let mut content = None;
                 let mut inserts: Vec<IndexInsert> = Vec::new();
                 for selector in rule.selectors.selectors() {
                     let pseudo = match selector.subject_pseudo() {
@@ -227,6 +232,23 @@ impl CascadeRuleIndex {
                     };
                     let mut keys = Vec::new();
                     selector.subject_keys(&mut keys);
+                    if matches!(pseudo.as_str(), "before" | "after")
+                        && *content.get_or_insert_with(|| {
+                            rule.declarations.iter().any(|d| {
+                                d.name.eq_ignore_ascii_case("content")
+                                    || d.name.eq_ignore_ascii_case("all")
+                            })
+                        })
+                    {
+                        let bucket = indexed.generated.entry(pseudo.clone()).or_default();
+                        if keys.is_empty() {
+                            bucket.universal.push(rule_index);
+                        } else {
+                            for key in &keys {
+                                bucket.insert(key, rule_index);
+                            }
+                        }
+                    }
                     let root_only = keys.is_empty() && selector.is_bare_root();
                     let unconditional = single_selector
                         && rule.scopes.is_empty()
@@ -248,6 +270,7 @@ impl CascadeRuleIndex {
                             continue;
                         }
                         if !ancestor_keys.is_empty() {
+                            indexed.ancestor_contexts.insert(pseudo);
                             context.ancestor_rules.push((rule_index, ancestor_keys));
                             continue;
                         }
@@ -323,6 +346,35 @@ impl CascadeRuleIndex {
             out.extend_from_slice(&context.root_only);
         }
         out.extend(context.unconditional.iter().map(|(rule, _)| *rule));
+        Self::append_subject_rules(context, dom, element, out);
+    }
+
+    /// This negative filter never chooses a winner. Matching candidates still
+    /// cascade against all sources, including rules setting only decoration.
+    pub(crate) fn may_generate(
+        &self,
+        dom: &Dom,
+        element: NodeId,
+        pseudo: &str,
+        scratch: &mut Vec<usize>,
+    ) -> bool {
+        let Some(context) = self.generated.get(pseudo) else {
+            return false;
+        };
+        if !context.universal.is_empty() {
+            return true;
+        }
+        scratch.clear();
+        Self::append_subject_rules(context, dom, element, scratch);
+        !scratch.is_empty()
+    }
+
+    fn append_subject_rules(
+        context: &ContextBuckets,
+        dom: &Dom,
+        element: NodeId,
+        out: &mut Vec<usize>,
+    ) {
         let Some(NodeKind::Element(data)) = dom.node(element).map(Node::kind) else {
             return;
         };
@@ -352,15 +404,6 @@ impl CascadeRuleIndex {
 
     fn layer_orders(&self) -> &HashMap<CascadeOrigin, Vec<GlobalLayerKey>> {
         &self.layer_orders
-    }
-
-    fn has_ancestor_rules(&self) -> bool {
-        self.sources.iter().any(|buckets| {
-            buckets
-                .contexts
-                .values()
-                .any(|context| !context.ancestor_rules.is_empty())
-        })
     }
 
     /// The specificity of `rule` when it is an unconditional universal rule,
@@ -931,7 +974,11 @@ fn cascade_element_with_origins_impl(
     }
     let ancestor_keys = lookup
         .rule_index
-        .filter(|index| index.has_ancestor_rules())
+        .filter(|index| {
+            index
+                .ancestor_contexts
+                .contains(context.pseudo_element.as_deref().unwrap_or(""))
+        })
         .map(|_| AncestorKeySet::for_element(dom, element));
     let debug_index = lookup.rule_index.is_some_and(|index| index.debug);
     let mut candidate_rules = Vec::new();

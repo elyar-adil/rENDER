@@ -2917,25 +2917,14 @@ fn compute_styles_for_starts(
     let rule_index = CascadeRuleIndex::new(sources);
     let index_build = index_started.map_or(std::time::Duration::ZERO, |started| started.elapsed());
     let loop_started = debug_index.then(std::time::Instant::now);
-    // Pseudo-element cascade is opt-in per document: most stylesheets never
-    // mention `::before`/`::after`, and walking every element twice more would
-    // be a visible cost on large pages.
-    let generate_before = sources.iter().any(|source| {
-        source.sheet.rules.iter().any(|rule| {
-            rule.selectors
-                .selectors()
-                .iter()
-                .any(|selector| selector.has_pseudo_element("before"))
-        })
+    // These contexts are immutable for this walk. Reuse the interaction
+    // sets and container handles across all candidate elements.
+    let pseudo_contexts = [PseudoElement::Before, PseudoElement::After].map(|pseudo| {
+        let mut ctx = context.clone();
+        ctx.pseudo_element = Some(pseudo.name().to_owned());
+        (pseudo, ctx)
     });
-    let generate_after = sources.iter().any(|source| {
-        source.sheet.rules.iter().any(|rule| {
-            rule.selectors
-                .selectors()
-                .iter()
-                .any(|selector| selector.has_pseudo_element("after"))
-        })
-    });
+    let mut pseudo_candidates = Vec::new();
     let mut stack = starts;
     let mut declaration_cache = DeclarationCache::new();
     let mut shared = HashMap::<usize, StyleEntry>::new();
@@ -3011,21 +3000,21 @@ fn compute_styles_for_starts(
             if let Some(started) = compute_started {
                 compute_time += started.elapsed();
             }
-            for (pseudo_element, enabled) in [
-                (PseudoElement::Before, generate_before),
-                (PseudoElement::After, generate_after),
-            ] {
-                if !enabled {
+            for &(pseudo_element, ref pseudo_context) in &pseudo_contexts {
+                if !rule_index.may_generate(
+                    dom,
+                    node,
+                    pseudo_element.name(),
+                    &mut pseudo_candidates,
+                ) {
                     continue;
                 }
-                let mut pseudo_context = context.clone();
-                pseudo_context.pseudo_element = Some(pseudo_element.name().to_owned());
                 let pseudo_started = debug_index.then(std::time::Instant::now);
                 let pseudo_cascaded = cascade_element_with_origins_indexed(
                     dom,
                     node,
                     sources,
-                    &pseudo_context,
+                    pseudo_context,
                     &[],
                     &[],
                     &CascadeLookup {
@@ -3749,6 +3738,42 @@ mod tests {
             .expect("the child declares one custom property");
         assert_eq!(overrides.len(), 1, "inherited names are not copied");
         assert!(overrides.contains_key("--brand"));
+    }
+
+    #[test]
+    fn generated_content_filter_preserves_unkeyed_branches_and_full_cascade() {
+        use crate::pseudo::{PseudoElement, style_source};
+        let output = parse_document(
+            "<!doctype html><main><p id=a></p><p id=b class='Badge'></p><p id=c data-icon></p></main>",
+        );
+        let sheet = parse_stylesheet(
+            "*::before { color: blue } .Badge::before, [data-icon]::before { content: var(--badge, 'x') }
+             :is(.unused, :first-child)::after { content: 'first' }
+             .Badge::after { color: green }
+             :where(.missing, :last-child) { width: 29px }"
+        );
+        let sources = [CascadeInput {
+            sheet: &sheet,
+            origin: CascadeOrigin::Author,
+        }];
+        let index = super::CascadeRuleIndex::new(&sources);
+        let mut scratch = Vec::new();
+        let [a, b, c] = ["#a", "#b", "#c"].map(|s| target_id(&output.dom, s));
+        assert!(!index.may_generate(&output.dom, a, "before", &mut scratch));
+        let styles = compute_document_styles(
+            &output.dom,
+            &sources,
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        assert!(styles.contains_key(&style_source(a, PseudoElement::After)));
+        assert!(!styles.contains_key(&style_source(b, PseudoElement::After)));
+        for host in [b, c] {
+            let pseudo = &styles[&style_source(host, PseudoElement::Before)];
+            assert_eq!(pseudo.get("color").unwrap().css_text(), "blue");
+        }
+        assert_eq!(styles[&c].get("width").unwrap().css_text(), "29px");
     }
 
     #[test]
