@@ -87,6 +87,7 @@ type ScriptOrigin = (render_core::dom::NodeId, usize, Option<Url>);
     reason = "each flag tracks an independent pipeline stage: styles, scripts, images, pending rerender"
 )]
 pub(super) struct PageState {
+    pub(super) zoom: render_browser::model::PageZoom,
     pub(super) navigation: PageNavigation<CachedRequestHandle>,
     pub(super) page: Page,
     pub(super) geometry_host: Option<render_browser::geometry::GeometryHandle>,
@@ -356,15 +357,15 @@ fn page_options() -> PageOptions {
 /// and the insertion point is the document's own `<head>` (or `<html>`), so a
 /// probe observes the page before any page script runs without changing the
 /// URL, origin or cookies.
-fn page_html_with_probe(html: &str) -> String {
+fn page_html_with_probe(html: &str) -> std::borrow::Cow<'_, str> {
     let Ok(path) = env::var("RENDER_PROBE_SCRIPT") else {
-        return html.to_owned();
+        return std::borrow::Cow::Borrowed(html);
     };
     let script = match fs::read_to_string(&path) {
         Ok(script) => script,
         Err(error) => {
             eprintln!("render-browser probe script not loaded from {path}: {error}");
-            return html.to_owned();
+            return std::borrow::Cow::Borrowed(html);
         }
     };
     let probe = format!("<script>{script}</script>");
@@ -378,13 +379,13 @@ fn page_html_with_probe(html: &str) -> String {
             output.push_str(&html[..at]);
             output.push_str(&probe);
             output.push_str(&html[at..]);
-            return output;
+            return output.into();
         }
     }
     let mut output = String::with_capacity(html.len() + probe.len());
     output.push_str(&probe);
     output.push_str(html);
-    output
+    output.into()
 }
 
 fn page_scene<'a>(
@@ -425,6 +426,7 @@ impl PageState {
         let interaction =
             interaction_state::initial_state(page.document().dom(), &source.target.history_url());
         Self {
+            zoom: render_browser::model::PageZoom::default(),
             navigation: PageNavigation::new(source),
             page,
             geometry_host: None,

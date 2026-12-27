@@ -63,7 +63,7 @@ impl BrowserApp {
         }
         let page = self.pages.get(&self.tabs.active_id())?;
         let dom = page.page.document().dom();
-        let scale = layout.scale.max(f32::EPSILON);
+        let scale = page.zoom.scale(layout.scale).max(f32::EPSILON);
         let viewport = Point {
             x: point.x / scale,
             y: (point.y - layout.chrome_height as f32) / scale,

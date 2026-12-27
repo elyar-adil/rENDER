@@ -418,7 +418,7 @@ fn network_start_source_preserves_the_requested_url() {
         source.target,
         render_browser::navigation::NavigationTarget::Url(url)
     );
-    assert_eq!(source.html, "");
+    assert!(source.html.is_empty());
 }
 
 #[test]
@@ -2055,7 +2055,7 @@ fn attach_stylesheet_batch(app: &mut BrowserApp, tab: TabId, css: &str) {
 
 fn second_document_source() -> PageSource {
     PageSource {
-        html: "<main id=host>second</main>".to_owned(),
+        html: "<main id=host>second</main>".into(),
         title: "second".to_owned(),
         target: NavigationTarget::Url(Url::parse("https://example.test/second.html").expect("URL")),
     }
@@ -2345,7 +2345,7 @@ fn superseded_render_keeps_the_pending_stylesheet_batch() {
     {
         let page = app.pages.get_mut(&tab).expect("page state");
         page.set_source(PageSource {
-            html: "<link rel=stylesheet href=a.css>".to_owned(),
+            html: "<link rel=stylesheet href=a.css>".into(),
             title: "styled".to_owned(),
             target: NavigationTarget::Url(
                 Url::parse("https://example.test/styled.html").expect("styled URL"),
@@ -2935,7 +2935,7 @@ fn headless_app_with_render_worker(
 ) -> (BrowserApp, TabId) {
     let url = Url::parse("file:///rENDER-test-fixtures/page.html").expect("test document URL");
     let source = PageSource {
-        html: html.to_owned(),
+        html: html.into(),
         title: "search".to_owned(),
         target: NavigationTarget::Url(url),
     };
@@ -3155,7 +3155,7 @@ fn reopen_tab_shortcut_uses_fresh_documents_and_original_positions() {
     assert!(app.content_editor.is_none());
     assert_eq!(app.pages[&restored].history.len(), 1);
     assert_ne!(
-        app.pages[&restored].navigation.committed().html,
+        app.pages[&restored].navigation.committed().html.as_ref(),
         SEARCH_PAGE_HTML
     );
 
@@ -5983,7 +5983,7 @@ fn a_timer_cookie_write_reaches_the_http_jar() {
         .expect("page")
         .navigation
         .commit(PageSource {
-            html: html.to_owned(),
+            html: html.into(),
             title: "probe".to_owned(),
             target: NavigationTarget::Url(url.clone()),
         });
@@ -6185,6 +6185,134 @@ fn primary_button_release_is_recognised_for_the_left_button_only() {
             state: ElementState::Released,
         }
     ));
+}
+
+#[test]
+fn zoom_shortcuts_menu_and_wheel_are_bounded_and_tab_local() {
+    use render_browser::chrome::popup::Command;
+    use render_browser::model::TabIntent;
+    let (mut app, tab) = headless_app_with("<main>first</main>");
+    let top = app.layout.as_ref().unwrap().chrome_height;
+    app.cursor = Point {
+        x: 110.0,
+        y: top as f32 + 110.0,
+    };
+    app.modifiers = browser_primary() | ModifiersState::SHIFT;
+    app.handle_keyboard(&pressed_character("+"));
+    assert_eq!(app.pages[&tab].zoom.percent(), 110);
+    assert_eq!(app.pages[&tab].requested_viewport.width, 727);
+    let client = app.content_cursor().unwrap();
+    assert!((client.x - 100.0).abs() < 0.001 && (client.y - 100.0).abs() < 0.001);
+    app.modifiers = ModifiersState::CONTROL;
+    app.handle_mouse_wheel(MouseScrollDelta::LineDelta(0.0, 1.0));
+    assert_eq!(app.pages[&tab].zoom.percent(), 125);
+    assert!(!app.flush_pending_scroll());
+    app.modifiers = ModifiersState::ALT;
+    app.handle_keyboard(&pressed_character("f"));
+    app.modifiers = ModifiersState::empty();
+    for _ in 0..4 {
+        app.handle_keyboard(&pressed_named(NamedKey::ArrowUp));
+    }
+    assert_eq!(
+        app.popup.as_ref().unwrap().list.selected(),
+        Some(Command::ZoomReset(125))
+    );
+    app.handle_keyboard(&pressed_named(NamedKey::Enter));
+    assert_eq!(app.pages[&tab].zoom.percent(), 100);
+    app.modifiers = browser_primary();
+    for _ in 0..16 {
+        app.handle_keyboard(&pressed_character("-"));
+    }
+    assert_eq!(app.pages[&tab].zoom.percent(), 50);
+    app.handle_tab_intent(TabIntent::New);
+    assert_eq!(app.pages[&app.tabs.active_id()].zoom.percent(), 100);
+    app.handle_tab_intent(TabIntent::Activate(tab));
+    assert_eq!(app.pages[&tab].zoom.percent(), 50);
+    for _ in 0..16 {
+        app.handle_keyboard(&pressed_character("="));
+    }
+    assert_eq!(app.pages[&tab].zoom.percent(), 300);
+    app.handle_keyboard(&pressed_character("0"));
+    assert_eq!(app.pages[&tab].zoom.percent(), 100);
+    app.modifiers = ModifiersState::ALT | ModifiersState::CONTROL;
+    app.handle_keyboard(&pressed_character("="));
+    assert_eq!(app.pages[&tab].zoom.percent(), 100);
+}
+
+#[test]
+fn zoom_reflows_real_css_and_shares_the_source_across_scroll_frames() {
+    let fonts = Arc::new(SystemFontBackend::load().unwrap());
+    let worker_fonts = Arc::clone(&fonts);
+    let loader = render_browser::font_faces::DocumentFontLoader::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = crate::render_worker::PageRenderWorker::start(
+        RenderWorkerOptions::default(),
+        move |job: RenderJob<PageRenderPayload>, cancellation: &RenderCancellation| {
+            tx.send(Arc::clone(&job.source_snapshot)).unwrap();
+            crate::render_worker::process_page_render(job, cancellation, &worker_fonts, &loader)
+        },
+        || {},
+    )
+    .unwrap();
+    let (mut app, tab) = headless_app_with_render_worker(
+        "<!doctype html><style>body{margin:0;height:4000px}#box{width:100px;height:40px;background:red}
+         @media(max-width: 350px){#box{width:200px;background:lime}}</style><div id=box></div>",
+        worker, fonts);
+    app.layout = Some(ChromeLayout::new(800, 600, 2.0, app.tabs.tabs()));
+    let top = app.layout.as_ref().unwrap().chrome_height;
+    let source = Arc::clone(&app.pages[&tab].navigation.committed().html);
+    let node = find_id(app.pages[&tab].page.document().dom(), "box");
+    let wait = |app: &mut BrowserApp, width: u32| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            app.poll_render_worker();
+            app.recover_unresolved_render_requests();
+            let page = &app.pages[&tab];
+            if page.viewport.width == width && page.expected_render.is_none() && !page.render_dirty
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "waiting for CSS width {width}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    app.schedule_page_render_for_tab(tab);
+    wait(&mut app, 400);
+    assert_eq!(app.pages[&tab].frame[10], 0x00ff_0000);
+    app.modifiers = browser_primary();
+    app.handle_keyboard(&pressed_character("="));
+    app.handle_keyboard(&pressed_character("="));
+    wait(&mut app, 320);
+    let page = &app.pages[&tab];
+    assert_eq!(app.layout.as_ref().unwrap().chrome_height, top);
+    assert_eq!(page.surface_size.width, 800);
+    assert!((page.geometry[&node.as_u64()].width - 200.0).abs() < 0.01);
+    assert_eq!(page.frame[490], 0x0000_ff00);
+    app.cursor = Point {
+        x: 490.0,
+        y: top as f32 + 40.0,
+    };
+    assert_eq!(app.content_node_at_cursor(), Some(node));
+    let page = &mut app.pages.get_mut(&tab).unwrap().page;
+    page.queue_script(
+        "[innerWidth,devicePixelRatio,document.getElementById('box').offsetWidth].join(',')",
+    )
+    .unwrap();
+    let turn = page.run_one_turn_reference().unwrap().unwrap();
+    assert_eq!(
+        turn.executions[0].result.as_ref().unwrap().value,
+        render_core::js::JsValue::String("320,2.5,200".into())
+    );
+    app.modifiers = ModifiersState::empty();
+    app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+        0.0, -100.0,
+    )));
+    assert!(app.flush_pending_scroll());
+    assert!((app.pages[&tab].scroll.offset_y() - 40.0).abs() < 0.01);
+    wait(&mut app, 320);
+    let snapshots: Vec<_> = rx.try_iter().collect();
+    assert!(snapshots.len() >= 3);
+    assert!(snapshots.iter().all(|s| Arc::ptr_eq(s, &source)));
 }
 
 #[test]

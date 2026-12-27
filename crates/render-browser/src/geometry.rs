@@ -14,7 +14,7 @@ use render_core::document::{
     DocumentBackends, DocumentRenderOptions, ExternalStyleSheets, element_metrics_from_layout,
     layout_document_geometry,
 };
-use render_core::dom::Dom;
+use render_core::dom::{Dom, DomRevision, MutationKind};
 use render_core::html::QuirksMode;
 use render_core::image::ImageResources;
 use render_core::js::{ElementRect, GeometryHost, GeometrySnapshot};
@@ -39,6 +39,7 @@ pub struct GeometryContext {
 struct Resolver {
     fonts: Arc<SystemFontBackend>,
     context: GeometryContext,
+    last_trace: DomRevision,
 }
 
 #[derive(Clone)]
@@ -53,7 +54,11 @@ impl std::fmt::Debug for GeometryHandle {
 impl GeometryHandle {
     #[must_use]
     pub fn new(fonts: Arc<SystemFontBackend>, context: GeometryContext) -> Self {
-        Self(Rc::new(RefCell::new(Resolver { fonts, context })))
+        Self(Rc::new(RefCell::new(Resolver {
+            fonts,
+            context,
+            last_trace: DomRevision::default(),
+        })))
     }
 
     pub fn update(&self, context: GeometryContext) {
@@ -89,7 +94,33 @@ impl GeometryHost for GeometryHandle {
         let timing = std::env::var_os("RENDER_GEOMETRY_TIMING")
             .is_some()
             .then(Instant::now);
-        let resolver = self.0.borrow();
+        let mut resolver = self.0.borrow_mut();
+        if timing.is_some() {
+            let previous = std::mem::replace(&mut resolver.last_trace, dom.revision());
+            if let Ok(changes) = dom.mutations_since(previous) {
+                let mut summary = std::collections::BTreeMap::new();
+                for change in &changes.records {
+                    let kind = match &change.kind {
+                        MutationKind::Attribute { local_name, .. } => match local_name.as_str() {
+                            "id" | "class" | "style" | "src" | "width" | "height" | "hidden" => {
+                                local_name.as_str()
+                            }
+                            _ => "attribute",
+                        },
+                        MutationKind::ChildList { .. } => "children",
+                        MutationKind::CharacterData { .. } => "text",
+                        MutationKind::InputStateChanged { .. } => "input",
+                        MutationKind::ShadowRootAttached { .. } => "shadow",
+                    };
+                    *summary.entry(kind).or_insert(0usize) += 1;
+                }
+                eprintln!(
+                    "geometry-diff revision={} count={} summary={summary:?}",
+                    dom.revision().as_u64(),
+                    changes.records.len()
+                );
+            }
+        }
         let context = &resolver.context;
         let mut options = context.options;
         options.layout.viewport = PhysicalSize {

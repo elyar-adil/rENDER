@@ -20,7 +20,7 @@ use std::time::Duration;
 
 #[derive(Clone, Debug)]
 pub(super) struct PageSource {
-    pub(super) html: String,
+    pub(super) html: std::sync::Arc<str>,
     pub(super) title: String,
     pub(super) target: NavigationTarget,
 }
@@ -116,7 +116,7 @@ pub(super) fn load_initial_page() -> Result<Launch, Box<dyn Error>> {
 
 pub(super) fn home_source() -> PageSource {
     PageSource {
-        html: HOME_HTML.to_owned(),
+        html: HOME_HTML.into(),
         title: HOME_TITLE.to_owned(),
         target: NavigationTarget::Home,
     }
@@ -124,7 +124,7 @@ pub(super) fn home_source() -> PageSource {
 
 pub(super) fn settings_source(state: CacheClearUiState, proxy: &ProxyUiState) -> PageSource {
     PageSource {
-        html: settings_html(state, proxy),
+        html: settings_html(state, proxy).into(),
         title: SETTINGS_TITLE.to_owned(),
         target: NavigationTarget::Settings,
     }
@@ -132,7 +132,7 @@ pub(super) fn settings_source(state: CacheClearUiState, proxy: &ProxyUiState) ->
 
 pub(super) fn network_start_source(url: Url) -> PageSource {
     PageSource {
-        html: String::new(),
+        html: "".into(),
         title: "Loading".to_owned(),
         target: NavigationTarget::Url(url),
     }
@@ -155,7 +155,7 @@ pub(super) fn source_from_local_file(path: PathBuf) -> Result<PageSource, Box<dy
         .unwrap_or("Local page")
         .to_owned();
     Ok(PageSource {
-        html,
+        html: html.into(),
         title,
         target: NavigationTarget::Url(Url::from_file_path(&path).map_err(|()| {
             io::Error::new(
@@ -187,7 +187,7 @@ h1, p {{ display: block; }} h1 {{ color: #1859a9; margin-top: 0px; }} .address {
 </style></head><body><main><h1>{heading}</h1><p>{message}</p><div class="address">{address}</div></main></body></html>"#
     );
     PageSource {
-        html,
+        html: html.into(),
         title: title.to_owned(),
         target,
     }
@@ -251,7 +251,7 @@ pub(super) fn source_from_network_response(response: &FetchResponse) -> Result<P
         .unwrap_or(response.final_url.as_str())
         .to_owned();
     Ok(PageSource {
-        html,
+        html: html.into(),
         title,
         target,
     })

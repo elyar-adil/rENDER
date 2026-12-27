@@ -15,6 +15,9 @@ pub enum Command {
     Forward,
     Reload,
     Home,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset(u16),
     Settings,
     Copy,
     CopyLink,
@@ -32,6 +35,9 @@ impl Command {
             Self::Forward => "前进",
             Self::Reload => "刷新",
             Self::Home => "主页",
+            Self::ZoomIn => "放大网页",
+            Self::ZoomOut => "缩小网页",
+            Self::ZoomReset(_) => "重置缩放",
             Self::Settings => "设置",
             Self::Copy => "复制",
             Self::CopyLink => "复制链接地址",
@@ -42,6 +48,9 @@ impl Command {
 
     fn shortcut(self) -> &'static str {
         let (mac, other) = match self {
+            Self::ZoomIn => ("⌘+", "Ctrl++"),
+            Self::ZoomOut => ("⌘-", "Ctrl+-"),
+            Self::ZoomReset(_) => ("⌘0", "Ctrl+0"),
             Self::NewTab => ("⌘T", "Ctrl+T"),
             Self::CloseTab => ("⌘W", "Ctrl+W"),
             Self::ReopenTab => ("⇧⌘T", "Ctrl+Shift+T"),
@@ -63,7 +72,8 @@ impl Command {
             Self::NewTab | Self::CloseTab | Self::ReopenTab => 0,
             Self::Back | Self::Forward | Self::Reload | Self::Home => 1,
             Self::Copy | Self::CopyLink | Self::OpenLink => 2,
-            Self::CopyAddress | Self::Settings => 3,
+            Self::ZoomIn | Self::ZoomOut | Self::ZoomReset(_) => 3,
+            Self::CopyAddress | Self::Settings => 4,
         }
     }
 }
@@ -257,7 +267,14 @@ impl Popup {
                 x: (bounds.x + 35.0 * scale).round(),
                 y: centred_line_top(bounds, metrics),
             };
-            text.paint(canvas, row.command.label(), label, size, tint(palette.text));
+            let reset;
+            let title = if let Command::ZoomReset(percent) = row.command {
+                reset = format!("{}  {percent}%", row.command.label());
+                reset.as_str()
+            } else {
+                row.command.label()
+            };
+            text.paint(canvas, title, label, size, tint(palette.text));
             let shortcut = row.command.shortcut();
             if !shortcut.is_empty() {
                 let right = bounds.x + bounds.width - 11.0 * scale;
@@ -299,6 +316,32 @@ fn paint_shadow(canvas: &mut Canvas<'_>, bounds: Rect, scale: f32, radius: f32) 
     }
 }
 
+fn paint_zoom_icon(command: Command, mut stroke: impl FnMut(&[(f32, f32)])) {
+    if matches!(command, Command::ZoomReset(_)) {
+        stroke(&[(-5.0, -1.0), (-5.0, -5.0), (-1.0, -5.0)]);
+        stroke(&[(1.0, -5.0), (5.0, -5.0), (5.0, -1.0)]);
+        stroke(&[(5.0, 1.0), (5.0, 5.0), (1.0, 5.0)]);
+        stroke(&[(-1.0, 5.0), (-5.0, 5.0), (-5.0, 1.0)]);
+        return;
+    }
+    stroke(&[
+        (-6.0, -2.0),
+        (-5.0, -5.0),
+        (-2.0, -6.0),
+        (1.0, -5.0),
+        (2.0, -2.0),
+        (1.0, 1.0),
+        (-2.0, 2.0),
+        (-5.0, 1.0),
+        (-6.0, -2.0),
+    ]);
+    stroke(&[(1.0, 1.0), (6.0, 6.0)]);
+    stroke(&[(-4.0, -2.0), (0.0, -2.0)]);
+    if command == Command::ZoomIn {
+        stroke(&[(-2.0, -4.0), (-2.0, 0.0)]);
+    }
+}
+
 fn paint_icon(canvas: &mut Canvas<'_>, command: Command, bounds: Rect, scale: f32, color: u32) {
     let center = Point {
         x: bounds.x + 17.0 * scale,
@@ -319,6 +362,9 @@ fn paint_icon(canvas: &mut Canvas<'_>, command: Command, bounds: Rect, scale: f3
         Command::Forward => ToolbarButton::Forward,
         Command::Home => ToolbarButton::Home,
         Command::Reload => ToolbarButton::Reload,
+        Command::ZoomIn | Command::ZoomOut | Command::ZoomReset(_) => {
+            return paint_zoom_icon(command, stroke);
+        }
         Command::Settings => {
             for dir in [-1.0, 1.0] {
                 let y = 3.5 * dir;

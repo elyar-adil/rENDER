@@ -96,9 +96,9 @@ use render_browser::images::ImageDiagnosticSeverity;
 use render_browser::images::ImageFetchPlan;
 use render_browser::images::apply_image_batch;
 use render_browser::images::plan_images_with_styles_and_context;
-use render_browser::model::TabId;
 use render_browser::model::TabIntent;
 use render_browser::model::TabModel;
+use render_browser::model::{PageZoom, TabId};
 use render_browser::navigation::NavigationIntent;
 use render_browser::navigation::NavigationTarget;
 use render_browser::navigation::intent_from_address;
@@ -152,6 +152,13 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 pub(super) mod compiler;
 mod menus;
+
+#[derive(Clone, Copy)]
+enum ZoomAction {
+    In,
+    Out,
+    Reset,
+}
 pub(super) mod native_input;
 mod page_commands;
 use native_input::{Completion, NativeInput, Origin, Phase, Press, Work};
@@ -707,6 +714,61 @@ impl BrowserApp {
         Ok(())
     }
 
+    fn page_zoom(&self, id: TabId) -> PageZoom {
+        self.pages
+            .get(&id)
+            .map_or_else(PageZoom::default, |page| page.zoom)
+    }
+
+    /// The browser toolbar uses the monitor scale. Only document units
+    /// (including script geometry and raster resolution) include zoom.
+    fn page_scale(&self, id: TabId) -> f32 {
+        self.page_zoom(id)
+            .scale(self.layout.as_ref().map_or(1.0, |layout| layout.scale))
+            .max(f32::EPSILON)
+    }
+
+    fn page_viewport(&self, id: TabId, layout: &ChromeLayout) -> WindowSize<u32> {
+        css_content_viewport(
+            self.frame_size,
+            layout.chrome_height,
+            self.page_zoom(id).scale(layout.scale),
+        )
+    }
+
+    fn adjust_zoom(&mut self, action: ZoomAction) {
+        let id = self.tabs.active_id();
+        let current = self.page_zoom(id);
+        let next = match action {
+            ZoomAction::In => current.step(true),
+            ZoomAction::Out => current.step(false),
+            ZoomAction::Reset => PageZoom::default(),
+        };
+        if next == current {
+            return;
+        }
+        self.invalidate_native_input();
+        self.pending_scroll_delta = 0.0;
+        self.scrollbar_drag = None;
+        self.address_menu = None;
+        let Some(page) = self.pages.get_mut(&id) else {
+            return;
+        };
+        page.zoom = next;
+        // A scroll may arrive before the replacement frame. Its retained
+        // raster must never be reused at a different scale.
+        page.compositor = None;
+        page.paint_scene = None;
+        page.expected_compositor = None;
+        page.compositor_dirty = false;
+        if let Some(worker) = &self.compositor_worker {
+            worker.cancel_tab(id.as_u64());
+        }
+        self.frame_damage.mark_full();
+        self.schedule_page_render_for_tab(id);
+        self.request_redraw();
+    }
+
     pub(super) fn relayout_and_render(&mut self, render_page: bool) {
         let Some((size, scale)) = self
             .window
@@ -720,7 +782,11 @@ impl BrowserApp {
         }
         self.frame_damage.mark_full();
         let layout = ChromeLayout::new(size.width, size.height, scale, self.tabs.tabs());
-        let viewport = css_content_viewport(size, layout.chrome_height, scale);
+        let viewport = css_content_viewport(
+            size,
+            layout.chrome_height,
+            self.page_zoom(self.tabs.active_id()).scale(scale),
+        );
         self.layout = Some(layout);
         self.sync_page_device_metrics(scale);
         if render_page {
@@ -750,7 +816,11 @@ impl BrowserApp {
             return;
         };
         if let Some(layout) = &self.layout {
-            let viewport = css_content_viewport(size, layout.chrome_height, scale);
+            let viewport = css_content_viewport(
+                size,
+                layout.chrome_height,
+                self.page_zoom(self.tabs.active_id()).scale(scale),
+            );
             self.schedule_page_render(self.tabs.active_id(), viewport, false);
         }
         self.repaint_chrome();
@@ -760,8 +830,8 @@ impl BrowserApp {
     /// reads `devicePixelRatio` before its first frame sees the real display
     /// rather than the initial `1`.
     fn sync_page_device_metrics(&mut self, scale: f32) {
-        let ratio = f64::from(scale);
         for page in self.pages.values_mut() {
+            let ratio = f64::from(page.zoom.scale(scale));
             page.page.runtime_mut().install_device_pixel_ratio(ratio);
         }
     }
@@ -776,11 +846,7 @@ impl BrowserApp {
         viewport: WindowSize<u32>,
         prefer_retained_raster: bool,
     ) {
-        let device_scale = self
-            .layout
-            .as_ref()
-            .map_or(1.0, |layout| layout.scale)
-            .max(f32::EPSILON);
+        let device_scale = self.page_scale(id);
         if let Some(page) = self.pages.get_mut(&id) {
             page.page
                 .runtime_mut()
@@ -891,7 +957,7 @@ impl BrowserApp {
                 content_height: page.scroll.content_height(),
                 viewport_height: page.scroll.viewport_height(),
             };
-            let source_snapshot = Arc::from(page.navigation.committed().html.as_str());
+            let source_snapshot = Arc::clone(&page.navigation.committed().html);
             page.expected_compositor = Some(identity);
             page.compositor_dirty = false;
             let worker = self
@@ -960,7 +1026,7 @@ impl BrowserApp {
                 frame_documents: page.page.runtime().frame_documents(),
             }))
         };
-        let source_snapshot = Arc::from(page.navigation.committed().html.as_str());
+        let source_snapshot = Arc::clone(&page.navigation.committed().html);
         page.expected_render = Some(identity);
         if let Err(error) = self.render_worker.submit(RenderJob {
             identity,
@@ -993,8 +1059,7 @@ impl BrowserApp {
             return;
         }
         if let Some(layout) = &self.layout {
-            let viewport =
-                css_content_viewport(self.frame_size, layout.chrome_height, layout.scale);
+            let viewport = self.page_viewport(id, layout);
             self.schedule_page_render(id, viewport, true);
         }
     }
@@ -1020,10 +1085,8 @@ impl BrowserApp {
         current_page
             && (id != self.tabs.active_id()
                 || self.layout.as_ref().is_some_and(|layout| {
-                    css_content_viewport(self.frame_size, layout.chrome_height, layout.scale)
-                        == viewport
-                        && layout.scale.max(f32::EPSILON).to_bits()
-                            == identity.device_scale.to_bits()
+                    self.page_viewport(id, layout) == viewport
+                        && self.page_scale(id).to_bits() == identity.device_scale.to_bits()
                 }))
     }
 
@@ -1169,7 +1232,7 @@ impl BrowserApp {
         // currently requested, and is newer than the last frame installed.
         // It does not have to be the newest *submitted* generation: waiting for
         // that frame is what left heavy sites frozen on a pre-hydration image.
-        let window_scale = self.layout.as_ref().map(|layout| layout.scale);
+        let window_scale = self.layout.as_ref().map(|_| self.page_scale(id));
         let accepted = self.pages.get(&id).is_some_and(|page| {
             completed.identity.document_serial == page.document_serial
                 && completed.identity.viewport.width == page.requested_viewport.width
@@ -1271,10 +1334,6 @@ impl BrowserApp {
                 page.paint_scene = Some(paint_scene);
                 page.compositor = frame.compositor;
             }
-            if let Some(geometry) = frame.geometry.clone() {
-                page.geometry = geometry;
-                page.hit_bands.take();
-            }
             page.raster_background = frame.raster_background;
             if let Some(dependencies) = frame.hover_dependencies {
                 page.hover_dependencies = (completed.identity.dom_revision
@@ -1360,10 +1419,16 @@ impl BrowserApp {
                     metrics,
                     frame.geometry_projection,
                 );
-            } else if let Some(geometry) = frame.geometry {
+            } else if let Some(geometry) = &frame.geometry {
                 let _published = page
                     .page
-                    .publish_render_geometry(frame.document_revision, geometry);
+                    .publish_render_geometry(frame.document_revision, geometry.clone());
+            }
+            // Full renders already publish metrics to the runtime. Move
+            // their border map into the hit-test cache without cloning it.
+            if let Some(geometry) = frame.geometry {
+                page.geometry = geometry;
+                page.hit_bands.take();
             }
             // HTML's "update the style sheet" steps fire `load` after the
             // sheet is applied and `error` when its fetch fails. Deferring
@@ -1666,7 +1731,7 @@ impl BrowserApp {
 
         let scroll_y = page.scroll.offset_y();
         // Page geometry is CSS; the native frame is physical.
-        let scale = self.layout.as_ref().map_or(1.0, |layout| layout.scale);
+        let scale = self.page_scale(self.tabs.active_id());
         let viewport_y = chrome_height as f32 + (rect.y - scroll_y) * scale;
         let caret_height = font_size.min((rect.height - 2.0).max(1.0));
         let caret_y = viewport_y + (rect.height - caret_height).max(0.0) * 0.5 * scale;
@@ -1756,7 +1821,7 @@ impl BrowserApp {
             .min(rect.x + rect.width - border_left)
             .max(left);
         let scroll_y = page.scroll.offset_y();
-        let scale = self.layout.as_ref().map_or(1.0, |layout| layout.scale);
+        let scale = self.page_scale(self.tabs.active_id());
         let viewport_y = chrome_height as f32 + (rect.y - scroll_y) * scale;
         Some(ContentSelection {
             clip: Rect {
@@ -1787,7 +1852,7 @@ impl BrowserApp {
         let Some(page) = self.pages.get(&self.tabs.active_id()) else {
             return Vec::new();
         };
-        let scale = layout.scale.max(f32::EPSILON);
+        let scale = self.page_scale(self.tabs.active_id());
         page.page_selection_rects(self.fonts.as_ref())
             .into_iter()
             .filter_map(|rect| {
@@ -2349,7 +2414,7 @@ impl BrowserApp {
 
     fn session_home(&self) -> PageSource {
         PageSource {
-            html: self.activity.html(),
+            html: self.activity.html().into(),
             title: render_browser::home::HOME_TITLE.to_owned(),
             target: NavigationTarget::Home,
         }
@@ -3242,13 +3307,7 @@ impl BrowserApp {
             clippy::cast_sign_loss,
             reason = "a window scale factor is a small positive finite number"
         )]
-        let device_pixel_ratio_milli = (self
-            .layout
-            .as_ref()
-            .map_or(1.0, |layout| layout.scale)
-            .max(0.001)
-            * 1_000.0)
-            .round() as u32;
+        let device_pixel_ratio_milli = (self.page_scale(id).max(0.001) * 1_000.0).round() as u32;
         let (plan, requests) = {
             let Some(page) = self.pages.get_mut(&id) else {
                 return;
@@ -3620,9 +3679,10 @@ impl BrowserApp {
         page.external_styles_generation = page.external_styles_generation.saturating_add(1);
 
         if id == self.tabs.active_id() {
-            let viewport = self.layout.as_ref().map(|layout| {
-                css_content_viewport(self.frame_size, layout.chrome_height, layout.scale)
-            });
+            let viewport = self
+                .layout
+                .as_ref()
+                .map(|layout| self.page_viewport(id, layout));
             if let Some(viewport) = viewport {
                 self.schedule_page_render(id, viewport, false);
             }
@@ -3665,9 +3725,10 @@ impl BrowserApp {
             }
         };
         if installed && id == self.tabs.active_id() {
-            let viewport = self.layout.as_ref().map(|layout| {
-                css_content_viewport(self.frame_size, layout.chrome_height, layout.scale)
-            });
+            let viewport = self
+                .layout
+                .as_ref()
+                .map(|layout| self.page_viewport(id, layout));
             if let Some(viewport) = viewport {
                 self.schedule_page_render(id, viewport, false);
             }
@@ -3963,9 +4024,10 @@ impl BrowserApp {
         if id != self.tabs.active_id() {
             return;
         }
-        let viewport = self.layout.as_ref().map(|layout| {
-            css_content_viewport(self.frame_size, layout.chrome_height, layout.scale)
-        });
+        let viewport = self
+            .layout
+            .as_ref()
+            .map(|layout| self.page_viewport(id, layout));
         if let Some(viewport) = viewport {
             self.schedule_page_render(id, viewport, false);
         }
@@ -4645,7 +4707,7 @@ impl BrowserApp {
             return;
         };
         let pressed_at = Instant::now().duration_since(self.started_at);
-        let scale = self.layout.as_ref().map_or(1.0, |layout| layout.scale);
+        let scale = self.page_scale(self.tabs.active_id());
         let click_count =
             self.native_input
                 .next_click_count(origin, target, pressed_at, self.cursor, scale);
@@ -4748,7 +4810,7 @@ impl BrowserApp {
     /// click path keeps its existing press-time behavior.
     fn begin_page_selection_press(&mut self, id: TabId) -> Option<PageGesture> {
         let point = self.content_cursor()?;
-        let scale = self.layout.as_ref().map_or(1.0, |layout| layout.scale);
+        let scale = self.page_scale(id);
         let shift = self.modifiers.shift_key();
         let (pressed_at, pressed_cursor, pressed_scale) = self.native_primary_press.map_or(
             (
@@ -5349,7 +5411,7 @@ impl BrowserApp {
     /// hit testing independent of the device ratio.
     pub(super) fn content_cursor(&self) -> Option<Point> {
         let layout = self.layout.as_ref()?;
-        let scale = layout.scale.max(f32::EPSILON);
+        let scale = self.page_scale(self.tabs.active_id());
         Some(Point {
             x: self.cursor.x / scale,
             y: (self.cursor.y - layout.chrome_height as f32) / scale,
@@ -5501,7 +5563,7 @@ impl BrowserApp {
         };
         // The pointer arrives in physical pixels; glyph origins and advances
         // from the display list are CSS.
-        let x = x / self.layout.as_ref().map_or(1.0, |layout| layout.scale);
+        let x = x / self.page_scale(tab);
         let mut base_x = rect.x + 1.0 + 4.0;
         let mut font_size = 16.0;
         let mut has_glyph_run = false;
@@ -5725,11 +5787,7 @@ impl BrowserApp {
             return;
         };
         let id = self.tabs.active_id();
-        let scale = self
-            .layout
-            .as_ref()
-            .map_or(1.0, |layout| layout.scale)
-            .max(f32::EPSILON);
+        let scale = self.page_scale(id);
         let movement = if previously_over_content {
             Point {
                 x: (self.cursor.x - previous.x) / scale,
@@ -6119,7 +6177,7 @@ impl BrowserApp {
         if let Some(mut gesture) = self.page_gesture
             && self.left_pointer_down
         {
-            let scale = layout.scale.max(f32::EPSILON);
+            let scale = self.page_scale(gesture.tab);
             let limit = PAGE_DRAG_THRESHOLD_CSS_PX * scale;
             let dx = self.cursor.x - gesture.press.x;
             let dy = self.cursor.y - gesture.press.y;
@@ -6155,7 +6213,7 @@ impl BrowserApp {
                     grab,
                     page.scroll.content_height(),
                     page.scroll.viewport_height(),
-                    layout.scale,
+                    self.page_scale(self.tabs.active_id()),
                 );
                 let delta = target - page.scroll.offset_y();
                 self.apply_scroll_delta(delta);
@@ -6352,9 +6410,17 @@ impl BrowserApp {
         {
             return;
         }
-        let scale = self.layout.as_ref().map_or(1.0, |layout| layout.scale);
+        let scale = self.page_scale(self.tabs.active_id());
         let delta_y = wheel_document_delta_y(delta, scale);
         if !delta_y.is_finite() || delta_y == 0.0 {
+            return;
+        }
+        if self.modifiers == ModifiersState::CONTROL {
+            self.adjust_zoom(if delta_y < 0.0 {
+                ZoomAction::In
+            } else {
+                ZoomAction::Out
+            });
             return;
         }
         // Trackpads emit many events between two display frames. Accumulating
@@ -6409,9 +6475,10 @@ impl BrowserApp {
             // is what made wheel scrolling on a scene without a retained
             // compositor feel frozen. Grid-aligned to physical pixels.
             let shifted = self.shift_page_surface_for_scroll(id, applied);
-            let viewport = self.layout.as_ref().map(|layout| {
-                css_content_viewport(self.frame_size, layout.chrome_height, layout.scale)
-            });
+            let viewport = self
+                .layout
+                .as_ref()
+                .map(|layout| self.page_viewport(id, layout));
             // Scrolling moves the content under a stationary pointer, so the
             // hover chain changes even without a CursorMoved event.
             let hover_changed = self.refresh_content_hover();
@@ -6449,7 +6516,7 @@ impl BrowserApp {
         reason = "the shift is clamped to the page height before the integer conversion"
     )]
     fn shift_page_surface_for_scroll(&mut self, id: TabId, delta_y: f32) -> bool {
-        let scale = self.layout.as_ref().map_or(1.0, |layout| layout.scale);
+        let scale = self.page_scale(id);
         let rows = (delta_y * scale).round();
         if !rows.is_finite() || rows == 0.0 {
             return false;
@@ -6520,6 +6587,21 @@ impl BrowserApp {
             ModifiersState::CONTROL
         };
         let modifiers = self.modifiers;
+        if modifiers.difference(ModifiersState::SHIFT) == primary {
+            let zoom = if key_character_is(key, "+") || key_character_is(key, "=") {
+                Some(ZoomAction::In)
+            } else if key_character_is(key, "-") {
+                Some(ZoomAction::Out)
+            } else if modifiers == primary && key_character_is(key, "0") {
+                Some(ZoomAction::Reset)
+            } else {
+                None
+            };
+            if let Some(action) = zoom {
+                self.adjust_zoom(action);
+                return true;
+            }
+        }
         let active = self.tabs.active_id();
         let tabs = self.tabs.tabs();
         let target = match key {

@@ -33,6 +33,39 @@ pub struct TabModel {
     next_id: u64,
 }
 
+/// Zoom belongs to the tab, independent of the system display scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageZoom(usize);
+
+impl Default for PageZoom {
+    fn default() -> Self {
+        Self(5)
+    }
+}
+
+impl PageZoom {
+    const LEVELS: &[u16] = &[50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300];
+
+    #[must_use]
+    pub fn percent(self) -> u16 {
+        Self::LEVELS[self.0]
+    }
+
+    #[must_use]
+    pub fn scale(self, display: f32) -> f32 {
+        display * (f32::from(self.percent()) / 100.0)
+    }
+
+    #[must_use]
+    pub fn step(self, increase: bool) -> Self {
+        if increase {
+            Self((self.0 + 1).min(Self::LEVELS.len() - 1))
+        } else {
+            Self(self.0.saturating_sub(1))
+        }
+    }
+}
+
 /// Per-page vertical scroll state. The browser keeps one instance alongside
 /// each tab's retained display list, so activation does not reset position.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

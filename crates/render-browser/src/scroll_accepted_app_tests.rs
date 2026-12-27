@@ -240,7 +240,7 @@ fn navigation_drops_completed_old_document_without_presentation() {
     app.install_source(
         tab,
         PageSource {
-            html: "<main>new document</main>".to_owned(),
+            html: "<main>new document</main>".into(),
             title: "new document".to_owned(),
             target: NavigationTarget::Url(
                 Url::parse("file:///rENDER-test-fixtures/new-document.html").expect("fixture URL"),

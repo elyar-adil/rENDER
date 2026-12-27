@@ -10,7 +10,7 @@ use render_browser::chrome::{
 };
 
 pub(crate) struct OpenMenu {
-    pub(super) list: Popup,
+    pub(crate) list: Popup,
     link: Option<Url>,
 }
 
@@ -85,6 +85,7 @@ impl BrowserApp {
             y: button.bounds.y + button.bounds.height + 4.0 * layout.scale,
         };
         let [back, forward, reload] = self.menu_history();
+        let zoom = self.page_zoom(self.tabs.active_id());
         self.show_popup(
             anchor,
             &[
@@ -95,6 +96,12 @@ impl BrowserApp {
                 forward,
                 reload,
                 (Command::Home, true),
+                (Command::ZoomOut, zoom.step(false) != zoom),
+                (
+                    Command::ZoomReset(zoom.percent()),
+                    zoom != super::PageZoom::default(),
+                ),
+                (Command::ZoomIn, zoom.step(true) != zoom),
                 (Command::CopyAddress, true),
                 (Command::Settings, true),
             ],
@@ -148,6 +155,9 @@ impl BrowserApp {
             Some(Command::CloseTab) => {
                 self.handle_tab_intent(TabIntent::Close(self.tabs.active_id()));
             }
+            Some(Command::ZoomIn) => self.adjust_zoom(super::ZoomAction::In),
+            Some(Command::ZoomOut) => self.adjust_zoom(super::ZoomAction::Out),
+            Some(Command::ZoomReset(_)) => self.adjust_zoom(super::ZoomAction::Reset),
             Some(Command::Home) => self.emit_navigation(NavigationIntent::Home),
             Some(Command::Settings) => self.emit_navigation(NavigationIntent::Settings),
             Some(Command::Reload) => self.emit_navigation(NavigationIntent::Reload),

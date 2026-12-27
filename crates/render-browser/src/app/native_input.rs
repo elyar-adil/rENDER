@@ -440,9 +440,10 @@ impl BrowserApp {
     fn physical_point_for_document(&self, point: Point) -> Option<Point> {
         let layout = self.layout.as_ref()?;
         let page = self.pages.get(&self.tabs.active_id())?;
+        let scale = page.zoom.scale(layout.scale);
         Some(Point {
-            x: point.x * layout.scale,
-            y: (point.y - page.scroll.offset_y()) * layout.scale + layout.chrome_height as f32,
+            x: point.x * scale,
+            y: (point.y - page.scroll.offset_y()) * scale + layout.chrome_height as f32,
         })
     }
 
