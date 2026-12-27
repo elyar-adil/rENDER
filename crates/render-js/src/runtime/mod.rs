@@ -296,7 +296,9 @@ pub struct JsRuntime {
     /// DOM video wrappers retain their node identity while sharing the real
     /// media pipeline with the standalone media host implementation.
     dom_video_states: BTreeMap<ObjectId, crate::value::VideoElementState>,
-    legacy_video_constructed: bool,
+    /// Weak handles for standalone Video/Audio hosts with pending or loaded
+    /// media. A transfer roots its target separately until settlement.
+    active_standalone_media: Vec<ObjectId>,
     native_background_mse: bool,
     audio_output: Option<crate::video::AudioOutputFactory>,
     media_source_registry: crate::video::source_registry::MediaSourceRegistry,
@@ -609,7 +611,7 @@ impl JsRuntime {
             next_listener_id: 0,
             object_event_listeners: BTreeMap::new(),
             dom_video_states: BTreeMap::new(),
-            legacy_video_constructed: false,
+            active_standalone_media: Vec::new(),
             native_background_mse: false,
             audio_output: None,
             media_source_registry: crate::video::source_registry::MediaSourceRegistry::default(),

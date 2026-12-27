@@ -3793,6 +3793,7 @@ impl ObjectArena {
         self.slots.get_mut(slot)
     }
 
+    #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (ObjectId, &JsObject)> {
         self.identities
             .iter()

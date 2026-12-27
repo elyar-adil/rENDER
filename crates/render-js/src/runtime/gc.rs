@@ -982,6 +982,12 @@ impl JsRuntime {
                 .live_slot(object)
                 .is_some_and(|slot| marked[slot])
         });
+        self.active_standalone_media.retain(|object| {
+            self.realm
+                .objects()
+                .live_slot(*object)
+                .is_some_and(|slot| marked[slot])
+        });
         let before = self.realm.object_count();
         let reclaimed = self.realm.sweep_unmarked(&marked, |index| {
             self.coroutine_code.remove(&index);

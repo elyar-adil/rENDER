@@ -140,7 +140,6 @@ impl JsRuntime {
             .host_mut(instance)
             .expect("newly created Video has host storage") =
             ObjectHost::VideoElement(Box::default());
-        self.legacy_video_constructed = true;
         for (name, value) in [
             ("src", JsValue::String((String::new()).into())),
             ("videoWidth", JsValue::Number(0.0)),
@@ -225,6 +224,15 @@ impl JsRuntime {
     const MAX_DOM_VIDEO_STATES: usize = 8;
     const MAX_ACTIVE_VIDEO_LOADS: usize = 2;
 
+    fn standalone_media(&self) -> impl Iterator<Item = (ObjectId, &VideoElementState)> {
+        self.active_standalone_media.iter().filter_map(|&id| {
+            let ObjectHost::VideoElement(state) = self.realm.host_ref(id)? else {
+                return None;
+            };
+            Some((id, state.as_ref()))
+        })
+    }
+
     fn active_video_count_except(&self, receiver: ObjectId) -> usize {
         self.dom_video_states
             .iter()
@@ -235,19 +243,10 @@ impl JsRuntime {
                         || self.media_source_registry.attachment(**id).is_some())
             })
             .count()
-            + if self.legacy_video_constructed {
-                self.realm
-                    .objects()
-                    .iter()
-                    .filter(|(id, object)| {
-                        *id != receiver
-                            && matches!(&object.host, ObjectHost::VideoElement(state)
-                        if state.load_id.is_some() || state.media.is_some())
-                    })
-                    .count()
-            } else {
-                0
-            }
+            + self
+                .standalone_media()
+                .filter(|(id, _)| *id != receiver)
+                .count()
     }
 
     fn dom_video_source(&self, dom: &Dom, node: NodeId) -> String {
@@ -507,6 +506,7 @@ impl JsRuntime {
     /// re-queues a media transfer when a source is set.
     pub(in crate::runtime) fn video_reset(&mut self, receiver: ObjectId) -> Result<(), JsError> {
         self.close_mse_attachment(receiver);
+        self.active_standalone_media.retain(|id| *id != receiver);
         if self.with_video_state(receiver, |_| ()).is_none() {
             return Err(JsError::type_error(
                 "incompatible Video method receiver (entry point VideoLoad)",
@@ -1026,7 +1026,10 @@ impl JsRuntime {
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        if !matches!(self.realm.host(receiver), Some(ObjectHost::VideoElement(_))) {
+        if !matches!(
+            self.realm.host_ref(receiver),
+            Some(ObjectHost::VideoElement(_))
+        ) {
             return Err(JsError::type_error(
                 "incompatible Video method receiver (entry point VideoCanPlayType)",
             ));
@@ -1053,6 +1056,17 @@ impl JsRuntime {
         // Keeping the element as the transfer target roots it (and, through
         // its state, the pending play promises) until the load settles.
         self.pending_fetch_targets.insert(id, receiver);
+        if matches!(
+            self.realm.host_ref(receiver),
+            Some(ObjectHost::VideoElement(_))
+        ) && !self.active_standalone_media.contains(&receiver)
+        {
+            self.active_standalone_media.push(receiver);
+            // Preserve the old heap order when two standalone players can
+            // claim the same DOM video, including after object slot reuse.
+            self.active_standalone_media
+                .sort_unstable_by_key(|id| self.realm.objects().live_slot(*id));
+        }
         self.with_video_state_mut(receiver, |state| {
             state.resolved_src = Some(resolved);
             state.load_id = Some(id);
@@ -1078,11 +1092,10 @@ impl JsRuntime {
         id: u64,
         outcome: Result<FetchOutcome, String>,
     ) {
-        // The DOM handle is reserved for future direct event dispatch;
-        // settlement only enqueues microtasks today.
+        let element = self.find_video_element_by_load_id(id);
         self.pending_fetch_promises.remove(&id);
         self.pending_fetch_targets.remove(&id);
-        let Some(element) = self.find_video_element_by_load_id(id) else {
+        let Some(element) = element else {
             return;
         };
         match outcome {
@@ -1239,18 +1252,12 @@ impl JsRuntime {
     /// page that has no unrelated script timers.
     #[must_use]
     pub fn has_playing_video(&self) -> bool {
-        if !self.legacy_video_constructed && self.dom_video_states.is_empty() {
+        if self.active_standalone_media.is_empty() && self.dom_video_states.is_empty() {
             return false;
         }
         self.dom_video_states
             .values()
-            .chain(self.realm.objects().iter().filter_map(|(_, object)| {
-                if let ObjectHost::VideoElement(state) = &object.host {
-                    Some(state.as_ref())
-                } else {
-                    None
-                }
-            }))
+            .chain(self.standalone_media().map(|(_, state)| state))
             .any(|state| {
                 state.media.as_ref().is_some_and(|media| {
                     let pipeline = media.pipeline().borrow();
@@ -1270,14 +1277,12 @@ impl JsRuntime {
     /// standalone objects retain the URL-based fallback.
     pub fn advance_video_playback(&mut self, dom: &Dom, now: Duration) -> Vec<FramePublication> {
         self.sync_mse_attachments(dom);
-        if !self.legacy_video_constructed && self.dom_video_states.is_empty() {
+        if self.active_standalone_media.is_empty() && self.dom_video_states.is_empty() {
             return Vec::new();
         }
         let mut handles: Vec<(ObjectId, Rc<RefCell<VideoPipeline>>)> = Vec::new();
-        for (id, object) in self.realm.objects().iter() {
-            if let ObjectHost::VideoElement(state) = &object.host
-                && let Some(media) = &state.media
-            {
+        for (id, state) in self.standalone_media() {
+            if let Some(media) = &state.media {
                 handles.push((id, media.pipeline().clone()));
             }
         }
@@ -1335,8 +1340,8 @@ impl JsRuntime {
             let resolved_src = self
                 .with_video_state(element, |state| state.resolved_src.clone())
                 .flatten();
-            let dom_node = match self.realm.host(element) {
-                Some(ObjectHost::Node(node)) => Some(node),
+            let dom_node = match self.realm.host_ref(element) {
+                Some(ObjectHost::Node(node)) => Some(*node),
                 _ => None,
             };
             // Keep the DOM node binding current: a node whose `src` no longer
@@ -1563,6 +1568,7 @@ impl JsRuntime {
         if !applied {
             return;
         }
+        self.active_standalone_media.retain(|id| *id != element);
         let pending = self
             .with_video_state_mut(element, |state| {
                 std::mem::take(&mut state.pending_play_promises)
@@ -1580,17 +1586,10 @@ impl JsRuntime {
 
     /// The element whose queued load carries `id`, if any.
     fn find_video_element_by_load_id(&self, id: u64) -> Option<ObjectId> {
-        for (element, object) in self.realm.objects().iter() {
-            if let ObjectHost::VideoElement(state) = &object.host
-                && state.load_id == Some(id)
-            {
-                return Some(element);
-            }
-        }
-        self.dom_video_states
-            .iter()
-            .find(|(_, state)| state.load_id == Some(id))
-            .map(|(element, _)| *element)
+        let element = *self.pending_fetch_targets.get(&id)?;
+        // A reset can leave an older transfer in flight for this element.
+        self.with_video_state(element, |state| state.load_id == Some(id))?
+            .then_some(element)
     }
 
     /// Resolve the actual registrations at delivery time.
@@ -1621,8 +1620,8 @@ impl JsRuntime {
         receiver: ObjectId,
         apply: impl FnOnce(&VideoElementState) -> T,
     ) -> Option<T> {
-        match self.realm.host(receiver) {
-            Some(ObjectHost::VideoElement(state)) => Some(apply(&state)),
+        match self.realm.host_ref(receiver) {
+            Some(ObjectHost::VideoElement(state)) => Some(apply(state)),
             Some(ObjectHost::Node(_)) => self.dom_video_states.get(&receiver).map(apply),
             _ => None,
         }
@@ -2076,6 +2075,29 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "manual media dispatch benchmark with a large JavaScript heap"]
+    fn media_dispatch_with_many_unrelated_objects() {
+        let mut harness = Harness::new();
+        harness.execute(
+            "var v = new Video(), a = new Audio('audio.mp4'); \
+             v.src = 'movie.mp4'; v.play();",
+        );
+        let request = harness.take_video_fetch();
+        for _ in 0..200_000 {
+            harness.runtime.realm.create_ordinary_object();
+        }
+        let start = std::time::Instant::now();
+        for i in 0..64 {
+            assert!(harness.runtime.is_pending_video_fetch(request.id));
+            assert!(!harness.runtime.is_pending_video_fetch(request.id + i + 1));
+            assert!(!harness.runtime.has_playing_video());
+            assert!(harness.advance_ms(i * 16).is_empty());
+        }
+        eprintln!("media dispatch 64 turns: {:?}", start.elapsed());
+        std::hint::black_box(harness);
+    }
+
+    #[test]
     fn pending_load_locates_a_video_in_a_recycled_slot() {
         let mut harness = Harness::new();
         harness.execute("void 0");
@@ -2095,6 +2117,32 @@ mod tests {
             Some(video)
         );
         assert_eq!(harness.runtime.active_video_count_except(video), 0);
+    }
+
+    #[test]
+    fn standalone_load_index_tracks_active_hosts_without_rooting_their_pipelines() {
+        let mut harness = Harness::new();
+        harness.execute("var a = new Audio('sound.mp4'), v = new Video(); a.load();");
+        let first = harness.take_video_fetch();
+        assert_eq!(harness.runtime.active_standalone_media.len(), 1);
+        harness.execute("a.load();");
+        let second = harness.take_video_fetch();
+        assert!(!harness.runtime.is_pending_video_fetch(first.id));
+        harness.settle_failed(first.id, "stale");
+        assert!(harness.runtime.is_pending_video_fetch(second.id));
+        assert_eq!(harness.runtime.active_standalone_media.len(), 1);
+        harness.settle_failed(second.id, "offline");
+        assert!(harness.runtime.active_standalone_media.is_empty());
+        harness.execute("v.src = 'movie.mp4'; v.play(); v = null;");
+        let next = harness.take_video_fetch();
+        harness.runtime.collect_garbage();
+        assert_eq!(harness.runtime.active_standalone_media.len(), 1);
+        super::push_test_video_decoder(Box::new(ColorTestDecoder::new(64, 48)));
+        harness.settle_ok(next.id, TestMp4Builder::new().build());
+        assert!(harness.runtime.has_playing_video());
+        harness.runtime.collect_garbage();
+        assert!(harness.runtime.active_standalone_media.is_empty());
+        assert!(!harness.runtime.has_playing_video());
     }
 
     #[test]
