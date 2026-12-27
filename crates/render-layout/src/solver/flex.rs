@@ -16,6 +16,7 @@ use render_css::computed::ComputedStyle;
 use render_css::properties::AlignContent;
 use render_css::properties::AlignItems;
 use render_css::properties::AlignSelf;
+use render_css::properties::AspectRatio;
 use render_css::properties::AutoLengthPercentage;
 use render_css::properties::BoxSizing;
 use render_css::properties::FlexBasis;
@@ -33,6 +34,26 @@ use render_dom::NodeId;
 pub(super) struct FlexStaticAlignment {
     x: f32,
     y: f32,
+}
+
+/// The sizing box for a preferred ratio excludes margins on both axes.
+/// `auto <ratio>` uses the content box even with border-box sizing.
+#[derive(Clone, Copy)]
+struct FlexRatio {
+    ratio: f32,
+    inline_edges: f32,
+    block_edges: f32,
+}
+
+impl FlexRatio {
+    fn transfer(self, cross_content: f32, horizontal: bool) -> f32 {
+        let value = if horizontal {
+            (cross_content + self.block_edges) * self.ratio - self.inline_edges
+        } else {
+            (cross_content + self.inline_edges) / self.ratio - self.block_edges
+        };
+        value.max(0.0)
+    }
 }
 
 impl FlexStaticAlignment {
@@ -126,7 +147,7 @@ fn fixed_flex_horizontal_extras(style: &ComputedStyle) -> Option<(f32, f32)> {
 }
 
 fn plain_fixed_flex_style(style: &ComputedStyle) -> bool {
-    use render_css::properties::{AspectRatio, Float, Position};
+    use render_css::properties::{Float, Position};
     crate::solver::resolve::position(Some(style)) == Position::Static
         && !is_rtl(Some(style))
         && style
@@ -895,6 +916,16 @@ impl Solver<'_> {
         // main size; on the inline axis it always is (containing block
         // widths never depend on content).
         let main_axis_definite = horizontal || specified_height.is_some();
+        let align = match container_style.and_then(|style| style.typed("align-items")) {
+            Some(TypedPropertyValue::AlignItems(AlignItems::Normal)) => AlignItems::Stretch,
+            Some(TypedPropertyValue::AlignItems(value)) => *value,
+            _ => AlignItems::Stretch,
+        };
+        let cross_hint = if horizontal {
+            specified_height
+        } else {
+            Some(containing.size.width)
+        };
         let mut items = children
             .iter()
             .filter_map(|node| {
@@ -994,6 +1025,17 @@ impl Solver<'_> {
             item.min_outer = minimum;
             item.max_outer = maximum;
             item.min_is_auto = automatic_minimum;
+            if let Some(ratio) = self.flex_ratio(style.as_ref(), containing.size.width, source) {
+                self.apply_flex_ratio(
+                    item,
+                    style.as_ref(),
+                    ratio,
+                    horizontal,
+                    cross_hint,
+                    containing.size.width,
+                    align,
+                );
+            }
         }
         let gaps = gap * count_as_f32(items.len().saturating_sub(1));
 
@@ -1006,17 +1048,6 @@ impl Solver<'_> {
             specified_height.unwrap_or(initial_main_total)
         };
         Self::distribute_flex_space(&mut items, available_main - gaps);
-
-        let align = match container_style.and_then(|style| style.typed("align-items")) {
-            Some(TypedPropertyValue::AlignItems(AlignItems::Normal)) => AlignItems::Stretch,
-            Some(TypedPropertyValue::AlignItems(value)) => *value,
-            _ => AlignItems::Stretch,
-        };
-        let cross_hint = if horizontal {
-            specified_height
-        } else {
-            Some(containing.size.width)
-        };
 
         // Lay out at a stable origin first. Once natural cross sizes are known,
         // alignment is a pure subtree translation and optional stretch.
@@ -1049,6 +1080,11 @@ impl Solver<'_> {
                 containing.size.width,
                 item.source,
             );
+            let ratio_height = self
+                .flex_ratio(item_style, containing.size.width, item.source)
+                .filter(|_| self.flex_cross_is_auto(item.node, "height"))
+                .map(|ratio| ratio.transfer(forced_content_width, false))
+                .filter(|height| height.is_finite());
             let result = match self.formatting.get(item.node).map(|node| &node.kind) {
                 Some(FormattingNodeKind::BlockContainer { .. }) => self
                     .layout_block_with_containing_height(
@@ -1073,7 +1109,7 @@ impl Solver<'_> {
                         // children (CSS Flexbox §4).
                         specified_height.is_some(),
                         false,
-                        None,
+                        ratio_height,
                         None,
                         render_css::properties::MarginTrim::default(),
                     ),
@@ -1340,6 +1376,139 @@ impl Solver<'_> {
             Some(TypedPropertyValue::AlignSelf(AlignSelf::End)) => AlignItems::End,
             Some(TypedPropertyValue::AlignSelf(AlignSelf::Center)) => AlignItems::Center,
             _ => inherited,
+        }
+    }
+
+    fn flex_ratio(
+        &mut self,
+        style: Option<&ComputedStyle>,
+        inline_basis: f32,
+        source: Option<NodeId>,
+    ) -> Option<FlexRatio> {
+        let style = style?;
+        let TypedPropertyValue::AspectRatio(AspectRatio::Ratio(ratio)) =
+            style.typed("aspect-ratio")?
+        else {
+            return None;
+        };
+        // Natural sizes and ratios of replaced content have their own path.
+        if self.replaced_size(source, None, None).is_some() {
+            return None;
+        }
+        // The typed property retains the numeric ratio. Inspect the winning
+        // token stream for the optional auto keyword, which it does not store.
+        let border_box = matches!(
+            style.typed("box-sizing"),
+            Some(TypedPropertyValue::BoxSizing(BoxSizing::BorderBox))
+        ) && !style.get("aspect-ratio").is_some_and(|value| {
+            value
+                .css_text()
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("auto"))
+        });
+        let mut ratio = FlexRatio {
+            ratio: *ratio,
+            inline_edges: 0.0,
+            block_edges: 0.0,
+        };
+        if border_box {
+            ratio.inline_edges =
+                self.flex_non_margin_extras(Some(style), true, inline_basis, source);
+            ratio.block_edges =
+                self.flex_non_margin_extras(Some(style), false, inline_basis, source);
+        }
+        Some(ratio)
+    }
+
+    /// Flexbox §4.5 and §9.2. A definite cross size supplies a content
+    /// flex basis. For non-replaced items the automatic minimum must also
+    /// accommodate in-flow content, subject to transferred cross limits.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_flex_ratio(
+        &mut self,
+        item: &mut FlexItem,
+        style: Option<&ComputedStyle>,
+        ratio: FlexRatio,
+        horizontal: bool,
+        cross_basis: Option<f32>,
+        inline_basis: f32,
+        align: AlignItems,
+    ) {
+        use render_css::properties::Overflow;
+        let (main, cross, min_cross, max_cross) = if horizontal {
+            ("width", "height", "min-height", "max-height")
+        } else {
+            ("height", "width", "min-width", "max-width")
+        };
+        if !self.flex_cross_is_auto(item.node, main) {
+            return;
+        }
+        let source = item.source;
+        let minimum = self
+            .resolve_size_against(style, min_cross, cross_basis, source)
+            .map(|size| {
+                self.flex_basis_content_box(style, size, !horizontal, inline_basis, source)
+            });
+        let maximum = match style.and_then(|s| s.typed(max_cross)) {
+            Some(TypedPropertyValue::MaxSize(MaxSize::Size(Size::LengthPercentage(value))))
+                if cross_basis.is_some() || !length_depends_on_percentage(value) =>
+            {
+                let size =
+                    self.resolve_length(value, cross_basis.unwrap_or(0.0), source, max_cross);
+                self.flex_basis_content_box(style, size, !horizontal, inline_basis, source)
+            }
+            _ => f32::INFINITY,
+        }
+        .max(minimum.unwrap_or(0.0));
+        let cross_size = self
+            .resolve_size_against(style, cross, cross_basis, source)
+            .map(|size| self.flex_basis_content_box(style, size, !horizontal, inline_basis, source))
+            .or_else(|| {
+                let available = cross_basis?;
+                if self.flex_item_align(item.node, align) != AlignItems::Stretch
+                    || item.auto_cross_before
+                    || item.auto_cross_after
+                    || !self.flex_cross_is_auto(item.node, cross)
+                {
+                    return None;
+                }
+                let edges = self.flex_outer_extras(style, !horizontal, inline_basis, source);
+                Some((available - edges).max(0.0))
+            });
+        let transferred = cross_size
+            .or(minimum)
+            .map(|size| ratio.transfer(size.clamp(minimum.unwrap_or(0.0), maximum), horizontal))
+            .filter(|size| size.is_finite());
+        if let Some(size) = transferred
+            && matches!(
+                style.and_then(|s| s.typed("flex-basis")),
+                None | Some(TypedPropertyValue::FlexBasis(
+                    FlexBasis::Auto | FlexBasis::Content
+                ))
+            )
+        {
+            item.base_content = if cross_size.is_some() {
+                size
+            } else {
+                item.base_content.max(size)
+            };
+            item.base_outer = item.base_content + item.outer_extras;
+        }
+        if item.min_is_auto {
+            let non_scrollable = |axis| matches!(axis, Overflow::Visible | Overflow::Clip);
+            let (x, y) = super::block::overflow_axes(style);
+            let floor = if non_scrollable(x) && non_scrollable(y) {
+                let content = (item.min_outer - item.outer_extras).max(0.0);
+                content
+                    .max(transferred.unwrap_or(0.0))
+                    .min(ratio.transfer(maximum, horizontal))
+            } else {
+                0.0
+            };
+            item.min_outer = (floor + item.outer_extras).min(item.max_outer);
+            // Preserve the content suggestion through the column measurement
+            // pass, whose preferred ratio height may be smaller than the child.
+            item.min_is_auto = false;
         }
     }
 
@@ -1823,7 +1992,7 @@ impl Solver<'_> {
             }
         } else if !is_flex && horizontal {
             widest.max(line)
-        } else if is_flex && !main_axis && !horizontal {
+        } else if is_flex && !main_axis {
             broadest
         } else {
             total
@@ -2113,6 +2282,92 @@ fn aligned_cross_offset(
         (true, true) => free / 2.0,
         (true, false) => free,
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod flex_ratio_tests {
+    use crate::solver::tests::{find, fragment, pipeline};
+
+    #[test]
+    fn definite_cross_size_and_content_both_contribute_to_the_automatic_minimum() {
+        for (direction, item, child, expected) in [
+            ("row", "aspect-ratio:2", "", (160.0, 80.0)),
+            ("row", "aspect-ratio:2;height:75%", "", (120.0, 60.0)),
+            ("row", "aspect-ratio:2;min-width:0", "", (5.0, 80.0)),
+            ("row", "aspect-ratio:2;overflow:hidden", "", (5.0, 80.0)),
+            ("row", "aspect-ratio:2;align-self:start", "", (0.0, 0.0)),
+            ("column", "aspect-ratio:2", "height:87px", (80.0, 87.0)),
+            (
+                "column",
+                "aspect-ratio:2;width:75%",
+                "height:87px",
+                (60.0, 87.0),
+            ),
+            ("column", "aspect-ratio:2", "", (80.0, 40.0)),
+        ] {
+            let size = if direction == "row" {
+                "width:5px;height:80px"
+            } else {
+                "width:80px;height:5px"
+            };
+            let (parsed, _, layout) = pipeline(
+                "<main><section><div></div></section></main>",
+                &format!(
+                    "main{{display:flex;flex-direction:{direction};{size}}}section{{display:block;{item}}}div{{display:block;{child}}}"
+                ),
+                400.0,
+            );
+            let rect = fragment(&layout, find(&parsed.dom, "section")).rect;
+            assert_eq!(
+                (rect.size.width, rect.size.height),
+                expected,
+                "{direction} {item}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_ratio_uses_the_preferred_sizing_box_and_clamps_cross_limits() {
+        for (ratio, expected) in [("4", 120.0), ("auto 4", 91.0)] {
+            for (container, item) in [
+                ("width:250px", "height:30px;min-width:0"),
+                ("width:1px", "height:30px"),
+                ("width:1px", "min-height:30px"),
+                ("width:1px", "max-height:30px;height:90px"),
+            ] {
+                let (parsed, _, layout) = pipeline(
+                    "<main><section></section></main>",
+                    &format!(
+                        "main{{display:flex;{container}}}section{{display:block;box-sizing:border-box;padding-left:11px;padding-top:10px;aspect-ratio:{ratio};{item}}}"
+                    ),
+                    400.0,
+                );
+                let rect = fragment(&layout, find(&parsed.dom, "section")).rect;
+                assert_eq!(
+                    (rect.size.width, rect.size.height),
+                    (expected, 30.0),
+                    "{ratio} {item}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn floated_column_takes_the_widest_constrained_item_and_transfers_its_limits() {
+        for (ratio, expected) in [("1/4", 120.0), ("auto 1/4", 91.0)] {
+            let (parsed, _, layout) = pipeline(
+                "<!doctype html><body><main><section id='a'><div></div></section><section id='b'></section></main></body>",
+                &format!(
+                    "html,body{{display:block;margin:0}}main{{display:flex;flex-direction:column;float:left;height:2px}}section{{display:block;box-sizing:border-box;padding-left:10px;padding-top:11px;aspect-ratio:{ratio}}} #a{{width:90px;max-width:30px}} #b{{min-width:27px}} div{{display:block;height:300px}}"
+                ),
+                400.0,
+            );
+            let rect = |selector| fragment(&layout, find(&parsed.dom, selector)).rect;
+            assert!((rect("main").size.width - 30.0).abs() < 0.001);
+            assert!((rect("#a").size.height - expected).abs() < 0.001);
+            assert!((rect("#b").size.width - 30.0).abs() < 0.001);
+        }
     }
 }
 

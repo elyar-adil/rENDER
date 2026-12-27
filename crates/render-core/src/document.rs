@@ -19,7 +19,7 @@ use crate::css::computed::{
     compute_document_styles_with_hints_from_root, compute_starting_styles,
     recompute_document_styles_with_hints_from_roots,
 };
-use crate::css::container::{ContainerContext, container_geometry_for_style};
+use crate::css::container::{ContainerContext, ContainerType, container_geometry_for_style};
 use crate::css::length::{LengthContext, resolve_length_expr};
 use crate::css::properties::{
     Display, DisplayInside, DisplayOutside, LengthPercentage, LengthUnit, Size, TypedPropertyValue,
@@ -2225,6 +2225,18 @@ fn prepare_layout(
         let container_started = std::time::Instant::now();
         let mut feedback_passes = 0_u64;
         for pass in 0..3 {
+            // When the current cascade has no size containers, measurement
+            // can only return the viewport seed and the root font size. Keep
+            // feedback for changes to either and for disappearing containers.
+            if match_context.containers.containers.is_empty()
+                && root_font_size(dom, root, &styles).to_bits()
+                    == match_context.containers.root_font_size.to_bits()
+                && !styles
+                    .values()
+                    .any(|style| ContainerType::from_style(style) != ContainerType::Normal)
+            {
+                break;
+            }
             feedback_passes = feedback_passes.saturating_add(1);
             let formatting =
                 build_formatting_tree_from_root(dom, root, &styles, &options.formatting_limits);
@@ -6897,6 +6909,27 @@ mod tests {
             },
             "no eligible ancestor falls back to the small viewport size"
         );
+    }
+
+    #[test]
+    fn viewport_container_units_do_not_need_a_measurement_without_size_containers() {
+        let document = Document::parse(
+            r"<!doctype html><style>
+              .absent { container-type: size }
+              #child { width: 50cqw; height: 20px }
+              @container (width > 10px) { #child { width: 1px } }
+              </style><div id=child></div>",
+        );
+        let render = document.render_reference(DocumentRenderOptions::default());
+        assert_eq!(render.stage_timings.container_feedback_passes, 0);
+        let node = target_id(document.dom(), "#child");
+        let width = render.layout.fragments.iter().find_map(|fragment| {
+            match (&fragment.kind, fragment.source == Some(node)) {
+                (FragmentKind::Box(geometry), true) => Some(geometry.content_rect.size.width),
+                _ => None,
+            }
+        });
+        assert_eq!(width, Some(render.layout.fragments.viewport.width / 2.0));
     }
 
     /// A page whose container boxes do not depend on container-query styles

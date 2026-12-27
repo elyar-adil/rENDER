@@ -44,6 +44,21 @@ pub(super) fn declared_containment(style: Option<&ComputedStyle>) -> Containment
     }
 }
 
+fn float_style_source(node: &crate::tree::FormattingNode) -> Option<NodeId> {
+    // Generated principal boxes have a synthetic style key but no DOM id.
+    // Anonymous wrappers may borrow it for text and must not float or clear.
+    node.source.or_else(|| {
+        node.style_source.filter(|id| {
+            render_css::pseudo::is_generated_style_source(*id)
+                && matches!(
+                    node.kind,
+                    FormattingNodeKind::BlockContainer { .. }
+                        | FormattingNodeKind::AtomicInline { .. }
+                )
+        })
+    })
+}
+
 pub(super) fn establishes_block_formatting_context(style: Option<&ComputedStyle>) -> bool {
     // CSS Containment 2 §3.3 and §3.5: layout and paint containment both make
     // the principal box an independent formatting context. CSS Conditional 5
@@ -1130,7 +1145,7 @@ impl Solver<'_> {
                                 );
                             }
                             children.push(result.fragment);
-                            if result.collapses_through {
+                            if result.collapses_through && !had_clearance {
                                 // The empty box's own top and bottom margins
                                 // are one group; it advances no border edge.
                                 pending = pending.merge(child_top);
@@ -1144,7 +1159,10 @@ impl Solver<'_> {
                             }
                             last_in_flow = Some(result);
                             in_flow_count += 1;
-                            all_in_flow_collapse_through &= result.collapses_through;
+                            // Clearance separates the parent edges even if the
+                            // clearing child itself is an empty, zero-height box.
+                            all_in_flow_collapse_through &=
+                                result.collapses_through && !had_clearance;
                         }
                     } else {
                         // A float is out of flow for collapsing purposes: its
@@ -1202,21 +1220,12 @@ impl Solver<'_> {
                     }
                     None => cursor_y - content_y,
                 };
-                // A non-visible overflow establishes a block formatting
-                // context, so floats inside it contribute to its auto height
-                // instead of escaping into the parent flow.
-                let contains_floats = matches!(&node.kind, FormattingNodeKind::AtomicInline { .. })
-                    || matches!(
-                        style.and_then(|style| style.typed("display")),
-                        Some(TypedPropertyValue::Display(Display::Normal {
-                            inside: DisplayInside::FlowRoot,
-                            ..
-                        }))
-                    )
-                    // CSS Multi-column §2 makes a multi-column container an
-                    // independent formatting context, as it is for floats.
-                    || columns.is_some()
-                    || establishes_block_formatting_context(style);
+                // CSS 2.1 §10.6.7. Independent formatting contexts also
+                // contain their floats when established by a float, positioned
+                // box, table cell, flex item or grid item.
+                let contains_floats = establishes_bfc
+                    || matches!(&node.kind, FormattingNodeKind::AtomicInline { .. })
+                    || columns.is_some();
                 let float_height = floats
                     .iter()
                     .map(|area| area.rect.bottom() - content_y)
@@ -1671,7 +1680,7 @@ impl Solver<'_> {
         };
         // Anonymous inline wrappers borrow their parent's text style, but
         // float is not inherited and the wrapper has no box of its own.
-        let Some(source) = formatting_node.source else {
+        let Some(source) = float_style_source(formatting_node) else {
             return Float::None;
         };
         let style = self.styles.get(&source);
@@ -1706,9 +1715,7 @@ impl Solver<'_> {
         };
         // Anonymous inline wrappers borrow the surrounding text style, but
         // clear is a box property and must not be inherited by the wrapper.
-        let style = formatting_node
-            .source
-            .and_then(|source| self.styles.get(&source));
+        let style = float_style_source(formatting_node).and_then(|source| self.styles.get(&source));
         let clear = match style.and_then(|style| style.typed("clear")) {
             Some(TypedPropertyValue::Clear(value)) => *value,
             _ => Clear::None,

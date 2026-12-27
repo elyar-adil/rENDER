@@ -619,6 +619,53 @@ fn legacy_163_news_display_values_keep_rows_in_normal_flow() {
 }
 
 #[test]
+fn generated_clearance_and_nested_floats_reserve_space_before_the_next_row() {
+    for display in ["block", "table"] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=row><div id=column><div id=card></div></div></div><div id=next></div>",
+            &format!(
+                r#"html,body,div {{ display:block; margin:0 }}
+            #row::after {{ content:""; display:{display}; clear:both }}
+            #column {{ float:left; width:240px }}
+            #card {{ float:left; width:120px; height:76px }}
+            #next {{ height:20px }}"#
+            ),
+            600.0,
+        );
+        let rect = |selector| {
+            layout
+                .fragments
+                .iter()
+                .find(|fragment| fragment.source == Some(find(&output.dom, selector)))
+                .expect("box")
+                .rect
+        };
+        assert_eq!(rect("#column").size.height, 76.0);
+        assert_eq!(rect("#row").size.height, 76.0);
+        assert_eq!(rect("#next").origin.y, 76.0);
+    }
+}
+
+#[test]
+fn generated_float_participates_in_the_same_flow_as_real_siblings() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=row><div id=next></div></div>",
+        r#"html,body,div {display:block; margin:0}
+        #row::before {content:""; float:left; width:30px; height:44px}
+        #next {clear:left; height:10px}"#,
+        600.0,
+    );
+    let id = find(&output.dom, "#next");
+    let rect = layout
+        .fragments
+        .iter()
+        .find(|f| f.source == Some(id))
+        .expect("next")
+        .rect;
+    assert_eq!(rect.origin.y, 44.0);
+}
+
+#[test]
 fn fixed_163_columns_honor_body_min_width_and_float_containment() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id=container><div id=area><div id=left></div><div id=right></div></div></div></body>",
@@ -3025,13 +3072,11 @@ fn column_flex_align_center_sizes_an_auto_width_item_to_fit_content() {
             .rect
     };
     let panel = fragment_for("#panel");
-    // Both children have a definite `width`, so the panel's min-content and
-    // max-content main sizes are both 200 + 2000, and fit-content is that.
-    assert_eq!(panel.size.width, 2200.0);
-    // §5.3's `center` is unsafe, so the 700px of overflow is split evenly and
-    // the panel starts off the left edge. `safe center` is what would move it
-    // back, and this document did not ask for it.
-    assert_eq!(panel.origin.x, -700.0);
+    // Flexbox §9.9.2.1: a single-line column's intrinsic cross size is
+    // the widest item's contribution. Both widths are definite.
+    assert_eq!(panel.size.width, 2000.0);
+    // Unsafe centering splits the 1200px overflow between the two edges.
+    assert_eq!(panel.origin.x, -600.0);
     let inner = fragment_for("#inner");
     assert_eq!(inner.size.width, 200.0);
     let expected_x = panel.origin.x + (panel.size.width - 200.0) / 2.0;

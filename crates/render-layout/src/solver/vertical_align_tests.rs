@@ -92,7 +92,7 @@ fn vertical_align_keywords_position_a_short_inline_block() {
         ("baseline", 2.0),
         ("top", 0.0),
         ("bottom", 10.0),
-        ("middle", 13.8),
+        ("middle", 5.8),
         ("text-top", 2.0),
         ("text-bottom", 8.0),
     ];
@@ -200,9 +200,7 @@ fn vertical_align_grows_the_line_box_to_contain_aligned_boxes() {
     }
 }
 
-/// A text run inside an inline element follows the same alignment: the line
-/// grows upward for a raised span and the baseline distance is exactly the
-/// requested shift.
+/// A text run inside an inline element follows the same alignment.
 #[test]
 fn vertical_align_on_an_inline_span_moves_its_text_baseline() {
     let (_, _, layout) = pipeline(
@@ -224,9 +222,36 @@ fn vertical_align_on_an_inline_span_moves_its_text_baseline() {
             .unwrap_or_else(|| panic!("no text fragment for {needle:?}"))
     };
     // 16px font, 20px line: strut ascent 14.8, x-height 8. `middle` aligns
-    // the 20px text item's midpoint with baseline + 4, so its top is 6px below
-    // the parent baseline, and its own 14.8px baseline lands 8.8px below it.
-    assert!(((baseline("base") - baseline("up")) + 8.8).abs() < 0.01);
+    // the 20px text item's midpoint 4px above the parent baseline. Its own
+    // 14.8px baseline therefore lands 0.8px below the parent baseline.
+    assert!(((baseline("base") - baseline("up")) + 0.8).abs() < 0.01);
+}
+
+#[test]
+fn blockified_inline_items_do_not_shift_text_inside_a_clipped_line() {
+    for display in ["flex", "-webkit-box", "grid"] {
+        for align in ["middle", "-12px"] {
+            let css = format!(
+                "html, body {{ display:block; margin:0 }} \
+                 #row {{ display:{display}; width:320px; height:22px; overflow:hidden }} \
+                 #item {{ display:inline; font-size:16px; line-height:22px; vertical-align:{align} }}"
+            );
+            let (output, _, layout) = pipeline(
+                "<!doctype html><body><div id='row'><a id='item'>标题 text</a></div></body>",
+                &css,
+                400.0,
+            );
+            let row = fragment(&layout, find(&output.dom, "#row")).rect;
+            let item = find(&output.dom, "#item");
+            let text = fragment(&layout, output.dom.children(item).unwrap()[0]);
+            assert!(
+                (text.rect.origin.y - row.origin.y).abs() < 0.01,
+                "{display} {align}: text {:?}, row {row:?}",
+                text.rect
+            );
+            assert_eq!(text.rect.size.height, row.size.height);
+        }
+    }
 }
 
 /// The default atomic alignment still puts an inline-block's own text

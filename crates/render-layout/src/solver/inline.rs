@@ -38,8 +38,6 @@ use render_css::length::{LengthContext, resolve_length_expr};
 use render_css::properties::AlignItems;
 use render_css::properties::BoxSizing;
 use render_css::properties::Direction;
-use render_css::properties::Display;
-use render_css::properties::DisplayOutside;
 use render_css::properties::Float;
 use render_css::properties::JustifyContent;
 use render_css::properties::LineBreak;
@@ -1264,9 +1262,11 @@ impl<'a> Solver<'a> {
                     descent = descent.max(item.height - item.baseline);
                 }
                 InlineVerticalAlign::Middle => {
+                    // The middle of the box sits half an x-height above the
+                    // parent's baseline. Document y increases downwards.
                     let half_x = item.vertical_align.parent_x_height / 2.0;
-                    ascent = ascent.max(item.height / 2.0 - half_x);
-                    descent = descent.max(item.height / 2.0 + half_x);
+                    ascent = ascent.max(item.height / 2.0 + half_x);
+                    descent = descent.max(item.height / 2.0 - half_x);
                 }
                 InlineVerticalAlign::TextTop => {
                     let parent_ascent = item.vertical_align.parent_ascent;
@@ -1299,7 +1299,7 @@ impl<'a> Solver<'a> {
             let desired_top = match item.vertical_align.align {
                 InlineVerticalAlign::Baseline => baseline - item.baseline,
                 InlineVerticalAlign::Middle => {
-                    baseline + item.vertical_align.parent_x_height / 2.0 - item.height / 2.0
+                    baseline - item.vertical_align.parent_x_height / 2.0 - item.height / 2.0
                 }
                 InlineVerticalAlign::Top => line_top,
                 InlineVerticalAlign::Bottom => line_top + line_height - item.height,
@@ -1556,7 +1556,7 @@ impl<'a> Solver<'a> {
     ) -> Vec<InlineAtom<'a>> {
         let mut atoms = Vec::new();
         for root in roots {
-            self.collect_inline_atoms(*root, &mut atoms, depth);
+            self.collect_inline_atoms(*root, &mut atoms, depth, VerticalAlignContext::default());
         }
         atoms
     }
@@ -1800,28 +1800,6 @@ impl<'a> Solver<'a> {
     /// and `text-bottom` read the parent inline box's font metrics, not the
     /// line-height, because §10.8.1 names the parent's content area and
     /// x-height.
-    /// Whether `source` generates an inline-level box, which is the only kind
-    /// of box CSS 2.1 §10.8.1 lets `vertical-align` move.
-    ///
-    /// Text directly inside a block container lives in an anonymous inline
-    /// box. §9.2.2.1 gives anonymous boxes the initial value of every
-    /// non-inherited property, so a `vertical-align` declared on the block -
-    /// including a table cell's, which §17.5.3 consumes for cell alignment -
-    /// must not leak into the text's line box. Text inside a `<span>` has the
-    /// span as its style source and does inherit the declaration through the
-    /// span's inline box.
-    fn inline_level_style(&self, source: Option<NodeId>) -> bool {
-        matches!(
-            source
-                .and_then(|source| self.styles.get(&source))
-                .and_then(|style| style.typed("display")),
-            Some(TypedPropertyValue::Display(Display::Normal {
-                outside: DisplayOutside::Inline,
-                ..
-            }))
-        )
-    }
-
     fn vertical_align_context(
         &mut self,
         source: Option<NodeId>,
@@ -2014,15 +1992,11 @@ impl<'a> Solver<'a> {
         source: Option<NodeId>,
         text: &str,
         style_source: Option<NodeId>,
+        vertical_align: VerticalAlignContext,
         atoms: &mut Vec<InlineAtom<'a>>,
     ) {
         let typography = self.inline_text_style(style_source);
         let line_breaking = self.line_break_options(style_source);
-        let vertical_align = if self.inline_level_style(style_source) {
-            self.vertical_align_context(style_source, typography)
-        } else {
-            VerticalAlignContext::default()
-        };
         for character in text.chars() {
             if self.inline_characters >= self.options.limits.max_inline_characters {
                 self.diagnostics.push(LayoutDiagnostic {
@@ -2049,11 +2023,12 @@ impl<'a> Solver<'a> {
         }
     }
 
-    pub(super) fn collect_inline_atoms(
+    fn collect_inline_atoms(
         &mut self,
         node_id: FormattingNodeId,
         atoms: &mut Vec<InlineAtom<'a>>,
         depth: usize,
+        parent_align: VerticalAlignContext,
     ) {
         if depth > self.options.limits.max_depth {
             return;
@@ -2076,7 +2051,14 @@ impl<'a> Solver<'a> {
             return;
         }
         if let FormattingNodeKind::Text(text) = node.kind {
-            self.collect_text_atoms(node_id, node.source, &text, node.style_source, atoms);
+            self.collect_text_atoms(
+                node_id,
+                node.source,
+                &text,
+                node.style_source,
+                parent_align,
+                atoms,
+            );
             return;
         }
         let typography = self.inline_text_style(node.style_source);
@@ -2141,8 +2123,16 @@ impl<'a> Solver<'a> {
             });
             return;
         }
+        // Use the actual formatting box, since a flex/grid item can keep its
+        // specified inline display after blockification. Its anonymous text
+        // must start a new line context with initial alignment (CSS 2 §9.2.2.1).
+        let child_align = if matches!(node.kind, FormattingNodeKind::Inline) {
+            vertical_align
+        } else {
+            VerticalAlignContext::default()
+        };
         for child in node.children {
-            self.collect_inline_atoms(child, atoms, depth.saturating_add(1));
+            self.collect_inline_atoms(child, atoms, depth.saturating_add(1), child_align);
         }
     }
 
@@ -2507,7 +2497,7 @@ impl<'a> Solver<'a> {
     /// in-flow child measured by its min-content width instead of its
     /// max-content one.
     pub(super) fn atomic_inline_min_content_width(&mut self, node_id: FormattingNodeId) -> f32 {
-        if self.is_row_flex_container(node_id) {
+        if self.is_flex_container(node_id) {
             return self.flex_intrinsic_size(node_id, true, self.options.viewport.width, 0, true);
         }
         let children = self
@@ -2539,31 +2529,20 @@ impl<'a> Solver<'a> {
         widest
     }
 
-    /// Whether `node_id` is a row-axis flex container.
-    ///
-    /// Both the block-level and inline-level kind count; an `inline-flex`
-    /// reaches the atomic-inline measurement before `max_content_width`'s
-    /// block-container branch can see it.
-    fn is_row_flex_container(&self, node_id: FormattingNodeId) -> bool {
+    /// Both inline-flex boxes and floats with a flex formatting context
+    /// measure intrinsic contributions using their flex items' outer sizes.
+    fn is_flex_container(&self, node_id: FormattingNodeId) -> bool {
         let Some(node) = self.formatting.get(node_id) else {
             return false;
         };
-        if !matches!(
+        matches!(
             node.kind,
             FormattingNodeKind::AtomicInline {
                 context: FormattingContextKind::Flex
             } | FormattingNodeKind::BlockContainer {
                 context: FormattingContextKind::Flex
             }
-        ) {
-            return false;
-        }
-        node.style_source
-            .and_then(|source| self.styles.get(&source))
-            .and_then(|style| style.get("flex-direction"))
-            .is_none_or(|direction| {
-                matches!(direction.css_text().trim(), "" | "row" | "row-reverse")
-            })
+        )
     }
 
     pub(super) fn atomic_inline_intrinsic_width(&mut self, node_id: FormattingNodeId) -> f32 {
@@ -2573,12 +2552,9 @@ impl<'a> Solver<'a> {
             .get(node_id)
             .map(|node| node.children.clone())
             .unwrap_or_default();
-        // An inline-level flex container is still a flex container: its
-        // intrinsic main size is the sum of its items, not the widest child.
-        // `max_content_width` handles the block-level flex container, but an
-        // `AtomicInline { context: Flex }` reaches this function before that
-        // branch, so it must ask the flex solver here.
-        if self.is_row_flex_container(node_id) {
+        // Rows sum contributions. Columns take the widest contribution,
+        // including each item's min/max constraints and box edges.
+        if self.is_flex_container(node_id) {
             return self.flex_intrinsic_size(node_id, true, self.options.viewport.width, 0, false);
         }
         let mut widest = 0.0_f32;
@@ -3126,11 +3102,7 @@ impl<'a> Solver<'a> {
                 if contained {
                     return 0.0;
                 }
-                // An inline-flex container's content is the sum of its flex
-                // items along the main axis, not the widest child. Folding
-                // `max` here under-measured a search row by one item's width
-                // and then wrapped the last item onto a second line.
-                if self.is_row_flex_container(node_id) {
+                if self.is_flex_container(node_id) {
                     return self.flex_intrinsic_size(node_id, true, basis, 0, minimum);
                 }
                 children
