@@ -1305,6 +1305,9 @@ impl JsRuntime {
         partial: PartialDescriptor,
     ) -> Result<bool, JsError> {
         if let PropertyName::String(name) = key {
+            if name == "prototype" && partial.value.is_none() {
+                self.ensure_function_prototype(object)?;
+            }
             // ECMA-262 10.4.5.3: a canonical numeric key of a typed array is an
             // element, so it never reaches the ordinary definition below.
             if self.realm.typed_key(object, name) != TypedKey::Ordinary {
@@ -1561,6 +1564,9 @@ impl JsRuntime {
         key: &PropertyName,
     ) -> Result<Option<PropertyDescriptor>, JsError> {
         if let PropertyName::String(name) = key {
+            if name == "prototype" {
+                self.ensure_function_prototype(object)?;
+            }
             self.ensure_deferred_namespace(dom, object, Some(name))?;
             // An export's descriptor reads its binding, which throws in its temporal dead zone (ECMA-262 10.4.6.5).
             if let Some(local) = self.realm.uninitialized_namespace_binding(object, name) {

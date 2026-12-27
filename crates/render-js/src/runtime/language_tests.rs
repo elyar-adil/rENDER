@@ -3583,6 +3583,82 @@ fn function_prototype_poisons_caller_and_arguments() {
 }
 
 #[test]
+fn ordinary_function_prototypes_materialize_once_and_preserve_descriptors() {
+    assert_eq!(
+        ok(r#"
+        "use strict";
+        function A() {}
+        function B() {}
+        function C() {}
+        function D() {}
+        function E() {}
+        const names = Reflect.ownKeys(A).join();
+        const fromChild = Object.create(A).prototype;
+        const d = Object.getOwnPropertyDescriptor(B, 'prototype');
+        C.prototype = undefined;
+        Object.defineProperty(D, 'prototype', { writable: false });
+        const proxy = new Proxy(E, {});
+        [names, fromChild === A.prototype, fromChild.constructor === A,
+         d.value === B.prototype, d.value.constructor === B, d.writable,
+         d.configurable, d.enumerable, C.prototype === undefined,
+         D.prototype.constructor === D,
+         !Object.getOwnPropertyDescriptor(D, 'prototype').writable,
+         Reflect.get(proxy, 'prototype', {}) === E.prototype,
+         new B() instanceof B, Reflect.construct(A, [], E) instanceof E].join('|')
+    "#),
+        "length,name,prototype|true|true|true|true|true|false|false|true|true|true|true|true|true"
+    );
+    assert_eq!(
+        ok(r"
+        function F() {}
+        const child = { __proto__: F, value() { return super.prototype; } };
+        const proto = child.value();
+        const G = function() {};
+        Object.freeze(G);
+        const H = function() {};
+        Object.defineProperty(H, 'prototype', { value: null });
+        proto.constructor === F && G.prototype.constructor === G && H.prototype === null
+    "),
+        "true"
+    );
+}
+
+#[test]
+fn callback_prototypes_are_allocated_only_when_observed() {
+    let mut dom = parse_document("<body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime
+        .execute(
+            &mut dom,
+            "
+        var callbacks = [];
+        for (var i = 0; i < 2048; ++i) callbacks.push(function() { return 1; });
+    ",
+        )
+        .unwrap();
+    runtime.collect_garbage();
+    let count = runtime.realm.object_count();
+    let Some(crate::JsValue::Object(array)) = runtime.realm.global("callbacks") else {
+        panic!("missing callbacks")
+    };
+    let Some(crate::JsValue::Object(callback)) = runtime.realm.get_property(array, "100") else {
+        panic!("missing callback")
+    };
+    assert!(runtime.realm.has_deferred_function_prototype(callback));
+    let junk = runtime.realm.create_object(None);
+    runtime.gc_threshold_objects = 0;
+    let first = runtime.get_member(&mut dom, callback, "prototype").unwrap();
+    assert!(runtime.realm.object(junk).is_none());
+    assert!(!runtime.realm.has_deferred_function_prototype(callback));
+    assert_eq!(
+        runtime.get_member(&mut dom, callback, "prototype").unwrap(),
+        first
+    );
+    assert_eq!(runtime.realm.object_count(), count + 1);
+    assert!(runtime.transient_roots.is_empty());
+}
+
+#[test]
 fn ordinary_has_instance_requires_an_object_prototype() {
     // ECMA-262 7.3.21 OrdinaryHasInstance step 5: a non-object `prototype` throws
     // once the value is an object.

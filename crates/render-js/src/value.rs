@@ -3490,6 +3490,8 @@ pub struct JsObject {
     pub(crate) host: ObjectHost,
     /// `Object.preventExtensions` and friends; every object starts extensible.
     extensible: bool,
+    /// The own prototype slot is present but has never been read or replaced.
+    deferred_function_prototype: bool,
     /// Own private field values, keyed by the class-unique private-name id.
     /// Presence is the brand check for `#field in object`.
     private_fields: IdMap<JsValue>,
@@ -3511,6 +3513,7 @@ impl Default for JsObject {
             prototype: None,
             host: ObjectHost::default(),
             extensible: true,
+            deferred_function_prototype: false,
             private_fields: IdMap::default(),
             private_methods: IdMap::default(),
             realm: RealmId::default(),
@@ -12672,6 +12675,9 @@ impl Realm {
             map.store(key, &value);
         }
         property.value = value;
+        if target.deferred_function_prototype && key == "prototype" {
+            target.deferred_function_prototype = false;
+        }
         Ok(())
     }
 
@@ -12751,6 +12757,9 @@ impl Realm {
             }
             target.elements[index] = Some(descriptor.into());
             return true;
+        }
+        if target.deferred_function_prototype && key_text == "prototype" {
+            target.deferred_function_prototype = false;
         }
         target.properties.define(key, descriptor);
         true
@@ -13874,6 +13883,7 @@ impl Realm {
     /// have none, and the slot is non-configurable, so it is removed directly.
     pub(crate) fn remove_method_prototype(&mut self, object: ObjectId) {
         if let Some(target) = self.objects.get_mut(object.0) {
+            target.deferred_function_prototype = false;
             target.properties.remove("prototype");
         }
     }
@@ -14009,6 +14019,9 @@ impl Realm {
                 map.store(key, &value);
             }
             property.value = value;
+            if target.deferred_function_prototype && key == "prototype" {
+                target.deferred_function_prototype = false;
+            }
         } else {
             // ECMA-262 §10.4.3.2: a String exotic object's characters and
             // `length` are non-writable own slots, so writing them fails
@@ -14484,6 +14497,61 @@ impl Realm {
             properties: Self::function_metadata(name, length),
             ..JsObject::default()
         })
+    }
+
+    /// An ordinary function has a writable, non-configurable own prototype
+    /// from creation. Callbacks commonly never observe the value, so reserve
+    /// its descriptor in key order but allocate the object on the first read.
+    pub(crate) fn ordinary_function(
+        &mut self,
+        function: usize,
+        name: &str,
+        length: usize,
+    ) -> ObjectId {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "parameter counts fit in a Number"
+        )]
+        let [length, name] = Self::callable_slots(name, length as f64);
+        let prototype = PropertyDescriptor {
+            configurable: false,
+            ..PropertyDescriptor::builtin(JsValue::Undefined)
+        };
+        self.allocate(JsObject {
+            prototype: Some(self.function_prototype),
+            host: ObjectHost::UserFunction(function),
+            properties: PropertyMap::fixed(PropertyLayout::Function, [length, name, prototype]),
+            deferred_function_prototype: true,
+            ..JsObject::default()
+        })
+    }
+
+    pub(crate) fn has_deferred_function_prototype(&self, id: ObjectId) -> bool {
+        self.object(id)
+            .is_some_and(|object| object.deferred_function_prototype)
+    }
+
+    /// Materialize in the function's realm, even if a different realm is
+    /// reading the property. The caller reserved one object and rooted `id`.
+    pub(crate) fn materialize_function_prototype(&mut self, id: ObjectId) {
+        debug_assert!(self.has_deferred_function_prototype(id));
+        let realm = self.object_realm(id);
+        let prototype = self.objects.allocate(JsObject {
+            realm,
+            prototype: Some(self.realms[realm.0].object_prototype),
+            properties: PropertyMap::fixed(
+                PropertyLayout::Prototype,
+                [PropertyDescriptor::builtin(JsValue::Object(id))],
+            ),
+            ..JsObject::default()
+        });
+        let object = &mut self.objects[id.0];
+        object
+            .properties
+            .get_mut("prototype")
+            .expect("reserved prototype")
+            .value = JsValue::Object(prototype);
+        object.deferred_function_prototype = false;
     }
 
     /// A user function object of the given kind. An async function has no

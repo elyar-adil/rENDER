@@ -986,7 +986,8 @@ impl JsRuntime {
             method,
         } = flags;
         let class_is_none = class.is_none();
-        self.ensure_heap_capacity(if arrow { 1 } else { 2 })?;
+        let defer_prototype = !arrow && class_is_none && kind == FunctionKind::Normal && !method;
+        self.ensure_heap_capacity(if arrow || defer_prototype { 1 } else { 2 })?;
         let uses_arguments = !arrow && body_observes_arguments(body);
         let (body, mut default_map, mut pattern_map) = Self::extract_parameter_markers(body);
         // The body's hoisting data is a pure function of the immutable AST, so
@@ -1064,6 +1065,8 @@ impl JsRuntime {
         let sloppy_plain = !arrow && !strict && class_is_none && !kind.is_coroutine() && !method;
         let function = if arrow {
             self.realm.arrow_function(function_index, name, length)
+        } else if defer_prototype {
+            self.realm.ordinary_function(function_index, name, length)
         } else {
             self.realm
                 .user_function(function_index, name, length, kind, method)
@@ -3297,12 +3300,41 @@ impl JsRuntime {
         Ok(())
     }
 
+    /// A lazy prototype is an ordinary data property. Materialize its actual
+    /// value before exposing it through a read or a descriptor.
+    pub(super) fn ensure_function_prototype(&mut self, owner: ObjectId) -> Result<(), JsError> {
+        if self.realm.has_deferred_function_prototype(owner) {
+            self.with_transient_roots(&[owner], |runtime| runtime.ensure_heap_capacity(1))?;
+            self.realm.materialize_function_prototype(owner);
+        }
+        Ok(())
+    }
+
+    pub(super) fn ensure_inherited_function_prototype(
+        &mut self,
+        object: ObjectId,
+    ) -> Result<(), JsError> {
+        if let Some((_, owner)) = self
+            .realm
+            .get_property_descriptor_with_origin(object, "prototype")
+            && self.realm.has_deferred_function_prototype(owner)
+        {
+            self.with_transient_roots(&[object], |runtime| {
+                runtime.ensure_function_prototype(owner)
+            })?;
+        }
+        Ok(())
+    }
+
     pub(super) fn get_value(
         &mut self,
         dom: &mut Dom,
         object: ObjectId,
         key: &str,
     ) -> Result<JsValue, JsError> {
+        if key == "prototype" {
+            self.ensure_inherited_function_prototype(object)?;
+        }
         match self.realm.get_descriptor(object, key) {
             Some(descriptor) if descriptor.is_accessor() => {
                 // A setter without a getter defers to the parent chain, per
@@ -5886,6 +5918,9 @@ impl JsRuntime {
         property: &str,
     ) -> Result<JsValue, JsError> {
         self.consume_step()?;
+        if property == "prototype" {
+            self.ensure_inherited_function_prototype(object)?;
+        }
         // Plain object properties are by far the common read. An own data
         // property in the object's property map answers before every exotic
         // check (a String wrapper's characters, a typed array's elements and a
@@ -7576,6 +7611,9 @@ impl JsRuntime {
         arguments: &[JsValue],
         target: JsValue,
     ) -> Result<JsValue, JsError> {
+        if let JsValue::Object(id) = target {
+            self.ensure_function_prototype(id)?;
+        }
         self.new_target_stack.push(target);
         let result = self.construct_in_realm(dom, constructor, arguments);
         self.new_target_stack.pop();

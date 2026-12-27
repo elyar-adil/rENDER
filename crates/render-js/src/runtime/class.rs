@@ -856,6 +856,9 @@ impl JsRuntime {
         if self.realm.has_deferred_namespace() {
             self.ensure_deferred_read(dom, Some(base), property)?;
         }
+        if property == "prototype" {
+            self.ensure_inherited_function_prototype(base)?;
+        }
         if self.realm.get_descriptor(base, property).is_none() {
             return Ok(JsValue::Undefined);
         }
