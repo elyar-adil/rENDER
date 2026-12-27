@@ -23,10 +23,11 @@ use crate::runtime::types::EnvironmentRecord;
 use crate::runtime::types::JsMicrotask;
 use crate::runtime::types::PromiseCapability;
 use crate::runtime::types::TimerHandler;
-use crate::value::ObjectHost;
+use crate::value::{CollectionIndex, CollectionKind, ObjectHost};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 // Amortize the cost of marking intrinsics on small pages without reserving
@@ -51,11 +52,10 @@ pub(super) fn mark_value(
     runtime: &JsRuntime,
     marked: &mut [bool],
     work: &mut Vec<ObjectId>,
-    marked_environments: &mut BTreeSet<usize>,
     value: &JsValue,
 ) {
     if let JsValue::Object(object) = value {
-        mark_object(runtime, marked, work, marked_environments, *object);
+        mark_object(runtime, marked, work, *object);
     }
 }
 
@@ -63,7 +63,6 @@ pub(super) fn mark_object(
     runtime: &JsRuntime,
     marked: &mut [bool],
     work: &mut Vec<ObjectId>,
-    marked_environments: &mut BTreeSet<usize>,
     object: ObjectId,
 ) {
     let Some(index) = runtime.realm.objects().live_slot(object) else {
@@ -73,18 +72,8 @@ pub(super) fn mark_object(
         return;
     }
     marked[index] = true;
-    let Some(current) = runtime.realm.object(object) else {
-        return;
-    };
-    mark_host(runtime, marked, work, marked_environments, &current.host);
-    if matches!(
-        current.host,
-        ObjectHost::MediaSource | ObjectHost::SourceBuffer
-    ) {
-        for reference in runtime.media_source_registry.references(object) {
-            mark_object(runtime, marked, work, marked_environments, reference);
-        }
-    }
+    // Host edges can also be recursive (e.g. a chain of nested Maps).
+    // Trace them on the worklist, alongside properties and weak values.
     work.push(object);
 }
 
@@ -100,26 +89,20 @@ pub(super) fn mark_environment(
         return;
     }
     for binding in environment.borrow().bindings.values() {
-        mark_value(runtime, marked, work, marked_environments, &binding.value);
+        mark_value(runtime, marked, work, &binding.value);
     }
     // A `using` scope's resources are reachable only through its record until
     // the scope disposes them.
     for scope_resource in &environment.borrow().disposables {
-        mark_value(
-            runtime,
-            marked,
-            work,
-            marked_environments,
-            &scope_resource.resource.value,
-        );
+        mark_value(runtime, marked, work, &scope_resource.resource.value);
         if let Some(method) = scope_resource.resource.method {
-            mark_object(runtime, marked, work, marked_environments, method);
+            mark_object(runtime, marked, work, method);
         }
     }
     // A `with` body's binding object is reachable only through its record.
     let with_object = environment.borrow().with_object;
     if let Some(object) = with_object {
-        mark_object(runtime, marked, work, marked_environments, object);
+        mark_object(runtime, marked, work, object);
     }
 }
 
@@ -134,7 +117,7 @@ pub(super) fn mark_function(
         return;
     };
     if let Some(target) = function.lexical_new_target {
-        mark_object(runtime, marked, work, marked_environments, target);
+        mark_object(runtime, marked, work, target);
     }
     for environment in function.captured_environment.iter() {
         mark_environment(runtime, marked, work, marked_environments, environment);
@@ -143,16 +126,10 @@ pub(super) fn mark_function(
     // the class body environment needed by field initializers.
     if let Some(class) = &function.class {
         if let Some(home) = class.home_object {
-            mark_object(runtime, marked, work, marked_environments, home);
+            mark_object(runtime, marked, work, home);
         }
         if let Some(super_constructor) = class.super_constructor {
-            mark_object(
-                runtime,
-                marked,
-                work,
-                marked_environments,
-                super_constructor,
-            );
+            mark_object(runtime, marked, work, super_constructor);
         }
         for environment in &class.environment {
             mark_environment(runtime, marked, work, marked_environments, environment);
@@ -164,7 +141,6 @@ pub(super) fn mark_promise(
     runtime: &JsRuntime,
     marked: &mut [bool],
     work: &mut Vec<ObjectId>,
-    marked_environments: &mut BTreeSet<usize>,
     promise_index: usize,
 ) {
     let Some(promise) = runtime.promises.get(promise_index) else {
@@ -172,19 +148,19 @@ pub(super) fn mark_promise(
     };
     match &promise.state {
         PromiseState::Fulfilled(value) | PromiseState::Rejected(value) => {
-            mark_value(runtime, marked, work, marked_environments, value);
+            mark_value(runtime, marked, work, value);
         }
         PromiseState::Pending => {}
     }
     for reaction in &promise.reactions {
         if let Some(handler) = reaction.on_fulfilled {
-            mark_object(runtime, marked, work, marked_environments, handler);
+            mark_object(runtime, marked, work, handler);
         }
         if let Some(handler) = reaction.on_rejected {
-            mark_object(runtime, marked, work, marked_environments, handler);
+            mark_object(runtime, marked, work, handler);
         }
         if let Some(capability) = &reaction.capability {
-            mark_capability(runtime, marked, work, marked_environments, capability);
+            mark_capability(runtime, marked, work, capability);
         }
     }
 }
@@ -195,16 +171,15 @@ fn mark_capability(
     runtime: &JsRuntime,
     marked: &mut [bool],
     work: &mut Vec<ObjectId>,
-    marked_environments: &mut BTreeSet<usize>,
     capability: &PromiseCapability,
 ) {
     match capability {
         PromiseCapability::Record { object, .. } => {
-            mark_object(runtime, marked, work, marked_environments, *object);
+            mark_object(runtime, marked, work, *object);
         }
         PromiseCapability::Functions { resolve, reject } => {
-            mark_object(runtime, marked, work, marked_environments, *resolve);
-            mark_object(runtime, marked, work, marked_environments, *reject);
+            mark_object(runtime, marked, work, *resolve);
+            mark_object(runtime, marked, work, *reject);
         }
     }
 }
@@ -319,10 +294,10 @@ pub(super) fn mark_host(
         | ObjectHost::ResponseConstructor
         | ObjectHost::Response(_) => {}
         ObjectHost::AbortController(signal) => {
-            mark_object(runtime, marked, work, marked_environments, *signal);
+            mark_object(runtime, marked, work, *signal);
         }
         ObjectHost::AbortSignal { reason } => {
-            mark_value(runtime, marked, work, marked_environments, reason);
+            mark_value(runtime, marked, work, reason);
         }
         ObjectHost::Blob { .. }
         | ObjectHost::BlobConstructor
@@ -333,10 +308,10 @@ pub(super) fn mark_host(
         | ObjectHost::ShadowRealm(_) => {}
         ObjectHost::Canvas(canvas) => match canvas {
             crate::runtime::builtins::canvas::CanvasObject::Context { canvas, .. } => {
-                mark_object(runtime, marked, work, marked_environments, *canvas);
+                mark_object(runtime, marked, work, *canvas);
             }
             crate::runtime::builtins::canvas::CanvasObject::ImageData { data, .. } => {
-                mark_object(runtime, marked, work, marked_environments, *data);
+                mark_object(runtime, marked, work, *data);
             }
             // A gradient names a host registry entry; it holds no objects.
             crate::runtime::builtins::canvas::CanvasObject::Constructor(_)
@@ -344,29 +319,29 @@ pub(super) fn mark_host(
             | crate::runtime::builtins::canvas::CanvasObject::Gradient(_) => {}
         },
         ObjectHost::WrappedFunction(target) => {
-            mark_object(runtime, marked, work, marked_environments, *target);
+            mark_object(runtime, marked, work, *target);
         }
         ObjectHost::DisposableStack(state) => {
             // The resources, the throw completion of a pending `disposeAsync`
             // and the promise it resolves are the stack's own references.
             for resource in &state.resources {
-                mark_value(runtime, marked, work, marked_environments, &resource.value);
+                mark_value(runtime, marked, work, &resource.value);
                 if let Some(method) = resource.method {
-                    mark_object(runtime, marked, work, marked_environments, method);
+                    mark_object(runtime, marked, work, method);
                 }
             }
             for completion in state.disposal.iter().filter_map(|d| d.completion.as_ref()) {
-                mark_value(runtime, marked, work, marked_environments, completion);
+                mark_value(runtime, marked, work, completion);
             }
             if let Some(disposal) = &state.disposal {
-                mark_promise(runtime, marked, work, marked_environments, disposal.promise);
+                mark_promise(runtime, marked, work, disposal.promise);
             }
         }
         ObjectHost::DisposeAwaitResume { stack, .. } => {
-            mark_object(runtime, marked, work, marked_environments, *stack);
+            mark_object(runtime, marked, work, *stack);
         }
         ObjectHost::DynamicImportLinked { object, .. } => {
-            mark_object(runtime, marked, work, marked_environments, *object);
+            mark_object(runtime, marked, work, *object);
         }
         ObjectHost::Arguments(Some(map)) => {
             // A mapped index reads its parameter, so the parameter record stays live.
@@ -379,38 +354,32 @@ pub(super) fn mark_host(
             );
         }
         ObjectHost::Proxy { target, handler } => {
-            mark_object(runtime, marked, work, marked_environments, *target);
+            mark_object(runtime, marked, work, *target);
             if let Some(handler) = handler {
-                mark_object(runtime, marked, work, marked_environments, *handler);
+                mark_object(runtime, marked, work, *handler);
             }
         }
         ObjectHost::SourceBufferList { owner, .. } => {
-            mark_object(runtime, marked, work, marked_environments, *owner);
+            mark_object(runtime, marked, work, *owner);
         }
         ObjectHost::VideoElement(state) => {
             // Pending `play()` promises stay reachable until the media load
             // settles, mirroring the fetch-transfer target roots below.
             for play_promise in &state.pending_play_promises {
-                mark_object(
-                    runtime,
-                    marked,
-                    work,
-                    marked_environments,
-                    play_promise.object,
-                );
+                mark_object(runtime, marked, work, play_promise.object);
             }
         }
         ObjectHost::ResponseHeaders { owner } => {
-            mark_object(runtime, marked, work, marked_environments, *owner);
+            mark_object(runtime, marked, work, *owner);
         }
         ObjectHost::BoundFunction { receiver, .. } => {
-            mark_object(runtime, marked, work, marked_environments, *receiver);
+            mark_object(runtime, marked, work, *receiver);
         }
         ObjectHost::TypedArray { buffer, .. } | ObjectHost::DataView { buffer, .. } => {
             // A view's `buffer` getter hands out its store's ArrayBuffer object,
             // so that object must stay alive while the view does.
             if let Some(object) = buffer.object() {
-                mark_object(runtime, marked, work, marked_environments, object);
+                mark_object(runtime, marked, work, object);
             }
         }
         ObjectHost::BoundCallable {
@@ -418,10 +387,10 @@ pub(super) fn mark_host(
             receiver,
             arguments,
         } => {
-            mark_object(runtime, marked, work, marked_environments, *target);
-            mark_value(runtime, marked, work, marked_environments, receiver);
+            mark_object(runtime, marked, work, *target);
+            mark_value(runtime, marked, work, receiver);
             for argument in arguments {
-                mark_value(runtime, marked, work, marked_environments, argument);
+                mark_value(runtime, marked, work, argument);
             }
         }
         ObjectHost::UserFunction(index) | ObjectHost::ArrowFunction(index) => {
@@ -430,34 +399,35 @@ pub(super) fn mark_host(
         ObjectHost::IntersectionObserver { callback, .. }
         | ObjectHost::ResizeObserver { callback, .. }
         | ObjectHost::MutationObserver { callback, .. } => {
-            mark_object(runtime, marked, work, marked_environments, *callback);
+            mark_object(runtime, marked, work, *callback);
         }
         ObjectHost::MediaQueryList { listeners, .. } => {
             for listener in listeners {
-                mark_object(runtime, marked, work, marked_environments, *listener);
+                mark_object(runtime, marked, work, *listener);
             }
         }
         ObjectHost::Promise(index) | ObjectHost::PromiseSettler { promise: index, .. } => {
-            mark_promise(runtime, marked, work, marked_environments, *index);
+            mark_promise(runtime, marked, work, *index);
         }
         ObjectHost::AsyncFromSyncIterator { iterator, next } => {
-            mark_object(runtime, marked, work, marked_environments, *iterator);
-            mark_object(runtime, marked, work, marked_environments, *next);
+            mark_object(runtime, marked, work, *iterator);
+            mark_object(runtime, marked, work, *next);
         }
         ObjectHost::AsyncFromSyncClose { iterator } => {
-            mark_object(runtime, marked, work, marked_environments, *iterator);
+            mark_object(runtime, marked, work, *iterator);
         }
-        ObjectHost::Collection { entries, .. } => {
+        ObjectHost::Collection { kind, entries, .. } if !kind.is_weak() => {
             for (key, value) in entries {
-                mark_value(runtime, marked, work, marked_environments, key);
-                mark_value(runtime, marked, work, marked_environments, value);
+                mark_value(runtime, marked, work, key);
+                mark_value(runtime, marked, work, value);
             }
         }
+        ObjectHost::Collection { .. } => {} // Weak entries are handled below.
         ObjectHost::ArrayIterator {
             target: Some(target),
             ..
         } => {
-            mark_object(runtime, marked, work, marked_environments, *target);
+            mark_object(runtime, marked, work, *target);
         }
         ObjectHost::ArrayIterator { target: None, .. } => {}
         ObjectHost::CollectionIterator {
@@ -469,11 +439,11 @@ pub(super) fn mark_host(
             ..
         } => {
             for value in values.iter() {
-                mark_value(runtime, marked, work, marked_environments, value);
+                mark_value(runtime, marked, work, value);
             }
         }
         ObjectHost::RegExpStringIterator { matcher, .. } => {
-            mark_object(runtime, marked, work, marked_environments, *matcher);
+            mark_object(runtime, marked, work, *matcher);
         }
         ObjectHost::IteratorHelper(state) => {
             for object in [
@@ -486,15 +456,15 @@ pub(super) fn mark_host(
             .into_iter()
             .flatten()
             {
-                mark_object(runtime, marked, work, marked_environments, object);
+                mark_object(runtime, marked, work, object);
             }
             for value in &state.buffer {
-                mark_value(runtime, marked, work, marked_environments, value);
+                mark_value(runtime, marked, work, value);
             }
         }
         ObjectHost::UrlSearchParams { owner, .. } => {
             if let Some(owner) = owner {
-                mark_object(runtime, marked, work, marked_environments, *owner);
+                mark_object(runtime, marked, work, *owner);
             }
         }
     }
@@ -560,64 +530,28 @@ impl JsRuntime {
         let mut work: Vec<ObjectId> = Vec::new();
         let mut marked_environments: BTreeSet<usize> = BTreeSet::new();
         for root in self.realm.gc_identity_roots() {
-            mark_object(self, &mut marked, &mut work, &mut marked_environments, root);
+            mark_object(self, &mut marked, &mut work, root);
         }
         for value in &self.new_target_stack {
-            mark_value(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                value,
-            );
+            mark_value(self, &mut marked, &mut work, value);
         }
         for root in &self.transient_roots {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *root,
-            );
+            mark_object(self, &mut marked, &mut work, *root);
         }
         for listeners in self.event_listeners.values().flat_map(listener_values) {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *listeners,
-            );
+            mark_object(self, &mut marked, &mut work, *listeners);
         }
         for entry in &self.performance_entries {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *entry,
-            );
+            mark_object(self, &mut marked, &mut work, *entry);
         }
         for root in &self.external_microtask_roots {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *root,
-            );
+            mark_object(self, &mut marked, &mut work, *root);
         }
         for (event, flags) in &self.event_flags {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *event,
-            );
+            mark_object(self, &mut marked, &mut work, *event);
             for step in &flags.path {
                 for id in [step.object, step.target].into_iter().chain(step.related) {
-                    mark_object(self, &mut marked, &mut work, &mut marked_environments, id);
+                    mark_object(self, &mut marked, &mut work, id);
                 }
             }
         }
@@ -625,49 +559,19 @@ impl JsRuntime {
             // A running worker stays alive until it terminates, even when the
             // page drops its `Worker` object: its queued messages and the
             // object's listeners are still live.
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                worker.object,
-            );
+            mark_object(self, &mut marked, &mut work, worker.object);
             for value in &worker.queue {
-                mark_value(
-                    self,
-                    &mut marked,
-                    &mut work,
-                    &mut marked_environments,
-                    value,
-                );
+                mark_value(self, &mut marked, &mut work, value);
             }
         }
         for context in self.canvas_contexts.values() {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *context,
-            );
+            mark_object(self, &mut marked, &mut work, *context);
         }
         for handler in self.event_handlers.values().flat_map(BTreeMap::values) {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *handler,
-            );
+            mark_object(self, &mut marked, &mut work, *handler);
         }
         for handler in self.window_event_handlers.iter().flat_map(listener_values) {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *handler,
-            );
+            mark_object(self, &mut marked, &mut work, *handler);
         }
         for task in self.internal_tasks.values() {
             let data = match task {
@@ -679,108 +583,48 @@ impl JsRuntime {
                 | super::nested::InternalTask::FrameLoad { .. } => continue,
             };
             if let JsValue::Object(object) = data {
-                mark_object(
-                    self,
-                    &mut marked,
-                    &mut work,
-                    &mut marked_environments,
-                    *object,
-                );
+                mark_object(self, &mut marked, &mut work, *object);
             }
         }
         for timer in self.timers.values() {
             if let TimerHandler::Callback(callback) = timer.handler {
-                mark_object(
-                    self,
-                    &mut marked,
-                    &mut work,
-                    &mut marked_environments,
-                    callback,
-                );
+                mark_object(self, &mut marked, &mut work, callback);
             }
             for argument in &timer.arguments {
-                mark_value(
-                    self,
-                    &mut marked,
-                    &mut work,
-                    &mut marked_environments,
-                    argument,
-                );
+                mark_value(self, &mut marked, &mut work, argument);
             }
         }
         // An `Atomics.waitAsync` promise stays reachable until its waiter is
         // notified or times out, whether or not the script still holds it.
         for waiter in &self.atomics_waiters {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                waiter.promise_object,
-            );
+            mark_object(self, &mut marked, &mut work, waiter.promise_object);
         }
         for observer in &self.intersection_observers {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *observer,
-            );
+            mark_object(self, &mut marked, &mut work, *observer);
         }
         for observer in &self.mutation_observers {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *observer,
-            );
+            mark_object(self, &mut marked, &mut work, *observer);
         }
         for observer in &self.resize_observers {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *observer,
-            );
+            mark_object(self, &mut marked, &mut work, *observer);
         }
         for root in self.media_source_registry.roots() {
-            mark_object(self, &mut marked, &mut work, &mut marked_environments, root);
+            mark_object(self, &mut marked, &mut work, root);
         }
         // Pending network transfers keep their promise or XHR object alive so
         // a late settle still reaches registered reactions and callbacks.
         for state in self.dom_video_states.values() {
             for promise in &state.pending_play_promises {
-                mark_object(
-                    self,
-                    &mut marked,
-                    &mut work,
-                    &mut marked_environments,
-                    promise.object,
-                );
+                mark_object(self, &mut marked, &mut work, promise.object);
             }
         }
         for target in self.pending_fetch_targets.values() {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *target,
-            );
+            mark_object(self, &mut marked, &mut work, *target);
         }
         // The same lifetime rule for asynchronous dynamic imports: their
         // promise object must survive until the embedding resolves or rejects.
         for target in self.pending_module_targets.values() {
-            mark_object(
-                self,
-                &mut marked,
-                &mut work,
-                &mut marked_environments,
-                *target,
-            );
+            mark_object(self, &mut marked, &mut work, *target);
         }
         // A pending promise's reaction list is the only reference to the
         // `AsyncResume` callback that continues an async function. The promise
@@ -793,25 +637,13 @@ impl JsRuntime {
                 continue;
             };
             if matches!(record.state, PromiseState::Pending) && !record.reactions.is_empty() {
-                mark_promise(
-                    self,
-                    &mut marked,
-                    &mut work,
-                    &mut marked_environments,
-                    index,
-                );
+                mark_promise(self, &mut marked, &mut work, index);
             }
         }
         for microtask in &self.pending_microtasks[self.microtask_cursor..] {
             match microtask {
                 JsMicrotask::Callback(callback) => {
-                    mark_object(
-                        self,
-                        &mut marked,
-                        &mut work,
-                        &mut marked_environments,
-                        *callback,
-                    );
+                    mark_object(self, &mut marked, &mut work, *callback);
                 }
                 // A queued close event names a node, which the DOM keeps
                 // alive; there is no object reference to mark.
@@ -825,13 +657,7 @@ impl JsRuntime {
                 | JsMicrotask::ResizeObserver(observer)
                 | JsMicrotask::MutationObserver(observer)
                 | JsMicrotask::MediaQueryListChange(observer) => {
-                    mark_object(
-                        self,
-                        &mut marked,
-                        &mut work,
-                        &mut marked_environments,
-                        *observer,
-                    );
+                    mark_object(self, &mut marked, &mut work, *observer);
                 }
                 JsMicrotask::PromiseReaction {
                     handler,
@@ -840,29 +666,11 @@ impl JsRuntime {
                     capability,
                 } => {
                     if let Some(callback) = handler {
-                        mark_object(
-                            self,
-                            &mut marked,
-                            &mut work,
-                            &mut marked_environments,
-                            *callback,
-                        );
+                        mark_object(self, &mut marked, &mut work, *callback);
                     }
-                    mark_value(
-                        self,
-                        &mut marked,
-                        &mut work,
-                        &mut marked_environments,
-                        argument,
-                    );
+                    mark_value(self, &mut marked, &mut work, argument);
                     if let Some(capability) = capability {
-                        mark_capability(
-                            self,
-                            &mut marked,
-                            &mut work,
-                            &mut marked_environments,
-                            capability,
-                        );
+                        mark_capability(self, &mut marked, &mut work, capability);
                     }
                 }
             }
@@ -876,22 +684,10 @@ impl JsRuntime {
                 &record.environment,
             );
             if let Some(namespace) = record.namespace {
-                mark_object(
-                    self,
-                    &mut marked,
-                    &mut work,
-                    &mut marked_environments,
-                    namespace,
-                );
+                mark_object(self, &mut marked, &mut work, namespace);
             }
             if let Some(promise) = record.top_level_capability {
-                mark_promise(
-                    self,
-                    &mut marked,
-                    &mut work,
-                    &mut marked_environments,
-                    promise,
-                );
+                mark_promise(self, &mut marked, &mut work, promise);
             }
         }
         // A suspended generator or async function is kept alive by its saved
@@ -914,20 +710,8 @@ impl JsRuntime {
             for request in &generator.queue {
                 let (Resume::Next(value) | Resume::Throw(value) | Resume::Return(value)) =
                     &request.completion;
-                mark_value(
-                    self,
-                    &mut marked,
-                    &mut work,
-                    &mut marked_environments,
-                    value,
-                );
-                mark_promise(
-                    self,
-                    &mut marked,
-                    &mut work,
-                    &mut marked_environments,
-                    request.promise,
-                );
+                mark_value(self, &mut marked, &mut work, value);
+                mark_promise(self, &mut marked, &mut work, request.promise);
             }
         }
         // Collecting mid-execution must also treat the active scopes as
@@ -945,28 +729,83 @@ impl JsRuntime {
                 scope,
             );
         }
+        let mut weak_collections = Vec::new();
+        // WeakMap entries are ephemerons: reaching the map alone does not
+        // make its keys live. If we see the map first, defer a value until
+        // its key is reached elsewhere. This solves chains across multiple
+        // maps in a single worklist walk, including values that reveal maps.
+        let mut waiting = HashMap::<ObjectId, usize>::new();
+        let mut deferred = Vec::<(ObjectId, Option<usize>)>::new();
         while let Some(object) = work.pop() {
             let Some(current) = self.realm.object(object) else {
                 continue;
             };
-            if let Some(prototype) = current.prototype() {
-                mark_object(
+            if !waiting.is_empty() {
+                let mut cursor = waiting.remove(&object);
+                while let Some(index) = cursor {
+                    let (value, next) = deferred[index];
+                    cursor = next;
+                    mark_object(self, &mut marked, &mut work, value);
+                }
+            }
+            if let ObjectHost::Collection { kind, entries, .. } = &current.host
+                && kind.is_weak()
+            {
+                weak_collections.push(object);
+                if *kind == CollectionKind::WeakMap {
+                    for (key, value) in entries {
+                        let JsValue::Object(value) = value else {
+                            continue;
+                        };
+                        // Symbol keys are reference-counted primitives outside
+                        // this arena. Conservatively keep their values.
+                        if let JsValue::Object(key) = key {
+                            let Some(slot) = self.realm.objects().live_slot(*key) else {
+                                continue;
+                            };
+                            if !marked[slot] {
+                                if key != value {
+                                    let previous = waiting.insert(*key, deferred.len());
+                                    deferred.push((*value, previous));
+                                }
+                                continue;
+                            }
+                        }
+                        mark_object(self, &mut marked, &mut work, *value);
+                    }
+                }
+            } else {
+                mark_host(
                     self,
                     &mut marked,
                     &mut work,
                     &mut marked_environments,
-                    prototype,
+                    &current.host,
                 );
+                if matches!(
+                    current.host,
+                    ObjectHost::MediaSource | ObjectHost::SourceBuffer
+                ) {
+                    for reference in self.media_source_registry.references(object) {
+                        mark_object(self, &mut marked, &mut work, reference);
+                    }
+                }
+            }
+            if let Some(prototype) = current.prototype() {
+                mark_object(self, &mut marked, &mut work, prototype);
             }
             if let Some(map) = self.object_event_listeners.get(&object) {
                 for id in listener_values(map) {
-                    mark_object(self, &mut marked, &mut work, &mut marked_environments, *id);
+                    mark_object(self, &mut marked, &mut work, *id);
                 }
             }
             current.visit_property_object_references(|id| {
-                mark_object(self, &mut marked, &mut work, &mut marked_environments, id);
+                mark_object(self, &mut marked, &mut work, id);
             });
         }
+        drop(waiting);
+        drop(deferred);
+        self.remove_dead_weak_keys(&weak_collections, &marked);
 
         // Listener closures may refer back to their target. Only a reachable
         // target keeps the records alive.
@@ -1000,6 +839,38 @@ impl JsRuntime {
             );
         }
         reclaimed
+    }
+
+    fn remove_dead_weak_keys(&mut self, collections: &[ObjectId], marked: &[bool]) {
+        let mut keep = Vec::new();
+        for &object in collections {
+            let Some(ObjectHost::Collection { entries, .. }) = self.realm.host_ref(object) else {
+                continue;
+            };
+            keep.clear();
+            keep.extend(entries.iter().map(|(key, _)| {
+                match key {
+                    JsValue::Object(key) => self
+                        .realm
+                        .objects()
+                        .live_slot(*key)
+                        .is_some_and(|slot| marked[slot]),
+                    _ => true,
+                }
+            }));
+            if !keep.contains(&false) {
+                continue;
+            }
+            if let Some(ObjectHost::Collection { entries, index, .. }) = self.realm.host_mut(object)
+            {
+                let mut live = keep.iter();
+                entries.retain(|_| *live.next().expect("one mark per weak entry"));
+                if entries.len() < entries.capacity() / 4 {
+                    entries.shrink_to_fit();
+                }
+                *index = CollectionIndex::build(entries);
+            }
+        }
     }
 }
 
@@ -1221,6 +1092,88 @@ mod tests {
                 "{expression}"
             );
         }
+    }
+
+    #[test]
+    fn weak_map_values_follow_live_keys_across_maps_and_drop_cycles() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime.execute(&mut dom, r"
+            var root = {}, a = new WeakMap(), b = new WeakMap(), c = new WeakMap(), weak = new WeakSet();
+            var strong = new Map(), kept = [];
+            (function () {
+                for (var i = 0; i < 128; i++) {
+                    var key = {};
+                    a.set(key, { back: key, index: i });
+                    weak.add(key);
+                    if (i % 8 === 0) kept.push(key);
+                    if (i === 17) strong.set(key, 17);
+                }
+                var k = {}, k2 = {};
+                b.set(root, k);
+                a.set(k, k2);
+                c.set(k2, { answer: 42 });
+                c.set(root, { answer: 84 });
+                var dead1 = {}, dead2 = {};
+                b.set(dead1, dead2);
+                c.set(dead2, dead1);
+            })();
+        ").unwrap();
+        let size = |runtime: &JsRuntime, name| {
+            let Some(JsValue::Object(id)) = runtime.realm.global(name) else {
+                panic!("missing {name}")
+            };
+            let Some(crate::value::ObjectHost::Collection { entries, .. }) =
+                runtime.realm.host_ref(id)
+            else {
+                panic!("missing collection")
+            };
+            entries.len()
+        };
+        assert_eq!(size(&runtime, "a"), 129);
+        runtime.collect_garbage();
+        assert_eq!(size(&runtime, "a"), 18);
+        assert_eq!(size(&runtime, "b"), 1);
+        assert_eq!(size(&runtime, "c"), 2);
+        assert_eq!(size(&runtime, "weak"), 17);
+        assert_eq!(
+            runtime
+                .execute(
+                    &mut dom,
+                    r"
+            c.get(a.get(b.get(root))).answer + c.get(root).answer +
+            a.get(kept[15]).index + Number(weak.has(kept[15]))
+        "
+                )
+                .unwrap()
+                .value,
+            JsValue::Number(247.0)
+        );
+        runtime
+            .execute(&mut dom, "root = null; kept = null; strong.clear();")
+            .unwrap();
+        runtime.collect_garbage();
+        for collection in ["a", "b", "c", "weak"] {
+            assert_eq!(size(&runtime, collection), 0);
+        }
+    }
+
+    #[test]
+    fn marking_nested_host_references_does_not_recurse_on_the_native_stack() {
+        let dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        let mut last = runtime.realm.create_ordinary_object();
+        let first = last;
+        for _ in 0..30_000 {
+            last = runtime
+                .realm
+                .create_wrapped_function(runtime.realm.current_realm(), last);
+        }
+        runtime.transient_roots.push(last);
+        runtime.collect_garbage();
+        assert!(runtime.realm.object(first).is_some());
+        runtime.transient_roots.clear();
+        assert!(runtime.collect_garbage() >= 30_001);
     }
 
     #[test]

@@ -9956,9 +9956,8 @@ fn weak_object_index_preserves_identity_updates_deletion_symbols_and_gc() {
     ",
         )
         .expect("populate weak collections");
-    // This engine's current collector conservatively traces collection entries
-    // (including weak entries). The accelerator must not change its roots or
-    // invalidate object identities when the arena is swept.
+    // The keys array keeps all its members live through the weak collection
+    // sweep. Index positions and object identities must remain stable.
     runtime.collect_garbage();
     let outcome = runtime
         .execute(
