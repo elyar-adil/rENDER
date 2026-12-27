@@ -278,7 +278,7 @@ impl JsRuntime {
                 Some((total_bytes - offset_value) / element_size)
             }
             Some(count) => {
-                if offset_value + count * element_size > total_bytes {
+                if count > (total_bytes - offset_value) / element_size {
                     return Err(self.range_error("length is past the end of the buffer"));
                 }
                 Some(count)
@@ -319,12 +319,38 @@ impl JsRuntime {
         }
         // ECMA-262 23.2.5.1 step 6: an object with `@@iterator` supplies its
         // values through the iterator; anything else is an array-like.
-        let elements = self.iterate_values(dom, &JsValue::Object(*source))?;
-        let mut values = Vec::with_capacity(elements.len());
-        for element in &elements {
-            values.push(self.typed_element_value(dom, kind, element)?);
+        let method = self.get_symbol_value(dom, *source, &JsSymbol::well_known("@@iterator"))?;
+        match method {
+            JsValue::Undefined | JsValue::Null => {
+                let length = self.length_of_array_like(dom, *source)? as usize;
+                if length > Self::MAX_TYPED_ARRAY_ELEMENTS {
+                    return Err(self.range_error("typed array length exceeds the engine bound"));
+                }
+                // An array-like converts each value before reading the next.
+                let mut values = Vec::new();
+                for index in 0..length {
+                    let value = self.get_member(dom, *source, &index.to_string())?;
+                    values.push(self.typed_element_value(dom, kind, &value)?);
+                }
+                Ok(values)
+            }
+            JsValue::Object(method) if Self::is_callable_object(method, &self.realm) => {
+                let pinned = self.transient_roots.len();
+                let result = self
+                    .typed_array_iterated_values(dom, &JsValue::Object(*source), method)
+                    .and_then(|mut values| {
+                        for value in &mut values {
+                            *value = self.typed_element_value(dom, kind, value)?;
+                        }
+                        Ok(values)
+                    });
+                self.transient_roots.truncate(pinned);
+                result
+            }
+            _ => Err(JsError::type_error(
+                "typed array requires a callable @@iterator",
+            )),
         }
-        Ok(values)
     }
 
     /// Converts one value for an element of `kind`: `ToBigInt` for the `BigInt`
@@ -355,6 +381,8 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         // Step 2: `this` must be a constructor.
+        // The abstract %TypedArray% has [[Construct]], which throws only
+        // after reading the source and gathering the iterator's values.
         if !self.is_constructor(constructor) {
             return Err(JsError::type_error(
                 "TypedArray.from requires a constructor receiver",
@@ -453,13 +481,67 @@ impl JsRuntime {
             _ => return Err(JsError::type_error("iterator is not an object")),
         };
         self.transient_roots.push(iterator);
+        // A getter for next can capture or advance the iterator before
+        // returning the intrinsic. Such iterators must stay observable.
+        let ordinary_next = self
+            .realm
+            .get_prototype(iterator)
+            .is_some_and(|prototype| self.realm.own_data_value(prototype, "next").is_some());
         let next = match self.get_member(dom, iterator, "next")? {
             JsValue::Object(next) if Self::is_callable_object(next, &self.realm) => next,
             _ => return Err(JsError::type_error("iterator has no callable 'next'")),
         };
         self.transient_roots.push(next);
+        // No iterator result objects are observable for dense array data
+        // with the built-in values iterator and its original next method.
+        // Fall back before advancing the cursor on any hole or accessor.
+        if ordinary_next
+            && matches!(
+                self.realm.host(method),
+                Some(ObjectHost::NativeFunction(NativeFunction::ArrayValues))
+            )
+            && matches!(
+                self.realm.host(next),
+                Some(ObjectHost::NativeFunction(
+                    NativeFunction::ArrayIteratorNext | NativeFunction::IteratorHostNext
+                ))
+            )
+            && let JsValue::Object(array) = source
+            && matches!(self.realm.host(*array), Some(ObjectHost::Array))
+            && let Some(JsValue::Number(length)) = self.realm.get_property(*array, "length")
+            && length <= Self::MAX_TYPED_ARRAY_ELEMENTS as f64
+            && self.realm.object_realm(next) == self.realm.current_realm()
+            && !Self::step_trace_enabled()
+            && self.steps_remaining >= (length as usize * 5 + 3)
+        {
+            let mut dense = Vec::new();
+            for index in 0..length as usize {
+                let Some(value) = self.realm.dense_array_data(*array, index) else {
+                    break;
+                };
+                dense.push(value);
+            }
+            if dense.len() == length as usize {
+                // Each step calls next and reads length, the index, done
+                // and value. The final step omits the index and value.
+                self.check_call_depth()?;
+                self.steps_remaining -= dense.len() * 5 + 3;
+                self.transient_roots
+                    .extend(dense.iter().filter_map(|value| {
+                        if let JsValue::Object(object) = value {
+                            Some(*object)
+                        } else {
+                            None
+                        }
+                    }));
+                return Ok(dense);
+            }
+        }
         let mut values = Vec::new();
         while let Some(step) = self.iterator_next(dom, iterator, next)? {
+            if values.len() >= Self::MAX_TYPED_ARRAY_ELEMENTS {
+                return Err(self.range_error("typed array length exceeds the engine bound"));
+            }
             if let JsValue::Object(object) = step {
                 self.transient_roots.push(object);
             }
@@ -696,23 +778,15 @@ impl JsRuntime {
         Ok(JsValue::Undefined)
     }
 
-    /// Prototype for views/copies derived from `receiver`'s constructor.
-    pub(in crate::runtime) fn typed_array_derived_prototype(
-        &self,
-        receiver: ObjectId,
-    ) -> Option<ObjectId> {
-        self.realm
-            .get_property(receiver, "constructor")
-            .and_then(|value| match value {
-                JsValue::Object(constructor) => self
-                    .realm
-                    .get_property(constructor, "prototype")
-                    .and_then(|value| match value {
-                        JsValue::Object(prototype) => Some(prototype),
-                        _ => None,
-                    }),
-                _ => None,
-            })
+    /// `TypedArrayCreateSameType` does not inspect the instance constructor.
+    fn typed_array_kind_prototype(&self, kind: TypedArrayKind) -> Option<ObjectId> {
+        let JsValue::Object(constructor) = self.realm.global(kind.name())? else {
+            return None;
+        };
+        let JsValue::Object(prototype) = self.realm.get_property(constructor, "prototype")? else {
+            return None;
+        };
+        Some(prototype)
     }
 
     /// `TypedArraySpeciesCreate(exemplar, argumentList)` (ECMA-262 23.2.4.1): the
@@ -952,17 +1026,20 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let (kind, buffer, start, length) = self.typed_array_host(receiver)?;
+        if length == 0 {
+            return Ok(JsValue::Number(-1.0));
+        }
         let from = self.typed_from_index(dom, arguments.get(1), length)?;
         let Some(search) = Self::typed_search_value(kind, arguments.first()) else {
             return Ok(JsValue::Number(-1.0));
         };
-        let elements = buffer.elements_value(kind, start, length)?;
-        for (delta, element) in elements[from..].iter().enumerate() {
-            if Self::element_equals(element, &search, false) {
-                return Ok(JsValue::Number((from + delta) as f64));
-            }
-        }
-        Ok(JsValue::Number(-1.0))
+        let current = self.typed_array_parts(receiver)?.3.unwrap_or(0);
+        let found = (from..length.min(current)).find(|&index| {
+            buffer
+                .element_value(kind, start + index)
+                .is_some_and(|element| Self::element_equals(&element, &search, false))
+        });
+        Ok(JsValue::Number(found.map_or(-1.0, |index| index as f64)))
     }
 
     /// `%TypedArray%.prototype.lastIndexOf(searchElement[, fromIndex])`
@@ -985,7 +1062,7 @@ impl JsRuntime {
         if from == f64::NEG_INFINITY {
             return Ok(JsValue::Number(-1.0));
         }
-        let mut index = if from >= 0.0 {
+        let index = if from >= 0.0 {
             from.min(len - 1.0)
         } else {
             len + from
@@ -993,14 +1070,14 @@ impl JsRuntime {
         let Some(search) = Self::typed_search_value(kind, arguments.first()) else {
             return Ok(JsValue::Number(-1.0));
         };
-        let elements = buffer.elements_value(kind, start, length)?;
-        while index >= 0.0 {
-            if Self::element_equals(&elements[index as usize], &search, false) {
-                return Ok(JsValue::Number(index));
-            }
-            index -= 1.0;
-        }
-        Ok(JsValue::Number(-1.0))
+        let current = self.typed_array_parts(receiver)?.3.unwrap_or(0);
+        let end = ((index + 1.0) as usize).min(current);
+        let found = (0..end).rev().find(|&index| {
+            buffer
+                .element_value(kind, start + index)
+                .is_some_and(|element| Self::element_equals(&element, &search, false))
+        });
+        Ok(JsValue::Number(found.map_or(-1.0, |index| index as f64)))
     }
 
     /// Resolve an optional `fromIndex` argument shared by `indexOf` and
@@ -1025,17 +1102,24 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let (kind, buffer, start, length) = self.typed_array_host(receiver)?;
+        if length == 0 {
+            return Ok(JsValue::Boolean(false));
+        }
         let from = self.typed_from_index(dom, arguments.get(1), length)?;
+        // includes uses Get, whereas indexOf and lastIndexOf skip absent
+        // indices. Coercing fromIndex can detach or resize the view.
+        let current = self.typed_array_parts(receiver)?.3.unwrap_or(0);
+        if matches!(arguments.first(), None | Some(JsValue::Undefined)) {
+            return Ok(JsValue::Boolean(from < length && current < length));
+        }
         let Some(search) = Self::typed_search_value(kind, arguments.first()) else {
             return Ok(JsValue::Boolean(false));
         };
-        let elements = buffer.elements_value(kind, start, length)?;
-        for element in &elements[from..] {
-            if Self::element_equals(element, &search, true) {
-                return Ok(JsValue::Boolean(true));
-            }
-        }
-        Ok(JsValue::Boolean(false))
+        Ok(JsValue::Boolean((from..length.min(current)).any(|index| {
+            buffer
+                .element_value(kind, start + index)
+                .is_some_and(|element| Self::element_equals(&element, &search, true))
+        })))
     }
 
     pub(in crate::runtime) fn typed_array_for_each(
@@ -1136,17 +1220,19 @@ impl JsRuntime {
             None | Some(JsValue::Undefined) => JsString::from(","),
             Some(value) => self.to_string_value(dom, value)?,
         };
-        let elements = buffer.elements_value(kind, start, length)?;
-        // ECMA-262 23.2.3.19: each element is ToString'd and the parts are joined
-        // by the separator's code units.
-        let mut joined = JsString::empty();
-        for (index, element) in elements.iter().enumerate() {
+        let current = self.typed_array_parts(receiver)?.3.unwrap_or(0);
+        let mut joined = Vec::new();
+        for index in 0..length {
             if index > 0 {
-                joined = joined.concat(&separator);
+                joined.extend_from_slice(separator.units());
             }
-            joined = joined.concat(&element.to_js_string());
+            if index < current
+                && let Some(element) = buffer.element_value(kind, start + index)
+            {
+                joined.extend_from_slice(element.to_js_string().units());
+            }
         }
-        Ok(JsValue::String(joined))
+        Ok(JsValue::String(JsString::from_unit_vec(joined)))
     }
 
     /// `%TypedArray%.prototype.keys()`: an iterator over the indices.
@@ -1403,7 +1489,13 @@ impl JsRuntime {
         let comparator = self.typed_array_comparator(arguments.first())?;
         let mut elements = self.typed_array_elements(receiver)?;
         self.typed_array_sort_values(dom, comparator, &mut elements)?;
-        store_typed_elements(&buffer, kind, start, &elements);
+        let current = self.typed_array_parts(receiver)?.3.unwrap_or(0);
+        store_typed_elements(
+            &buffer,
+            kind,
+            start,
+            &elements[..current.min(elements.len())],
+        );
         Ok(JsValue::Object(receiver))
     }
 
@@ -1412,7 +1504,7 @@ impl JsRuntime {
         let (kind, _, _, _) = self.typed_array_host(receiver)?;
         let mut elements = self.typed_array_elements(receiver)?;
         elements.reverse();
-        let prototype = self.typed_array_derived_prototype(receiver);
+        let prototype = self.typed_array_kind_prototype(kind);
         self.create_typed_array_from_elements(kind, &elements, prototype)
     }
 
@@ -1428,7 +1520,7 @@ impl JsRuntime {
         let comparator = self.typed_array_comparator(arguments.first())?;
         let mut elements = self.typed_array_elements(receiver)?;
         self.typed_array_sort_values(dom, comparator, &mut elements)?;
-        let prototype = self.typed_array_derived_prototype(receiver);
+        let prototype = self.typed_array_kind_prototype(kind);
         self.create_typed_array_from_elements(kind, &elements, prototype)
     }
 
@@ -1471,7 +1563,7 @@ impl JsRuntime {
             };
             elements.push(element);
         }
-        let prototype = self.typed_array_derived_prototype(receiver);
+        let prototype = self.typed_array_kind_prototype(kind);
         self.create_typed_array_from_elements(kind, &elements, prototype)
     }
 
@@ -1537,15 +1629,24 @@ impl JsRuntime {
             Some(JsValue::Object(target)) => *target,
             _ => constructor,
         };
-        match self.get_member(dom, new_target, "prototype")? {
-            JsValue::Object(prototype) => Ok(Some(prototype)),
-            // A `prototype` that is not an object selects the intrinsic default
-            // of `constructor` (ECMA-262 10.1.14 step 3).
-            _ => Ok(match self.realm.get_property(constructor, "prototype") {
-                Some(JsValue::Object(prototype)) => Some(prototype),
-                _ => None,
-            }),
+        if let JsValue::Object(prototype) = self.get_member(dom, new_target, "prototype")? {
+            return Ok(Some(prototype));
         }
+        // The default prototype belongs to newTarget's realm (§10.1.14).
+        let default =
+            if let Some(ObjectHost::TypedArrayConstructor(kind)) = self.realm.host(constructor) {
+                let global = self.realm.global_of(self.function_realm(new_target)?);
+                match self.realm.get_property(global, kind.name()) {
+                    Some(JsValue::Object(default)) => default,
+                    _ => constructor,
+                }
+            } else {
+                constructor
+            };
+        Ok(match self.realm.get_property(default, "prototype") {
+            Some(JsValue::Object(prototype)) => Some(prototype),
+            _ => None,
+        })
     }
 
     /// `SpeciesConstructor(O, defaultConstructor)` (ECMA-262 7.3.22): the
@@ -2132,5 +2233,105 @@ fn number_order(left: f64, right: f64) -> f64 {
                 0.0
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::JsRuntime;
+    use render_html::parse_document;
+
+    fn run(source: &str) -> String {
+        let mut dom = parse_document("<body>").dom;
+        JsRuntime::new(&dom)
+            .execute(&mut dom, source)
+            .unwrap()
+            .value
+            .to_js_string()
+            .to_lossy()
+    }
+
+    #[test]
+    fn typed_array_constructor_preserves_iterator_next_getter_effects() {
+        assert_eq!(
+            run(r"
+            const proto = Object.getPrototypeOf([].values());
+            const next = proto.next;
+            let captured;
+            Object.defineProperty(proto, 'next', { get() {
+                captured = this;
+                next.call(this);
+                return next;
+            }});
+            const a = new Uint8Array([10,20,30]);
+            a.join() + '/' + next.call(captured).done;
+            "),
+            "20,30/true"
+        );
+    }
+
+    #[test]
+    fn searches_recheck_view_after_conversion_and_join_retains_missing_slots() {
+        assert_eq!(
+            run(r"
+            var b = new ArrayBuffer(4, {maxByteLength:8});
+            var a = new Uint8Array(b), fixed = new Uint8Array(b,0,4);
+            var result = [];
+            a.set([7, 8, 9, 10]);
+            var shrink = {valueOf(){b.resize(2);return 0;}};
+            result.push(a.includes(undefined, shrink));
+            b.resize(4);
+            result.push(fixed.indexOf(7, shrink));
+            b.resize(4);
+            result.push(a.lastIndexOf(8, {valueOf(){b.resize(2);return -3;}}));
+            b.resize(4);
+            result.push(a.join({toString(){b.resize(1);return ':';}}));
+            result.push(Object.is(a.lastIndexOf(7,-0),0));
+            b.resize(0);
+            var no = {valueOf(){throw 'unexpected';}};
+            result.push(a.indexOf(7,no),a.includes(7,no));
+            result.join();
+        "),
+            "true,-1,1,7:::,true,-1,false"
+        );
+    }
+
+    #[test]
+    fn constructors_observe_iteration_and_interleave_array_like_conversion() {
+        assert_eq!(
+            run(r"
+            var log = [], list = [0,1];
+            list[Symbol.iterator] = function(){return [4,3].values();};
+            log.push(new Uint8Array(list).join(':'));
+            var obj = {
+                get length(){log.push('length');return 2;},
+                get 0(){log.push('first');return {valueOf(){log.push('convert');return 5;}};},
+                get 1(){log.push('second');return 6;}
+            };
+            log.push(new Int8Array(obj).join(':'));
+            try { new Uint8Array({[Symbol.iterator]: 42}); } catch(e) {log.push(e.name);}
+            try { Object.getPrototypeOf(Uint8Array).from({get length(){throw 'read';}}); }
+            catch(e){log.push(e);}
+            log.join();
+        "),
+            "4:3,length,first,convert,second,5:6,TypeError,read"
+        );
+    }
+
+    #[test]
+    fn copying_methods_ignore_species_and_sort_skips_invalidated_view() {
+        assert_eq!(
+            run(r"
+            var b = new ArrayBuffer(4, {maxByteLength:8});
+            var a = new Uint8Array(b,0,4);
+            a.set([4,3,2,1]);
+            a.constructor = Int16Array;
+            var copies = [a.toSorted(),a.toReversed(),a.with(1,5)];
+            a.sort(function(x,y){b.resize(2);return x-y;});
+            copies.every(function(t){return Object.getPrototypeOf(t)===Uint8Array.prototype;})
+                + ':' + new Uint8Array(b).join();
+        "),
+            "true:4,3"
+        );
     }
 }

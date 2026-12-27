@@ -12795,12 +12795,10 @@ impl Realm {
         let Some(target) = self.objects.get_mut(object.0) else {
             return false;
         };
-        // ECMA-262 §10.4.3.2: a String exotic object rejects every
-        // `[[DefineOwnProperty]]` whose key is a canonical numeric index string
-        // or `"length"`; those slots are non-configurable and non-writable, so
-        // the caller's ordinary property machinery reports the failure.
-        if matches!(target.host, ObjectHost::StringPrimitive(_))
-            && (key_text == "length" || is_canonical_index(key_text))
+        // Only indices within the wrapped UTF-16 string are virtual slots.
+        // Larger indices use the ordinary descriptor and extensibility rules.
+        if let ObjectHost::StringPrimitive(text) = &target.host
+            && string_exotic_property(text, key_text).is_some()
         {
             return false;
         }
@@ -13663,30 +13661,22 @@ impl Realm {
         }
     }
 
-    /// Whether the first typed array on `object`'s prototype chain that answers
-    /// for `key` is an invalid index of it, which absorbs an assignment to `key`
-    /// without creating a property (ECMA-262 10.4.5.5 step 1.b). An ordinary
-    /// holder of the key, or a valid element, ends the search first.
-    pub(crate) fn typed_invalid_on_chain(&self, object: ObjectId, key: &str) -> bool {
+    /// Classify an inherited integer-indexed property without looking past
+    /// an ordinary own descriptor or an integer-indexed exotic object.
+    pub(crate) fn inherited_typed_key(&self, object: ObjectId, key: &str) -> TypedKey {
         let mut holder = self.get_prototype(object);
-        let mut visited = 0usize;
-        while let Some(current) = holder {
-            match self.typed_key(current, key) {
-                TypedKey::Invalid => return true,
-                TypedKey::Element(_) => return false,
-                TypedKey::Ordinary => {
-                    if self.own_property(current, key).is_some() {
-                        return false;
-                    }
-                }
+        for _ in 0..self.objects.len() {
+            let Some(current) = holder else { break };
+            let classification = self.typed_key(current, key);
+            if classification != TypedKey::Ordinary {
+                return classification;
             }
-            visited = visited.saturating_add(1);
-            if visited > self.objects.len() {
-                return false;
+            if self.own_property(current, key).is_some() {
+                break;
             }
             holder = self.get_prototype(current);
         }
-        false
+        TypedKey::Ordinary
     }
 
     /// The element `index` of the typed array `object` takes `value`, which is
@@ -14141,8 +14131,8 @@ impl Realm {
             // ECMA-262 §10.4.3.2: a String exotic object's characters and
             // `length` are non-writable own slots, so writing them fails
             // instead of creating a shadowing data property.
-            if matches!(target.host, ObjectHost::StringPrimitive(_))
-                && (key == "length" || is_canonical_index(key))
+            if let ObjectHost::StringPrimitive(text) = &target.host
+                && string_exotic_property(text, key).is_some()
             {
                 return false;
             }

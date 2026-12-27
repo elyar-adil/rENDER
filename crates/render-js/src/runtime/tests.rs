@@ -9359,6 +9359,57 @@ fn typed_array_element_write_converts_the_value_before_the_index_check() {
 }
 
 #[test]
+fn typed_array_prototype_indices_shadow_setters_and_respect_array_holes() {
+    let mut parsed = parse_document("<!doctype html>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let result = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        const proto = new Uint8Array(1);
+        let writes = 0;
+        Object.defineProperty(Uint8Array.prototype, '0', {
+            set(x) { writes++; }, configurable: true
+        });
+        const item = { valueOf() { throw 42; } };
+        const array = Object.setPrototypeOf([], proto);
+        const plain = Object.create(proto);
+        array[3] = item;
+        const skipped = array.length === 0 && !Object.hasOwn(array, 3);
+        const boxed = Object.setPrototypeOf(new String(''), proto);
+        boxed[0] = plain[0] = array[0] = item;
+        skipped && array.length === 1 && array[0] === item && plain[0] === item &&
+            boxed[0] === item && boxed.length === 0 && proto[0] === 0 && writes === 0;
+    ",
+        )
+        .unwrap();
+    assert_eq!(result.value, JsValue::Boolean(true));
+}
+
+#[test]
+fn typed_array_to_primitive_rejects_non_primitive_results() {
+    let mut parsed = parse_document("<!doctype html>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let result = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        const input = new Uint8Array(1);
+        let calls = '';
+        input.valueOf = () => { calls += 'v'; return {}; };
+        input.toString = () => { calls += 's'; return {}; };
+        let errors = 0;
+        for (const C of [Uint8Array, BigInt64Array]) {
+            try { new C([input]); } catch (e) { if (e instanceof TypeError) errors++; }
+        }
+        errors === 2 && calls === 'vsvs';
+    ",
+        )
+        .unwrap();
+    assert_eq!(result.value, JsValue::Boolean(true));
+}
+
+#[test]
 fn typed_array_canonical_numeric_keys_are_elements_or_nothing() {
     // 10.4.5: "-0", "1.5" and "-1" are canonical numeric strings that are not valid
     // indices, so they name no property, and a valid index is not a stored property.

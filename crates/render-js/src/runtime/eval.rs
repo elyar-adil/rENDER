@@ -3555,10 +3555,22 @@ impl JsRuntime {
             }
             return Ok(());
         }
-        // ECMA-262 10.4.5.5 step 1.b: an invalid index of a typed array on the
-        // prototype chain absorbs the write, so nothing is created on `object`.
-        if self.realm.has_typed_arrays() && self.realm.typed_invalid_on_chain(object, key) {
-            return Ok(());
+        if self.realm.has_typed_arrays() {
+            match self.realm.inherited_typed_key(object, key) {
+                TypedKey::Invalid => return Ok(()),
+                TypedKey::Element(_) => {
+                    // A valid inherited element is a writable data descriptor.
+                    // Define on the receiver without converting the value or
+                    // invoking an accessor beyond the typed array.
+                    let name = PropertyName::String(key.to_owned());
+                    return if self.set_property_checked(dom, object, &name, value)? {
+                        Ok(())
+                    } else {
+                        Self::failed_set(strict, key)
+                    };
+                }
+                TypedKey::Ordinary => {}
+            }
         }
         let inherited = self.realm.get_descriptor(object, key);
         if let Some(descriptor) = inherited.filter(crate::value::PropertyDescriptor::is_accessor) {
@@ -3872,7 +3884,10 @@ impl JsRuntime {
         // without a usable `valueOf`/`toString` keeps the ordinary object string
         // representation, so string concatenation and URL/logging code do not
         // abort on an incomplete platform object.
-        if matches!(self.realm.host(object), Some(ObjectHost::Ordinary) | None) {
+        if matches!(
+            self.realm.host_ref(object),
+            Some(ObjectHost::Ordinary | ObjectHost::TypedArray { .. }) | None
+        ) {
             return Err(JsError::type_error(
                 "Cannot convert object to primitive value",
             ));
@@ -7259,6 +7274,18 @@ impl JsRuntime {
                     return Ok(());
                 }
                 if let Some(index) = array_index(property) {
+                    // A custom prototype may absorb the write before
+                    // ArraySetLength, even when the receiver has a hole.
+                    if self.realm.numeric_prototype_risk()
+                        && !self.realm.has_own_string_key(object, property)
+                    {
+                        let name = PropertyName::String(property.to_owned());
+                        return if self.set_property_checked(dom, object, &name, value)? {
+                            Ok(())
+                        } else {
+                            Self::failed_set(self.code_is_strict(), property)
+                        };
+                    }
                     // ECMA-262 10.1.9.2: an accessor at this index, own or
                     // inherited, runs its setter instead of storing a value; one
                     // without a setter refuses the write.
