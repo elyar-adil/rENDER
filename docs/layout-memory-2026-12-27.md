@@ -48,9 +48,9 @@ compare the JS change before the later large-font work.
 
 | Build | Peak private MiB, three runs | Median MiB |
 | --- | --- | ---: |
-| rENDER d961772 | 876.29, 875.55, 875.77 | 875.77 |
-| rENDER 420cb81 | 42.18, 45.42, 47.97 | 45.42 |
-| Edge 159.0.4402.78 | 406.45, 441.29, 391.45 | 406.45 |
+| rENDER d961772 | 872.89, 876.89, 873.37 | 873.37 |
+| rENDER current | 37.70, 40.07, 47.44 | 40.07 |
+| Edge 159.0.4402.78 | 374.92, 363.64, 353.04 | 363.64 |
 
 The headless rENDER process ran alone. Edge had 16 to 19 processes at its
 sampled peaks. These products have different isolation and platform costs.
@@ -60,8 +60,27 @@ or attribution of a particular user's memory use follows from this test.
 ## Layout checks
 
 At WPT revision c7fdee80f3f17b4e9813964916afdfd57ace863f the same
-848 system-font pairs moved from 58 matches to 64, with 32 mismatches and
-752 unsupported pairs. Comparing by test path found exactly six differences,
-all from failing to passing. A separate strict run of flex-aspect-ratio
-025, 026 and 045 through 054 matched all 12 references. The larger
-selection remains red.
+848 system-font pairs now produce 72 exact matches, 24 mismatches and
+752 unsupported pairs. The 72-case strict subset passes without a lost
+match. Eight margin-trim and flex sizing cases moved from failing to passing
+after the layout update. The broader selection remains incomplete.
+
+The fixed offline fixture in `tools/benchmark_style_pass.py` contains 400
+rows and 2,000 boxes. The current candidate preserved the baseline RGBA
+hash, geometry and display-item count while reducing median cascade matching
+from 26.188 ms to 16.689 ms, layout from 74.163 ms to 64.715 ms and process
+time from 222.717 ms to 178.847 ms over seven alternating runs. The test is
+local and deterministic. It is not a whole-site ranking.
+
+The Chrome comparison fixture uses 1,180 by 684 CSS pixels at DPR 1. Float
+and flex rectangles were identical. Its full-page color difference was
+29,423 pixels at the configured threshold, with 4,693 pixels remaining after
+removing text. CJK widths matched in the calibration row. Latin and digit
+metrics remain narrower than Chrome. These are known renderer differences.
+
+Fresh public-page checks measured peak private memory of 1,252 MiB for
+`www.qq.com` and 1,177 MiB for `www.163.com` under this machine's network
+conditions. The first non-empty frames arrived at about 1.25 s and 0.81 s.
+Some page scripts still blocked the window for more than 1.5 s. The QQ main
+bundle executed about 25.9 million interpreter steps and raised a script
+exception, so this is not a claim of production-site parity.
