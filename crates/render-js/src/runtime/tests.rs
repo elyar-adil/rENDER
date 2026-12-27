@@ -9333,6 +9333,99 @@ fn reflect_apply_runs_to_length_once_after_the_length_get() {
 }
 
 #[test]
+fn global_conversions_use_undefined_for_missing_arguments() {
+    assert_eq!(
+        evaluate_script(
+            r"
+                isNaN() && !isFinite() && Number.isNaN(parseInt()) && Number.isNaN(parseFloat()) &&
+                [escape, unescape, encodeURI, decodeURI, encodeURIComponent, decodeURIComponent]
+                    .every(fn => fn.length === 1 && fn() === 'undefined');
+            "
+        ),
+        JsValue::Boolean(true)
+    );
+}
+
+#[test]
+fn global_conversions_preserve_to_string_effects_and_abrupt_completions() {
+    assert_eq!(
+        evaluate_script(
+            r"
+                var sentinel = {};
+                var methods = [escape, unescape, encodeURI, decodeURI, encodeURIComponent, decodeURIComponent];
+                methods.every(fn => {
+                    var hints = [];
+                    var input = { [Symbol.toPrimitive](hint) { hints.push(hint); return 'ok'; } };
+                    if (fn(input) !== 'ok' || hints.join() !== 'string') return false;
+                    if (fn({ toString() { return {}; }, valueOf() { return 'ok'; } }) !== 'ok') return false;
+                    try { fn(Symbol()); return false; } catch (e) { if (!(e instanceof TypeError)) return false; }
+                    try { fn({ toString() { throw sentinel; } }); return false; }
+                    catch (e) { return e === sentinel; }
+                });
+            "
+        ),
+        JsValue::Boolean(true)
+    );
+}
+
+#[test]
+fn global_conversions_preserve_reserved_escapes_and_validate_utf8() {
+    assert_eq!(
+        evaluate_script(
+            r"
+                var malformed = ['%80', '%C0%80', '%ED%A0%80', '%F4%90%80%80', '%F0%90%80'];
+                decodeURI('%2f%23%20') === '%2f%23 ' &&
+                decodeURIComponent('%2f%23%20') === '/# ' &&
+                decodeURIComponent('%C3%A9%E4%B8%AD%F0%9F%98%80') === 'é中😀' &&
+                malformed.every(text => {
+                    try { decodeURIComponent(text); return false; }
+                    catch (e) { return e instanceof URIError; }
+                });
+            "
+        ),
+        JsValue::Boolean(true)
+    );
+}
+
+#[test]
+fn global_conversions_parse_float_reads_the_longest_complete_prefix() {
+    assert_eq!(
+        evaluate_script(
+            r"
+                parseFloat('1..1') === 1 && parseFloat('1ex') === 1 &&
+                parseFloat('1.25E-') === 1.25 && parseFloat('\uFEFF-.25E+2px') === -25 &&
+                parseFloat('1.e-2e3') === 0.01 && Object.is(parseFloat('-0px'), -0) &&
+                parseFloat('Infinity1') === Infinity && parseFloat('-Infinity') === -Infinity &&
+                Number.parseFloat(new Number(Infinity)) === Infinity &&
+                ['.', '-', 'e4', 'inf', 'infinity', '\u00852'].every(s => Number.isNaN(parseFloat(s))) &&
+                ['1e', '1e+', '1..1', '1e2e3', 'Infinity1', '+', '-'].every(s => Number.isNaN(Number(s)));
+            "
+        ),
+        JsValue::Boolean(true)
+    );
+}
+
+#[test]
+fn global_conversions_parse_int_respects_radix_sign_and_ascii_boundaries() {
+    assert_eq!(
+        evaluate_script(
+            r"
+                var digits = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+                var correct = true;
+                for (var i = 2; i <= 36; i++) {
+                    if (parseInt(digits[i - 1] + '!', i) !== i - 1) correct = false;
+                }
+                correct && Number.parseInt('\uFEFF-0xFf') === -255 && Object.is(parseInt('-0'), -0) &&
+                parseInt('1Z\u0130', 36) === 71 && parseInt('12\uD800', 10) === 12 &&
+                parseInt('18446744073709553665') === 18446744073709556000 &&
+                ['--1', '++1', '0x-2', '\u00011', '\u00851', '\u0130'].every(s => Number.isNaN(parseInt(s)));
+            "
+        ),
+        JsValue::Boolean(true)
+    );
+}
+
+#[test]
 fn parse_int_converts_the_string_before_the_radix_with_to_int32() {
     // 19.2.5 parseInt: step 1 is ToString(string) and step 3 is ToInt32(radix),
     // so the string's toString runs first and the radix's valueOf runs once.

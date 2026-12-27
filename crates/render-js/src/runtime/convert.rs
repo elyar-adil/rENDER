@@ -91,7 +91,7 @@ pub(crate) fn string_to_number(text: &str) -> f64 {
     };
     let magnitude = if unsigned == "Infinity" {
         f64::INFINITY
-    } else if is_decimal_literal(unsigned) {
+    } else if !unsigned.is_empty() && decimal_prefix_len(unsigned) == unsigned.len() {
         unsigned.parse::<f64>().unwrap_or(f64::NAN)
     } else {
         f64::NAN
@@ -105,19 +105,27 @@ fn radix_integer_value(digits: &str, radix: u32) -> f64 {
     if digits.is_empty() || !digits.chars().all(|digit| digit.is_digit(radix)) {
         return f64::NAN;
     }
-    match u128::from_str_radix(digits, radix) {
-        Ok(number) => number as f64,
-        Err(_) => digits.chars().fold(0.0, |value, digit| {
-            value * f64::from(radix) + f64::from(digit.to_digit(radix).unwrap_or(0))
-        }),
-    }
+    radix_magnitude(digits, radix)
 }
 
-/// `StrUnsignedDecimalLiteral` without `Infinity`: digits with an optional
-/// fraction (`1`, `1.`, `.5`, `1.5`) and an optional exponent (`e`/`E`, an
-/// optional sign, then at least one digit). At least one mantissa digit is
-/// required.
-fn is_decimal_literal(text: &str) -> bool {
+/// The caller has already checked every digit. Keep the common case in a
+/// register and round only once, even for integers longer than 64 bits.
+fn radix_magnitude(digits: &str, radix: u32) -> f64 {
+    if let Ok(number) = u64::from_str_radix(digits, radix) {
+        return number as f64;
+    }
+    let significant = digits.trim_start_matches('0');
+    // Even in base two, more than 1024 significant digits overflow a double.
+    // Bound the fallback's work regardless of the source string length.
+    if significant.len() > 1024 {
+        return f64::INFINITY;
+    }
+    JsBigInt::parse_digits(significant, radix).map_or(f64::NAN, |value| value.to_f64())
+}
+
+/// Longest unsigned decimal prefix excluding `Infinity`. Number conversion
+/// requires a full match, while parseFloat stops at the last complete token.
+fn decimal_prefix_len(text: &str) -> usize {
     let bytes = text.as_bytes();
     let mut index = 0;
     let digits_from = |index: &mut usize| {
@@ -133,18 +141,36 @@ fn is_decimal_literal(text: &str) -> bool {
         mantissa_digits += digits_from(&mut index);
     }
     if mantissa_digits == 0 {
-        return false;
+        return 0;
     }
     if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        let exponent_start = index;
         index += 1;
         if matches!(bytes.get(index), Some(b'+' | b'-')) {
             index += 1;
         }
         if digits_from(&mut index) == 0 {
-            return false;
+            return exponent_start;
         }
     }
-    index == bytes.len()
+    index
+}
+
+/// ECMA-262 19.2.4 parseFloat accepts a signed decimal or Infinity prefix.
+pub(super) fn parse_float(text: &str) -> f64 {
+    let text = text.trim_start_matches(is_js_whitespace);
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let magnitude = if unsigned.starts_with("Infinity") {
+        f64::INFINITY
+    } else {
+        let end = decimal_prefix_len(unsigned);
+        unsigned[..end].parse::<f64>().unwrap_or(f64::NAN)
+    };
+    if text.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    }
 }
 
 /// Decimal digit strings for the `Number.prototype` formatting methods
@@ -668,14 +694,6 @@ fn increment_digits(digits: &mut [u8], radix: u32) {
     }
 }
 
-fn digit_value(digit: u8) -> Option<u32> {
-    match digit {
-        b'0'..=b'9' => Some(u32::from(digit - b'0')),
-        b'a'..=b'z' => Some(u32::from(digit - b'a') + 10),
-        _ => None,
-    }
-}
-
 /// The next representable binary64 above `value`, for the `toString` fraction
 /// precision bound.
 fn next_double(value: f64) -> f64 {
@@ -695,13 +713,13 @@ fn next_double(value: f64) -> f64 {
     f64::from_bits(stepped)
 }
 
-/// ECMA-262 7.1.1.1 `parseInt(string, radix)`, over a string that is already
+/// ECMA-262 19.2.5 `parseInt(string, radix)`, over a string that is already
 /// `ToString`'d and a radix that is already `ToInt32`'d. The caller converts
 /// both, because each can be an object whose conversion runs user code. The
 /// radix argument was previously ignored, which made every `parseInt(hex, 16)`
 /// in a bundle `NaN`.
 pub(crate) fn parse_int(text: &str, radix: i32) -> f64 {
-    let trimmed = text.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
+    let trimmed = text.trim_start_matches(is_js_whitespace);
     let (negative, digits_source) = match trimmed.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
@@ -721,23 +739,15 @@ pub(crate) fn parse_int(text: &str, radix: i32) -> f64 {
     if radix_value == 0 {
         radix_value = 10;
     }
-    let significant = body
-        .strip_prefix('+')
-        .or_else(|| body.strip_prefix('-'))
-        .unwrap_or(body);
-    let end = significant
-        .chars()
-        .position(|c| digit_value(c as u8).is_none_or(|value| value >= radix_value))
-        .unwrap_or(significant.len());
+    // All radix digits are ASCII. Stop on the first byte of a non-ASCII
+    // character, without narrowing a Unicode scalar to its low byte.
+    let end = body
+        .bytes()
+        .take_while(|&byte| char::from(byte).is_digit(radix_value))
+        .count();
     if end == 0 {
         return f64::NAN;
     }
-    let mut magnitude = 0.0f64;
-    for character in significant[..end].chars() {
-        let digit = f64::from(digit_value(character as u8).unwrap_or_default());
-        // Horner accumulation keeps full binary64 precision for long inputs
-        // where `u64` would overflow.
-        magnitude = magnitude * f64::from(radix_value) + digit;
-    }
+    let magnitude = radix_magnitude(&body[..end], radix_value);
     if negative { -magnitude } else { magnitude }
 }

@@ -8693,6 +8693,12 @@ impl Realm {
             | "isPrototypeOf"
             | "propertyIsEnumerable"
             | "parseFloat"
+            | "escape"
+            | "unescape"
+            | "encodeURI"
+            | "encodeURIComponent"
+            | "decodeURI"
+            | "decodeURIComponent"
             | "isNaN"
             | "isFinite"
             | "parse"
@@ -15252,6 +15258,12 @@ mod tests {
             "isPrototypeOf",
             "propertyIsEnumerable",
             "parseFloat",
+            "escape",
+            "unescape",
+            "encodeURI",
+            "encodeURIComponent",
+            "decodeURI",
+            "decodeURIComponent",
             "isNaN",
             "isFinite",
             "eval",

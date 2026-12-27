@@ -22,6 +22,7 @@ use crate::runtime::JsRuntime;
 use crate::runtime::async_iteration::AsyncFromSyncMethod;
 use crate::runtime::builtins::dom_exception::DomExceptionName;
 use crate::runtime::convert::required_argument;
+use crate::runtime::convert::{parse_float, parse_int};
 use crate::runtime::coroutine_run::Resume;
 use crate::runtime::types::ConsoleLevel;
 use crate::runtime::types::ConsoleMessage;
@@ -550,13 +551,15 @@ impl JsRuntime {
                 Ok(JsValue::Undefined)
             }
             NativeFunction::CssSupports => css_supports(arguments),
-            NativeFunction::GlobalEscape => {
-                let text = required_argument(arguments, 0, "escape")?.to_js_string();
-                Ok(JsValue::String(js_escape(text.units())))
-            }
-            NativeFunction::GlobalUnescape => {
-                let text = required_argument(arguments, 0, "unescape")?.to_js_string();
-                Ok(JsValue::String(js_unescape(text.units())))
+            NativeFunction::GlobalEscape
+            | NativeFunction::GlobalUnescape
+            | NativeFunction::GlobalParseInt
+            | NativeFunction::GlobalParseFloat
+            | NativeFunction::GlobalEncodeURI
+            | NativeFunction::GlobalEncodeURIComponent
+            | NativeFunction::GlobalDecodeURI
+            | NativeFunction::GlobalDecodeURIComponent => {
+                self.string_argument_global(dom, function, arguments)
             }
             NativeFunction::GlobalAtob => {
                 let text = self.to_string_value(dom, required_argument(arguments, 0, "atob")?)?;
@@ -644,64 +647,14 @@ impl JsRuntime {
                 };
                 Ok(JsValue::String(JsString::from(Self::base64_encode(&bytes))))
             }
-            NativeFunction::GlobalParseInt => {
-                // ECMA-262 7.1.1.1. The radix argument used to be ignored, so
-                // every `parseInt(hex, 16)` in a bundle came back `NaN`.
-                // Step 1 is ToString(string) and step 3 is ToInt32(radix), so the
-                // radix conversion runs after the string's.
-                let text =
-                    self.to_string_value(dom, required_argument(arguments, 0, "parseInt")?)?;
-                let radix =
-                    self.to_int32_value(dom, arguments.get(1).unwrap_or(&JsValue::Undefined))?;
-                Ok(JsValue::Number(crate::runtime::convert::parse_int(
-                    &(text).to_lossy(),
-                    radix,
-                )))
-            }
-            NativeFunction::GlobalParseFloat => {
-                let text = self
-                    .to_string_value(dom, required_argument(arguments, 0, "parseFloat")?)?
-                    .to_lossy();
-                let trimmed = text.trim_start();
-                let end = trimmed
-                    .find(|c: char| {
-                        !(c.is_ascii_digit() || matches!(c, '.' | 'e' | 'E' | '+' | '-'))
-                    })
-                    .unwrap_or(trimmed.len());
-                trimmed[..end]
-                    .parse::<f64>()
-                    .map_or(Ok(JsValue::Number(f64::NAN)), |value| {
-                        Ok(JsValue::Number(value))
-                    })
-            }
             NativeFunction::GlobalIsNaN => Ok(JsValue::Boolean(
-                self.to_number_value(dom, required_argument(arguments, 0, "isNaN")?)?
+                self.to_number_value(dom, arguments.first().unwrap_or(&JsValue::Undefined))?
                     .is_nan(),
             )),
             NativeFunction::GlobalIsFinite => Ok(JsValue::Boolean(
-                self.to_number_value(dom, required_argument(arguments, 0, "isFinite")?)?
+                self.to_number_value(dom, arguments.first().unwrap_or(&JsValue::Undefined))?
                     .is_finite(),
             )),
-            NativeFunction::GlobalEncodeURI | NativeFunction::GlobalEncodeURIComponent => {
-                let text = required_argument(arguments, 0, "encodeURI")?.to_js_string();
-                // encodeURI keeps the reserved set and `#` as they are.
-                let extra: &[u8] = if function == NativeFunction::GlobalEncodeURI {
-                    b";/?:@&=+$,#"
-                } else {
-                    b""
-                };
-                self.uri_encode(&text, extra).map(JsValue::String)
-            }
-            NativeFunction::GlobalDecodeURI | NativeFunction::GlobalDecodeURIComponent => {
-                let text = required_argument(arguments, 0, "decodeURI")?.to_js_string();
-                // decodeURI leaves an escaped reserved character and `#` as escapes.
-                let preserved: &[u8] = if function == NativeFunction::GlobalDecodeURI {
-                    b";/?:@&=+$,#"
-                } else {
-                    b""
-                };
-                self.uri_decode(&text, preserved).map(JsValue::String)
-            }
             NativeFunction::PerformanceNow => Ok(JsValue::Number(Self::monotonic_now_ms())),
             NativeFunction::PerformanceMark => self.performance_mark(arguments),
             NativeFunction::PerformanceMeasure => self.performance_measure(arguments),
@@ -1913,6 +1866,42 @@ fn js_unescape(units: &[u16]) -> JsString {
 }
 
 impl JsRuntime {
+    /// The ECMAScript global functions in 19.2 and Annex B that begin with
+    /// `ToString`. An omitted argument is undefined. An object's conversion can
+    /// throw and precedes any conversion of the optional radix.
+    fn string_argument_global(
+        &mut self,
+        dom: &mut Dom,
+        function: NativeFunction,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        const RESERVED: &[u8] = b";/?:@&=+$,#";
+        let text = self.to_string_value(dom, arguments.first().unwrap_or(&JsValue::Undefined))?;
+        match function {
+            NativeFunction::GlobalParseInt => {
+                let radix =
+                    self.to_int32_value(dom, arguments.get(1).unwrap_or(&JsValue::Undefined))?;
+                Ok(JsValue::Number(parse_int(&text.to_lossy(), radix)))
+            }
+            NativeFunction::GlobalParseFloat => Ok(JsValue::Number(parse_float(&text.to_lossy()))),
+            NativeFunction::GlobalEscape => Ok(JsValue::String(js_escape(text.units()))),
+            NativeFunction::GlobalUnescape => Ok(JsValue::String(js_unescape(text.units()))),
+            NativeFunction::GlobalEncodeURI => {
+                self.uri_encode(&text, RESERVED).map(JsValue::String)
+            }
+            NativeFunction::GlobalEncodeURIComponent => {
+                self.uri_encode(&text, &[]).map(JsValue::String)
+            }
+            NativeFunction::GlobalDecodeURI => {
+                self.uri_decode(&text, RESERVED).map(JsValue::String)
+            }
+            NativeFunction::GlobalDecodeURIComponent => {
+                self.uri_decode(&text, &[]).map(JsValue::String)
+            }
+            _ => unreachable!("only globals taking a string are dispatched here"),
+        }
+    }
+
     /// ECMA-262 19.2.6.5 `Encode(string, extraUnescaped)` over code units. A
     /// lone surrogate has no UTF-8 form, so it is a `URIError`.
     fn uri_encode(&mut self, text: &JsString, extra_unescaped: &[u8]) -> Result<JsString, JsError> {
@@ -1973,20 +1962,21 @@ impl JsRuntime {
             if !(2..=4).contains(&count) {
                 return Err(self.uri_error("URI malformed"));
             }
-            let mut octets = vec![first];
-            for _ in 1..count {
+            let mut octets = [0_u8; 4];
+            octets[0] = first;
+            for byte in &mut octets[1..count] {
                 if units.get(index) != Some(&u16::from(b'%')) {
                     return Err(self.uri_error("URI malformed"));
                 }
                 let Some(octet) = hex_byte(units, index + 1) else {
                     return Err(self.uri_error("URI malformed"));
                 };
-                octets.push(octet);
+                *byte = octet;
                 index += 3;
             }
             // Only a valid UTF-8 sequence names a code point; an encoded
             // surrogate, an overlong form and a value above U+10FFFF are not one.
-            let Ok(decoded) = std::str::from_utf8(&octets) else {
+            let Ok(decoded) = std::str::from_utf8(&octets[..count]) else {
                 return Err(self.uri_error("URI malformed"));
             };
             output.extend(decoded.encode_utf16());
