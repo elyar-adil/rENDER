@@ -414,6 +414,10 @@ impl JsRuntime {
     /// `ArrayCreate(length)` (§10.4.2.2): a fresh array whose length is set.
     /// Lengths above 2^32-1 are refused with a `RangeError`, exactly like a
     /// real engine's array-length cap.
+    ///
+    /// Like the species and Array.from constructors below, this is only
+    /// called by array natives. Pin their output until `call_native` returns
+    /// (also on errors): even the next indexed read may run a user getter.
     fn create_array_with_length(&mut self, length: f64) -> Result<ObjectId, JsError> {
         if length > MAX_ARRAY_LENGTH {
             return Err(self.range_error("Invalid array length"));
@@ -422,6 +426,7 @@ impl JsRuntime {
         let array = self.realm.create_array();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         self.set_array_length(array, length as u32)?;
+        self.transient_roots.push(array);
         Ok(array)
     }
 
@@ -710,7 +715,10 @@ impl JsRuntime {
             JsValue::Undefined => self.create_array_with_length(length),
             JsValue::Object(species) if self.is_constructor(species) => {
                 match self.construct(dom, species, &[JsValue::Number(length)])? {
-                    JsValue::Object(result) => Ok(result),
+                    JsValue::Object(result) => {
+                        self.transient_roots.push(result);
+                        Ok(result)
+                    }
                     _ => Err(JsError::type_error(
                         "species constructor returned a primitive",
                     )),
@@ -780,6 +788,7 @@ impl JsRuntime {
         }
         let index = length - 1.0;
         let element = self.get_index(dom, receiver, index)?;
+        self.pin_value(&element);
         self.delete_index_or_throw(dom, receiver, index)?;
         self.set_length_or_throw(dom, receiver, index)?;
         Ok(element)
@@ -1200,6 +1209,7 @@ impl JsRuntime {
         let middle = (length / 2.0).floor();
         let mut lower = 0.0;
         while lower != middle {
+            let pinned = self.transient_roots.len();
             let upper = length - lower - 1.0;
             let lower_exists = self.has_index(dom, receiver, lower)?;
             let lower_value = if lower_exists {
@@ -1207,6 +1217,7 @@ impl JsRuntime {
             } else {
                 JsValue::Undefined
             };
+            self.pin_value(&lower_value);
             let upper_exists = self.has_index(dom, receiver, upper)?;
             let upper_value = if upper_exists {
                 self.get_index(dom, receiver, upper)?
@@ -1228,6 +1239,7 @@ impl JsRuntime {
                 }
                 (false, false) => {}
             }
+            self.transient_roots.truncate(pinned);
             lower += 1.0;
         }
         Ok(JsValue::Object(receiver))
@@ -1299,7 +1311,11 @@ impl JsRuntime {
             found
                 .ok_or_else(|| JsError::type_error("Reduce of empty array with no initial value"))?
         };
+        let pinned = self.transient_roots.len();
         while in_range(index) {
+            // The previous callback may have returned a fresh object. Keep
+            // only the current accumulator while HasProperty/Get run script.
+            self.pin_value(&accumulator);
             if self.has_index(dom, receiver, index)? {
                 let value = self.get_index(dom, receiver, index)?;
                 accumulator = self.call(
@@ -1313,6 +1329,7 @@ impl JsRuntime {
                     ],
                 )?;
             }
+            self.transient_roots.truncate(pinned);
             index += step;
         }
         Ok(accumulator)
@@ -1536,17 +1553,21 @@ impl JsRuntime {
                     } else {
                         depth - 1.0
                     };
-                    let inner_length = self.length_of_array_like(dom, inner)?;
-                    target_index = self.flatten_into_array(
-                        dom,
-                        target,
-                        inner,
-                        inner_length,
-                        target_index,
-                        inner_depth,
-                        None,
-                        nesting + 1,
-                    )?;
+                    // A mapped or getter-provided inner array may only be
+                    // reachable from this native frame.
+                    target_index = self.with_transient_roots(&[inner], |runtime| {
+                        let inner_length = runtime.length_of_array_like(dom, inner)?;
+                        runtime.flatten_into_array(
+                            dom,
+                            target,
+                            inner,
+                            inner_length,
+                            target_index,
+                            inner_depth,
+                            None,
+                            nesting + 1,
+                        )
+                    })?;
                 } else {
                     if target_index >= MAX_SAFE_INTEGER {
                         return Err(JsError::type_error("array length exceeds 2^53 - 1"));
@@ -1650,7 +1671,9 @@ impl JsRuntime {
         let mut index = 0.0;
         while index < length {
             if self.has_index(dom, receiver, index)? {
-                items.push(self.get_index(dom, receiver, index)?);
+                let item = self.get_index(dom, receiver, index)?;
+                self.pin_value(&item);
+                items.push(item);
             }
             index += 1.0;
         }
@@ -1680,7 +1703,9 @@ impl JsRuntime {
         let mut items = Vec::new();
         let mut index = 0.0;
         while index < length {
-            items.push(self.get_index(dom, receiver, index)?);
+            let item = self.get_index(dom, receiver, index)?;
+            self.pin_value(&item);
+            items.push(item);
             index += 1.0;
         }
         let sorted = self.sort_values(dom, items, comparator)?;
@@ -1891,6 +1916,7 @@ impl JsRuntime {
             return Ok(JsValue::Undefined);
         }
         let first = self.get_index(dom, receiver, 0.0)?;
+        self.pin_value(&first);
         let mut index = 1.0;
         while index < length {
             self.move_index(dom, receiver, index, index - 1.0)?;
@@ -1959,12 +1985,8 @@ impl JsRuntime {
                 Ok(JsValue::Object(result))
             }
             JsValue::Object(method) if Self::is_callable_object(method, &self.realm) => {
+                self.transient_roots.push(method);
                 let result = self.array_from_constructor(dom, constructor, None)?;
-                // Every step allocates, and an allocation may collect garbage. The
-                // result, the iterator and its `next` are only held by these locals,
-                // so they stay pinned for the whole loop.
-                let pinned = self.transient_roots.len();
-                self.transient_roots.push(result);
                 let iterator = match self.call_with_this(dom, method, &[], items.clone())? {
                     JsValue::Object(iterator) => iterator,
                     _ => return Err(JsError::type_error("iterator is not an object")),
@@ -1984,10 +2006,13 @@ impl JsRuntime {
                     let JsValue::Object(step) = step else {
                         return Err(JsError::type_error("iterator result is not an object"));
                     };
+                    let pinned = self.transient_roots.len();
+                    self.transient_roots.push(step);
                     if self.get_member(dom, step, "done")?.is_truthy() {
                         break;
                     }
                     let value = self.get_member(dom, step, "value")?;
+                    self.transient_roots.truncate(pinned);
                     let outcome = self
                         .map_array_value(dom, mapper, &this_argument, value, index)
                         .and_then(|mapped| {
@@ -1999,7 +2024,6 @@ impl JsRuntime {
                     }
                     index += 1.0;
                 }
-                self.transient_roots.truncate(pinned);
                 self.set_length_or_throw(dom, result, index)?;
                 Ok(JsValue::Object(result))
             }
@@ -2075,7 +2099,10 @@ impl JsRuntime {
             Some(constructor) => {
                 let arguments: Vec<JsValue> = length.map(JsValue::Number).into_iter().collect();
                 match self.construct(dom, constructor, &arguments)? {
-                    JsValue::Object(result) => Ok(result),
+                    JsValue::Object(result) => {
+                        self.transient_roots.push(result);
+                        Ok(result)
+                    }
                     _ => Err(JsError::type_error("constructor returned a primitive")),
                 }
             }

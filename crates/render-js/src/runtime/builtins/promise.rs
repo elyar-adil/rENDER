@@ -333,7 +333,7 @@ impl JsRuntime {
             return Ok(());
         };
         let object = *object;
-        if matches!(self.realm.host(object), Some(ObjectHost::Promise(source)) if source == promise)
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Promise(source)) if *source == promise)
         {
             let reason = self.construct_standard_error(
                 crate::value::ErrorKind::TypeError,
@@ -370,7 +370,7 @@ impl JsRuntime {
         thenable: ObjectId,
         then: ObjectId,
     ) -> Result<(), JsError> {
-        self.ensure_heap_capacity(4)?;
+        self.with_transient_roots(&[thenable, then], |runtime| runtime.ensure_heap_capacity(4))?;
         let (resolve, reject) = self.allocate_resolving_functions(promise);
         let target = self
             .realm
@@ -486,20 +486,26 @@ impl JsRuntime {
             &arguments.first().cloned().unwrap_or(JsValue::Undefined),
             &self.realm,
         )?;
-        let (index, object) = self.create_promise_record()?;
-        let (resolve, reject) = self.create_resolving_functions(index)?;
-        if let Err(error) = self.call(
-            dom,
-            executor,
-            &[JsValue::Object(resolve), JsValue::Object(reject)],
-        ) {
-            if error.kind() == JsErrorKind::ResourceLimit {
-                return Err(error);
+        // Construction can be entered without a native call frame. Resolving
+        // functions keep the promise record alive, but not its JS wrapper.
+        self.with_transient_roots(&[executor], |runtime| {
+            let (index, object) = runtime.create_promise_record()?;
+            runtime.transient_roots.push(object);
+            let (resolve, reject) = runtime.create_resolving_functions(index)?;
+            runtime.transient_roots.push(reject);
+            if let Err(error) = runtime.call(
+                dom,
+                executor,
+                &[JsValue::Object(resolve), JsValue::Object(reject)],
+            ) {
+                if error.kind() == JsErrorKind::ResourceLimit {
+                    return Err(error);
+                }
+                let reason = runtime.error_value(&error);
+                runtime.call_with_this(dom, reject, &[reason], JsValue::Undefined)?;
             }
-            let reason = self.error_value(&error);
-            self.call_with_this(dom, reject, &[reason], JsValue::Undefined)?;
-        }
-        Ok(JsValue::Object(object))
+            Ok(JsValue::Object(object))
+        })
     }
 
     // ------------------------------------------------------------ capabilities
@@ -508,16 +514,21 @@ impl JsRuntime {
     /// gets a record directly, since no script can observe its executor.
     /// Any other constructor is constructed with an executor that captures the
     /// resolve and reject functions it is given.
-    pub(in crate::runtime) fn new_promise_capability(
+    ///
+    /// Called exclusively from promise natives. Keep the returned wrapper
+    /// and any user-provided resolving functions live until `call_native`
+    /// unwinds, including while the caller invokes callbacks or getters.
+    fn new_promise_capability(
         &mut self,
         dom: &mut Dom,
         constructor: ObjectId,
     ) -> Result<(JsValue, PromiseCapability), JsError> {
         if matches!(
-            self.realm.host(constructor),
+            self.realm.host_ref(constructor),
             Some(ObjectHost::PromiseConstructor)
         ) {
             let (index, object) = self.create_promise_record()?;
+            self.transient_roots.push(object);
             return Ok((
                 JsValue::Object(object),
                 PromiseCapability::Record {
@@ -531,6 +542,7 @@ impl JsRuntime {
                 "Promise capability constructor is not a constructor",
             ));
         }
+        self.transient_roots.push(constructor);
         self.ensure_heap_capacity(3)?;
         let slots = self.realm.create_ordinary_object();
         let executor = self.bound_function(
@@ -538,7 +550,9 @@ impl JsRuntime {
             vec![JsValue::Object(slots)],
             2.0,
         );
+        self.transient_roots.push(executor);
         let promise = self.construct(dom, constructor, &[JsValue::Object(executor)])?;
+        self.pin_value(&promise);
         let resolve = self.capability_slot(slots, "resolve")?;
         let reject = self.capability_slot(slots, "reject")?;
         Ok((promise, PromiseCapability::Functions { resolve, reject }))
@@ -689,12 +703,19 @@ impl JsRuntime {
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        match self.get_member(dom, receiver, "then")? {
-            JsValue::Object(then) if Self::is_callable_object(then, &self.realm) => {
-                self.call_with_this(dom, then, arguments, JsValue::Object(receiver))
+        // A custom getter may collect before the newly allocated handlers
+        // have been attached. Release those temporary roots for each element.
+        self.with_transient_roots(&[receiver], |runtime| {
+            for argument in arguments {
+                runtime.pin_value(argument);
             }
-            _ => Err(JsError::type_error("then is not a function")),
-        }
+            match runtime.get_member(dom, receiver, "then")? {
+                JsValue::Object(then) if Self::is_callable_object(then, &runtime.realm) => {
+                    runtime.call_with_this(dom, then, arguments, JsValue::Object(receiver))
+                }
+                _ => Err(JsError::type_error("then is not a function")),
+            }
+        })
     }
 
     /// `Promise.prototype.finally` (ECMA-262 27.2.5.3).
@@ -709,6 +730,7 @@ impl JsRuntime {
         let (then_finally, catch_finally) = match callable_argument(Some(&on_finally), &self.realm)
         {
             Some(callback) => {
+                self.transient_roots.push(constructor);
                 self.ensure_heap_capacity(4)?;
                 let bound = vec![JsValue::Object(callback), JsValue::Object(constructor)];
                 (
@@ -744,11 +766,12 @@ impl JsRuntime {
         };
         let value = arguments.get(2).cloned().unwrap_or(JsValue::Undefined);
         let result = self.call_with_this(dom, callback, &[], JsValue::Undefined)?;
+        self.pin_value(&result);
         let promise = self.promise_resolve_with_constructor(dom, constructor, &result)?;
         let JsValue::Object(promise) = promise else {
             return Ok(JsValue::Undefined);
         };
-        self.ensure_heap_capacity(1)?;
+        self.ensure_heap_capacity(2)?;
         let thunk = self.bound_function(
             if rejected {
                 NativeFunction::PromiseThrower
@@ -769,7 +792,7 @@ impl JsRuntime {
         value: &JsValue,
     ) -> Result<JsValue, JsError> {
         if let JsValue::Object(object) = value
-            && matches!(self.realm.host(*object), Some(ObjectHost::Promise(_)))
+            && matches!(self.realm.host_ref(*object), Some(ObjectHost::Promise(_)))
             && self.get_member(dom, *object, "constructor")? == JsValue::Object(constructor)
         {
             return Ok(value.clone());
@@ -787,7 +810,9 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let (promise, capability) = self.new_promise_capability(dom, constructor)?;
         let (resolve, reject) = self.capability_functions(capability)?;
-        self.ensure_heap_capacity(1)?;
+        self.with_transient_roots(&[resolve, reject], |runtime| {
+            runtime.ensure_heap_capacity(1)
+        })?;
         let result = self.realm.create_ordinary_object();
         self.realm
             .set_property(result, "promise".to_owned(), promise);
@@ -854,7 +879,6 @@ impl JsRuntime {
         let (promise, capability) = self.new_promise_capability(dom, constructor)?;
         let iterable = arguments.first().cloned().unwrap_or(JsValue::Undefined);
         let pinned = self.transient_roots.len();
-        self.pin_value(&promise);
         let outcome = self.drive_combinator(dom, combinator, constructor, capability, &iterable);
         self.transient_roots.truncate(pinned);
         self.settle_combinator_outcome(dom, capability, outcome, promise)
@@ -870,7 +894,6 @@ impl JsRuntime {
         let (promise, capability) = self.new_promise_capability(dom, constructor)?;
         let input = arguments.first().cloned().unwrap_or(JsValue::Undefined);
         let pinned = self.transient_roots.len();
-        self.pin_value(&promise);
         let outcome = self.drive_keyed_combinator(dom, combinator, constructor, capability, &input);
         self.transient_roots.truncate(pinned);
         self.settle_combinator_outcome(dom, capability, outcome, promise)
@@ -913,9 +936,9 @@ impl JsRuntime {
         iterable: &JsValue,
     ) -> Result<(), JsError> {
         let promise_resolve = self.get_promise_resolve(dom, constructor)?;
+        self.transient_roots.push(promise_resolve);
         let (iterator, next) = self.combinator_iterator(dom, iterable)?;
-        self.transient_roots
-            .extend([iterator, next, promise_resolve, constructor]);
+        self.transient_roots.extend([iterator, next, constructor]);
         let store = self.new_combinator_store(combinator, capability, false)?;
         self.transient_roots.push(store);
         let mut index = 0;
@@ -1055,12 +1078,12 @@ impl JsRuntime {
                 "combinator iterable exceeds the materialization bound",
             ));
         }
-        self.ensure_heap_capacity(4)?;
         let next =
             self.call_with_this(dom, promise_resolve, &[value], JsValue::Object(constructor))?;
         let JsValue::Object(next) = next else {
             return Err(JsError::type_error("then is not a function"));
         };
+        self.with_transient_roots(&[next], |runtime| runtime.ensure_heap_capacity(4))?;
         let combinator = Combinator::from_code(self.store_number(store, store::KIND));
         let slot = match key {
             Some(key) => {
@@ -1196,7 +1219,9 @@ impl JsRuntime {
         keyed: bool,
     ) -> Result<ObjectId, JsError> {
         let (resolve, reject) = self.capability_functions(capability)?;
-        self.ensure_heap_capacity(4)?;
+        self.with_transient_roots(&[resolve, reject], |runtime| {
+            runtime.ensure_heap_capacity(4)
+        })?;
         let store = self.realm.create_ordinary_object();
         let values = self.realm.create_object(None);
         self.realm.set_property(

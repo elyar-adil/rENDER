@@ -3383,10 +3383,12 @@ impl JsRuntime {
         };
         // IteratorStep reads `done` and `value` with [[Get]], so getters run
         // and their errors propagate (ECMA-262 7.4.5-7.4.6).
-        if self.get_member(dom, result, "done")?.is_truthy() {
-            return Ok(None);
-        }
-        Ok(Some(self.get_member(dom, result, "value")?))
+        self.with_transient_roots(&[result], |runtime| {
+            if runtime.get_member(dom, result, "done")?.is_truthy() {
+                return Ok(None);
+            }
+            Ok(Some(runtime.get_member(dom, result, "value")?))
+        })
     }
 
     /// Drain any iterable into an eager value list. Arrays and strings use

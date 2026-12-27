@@ -1095,6 +1095,134 @@ mod tests {
         assert_eq!(runtime.realm.global("sum"), Some(JsValue::Number(42.0)));
     }
 
+    /// Force a collection inside a getter, executor or callback while its
+    /// caller is still building the return value. The temporary object proves
+    /// that a collection actually happened during the operation.
+    fn run_collecting_expression(expression: &str) -> JsValue {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                r"
+                function churn() {
+                    for (var i = 0; i < 96; i++) { var tmp = {i: i}; }
+                }
+                function src() {
+                    var a = [3, 4];
+                    Object.defineProperty(a, '0', {
+                        get() { churn(); return 3; }, configurable: true
+                    });
+                    return a;
+                }
+                function iterable() {
+                    var first = true;
+                    return {
+                        [Symbol.iterator]() { return this; },
+                        next() {
+                            if (!first) return { done: true };
+                            first = false;
+                            return { get done() { churn(); return false; }, value: 42 };
+                        }
+                    };
+                }
+                var result;
+                ",
+            )
+            .unwrap();
+        let garbage = runtime.realm.create_object(None);
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 48;
+        runtime
+            .execute(&mut dom, expression)
+            .unwrap_or_else(|e| panic!("{expression}: {e:?}"));
+        while let Some(task) = runtime.take_next_microtask() {
+            runtime.invoke_microtask(&mut dom, task).unwrap();
+        }
+        assert!(runtime.realm.object(garbage).is_none(), "{expression}");
+        assert!(runtime.transient_roots.is_empty(), "{expression}");
+        runtime.realm.global("result").unwrap()
+    }
+
+    #[test]
+    fn array_results_survive_getters_callbacks_and_species_constructors() {
+        for (expression, expected) in [
+            ("src().slice()", "3,4"),
+            ("src().splice(0, 2)", "3,4"),
+            ("src().map(x => x + 1)", "4,5"),
+            ("[3,4].filter(x => { churn(); return x === 3; })", "3"),
+            ("[src()].flat()", "3,4"),
+            ("[0].flatMap(() => src())", "3,4"),
+            ("[4,3].toSorted((a,b) => { churn(); return a-b; })", "3,4"),
+            ("src().toReversed()", "4,3"),
+            ("src().toSpliced(1, 0, 5)", "3,5,4"),
+            ("src().with(1, 5)", "3,5"),
+            ("[0].concat(src())", "0,3,4"),
+            ("Array.from(src())", "3,4"),
+            ("Array.from(iterable())", "42"),
+            ("[[1], src()].flatMap(x => x)", "1,3,4"),
+            (
+                "[[4,3].toSorted((a,b) => { churn(); return a-b; })[0]]",
+                "3",
+            ),
+            (
+                "[[1,2].reduce((a,x) => { churn(); return {sum:a.sum+x}; }, {sum:0}).sum]",
+                "3",
+            ),
+            (
+                "[Array.prototype.reduce.call({0: 3, get 1() { churn(); return 4; }, length: 2}, (a,x) => ({sum: a.sum + x}), {sum:0}).sum]",
+                "7",
+            ),
+            (
+                "Array.from({length:2, 0:3, 1:4}, x => { churn(); return x+1; })",
+                "4,5",
+            ),
+            (
+                "(() => { let a = src(); a.constructor = { [Symbol.species]: function () { return []; } }; return a.slice(); })()",
+                "3,4",
+            ),
+        ] {
+            assert_eq!(
+                run_collecting_expression(&format!("result = ({expression}).join(',');")),
+                JsValue::String(expected.into()),
+                "{expression}"
+            );
+        }
+    }
+
+    #[test]
+    fn promise_results_survive_executors_thenable_accessors_and_callbacks() {
+        for (expression, expected) in [
+            ("new Promise(resolve => { churn(); resolve(3); })", "3"),
+            (
+                "new Promise(() => { churn(); throw new Error('failed'); })",
+                "failed",
+            ),
+            (
+                "Promise.resolve({get then() { churn(); return resolve => resolve(7); }})",
+                "7",
+            ),
+            ("Promise.try(() => { churn(); return 4; })", "4"),
+            ("Promise.all(iterable())", "[42]"),
+            (
+                "Promise.all([{get then() { churn(); return resolve => resolve(7); }}])",
+                "[7]",
+            ),
+            (
+                "Promise.resolve(5).then(x => { churn(); return x + 1; })",
+                "6",
+            ),
+            ("Promise.resolve(8).finally(() => { churn(); })", "8"),
+        ] {
+            assert_eq!(
+                run_collecting_expression(&format!(
+                    "({expression}).then(x => result = JSON.stringify(x), e => result = e.message);"
+                )),
+                JsValue::String(expected.into()),
+                "{expression}"
+            );
+        }
+    }
+
     #[test]
     fn threshold_tracks_live_objects_instead_of_cumulative_allocation() {
         let dom = parse_document("<body>").dom;
