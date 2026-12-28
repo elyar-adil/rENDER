@@ -420,6 +420,48 @@ fn scaled_image_surface(
     Some(surface)
 }
 
+// The alpha channel alone determines whether a surface pixel contributes
+// to its painted bounds. A fixed viewport layer can contain millions of
+// transparent pixels but only a thin control or a small floating panel.
+// Test full blocks without a branch per pixel; the fixed-size reduction can
+// be vectorized while remaining safe on every target.
+const ALPHA_SCAN_BLOCK: usize = 32;
+
+fn alpha_block_has_content(block: &[Color; ALPHA_SCAN_BLOCK]) -> bool {
+    block.iter().fold(0_u8, |alpha, pixel| alpha | pixel.alpha) != 0
+}
+
+fn first_nontransparent(pixels: &[Color]) -> Option<usize> {
+    if pixels.first().is_some_and(|pixel| pixel.alpha != 0) {
+        return Some(0);
+    }
+    let (blocks, tail) = pixels.as_chunks::<ALPHA_SCAN_BLOCK>();
+    if let Some(index) = blocks.iter().position(alpha_block_has_content) {
+        return blocks[index]
+            .iter()
+            .position(|pixel| pixel.alpha != 0)
+            .map(|pixel| index * ALPHA_SCAN_BLOCK + pixel);
+    }
+    tail.iter()
+        .position(|pixel| pixel.alpha != 0)
+        .map(|pixel| blocks.len() * ALPHA_SCAN_BLOCK + pixel)
+}
+
+fn last_nontransparent(pixels: &[Color]) -> Option<usize> {
+    if pixels.last().is_some_and(|pixel| pixel.alpha != 0) {
+        return Some(pixels.len() - 1);
+    }
+    let (blocks, tail) = pixels.as_chunks::<ALPHA_SCAN_BLOCK>();
+    if let Some(pixel) = tail.iter().rposition(|pixel| pixel.alpha != 0) {
+        return Some(blocks.len() * ALPHA_SCAN_BLOCK + pixel);
+    }
+    let index = blocks.iter().rposition(alpha_block_has_content)?;
+    blocks[index]
+        .iter()
+        .rposition(|pixel| pixel.alpha != 0)
+        .map(|pixel| index * ALPHA_SCAN_BLOCK + pixel)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Surface {
     width: u32,
@@ -554,13 +596,11 @@ impl Surface {
             if row < y0 {
                 continue;
             }
-            let Some(first) = pixels[x0..x1].iter().position(|pixel| pixel.alpha != 0) else {
+            let pixels = &pixels[x0..x1];
+            let Some(first) = first_nontransparent(pixels) else {
                 continue;
             };
-            let last = pixels[x0..x1]
-                .iter()
-                .rposition(|pixel| pixel.alpha != 0)
-                .unwrap_or(first);
+            let last = last_nontransparent(pixels).unwrap_or(first);
             top.get_or_insert(row);
             bottom = row + 1;
             left = left.min(u32::try_from(x0 + first).unwrap_or(0));
@@ -8897,5 +8937,61 @@ mod scaled_image_lifetime_tests {
         );
         let new = scaled_image_surface(&replacement, bounds, 160, 120).unwrap();
         assert_eq!(new.pixel(0, 0), Some(Color::rgb(180, 26, 31)));
+    }
+}
+
+#[cfg(test)]
+mod alpha_scan_tests {
+    use super::*;
+
+    #[test]
+    fn alpha_block_row_bounds_match_scalar_for_every_position_and_tail() {
+        let transparent = Color::rgba(11, 22, 33, 0);
+        for width in [
+            0, 1, 2, 31, 32, 33, 63, 64, 65, 127, 128, 129, 257, 1023, 1280,
+        ] {
+            let mut pixels = vec![transparent; width];
+            let check = |pixels: &[Color]| {
+                assert_eq!(
+                    first_nontransparent(pixels),
+                    pixels.iter().position(|pixel| pixel.alpha != 0)
+                );
+                assert_eq!(
+                    last_nontransparent(pixels),
+                    pixels.iter().rposition(|pixel| pixel.alpha != 0)
+                );
+            };
+            check(&pixels);
+            for index in 0..width {
+                for alpha in [1, 127, 255] {
+                    pixels[index] = Color::rgba(10, 30, 50, alpha);
+                    check(&pixels);
+                }
+                pixels[index] = transparent;
+            }
+            for index in (0..width).step_by(17) {
+                pixels[index] = Color::rgba(10, 30, 50, 127);
+            }
+            check(&pixels);
+            pixels.fill(Color::WHITE);
+            check(&pixels);
+        }
+    }
+
+    #[test]
+    fn alpha_block_bounds_respect_cropped_rows_and_transparent_rgb() {
+        let mut surface = Surface::new(130, 7, Color::rgba(100, 90, 80, 0));
+        for (x, y, alpha) in [(0, 0, 255), (129, 6, 255), (35, 2, 1), (93, 4, 127)] {
+            surface.pixels_mut()[y * 130 + x] = Color::rgba(10, 20, 30, alpha);
+        }
+        assert_eq!(surface.content_bounds(), Some((0, 0, 130, 7)));
+        assert_eq!(
+            surface.content_bounds_in(Some(PhysicalRect::new(17.0, 1.0, 100.0, 5.0))),
+            Some((35, 2, 59, 3))
+        );
+        assert_eq!(
+            surface.content_bounds_in(Some(PhysicalRect::new(37.0, 1.0, 50.0, 5.0))),
+            None
+        );
     }
 }
