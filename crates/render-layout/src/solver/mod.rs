@@ -34,6 +34,7 @@ mod flex;
 mod grid;
 mod inline;
 pub(crate) mod resolve;
+mod root_overflow;
 mod table;
 
 #[cfg(test)]
@@ -562,11 +563,20 @@ fn run_reference_layout(
         );
     }
     solver.report_intrinsic_sizing_refusals();
-    let fragments = FragmentTree::new(
+    let scrollable_content_size = solver.root_scrollable_content_size(root);
+    let document_element = dom.children(dom.document()).and_then(|children| {
+        children
+            .iter()
+            .copied()
+            .find(|id| matches!(dom.node(*id).map(Node::kind), Some(NodeKind::Element(_))))
+    });
+    let fragments = FragmentTree::new_with_document_extent(
         formatting.dom_revision,
         options.viewport,
         root,
         solver.fragments,
+        scrollable_content_size,
+        document_element,
     )
     .with_sticky_constraints(sticky)
     .with_scrollports(clips);

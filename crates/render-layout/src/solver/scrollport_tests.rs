@@ -309,3 +309,101 @@ fn a_text_overflow_clip_is_still_a_clip() {
     assert_eq!(line.mode, ClipMode::Clip);
     assert_eq!(line.max_scroll_offset(), PhysicalPoint::default());
 }
+
+#[test]
+fn root_scroll_extent_stops_at_nested_overflow_clip() {
+    for (overflow, expected) in [
+        ("auto", 600.0),
+        ("hidden", 600.0),
+        ("clip", 600.0),
+        ("visible", 1820.0),
+    ] {
+        let (_, _, layout) = pipeline(
+            "<!doctype html><div id='outer'><div id='tall'></div></div><div id='marker'></div>",
+            &format!(
+                "{RESET} #outer {{width:200px;height:140px;overflow:{overflow}}} #tall {{width:160px;height:1820px}} #marker {{height:20px}}"
+            ),
+            800.0,
+        );
+        assert_eq!(
+            layout.fragments.scrollable_content_size.height, expected,
+            "{overflow}"
+        );
+        assert_eq!(
+            layout.fragments.max_scroll_offset().y,
+            expected - 600.0,
+            "{overflow}"
+        );
+    }
+}
+
+#[test]
+fn root_scroll_extent_distinguishes_axes_of_overflow_clip() {
+    for (axes, (width, height)) in [
+        ("overflow-x:clip;overflow-y:visible", (800.0, 1820.0)),
+        ("overflow-x:visible;overflow-y:clip", (1500.0, 600.0)),
+        ("overflow-x:hidden;overflow-y:visible", (800.0, 600.0)),
+    ] {
+        let (_, _, layout) = pipeline(
+            "<!doctype html><div id='outer'><div id='tall'></div></div>",
+            &format!(
+                "{RESET} #outer {{width:200px;height:140px;{axes}}} #tall {{width:1500px;height:1820px}}"
+            ),
+            800.0,
+        );
+        assert_eq!(
+            layout.fragments.scrollable_content_size.width, width,
+            "{axes}"
+        );
+        assert_eq!(
+            layout.fragments.scrollable_content_size.height, height,
+            "{axes}"
+        );
+    }
+}
+
+#[test]
+fn root_scroll_extent_distinguishes_positioned_containing_blocks() {
+    for (outer, child, height) in [
+        ("", "position:absolute", 1820.0),
+        ("position:relative;", "position:absolute", 600.0),
+        ("", "position:fixed", 600.0),
+        ("transform:translateX(0px);", "position:fixed", 600.0),
+        (
+            "overflow:visible;transform:translateX(0px);",
+            "position:fixed",
+            1820.0,
+        ),
+    ] {
+        let (_, _, layout) = pipeline(
+            "<!doctype html><div id='outer'><div id='tall'><div id='inner'></div></div></div>",
+            &format!(
+                "{RESET} #outer {{width:200px;height:140px;overflow:hidden;{outer}}} #tall {{{child};top:0;left:0;width:160px;height:1820px}} #inner {{height:1820px}}"
+            ),
+            800.0,
+        );
+        assert_eq!(
+            layout.fragments.scrollable_content_size.height, height,
+            "{outer}{child}"
+        );
+    }
+}
+
+#[test]
+fn root_scroll_extent_ignores_overflow_propagated_to_viewport() {
+    for style in [
+        "html {overflow:auto}",
+        "html {overflow:hidden}",
+        "body {overflow:auto}",
+    ] {
+        let (_, _, layout) = pipeline(
+            "<!doctype html><div id='tall'></div>",
+            &format!("{RESET} {style} #tall {{height:1820px}}"),
+            800.0,
+        );
+        assert_eq!(
+            layout.fragments.scrollable_content_size.height, 1820.0,
+            "{style}"
+        );
+    }
+}

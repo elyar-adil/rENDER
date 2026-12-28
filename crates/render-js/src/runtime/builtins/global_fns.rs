@@ -33,7 +33,7 @@ use crate::utf16;
 use crate::utf16::JsString;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
-use render_dom::Dom;
+use render_dom::{Dom, Node, NodeKind};
 use sha1::Digest as _;
 
 impl JsRuntime {
@@ -2131,8 +2131,37 @@ impl JsRuntime {
                 requested_y.unwrap_or(current_y),
             )
         };
-        self.record_scroll_position(x, y);
+        self.record_bounded_root_scroll_position(dom, x, y);
         Ok(JsValue::Undefined)
+    }
+
+    /// Synchronous root scrolling uses the same fresh layout metrics that
+    /// CSSOM reads use. A caller without a geometry host/complete snapshot
+    /// keeps the embedding's existing request-clamping fallback. Never use a
+    /// stale extent after a DOM/style change to reject a legitimate request.
+    fn record_bounded_root_scroll_position(&mut self, dom: &Dom, mut x: f64, mut y: f64) {
+        self.ensure_element_geometry(dom);
+        if self.element_geometry_revision == Some(dom.revision()) {
+            let root = dom.children(dom.document()).and_then(|children| {
+                children
+                    .iter()
+                    .copied()
+                    .find(|id| matches!(dom.node(*id).map(Node::kind), Some(NodeKind::Element(_))))
+            });
+            if let Some(metrics) = root.and_then(|node| self.element_metrics.get(&node.as_u64())) {
+                if x.is_finite() {
+                    x = x.min(f64::from(
+                        (metrics.scroll_width - metrics.client_width).max(0.0),
+                    ));
+                }
+                if y.is_finite() {
+                    y = y.min(f64::from(
+                        (metrics.scroll_height - metrics.client_height).max(0.0),
+                    ));
+                }
+            }
+        }
+        self.record_scroll_position(x, y);
     }
 
     /// CSSOM View §4.7 `Element.prototype.scrollIntoView`: scroll the element
@@ -2141,11 +2170,12 @@ impl JsRuntime {
     /// currently scrolls vertically.
     fn scroll_into_view(
         &mut self,
-        _dom: &mut Dom,
+        dom: &mut Dom,
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let node = self.require_node(receiver)?;
+        self.ensure_element_geometry(dom);
         let Some(rect) = self.element_geometry.get(&node.as_u64()).copied() else {
             return Ok(JsValue::Undefined);
         };
@@ -2174,7 +2204,7 @@ impl JsRuntime {
             }
             _ => top,
         };
-        self.record_scroll_position(f64::from(self.viewport.x), target_y);
+        self.record_bounded_root_scroll_position(dom, f64::from(self.viewport.x), target_y);
         Ok(JsValue::Undefined)
     }
 

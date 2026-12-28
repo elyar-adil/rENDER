@@ -1739,6 +1739,22 @@ impl HeadlessSession {
             .page
             .publish_render_metrics_with_projection(revision, metrics, projection);
         let _ = self.page.publish_computed_styles(revision, &output.styles);
+        // A style/layout change can shrink the root scrolling area without a
+        // new script request. The raster has already clamped its viewport;
+        // publish that same accepted origin instead of retaining stale state.
+        let accepted = output.paint_viewport_origin;
+        if self.scroll_x.to_bits() != accepted.x.to_bits()
+            || self.scroll_y.to_bits() != accepted.y.to_bits()
+        {
+            self.scroll_x = accepted.x;
+            self.scroll_y = accepted.y;
+            self.page.runtime_mut().install_viewport(
+                self.options.viewport_width as f32,
+                self.options.viewport_height as f32,
+                self.scroll_x,
+                self.scroll_y,
+            );
+        }
         self.page.queue_pending_runtime_microtasks();
         self.computed_styles = output.styles.clone();
         self.last_geometry = geometry;

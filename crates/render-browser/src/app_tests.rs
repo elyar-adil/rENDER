@@ -6459,3 +6459,45 @@ mod scroll_accepted_app_tests;
 
 #[path = "stale_scene_pair_tests.rs"]
 mod stale_scene_pair_tests;
+
+/// Exercise the actual shell's wheel and hit-routing logic with a rendered
+/// fragment tree, including scale conversion; a nested clip must not create a
+/// root range, while visible overflow still scrolls. No physical display is
+/// required for this application-level regression.
+#[test]
+fn root_wheel_does_not_scroll_unreachable_nested_overflow() {
+    for scale in [1.0_f32, 1.5, 2.0] {
+        for mode in ["auto", "hidden", "clip", "visible"] {
+            let html = format!(
+                "<!doctype html><style>html,body{{margin:0;padding:0}} #outer{{width:200px;height:140px;overflow:{mode}}} #child{{width:160px;height:1820px;background:#e02020}} #marker{{width:160px;height:20px;display:block;margin:0;padding:0;background:#20e020}}</style><div id='outer'><div id='child'></div></div><button id='marker'>marker</button>"
+            );
+            let (mut app, tab) = headless_app_with(&html);
+            install_pointer_fixture(&mut app, tab, scale);
+            let top = app.layout.as_ref().unwrap().chrome_height as f32;
+            app.cursor = Point {
+                x: 25.0 * scale,
+                y: top + 150.0 * scale,
+            };
+            app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                0.0,
+                -80.0 * f64::from(scale),
+            )));
+            let changed = app.flush_pending_scroll();
+            let page = &app.pages[&tab];
+            if mode == "visible" {
+                assert!(changed, "visible at DPR {scale}");
+                assert_eq!(page.scroll.offset_y(), 80.0);
+            } else {
+                assert!(!changed, "{mode} at DPR {scale}");
+                assert_eq!(page.scroll.max_offset_y(), 0.0);
+                assert_eq!(page.scroll.offset_y(), 0.0);
+                let marker = find_id(page.page.document().dom(), "marker");
+                assert_eq!(
+                    app.content_node_at_cursor(),
+                    Some(marker),
+                    "{mode} at DPR {scale}"
+                );
+            }
+        }
+    }
+}
