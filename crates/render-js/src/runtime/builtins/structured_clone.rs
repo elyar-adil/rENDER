@@ -78,6 +78,37 @@ impl JsRuntime {
         memo: &mut Memo,
         transfers: Option<&TransferMap>,
     ) -> Result<JsValue, JsError> {
+        // The memo and intermediate clones live in Rust frames rather than the
+        // JS heap. Retain the source and the new graph until serialization
+        // completes; cloning a RegExp now participates in object collection.
+        let mark = self.transient_roots.len();
+        if let JsValue::Object(object) = value {
+            self.transient_roots.push(*object);
+        }
+        let result = self.clone_value_pinned(value, memo, transfers);
+        self.transient_roots.truncate(mark);
+        result
+    }
+
+    fn clone_value_pinned(
+        &mut self,
+        value: &JsValue,
+        memo: &mut Memo,
+        transfers: Option<&TransferMap>,
+    ) -> Result<JsValue, JsError> {
+        let result = self.clone_value_inner(value, memo, transfers);
+        if let Ok(JsValue::Object(copy)) = &result {
+            self.transient_roots.push(*copy);
+        }
+        result
+    }
+
+    fn clone_value_inner(
+        &mut self,
+        value: &JsValue,
+        memo: &mut Memo,
+        transfers: Option<&TransferMap>,
+    ) -> Result<JsValue, JsError> {
         // Every primitive is transferred by value. A symbol is the one
         // exception: it is not serializable, so it is a `DataCloneError`.
         let object = match value {
@@ -172,13 +203,13 @@ impl JsRuntime {
         let copy = self.realm.create_array();
         // Register before recursing so a self-referential array terminates.
         memo.insert(object, copy);
+        self.transient_roots.push(copy);
         for index in 0..length {
             let key = index.to_string();
             let Some(descriptor) = self.realm.own_property(object, &key) else {
                 continue;
             };
-            let value =
-                self.structured_clone_value_with_transfers(&descriptor.value, memo, transfers)?;
+            let value = self.clone_value_pinned(&descriptor.value, memo, transfers)?;
             self.realm.set_property(copy, key, value);
         }
         self.realm
@@ -198,12 +229,13 @@ impl JsRuntime {
         self.ensure_heap_capacity(1)?;
         let copy = self.realm.create_ordinary_object();
         memo.insert(object, copy);
+        self.transient_roots.push(copy);
         let properties = self
             .realm
             .enumerable_own_properties(object)
             .unwrap_or_default();
         for (key, value) in properties {
-            let cloned = self.structured_clone_value_with_transfers(&value, memo, transfers)?;
+            let cloned = self.clone_value_pinned(&value, memo, transfers)?;
             self.realm.set_property(copy, key, cloned);
         }
         Ok(JsValue::Object(copy))
@@ -236,8 +268,8 @@ impl JsRuntime {
         let mut cloned = Vec::with_capacity(entries.len());
         for (key, value) in entries {
             cloned.push((
-                self.structured_clone_value_with_transfers(key, memo, transfers)?,
-                self.structured_clone_value_with_transfers(value, memo, transfers)?,
+                self.clone_value_pinned(key, memo, transfers)?,
+                self.clone_value_pinned(value, memo, transfers)?,
             ));
         }
         let prototype = self.collection_prototype(kind);

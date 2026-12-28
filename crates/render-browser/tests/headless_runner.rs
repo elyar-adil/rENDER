@@ -320,6 +320,16 @@ fn run_fixture(
 }
 
 fn run_server_fixture(name: &str, server: &TestServer, path: &str, wait_ms: u64) -> FixtureRun {
+    run_server_fixture_at_dpr(name, server, path, wait_ms, "1")
+}
+
+fn run_server_fixture_at_dpr(
+    name: &str,
+    server: &TestServer,
+    path: &str,
+    wait_ms: u64,
+    dpr: &str,
+) -> FixtureRun {
     let directory = scratch_directory(name);
     let png_path = directory.join("page.png");
     let dom_path = directory.join("page.html");
@@ -339,6 +349,8 @@ fn run_server_fixture(name: &str, server: &TestServer, path: &str, wait_ms: u64)
             "400",
             "--height",
             "300",
+            "--dpr",
+            dpr,
             "--wait-ms",
             &wait_ms.to_string(),
             "--dump-dom",
@@ -1200,5 +1212,110 @@ fn headless_paints_inline_svg_filter_tiles_in_the_delivered_png() {
             assert_eq!(image.get_pixel(x, y).0, expected, "at {x},{y}");
         }
     }
+    run.finish();
+}
+
+/// The root scroll range excludes inaccessible nested overflow. CSSOM reports
+/// that same range in the very script turn which changes the clip, and the
+/// delivered pixels use the accepted, clamped offset.
+#[test]
+fn headless_root_scroll_extent_matches_cssom_and_paint() {
+    const PAGE: &str = r#"<!doctype html><style>
+html,body {margin:0;padding:0} #outer {width:200px;height:140px;overflow:auto}
+#child {width:160px;height:1820px;background:rgb(224,32,32)}
+#marker {width:160px;height:20px;background:rgb(32,224,32)}
+#result {position:fixed;top:0;left:240px;width:160px;margin:0;font:10px monospace}
+</style>
+<div id="outer"><div id="child"></div></div><div id="marker"></div><p id="result">not-run</p>
+<script>
+var root=document.documentElement, outer=document.getElementById('outer'), marker=document.getElementById('marker');
+function check(mode) {
+  outer.style.overflow=mode;
+  window.scrollTo(0,2000);
+  return [root.clientHeight,root.scrollHeight,window.scrollY,marker.getBoundingClientRect().y].join(',');
+}
+document.getElementById('result').textContent=[check('auto'),check('visible'),check('hidden'),check('clip')].join('|');
+</script><script src="/end.js"></script>"#;
+    let expected = "300,300,0,140|300,1820,1520,-1380|300,300,0,140|300,300,0,140";
+    // The same behavior must survive CSS/device conversion. The visible
+    // positive control is essential: simply disabling root scroll would
+    // appear to fix the negative cases while breaking every long page.
+    for (dpr, x, y) in [("1", 25, 150), ("1.5", 38, 225), ("2", 50, 300)] {
+        for (name, script, pixel) in [
+            ("clipped", b"".as_slice(), [32, 224, 32, 255]),
+            (
+                "visible",
+                b"check('visible');".as_slice(),
+                [224, 32, 32, 255],
+            ),
+        ] {
+            let server = TestServer::start(HashMap::from([
+                (
+                    "/",
+                    Response::ok("text/html; charset=utf-8", PAGE.as_bytes()),
+                ),
+                (
+                    "/end.js",
+                    Response::ok("text/javascript; charset=utf-8", script),
+                ),
+            ]));
+            let run = run_server_fixture_at_dpr(
+                &format!("root-scroll-{name}-{dpr}"),
+                &server,
+                "/",
+                5_000,
+                dpr,
+            );
+            assert!(
+                run.dom.contains(expected),
+                "{name} at DPR {dpr}: {}\nhealth: {}\nerrors: {}",
+                run.dom,
+                run.stdout,
+                run.stderr
+            );
+            assert_eq!(png_pixel(&run.png, x, y), pixel, "{name} at DPR {dpr}");
+            assert!(run.stdout.contains("\"scripts_threw\":0"));
+            run.finish();
+        }
+    }
+}
+
+#[test]
+fn headless_committed_root_scroll_clamp_is_published_after_layout_shrinks() {
+    const PAGE: &str = r#"<!doctype html><style>
+html,body {margin:0;padding:0} #outer {width:200px;height:140px;overflow:visible}
+#child {width:160px;height:1820px;background:rgb(224,32,32)}
+#marker {width:160px;height:20px;background:rgb(32,224,32)}
+#result {position:fixed;top:0;left:240px;width:160px;margin:0;font:10px monospace}
+</style>
+<div id="outer"><div id="child"></div></div><div id="marker"></div><p id="result">not-run</p>
+<script>
+var result=document.getElementById('result');
+window.scrollTo(0,1000);
+result.textContent=String(window.scrollY);
+document.addEventListener('DOMContentLoaded',function(){
+  // No second scroll request. The next committed frame clamps the old
+  // position to the newly shortened document. A later JS turn must see it.
+  document.getElementById('outer').style.overflow='hidden';
+  setTimeout(function(){result.textContent+='|'+[window.scrollY,document.documentElement.scrollHeight,document.getElementById('marker').getBoundingClientRect().y].join(',')},500);
+});
+</script>"#;
+    let run = run_fixture(
+        "root-shrink-accepted-scroll",
+        HashMap::from([(
+            "/",
+            Response::ok("text/html; charset=utf-8", PAGE.as_bytes()),
+        )]),
+        "/",
+        5_000,
+    );
+    assert!(
+        run.dom.contains("1000|0,300,140"),
+        "{}\n{}\n{}",
+        run.dom,
+        run.stdout,
+        run.stderr
+    );
+    assert_eq!(png_pixel(&run.png, 25, 150), [32, 224, 32, 255]);
     run.finish();
 }

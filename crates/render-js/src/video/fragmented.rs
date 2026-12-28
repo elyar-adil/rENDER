@@ -150,6 +150,15 @@ struct SampleDefaults {
     flags: u32,
 }
 
+#[derive(Clone, Copy)]
+struct FragmentTrack {
+    track_id: u32,
+    timescale: u64,
+    timeline_shift: f64,
+    defaults: SampleDefaults,
+    sample_count: usize,
+}
+
 struct Initialization {
     track: DemuxedTrack,
     track_id: u32,
@@ -225,7 +234,13 @@ impl FragmentedAvcParser {
                     let moof = self.pending_moof.take().unwrap();
                     let segment = parse_segment(
                         &self.bytes,
-                        init,
+                        FragmentTrack {
+                            track_id: init.track_id,
+                            timescale: init.track.info.timescale,
+                            timeline_shift: init.timeline_shift,
+                            defaults: init.defaults,
+                            sample_count: init.track.samples.len(),
+                        },
                         moof,
                         next,
                         self.last_decode_end,
@@ -407,7 +422,7 @@ fn parse_initialization(bytes: &[u8], moov: BoxRange) -> Result<Initialization, 
     })
 }
 
-fn fragment_defaults(data: &[u8], init: &Initialization) -> Result<SampleDefaults, VideoError> {
+fn fragment_defaults(data: &[u8], init: FragmentTrack) -> Result<SampleDefaults, VideoError> {
     let mut f = Fields::new(data);
     let (version, flags) = f.fullbox()?;
     // The supported subset uses moof-relative offsets, no absolute file
@@ -483,7 +498,7 @@ struct SegmentCursor {
 
 fn parse_segment(
     bytes: &[u8],
-    init: &Initialization,
+    init: FragmentTrack,
     moof: BoxRange,
     mdat: BoxRange,
     previous_decode_end: Option<u64>,
@@ -504,7 +519,7 @@ fn parse_segment(
         .any(|item| matches!(&item.kind, b"senc" | b"saiz" | b"saio"))
     {
         return Err(VideoError::UnsupportedCodec(
-            "encrypted AVC fragments are not supported".to_owned(),
+            "encrypted fragments are not supported".to_owned(),
         ));
     }
     let defaults = fragment_defaults(exactly_one(&boxes, *b"tfhd")?.bytes(bytes), init)?;
@@ -551,7 +566,7 @@ fn parse_segment(
 
 fn parse_run(
     data: &[u8],
-    init: &Initialization,
+    init: FragmentTrack,
     defaults: SampleDefaults,
     moof: BoxRange,
     mdat: BoxRange,
@@ -565,12 +580,8 @@ fn parse_run(
     let count = usize::try_from(f.u32()?).map_err(|_| container("sample count overflow"))?;
     if count == 0
         || count
-            > MAX_MEDIA_SAMPLES.saturating_sub(
-                init.track
-                    .samples
-                    .len()
-                    .saturating_add(cursor.samples.len()),
-            )
+            > MAX_MEDIA_SAMPLES
+                .saturating_sub(init.sample_count.saturating_add(cursor.samples.len()))
     {
         return Err(container("fragment exceeds sample budget"));
     }
@@ -640,7 +651,7 @@ fn parse_run(
             .checked_add(i64::from(duration))
             .filter(|tick| tick.unsigned_abs() <= MAX_TIMELINE_TICKS)
             .ok_or_else(|| container("fragment presentation end exceeds exact tick budget"))?;
-        let pts_seconds = pts as f64 / init.track.info.timescale as f64 + init.timeline_shift;
+        let pts_seconds = pts as f64 / init.timescale as f64 + init.timeline_shift;
         if !pts_seconds.is_finite() || pts_seconds < 0.0 {
             return Err(container(
                 "fragment has unsupported negative presentation timestamp",
@@ -650,11 +661,10 @@ fn parse_run(
         cursor.min_pts = cursor.min_pts.min(pts);
         cursor.max_pts_end = cursor.max_pts_end.max(pts_end);
         cursor.samples.push(VideoSample {
-            index: init.track.samples.len() + cursor.samples.len(),
+            index: init.sample_count + cursor.samples.len(),
             offset: cursor.data_end as u64,
             size,
-            decode_timestamp: cursor.decode as f64 / init.track.info.timescale as f64
-                + init.timeline_shift,
+            decode_timestamp: cursor.decode as f64 / init.timescale as f64 + init.timeline_shift,
             composition_timestamp: pts_seconds,
             keyframe: sample_flags & 0x10000 == 0 && (sample_flags >> 24) & 3 != 1,
         });
@@ -667,6 +677,10 @@ fn parse_run(
     }
     f.finish()
 }
+
+#[path = "fragmented_audio.rs"]
+mod audio;
+pub use audio::{AacAccessUnit, FragmentedAacParser};
 
 #[cfg(test)]
 mod tests {

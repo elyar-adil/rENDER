@@ -35,16 +35,21 @@ struct Source {
     realm: RealmId,
     attached: Option<Attachment>,
     buffer: Option<(ObjectId, AvcSourceBuffer)>,
+    // Removal does not detach the MediaSource or reset the timeline. Preserve
+    // the last duration and terminal state even when there is no buffer.
+    removed_duration: f64,
+    removed_ended: bool,
 }
 
 impl Source {
     fn state(&self) -> SourceReadyState {
         if self.attached.is_none() {
             SourceReadyState::Closed
-        } else if self
-            .buffer
-            .as_ref()
-            .is_some_and(|(_, stream)| stream.ended() || stream.failed())
+        } else if self.removed_ended
+            || self
+                .buffer
+                .as_ref()
+                .is_some_and(|(_, stream)| stream.ended() || stream.failed())
         {
             SourceReadyState::Ended
         } else {
@@ -101,6 +106,8 @@ impl MediaSourceRegistry {
                 realm,
                 attached: None,
                 buffer: None,
+                removed_duration: f64::NAN,
+                removed_ended: false,
             },
         );
         Ok(())
@@ -288,12 +295,55 @@ impl MediaSourceRegistry {
         Some(&mut self.sources.get_mut(&source)?.buffer.as_mut()?.1)
     }
 
+    /// Actual `MediaSource` duration, retained on removal until detachment.
+    #[must_use]
+    pub fn duration(&self, source: ObjectId) -> Option<f64> {
+        let source = self.sources.get(&source)?;
+        if source.attached.is_none() {
+            return Some(f64::NAN);
+        }
+        Some(
+            source
+                .buffer
+                .as_ref()
+                .and_then(|(_, stream)| stream.pipeline())
+                .map_or(source.removed_duration, |pipeline| {
+                    pipeline
+                        .borrow()
+                        .track()
+                        .info
+                        .duration_seconds
+                        .unwrap_or(f64::INFINITY)
+                }),
+        )
+    }
+
+    /// Remove the exact owned buffer, dropping its parser, pending bytes,
+    /// decoder and owner relationship without revoking the source URL.
+    /// Returns whether an append was pending and whether a decoder existed.
+    pub fn remove_buffer(&mut self, source: ObjectId, buffer: ObjectId) -> Option<(bool, bool)> {
+        if self.buffer(source) != Some(buffer) {
+            return None;
+        }
+        let duration = self.duration(source)?;
+        let entry = self.sources.get_mut(&source)?;
+        let ended = entry.state() == SourceReadyState::Ended;
+        let (_, stream) = entry.buffer.take()?;
+        let outcome = (stream.updating(), stream.pipeline().is_some());
+        entry.removed_duration = duration;
+        entry.removed_ended = ended;
+        self.buffers.remove(&buffer);
+        Some(outcome)
+    }
+
     /// Close a source and invalidate its old buffer. Stale queued append
     /// operations cannot access a detached buffer's identity.
     pub fn detach(&mut self, media: ObjectId) -> Option<(ObjectId, Option<ObjectId>)> {
         let source = self.attached.remove(&media)?;
         let entry = self.sources.get_mut(&source)?;
         entry.attached = None;
+        entry.removed_duration = f64::NAN;
+        entry.removed_ended = false;
         let old = entry.buffer.take().map(|(buffer, _)| buffer);
         if let Some(buffer) = old {
             self.buffers.remove(&buffer);

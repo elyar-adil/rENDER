@@ -188,6 +188,52 @@ impl FunctionTable {
     }
 }
 
+/// Each `RegExp` wrapper owns one record. Sweeping the wrapper drops its
+/// compiled pattern reference (except for the bounded compilation cache).
+/// Recycled slots cannot be reached by a swept wrapper's generational `ObjectId`.
+#[derive(Debug, Default)]
+struct RegexTable {
+    entries: Vec<Option<RegexRecord>>,
+    free: Vec<usize>,
+}
+
+impl RegexTable {
+    fn insert(&mut self, record: RegexRecord) -> usize {
+        if let Some(index) = self.free.pop() {
+            self.entries[index] = Some(record);
+            index
+        } else {
+            let index = self.entries.len();
+            self.entries.push(Some(record));
+            index
+        }
+    }
+
+    fn release(&mut self, index: usize) {
+        if self.entries[index].take().is_some() {
+            self.free.push(index);
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&RegexRecord> {
+        self.entries.get(index)?.as_ref()
+    }
+}
+
+impl std::ops::Index<usize> for RegexTable {
+    type Output = RegexRecord;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("live RegExp record")
+    }
+}
+
+impl std::ops::IndexMut<usize> for RegexTable {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        self.entries[index].as_mut().expect("live RegExp record")
+    }
+}
+
 /// A realm-owning interpreter instance. DOM wrappers retain stable `NodeId`
 /// identities, never Rust references, across calls to [`Self::execute`].
 // The bools are independent runtime states (strictness, prelude install,
@@ -356,7 +402,7 @@ pub struct JsRuntime {
     /// Import id -> promise object the GC must keep alive until settle.
     pending_module_targets: BTreeMap<u64, ObjectId>,
     next_module_load_id: u64,
-    regexes: Vec<RegexRecord>,
+    regexes: RegexTable,
     /// Compiled patterns by `(source, flags)`, so a regex literal evaluated
     /// again (in a loop, or a function called repeatedly) is not compiled again.
     regex_cache: std::collections::HashMap<(String, String), std::rc::Rc<crate::regex::Compiled>>,
@@ -646,7 +692,7 @@ impl JsRuntime {
             pending_module_imports: BTreeMap::new(),
             pending_module_targets: BTreeMap::new(),
             next_module_load_id: 1,
-            regexes: Vec::new(),
+            regexes: RegexTable::default(),
             regex_cache: std::collections::HashMap::new(),
             selector_cache: std::collections::HashMap::new(),
             query_snapshots: std::collections::VecDeque::new(),

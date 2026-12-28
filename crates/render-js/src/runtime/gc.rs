@@ -828,10 +828,14 @@ impl JsRuntime {
                 .is_some_and(|slot| marked[slot])
         });
         let before = self.realm.object_count();
-        let reclaimed = self.realm.sweep_unmarked(&marked, |index| {
-            self.coroutine_code.remove(&index);
-            self.functions.release(index);
-        });
+        let reclaimed = self.realm.sweep_unmarked(
+            &marked,
+            |index| {
+                self.coroutine_code.remove(&index);
+                self.functions.release(index);
+            },
+            |index| self.regexes.release(index),
+        );
         if gc_trace_enabled() {
             eprintln!(
                 "render-core js gc: reclaimed {reclaimed} of {before} live objects (heap now {})",
@@ -1273,6 +1277,158 @@ mod tests {
         assert!(runtime.realm.object(first).is_some());
         runtime.transient_roots.clear();
         assert!(runtime.collect_garbage() >= 30_001);
+    }
+
+    #[test]
+    fn regex_records_follow_wrapper_lifetimes_and_reuse_slots() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                "var kept = /keep/g; kept.lastIndex = 2; var iterator = 'ab ab'.matchAll(/ab/g);",
+            )
+            .unwrap();
+        runtime.collect_garbage();
+        let capacity = runtime.regexes.entries.len();
+        for batch in 0..8 {
+            // Create enough unique patterns to invalidate the bounded compile
+            // cache. The first discarded pattern must no longer have any owner
+            // after the wrapper is swept. Retained RegExp and matchAll matcher
+            // instances must be unaffected by reusing the released indices.
+            let mut first = None;
+            for i in 0..512 {
+                let pattern = crate::utf16::JsString::from(format!("discard-{batch}-{i}"));
+                let object = runtime.construct_regex(&pattern, "").unwrap();
+                if i == 0 {
+                    let index = runtime.realm.regexp_index_of(object).unwrap();
+                    let weak = std::rc::Rc::downgrade(&runtime.regexes[index].compiled);
+                    first = Some((object, index, weak));
+                }
+            }
+            let (object, index, weak) = first.unwrap();
+            assert!(weak.upgrade().is_some());
+            runtime.collect_garbage();
+            assert!(runtime.realm.object(object).is_none());
+            assert!(runtime.regexes.get(index).is_none());
+            assert!(weak.upgrade().is_none(), "discarded pattern still retained");
+            assert!(runtime.regexes.entries.len() <= capacity + 512);
+        }
+        let result = runtime
+            .execute(
+                &mut dom,
+                "[kept.source, kept.flags, kept.lastIndex, iterator.next().value[0], \
+                 iterator.next().value.index, iterator.next().done].join(',')",
+            )
+            .unwrap();
+        assert_eq!(result.value, JsValue::String("keep,g,2,ab,3,true".into()));
+    }
+
+    #[test]
+    fn regexp_allocation_collects_during_a_turn_and_enforces_the_heap_limit() {
+        let mut dom = parse_document("<body>").dom;
+        let limits = crate::RuntimeLimits {
+            max_heap_objects: 4096,
+            ..crate::RuntimeLimits::default()
+        };
+        let mut runtime = JsRuntime::with_limits(&dom, limits);
+        let result = runtime
+            .execute(
+                &mut dom,
+                r"
+                    var kept = /keep/g;
+                    var total = 0;
+                    for (var i = 0; i < 6000; i++) {
+                        var regex = new RegExp('^row-' + i + '$');
+                        if (regex.test('row-' + i)) total += i + 1;
+                    }
+                    kept.lastIndex = 2;
+                    [total, kept.source, kept.lastIndex].join(',');
+                ",
+            )
+            .unwrap();
+        assert_eq!(result.value, JsValue::String("18003000,keep,2".into()));
+        assert!(runtime.realm.object_count() <= limits.max_heap_objects);
+        assert!(runtime.regexes.entries.len() < 6000);
+        let error = runtime
+            .execute(
+                &mut dom,
+                "var live = []; for (var i = 0; i < 6000; i++) live[i] = /keep/;",
+            )
+            .expect_err("live RegExp wrappers must not bypass the object heap limit");
+        assert_eq!(error.kind(), crate::JsErrorKind::ResourceLimit);
+        assert!(runtime.realm.object_count() <= limits.max_heap_objects);
+    }
+
+    #[test]
+    fn regexp_callbacks_keep_live_records_and_temporary_prototypes() {
+        let mut dom = parse_document("<body>").dom;
+        let limits = crate::RuntimeLimits {
+            max_heap_objects: 4096,
+            ..crate::RuntimeLimits::default()
+        };
+        let mut runtime = JsRuntime::with_limits(&dom, limits);
+        let result = runtime
+            .execute(
+                &mut dom,
+                r"
+                    function churn() {
+                        for (var j = 0; j < 6000; j++) {
+                            var discarded = new RegExp('temp-' + j);
+                        }
+                    }
+                    var rx = /wrong/;
+                    rx.lastIndex = { valueOf() { churn(); rx.compile('ab', 'g'); return 0; } };
+                    var match = rx.exec('ab');
+                    var after = rx.lastIndex;
+                    var NewTarget = new Proxy(function() {}, {
+                        get(target, property) {
+                            if (property === 'prototype') return { tag: 'fresh' };
+                            return target[property];
+                        }
+                    });
+                    var made = Reflect.construct(RegExp, [{ toString() { churn(); return 'z'; } }, 'g'], NewTarget);
+                    var multi = /ab/g;
+                    multi.lastIndex = { valueOf() { churn(); return 0; } };
+                    var iterator = 'ab ab'.matchAll(multi);
+                    var split = 'a,b'.split(/,/, { valueOf() { churn(); return 9; } });
+                    [match[0], after, Object.getPrototypeOf(made).tag,
+                     iterator.next().value[0], iterator.next().value.index, split.join('|')].join(',');
+                ",
+            )
+            .unwrap();
+        assert_eq!(result.value, JsValue::String("ab,2,fresh,ab,3,a|b".into()));
+    }
+
+    #[test]
+    fn structured_clone_keeps_partial_regexp_graph_across_collection() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                "var input = []; for (var i = 0; i < 100; i++) \
+                 input.push(new RegExp('source-' + i, 'g')); input[0].lastIndex = 3;",
+            )
+            .unwrap();
+        // The first clone array allocation fits, the following RegExp
+        // allocation collects. Its partially built result is held only by Rust.
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 1;
+        let result = runtime
+            .execute(
+                &mut dom,
+                r"
+                    var cloned = structuredClone(input);
+                    var count = 0;
+                    for (var j = 0; j < 100; j++) {
+                        if (cloned[j].source === 'source-' + j && cloned[j].flags === 'g' &&
+                            cloned[j].lastIndex === 0) count++;
+                    }
+                    [count, input[0].lastIndex, cloned.length].join(',');
+                ",
+            )
+            .unwrap();
+        assert_eq!(result.value, JsValue::String("100,3,100".into()));
     }
 
     #[test]

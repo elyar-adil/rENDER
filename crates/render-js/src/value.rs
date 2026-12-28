@@ -3809,7 +3809,12 @@ impl ObjectArena {
             .filter(|(id, _)| *id != Self::VACANT)
     }
 
-    fn sweep(&mut self, marked: &[bool], mut release_function: impl FnMut(usize)) -> usize {
+    fn sweep(
+        &mut self,
+        marked: &[bool],
+        mut release_function: impl FnMut(usize),
+        mut release_regex: impl FnMut(usize),
+    ) -> usize {
         debug_assert_eq!(marked.len(), self.slots.len());
         let mut swept = 0;
         for (slot, alive) in marked.iter().enumerate().rev() {
@@ -3817,10 +3822,12 @@ impl ObjectArena {
             if *alive || id == Self::VACANT {
                 continue;
             }
-            if let ObjectHost::UserFunction(index) | ObjectHost::ArrowFunction(index) =
-                self.slots[slot].host
-            {
-                release_function(index);
+            match self.slots[slot].host {
+                ObjectHost::UserFunction(index) | ObjectHost::ArrowFunction(index) => {
+                    release_function(index);
+                }
+                ObjectHost::RegExp(index) => release_regex(index),
+                _ => {}
             }
             self.slots[slot] = JsObject::default();
             self.identities[slot] = Self::VACANT;
@@ -11567,6 +11574,7 @@ impl Realm {
                 ObjectHost::MediaSourceConstructor,
                 &[
                     ("addSourceBuffer", MseOp::AddSourceBuffer),
+                    ("removeSourceBuffer", MseOp::RemoveSourceBuffer),
                     ("endOfStream", MseOp::EndOfStream),
                 ][..],
                 &[
@@ -13146,8 +13154,9 @@ impl Realm {
         &mut self,
         marked: &[bool],
         release_function: impl FnMut(usize),
+        release_regex: impl FnMut(usize),
     ) -> usize {
-        self.objects.sweep(marked, release_function)
+        self.objects.sweep(marked, release_function, release_regex)
     }
 
     /// Replace the URL the global `location` object reports. `pushState` and

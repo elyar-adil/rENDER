@@ -201,6 +201,8 @@ pub struct FragmentTree {
     /// scrollport. This is at least as large as `viewport`.
     pub scrollable_content_size: PhysicalSize,
     root: FragmentId,
+    /// The actual document element, when the solver has a DOM.
+    document_element: Option<NodeId>,
     fragments: Vec<Fragment>,
     /// Sticky boxes and the geometry that constrains them, keyed by fragment.
     /// Sticky does not move a box during layout (§4.1), so this is the only
@@ -313,16 +315,35 @@ impl FragmentTree {
         root: FragmentId,
         fragments: Vec<Fragment>,
     ) -> Self {
-        let scrollable_content_size = scrollable_content_size(viewport, &fragments);
+        let size = scrollable_content_size(viewport, root, &fragments);
+        Self::new_with_document_extent(dom_revision, viewport, root, fragments, size, None)
+    }
+
+    /// Assemble the final tree using the solver's overflow-aware root extent.
+    pub(crate) fn new_with_document_extent(
+        dom_revision: DomRevision,
+        viewport: PhysicalSize,
+        root: FragmentId,
+        fragments: Vec<Fragment>,
+        scrollable_content_size: PhysicalSize,
+        document_element: Option<NodeId>,
+    ) -> Self {
         Self {
             dom_revision,
             viewport,
             scrollable_content_size,
             root,
+            document_element,
             fragments,
             sticky: BTreeMap::new(),
             clips: BTreeMap::new(),
         }
+    }
+
+    /// The actual document element whose CSSOM View scroll metrics refer to the root viewport.
+    #[must_use]
+    pub const fn document_element(&self) -> Option<NodeId> {
+        self.document_element
     }
 
     /// Attach the sticky constraints the solver resolved. Kept apart from
@@ -371,10 +392,25 @@ impl FragmentTree {
     }
 }
 
-fn scrollable_content_size(viewport: PhysicalSize, fragments: &[Fragment]) -> PhysicalSize {
+fn scrollable_content_size(
+    viewport: PhysicalSize,
+    root: FragmentId,
+    fragments: &[Fragment],
+) -> PhysicalSize {
     let mut width = finite_non_negative(viewport.width);
     let mut height = finite_non_negative(viewport.height);
-    for fragment in fragments {
+    let mut seen = vec![false; fragments.len()];
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let index = id.as_u32() as usize;
+        let Some(visited) = seen.get_mut(index) else {
+            continue;
+        };
+        if std::mem::replace(visited, true) {
+            continue;
+        }
+        let fragment = &fragments[index];
+        stack.extend(fragment.children.iter().copied());
         let rect = match &fragment.kind {
             FragmentKind::Box(geometry) => geometry.margin_rect(),
             FragmentKind::Text(_) => fragment.rect,

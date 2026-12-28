@@ -2742,6 +2742,17 @@ pub fn element_metrics_from_layout(
                 scroll_height: scroll.height,
             });
     }
+    // CSSOM View: in standards mode, documentElement's client dimension is
+    // the viewport's and its scroll dimension is the root scrolling area's.
+    // Keep offset/border measurements on the actual document element.
+    if let Some(root) = fragments.document_element()
+        && let Some(metrics) = result.get_mut(&root.as_u64())
+    {
+        metrics.client_width = fragments.viewport.width;
+        metrics.client_height = fragments.viewport.height;
+        metrics.scroll_width = fragments.scrollable_content_size.width;
+        metrics.scroll_height = fragments.scrollable_content_size.height;
+    }
     result
 }
 
@@ -4046,6 +4057,9 @@ mod tests {
                 ),
             ],
         );
+        // Unreachable abandoned fragments must not enlarge the scrollport.
+        assert_eq!(tree.scrollable_content_size.width, 800.0);
+        assert_eq!(tree.scrollable_content_size.height, 700.0);
         let metrics = super::element_metrics_from_layout(&tree);
         assert_eq!(metrics.len(), 1);
         let actual = &metrics[&live.as_u64()];

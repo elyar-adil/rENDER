@@ -14,6 +14,7 @@ pub(crate) enum MseOp {
     ReadyState,
     Duration,
     AddSourceBuffer,
+    RemoveSourceBuffer,
     EndOfStream,
     AppendBuffer,
     Updating,
@@ -282,7 +283,7 @@ impl JsRuntime {
                 .and_then(crate::video::source_buffer::AvcSourceBuffer::pipeline)
                 .is_some()
         });
-        for (name, item) in [("sourceBuffers", buffer), ("activeSourceBuffers", active)] {
+        for (name, item) in [("activeSourceBuffers", active), ("sourceBuffers", buffer)] {
             let Some(JsValue::Object(list)) = self.realm.get_property(source, name) else {
                 continue;
             };
@@ -346,6 +347,43 @@ impl JsRuntime {
             .map_err(|e| self.mse_registry_error(e))?;
         self.sync_mse_lists(receiver);
         Ok(JsValue::Object(buffer))
+    }
+
+    fn remove_mse_source_buffer(
+        &mut self,
+        receiver: ObjectId,
+        args: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        if !matches!(self.realm.host_ref(receiver), Some(ObjectHost::MediaSource)) {
+            return Err(JsError::type_error("incompatible MediaSource receiver"));
+        }
+        let Some(JsValue::Object(buffer)) = args.first() else {
+            return Err(JsError::type_error(
+                "removeSourceBuffer requires a SourceBuffer",
+            ));
+        };
+        if !matches!(self.realm.host_ref(*buffer), Some(ObjectHost::SourceBuffer)) {
+            return Err(JsError::type_error(
+                "removeSourceBuffer requires a SourceBuffer",
+            ));
+        }
+        let Some((updating, initialized)) =
+            self.media_source_registry.remove_buffer(receiver, *buffer)
+        else {
+            return Err(self.dom_exception(
+                DomExceptionName::NotFound,
+                "source buffer is not owned by this media source",
+            ));
+        };
+        if updating {
+            self.queue_mse_event(*buffer, "abort");
+            self.queue_mse_event(*buffer, "updateend");
+        }
+        if initialized && let Some(media) = self.media_source_registry.media(receiver) {
+            self.remove_mse_video_pipeline(media);
+        }
+        self.sync_mse_lists(receiver);
+        Ok(JsValue::Undefined)
     }
 
     fn queue_mse_append(
@@ -555,19 +593,12 @@ impl JsRuntime {
                 }
                 let duration = self
                     .media_source_registry
-                    .buffer(receiver)
-                    .and_then(|buffer| self.media_source_registry.stream(buffer))
-                    .and_then(crate::video::source_buffer::AvcSourceBuffer::pipeline)
-                    .map_or(f64::NAN, |p| {
-                        p.borrow()
-                            .track()
-                            .info
-                            .duration_seconds
-                            .unwrap_or(f64::INFINITY)
-                    });
+                    .duration(receiver)
+                    .unwrap_or(f64::NAN);
                 Ok(JsValue::Number(duration))
             }
             MseOp::AddSourceBuffer => self.add_mse_source_buffer(receiver, args),
+            MseOp::RemoveSourceBuffer => self.remove_mse_source_buffer(receiver, args),
             MseOp::EndOfStream => self.end_mse_stream(receiver, args),
             MseOp::AppendBuffer => self.queue_mse_append(receiver, args),
             MseOp::Updating => {
