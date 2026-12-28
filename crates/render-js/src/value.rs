@@ -968,6 +968,12 @@ pub(crate) enum NativeFunction {
     DocumentElementFromPoint,
     DocumentElementsFromPoint,
     ScrollIntoView,
+    ElementScrollTo,
+    ElementScrollBy,
+    ElementScrollTopGet,
+    ElementScrollTopSet,
+    ElementScrollLeftGet,
+    ElementScrollLeftSet,
     WindowScrollTo,
     WindowScrollBy,
     WindowScroll,
@@ -5773,12 +5779,6 @@ impl Realm {
                 ("getRootNode", NativeFunction::GetRootNode),
             ],
         );
-        for name in ["scrollLeft", "scrollTop"] {
-            objects[prototype.0].properties.insert(
-                name.to_owned(),
-                PropertyDescriptor::builtin(JsValue::Number(0.0)),
-            );
-        }
         let node = Self::dom_interface(
             objects,
             global,
@@ -5936,6 +5936,56 @@ impl Realm {
                 ("removeAttributeNS", NativeFunction::RemoveAttributeNs),
             ],
         );
+        for (name, function) in [
+            ("scroll", NativeFunction::ElementScrollTo),
+            ("scrollTo", NativeFunction::ElementScrollTo),
+            ("scrollBy", NativeFunction::ElementScrollBy),
+        ] {
+            let method = Self::install_native_method(objects, function_prototype, function, 0.0);
+            objects[method.0].properties.insert(
+                "name".to_owned(),
+                PropertyDescriptor {
+                    value: JsValue::String(name.into()),
+                    writable: false,
+                    getter: None,
+                    setter: None,
+                    enumerable: false,
+                    configurable: true,
+                },
+            );
+            objects[element.0].properties.insert(
+                name.to_owned(),
+                PropertyDescriptor {
+                    value: JsValue::Object(method),
+                    writable: true,
+                    getter: None,
+                    setter: None,
+                    enumerable: true,
+                    configurable: true,
+                },
+            );
+        }
+        for (name, getter, setter) in [
+            (
+                "scrollTop",
+                NativeFunction::ElementScrollTopGet,
+                NativeFunction::ElementScrollTopSet,
+            ),
+            (
+                "scrollLeft",
+                NativeFunction::ElementScrollLeftGet,
+                NativeFunction::ElementScrollLeftSet,
+            ),
+        ] {
+            Self::install_attribute(
+                objects,
+                function_prototype,
+                element,
+                name,
+                getter,
+                Some(setter),
+            );
+        }
         let html_element = derive(
             "HTMLElement",
             "Element",

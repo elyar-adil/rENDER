@@ -88,6 +88,7 @@ pub(super) struct FullPageRenderPayload {
     /// document clone above contains their roots in the same arena; this map
     /// is what tells the renderer which root belongs to which frame.
     pub(super) frame_documents: FrameDocuments,
+    pub(super) element_scroll_offsets: render_core::js::ElementScrollOffsets,
 }
 
 /// A completed stylesheet transfer's event, deferred until the frame that
@@ -125,6 +126,7 @@ pub(super) struct PageRenderFrame {
     pub(super) computed_styles: Option<BTreeMap<render_core::dom::NodeId, ComputedStyle>>,
     pub(super) hover_dependencies: Option<HoverDependencies>,
     pub(super) geometry: Option<BTreeMap<u64, ElementRect>>,
+    pub(super) nested_hit_clips: Option<BTreeMap<u64, ElementRect>>,
     pub(super) geometry_metrics: Option<BTreeMap<u64, render_core::js::ElementMetrics>>,
     pub(super) geometry_projection: Option<Arc<dyn render_core::js::ViewportGeometryProjection>>,
     pub(super) geometry_fonts: Option<Arc<DocumentFontLoader>>,
@@ -189,6 +191,7 @@ pub(super) fn process_page_render(
                 interaction,
                 transition_state,
                 frame_documents,
+                element_scroll_offsets,
             } = *full;
             cancellation.check()?;
             // §3.2's font download timer belongs to the document, not the
@@ -305,7 +308,7 @@ pub(super) fn process_page_render(
                 backend: fonts,
                 loader: font_loader,
             };
-            let output = document.render_with_interaction_and_transitions_and_frames(
+            let output = document.render_with_nested_scroll(
                 options,
                 DocumentBackends {
                     text_measurer: fonts,
@@ -319,6 +322,7 @@ pub(super) fn process_page_render(
                 &interaction,
                 &mut transition_state,
                 &frame_documents,
+                &element_scroll_offsets,
             );
             cancellation.check()?;
             // §4.8.1: only families the computed styles name and characters the
@@ -348,10 +352,26 @@ pub(super) fn process_page_render(
                 &output.styles,
                 &output.layout.fragments,
             );
-            let geometry = geometry_metrics
+            let mut geometry: BTreeMap<_, _> = geometry_metrics
                 .iter()
                 .map(|(&node, metrics)| (node, metrics.border))
                 .collect();
+            let mut nested_hit_clips = BTreeMap::new();
+            if let Some(projection) = &geometry_projection {
+                let viewport = ElementRect {
+                    width: output.layout.fragments.viewport.width,
+                    height: output.layout.fragments.viewport.height,
+                    ..ElementRect::default()
+                };
+                for (node, projected) in
+                    projection.project_with_scroll(viewport, &element_scroll_offsets)
+                {
+                    if let Some(clip) = projected.hit_clip {
+                        geometry.insert(node, projected.border);
+                        nested_hit_clips.insert(node, clip);
+                    }
+                }
+            }
             if env::var_os("RENDER_DEBUG_FRAME").is_some() {
                 eprintln!(
                     "render-browser render stylesheets={} computed_styles={} fragments={} diagnostics={{document:{}, style:{}, layout:{}, display:{}, raster:{}}}",
@@ -481,6 +501,7 @@ pub(super) fn process_page_render(
                 computed_styles: Some(output.styles),
                 hover_dependencies: Some(output.hover_dependencies),
                 geometry: Some(geometry),
+                nested_hit_clips: Some(nested_hit_clips),
                 geometry_metrics: Some(geometry_metrics),
                 geometry_projection,
                 geometry_fonts: Some(Arc::new(font_loader.fork_document_table())),
@@ -531,6 +552,7 @@ pub(super) fn process_page_render(
                 computed_styles: None,
                 hover_dependencies: None,
                 geometry: None,
+                nested_hit_clips: None,
                 geometry_metrics: None,
                 geometry_projection: None,
                 geometry_fonts: None,
@@ -870,6 +892,7 @@ mod tests {
             generation: 1,
             document_serial: 1,
             dom_revision: 1,
+            element_scroll_generation: 0,
             viewport: RenderViewport {
                 width: 1_180,
                 height: 684,
@@ -892,6 +915,7 @@ mod tests {
             interaction: InteractionState::default(),
             transition_state: TransitionState::default(),
             frame_documents: BTreeMap::default(),
+            element_scroll_offsets: BTreeMap::default(),
         }));
         let frame = process_page_render(
             RenderJob {

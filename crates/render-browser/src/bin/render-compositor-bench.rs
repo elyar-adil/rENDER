@@ -160,6 +160,7 @@ fn identity(generation: u64, scroll_y: f32) -> RenderIdentity {
         generation,
         document_serial: 1,
         dom_revision: 1,
+        element_scroll_generation: 0,
         viewport: RenderViewport {
             width: VIEWPORT.width as u32,
             height: VIEWPORT.height as u32,

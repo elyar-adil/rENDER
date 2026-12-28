@@ -407,3 +407,29 @@ fn root_scroll_extent_ignores_overflow_propagated_to_viewport() {
         );
     }
 }
+
+#[test]
+fn nested_scroll_ranges_are_independent_for_cssom_and_wheel_axes() {
+    for (overflow, programmatic, wheel) in [
+        ("auto", (100.0, 100.0), (100.0, 100.0)),
+        ("hidden", (100.0, 100.0), (0.0, 0.0)),
+        ("clip", (0.0, 0.0), (0.0, 0.0)),
+        ("hidden auto", (100.0, 100.0), (0.0, 100.0)),
+        ("clip auto", (100.0, 100.0), (0.0, 100.0)),
+        ("visible hidden", (100.0, 100.0), (100.0, 0.0)),
+        ("clip visible", (0.0, 0.0), (0.0, 0.0)),
+    ] {
+        let (out, _, layout) = pipeline(
+            "<!doctype html><body><div id=s><div id=c></div></div></body>",
+            &format!(
+                "{RESET} #s{{width:100px;height:100px;overflow:{overflow}}} #c{{width:200px;height:200px}}"
+            ),
+            400.0,
+        );
+        let port = scrollport(&layout, find(&out.dom, "#s"));
+        let p = port.max_programmatic_offset();
+        let w = port.max_scroll_offset();
+        assert_eq!((p.x, p.y), programmatic, "{overflow}");
+        assert_eq!((w.x, w.y), wheel, "{overflow}");
+    }
+}

@@ -24,6 +24,7 @@ pub use display_list::{
     TextShadowPaint, TextShaper, Transform2D, build_display_list, build_display_list_with_images,
     build_display_list_with_images_and_clip_paths,
     build_display_list_with_images_clip_paths_and_containers,
+    build_display_list_with_nested_scroll,
 };
 pub use raster::{
     CpuRasterOutput, CpuRasterizer, GlyphMask, GlyphMaskProvider, NoGlyphMasks,
@@ -34,3 +35,6 @@ pub use scene::{
     DEFAULT_PAINT_TILE_SIZE, PaintChunk, PaintChunkClassification, PaintDamage,
     PaintFallbackReason, PaintScene, PaintSceneClassification, PaintTile, RetainedFrame,
 };
+
+mod scoped_hit;
+pub use scoped_hit::hit_test_scoped_display_list;

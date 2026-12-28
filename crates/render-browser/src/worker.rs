@@ -24,6 +24,7 @@ pub struct RenderIdentity {
     /// installed into the new document just because its generation is newer.
     pub document_serial: u64,
     pub dom_revision: u64,
+    pub element_scroll_generation: u64,
     pub viewport: RenderViewport,
     pub scroll_offset: RenderOffset,
     /// Native window device pixel ratio. `viewport` and `scroll_offset` are
@@ -586,6 +587,7 @@ mod tests {
             generation,
             document_serial: 1,
             dom_revision: 7,
+            element_scroll_generation: 0,
             viewport: RenderViewport { width, height: 600 },
             scroll_offset: RenderOffset {
                 x: 0.0,

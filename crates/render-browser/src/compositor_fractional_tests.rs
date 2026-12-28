@@ -220,6 +220,7 @@ fn identity(scene: &Case, tab: u64, generation: u64, dpr: f32, y: f32) -> Render
         generation,
         document_serial: 1,
         dom_revision: scene.document.dom().revision().as_u64(),
+        element_scroll_generation: 0,
         viewport: RenderViewport {
             width: FIXTURE_WIDTH,
             height: FIXTURE_HEIGHT,
