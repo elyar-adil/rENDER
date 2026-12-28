@@ -1,0 +1,140 @@
+diff --git a/crates/render-browser/src/compositor.rs b/crates/render-browser/src/compositor.rs
+--- a/crates/render-browser/src/compositor.rs
++++ b/crates/render-browser/src/compositor.rs
+@@ -161,6 +161,8 @@
+             worker_count: 1,
+         },
+         move |job: RenderJob<CompositorScroll>, cancellation: &RenderCancellation| {
++            #[cfg(all(test, target_os = "linux"))]
++            let diagnostic_start = fractional_tests::diagnostic_start(job.identity.tab_id);
+             let started = Instant::now();
+             let control = WorkerRasterControl {
+                 cancellation,
+@@ -219,6 +221,8 @@
+             #[cfg(test)]
+             tests::scroll_accepted_after_check(job.identity.tab_id);
+             let render_time = started.elapsed();
++            #[cfg(all(test, target_os = "linux"))]
++            fractional_tests::diagnostic_finish(diagnostic_start);
+             Ok(CompositorFrame {
+                 surface: output.surface,
+                 #[cfg(test)]
+diff --git a/crates/render-browser/src/compositor_fractional_tests.rs b/crates/render-browser/src/compositor_fractional_tests.rs
+--- a/crates/render-browser/src/compositor_fractional_tests.rs
++++ b/crates/render-browser/src/compositor_fractional_tests.rs
+@@ -635,3 +635,115 @@
+     eprintln!("FRACTIONAL_CANCEL actual_raster_control=true accepted=0 band_frames=0");
+     worker.shutdown();
+ }
++
++/* Hosted measurement-only control. This block is applied only in the isolated
++ * diagnostic job; none of the original assertions or timing gates are edited. */
++#[cfg(target_os = "linux")]
++const DIAGNOSTIC_TAB: u64 = 0x05c0_0044;
++
++#[cfg(target_os = "linux")]
++type DiagnosticSched = (u64, u64);
++
++#[cfg(target_os = "linux")]
++static DIAGNOSTIC_SCHED: Mutex<Option<DiagnosticSched>> = Mutex::new(None);
++
++#[cfg(target_os = "linux")]
++fn thread_sched() -> DiagnosticSched {
++    let raw = std::fs::read_to_string("/proc/thread-self/schedstat").expect("thread schedstat");
++    let mut fields = raw.split_whitespace().map(|s| s.parse::<u64>().expect("schedstat field"));
++    (fields.next().expect("execution nanoseconds"), fields.next().expect("run-queue nanoseconds"))
++}
++
++#[cfg(target_os = "linux")]
++fn sched_delta(before: DiagnosticSched, after: DiagnosticSched) -> DiagnosticSched {
++    (after.0.checked_sub(before.0).expect("monotonic execution"), after.1.checked_sub(before.1).expect("monotonic run-queue wait"))
++}
++
++#[cfg(target_os = "linux")]
++pub(super) fn diagnostic_start(tab: u64) -> Option<DiagnosticSched> {
++    (tab == DIAGNOSTIC_TAB).then(thread_sched)
++}
++
++#[cfg(target_os = "linux")]
++pub(super) fn diagnostic_finish(before: Option<DiagnosticSched>) {
++    if let Some(before) = before {
++        let measured = sched_delta(before, thread_sched());
++        let prior = DIAGNOSTIC_SCHED.lock().expect("diagnostic sched lock").replace(measured);
++        assert!(prior.is_none(), "one scheduled frame per measurement");
++    }
++}
++
++#[cfg(target_os = "linux")]
++#[test]
++#[ignore = "dedicated isolated host measurement only"]
++fn diagnostic_rotated_integer_cpu_and_wait() {
++    let fonts = Arc::new(SystemFontBackend::load().expect("system fonts"));
++    let worker = start_compositor_worker(Arc::clone(&fonts), || {}).expect("actual worker");
++    let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
++    let mut generation = 0_u64;
++    let mut count = 0_usize;
++    for (name, html) in pages() {
++        for dpr in [1.5_f32, 2.0] {
++            let mut scene = build_scene(name, &html, dpr, &fonts);
++            for (permutation, order) in orders.iter().enumerate() {
++                reset_bands(&mut scene);
++                let token_cache = CompositorCache::from_display_list(scene.scene.shared_display_list(), scene.options.raster_background).expect("independent token cache");
++                let token = RenderCancellation::default();
++                let real_control = WorkerRasterControl { cancellation: &token, probe_tab: DIAGNOSTIC_TAB };
++                for (index, offset) in [0.0, 200.0, 600.0, 200.0, 0.0, 600.0].into_iter().enumerate() {
++                    let physical = PhysicalPoint { x: 0.0, y: offset * dpr };
++                    assert_eq!(physical.y.fract().abs().to_bits(), 0.0_f32.to_bits());
++                    let full = CpuRasterizer.rasterize_request(
++                        RasterRequest::new(&scene.scene, scene.options.raster_background, fonts.as_ref())
++                            .with_images(&scene.images).with_viewport_origin(physical),
++                        &NoRasterCancellation,
++                    ).expect("exact full reference");
++                    let mut records = [(0_u128, 0_u64, 0_u64, 0_u128); 3];
++                    for &arm in order {
++                        let (surface, diagnostics, wall, sched, outer) = if arm == 2 {
++                            generation += 1;
++                            let expected = identity(&scene, DIAGNOSTIC_TAB, generation, dpr, offset);
++                            let outer_start = Instant::now();
++                            let frame = worker_frame(&worker, &scene, expected);
++                            let outer = outer_start.elapsed().as_nanos();
++                            let sched = DIAGNOSTIC_SCHED.lock().expect("diagnostic sched lock").take().expect("actual worker schedstat");
++                            (frame.surface, frame.diagnostics, frame.render_time.as_nanos(), sched, outer)
++                        } else {
++                            let (cache, control): (&CompositorCache, &dyn RasterControl) = if arm == 0 {
++                                (scene.old_bands.as_ref(), &NoRasterCancellation)
++                            } else {
++                                (&token_cache, &real_control)
++                            };
++                            let sched_start = thread_sched();
++                            let start = Instant::now();
++                            let output = cache.render(physical, fonts.as_ref(), Some(&scene.images), Some(control));
++                            if arm == 1 {
++                                token.check().expect("direct real cancellation token stays live");
++                            }
++                            let wall = start.elapsed().as_nanos();
++                            let sched = sched_delta(sched_start, thread_sched());
++                            (output.surface, output.diagnostics, wall, sched, wall)
++                        };
++                        assert_eq!(differs(&surface, &full.surface), 0, "exact reference for arm {arm}");
++                        assert_eq!(diagnostics, full.diagnostics, "exact diagnostics for arm {arm}");
++                        records[arm] = (wall, sched.0, sched.1, outer);
++                    }
++                    let stats = [scene.old_bands.stats(), token_cache.stats(), scene.cache.stats()];
++                    assert_eq!(stats[0], stats[1], "identical direct cache state");
++                    assert_eq!(stats[0], stats[2], "identical worker cache state");
++                    for arm in 0..3 {
++                        let (wall, cpu, wait, outer) = records[arm];
++                        assert!(cpu > 0 && wall > 0, "nonzero measured workload");
++                        eprintln!("WORKER_DIAG fixture={name} dpr={dpr} perm={permutation} index={index} offset={offset} arm={arm} wall_ns={wall} cpu_ns={cpu} queue_ns={wait} outer_ns={outer} last_bands={} retained_bytes={} pixels=exact", stats[arm].last_frame_bands, stats[arm].cached_bytes);
++                    }
++                    count += 1;
++                }
++            }
++        }
++    }
++    assert_eq!(count, 216);
++    assert_eq!(generation, 216);
++    assert!(DIAGNOSTIC_SCHED.lock().expect("diagnostic sched lock").is_none());
++    worker.shutdown();
++    eprintln!("WORKER_DIAG_COMPLETE triplets={count} frames={} exact=true", count * 3);
++}
