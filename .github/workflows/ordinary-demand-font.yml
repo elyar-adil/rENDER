@@ -1,0 +1,107 @@
+name: Ordinary exact demand font outline differential
+
+on:
+  push:
+    branches: [validation/ordinary-demand-font-20261228]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/ordinary-demand-font-20261228'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Assert exact source-only parent and validation-only overlay
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^^)" = 65a7bde404b5b80a6961d9e320fa97b5b6105001
+          test "$(git rev-parse HEAD^^^{tree})" = 5c8637a92ae437e343b23a63dc0de5f9d2926955
+          test "$(git diff --name-only HEAD^^ HEAD^ | LC_ALL=C sort)" = "$(printf '%s\n' Cargo.lock Cargo.toml crates/render-browser/Cargo.toml crates/render-browser/src/font_backend.rs crates/render-browser/src/font_backend/glyphs.rs vendor/fontdue-0.9.3/CHANGELOG.md vendor/fontdue-0.9.3/Cargo.lock vendor/fontdue-0.9.3/Cargo.toml vendor/fontdue-0.9.3/Cargo.toml.orig vendor/fontdue-0.9.3/LICENSE-APACHE vendor/fontdue-0.9.3/LICENSE-MIT vendor/fontdue-0.9.3/LICENSE-ZLIB vendor/fontdue-0.9.3/NOTICE-RENDER-PATCHES.md vendor/fontdue-0.9.3/NOTICE-rust-lang-libm vendor/fontdue-0.9.3/NOTICE-xi-editor-xi-unicode vendor/fontdue-0.9.3/README.md vendor/fontdue-0.9.3/licenses/rust-lang/libm vendor/fontdue-0.9.3/licenses/xi-editor/xi-unicode vendor/fontdue-0.9.3/rustfmt.toml vendor/fontdue-0.9.3/src/font.rs vendor/fontdue-0.9.3/src/hash.rs vendor/fontdue-0.9.3/src/layout.rs vendor/fontdue-0.9.3/src/lib.rs vendor/fontdue-0.9.3/src/math.rs vendor/fontdue-0.9.3/src/platform/float/as_i32.rs vendor/fontdue-0.9.3/src/platform/float/atan.rs vendor/fontdue-0.9.3/src/platform/float/atan2.rs vendor/fontdue-0.9.3/src/platform/float/ceil.rs vendor/fontdue-0.9.3/src/platform/float/floor.rs vendor/fontdue-0.9.3/src/platform/float/fract.rs vendor/fontdue-0.9.3/src/platform/float/get_bitmap.rs vendor/fontdue-0.9.3/src/platform/float/mod.rs vendor/fontdue-0.9.3/src/platform/float/sqrt.rs vendor/fontdue-0.9.3/src/platform/float/trunc.rs vendor/fontdue-0.9.3/src/platform/mod.rs vendor/fontdue-0.9.3/src/platform/simd_core.rs vendor/fontdue-0.9.3/src/platform/simd_x86.rs vendor/fontdue-0.9.3/src/raster.rs vendor/fontdue-0.9.3/src/table/gsub.rs vendor/fontdue-0.9.3/src/table/kern.rs vendor/fontdue-0.9.3/src/table/mod.rs vendor/fontdue-0.9.3/src/table/parse.rs vendor/fontdue-0.9.3/src/unicode/mod.rs vendor/fontdue-0.9.3/src/unicode/tables.rs vendor/fontdue-0.9.3/tests/lazy_installed.rs)"
+          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ordinary-demand-font.yml tools/ordinary_demand_font_benchmark.py tools/ordinary_demand_font_oracle/Cargo.lock tools/ordinary_demand_font_oracle/Cargo.toml tools/ordinary_demand_font_oracle/src/main.rs)"
+          test "$(git rev-parse HEAD:Cargo.lock)" = e0b8601239ec8bfdd48d17aec4b88fabeeee9ed7
+          test "$(git rev-parse HEAD:Cargo.toml)" = ae26df314cd1e800f533dc30bdaa7adff6e2d2ab
+          test "$(git rev-parse HEAD:crates/render-browser/Cargo.toml)" = aa107cfdcca825b20ad0d301f6eae46ace128d50
+          test "$(git rev-parse HEAD:crates/render-browser/src/font_backend.rs)" = 376c40cda2671cce25aa4cce86e742f6f6c26975
+          test "$(git rev-parse HEAD:crates/render-browser/src/font_backend/glyphs.rs)" = e5168c5cb551b9283dd5a5d2e5824ed22245b4a9
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/CHANGELOG.md)" = 2e252a11ead38604c8dddf14ae0804d76319c3e3
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/Cargo.lock)" = 9e2ffd210a4657e452cdb5b9742f6f6b9446c2de
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/Cargo.toml)" = 5b4ad2c014e6308be8d4eb0d53c91d3a9fece62f
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/Cargo.toml.orig)" = 19ee70b860832c5e9d7073edebf7c9e7a4a85640
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/LICENSE-APACHE)" = d9a10c0d8e868ebf8da0b3dc95bb0be634c34bfe
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/LICENSE-MIT)" = afe14580ddf827323a42b98456e4c70805f02d14
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/LICENSE-ZLIB)" = 8658935a2b4ae268d3f052b17dac57d695afb040
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/NOTICE-RENDER-PATCHES.md)" = 3ba94707bb3f540eda56107d08aa6a58cdaab352
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/NOTICE-rust-lang-libm)" = 781acd292108a700848f84886d717654801c40a6
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/NOTICE-xi-editor-xi-unicode)" = 7a4a3ea2424c09fbe48d455aed1eaa94d9124835
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/README.md)" = 71f08373c12c352ee3ffc5c1eb7c49fd2d85f3da
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/licenses/rust-lang/libm)" = 781acd292108a700848f84886d717654801c40a6
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/licenses/xi-editor/xi-unicode)" = 7a4a3ea2424c09fbe48d455aed1eaa94d9124835
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/rustfmt.toml)" = 0758184a69289ec97cf4531ef46daaa414fccfe4
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/font.rs)" = cd46a228904d7f9edb68971458cb004ec71f35f6
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/hash.rs)" = 854bd4de2ffb3fa54ede20ea36759251eddb5a4b
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/layout.rs)" = 5e2f5c9cb4e97fa490b9e1aea76dc0d332a1d0b5
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/lib.rs)" = cf5ca3310ff8181f614f55ae3f660f4a87b9d0d5
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/math.rs)" = 3710de2207de4e87603481db7110b30a733e3e71
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/float/as_i32.rs)" = cefc5ab6d858006766a1ee331a907695aef939af
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/float/atan.rs)" = dbc02199b62f3c6ccd12889fee1373ce7d79066c
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/float/atan2.rs)" = dccf1ff670ac1b9aded00b7a2cd7c79d30813d74
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/float/ceil.rs)" = 0554512b31b1523bca6f7e568a12c2e166f08d9c
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/float/floor.rs)" = aaee9b500503a6e2fe176380b8e7d75b5f2c4fe7
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/float/fract.rs)" = 5d4ba89de6e901e14606e17c36be8405c24792c0
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/float/get_bitmap.rs)" = 2cf229c1531e7b782d94644851aa56e9ddd410d4
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/float/mod.rs)" = 45ba88b1e5486365632e7888682bc4f09e77e410
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/float/sqrt.rs)" = f5c9c21829c110c8c685987c4e24fc29617ce646
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/float/trunc.rs)" = 2bff173952c70ed820da283f305d5d5e3226f405
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/mod.rs)" = aad3498e453ef488026efbefbfd7247d3cf8eb0c
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/simd_core.rs)" = c7cfceb7640d4367e42b45b1f7629a13db2acb80
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/platform/simd_x86.rs)" = c50644ddda606d855bf33a71ee183017a13e25f4
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/raster.rs)" = 15cf0fd0d4d55787b016cf0d4da64f2c34d70617
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/table/gsub.rs)" = 4a87bb4b052d2cde96dfe430d6386fdae1458fa8
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/table/kern.rs)" = 052f118f3faee53eb4d429e96cafcccc2ecb0a93
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/table/mod.rs)" = fc1dc2c434f4d0ece5cf8a85dcdbd4a615763f9c
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/table/parse.rs)" = 1e1a75c7f5e85969c00cb42f0be28419fdca6180
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/unicode/mod.rs)" = ee91c19f25320fd48bf2e1a4c941219851695d72
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/src/unicode/tables.rs)" = f944bc276c8a061d6caeb7ef2af679e05986bb4d
+          test "$(git rev-parse HEAD:vendor/fontdue-0.9.3/tests/lazy_installed.rs)" = b440768c0b184ccbbbafb8adb5799a515e59c6ea
+          git diff --exit-code HEAD^ HEAD -- crates Cargo.toml Cargo.lock vendor/fontdue-0.9.3
+      - name: Install build and local fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fontconfig fonts-dejavu-core fonts-liberation fonts-noto-cjk util-linux python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'from PIL import Image'
+      - name: Verify exact upstream fontdue oracle and bounded glyph corpus
+        run: |
+          set -euo pipefail
+          CARGO_TARGET_DIR="$RUNNER_TEMP/font-oracle" cargo run --locked --release --manifest-path tools/ordinary_demand_font_oracle/Cargo.toml
+          CARGO_TARGET_DIR="$RUNNER_TEMP/font-corpus" cargo test --locked --release --manifest-path vendor/fontdue-0.9.3/Cargo.toml --features lazy-glyphs --test lazy_installed -- --nocapture
+          CARGO_TARGET_DIR="$RUNNER_TEMP/font-corpus" cargo check --locked --manifest-path vendor/fontdue-0.9.3/Cargo.toml --no-default-features --features hashbrown
+      - name: Separate exact whole-tree release builds
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/media-base" HEAD^^
+          git worktree add --detach "$RUNNER_TEMP/media-candidate" HEAD^
+          for arm in base candidate; do
+            CARGO_TARGET_DIR="$RUNNER_TEMP/media-$arm-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/media-$arm/Cargo.toml" -p render-browser --bin render-headless
+            install -m 0755 "$RUNNER_TEMP/media-$arm-target/release/render-headless" "$RUNNER_TEMP/media-$arm-headless"
+            git -C "$RUNNER_TEMP/media-$arm" diff --exit-code HEAD -- crates Cargo.toml Cargo.lock vendor/fontdue-0.9.3
+          done
+          test "$(sha256sum "$RUNNER_TEMP/media-base-headless" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/media-candidate-headless" | cut -d' ' -f1)"
+      - name: Exact actual browser ABBA and BAAB generic ordinary pages
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 tools/ordinary_demand_font_benchmark.py --old "$RUNNER_TEMP/media-base-headless" --new "$RUNNER_TEMP/media-candidate-headless" --base-dir "$RUNNER_TEMP/media-base" --candidate-dir "$RUNNER_TEMP/media-candidate" --candidate "$(git rev-parse HEAD^)" --candidate-tree "$(git rev-parse HEAD^^{tree})" --out ordinary-demand-font-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ordinary-demand-font-evidence-${{ github.run_id }}
+          path: ordinary-demand-font-evidence
+          if-no-files-found: ignore
+          retention-days: 7
