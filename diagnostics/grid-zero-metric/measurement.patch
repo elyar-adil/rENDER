@@ -1,0 +1,545 @@
+diff --git a/crates/render-core/src/document.rs b/crates/render-core/src/document.rs
+index 927d6000ced7f2c34a2ec99c4f779308cbecdf34..a80031d51fb42c4764d27c32ef1cfdc88c7b0d5b 100644
+--- a/crates/render-core/src/document.rs
++++ b/crates/render-core/src/document.rs
+@@ -8331,3 +8331,7 @@ mod tests {
+         assert_eq!((laid_out.size.width, laid_out.size.height), (300.0, 150.0));
+     }
+ }
++
++#[cfg(test)]
++#[path = "document/grid_profile_measurement.rs"]
++mod grid_profile_measurement;
+diff --git a/crates/render-layout/src/solver/flex.rs b/crates/render-layout/src/solver/flex.rs
+index 839735a9e36c3e5cf789729cc440cb90a7094985..f291d993287ed2ab3ae29388345ba6a44d71fc76 100644
+--- a/crates/render-layout/src/solver/flex.rs
++++ b/crates/render-layout/src/solver/flex.rs
+@@ -1953,13 +1953,32 @@ impl Solver<'_> {
+             depth,
+             minimum,
+         };
+-        if let Some(size) = self.flex_intrinsic_cache.get(&key).copied() {
++        let cached = self.flex_intrinsic_cache.get(&key).copied();
++        if let Some(profile) = self.grid_sizing_profile.as_mut() {
++            let scope = profile.active;
++            profile.flex_calls[scope] += 1;
++            if cached.is_some() {
++                profile.flex_hits[scope] += 1;
++                if scope != 2 && profile.flex_created_ignored.contains(&key) {
++                    profile.flex_reused_other.insert(key);
++                    profile.flex_reused_other_calls += 1;
++                }
++            } else {
++                profile.flex_misses[scope] += 1;
++            }
++        }
++        if let Some(size) = cached {
+             self.flex_intrinsic_hits += 1;
+             return size;
+         }
+         self.flex_intrinsic_misses += 1;
+         let size = self.flex_intrinsic_size_uncached(node, horizontal, basis, depth, minimum);
+         self.flex_intrinsic_cache.insert(key, size);
++        if let Some(profile) = self.grid_sizing_profile.as_mut()
++            && profile.active == 2
++        {
++            profile.flex_created_ignored.insert(key);
++        }
+         size
+     }
+ 
+diff --git a/crates/render-layout/src/solver/grid.rs b/crates/render-layout/src/solver/grid.rs
+index c0e2eac881b5e3d4aba04bc650de0e88f049fa62..6c1b3e25b817af555b321a1ec34ef80fea7dcf5f 100644
+--- a/crates/render-layout/src/solver/grid.rs
++++ b/crates/render-layout/src/solver/grid.rs
+@@ -310,6 +310,35 @@ impl<'a> Solver<'a> {
+         // Auto-sized implicit columns take their width from the largest item
+         // in the column, exactly as the row axis takes its height from the
+         // row's tallest item.
++        let profile_scope = if columns.iter().all(|track| {
++            matches!(
++                track,
++                TrackSizing::Collapsed | TrackSizing::Fixed(_) | TrackSizing::Flexible { .. }
++            )
++        }) {
++            2
++        } else {
++            1
++        };
++        let profile_start = self.grid_sizing_profile.as_mut().map(|profile| {
++            let previous = std::mem::replace(&mut profile.active, profile_scope);
++            profile.grids[profile_scope] += 1;
++            profile.items[profile_scope] += placements
++                .iter()
++                .filter(|placement| placement.is_some())
++                .count();
++            (
++                std::time::Instant::now(),
++                previous,
++                self.diagnostics.len(),
++                self.intrinsic_sizing_refusals
++                    .as_ref()
++                    .map_or(0, |r| r.values().sum::<usize>()),
++                self.table_columns.len(),
++                self.collapsed_edges.len(),
++                self.inline_advances.borrow().len(),
++            )
++        });
+         let mut column_contributions = vec![0.0_f32; columns.len()];
+         for (spec, placement) in specs.iter().zip(&placements) {
+             let Some((row, column)) = *placement else {
+@@ -332,6 +361,25 @@ impl<'a> Solver<'a> {
+             }
+         }
+ 
++        if let Some((started, previous, diag, refusal, tables, edges, advances)) = profile_start
++            && let Some(profile) = self.grid_sizing_profile.as_mut()
++        {
++            if previous == 0 {
++                profile.elapsed_ns[profile_scope] += started.elapsed().as_nanos();
++            }
++            profile.active = previous;
++            profile.diag_delta[profile_scope] += self.diagnostics.len().saturating_sub(diag);
++            profile.refusal_delta[profile_scope] += self
++                .intrinsic_sizing_refusals
++                .as_ref()
++                .map_or(0, |r| r.values().sum::<usize>())
++                .saturating_sub(refusal);
++            profile.table_delta[profile_scope] += self.table_columns.len().saturating_sub(tables);
++            profile.edge_delta[profile_scope] += self.collapsed_edges.len().saturating_sub(edges);
++            profile.advance_delta[profile_scope] +=
++                self.inline_advances.borrow().len().saturating_sub(advances);
++        }
++
+         // CSS Grid §12.2: `justify-content` aligns the grid inside the grid
+         // container along the inline axis. `start`/`end` name writing-mode
+         // edges, so the free space moves to the other side under RTL.
+diff --git a/crates/render-layout/src/solver/inline.rs b/crates/render-layout/src/solver/inline.rs
+index f0a4ce1877f6fdc665b8b4dff08a523aef9f6532..57623fd4f031f4a11f1b9666ca6440ec46006979 100644
+--- a/crates/render-layout/src/solver/inline.rs
++++ b/crates/render-layout/src/solver/inline.rs
+@@ -2615,11 +2615,30 @@ impl<'a> Solver<'a> {
+     }
+ 
+     pub(super) fn max_content_width(&mut self, node_id: FormattingNodeId) -> f32 {
+-        if let Some(width) = self.max_content_widths.get(&node_id) {
+-            return *width;
++        let cached = self.max_content_widths.get(&node_id).copied();
++        if let Some(profile) = self.grid_sizing_profile.as_mut() {
++            let scope = profile.active;
++            profile.max_calls[scope] += 1;
++            if cached.is_some() {
++                profile.max_hits[scope] += 1;
++                if scope != 2 && profile.max_created_ignored.contains(&node_id) {
++                    profile.max_reused_other.insert(node_id);
++                    profile.max_reused_other_calls += 1;
++                }
++            } else {
++                profile.max_misses[scope] += 1;
++            }
++        }
++        if let Some(width) = cached {
++            return width;
+         }
+         let width = self.max_content_width_uncached(node_id);
+         self.max_content_widths.insert(node_id, width);
++        if let Some(profile) = self.grid_sizing_profile.as_mut()
++            && profile.active == 2
++        {
++            profile.max_created_ignored.insert(node_id);
++        }
+         width
+     }
+ 
+diff --git a/crates/render-layout/src/solver/mod.rs b/crates/render-layout/src/solver/mod.rs
+index 04e02f2f15cd6e044df827f8a245af6a4e9931a0..eb1f6b0d5c29e801f9499c06c806e98866067768 100644
+--- a/crates/render-layout/src/solver/mod.rs
++++ b/crates/render-layout/src/solver/mod.rs
+@@ -487,6 +487,9 @@ fn run_reference_layout(
+         fragment_limit_reported: false,
+         table_columns: BTreeMap::new(),
+         collapsed_edges: BTreeMap::new(),
++        grid_sizing_profile: std::env::var_os("RENDER_GRID_INTRINSIC_PROFILE")
++            .is_some()
++            .then(GridSizingProfile::default),
+         flex_intrinsic_cache: HashMap::new(),
+         flex_intrinsic_hits: 0,
+         flex_intrinsic_misses: 0,
+@@ -566,6 +569,9 @@ fn finalize_reference_layout(mut solver: Solver<'_>, root: FragmentId) -> Layout
+             solver.flex_intrinsic_hits, solver.flex_intrinsic_misses
+         );
+     }
++    if let Some(profile) = &solver.grid_sizing_profile {
++        profile.print();
++    }
+     solver.report_intrinsic_sizing_refusals();
+     let scrollable_content_size = solver.root_scrollable_content_size(root);
+     let document_element = solver
+@@ -595,7 +601,85 @@ fn finalize_reference_layout(mut solver: Solver<'_>, root: FragmentId) -> Layout
+     }
+ }
+ 
++// Local measurement-only counters for the discarded grid contribution audit.
++#[derive(Default)]
++struct GridSizingProfile {
++    // 0 = outside grid contributions, 1 = consumed axis, 2 = ignored axis.
++    active: usize,
++    grids: [usize; 3],
++    items: [usize; 3],
++    elapsed_ns: [u128; 3],
++    diag_delta: [usize; 3],
++    refusal_delta: [usize; 3],
++    table_delta: [usize; 3],
++    edge_delta: [usize; 3],
++    advance_delta: [usize; 3],
++    max_calls: [usize; 3],
++    max_hits: [usize; 3],
++    max_misses: [usize; 3],
++    max_created_ignored: std::collections::HashSet<FormattingNodeId>,
++    max_reused_other: std::collections::HashSet<FormattingNodeId>,
++    max_reused_other_calls: usize,
++    flex_calls: [usize; 3],
++    flex_hits: [usize; 3],
++    flex_misses: [usize; 3],
++    flex_created_ignored: std::collections::HashSet<FlexIntrinsicKey>,
++    flex_reused_other: std::collections::HashSet<FlexIntrinsicKey>,
++    flex_reused_other_calls: usize,
++    length_calls: [usize; 3],
++    zero_calls: [usize; 3],
++    zero_required: [usize; 3],
++    zero_unused: [usize; 3],
++    zero_required_ns: [u128; 3],
++    zero_unused_ns: [u128; 3],
++    length_kinds: [usize; 6],
++}
++impl GridSizingProfile {
++    fn print(&self) {
++        eprintln!(
++            "GRID_PROFILE scope=[outside,consumed,ignored] grids={:?} items={:?} elapsed_ns={:?} diag_delta={:?} refusal_delta={:?} table_delta={:?} edge_delta={:?} advance_delta={:?}",
++            self.grids,
++            self.items,
++            self.elapsed_ns,
++            self.diag_delta,
++            self.refusal_delta,
++            self.table_delta,
++            self.edge_delta,
++            self.advance_delta
++        );
++        eprintln!(
++            "GRID_PROFILE max_calls={:?} max_hits={:?} max_misses={:?} max_created_ignored={} max_reused_other_keys={} max_reused_other_calls={}",
++            self.max_calls,
++            self.max_hits,
++            self.max_misses,
++            self.max_created_ignored.len(),
++            self.max_reused_other.len(),
++            self.max_reused_other_calls
++        );
++        eprintln!(
++            "GRID_PROFILE flex_calls={:?} flex_hits={:?} flex_misses={:?} flex_created_ignored={} flex_reused_other_keys={} flex_reused_other_calls={}",
++            self.flex_calls,
++            self.flex_hits,
++            self.flex_misses,
++            self.flex_created_ignored.len(),
++            self.flex_reused_other.len(),
++            self.flex_reused_other_calls
++        );
++        eprintln!(
++            "GRID_PROFILE length_calls={:?} zero_calls={:?} zero_required_or_math={:?} zero_unused={:?} zero_required_ns={:?} zero_unused_ns={:?} length_kinds=[Zero,Px,Percentage,Ch,OtherLength,Calculation]:{:?}",
++            self.length_calls,
++            self.zero_calls,
++            self.zero_required,
++            self.zero_unused,
++            self.zero_required_ns,
++            self.zero_unused_ns,
++            self.length_kinds
++        );
++    }
++}
++
+ struct Solver<'a> {
++    grid_sizing_profile: Option<GridSizingProfile>,
+     dom: &'a Dom,
+     formatting: &'a FormattingTree,
+     styles: &'a BTreeMap<NodeId, ComputedStyle>,
+diff --git a/crates/render-layout/src/solver/resolve.rs b/crates/render-layout/src/solver/resolve.rs
+index a9d9bfb422b5af5272c67fd2655a110664de7bc4..0abb4f2415c1952c9d6182c41605645ee9867f5d 100644
+--- a/crates/render-layout/src/solver/resolve.rs
++++ b/crates/render-layout/src/solver/resolve.rs
+@@ -742,8 +742,45 @@ impl Solver<'_> {
+         let line_height = text_style.map_or(self.options.default_line_height, |style| {
+             style.style.line_height
+         });
++        let zero_profile_started = self
++            .grid_sizing_profile
++            .as_ref()
++            .map(|_| std::time::Instant::now());
+         let zero_advance =
+             text_style.map(|style| self.text_measurer.measure("0", style.style).advance);
++        if let Some(started) = zero_profile_started
++            && let Some(profile) = self.grid_sizing_profile.as_mut()
++        {
++            let scope = profile.active;
++            let kind = match value {
++                LengthPercentage::Zero => 0,
++                LengthPercentage::Length(length)
++                    if length.unit == render_css::properties::LengthUnit::Px =>
++                {
++                    1
++                }
++                LengthPercentage::Percentage(_) => 2,
++                LengthPercentage::Length(length)
++                    if length.unit == render_css::properties::LengthUnit::Ch =>
++                {
++                    3
++                }
++                LengthPercentage::Length(_) => 4,
++                LengthPercentage::Calculation(_) => 5,
++            };
++            profile.length_calls[scope] += 1;
++            profile.length_kinds[kind] += 1;
++            if zero_advance.is_some() {
++                profile.zero_calls[scope] += 1;
++                if kind == 3 || kind == 5 {
++                    profile.zero_required[scope] += 1;
++                    profile.zero_required_ns[scope] += started.elapsed().as_nanos();
++                } else {
++                    profile.zero_unused[scope] += 1;
++                    profile.zero_unused_ns[scope] += started.elapsed().as_nanos();
++                }
++            }
++        }
+         let mut context = LengthResolutionContext {
+             percentage_basis: Some(basis),
+             font_size,
+diff --git a/crates/render-core/src/document/grid_profile_measurement.rs b/crates/render-core/src/document/grid_profile_measurement.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..27853bc4f478def6de7c646b440d25e7f505e593
+--- /dev/null
++++ b/crates/render-core/src/document/grid_profile_measurement.rs
+@@ -0,0 +1,226 @@
++//! Local measurement-only generic grid intrinsic sizing profile.
++use super::*;
++use crate::layout::{PhysicalPoint, PhysicalSize, SimpleTextMeasurer};
++use crate::paint::{
++    CompositorCache, CpuRasterizer, FontInstanceId, GlyphId, GlyphMask, GlyphMaskProvider,
++    NoRasterCancellation, PaintScene, RasterRequest, ReferenceTextShaper, Surface,
++};
++use std::collections::HashMap;
++use std::io::Write as _;
++use std::path::Path;
++use std::sync::{Arc, Mutex};
++
++struct RealMasks {
++    font: fontdue::Font,
++    cache: Mutex<HashMap<(FontInstanceId, GlyphId, u32), Arc<GlyphMask>>>,
++}
++impl RealMasks {
++    fn load() -> Self {
++        let path = std::env::var_os("RENDER_GRID_PROFILE_FONT").expect("explicit neutral font");
++        Self {
++            font: fontdue::Font::from_bytes(
++                std::fs::read(path).expect("font"),
++                fontdue::FontSettings::default(),
++            )
++            .expect("font"),
++            cache: Mutex::new(HashMap::new()),
++        }
++    }
++}
++impl GlyphMaskProvider for RealMasks {
++    fn mask(&self, font: FontInstanceId, glyph: GlyphId, size: f32) -> Option<GlyphMask> {
++        self.shared_mask(font, glyph, size)
++            .map(|mask| mask.as_ref().clone())
++    }
++    fn shared_mask(
++        &self,
++        font: FontInstanceId,
++        glyph: GlyphId,
++        size: f32,
++    ) -> Option<Arc<GlyphMask>> {
++        let key = (font, glyph, size.to_bits());
++        let mut cache = self.cache.lock().unwrap();
++        if let Some(mask) = cache.get(&key) {
++            return Some(Arc::clone(mask));
++        }
++        let (metrics, coverage) = self.font.rasterize(char::from_u32(glyph.0)?, size);
++        let mask = Arc::new(GlyphMask {
++            width: u32::try_from(metrics.width).ok()?,
++            height: u32::try_from(metrics.height).ok()?,
++            left: metrics.xmin,
++            top: metrics
++                .ymin
++                .checked_add(i32::try_from(metrics.height).ok()?)?,
++            coverage,
++        });
++        cache.insert(key, Arc::clone(&mask));
++        Some(mask)
++    }
++}
++fn write_rgba(path: &Path, surface: &Surface) {
++    let mut bytes = Vec::with_capacity(surface.pixels().len() * 4);
++    for p in surface.pixels() {
++        bytes.extend_from_slice(&[p.red, p.green, p.blue, p.alpha]);
++    }
++    std::fs::write(path, bytes).unwrap();
++}
++fn render_case(
++    name: &str,
++    html: &str,
++    viewport: PhysicalSize,
++    dpr: f32,
++    out: &Path,
++    font: &RealMasks,
++    scroll: bool,
++) {
++    eprintln!("GRID_CASE_BEGIN name={name} html_bytes={}", html.len());
++    let started = std::time::Instant::now();
++    let document = Document::parse(html);
++    let parse_us = started.elapsed().as_micros();
++    let mut options = DocumentRenderOptions::default();
++    options.layout.viewport = viewport;
++    options.device_scale = dpr;
++    let started = std::time::Instant::now();
++    let rendered = document.render(
++        options,
++        DocumentBackends {
++            text_measurer: &SimpleTextMeasurer,
++            text_shaper: &ReferenceTextShaper,
++            glyph_masks: font,
++            font_face_installer: None,
++        },
++    );
++    let wall_us = started.elapsed().as_micros();
++    let stages = &rendered.stage_timings;
++    eprintln!(
++        "GRID_CASE_RESULT name={name} parse_us={parse_us} wall_us={wall_us} style_us={} formatting_us={} layout_us={} display_us={} raster_us={} fragments={} layout_diag={} raster_diag={}",
++        stages.style,
++        stages.formatting,
++        stages.layout,
++        stages.display,
++        stages.raster,
++        rendered.layout.fragments.iter().count(),
++        rendered.layout.diagnostics.len(),
++        rendered.raster.diagnostics.len()
++    );
++    let mut geom = std::fs::File::create(out.join(format!("{name}-geometry.txt"))).unwrap();
++    for fragment in rendered.layout.fragments.iter() {
++        writeln!(geom, "{fragment:?}").unwrap();
++    }
++    writeln!(
++        geom,
++        "DIAGNOSTICS {:?} / {:?}",
++        rendered.layout.diagnostics, rendered.raster.diagnostics
++    )
++    .unwrap();
++    write_rgba(
++        &out.join(format!("{name}-initial.rgba")),
++        &rendered.raster.surface,
++    );
++    if scroll {
++        let list = Arc::new(rendered.display.list.scaled(dpr));
++        if let Some(cache) =
++            CompositorCache::from_display_list(Arc::clone(&list), options.raster_background)
++        {
++            let scene = PaintScene::from_shared_display_list(list);
++            for offset in [0.0, 200.0, 600.0] {
++                let physical = PhysicalPoint {
++                    x: 0.0,
++                    y: offset * dpr,
++                };
++                let start = std::time::Instant::now();
++                let actual = cache.render(physical, font, None, Some(&NoRasterCancellation));
++                let elapsed = start.elapsed().as_micros();
++                let expected = CpuRasterizer
++                    .rasterize_request(
++                        RasterRequest::new(&scene, options.raster_background, font)
++                            .with_viewport_origin(physical),
++                        &NoRasterCancellation,
++                    )
++                    .unwrap();
++                let mismatch = actual
++                    .surface
++                    .pixels()
++                    .iter()
++                    .zip(expected.surface.pixels())
++                    .filter(|(a, b)| a != b)
++                    .count();
++                eprintln!(
++                    "GRID_CASE_SCROLL name={name} offset={offset} exact_pixel_differences={mismatch} bands={} render_us={elapsed}",
++                    cache.stats().last_frame_bands
++                );
++                write_rgba(
++                    &out.join(format!("{name}-scroll-{offset}.rgba")),
++                    &actual.surface,
++                );
++                write_rgba(
++                    &out.join(format!("{name}-reference-{offset}.rgba")),
++                    &expected.surface,
++                );
++            }
++        } else {
++            eprintln!("GRID_CASE_SCROLL name={name} fallback=true");
++        }
++    }
++}
++#[test]
++#[ignore = "local measurement-only layout profile"]
++fn grid_intrinsic_dashboard_release_profile() {
++    let source = std::env::var_os("RENDER_GRID_PROFILE_HTML").expect("authored input");
++    let html = std::fs::read_to_string(source).unwrap();
++    let out = std::path::PathBuf::from(std::env::var_os("RENDER_GRID_PROFILE_OUT").unwrap());
++    std::fs::create_dir_all(&out).unwrap();
++    let font = RealMasks::load();
++    render_case(
++        "dashboard",
++        &html,
++        PhysicalSize {
++            width: 1280.0,
++            height: 800.0,
++        },
++        2.0,
++        &out,
++        &font,
++        true,
++    );
++    let variants = [
++        (
++            "fixed-flex",
++            "<!doctype html><style>body{margin:0}.g{display:grid;grid-template-columns:60px minmax(0,1fr);gap:8px}.inner{display:grid;grid-template-columns:1fr 1fr}</style><main class=g><div>short</div><div class=inner><span>longer text</span><span>inner item</span></div></main>",
++        ),
++        (
++            "mixed-auto",
++            "<!doctype html><style>.g{display:grid;grid-template-columns:auto minmax(0,1fr) max-content;gap:5px}.span{grid-column:1 / 3}</style><main class=g><div class=span>Spanning content across auto and flexible</div><div>max width</div><div>other</div></main>",
++        ),
++        (
++            "intrinsic",
++            "<!doctype html><style>.g{display:grid;grid-template-columns:min-content max-content auto;gap:8px}.cell{margin:3px;padding:4px;border:1px solid}</style><main class=g><div class=cell>Words with wrapping</div><div class=cell>A long unwrapped label</div><div>auto part</div></main>",
++        ),
++        (
++            "indefinite-inline-grid",
++            "<!doctype html><style>.outer{display:inline-block;width:max-content}.g{display:inline-grid;grid-template-columns:1fr 2fr;gap:7px}.g span{padding:3px}</style><div class=outer><div class=g><span>First</span><span>Longer second text</span></div></div>",
++        ),
++        (
++            "unresolved",
++            "<!doctype html><style>.g{display:grid;grid-template-columns:minmax(0,1fr) 100px}.g div{margin-inline:5%;padding-inline:3%;width:fit-content(30%);font-size:14px}</style><main class=g><div>Potential intrinsic refusal</div><div>Second</div></main>",
++        ),
++        (
++            "font-relative-math",
++            "<!doctype html><style>.g{display:grid;grid-template-columns:minmax(0,1fr) 100px;font-size:16px}.x{width:12ch;margin:calc(2ch + 4px);padding:min(2ch,8px);height:clamp(10px,3ch,60px)}.y{width:calc(50% - 1ch);padding:max(2px,1ch);margin-top:1em;margin-bottom:1lh}.z{width:2ex;height:2ic}</style><main class=g><div class=x>Ch and calc</div><div class=y>Math and units</div><div class=z>Other missing metrics</div></main>",
++        ),
++    ];
++    for (name, html) in variants {
++        render_case(
++            name,
++            html,
++            PhysicalSize {
++                width: 640.0,
++                height: 480.0,
++            },
++            1.0,
++            &out,
++            &font,
++            false,
++        );
++    }
++}

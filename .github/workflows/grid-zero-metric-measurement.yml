@@ -1,0 +1,76 @@
+name: Grid zero metric measurement only
+
+on:
+  push:
+    branches: [diagnostics/grid-zero-metric-baeaf75]
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+      - name: Install existing native dependency and neutral font
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Verify exact source and apply measurement-only instrumentation
+        run: |
+          set -euo pipefail
+          base=baeaf75e2004db5a8b467c4a31e459ea1a851624
+          test "$(git rev-parse HEAD^)" = "$base"
+          test "$(git rev-parse "$base^{tree}")" = e7109a3d6ad4d0e4232cf60741b74fef983ef846
+          test -z "$(git diff --name-only "$base" HEAD -- crates Cargo.toml Cargo.lock)"
+          sha256sum diagnostics/grid-zero-metric/dashboard.html
+          echo '41110b96738282b65ff951a058dbde9efe9c652230b659df02552603e5025294  diagnostics/grid-zero-metric/dashboard.html' | sha256sum -c -
+          git apply --check diagnostics/grid-zero-metric/measurement.patch
+          git apply diagnostics/grid-zero-metric/measurement.patch
+          git diff --stat
+          rustc --version
+          sha256sum /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+      - name: Run exact release measurement with instrumentation disabled
+        run: |
+          set -euo pipefail
+          mkdir -p measurement-output/off measurement-output/on
+          export RENDER_STAGE_TIMING=1
+          export RENDER_GRID_PROFILE_HTML="$PWD/diagnostics/grid-zero-metric/dashboard.html"
+          export RENDER_GRID_PROFILE_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          export RENDER_GRID_PROFILE_OUT="$PWD/measurement-output/off"
+          cargo test --locked --release -p render-core --lib document::grid_profile_measurement::grid_intrinsic_dashboard_release_profile -- --exact --ignored --nocapture --test-threads=1 2>&1 | tee measurement-output/profile-off.log
+      - name: Run exact release measurement with instrumentation enabled
+        run: |
+          set -euo pipefail
+          export RENDER_STAGE_TIMING=1
+          export RENDER_GRID_INTRINSIC_PROFILE=1
+          export RENDER_GRID_PROFILE_HTML="$PWD/diagnostics/grid-zero-metric/dashboard.html"
+          export RENDER_GRID_PROFILE_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          export RENDER_GRID_PROFILE_OUT="$PWD/measurement-output/on"
+          cargo test --locked --release -p render-core --lib document::grid_profile_measurement::grid_intrinsic_dashboard_release_profile -- --exact --ignored --nocapture --test-threads=1 2>&1 | tee measurement-output/profile-on.log
+      - name: Verify all 20 output files exactly equal and classified counts present
+        run: |
+          set -euo pipefail
+          test "$(find measurement-output/off -type f | wc -l)" -eq 20
+          test "$(find measurement-output/on -type f | wc -l)" -eq 20
+          diff -rq measurement-output/off measurement-output/on
+          test "$(grep -c 'GRID_CASE_RESULT' measurement-output/profile-on.log)" -eq 7
+          test "$(grep -c 'GRID_PROFILE length_calls=' measurement-output/profile-on.log)" -eq 7
+          (cd measurement-output/on; sha256sum * | sort) | tee measurement-output/exact-output-sha256.txt
+          grep -E 'GRID_CASE_(BEGIN|RESULT|SCROLL)|GRID_PROFILE length_calls=|test result' measurement-output/profile-on.log
+      - name: Preserve measurement logs and exact output manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: grid-zero-metric-measurement
+          path: |
+            measurement-output/*.log
+            measurement-output/exact-output-sha256.txt
+          retention-days: 14
