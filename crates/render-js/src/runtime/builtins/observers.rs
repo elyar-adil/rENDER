@@ -1464,13 +1464,13 @@ mod tests {
         let mut runtime = JsRuntime::new(&parsed.dom);
         runtime.install_viewport(800.0, 700.0, 0.0, 0.0);
         install_rect(&mut runtime, target, 5.0, 800.0, 100.0, 100.0);
-        runtime.execute(&mut parsed.dom, r#"
+        runtime.execute(&mut parsed.dom, r"
            var log = [], target = document.querySelector('p');
            var observer = new IntersectionObserver(function(entries) {
                for (var e of entries) log.push([e.isIntersecting,e.intersectionRatio,e.rootBounds.height,e.rootBounds.y,e.intersectionRect.x,e.intersectionRect.y,e.intersectionRect.width,e.intersectionRect.height].join(':'));
            }, {rootMargin:'100px 0px',threshold:[1,0.5,0]});
            observer.observe(target);
-        "#).unwrap();
+        ").unwrap();
         drain(&mut runtime, &mut parsed.dom);
         let evaluate = |runtime: &mut JsRuntime, dom: &mut Dom, source| {
             runtime.execute(dom, source).unwrap().value
@@ -1536,10 +1536,10 @@ mod tests {
     #[test]
     fn intersection_observer_options_and_percentage_root_width() {
         let result = run(
-            r#"var vals = ['','0','2cm','10px 5%','-1px','1em','auto','1px 2px 3px 4px 5px','1e2px'];
+            r"var vals = ['','0','2cm','10px 5%','-1px','1em','auto','1px 2px 3px 4px 5px','1e2px'];
             var margins = vals.map(function(m){try{return new IntersectionObserver(function(){},{rootMargin:m}).rootMargin}catch(e){return e.name}});
             var thresholds = [[1,.5,0,.5],[],[-.1],[1.1],[NaN],[Infinity],[null],['.5']].map(function(t){try{return new IntersectionObserver(function(){},{threshold:t}).thresholds.join(',')}catch(e){return e.name}});
-            margins.join('|')+';'+thresholds.join('|')"#,
+            margins.join('|')+';'+thresholds.join('|')",
         );
         assert_eq!(
             result,
