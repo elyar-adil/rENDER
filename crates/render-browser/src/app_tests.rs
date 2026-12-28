@@ -7218,3 +7218,120 @@ fn native_decoded_video_round_clip_survives_retained_root_scroll() {
     }
     assert_eq!(before, check(&app.pages[&tab], 135, 31_139, 60));
 }
+
+fn drive_lazy_native_until(
+    app: &mut BrowserApp,
+    tab: TabId,
+    mut settled: impl FnMut(&BrowserApp) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        app.poll_network();
+        app.poll_render_worker();
+        app.recover_unresolved_render_requests();
+        if app.pages[&tab].committed_render.is_some() {
+            let changed = app.pages.get_mut(&tab).unwrap().run_page_turns().0;
+            if changed {
+                app.schedule_page_render_for_tab(tab);
+            }
+            app.start_classic_scripts(tab);
+            let changed = app.pages.get_mut(&tab).unwrap().fire_load_when_settled();
+            if changed == Some(true) {
+                app.schedule_page_render_for_tab(tab);
+            }
+            app.sync_page_title(tab);
+        }
+        if settled(app) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "lazy image native shell did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Actual native render/network workers with held responses. Confirm the
+/// document's load event does not wait for a near lazy image, then exercise
+/// accepted root wheel scroll and accepted larger layout viewport promotion.
+#[test]
+fn native_lazy_admission_load_scroll_and_resize() {
+    const GREEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="green"/></svg>"#;
+    let eager = FirstPaintPeer::new("/eager.svg", "200 OK", "image/svg+xml", GREEN);
+    let near = FirstPaintPeer::new("/near.svg", "200 OK", "image/svg+xml", GREEN);
+    let far = FirstPaintPeer::new("/far.svg", "200 OK", "image/svg+xml", GREEN);
+    let resize = FirstPaintPeer::new("/resize.svg", "200 OK", "image/svg+xml", GREEN);
+    let (mut app, tab, _started) = first_paint_app();
+    let html = format!(
+        r"<!doctype html><style>html,body{{margin:0}}img{{display:block}}</style>
+        <img src='{}' width=60 height=40><img id=near loading=lazy src='{}' width=60 height=40>
+        <div style='height:3920px'></div><img id=far loading=lazy src='{}' width=60 height=40>
+        <div style='height:2760px'></div><img id=resize loading=lazy src='{}' width=60 height=40>
+        <div style='height:3000px'></div>
+        <script>window.addEventListener('load',function(){{
+          document.title='loaded:'+document.getElementById('near').complete;
+        }});</script>",
+        eager.url, near.url, far.url, resize.url
+    );
+    install_first_paint_document(&mut app, tab, eager.url.clone(), html);
+    drive_lazy_native_until(&mut app, tab, |_| eager.arrived.try_recv().is_ok());
+    assert!(near.arrived.try_recv().is_err());
+    assert!(far.arrived.try_recv().is_err());
+    eager.finish().1.unwrap();
+
+    drive_lazy_native_until(&mut app, tab, |_| near.arrived.try_recv().is_ok());
+    drive_lazy_native_until(&mut app, tab, |app| {
+        app.pages[&tab].navigation.committed().title == "loaded:false"
+    });
+    assert!(far.arrived.try_recv().is_err());
+    assert!(resize.arrived.try_recv().is_err());
+    let near_node = find_id(app.pages[&tab].page.document().dom(), "near");
+    assert_eq!(
+        app.pages[&tab].page.document().dom().image_state(near_node),
+        render_core::dom::ImageLoadState::Pending
+    );
+    near.finish().1.unwrap();
+    drive_lazy_native_until(&mut app, tab, |app| {
+        app.pages[&tab].images.get_for_node(near_node).is_some()
+            && app.pages[&tab].expected_render.is_none()
+    });
+    assert!(app.pages[&tab].frame.contains(&0x0000_8000));
+
+    // Ordinary wheel movement well outside a deferred range does not promote
+    // or rediscover it; a later accepted offset crossing the range does.
+    assert!(!app.pages[&tab].deferred_lazy_image_reaches_viewport());
+    for delta in [100.0, 200.0] {
+        app.pending_scroll_delta = delta;
+        assert!(app.flush_pending_scroll());
+        assert!(far.arrived.try_recv().is_err());
+        assert!(!app.pages[&tab].deferred_lazy_image_reaches_viewport());
+    }
+    app.pending_scroll_delta = 3700.0;
+    assert!(app.flush_pending_scroll());
+    drive_lazy_native_until(&mut app, tab, |_| far.arrived.try_recv().is_ok());
+    assert!(resize.arrived.try_recv().is_err());
+    far.finish().1.unwrap();
+    let far_node = find_id(app.pages[&tab].page.document().dom(), "far");
+    drive_lazy_native_until(&mut app, tab, |app| {
+        app.pages[&tab].images.get_for_node(far_node).is_some()
+            && app.pages[&tab].expected_render.is_none()
+    });
+    assert!(app.pages[&tab].frame.contains(&0x0000_8000));
+    assert!(app.pages[&tab].images.get_for_node(near_node).is_some());
+
+    app.schedule_page_render(tab, WindowSize::new(800, 2000), false);
+    drive_lazy_native_until(&mut app, tab, |_| resize.arrived.try_recv().is_ok());
+    resize.finish().1.unwrap();
+    let resize_node = find_id(app.pages[&tab].page.document().dom(), "resize");
+    drive_lazy_native_until(&mut app, tab, |app| {
+        app.pages[&tab].images.get_for_node(resize_node).is_some()
+            && app.pages[&tab].expected_render.is_none()
+    });
+    assert!(app.pages[&tab].images.get_for_node(far_node).is_some());
+    assert!(app.pages[&tab].deferred_lazy_images.is_empty());
+    assert!(!app.pages[&tab].deferred_lazy_image_reaches_viewport());
+    app.pending_scroll_delta = -100.0;
+    assert!(app.flush_pending_scroll());
+    assert!(!app.pages[&tab].deferred_lazy_image_reaches_viewport());
+}

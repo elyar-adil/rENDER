@@ -8,12 +8,13 @@ use std::collections::BTreeMap;
 
 use render_core::css::computed::ComputedStyle;
 use render_core::document::Document;
-use render_core::dom::{DomRevision, NodeId};
+use render_core::dom::{Dom, DomRevision, NodeId, NodeKind};
 use render_core::image::{
     DecodedImage, ImageDiscoveryDiagnostic, ImageDiscoveryDiagnosticCode, ImageFormat, ImageLimits,
     ImageResourceKey, ImageResources, ImageSelectionContext, ImageSource, decode_image,
     discover_images_with_styles_and_context, image_key_is_current, sniff_image_format,
 };
+use render_core::js::ElementRect;
 use render_core::paint::ImageResourceId;
 use render_net::{FetchRequest, FetchResponse, FetchResult, Url};
 
@@ -173,6 +174,176 @@ pub fn plan_images_with_styles_and_context(
         document_url: document_url.clone(),
         resources,
         diagnostics,
+    }
+}
+
+/// A conservative prefetch distance in CSS pixels. Lazy loading is a
+/// scheduling hint, not image eviction or a change to resource selection.
+const LAZY_IMAGE_MARGIN: f32 = 1_250.0;
+
+/// Accepted document-space border geometry and root scroll viewport.
+pub struct LazyImageViewport<'a> {
+    pub geometry: &'a BTreeMap<u64, ElementRect>,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[must_use]
+pub fn is_lazy_element(dom: &Dom, key: &ImageResourceKey) -> bool {
+    key.source == ImageSource::Element
+        && dom.is_connected(key.owner)
+        && dom
+            .attribute(key.owner, "loading")
+            .ok()
+            .flatten()
+            .is_some_and(|value| value.eq_ignore_ascii_case("lazy"))
+}
+
+// Root document coordinates cannot prove visibility inside a transformed,
+// fixed, sticky or nested scrolling/clipping containing block. Keep those
+// cases on the old fetch path; don't silently strand an image.
+fn root_geometry_is_usable(
+    dom: &Dom,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    mut node: NodeId,
+) -> bool {
+    loop {
+        if let Some(NodeKind::Element(element)) = dom.node(node).map(render_core::dom::Node::kind) {
+            let Some(style) = styles.get(&node) else {
+                return false;
+            };
+            let value = |name: &str| {
+                style
+                    .get(name)
+                    .map(render_core::css::computed::ComputedValue::css_text)
+            };
+            if !matches!(value("position"), Some("static" | "relative"))
+                || value("transform").is_some_and(|v| v != "none")
+            {
+                return false;
+            }
+            // Root/body overflow participates in the root viewport.
+            if !matches!(element.local_name.as_str(), "html" | "body")
+                && ["overflow-x", "overflow-y"]
+                    .iter()
+                    .any(|name| value(name).is_some_and(|v| v != "visible"))
+            {
+                return false;
+            }
+        }
+        let Some(parent) = dom.parent(node) else {
+            // A shadow or other separately rooted tree has no proven root
+            // document-space visibility in this narrow scheduling path.
+            return node == dom.document();
+        };
+        node = parent;
+    }
+}
+
+/// Conservative deferred root-geometry range. Only these accepted rectangles
+/// can trigger additional native planning during a wheel scroll.
+#[derive(Clone, Copy, Debug)]
+pub struct DeferredLazyImage {
+    rect: ElementRect,
+}
+
+impl DeferredLazyImage {
+    #[must_use]
+    pub fn reaches_viewport(&self, x: f32, y: f32, width: f32, height: f32) -> bool {
+        self.rect.x + self.rect.width >= x - LAZY_IMAGE_MARGIN
+            && self.rect.y + self.rect.height >= y - LAZY_IMAGE_MARGIN
+            && self.rect.x <= x + width + LAZY_IMAGE_MARGIN
+            && self.rect.y <= y + height + LAZY_IMAGE_MARGIN
+    }
+}
+
+enum LazyAdmission {
+    Ready,
+    WaitForLayout,
+    Far(DeferredLazyImage),
+}
+
+fn lazy_admission(
+    dom: &Dom,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    key: &ImageResourceKey,
+    viewport: Option<&LazyImageViewport<'_>>,
+) -> LazyAdmission {
+    // Delay explicit connected lazy images until the first accepted layout
+    // (or the fresh layout after a mutation) can classify their position.
+    let Some(viewport) = viewport else {
+        return LazyAdmission::WaitForLayout;
+    };
+    // If accepted layout cannot establish usable root geometry, preserve
+    // eager admission for that case, rather than permanently skip content.
+    let Some(rect) = viewport.geometry.get(&key.owner.as_u64()) else {
+        return LazyAdmission::Ready;
+    };
+    if !root_geometry_is_usable(dom, styles, key.owner)
+        || ![
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            viewport.x,
+            viewport.y,
+            viewport.width,
+            viewport.height,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        || rect.width <= 0.0
+        || rect.height <= 0.0
+    {
+        return LazyAdmission::Ready;
+    }
+    let deferred = DeferredLazyImage { rect: *rect };
+    if deferred.reaches_viewport(viewport.x, viewport.y, viewport.width, viewport.height) {
+        LazyAdmission::Ready
+    } else {
+        LazyAdmission::Far(deferred)
+    }
+}
+
+/// The admitted requests and accepted offscreen-lazy rectangles. The latter
+/// are scheduling metadata, not decoded image ownership.
+pub struct ImageBatchAdmission {
+    pub resources: Vec<ImageFetch>,
+    pub deferred: Vec<DeferredLazyImage>,
+}
+
+/// Admit a batch without discarding deferred resource identities. The caller
+/// marks only the returned requests attempted; future accepted geometry or a
+/// source/loading mutation can promote a previously deferred request.
+/// Eager resources keep their input ordering and take precedence over lazy
+/// ones so an unrelated near-viewport lazy image cannot delay eager loading.
+#[must_use]
+pub fn admit_image_batch(
+    resources: Vec<ImageFetch>,
+    dom: &Dom,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    viewport: Option<&LazyImageViewport<'_>>,
+    allow_lazy: bool,
+) -> ImageBatchAdmission {
+    let mut eager = Vec::new();
+    let mut lazy = Vec::new();
+    let mut deferred = Vec::new();
+    for resource in resources {
+        if is_lazy_element(dom, &resource.key) {
+            match lazy_admission(dom, styles, &resource.key, viewport) {
+                LazyAdmission::Ready if allow_lazy => lazy.push(resource),
+                LazyAdmission::Far(rect) => deferred.push(rect),
+                LazyAdmission::Ready | LazyAdmission::WaitForLayout => {}
+            }
+        } else {
+            eager.push(resource);
+        }
+    }
+    ImageBatchAdmission {
+        resources: if eager.is_empty() { lazy } else { eager },
+        deferred,
     }
 }
 

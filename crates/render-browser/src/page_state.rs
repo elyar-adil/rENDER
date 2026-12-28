@@ -9,7 +9,9 @@ use crate::page_selection::PageSelection;
 use crate::page_source::PageSource;
 use crate::profile::ProfileCookies;
 use crate::profile::ProfileStorage;
-use render_browser::images::ImageFetchPlan;
+use render_browser::images::{
+    DeferredLazyImage, ImageFetch, ImageFetchPlan, LazyImageViewport, admit_image_batch,
+};
 use render_browser::model::PageScrollState;
 use render_browser::resources::StylesheetFetchPlan;
 use render_browser::scripts::ScriptBatchPreparation;
@@ -114,6 +116,12 @@ pub(super) struct PageState {
     /// Failed image loads are retried when their source changes, but not on
     /// every paint of the same broken URL.
     pub(super) attempted_images: HashSet<ImageResourceKey>,
+    /// Accepted offscreen lazy rectangles used to avoid expensive image
+    /// rediscovery on unrelated root wheel events.
+    pub(super) deferred_lazy_images: Vec<DeferredLazyImage>,
+    /// Weak exact identity of the full layout that produced those rectangles.
+    pub(super) deferred_lazy_layout: Option<std::sync::Weak<FragmentTree>>,
+    pub(super) deferred_lazy_styles_generation: u64,
     pub(super) computed_styles: BTreeMap<render_core::dom::NodeId, ComputedStyle>,
     /// CSS transition targets and active transitions for this document.
     pub(super) transition_state: TransitionState,
@@ -443,6 +451,9 @@ impl PageState {
             pending_fonts: None,
             images: ImageResources::default(),
             attempted_images: HashSet::new(),
+            deferred_lazy_images: Vec::new(),
+            deferred_lazy_layout: None,
+            deferred_lazy_styles_generation: 0,
             computed_styles: BTreeMap::new(),
             transition_state: TransitionState::default(),
             interaction,
@@ -599,6 +610,9 @@ impl PageState {
         self.cancel_fonts();
         self.images = ImageResources::default();
         self.attempted_images.clear();
+        self.deferred_lazy_images.clear();
+        self.deferred_lazy_layout = None;
+        self.deferred_lazy_styles_generation = 0;
         self.computed_styles.clear();
         self.transition_state = TransitionState::default();
         self.geometry_host = None;
@@ -1385,6 +1399,102 @@ impl PageState {
         Some(self.run_page_turns().0)
     }
 
+    pub(super) fn admit_image_resources(&mut self, resources: Vec<ImageFetch>) -> Vec<ImageFetch> {
+        let viewport = LazyImageViewport {
+            geometry: &self.geometry,
+            x: 0.0,
+            y: self.scroll.offset_y(),
+            width: self.viewport.width as f32,
+            height: self.viewport.height as f32,
+        };
+        let accepted = (self.viewport == self.requested_viewport
+            && self.style_batch.is_none()
+            && self.pending_style_sheets.is_none()
+            && self
+                .fragments
+                .as_ref()
+                .is_some_and(|tree| tree.dom_revision == self.page.document().dom().revision()))
+        .then_some(&viewport);
+        let admission = admit_image_batch(
+            resources,
+            self.page.document().dom(),
+            &self.computed_styles,
+            accepted,
+            true,
+        );
+        self.deferred_lazy_images = admission.deferred;
+        self.deferred_lazy_layout = if accepted.is_some() && !self.deferred_lazy_images.is_empty() {
+            self.fragments.as_ref().map(Arc::downgrade)
+        } else {
+            None
+        };
+        self.deferred_lazy_styles_generation = self.external_styles_generation;
+        admission.resources
+    }
+
+    pub(super) fn deferred_lazy_image_reaches_viewport(&self) -> bool {
+        !self.deferred_lazy_images.is_empty()
+            && self.deferred_lazy_styles_generation == self.external_styles_generation
+            && self.viewport == self.requested_viewport
+            && self.fragments.as_ref().is_some_and(|tree| {
+                tree.dom_revision == self.page.document().dom().revision()
+                    && self
+                        .deferred_lazy_layout
+                        .as_ref()
+                        .is_some_and(|layout| std::ptr::eq(layout.as_ptr(), Arc::as_ptr(tree)))
+            })
+            && self.deferred_lazy_images.iter().any(|image| {
+                image.reaches_viewport(
+                    0.0,
+                    self.scroll.offset_y(),
+                    self.viewport.width as f32,
+                    self.viewport.height as f32,
+                )
+            })
+    }
+
+    fn images_block_document_load(&self) -> bool {
+        let Some(pending) = self.pending_images.as_ref() else {
+            return false;
+        };
+        let dom = self.page.document().dom();
+        if pending
+            .plan
+            .resources
+            .iter()
+            .any(|resource| !render_browser::images::is_lazy_element(dom, &resource.key))
+        {
+            return true;
+        }
+        // A source added or made eager while lazy transfers are pending still
+        // delays load. Existing unstarted offscreen lazy requests never do.
+        if pending.plan.revision == dom.revision() {
+            return false;
+        }
+        let plan = render_browser::images::plan_images_with_styles_and_context(
+            self.page.document(),
+            &self.computed_styles,
+            &self.navigation.committed().target.history_url(),
+            &self.images,
+            render_core::image::ImageLimits::default(),
+            render_core::image::ImageSelectionContext {
+                viewport_width: self.viewport.width.max(1),
+                viewport_height: self.viewport.height.max(1),
+                device_pixel_ratio_milli: pending
+                    .plan
+                    .resources
+                    .first()
+                    .map_or(1_000, |resource| {
+                        resource.key.selection_context.device_pixel_ratio_milli
+                    }),
+            },
+        );
+        plan.resources.iter().any(|resource| {
+            !self.attempted_images.contains(&resource.key)
+                && !render_browser::images::is_lazy_element(dom, &resource.key)
+        })
+    }
+
     /// Moves an interactive document to `complete` and dispatches `load` once
     /// nothing the document loaded is still in flight. The event targets the
     /// document and does not bubble, but it still reaches the window, as it always
@@ -1401,7 +1511,7 @@ impl PageState {
             || self.compiling_scripts.is_some()
             || self.pending_style_sheets.is_some()
             || self.pending_fonts.is_some()
-            || self.pending_images.is_some()
+            || self.images_block_document_load()
             || self.navigation.pending.is_some()
         {
             return None;
