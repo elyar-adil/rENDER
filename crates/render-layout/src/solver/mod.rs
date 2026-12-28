@@ -554,6 +554,10 @@ fn run_reference_layout(
         }
     }
     solver.set_children(root, children);
+    finalize_reference_layout(solver, root)
+}
+
+fn finalize_reference_layout(mut solver: Solver<'_>, root: FragmentId) -> LayoutOutput {
     let sticky = solver.sticky_constraints();
     let clips = solver.scrollport_geometries(root);
     if std::env::var_os("RENDER_DEBUG_FLEX_CACHE").is_some() {
@@ -564,15 +568,20 @@ fn run_reference_layout(
     }
     solver.report_intrinsic_sizing_refusals();
     let scrollable_content_size = solver.root_scrollable_content_size(root);
-    let document_element = dom.children(dom.document()).and_then(|children| {
-        children
-            .iter()
-            .copied()
-            .find(|id| matches!(dom.node(*id).map(Node::kind), Some(NodeKind::Element(_))))
-    });
+    let document_element = solver
+        .dom
+        .children(solver.dom.document())
+        .and_then(|children| {
+            children.iter().copied().find(|id| {
+                matches!(
+                    solver.dom.node(*id).map(Node::kind),
+                    Some(NodeKind::Element(_))
+                )
+            })
+        });
     let fragments = FragmentTree::new_with_document_extent(
-        formatting.dom_revision,
-        options.viewport,
+        solver.formatting.dom_revision,
+        solver.options.viewport,
         root,
         solver.fragments,
         scrollable_content_size,
