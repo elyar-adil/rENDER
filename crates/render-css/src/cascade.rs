@@ -74,6 +74,9 @@ pub(crate) struct CascadeRuleIndex {
     /// cascade compares against. Building it once keeps a page with many
     /// elements from cloning every layer name per element.
     layer_orders: HashMap<CascadeOrigin, Vec<GlobalLayerKey>>,
+    // A style traversal has one immutable media environment. Inactive rules
+    // are omitted from the index, not re-parsed for every candidate element.
+    media_is_filtered: bool,
     rules: usize,
     keyed_entries: usize,
     universal_entries: usize,
@@ -229,10 +232,20 @@ fn conjunctive_key_frequency(sheet: &StyleSheet) -> HashMap<SubjectKey, usize> {
 }
 
 impl CascadeRuleIndex {
-    pub(crate) fn new(dom: &Dom, sources: &[CascadeInput<'_>]) -> Self {
+    /// Build a pass-local index. A supplied media environment must be shared
+    /// by all subsequent cascades using this index, including generated
+    /// content. Callers rebuild for every new style traversal (resize,
+    /// preference changes, and incremental subtree passes). Standalone
+    /// selector/index tests may leave media unfiltered.
+    pub(crate) fn new(
+        dom: &Dom,
+        sources: &[CascadeInput<'_>],
+        media_context: Option<&MatchContext>,
+    ) -> Self {
         let mut indexed = Self {
             sources: Vec::with_capacity(sources.len()),
             layer_orders: collect_layer_orders(sources),
+            media_is_filtered: media_context.is_some(),
             debug: std::env::var_os("RENDER_DEBUG_CSS_INDEX").is_some(),
             ..Self::default()
         };
@@ -246,6 +259,11 @@ impl CascadeRuleIndex {
                 counter.store(0, Ordering::Relaxed);
             }
         }
+        // A media query list often scopes hundreds of framework rules.
+        // Evaluate each distinct string once, using borrowed strings so
+        // the pass does not duplicate stylesheet text. Neither the cache
+        // nor its answers survive this immutable traversal.
+        let mut media_queries = HashMap::<&str, bool>::new();
         for source in sources {
             let mut buckets = RuleBuckets::default();
             indexed.rules += source.sheet.rules.len();
@@ -260,6 +278,15 @@ impl CascadeRuleIndex {
                 conjunctive_key_frequency(source.sheet)
             };
             for (rule_index, rule) in source.sheet.rules.iter().enumerate() {
+                if let Some(context) = media_context
+                    && !rule.media.iter().all(|query| {
+                        *media_queries
+                            .entry(query.as_str())
+                            .or_insert_with(|| media_query_list_matches(query, context))
+                    })
+                {
+                    continue;
+                }
                 let single_selector = rule.selectors.selectors().len() == 1;
                 let mut content = None;
                 let mut inserts: Vec<IndexInsert> = Vec::new();
@@ -1143,10 +1170,13 @@ fn cascade_element_with_origins_impl(
             if rule.starting_style && !lookup.include_starting_style {
                 continue;
             }
-            if !rule
-                .media
-                .iter()
-                .all(|query| media_query_list_matches(query, context))
+            if !lookup
+                .rule_index
+                .is_some_and(|index| index.media_is_filtered)
+                && !rule
+                    .media
+                    .iter()
+                    .all(|query| media_query_list_matches(query, context))
             {
                 continue;
             }
@@ -3681,6 +3711,108 @@ mod tests {
         (output.dom, target)
     }
 
+    #[test]
+    fn pass_local_media_filter_preserves_full_cascade_and_pseudo_generation() {
+        use crate::selector::{ColorScheme, ReducedPreference};
+        let (dom, target) = document_and_target();
+        let ua = parse_stylesheet("#target { color: black; display: block }");
+        let author = parse_stylesheet(
+            "@layer base, overlay;
+             @layer base { #target { color: green; width: 13px } }
+             @media (min-width: 800px) {
+                @layer overlay { #target { color: red } }
+                #target::before { content: 'wide'; color: blue }
+                @media (prefers-color-scheme: dark) { #target { width: 23px } }
+             }
+             @media (max-width: 799px), (prefers-reduced-motion: reduce) {
+                #target { height: 17px; width: 29px }
+                #target::after { content: 'small or reduced' }
+             }
+             @media (unsupported-media-feature: value) {
+                #target { color: yellow !important }
+                #target::before { content: 'unsupported' !important }
+             }
+             @media (min-width: 800px) {
+                @starting-style { #target { opacity: .25 } }
+             }",
+        );
+        let sources = [
+            CascadeInput {
+                sheet: &ua,
+                origin: CascadeOrigin::UserAgent,
+            },
+            CascadeInput {
+                sheet: &author,
+                origin: CascadeOrigin::Author,
+            },
+        ];
+        for viewport_width in [None, Some(400.0), Some(1000.0)] {
+            for prefers_color_scheme in [ColorScheme::Light, ColorScheme::Dark] {
+                for prefers_reduced_motion in
+                    [ReducedPreference::NoPreference, ReducedPreference::Reduce]
+                {
+                    let media_context = MatchContext {
+                        viewport_width,
+                        prefers_color_scheme,
+                        prefers_reduced_motion,
+                        ..MatchContext::default()
+                    };
+                    // A changed viewport/preference must create a new index,
+                    // including the conservative "unknown width" case.
+                    let index = CascadeRuleIndex::new(&dom, &sources, Some(&media_context));
+                    for pseudo in [None, Some("before"), Some("after")] {
+                        let context = MatchContext {
+                            pseudo_element: pseudo.map(str::to_owned),
+                            ..media_context.clone()
+                        };
+                        for include_starting_style in [false, true] {
+                            let indexed = cascade_element_with_origins_indexed(
+                                &dom,
+                                target,
+                                &sources,
+                                &context,
+                                &[],
+                                &[],
+                                &CascadeLookup {
+                                    rule_index: Some(&index),
+                                    style_queries: &NoStyleQueries,
+                                    include_starting_style,
+                                },
+                            );
+                            let full = super::cascade_element_with_origins_impl(
+                                &dom,
+                                target,
+                                &sources,
+                                &context,
+                                &[],
+                                &[],
+                                &CascadeLookup {
+                                    rule_index: None,
+                                    style_queries: &NoStyleQueries,
+                                    include_starting_style,
+                                },
+                            );
+                            assert_eq!(
+                                indexed, full,
+                                "{context:?}, starting={include_starting_style}"
+                            );
+                            if let Some(pseudo) = pseudo
+                                && !include_starting_style
+                            {
+                                let content = indexed.get("content").is_some();
+                                assert_eq!(
+                                    index.may_generate(&dom, target, pseudo, &mut Vec::new()),
+                                    content,
+                                    "{context:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The index puts a bare `:root` in its own bucket and a universal subject
     /// behind an ancestor-key filter. Both are only candidate cuts; the
     /// selectors that reach the cascade must still match exactly as written.
@@ -3700,7 +3832,7 @@ mod tests {
             sheet: &sheet,
             origin: CascadeOrigin::Author,
         }];
-        let index = CascadeRuleIndex::new(dom, &sources);
+        let index = CascadeRuleIndex::new(dom, &sources, None);
         let lookup = CascadeLookup {
             rule_index: Some(&index),
             style_queries: &NoStyleQueries,
@@ -3784,7 +3916,7 @@ mod tests {
             sheet: &sheet,
             origin: CascadeOrigin::Author,
         }];
-        let index = CascadeRuleIndex::new(dom, &sources);
+        let index = CascadeRuleIndex::new(dom, &sources, None);
         let lookup = CascadeLookup {
             rule_index: Some(&index),
             style_queries: &NoStyleQueries,
@@ -5793,7 +5925,7 @@ mod tests {
             sheet: &sheet,
             origin: CascadeOrigin::Author,
         }];
-        let index = CascadeRuleIndex::new(&dom, &sources);
+        let index = CascadeRuleIndex::new(&dom, &sources, None);
         let lookup = CascadeLookup {
             rule_index: Some(&index),
             style_queries: &NoStyleQueries,
