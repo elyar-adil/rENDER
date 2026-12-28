@@ -1,0 +1,58 @@
+name: Ordinary responsive page cascade differential
+
+on:
+  push:
+    branches: [validation/ordinary-media-cascade-20261228]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/ordinary-media-cascade-20261228'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Assert exact source-only parent and validation-only overlay
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^^)" = baeaf75e2004db5a8b467c4a31e459ea1a851624
+          test "$(git rev-parse HEAD^^^{tree})" = e7109a3d6ad4d0e4232cf60741b74fef983ef846
+          test "$(git diff --name-only HEAD^^ HEAD^ | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-css/src/cascade.rs crates/render-css/src/computed.rs)"
+          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ordinary-media-cascade.yml tools/ordinary_media_benchmark.py)"
+          test "$(git rev-parse HEAD:crates/render-css/src/cascade.rs)" = fc66a7a92dc9a9a6376ef5b0a14ee668397313f0
+          test "$(git rev-parse HEAD:crates/render-css/src/computed.rs)" = 55a365ad47208b2e7ba1f98e7ccf79848336afa8
+          git diff --exit-code HEAD^ HEAD -- crates Cargo.toml Cargo.lock
+      - name: Install build and local fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fontconfig fonts-dejavu-core fonts-liberation fonts-noto-cjk util-linux python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'from PIL import Image'
+      - name: Separate exact whole-tree release builds
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/media-base" HEAD^^
+          git worktree add --detach "$RUNNER_TEMP/media-candidate" HEAD^
+          for arm in base candidate; do
+            CARGO_TARGET_DIR="$RUNNER_TEMP/media-$arm-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/media-$arm/Cargo.toml" -p render-browser --bin render-headless
+            install -m 0755 "$RUNNER_TEMP/media-$arm-target/release/render-headless" "$RUNNER_TEMP/media-$arm-headless"
+            git -C "$RUNNER_TEMP/media-$arm" diff --exit-code HEAD -- crates Cargo.toml Cargo.lock
+          done
+          test "$(sha256sum "$RUNNER_TEMP/media-base-headless" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/media-candidate-headless" | cut -d' ' -f1)"
+      - name: Exact actual browser ABBA and BAAB generic ordinary pages
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 tools/ordinary_media_benchmark.py --old "$RUNNER_TEMP/media-base-headless" --new "$RUNNER_TEMP/media-candidate-headless" --base-dir "$RUNNER_TEMP/media-base" --candidate-dir "$RUNNER_TEMP/media-candidate" --candidate "$(git rev-parse HEAD^)" --candidate-tree "$(git rev-parse HEAD^^{tree})" --out ordinary-media-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ordinary-responsive-media-evidence-${{ github.run_id }}
+          path: ordinary-media-evidence
+          if-no-files-found: ignore
+          retention-days: 7
