@@ -4039,6 +4039,10 @@ fn an_in_flow_wrapper_does_not_float_above_later_siblings_because_of_a_fixed_des
 }
 
 #[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one regression covers ordinary, unsupported, nested font and container lengths"
+)]
 fn ordinary_lengths_do_not_measure_zero_and_nested_ch_cq_math_still_resolves() {
     use crate::{TextMeasure, TextMeasurer, TextStyle};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4095,7 +4099,7 @@ fn ordinary_lengths_do_not_measure_zero_and_nested_ch_cq_math_still_resolves() {
         0,
         "px/percentage/zero lengths must not query a glyph"
     );
-    assert!(plain.diagnostics.is_empty());
+    assert_eq!(plain.diagnostics, Vec::<super::LayoutDiagnostic>::new());
 
     let (unsupported, unsupported_styles, _) = pipeline(
         "<!doctype html><body><div id='ex'></div><div id='em'></div></body>",
@@ -4143,11 +4147,10 @@ fn ordinary_lengths_do_not_measure_zero_and_nested_ch_cq_math_still_resolves() {
         viewport_height: 600.0,
         root_font_size: 16.0,
     };
-    let measured = layout(&mixed, &mixed_styles, &measurer, Some(&containers));
-    assert!(
-        measured.diagnostics.is_empty(),
-        "{:?}",
-        measured.diagnostics
+    let mixed_layout = layout(&mixed, &mixed_styles, &measurer, Some(&containers));
+    assert_eq!(
+        mixed_layout.diagnostics,
+        Vec::<super::LayoutDiagnostic>::new()
     );
     for (selector, expected) in [
         ("#direct", 15.0),
@@ -4155,7 +4158,7 @@ fn ordinary_lengths_do_not_measure_zero_and_nested_ch_cq_math_still_resolves() {
         ("#combined", 27.5),
         ("#fallback", 55.0),
     ] {
-        let FragmentKind::Box(geometry) = &fragment(&measured, find(&mixed.dom, selector)).kind
+        let FragmentKind::Box(geometry) = &fragment(&mixed_layout, find(&mixed.dom, selector)).kind
         else {
             panic!("expected box");
         };
