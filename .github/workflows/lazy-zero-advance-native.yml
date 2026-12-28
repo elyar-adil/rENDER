@@ -1,0 +1,98 @@
+name: Lazy zero advance native validation
+
+on:
+  push:
+    branches: [diagnostics/lazy-zero-advance-native-baeaf75]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          components: rustfmt, clippy
+      - name: Install existing native and font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+          sha256sum /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+      - name: Verify source-only candidate ancestry and neutral input
+        run: |
+          set -euo pipefail
+          base=baeaf75e2004db5a8b467c4a31e459ea1a851624
+          source=f361b02a2aab1bba3c5c1008cd74b1071d182526
+          test "$(git rev-parse HEAD^)" = "$source"
+          test "$(git rev-parse HEAD^^)" = "$base"
+          test "$(git rev-parse "$source^{tree}")" = e4b93ca51ef4efa19e188b8215d001f070d88fff
+          test "$(git rev-parse "$base^{tree}")" = e7109a3d6ad4d0e4232cf60741b74fef983ef846
+          test -z "$(git diff --name-only "$source" HEAD -- crates Cargo.toml Cargo.lock)"
+          git diff --stat "$base" "$source"
+          echo '41110b96738282b65ff951a058dbde9efe9c652230b659df02552603e5025294  diagnostics/zero-advance-native/dashboard.html' | sha256sum -c -
+          rustc --version
+      - name: Strict source formatting lint and layout tests
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          cargo clippy --locked -p render-layout --all-targets -- -D warnings
+          cargo test --locked -p render-layout --lib
+      - name: Build immutable exact baseline and run core geometry and raster controls
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/zero-output/core-A" "$GITHUB_WORKSPACE/zero-output/core-B" "$RUNNER_TEMP/zero-binaries"
+          git worktree add --detach "$RUNNER_TEMP/zero-base" baeaf75e2004db5a8b467c4a31e459ea1a851624
+          cd "$RUNNER_TEMP/zero-base"
+          test "$(git rev-parse HEAD)" = baeaf75e2004db5a8b467c4a31e459ea1a851624
+          cargo build --locked --release -p render-browser --bin render-headless
+          cp "$CARGO_TARGET_DIR/release/render-headless" "$RUNNER_TEMP/zero-binaries/A"
+          git apply --check "$GITHUB_WORKSPACE/diagnostics/zero-advance-native/core-control.patch"
+          git apply "$GITHUB_WORKSPACE/diagnostics/zero-advance-native/core-control.patch"
+          export RENDER_STAGE_TIMING=1
+          export RENDER_GRID_PROFILE_HTML="$GITHUB_WORKSPACE/diagnostics/zero-advance-native/dashboard.html"
+          export RENDER_GRID_PROFILE_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          export RENDER_GRID_PROFILE_OUT="$GITHUB_WORKSPACE/zero-output/core-A"
+          cargo test --locked --release -p render-core --lib document::grid_profile_measurement::grid_intrinsic_dashboard_release_profile -- --exact --ignored --nocapture --test-threads=1 2>&1 | tee "$GITHUB_WORKSPACE/zero-output/core-A.log"
+      - name: Build immutable exact candidate and run same core controls
+        run: |
+          set -euo pipefail
+          cargo build --locked --release -p render-browser --bin render-headless
+          cp "$CARGO_TARGET_DIR/release/render-headless" "$RUNNER_TEMP/zero-binaries/B"
+          git apply --check diagnostics/zero-advance-native/core-control.patch
+          git apply diagnostics/zero-advance-native/core-control.patch
+          export RENDER_STAGE_TIMING=1
+          export RENDER_GRID_PROFILE_HTML="$GITHUB_WORKSPACE/diagnostics/zero-advance-native/dashboard.html"
+          export RENDER_GRID_PROFILE_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+          export RENDER_GRID_PROFILE_OUT="$GITHUB_WORKSPACE/zero-output/core-B"
+          cargo test --locked --release -p render-core --lib document::grid_profile_measurement::grid_intrinsic_dashboard_release_profile -- --exact --ignored --nocapture --test-threads=1 2>&1 | tee "$GITHUB_WORKSPACE/zero-output/core-B.log"
+          test "$(find zero-output/core-A -type f | wc -l)" -eq 20
+          test "$(find zero-output/core-B -type f | wc -l)" -eq 20
+          diff -rq zero-output/core-A zero-output/core-B
+          (cd zero-output/core-B; sha256sum * | sort) | tee zero-output/core-output-sha256.txt
+          sha256sum "$RUNNER_TEMP/zero-binaries/A" "$RUNNER_TEMP/zero-binaries/B" | tee zero-output/native-binary-sha256.txt
+      - name: Native actual font provider counts and quiet matched release navigation
+        run: |
+          set -euo pipefail
+          python -u diagnostics/zero-advance-native/native-ab.py diagnostics/zero-advance-native "$RUNNER_TEMP/zero-binaries/A" "$RUNNER_TEMP/zero-binaries/B" zero-output/native 2>&1 | tee zero-output/native.log
+      - name: Preserve generic diagnostic logs only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lazy-zero-advance-native-logs
+          path: |
+            zero-output/*.log
+            zero-output/*.txt
+            zero-output/native/summary.json
+          retention-days: 14
