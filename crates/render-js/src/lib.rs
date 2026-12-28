@@ -31,10 +31,10 @@ use std::sync::Arc;
 pub use bigint::JsBigInt;
 pub use runtime::{
     ConsoleLevel, ConsoleMessage, DocumentLoader, DocumentReadyState, DynamicModuleUnit,
-    ElementMetrics, ElementRect, FetchCredentials, FetchOutcome, FormSubmissionRequest,
-    GeometryHost, GeometrySnapshot, HistoryRequest, JsMicrotask, JsRuntime, ModuleLoader,
-    NavigationRequest, PendingFetch, PendingModuleLoad, ScrollRequest, TimerEntry, TimerHandler,
-    TimerKind, TimerRequest, ViewportGeometryProjection,
+    ElementMetrics, ElementRect, ElementScrollOffsets, FetchCredentials, FetchOutcome,
+    FormSubmissionRequest, GeometryHost, GeometrySnapshot, HistoryRequest, JsMicrotask, JsRuntime,
+    ModuleLoader, NavigationRequest, PendingFetch, PendingModuleLoad, ScrollRequest, TimerEntry,
+    TimerHandler, TimerKind, TimerRequest, ViewportGeometryProjection,
 };
 pub use value::{JsObject, JsSymbol, JsValue, ObjectId, PropertyDescriptor, Realm, RealmId};
 

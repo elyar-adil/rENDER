@@ -935,6 +935,9 @@ pub struct ElementRect {
     pub height: f32,
 }
 
+/// Accepted positive physical nested scrolling offsets, keyed by stable DOM node.
+pub type ElementScrollOffsets = BTreeMap<NodeId, (f32, f32)>;
+
 /// Used layout metrics in CSS pixels. A border box, visible padding box,
 /// and scrolling area are different CSSOM View concepts.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -949,6 +952,11 @@ pub struct ElementMetrics {
     pub client_top: f32,
     pub scroll_width: f32,
     pub scroll_height: f32,
+    /// CSSOM and wheel bounds; hidden accepts only programmatic scrolling.
+    pub programmatic_scroll_max: (f32, f32),
+    pub wheel_scroll_max: (f32, f32),
+    /// Viewport-relative intersection of nested rectangular overflow clips, when projected.
+    pub hit_clip: Option<ElementRect>,
 }
 
 impl ElementMetrics {
@@ -982,6 +990,13 @@ impl ElementMetrics {
 /// The embedding owns the immutable layout metadata and exact paint placement.
 pub trait ViewportGeometryProjection: std::fmt::Debug + Send + Sync {
     fn project(&self, viewport: ElementRect) -> BTreeMap<u64, ElementMetrics>;
+    fn project_with_scroll(
+        &self,
+        viewport: ElementRect,
+        _offsets: &ElementScrollOffsets,
+    ) -> BTreeMap<u64, ElementMetrics> {
+        self.project(viewport)
+    }
 }
 
 /// Geometry and computed styles from one fresh style+layout revision.

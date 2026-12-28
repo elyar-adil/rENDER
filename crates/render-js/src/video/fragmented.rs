@@ -261,6 +261,15 @@ impl FragmentedAvcParser {
         Ok(())
     }
 
+    pub(super) fn can_finish(&self) -> bool {
+        !self.failed
+            && !self.ended
+            && self.cursor == self.bytes.len()
+            && self.pending_moof.is_none()
+            && self.init.is_some()
+            && self.last_presentation_end.is_some()
+    }
+
     /// End the byte stream only after every box and at least one media segment
     /// has been completely parsed. Duration is derived from actual sample ends.
     ///

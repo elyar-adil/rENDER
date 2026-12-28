@@ -2,16 +2,13 @@
 //!
 //! `overflow: hidden` and `overflow: auto` look alike to layout and are not the
 //! same thing. Both clip: content outside the padding box is not painted. Only
-//! `auto` and `scroll` also make the box a *scrollport* - a box the consumer can
-//! scroll to reach the clipped content - and they differ only in whether the
-//! scrollbar is always present. A clip has no scroll range at all, so the two
-//! are kept apart in the type rather than in a flag nobody checks.
+//! `auto` and `scroll` allow user input to scroll to reach clipped content.
+//! `hidden` allows programmatic scrolling, but no user scrolling. `clip`
+//! accepts neither. The legacy `ClipMode` distinguishes user scrollports for
+//! layout consumers while each axis records its actual permission.
 //!
-//! This is a deliberate simplification of CSS Overflow 3, which makes `hidden`
-//! a scroll container too (programmatically scrollable, with no user scrolling).
-//! Here `hidden` is a [`ClipMode::Clip`]. Code that needs the specification's
-//! scroll-container definition, such as sticky positioning, decides it from the
-//! computed `overflow` values itself rather than from this mode.
+//! Each physical axis additionally distinguishes programmatic-only scrolling
+//! (`hidden`) from user scrolling (`auto`/`scroll`) and non-scrollable axes.
 //!
 //! The scroll offset is deliberately absent. It belongs to whoever owns input
 //! and paint scheduling (the shell), the same split sticky positioning makes:
@@ -32,18 +29,30 @@ use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
 /// What a box does with the content that exceeds its padding box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClipMode {
-    /// The content is painted only inside the padding box, and there is no
-    /// scrollport: nothing can reach the clipped content.
+    /// The content is painted inside the padding box without user scrolling.
+    /// Axis modes distinguish hidden programmatic scrolling from clip.
     Clip,
     /// The content is painted only inside the padding box, and the consumer can
     /// scroll it within [`ScrollportGeometry::scrollable`].
     Scrollport,
 }
 
+/// Whether an individual axis can move its content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScrollAxisMode {
+    None,
+    Programmatic,
+    User,
+}
+
 /// The geometry of a box that clips its overflow.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollportGeometry {
     pub mode: ClipMode,
+    pub x_mode: ScrollAxisMode,
+    pub y_mode: ScrollAxisMode,
+    /// Both axes clip locally (not propagated to viewport).
+    pub clips_content: bool,
     /// The padding box in document space. Content is painted only inside it and
     /// the scroll offset moves the content within it.
     pub clip: PhysicalRect,
@@ -59,22 +68,33 @@ pub struct ScrollportGeometry {
 }
 
 impl ScrollportGeometry {
-    /// The largest offset this box accepts, in document space. A clip accepts
-    /// none: it reports what its content reaches, but nothing can be scrolled to
-    /// reach it.
+    /// Largest positive physical offset reachable by user input.
     #[must_use]
     pub fn max_scroll_offset(&self) -> PhysicalPoint {
-        if self.mode == ClipMode::Clip {
-            return PhysicalPoint::default();
-        }
+        self.range(|mode| mode == ScrollAxisMode::User)
+    }
+
+    /// The positive physical range accessible to CSSOM View, including hidden.
+    #[must_use]
+    pub fn max_programmatic_offset(&self) -> PhysicalPoint {
+        self.range(|mode| mode != ScrollAxisMode::None)
+    }
+
+    fn range(&self, accepts: impl Fn(ScrollAxisMode) -> bool) -> PhysicalPoint {
+        let extent = |mode, size: f32, clip: f32| {
+            if accepts(mode) {
+                (size - clip).max(0.0)
+            } else {
+                0.0
+            }
+        };
         PhysicalPoint {
-            x: (self.scrollable.width - self.clip.size.width).max(0.0),
-            y: (self.scrollable.height - self.clip.size.height).max(0.0),
+            x: extent(self.x_mode, self.scrollable.width, self.clip.size.width),
+            y: extent(self.y_mode, self.scrollable.height, self.clip.size.height),
         }
     }
 
-    /// Clamp a scroll offset to this box's range. A clip has no range, so it
-    /// only ever answers the origin.
+    /// Clamp a user-input offset to this box's range.
     #[must_use]
     pub fn clamp_scroll_offset(&self, offset: PhysicalPoint) -> PhysicalPoint {
         let maximum = self.max_scroll_offset();

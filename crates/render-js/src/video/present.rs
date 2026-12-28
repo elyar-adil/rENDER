@@ -41,6 +41,7 @@ use url::Url;
 use crate::video::FrameData;
 use crate::video::VideoFrame;
 use crate::video::VideoPipeline;
+use crate::video::audio_output::AudioGate;
 
 /// Minimum virtual-time spacing between `timeupdate` firings (the ~4 Hz the
 /// HTML media events guidance suggests).
@@ -450,10 +451,13 @@ impl VideoPipeline {
         self.presentation.clock.seek(clamped);
         self.presentation.published_position = clamped;
         self.presentation.ended = false;
-        if self.decode_until_covering(clamped) {
+        if self.audio_gate().covers(clamped) && self.decode_until_covering(clamped) {
             self.complete_seek(clamped);
         } else if !self.presentation.failed {
             self.presentation.pending_seek = Some(clamped);
+            if !self.audio_gate().covers(clamped) {
+                self.presentation.waiting_for_fragment = true;
+            }
         }
     }
 
@@ -461,7 +465,12 @@ impl VideoPipeline {
         self.presentation.pending_seek = None;
         self.select_current_frame(position);
         let end = self.end_of_media();
-        self.presentation.ended = end.is_finite() && position >= end;
+        self.presentation.ended = end.is_finite()
+            && position >= end
+            && matches!(
+                self.audio_gate(),
+                AudioGate::Unbound | AudioGate::Buffered { terminal: true, .. }
+            );
         if self.presentation.ended {
             self.presentation.clock.pause();
         }
@@ -479,7 +488,19 @@ impl VideoPipeline {
             self.report_decode_failure_once(&mut signals);
             return signals;
         }
+        let gate = self.audio_gate();
+        if matches!(gate, AudioGate::Failed) {
+            self.presentation.mark_failed();
+            self.flush_audio();
+            self.report_decode_failure_once(&mut signals);
+            return signals;
+        }
         if let Some(position) = self.presentation.pending_seek {
+            if !gate.covers(position) {
+                self.presentation.waiting_for_fragment = true;
+                self.flush_audio();
+                return signals;
+            }
             if self.decode_until_covering(position) {
                 self.complete_seek(position);
                 self.presentation.clock.rebase(now, position);
@@ -502,13 +523,41 @@ impl VideoPipeline {
             return signals;
         }
         let end = self.end_of_media();
-        let raw = self.presentation.clock.position(now);
-        let at_end = end.is_finite() && raw >= end;
+        // Never advance a paired clock past actual common retention; waiting
+        // time is not accumulated as catch-up after a later append.
+        let previous = self.presentation.published_position;
+        if !gate.covers(previous) {
+            self.presentation.waiting_for_fragment = true;
+            self.presentation.clock.rebase(now, previous);
+            self.flush_audio();
+            return signals;
+        }
+        if !matches!(gate, AudioGate::Unbound) && self.presentation.waiting_for_fragment {
+            self.presentation.clock.rebase(now, previous);
+        }
+        let mut raw = self.presentation.clock.position(now);
+        let mut paired_starved = false;
+        let mut allow_end = true;
+        if let AudioGate::Buffered {
+            end: bound,
+            terminal,
+            ..
+        } = gate
+        {
+            paired_starved = raw >= bound && !terminal;
+            raw = raw.min(bound);
+            allow_end = terminal;
+        }
+        let at_end = allow_end && end.is_finite() && raw >= end;
         let wrap = at_end && looping;
         let position = if wrap {
-            self.presentation.clock.seek(0.0);
+            let start = match gate {
+                AudioGate::Buffered { start, .. } => start,
+                _ => 0.0,
+            };
+            self.presentation.clock.seek(start);
             self.presentation.last_timeupdate = None;
-            0.0
+            start
         } else if at_end {
             end
         } else {
@@ -543,11 +592,18 @@ impl VideoPipeline {
             }
             if !covered {
                 self.publish_caught_up_position(now, position);
+                if !matches!(gate, AudioGate::Unbound) && self.presentation.waiting_for_fragment {
+                    self.flush_audio();
+                }
                 return signals;
             }
             self.select_current_frame(position);
             self.presentation.published_position = position;
             self.presentation.clock.rebase(now, position);
+            if paired_starved {
+                self.presentation.waiting_for_fragment = true;
+                self.flush_audio();
+            }
             if self
                 .presentation
                 .last_timeupdate

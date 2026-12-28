@@ -1,11 +1,14 @@
-//! Bounded document-scoped identities for actual fragmented AVC media.
+//! Bounded document-scoped identities for actual fragmented video, with one opt-in independent AAC role.
 //! Revoking an object URL removes its lookup, but does not detach the media.
 //! Detaching invalidates the old buffer and drops its real bytes and decoder.
 
-use super::source_buffer::AvcSourceBuffer;
+use super::source_buffer::{AppendOutcome, AvcSourceBuffer, SourceBufferError};
+use super::{AacSourceBuffer, AudioOutputFactory, VideoError, VideoPipeline};
 use crate::{ObjectId, RealmId};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write;
+use std::rc::Rc;
 use url::Url;
 
 const MAX_SOURCES: usize = 8;
@@ -24,6 +27,13 @@ pub enum SourceRegistryError {
     InvalidState,
     QuotaExceeded,
     NoEntropy,
+    NotSupported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BufferRole {
+    Video,
+    Audio,
 }
 
 struct Attachment {
@@ -35,6 +45,9 @@ struct Source {
     realm: RealmId,
     attached: Option<Attachment>,
     buffer: Option<(ObjectId, AvcSourceBuffer)>,
+    audio: Option<(ObjectId, AacSourceBuffer)>,
+    order: Vec<ObjectId>,
+    video_av1: bool,
     // Removal does not detach the MediaSource or reset the timeline. Preserve
     // the last duration and terminal state even when there is no buffer.
     removed_duration: f64,
@@ -48,6 +61,10 @@ impl Source {
         } else if self.removed_ended
             || self
                 .buffer
+                .as_ref()
+                .is_some_and(|(_, stream)| stream.ended() || stream.failed())
+            || self
+                .audio
                 .as_ref()
                 .is_some_and(|(_, stream)| stream.ended() || stream.failed())
         {
@@ -106,6 +123,9 @@ impl MediaSourceRegistry {
                 realm,
                 attached: None,
                 buffer: None,
+                audio: None,
+                order: Vec::new(),
+                video_av1: false,
                 removed_duration: f64::NAN,
                 removed_ended: false,
             },
@@ -261,6 +281,10 @@ impl MediaSourceRegistry {
         if av1 && !native_background {
             return Err(SourceRegistryError::InvalidState);
         }
+        if av1 && entry.audio.is_some() {
+            return Err(SourceRegistryError::NotSupported);
+        }
+        entry.video_av1 = av1;
         entry.buffer = Some((
             buffer,
             if av1 {
@@ -269,6 +293,31 @@ impl MediaSourceRegistry {
                 AvcSourceBuffer::with_native_background(native_background)
             },
         ));
+        entry.order.push(buffer);
+        self.buffers.insert(buffer, source);
+        Ok(())
+    }
+
+    pub(crate) fn add_audio_buffer(
+        &mut self,
+        source: ObjectId,
+        buffer: ObjectId,
+    ) -> Result<(), SourceRegistryError> {
+        let entry = self
+            .sources
+            .get_mut(&source)
+            .ok_or(SourceRegistryError::InvalidState)?;
+        if entry.state() != SourceReadyState::Open {
+            return Err(SourceRegistryError::InvalidState);
+        }
+        if entry.audio.is_some() || self.buffers.contains_key(&buffer) {
+            return Err(SourceRegistryError::QuotaExceeded);
+        }
+        if entry.video_av1 {
+            return Err(SourceRegistryError::NotSupported);
+        }
+        entry.audio = Some((buffer, AacSourceBuffer::new()));
+        entry.order.push(buffer);
         self.buffers.insert(buffer, source);
         Ok(())
     }
@@ -286,13 +335,217 @@ impl MediaSourceRegistry {
     #[must_use]
     pub fn stream(&self, buffer: ObjectId) -> Option<&AvcSourceBuffer> {
         let source = self.owner(buffer)?;
-        Some(&self.sources.get(&source)?.buffer.as_ref()?.1)
+        let (id, stream) = self.sources.get(&source)?.buffer.as_ref()?;
+        (*id == buffer).then_some(stream)
     }
 
     #[must_use]
     pub fn stream_mut(&mut self, buffer: ObjectId) -> Option<&mut AvcSourceBuffer> {
         let source = self.owner(buffer)?;
-        Some(&mut self.sources.get_mut(&source)?.buffer.as_mut()?.1)
+        let (id, stream) = self.sources.get_mut(&source)?.buffer.as_mut()?;
+        (*id == buffer).then_some(stream)
+    }
+
+    fn audio_stream(&self, buffer: ObjectId) -> Option<&AacSourceBuffer> {
+        let (id, stream) = self.sources.get(&self.owner(buffer)?)?.audio.as_ref()?;
+        (*id == buffer).then_some(stream)
+    }
+
+    fn audio_stream_mut(&mut self, buffer: ObjectId) -> Option<&mut AacSourceBuffer> {
+        let source = self.owner(buffer)?;
+        let (id, stream) = self.sources.get_mut(&source)?.audio.as_mut()?;
+        (*id == buffer).then_some(stream)
+    }
+
+    pub(crate) fn has_audio(&self, source: ObjectId) -> bool {
+        self.sources.get(&source).is_some_and(|s| s.audio.is_some())
+    }
+
+    pub(crate) fn buffer_ids(&self, source: ObjectId, active: bool) -> Vec<ObjectId> {
+        self.sources.get(&source).map_or_else(Vec::new, |s| {
+            s.order
+                .iter()
+                .copied()
+                .filter(|id| {
+                    !active
+                        || self
+                            .stream(*id)
+                            .and_then(AvcSourceBuffer::pipeline)
+                            .is_some()
+                        || self
+                            .audio_stream(*id)
+                            .is_some_and(AacSourceBuffer::initialized)
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn buffer_updating(&self, buffer: ObjectId) -> bool {
+        self.stream(buffer).is_some_and(AvcSourceBuffer::updating)
+            || self
+                .audio_stream(buffer)
+                .is_some_and(AacSourceBuffer::updating)
+    }
+
+    pub(crate) fn buffer_range(&self, buffer: ObjectId) -> Option<(f64, f64)> {
+        self.stream(buffer)
+            .and_then(AvcSourceBuffer::buffered_range)
+            .or_else(|| {
+                self.audio_stream(buffer)
+                    .and_then(AacSourceBuffer::buffered_range)
+            })
+    }
+
+    pub(crate) fn check_append(
+        &self,
+        buffer: ObjectId,
+        len: usize,
+    ) -> Result<(), SourceBufferError> {
+        let Some(source) = self.owner(buffer) else {
+            return Err(SourceBufferError::InvalidState);
+        };
+        if self.source_state(source) != Some(SourceReadyState::Open) {
+            return Err(SourceBufferError::InvalidState);
+        }
+        if let Some(stream) = self.stream(buffer) {
+            stream.check_append(len)
+        } else {
+            self.audio_stream(buffer)
+                .ok_or(SourceBufferError::InvalidState)?
+                .check_append(len)
+        }
+    }
+
+    pub(crate) fn queue_append(
+        &mut self,
+        buffer: ObjectId,
+        bytes: Vec<u8>,
+    ) -> Result<(), SourceBufferError> {
+        self.check_append(buffer, bytes.len())?;
+        if let Some(stream) = self.stream_mut(buffer) {
+            stream.queue_append(bytes)
+        } else {
+            self.audio_stream_mut(buffer)
+                .ok_or(SourceBufferError::InvalidState)?
+                .queue_append(bytes)
+        }
+    }
+
+    pub(crate) fn complete_append(
+        &mut self,
+        buffer: ObjectId,
+    ) -> Result<(BufferRole, AppendOutcome), SourceBufferError> {
+        let Some(source) = self.owner(buffer) else {
+            return Err(SourceBufferError::InvalidState);
+        };
+        if self.source_state(source) != Some(SourceReadyState::Open) {
+            return Err(SourceBufferError::InvalidState);
+        }
+        if let Some(stream) = self.stream_mut(buffer) {
+            stream.complete_append().map(|out| (BufferRole::Video, out))
+        } else {
+            self.audio_stream_mut(buffer)
+                .ok_or(SourceBufferError::InvalidState)?
+                .complete_append()
+                .map(|out| (BufferRole::Audio, out))
+        }
+    }
+
+    pub(crate) fn video_pipeline(&self, source: ObjectId) -> Option<Rc<RefCell<VideoPipeline>>> {
+        self.stream(self.buffer(source)?)
+            .and_then(AvcSourceBuffer::pipeline)
+    }
+
+    // Audio-first and video-first both use the same exact AAC identity and
+    // the existing actual AVC pipeline. Never allocate a second decoder.
+    pub(crate) fn attach_audio(
+        &mut self,
+        source: ObjectId,
+        factory: AudioOutputFactory,
+    ) -> Result<(), VideoError> {
+        let Some(pipeline) = self.video_pipeline(source) else {
+            return Ok(());
+        };
+        if let Some((_, audio)) = self.sources.get_mut(&source).and_then(|s| s.audio.as_mut())
+            && !audio.attached()
+        {
+            audio.attach(&mut pipeline.borrow_mut(), factory)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn common_buffered_range(&self, source: ObjectId) -> Option<(f64, f64)> {
+        let entry = self.sources.get(&source)?;
+        let (v0, v1) = entry.buffer.as_ref()?.1.buffered_range()?;
+        if let Some((_, audio)) = &entry.audio {
+            let (a0, a1) = audio.buffered_range()?;
+            let (start, end) = (v0.max(a0), v1.min(a1));
+            (start < end).then_some((start, end))
+        } else {
+            Some((v0, v1))
+        }
+    }
+
+    pub(crate) fn finish_all(&mut self, source: ObjectId) -> Result<(), SourceBufferError> {
+        let entry = self
+            .sources
+            .get_mut(&source)
+            .ok_or(SourceBufferError::InvalidState)?;
+        if entry.state() != SourceReadyState::Open {
+            return Err(SourceBufferError::InvalidState);
+        }
+        let (_, video) = entry
+            .buffer
+            .as_mut()
+            .ok_or(SourceBufferError::InvalidState)?;
+        if let Some((_, audio)) = &mut entry.audio {
+            // Validate both before either parser is ended. General ended-range
+            // normalization is not supported by this host-opt-in subset.
+            let (v0, v1) = video
+                .buffered_range()
+                .ok_or(SourceBufferError::InvalidState)?;
+            let (a0, a1) = audio
+                .buffered_range()
+                .ok_or(SourceBufferError::InvalidState)?;
+            if !video.can_finish_avc()
+                || !audio.can_finish()
+                || v0.max(a0) >= v1.min(a1)
+                || (v1 - a1).abs() > 1e-9
+            {
+                return Err(SourceBufferError::InvalidState);
+            }
+            video.finish()?;
+            audio.finish()?;
+            Ok(())
+        } else {
+            video.finish()
+        }
+    }
+
+    // On any actual decoding/append failure stop all pending work of this
+    // exact source. Return the other outstanding receives for error events.
+    pub(crate) fn fail_all(&mut self, source: ObjectId) -> (bool, Vec<ObjectId>) {
+        let mut pending = Vec::new();
+        let mut sourceended = false;
+        if let Some(entry) = self.sources.get_mut(&source) {
+            sourceended = !entry.removed_ended
+                && !entry.buffer.as_ref().is_some_and(|(_, v)| v.ended())
+                && !entry.audio.as_ref().is_some_and(|(_, a)| a.ended());
+            entry.removed_ended = true;
+            if let Some((id, video)) = &mut entry.buffer {
+                if video.updating() {
+                    pending.push(*id);
+                }
+                video.mark_decode_failed();
+            }
+            if let Some((id, audio)) = &mut entry.audio {
+                if audio.updating() {
+                    pending.push(*id);
+                }
+                audio.mark_decode_failed();
+            }
+        }
+        (sourceended, pending)
     }
 
     /// Actual `MediaSource` duration, retained on removal until detachment.
@@ -307,48 +560,135 @@ impl MediaSourceRegistry {
                 .buffer
                 .as_ref()
                 .and_then(|(_, stream)| stream.pipeline())
-                .map_or(source.removed_duration, |pipeline| {
-                    pipeline
-                        .borrow()
-                        .track()
-                        .info
-                        .duration_seconds
-                        .unwrap_or(f64::INFINITY)
-                }),
+                .map_or_else(
+                    || {
+                        if source.removed_duration.is_nan()
+                            && source
+                                .audio
+                                .as_ref()
+                                .is_some_and(|(_, audio)| audio.initialized())
+                        {
+                            f64::INFINITY
+                        } else {
+                            source.removed_duration
+                        }
+                    },
+                    |pipeline| {
+                        pipeline
+                            .borrow()
+                            .track()
+                            .info
+                            .duration_seconds
+                            .unwrap_or(f64::INFINITY)
+                    },
+                ),
         )
     }
 
-    /// Remove the exact owned buffer, dropping its parser, pending bytes,
-    /// decoder and owner relationship without revoking the source URL.
-    /// Returns whether an append was pending and whether a decoder existed.
-    pub fn remove_buffer(&mut self, source: ObjectId, buffer: ObjectId) -> Option<(bool, bool)> {
-        if self.buffer(source) != Some(buffer) {
+    // Release the exact companion device before deleting either identity.
+    fn detach_companion(entry: &mut Source) -> bool {
+        let Some((_, audio)) = &mut entry.audio else {
+            return true;
+        };
+        if !audio.attached() {
+            return true;
+        }
+        let Some(pipeline) = entry
+            .buffer
+            .as_ref()
+            .and_then(|(_, video)| video.pipeline())
+        else {
+            return false;
+        };
+        let result = audio.detach(&mut pipeline.borrow_mut()).is_ok();
+        if !result {
+            pipeline.borrow_mut().pause_playback();
+        }
+        result
+    }
+
+    /// Remove the exact owned role, dropping pending data and decoder
+    /// relationships without revoking the media source URL.
+    pub(crate) fn remove_owned_buffer(
+        &mut self,
+        source: ObjectId,
+        buffer: ObjectId,
+    ) -> Option<(BufferRole, bool, bool)> {
+        if self.owner(buffer) != Some(source) {
             return None;
         }
         let duration = self.duration(source)?;
         let entry = self.sources.get_mut(&source)?;
         let ended = entry.state() == SourceReadyState::Ended;
-        let (_, stream) = entry.buffer.take()?;
-        let outcome = (stream.updating(), stream.pipeline().is_some());
+        if !Self::detach_companion(entry) {
+            return None;
+        }
+        let outcome = if entry.buffer.as_ref().is_some_and(|(id, _)| *id == buffer) {
+            let (_, stream) = entry.buffer.take()?;
+            entry.video_av1 = false;
+            (
+                BufferRole::Video,
+                stream.updating(),
+                stream.pipeline().is_some(),
+            )
+        } else if entry.audio.as_ref().is_some_and(|(id, _)| *id == buffer) {
+            let (_, stream) = entry.audio.take()?;
+            (BufferRole::Audio, stream.updating(), stream.initialized())
+        } else {
+            return None;
+        };
         entry.removed_duration = duration;
         entry.removed_ended = ended;
+        entry.order.retain(|id| *id != buffer);
         self.buffers.remove(&buffer);
         Some(outcome)
     }
 
-    /// Close a source and invalidate its old buffer. Stale queued append
-    /// operations cannot access a detached buffer's identity.
-    pub fn detach(&mut self, media: ObjectId) -> Option<(ObjectId, Option<ObjectId>)> {
+    /// Remove an exact owned buffer, preserving the original typed
+    /// (updating, initialized) result for single-track callers.
+    pub fn remove_buffer(&mut self, source: ObjectId, buffer: ObjectId) -> Option<(bool, bool)> {
+        self.remove_owned_buffer(source, buffer)
+            .map(|(_, updating, initialized)| (updating, initialized))
+    }
+
+    /// Close both exact roles, collecting queued operations that need abort
+    /// events. All stale queued operations lose their registry owner.
+    pub(crate) fn detach_all(
+        &mut self,
+        media: ObjectId,
+    ) -> Option<(ObjectId, Vec<(ObjectId, bool)>)> {
         let source = self.attached.remove(&media)?;
+        let ids = self
+            .buffer_ids(source, false)
+            .into_iter()
+            .map(|id| (id, self.buffer_updating(id)))
+            .collect::<Vec<_>>();
         let entry = self.sources.get_mut(&source)?;
+        Self::detach_companion(entry);
+        if let Some(pipeline) = entry.buffer.as_ref().and_then(|(_, v)| v.pipeline()) {
+            pipeline.borrow_mut().pause_playback();
+            pipeline.borrow_mut().abort_background_decode();
+        }
         entry.attached = None;
         entry.removed_duration = f64::NAN;
         entry.removed_ended = false;
-        let old = entry.buffer.take().map(|(buffer, _)| buffer);
-        if let Some(buffer) = old {
-            self.buffers.remove(&buffer);
+        entry.video_av1 = false;
+        entry.buffer = None;
+        entry.audio = None;
+        entry.order.clear();
+        for (id, _) in &ids {
+            self.buffers.remove(id);
         }
-        Some((source, old))
+        Some((source, ids))
+    }
+
+    /// Existing single-video host detachment contract. The DOM uses
+    /// `detach_all` so independently branded audio is also invalidated.
+    pub fn detach(&mut self, media: ObjectId) -> Option<(ObjectId, Option<ObjectId>)> {
+        let source = *self.attached.get(&media)?;
+        let video = self.buffer(source);
+        self.detach_all(media)?;
+        Some((source, video))
     }
 
     #[must_use]
@@ -369,8 +709,10 @@ impl MediaSourceRegistry {
     }
 
     pub fn references(&self, object: ObjectId) -> impl Iterator<Item = ObjectId> + '_ {
-        self.buffer(object)
+        self.sources
+            .get(&object)
             .into_iter()
+            .flat_map(|source| source.order.iter().copied())
             .chain(self.media(object))
             .chain(self.owner(object))
     }

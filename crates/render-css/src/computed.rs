@@ -2918,7 +2918,7 @@ fn compute_styles_for_starts(
         }
     }
     let index_started = debug_index.then(std::time::Instant::now);
-    let rule_index = CascadeRuleIndex::new(sources);
+    let rule_index = CascadeRuleIndex::new(dom, sources);
     let index_build = index_started.map_or(std::time::Duration::ZERO, |started| started.elapsed());
     let loop_started = debug_index.then(std::time::Instant::now);
     // These contexts are immutable for this walk. Reuse the interaction
@@ -3129,7 +3129,7 @@ pub fn compute_starting_styles(
     let initials = Arc::new(InitialValues::new(registry, limits));
     let registered =
         RegisteredProperties::new(collect_registered_properties(sources, context), limits);
-    let rule_index = CascadeRuleIndex::new(sources);
+    let rule_index = CascadeRuleIndex::new(dom, sources);
     let mut declaration_cache = DeclarationCache::new();
     for node in nodes {
         if !matches!(dom.node(*node).map(Node::kind), Some(NodeKind::Element(_))) {
@@ -3826,7 +3826,7 @@ mod tests {
             sheet: &sheet,
             origin: CascadeOrigin::Author,
         }];
-        let index = super::CascadeRuleIndex::new(&sources);
+        let index = super::CascadeRuleIndex::new(&output.dom, &sources);
         let mut scratch = Vec::new();
         let [a, b, c] = ["#a", "#b", "#c"].map(|s| target_id(&output.dom, s));
         assert!(!index.may_generate(&output.dom, a, "before", &mut scratch));

@@ -412,6 +412,7 @@ mod tests {
             generation,
             document_serial: 1,
             dom_revision: 1,
+            element_scroll_generation: 0,
             viewport: RenderViewport {
                 width: 80,
                 height: 60,

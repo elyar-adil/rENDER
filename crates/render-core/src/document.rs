@@ -48,8 +48,7 @@ use crate::layout::{
 use crate::paint::{
     ClipFillRule, ClipPathResolver, ClipShape, Color, CpuRasterOutput, CpuRasterizer,
     DisplayListBuildOutput, DisplayListBuilderOptions, DisplayListDiagnostic, GlyphMaskProvider,
-    RasterDiagnostic, SystemPalette, TextShaper,
-    build_display_list_with_images_clip_paths_and_containers,
+    RasterDiagnostic, SystemPalette, TextShaper, build_display_list_with_nested_scroll,
 };
 
 /// The HTML user-agent style sheet.
@@ -1371,6 +1370,7 @@ impl Document {
                 interaction: &InteractionState::default(),
                 frames: &FrameDocuments::new(),
                 frame_depth: 0,
+                element_scroll_offsets: &render_js::ElementScrollOffsets::new(),
             },
             &mut transitions,
         )
@@ -1397,6 +1397,7 @@ impl Document {
                 interaction: &InteractionState::default(),
                 frames: &FrameDocuments::new(),
                 frame_depth: 0,
+                element_scroll_offsets: &render_js::ElementScrollOffsets::new(),
             },
             &mut transitions,
         )
@@ -1431,6 +1432,7 @@ impl Document {
                 interaction: &InteractionState::default(),
                 frames,
                 frame_depth: 0,
+                element_scroll_offsets: &render_js::ElementScrollOffsets::new(),
             },
             &mut transitions,
         )
@@ -1500,6 +1502,7 @@ impl Document {
                 interaction: &InteractionState::default(),
                 frames: &FrameDocuments::new(),
                 frame_depth: 0,
+                element_scroll_offsets: &render_js::ElementScrollOffsets::new(),
             },
             &mut transitions,
         )
@@ -1554,6 +1557,7 @@ impl Document {
                 interaction,
                 frames: &FrameDocuments::new(),
                 frame_depth: 0,
+                element_scroll_offsets: &render_js::ElementScrollOffsets::new(),
             },
             &mut transitions,
         )
@@ -1616,6 +1620,33 @@ impl Document {
         transitions: &mut TransitionState,
         frames: &FrameDocuments,
     ) -> DocumentRenderOutput {
+        self.render_with_nested_scroll(
+            options,
+            backends,
+            base_url,
+            external,
+            images,
+            interaction,
+            transitions,
+            frames,
+            &render_js::ElementScrollOffsets::new(),
+        )
+    }
+
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_nested_scroll(
+        &self,
+        options: DocumentRenderOptions,
+        backends: DocumentBackends<'_>,
+        base_url: &Url,
+        external: &ExternalStyleSheets,
+        images: &ImageResources,
+        interaction: &InteractionState,
+        transitions: &mut TransitionState,
+        frames: &FrameDocuments,
+        element_scroll_offsets: &render_js::ElementScrollOffsets,
+    ) -> DocumentRenderOutput {
         render_dom(
             &self.dom,
             self.dom.document(),
@@ -1629,6 +1660,7 @@ impl Document {
                 interaction,
                 frames,
                 frame_depth: 0,
+                element_scroll_offsets,
             },
             transitions,
         )
@@ -1769,6 +1801,7 @@ struct RenderEnvironment<'a> {
     interaction: &'a InteractionState,
     /// Loaded iframe documents, keyed by the embedding iframe element.
     frames: &'a FrameDocuments,
+    element_scroll_offsets: &'a render_js::ElementScrollOffsets,
     /// How many nested browsing contexts enclose the document being rendered.
     /// Bounded so a pathological frame tree cannot exhaust the Rust stack.
     frame_depth: usize,
@@ -2593,7 +2626,7 @@ fn render_dom(
     stages.nested_frames = stage_micros(frames_started.elapsed());
     let images = frame_images.as_ref().or(images);
     let clip_path_resolver = DomClipPathResolver::new(dom);
-    let display = build_display_list_with_images_clip_paths_and_containers(
+    let display = build_display_list_with_nested_scroll(
         Some(dom),
         &layout.fragments,
         &formatting,
@@ -2603,6 +2636,7 @@ fn render_dom(
         images,
         Some(&clip_path_resolver),
         Some(match_context.containers.as_ref()),
+        environment.element_scroll_offsets,
     );
     stages.display = stage_micros(stage_elapsed("display", &mut stage_mark));
     let paint_viewport_origin = layout.fragments.clamp_scroll_offset(options.scroll_offset);
@@ -2717,9 +2751,16 @@ pub fn element_metrics_from_layout(
         };
         let border = geometry.border_rect();
         let padding = geometry.padding_rect();
-        let scroll = fragments
-            .scrollport(fragment.id)
-            .map_or(padding.size, |port| port.scrollable);
+        let port = fragments.scrollport(fragment.id);
+        let scroll = port.map_or(padding.size, |port| port.scrollable);
+        let programmatic = port.map_or_else(
+            PhysicalPoint::default,
+            crate::layout::ScrollportGeometry::max_programmatic_offset,
+        );
+        let wheel = port.map_or_else(
+            PhysicalPoint::default,
+            crate::layout::ScrollportGeometry::max_scroll_offset,
+        );
         let rect = ElementRect {
             x: border.origin.x,
             y: border.origin.y,
@@ -2740,6 +2781,9 @@ pub fn element_metrics_from_layout(
                 client_top: geometry.border.top,
                 scroll_width: scroll.width,
                 scroll_height: scroll.height,
+                programmatic_scroll_max: (programmatic.x, programmatic.y),
+                wheel_scroll_max: (wheel.x, wheel.y),
+                hit_clip: None,
             });
     }
     // CSSOM View: in standards mode, documentElement's client dimension is
@@ -2808,6 +2852,7 @@ pub fn layout_document_geometry(
             interaction,
             frames: &FrameDocuments::new(),
             frame_depth: 0,
+            element_scroll_offsets: &render_js::ElementScrollOffsets::new(),
         },
         transitions,
     );
@@ -2906,6 +2951,7 @@ fn render_nested_frames(
                 interaction: &child_interaction,
                 frames: environment.frames,
                 frame_depth: environment.frame_depth + 1,
+                element_scroll_offsets: environment.element_scroll_offsets,
             },
             &mut child_transitions,
         );

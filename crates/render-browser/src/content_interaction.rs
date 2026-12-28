@@ -74,8 +74,15 @@ impl crate::page_state::PageState {
                 .chain(&bands.tall)
                 .copied()
         });
-        small.chain(indexed).filter(move |(_, rect)| {
-            point.x >= rect.x
+        small.chain(indexed).filter(move |(node, rect)| {
+            let inside_clip = self.nested_hit_clips.get(node).is_none_or(|clip| {
+                point.x >= clip.x
+                    && point.x < clip.x + clip.width
+                    && point.y >= clip.y
+                    && point.y < clip.y + clip.height
+            });
+            inside_clip
+                && point.x >= rect.x
                 && point.x < rect.x + rect.width
                 && point.y >= rect.y
                 && point.y < rect.y + rect.height

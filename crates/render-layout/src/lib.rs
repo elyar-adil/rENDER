@@ -32,7 +32,7 @@ pub use linebreak::{
     Break, LineBreakClass, LineBreakOptions, LineBreakStrictness, OverflowWrap, WordBreak,
     emergency_break_opportunities_with, opportunities, widest_unbreakable_run,
 };
-pub use scrollport::{ClipMode, ScrollportGeometry};
+pub use scrollport::{ClipMode, ScrollAxisMode, ScrollportGeometry};
 pub use solver::{
     ImageResourceProvider, LayoutDiagnostic, LayoutDiagnosticCode, LayoutLimits, LayoutOptions,
     LayoutOutput, SimpleTextMeasurer, TextMeasure, TextMeasurer, TextSpacing, TextStyle,

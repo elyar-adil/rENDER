@@ -1201,11 +1201,14 @@ impl HeadlessSession {
         reason = "scroll requests assign exact f32 offsets; equality detects a real change"
     )]
     fn apply_scroll_requests(&mut self) -> bool {
-        let requests = self.page.runtime_mut().take_pending_scroll_requests();
-        if requests.is_empty() {
-            return false;
+        let targets = self.page.runtime_mut().take_pending_element_scroll();
+        let mut changed = !targets.is_empty();
+        for target in targets {
+            let _ = self
+                .page
+                .queue_dom_event(PageDomEvent::new(target, "scroll"));
         }
-        let mut changed = false;
+        let requests = self.page.runtime_mut().take_pending_scroll_requests();
         for request in requests {
             #[allow(clippy::cast_possible_truncation)]
             let x = request.x.max(0.0) as f32;
@@ -1708,18 +1711,17 @@ impl HeadlessSession {
                 glyph_masks: self.fonts.as_ref(),
                 font_face_installer: Some(&installer),
             };
-            self.page
-                .document()
-                .render_with_interaction_and_transitions_and_frames(
-                    options,
-                    backends,
-                    &self.base_url,
-                    &self.style_sheets,
-                    &render_images,
-                    &InteractionState::default(),
-                    &mut self.transitions,
-                    &frame_documents,
-                )
+            self.page.document().render_with_nested_scroll(
+                options,
+                backends,
+                &self.base_url,
+                &self.style_sheets,
+                &render_images,
+                &InteractionState::default(),
+                &mut self.transitions,
+                &frame_documents,
+                self.page.runtime().element_scroll_offsets(),
+            )
         };
         self.debug_compositor_report(&options, &output.display.list);
         let revision = output.revision.as_u64();

@@ -358,6 +358,15 @@ impl JsRuntime {
                 Ok(JsValue::Object(self.create_array_from_values(&rects)?))
             }
             NativeFunction::ScrollIntoView => self.scroll_into_view(dom, receiver, arguments),
+            NativeFunction::ElementScrollTo | NativeFunction::ElementScrollBy => {
+                self.element_scroll_method(dom, receiver, arguments, function)
+            }
+            NativeFunction::ElementScrollTopGet
+            | NativeFunction::ElementScrollTopSet
+            | NativeFunction::ElementScrollLeftGet
+            | NativeFunction::ElementScrollLeftSet => {
+                self.element_scroll_property(dom, receiver, arguments, function)
+            }
             NativeFunction::SymbolDescription => match self.realm.host(receiver) {
                 Some(ObjectHost::SymbolInstance(symbol)) => Ok(symbol
                     .description()

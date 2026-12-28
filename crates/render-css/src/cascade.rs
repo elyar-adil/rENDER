@@ -199,8 +199,37 @@ impl ContextBuckets {
     }
 }
 
+/// Count the number of ordinary selectors that require each direct key.
+/// The frequency is only an index-size heuristic: every selected key is
+/// guaranteed necessary, and the actual matcher still determines specificity.
+fn conjunctive_key_frequency(sheet: &StyleSheet) -> HashMap<SubjectKey, usize> {
+    let mut frequencies = HashMap::new();
+    let mut keys = Vec::new();
+    let mut found_compound = false;
+    for rule in &sheet.rules {
+        if !rule.scopes.is_empty() {
+            continue;
+        }
+        for selector in rule.selectors.selectors() {
+            if !selector.has_plain_conjunctive_subject() {
+                continue;
+            }
+            keys.clear();
+            selector.subject_keys(&mut keys);
+            found_compound |= keys.len() > 1;
+            for key in keys.drain(..) {
+                *frequencies.entry(key).or_insert(0) += 1;
+            }
+        }
+    }
+    if !found_compound {
+        frequencies.clear();
+    }
+    frequencies
+}
+
 impl CascadeRuleIndex {
-    pub(crate) fn new(sources: &[CascadeInput<'_>]) -> Self {
+    pub(crate) fn new(dom: &Dom, sources: &[CascadeInput<'_>]) -> Self {
         let mut indexed = Self {
             sources: Vec::with_capacity(sources.len()),
             layer_orders: collect_layer_orders(sources),
@@ -220,6 +249,16 @@ impl CascadeRuleIndex {
         for source in sources {
             let mut buckets = RuleBuckets::default();
             indexed.rules += source.sheet.rules.len();
+            // Every ordinary direct subject key is necessary, not merely
+            // one alternative. Pick a stable, least-frequent mandatory key
+            // for compound selectors so a ubiquitous .row bucket does not
+            // contain every .row.variant rule. In shadow trees and scoped
+            // or pseudo selectors retain the existing conservative union.
+            let key_frequency = if dom.has_shadow_roots() {
+                HashMap::new()
+            } else {
+                conjunctive_key_frequency(source.sheet)
+            };
             for (rule_index, rule) in source.sheet.rules.iter().enumerate() {
                 let single_selector = rule.selectors.selectors().len() == 1;
                 let mut content = None;
@@ -232,6 +271,21 @@ impl CascadeRuleIndex {
                     };
                     let mut keys = Vec::new();
                     selector.subject_keys(&mut keys);
+                    if !key_frequency.is_empty()
+                        && keys.len() > 1
+                        && rule.scopes.is_empty()
+                        && selector.has_plain_conjunctive_subject()
+                    {
+                        // Keys themselves are sorted, so the tie break is
+                        // deterministic and independent of hash-map order.
+                        let best = keys
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, key)| key_frequency.get(*key).copied().unwrap_or(0))
+                            .map_or(0, |(index, _)| index);
+                        keys.swap(0, best);
+                        keys.truncate(1);
+                    }
                     if matches!(pseudo.as_str(), "before" | "after")
                         && *content.get_or_insert_with(|| {
                             rule.declarations.iter().any(|d| {
@@ -3646,7 +3700,7 @@ mod tests {
             sheet: &sheet,
             origin: CascadeOrigin::Author,
         }];
-        let index = CascadeRuleIndex::new(&sources);
+        let index = CascadeRuleIndex::new(dom, &sources);
         let lookup = CascadeLookup {
             rule_index: Some(&index),
             style_queries: &NoStyleQueries,
@@ -3676,6 +3730,107 @@ mod tests {
         assert_eq!(color(root), Some("red".to_owned()));
         assert_eq!(color(inside), Some("blue".to_owned()));
         assert_eq!(color(outside), None, ".a is not an ancestor of #outside");
+    }
+
+    #[test]
+    fn selective_compound_buckets_preserve_all_cascade_winners() {
+        use std::fmt::Write as _;
+
+        let mut html = String::from("<!doctype html><main class=scope>");
+        for i in 0..64 {
+            let tag = if i & 1 == 0 { "div" } else { "span" };
+            let common = if i & 2 == 0 { "shared" } else { "Shared" };
+            let active = if i & 4 == 0 { " active" } else { "" };
+            let data = if i & 8 == 0 { " data-hot" } else { "" };
+            let alt = if i & 16 == 0 { " alt" } else { "" };
+            let sibling = if i & 32 == 0 { " sibling" } else { "" };
+            write!(
+                html,
+                "<{tag} id=n{i} class='{common} variant-{i}{active}{alt}{sibling}'{data}></{tag}>"
+            )
+            .unwrap();
+        }
+        html.push_str("</main>");
+        let output = parse_document(&html);
+        let dom = &output.dom;
+
+        let mut css = String::from(
+            "div { color: green; width: 17px } \
+             .shared { color: blue; width: 11px } \
+             .shared.active { color: red } \
+             .shared[data-hot] { width: 19px } \
+             .shared:is(.active,.alt) { height: 23px } \
+             :where(.active,:first-child) { border-width: 2px } \
+             .shared:not(.active) { opacity: .5 } \
+             div:nth-child(2n of .shared,.Shared) { padding: 3px } \
+             .shared.sibling + .shared.active { margin: 7px } \
+             .scope > .shared.active, .alt[data-hot] { color: purple } \
+             @scope (.scope) { .shared[data-hot] { max-width: 75px } } \
+             .shared.active::before { content: 'yes'; color: yellow } \
+             @layer base { .shared.active { color: orange !important } }",
+        );
+        for i in 0..1024 {
+            // Alternate lexical key order: the result must not depend on
+            // which class was written first.
+            if i % 2 == 0 {
+                write!(css, ".shared.variant-{i} {{ min-width: {i}px }}").unwrap();
+            } else {
+                write!(css, ".variant-{i}.shared {{ min-width: {i}px }}").unwrap();
+            }
+        }
+        let sheet = parse_stylesheet(&css);
+        assert!(sheet.diagnostics.is_empty(), "{:?}", sheet.diagnostics);
+        let sources = [CascadeInput {
+            sheet: &sheet,
+            origin: CascadeOrigin::Author,
+        }];
+        let index = CascadeRuleIndex::new(dom, &sources);
+        let lookup = CascadeLookup {
+            rule_index: Some(&index),
+            style_queries: &NoStyleQueries,
+            include_starting_style: false,
+        };
+        for (element, node) in dom.nodes() {
+            if !matches!(node.kind(), render_dom::NodeKind::Element(_)) {
+                continue;
+            }
+            for quirks_mode in [false, true] {
+                for pseudo_element in [None, Some("before".to_owned())] {
+                    let context = MatchContext {
+                        quirks_mode,
+                        pseudo_element,
+                        ..MatchContext::default()
+                    };
+                    let indexed = cascade_element_with_origins_indexed(
+                        dom,
+                        element,
+                        &sources,
+                        &context,
+                        &[],
+                        &[],
+                        &lookup,
+                    );
+                    let full = cascade_element(dom, element, &sources, &context);
+                    assert_eq!(indexed, full, "{element:?}, {context:?}");
+                }
+            }
+        }
+
+        let element = select_all(
+            dom,
+            dom.document(),
+            &parse_selector_list("#n0").unwrap(),
+            &MatchContext::default(),
+        )[0];
+        let mut candidates = Vec::new();
+        index.candidates(0, "", dom, element, None, &mut candidates);
+        candidates.sort_unstable();
+        candidates.dedup();
+        assert!(
+            candidates.len() < 32,
+            "a shared-class element must not try all 1024 variant rules: {}",
+            candidates.len()
+        );
     }
 
     #[test]
@@ -5638,7 +5793,7 @@ mod tests {
             sheet: &sheet,
             origin: CascadeOrigin::Author,
         }];
-        let index = CascadeRuleIndex::new(&sources);
+        let index = CascadeRuleIndex::new(&dom, &sources);
         let lookup = CascadeLookup {
             rule_index: Some(&index),
             style_queries: &NoStyleQueries,

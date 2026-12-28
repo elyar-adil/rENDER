@@ -69,6 +69,7 @@ mod document_write;
 mod document_write_tests;
 #[cfg(test)]
 mod dom_tests;
+mod element_scroll;
 mod eval;
 mod eval_code;
 #[cfg(test)]
@@ -118,9 +119,9 @@ mod worker_tests;
 
 pub use types::{
     ConsoleLevel, ConsoleMessage, DocumentReadyState, ElementMetrics, ElementRect,
-    FetchCredentials, FetchOutcome, FormSubmissionRequest, GeometryHost, GeometrySnapshot,
-    HistoryRequest, JsMicrotask, NavigationRequest, PendingFetch, ScrollRequest, TimerEntry,
-    TimerHandler, TimerKind, TimerRequest, ViewportGeometryProjection,
+    ElementScrollOffsets, FetchCredentials, FetchOutcome, FormSubmissionRequest, GeometryHost,
+    GeometrySnapshot, HistoryRequest, JsMicrotask, NavigationRequest, PendingFetch, ScrollRequest,
+    TimerEntry, TimerHandler, TimerKind, TimerRequest, ViewportGeometryProjection,
 };
 
 /// Whether a history change may point `new` at the document URL `current`.
@@ -346,6 +347,7 @@ pub struct JsRuntime {
     /// media. A transfer roots its target separately until settlement.
     active_standalone_media: Vec<ObjectId>,
     native_background_mse: bool,
+    experimental_paired_mse: bool,
     audio_output: Option<crate::video::AudioOutputFactory>,
     media_source_registry: crate::video::source_registry::MediaSourceRegistry,
     media_source_observed_revision: Option<DomRevision>,
@@ -486,6 +488,9 @@ pub struct JsRuntime {
     element_geometry_revision: Option<DomRevision>,
     viewport_geometry_projection: Option<std::sync::Arc<dyn ViewportGeometryProjection>>,
     projected_geometry: Option<ProjectedGeometryCache>,
+    element_scroll_offsets: ElementScrollOffsets,
+    pending_element_scroll: Vec<NodeId>,
+    element_scroll_generation: u64,
     geometry_host: Option<Box<dyn GeometryHost>>,
     /// Computed styles from the latest render the embedding committed, keyed
     /// by DOM node. `getComputedStyle` serves these values; an element that is
@@ -659,6 +664,7 @@ impl JsRuntime {
             dom_video_states: BTreeMap::new(),
             active_standalone_media: Vec::new(),
             native_background_mse: false,
+            experimental_paired_mse: false,
             audio_output: None,
             media_source_registry: crate::video::source_registry::MediaSourceRegistry::default(),
             media_source_observed_revision: None,
@@ -739,6 +745,9 @@ impl JsRuntime {
             element_geometry_revision: None,
             viewport_geometry_projection: None,
             projected_geometry: None,
+            element_scroll_offsets: BTreeMap::new(),
+            pending_element_scroll: Vec::new(),
+            element_scroll_generation: 0,
             geometry_host: None,
             computed_styles: BTreeMap::new(),
             computed_styles_revision: dom.revision(),
@@ -1394,6 +1403,7 @@ impl JsRuntime {
             .map(|(&node, metrics)| (node, metrics.border))
             .collect();
         self.element_metrics = metrics;
+        self.reconcile_element_scroll();
         self.element_geometry_revision = Some(revision);
         self.viewport_geometry_projection = projection;
         self.projected_geometry = None;
@@ -1411,7 +1421,8 @@ impl JsRuntime {
         {
             self.projected_geometry = Some(ProjectedGeometryCache {
                 origin: key,
-                metrics: projection.project(self.viewport),
+                metrics: projection
+                    .project_with_scroll(self.viewport, &self.element_scroll_offsets),
             });
         }
         self.projected_geometry
