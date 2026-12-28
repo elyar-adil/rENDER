@@ -469,6 +469,10 @@ impl VideoPipeline {
         Ok(committed)
     }
 
+    pub(super) fn can_finish_fragmented_avc(&self) -> bool {
+        matches!(&self.fragmented, Some(FragmentedVideoParser::Avc(parser)) if parser.can_finish())
+    }
+
     /// Complete the fragmented stream. Only now may decoder drain/flush be
     /// treated as the natural end of media.
     ///

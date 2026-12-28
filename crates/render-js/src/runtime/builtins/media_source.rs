@@ -1,10 +1,10 @@
-//! Narrow real MSE binding for one contiguous AVC or experimental native AV1 video track.
+//! Narrow real MSE binding; independent AAC+AVC is explicit host-opt-in only.
 use crate::runtime::JsRuntime;
 use crate::runtime::builtins::dom_exception::DomExceptionName;
 use crate::runtime::types::JsMicrotask;
 use crate::value::ObjectHost;
 use crate::video::source_buffer::SourceBufferError;
-use crate::video::source_registry::{SourceReadyState, SourceRegistryError};
+use crate::video::source_registry::{BufferRole, SourceReadyState, SourceRegistryError};
 use crate::{JsError, JsValue, ObjectId, PropertyDescriptor};
 use render_dom::Dom;
 
@@ -78,6 +78,36 @@ fn native_av1_type(mime: &str, native_background: bool) -> bool {
         && fields.next().is_none()
 }
 
+fn paired_aac_type(mime: &str) -> bool {
+    let mut parts = mime.split(';');
+    if !parts
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("audio/mp4")
+    {
+        return false;
+    }
+    let Some(parameter) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    let Some((name, value)) = parameter.split_once('=') else {
+        return false;
+    };
+    if !name.trim().eq_ignore_ascii_case("codecs") {
+        return false;
+    }
+    let value = value.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(value);
+    value.eq_ignore_ascii_case("mp4a.40.2")
+}
+
 fn supported_type(mime: &str, native_background: bool) -> bool {
     if native_av1_type(mime, native_background) {
         return true;
@@ -144,6 +174,10 @@ impl JsRuntime {
             SourceRegistryError::NoEntropy => {
                 JsError::resource("could not allocate a distinct media object URL")
             }
+            SourceRegistryError::NotSupported => self.dom_exception(
+                DomExceptionName::NotSupported,
+                "incompatible independent track types",
+            ),
         }
     }
 
@@ -273,26 +307,28 @@ impl JsRuntime {
         self.fire_object_event(dom, target, event_type)
     }
 
-    /// Update the live list identity when a real buffer is added or its video
-    /// track becomes active. Removal invalidates the old index immediately.
+    /// Update the same live list objects from exact registry membership.
+    /// Reindex surviving entries without spuriously adding/removing them.
     pub(in crate::runtime) fn sync_mse_lists(&mut self, source: ObjectId) {
-        let buffer = self.media_source_registry.buffer(source);
-        let active = buffer.filter(|id| {
-            self.media_source_registry
-                .stream(*id)
-                .and_then(crate::video::source_buffer::AvcSourceBuffer::pipeline)
-                .is_some()
-        });
-        for (name, item) in [("activeSourceBuffers", active), ("sourceBuffers", buffer)] {
+        for (name, active) in [("activeSourceBuffers", true), ("sourceBuffers", false)] {
             let Some(JsValue::Object(list)) = self.realm.get_property(source, name) else {
                 continue;
             };
-            let previous = self.realm.get_property(list, "0");
-            if let Some(item) = item {
-                if previous != Some(JsValue::Object(item)) {
+            let previous = (0..2)
+                .filter_map(
+                    |index| match self.realm.get_property(list, &index.to_string()) {
+                        Some(JsValue::Object(id)) => Some(id),
+                        _ => None,
+                    },
+                )
+                .collect::<Vec<_>>();
+            let next = self.media_source_registry.buffer_ids(source, active);
+            for (index, item) in next.iter().copied().enumerate() {
+                let key = index.to_string();
+                if self.realm.get_property(list, &key) != Some(JsValue::Object(item)) {
                     self.realm.define_property(
                         list,
-                        "0",
+                        key.as_str(),
                         PropertyDescriptor {
                             value: JsValue::Object(item),
                             writable: false,
@@ -302,13 +338,29 @@ impl JsRuntime {
                             configurable: true,
                         },
                     );
+                }
+            }
+            for index in next.len()..2 {
+                let key = index.to_string();
+                if self.realm.get_property(list, &key).is_some() {
+                    self.realm.delete_property(list, &key);
+                }
+            }
+            for item in &previous {
+                if !next.contains(item) {
+                    self.queue_mse_event(list, "removesourcebuffer");
+                }
+            }
+            for item in &next {
+                if !previous.contains(item) {
                     self.queue_mse_event(list, "addsourcebuffer");
                 }
-            } else if previous.is_some() {
-                self.realm.delete_property(list, "0");
-                self.queue_mse_event(list, "removesourcebuffer");
             }
         }
+    }
+
+    fn paired_mse_available(&self) -> bool {
+        self.experimental_paired_mse && self.audio_output.is_some()
     }
 
     fn add_mse_source_buffer(
@@ -327,7 +379,8 @@ impl JsRuntime {
             return Err(JsError::type_error("empty SourceBuffer type"));
         }
         let av1 = native_av1_type(&mime, self.native_background_mse);
-        if !av1 && !supported_type(&mime, self.native_background_mse) {
+        let audio = self.paired_mse_available() && paired_aac_type(&mime);
+        if !audio && !av1 && !supported_type(&mime, self.native_background_mse) {
             return Err(self.dom_exception(
                 DomExceptionName::NotSupported,
                 "only an available bounded single video codec is supported",
@@ -342,9 +395,22 @@ impl JsRuntime {
             .host_mut(buffer)
             .ok_or_else(|| JsError::resource("missing source buffer identity"))? =
             ObjectHost::SourceBuffer;
-        self.media_source_registry
-            .add_buffer_with_native(receiver, buffer, self.native_background_mse, av1)
-            .map_err(|e| self.mse_registry_error(e))?;
+        if audio {
+            self.media_source_registry
+                .add_audio_buffer(receiver, buffer)
+                .map_err(|e| self.mse_registry_error(e))?;
+            let factory = self
+                .audio_output
+                .ok_or_else(|| JsError::resource("missing experimental host audio output"))?;
+            if let Err(error) = self.media_source_registry.attach_audio(receiver, factory) {
+                self.media_source_registry.remove_buffer(receiver, buffer);
+                return Err(self.dom_exception(DomExceptionName::NotSupported, error.to_string()));
+            }
+        } else {
+            self.media_source_registry
+                .add_buffer_with_native(receiver, buffer, self.native_background_mse, av1)
+                .map_err(|e| self.mse_registry_error(e))?;
+        }
         self.sync_mse_lists(receiver);
         Ok(JsValue::Object(buffer))
     }
@@ -367,8 +433,9 @@ impl JsRuntime {
                 "removeSourceBuffer requires a SourceBuffer",
             ));
         }
-        let Some((updating, initialized)) =
-            self.media_source_registry.remove_buffer(receiver, *buffer)
+        let Some((role, updating, initialized)) = self
+            .media_source_registry
+            .remove_owned_buffer(receiver, *buffer)
         else {
             return Err(self.dom_exception(
                 DomExceptionName::NotFound,
@@ -379,7 +446,10 @@ impl JsRuntime {
             self.queue_mse_event(*buffer, "abort");
             self.queue_mse_event(*buffer, "updateend");
         }
-        if initialized && let Some(media) = self.media_source_registry.media(receiver) {
+        if role == BufferRole::Video
+            && initialized
+            && let Some(media) = self.media_source_registry.media(receiver)
+        {
             self.remove_mse_video_pipeline(media);
         }
         self.sync_mse_lists(receiver);
@@ -426,22 +496,13 @@ impl JsRuntime {
         let bytes = count
             .checked_mul(unit)
             .ok_or_else(|| JsError::resource("append byte length overflow"))?;
-        let Some(stream) = self.media_source_registry.stream(receiver) else {
-            return Err(
-                self.dom_exception(DomExceptionName::InvalidState, "source buffer was removed")
-            );
-        };
-        stream
-            .check_append(bytes)
+        self.media_source_registry
+            .check_append(receiver, bytes)
             .map_err(|e| self.mse_append_error(e))?;
-        // Check the actual retained-byte budget before copying the BufferSource.
-        // Later mutation of the JS bytes must not change the queued append.
+        // Check capacity before copying. Later script mutation must not
+        // change the pending immutable append snapshot.
         let snapshot = buffer.view_bytes(unit, start, length)?;
-        let result = self
-            .media_source_registry
-            .stream_mut(receiver)
-            .ok_or_else(|| JsError::resource("source buffer disappeared"))?
-            .queue_append(snapshot);
+        let result = self.media_source_registry.queue_append(receiver, snapshot);
         result.map_err(|e| self.mse_append_error(e))?;
         self.queue_mse_event(receiver, "updatestart");
         self.pending_microtasks
@@ -466,20 +527,31 @@ impl JsRuntime {
             self.video_reset(media)?;
             return Ok(());
         }
-        let Some(stream) = self.media_source_registry.stream_mut(receiver) else {
-            return Ok(());
-        };
-        if !stream.updating() {
+        if !self.media_source_registry.buffer_updating(receiver) {
             return Ok(());
         }
-        let result = stream.complete_append();
+        let result = self.media_source_registry.complete_append(receiver);
         match result {
-            Ok(outcome) => {
-                let pipeline = self
-                    .media_source_registry
-                    .stream(receiver)
-                    .and_then(crate::video::source_buffer::AvcSourceBuffer::pipeline);
-                if let Some(pipeline) = pipeline {
+            Ok((role, outcome)) => {
+                if self.media_source_registry.has_audio(source) {
+                    let attached = self
+                        .audio_output
+                        .ok_or_else(|| JsError::resource("missing experimental host audio output"))
+                        .and_then(|factory| {
+                            self.media_source_registry
+                                .attach_audio(source, factory)
+                                .map_err(|e| JsError::resource(e.to_string()))
+                        });
+                    if let Err(error) = attached {
+                        self.queue_mse_event(receiver, "error");
+                        self.queue_mse_event(receiver, "updateend");
+                        self.fail_mse_video(media, &format!("{error:?}"));
+                        return Ok(());
+                    }
+                }
+                if role == BufferRole::Video
+                    && let Some(pipeline) = self.media_source_registry.video_pipeline(source)
+                {
                     self.mse_sync_video_after_append(
                         dom,
                         media,
@@ -495,7 +567,6 @@ impl JsRuntime {
             Err(error) => {
                 self.queue_mse_event(receiver, "error");
                 self.queue_mse_event(receiver, "updateend");
-                self.queue_mse_event(source, "sourceended");
                 self.fail_mse_video(media, &format!("{error:?}"));
             }
         }
@@ -517,23 +588,11 @@ impl JsRuntime {
                 "explicit network/decode EOS is not implemented",
             ));
         }
-        let Some(buffer) = self.media_source_registry.buffer(receiver) else {
-            return Err(self.dom_exception(
-                DomExceptionName::InvalidState,
-                "media source has no source buffer",
-            ));
-        };
-        let result = self
-            .media_source_registry
-            .stream_mut(buffer)
-            .ok_or_else(|| JsError::resource("missing source buffer"))?
-            .finish();
-        result.map_err(|e| self.mse_append_error(e))?;
+        self.media_source_registry
+            .finish_all(receiver)
+            .map_err(|e| self.mse_append_error(e))?;
         if let Some(media) = self.media_source_registry.media(receiver)
-            && let Some(pipeline) = self
-                .media_source_registry
-                .stream(buffer)
-                .and_then(crate::video::source_buffer::AvcSourceBuffer::pipeline)
+            && let Some(pipeline) = self.media_source_registry.video_pipeline(receiver)
         {
             let duration = pipeline
                 .borrow()
@@ -571,7 +630,9 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         match operation {
             MseOp::IsTypeSupported => Ok(JsValue::Boolean(args.first().is_some_and(|v| {
-                supported_type(&v.to_js_string().to_lossy(), self.native_background_mse)
+                let mime = v.to_js_string().to_lossy();
+                supported_type(&mime, self.native_background_mse)
+                    || (self.paired_mse_available() && paired_aac_type(&mime))
             }))),
             MseOp::ReadyState => {
                 let state = self
@@ -609,9 +670,7 @@ impl JsRuntime {
                     return Err(JsError::type_error("incompatible SourceBuffer receiver"));
                 }
                 Ok(JsValue::Boolean(
-                    self.media_source_registry
-                        .stream(receiver)
-                        .is_some_and(crate::video::source_buffer::AvcSourceBuffer::updating),
+                    self.media_source_registry.buffer_updating(receiver),
                 ))
             }
             MseOp::Buffered => {
@@ -621,13 +680,13 @@ impl JsRuntime {
                 ) {
                     return Err(JsError::type_error("incompatible SourceBuffer receiver"));
                 }
-                let Some(stream) = self.media_source_registry.stream(receiver) else {
+                if self.media_source_registry.owner(receiver).is_none() {
                     return Err(self.dom_exception(
                         DomExceptionName::InvalidState,
                         "source buffer was removed",
                     ));
-                };
-                let range = stream.buffered_range();
+                }
+                let range = self.media_source_registry.buffer_range(receiver);
                 self.mse_time_ranges(range)
             }
             MseOp::ListLength => {
@@ -638,18 +697,8 @@ impl JsRuntime {
                         "incompatible SourceBufferList receiver",
                     ));
                 };
-                let present = self
-                    .media_source_registry
-                    .buffer(owner)
-                    .is_some_and(|buffer| {
-                        !active
-                            || self
-                                .media_source_registry
-                                .stream(buffer)
-                                .and_then(crate::video::source_buffer::AvcSourceBuffer::pipeline)
-                                .is_some()
-                    });
-                Ok(JsValue::Number(if present { 1.0 } else { 0.0 }))
+                let length = self.media_source_registry.buffer_ids(owner, active).len();
+                Ok(JsValue::Number(length as f64))
             }
             MseOp::RangeLength | MseOp::RangeStart | MseOp::RangeEnd => {
                 let Some(ObjectHost::MediaTimeRanges(range)) = self.realm.host(receiver) else {
@@ -677,14 +726,21 @@ impl JsRuntime {
                 }))
             }
             MseOp::VideoBuffered | MseOp::VideoSeekable => {
-                let range = self.video_pipeline(receiver).and_then(|pipeline| {
-                    let p = pipeline.borrow();
-                    if operation == MseOp::VideoSeekable {
-                        p.seekable_range()
-                    } else {
-                        p.buffered_range()
-                    }
-                });
+                let range = if let Some((source, _)) =
+                    self.media_source_registry.attachment(receiver)
+                    && self.media_source_registry.has_audio(source)
+                {
+                    self.media_source_registry.common_buffered_range(source)
+                } else {
+                    self.video_pipeline(receiver).and_then(|pipeline| {
+                        let p = pipeline.borrow();
+                        if operation == MseOp::VideoSeekable {
+                            p.seekable_range()
+                        } else {
+                            p.buffered_range()
+                        }
+                    })
+                };
                 self.mse_time_ranges(range)
             }
         }

@@ -712,18 +712,12 @@ impl JsRuntime {
     }
 
     pub(in crate::runtime) fn close_mse_attachment(&mut self, receiver: ObjectId) {
-        let Some((source, _)) = self.media_source_registry.attachment(receiver) else {
-            return;
-        };
-        let was_updating = self
-            .media_source_registry
-            .buffer(source)
-            .and_then(|buffer| self.media_source_registry.stream(buffer))
-            .is_some_and(crate::video::source_buffer::AvcSourceBuffer::updating);
-        if let Some((source, buffer)) = self.media_source_registry.detach(receiver) {
-            if was_updating && let Some(buffer) = buffer {
-                self.queue_mse_event(buffer, "abort");
-                self.queue_mse_event(buffer, "updateend");
+        if let Some((source, buffers)) = self.media_source_registry.detach_all(receiver) {
+            for (buffer, updating) in buffers {
+                if updating {
+                    self.queue_mse_event(buffer, "abort");
+                    self.queue_mse_event(buffer, "updateend");
+                }
             }
             self.sync_mse_lists(source);
             self.queue_mse_event(source, "sourceclose");
@@ -856,6 +850,13 @@ impl JsRuntime {
     /// The device opens only when a track is playing and audible.
     pub fn set_audio_output(&mut self, factory: crate::video::AudioOutputFactory) {
         self.audio_output = Some(factory);
+    }
+
+    /// Explicit host opt-in for the bounded independent AAC/AVC MSE
+    /// experiment. It also requires an installed host audio output factory.
+    /// Browser/headless shells do not enable this by default.
+    pub fn set_experimental_paired_mse(&mut self, enabled: bool) {
+        self.experimental_paired_mse = enabled;
     }
 
     /// Native media results may arrive between video frame deadlines.
@@ -1095,19 +1096,15 @@ impl JsRuntime {
     }
 
     pub(in crate::runtime) fn fail_mse_video(&mut self, receiver: ObjectId, message: &str) {
-        if let Some((source, _)) = self.media_source_registry.attachment(receiver)
-            && self.media_source_registry.source_state(source)
-                == Some(crate::video::source_registry::SourceReadyState::Open)
-            && let Some(buffer) = self.media_source_registry.buffer(source)
-            && let Some(stream) = self.media_source_registry.stream_mut(buffer)
-        {
-            let updating = stream.updating();
-            stream.mark_decode_failed();
-            if updating {
+        if let Some((source, _)) = self.media_source_registry.attachment(receiver) {
+            let (sourceended, pending) = self.media_source_registry.fail_all(source);
+            for buffer in pending {
                 self.queue_mse_event(buffer, "error");
                 self.queue_mse_event(buffer, "updateend");
             }
-            self.queue_mse_event(source, "sourceended");
+            if sourceended {
+                self.queue_mse_event(source, "sourceended");
+            }
         }
         if let Some(pipeline) = self.video_pipeline_handle(receiver) {
             let mut pipeline = pipeline.borrow_mut();
@@ -1796,7 +1793,7 @@ impl JsRuntime {
                     PlaybackSignal::Ended => self.queue_video_event(element, "ended"),
                     PlaybackSignal::DecodeFailed => {
                         if self.media_source_registry.attachment(element).is_some() {
-                            self.fail_mse_video(element, "AVC decode failed during playback");
+                            self.fail_mse_video(element, "media decode failed during playback");
                             continue;
                         }
                         self.fail_progressive_media(

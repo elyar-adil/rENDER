@@ -30,21 +30,54 @@ impl AacSourceBuffer {
         self.pending.is_some()
     }
 
+    /// Preflight state and capacity before copying a script-visible input.
+    ///
+    /// # Errors
+    /// Pending append, failed/ended parser or retained byte quota.
+    pub fn check_append(&self, length: usize) -> Result<(), SourceBufferError> {
+        let stream = self.stream.borrow();
+        if self.updating() || stream.is_failed() || stream.is_ended() {
+            return Err(SourceBufferError::InvalidState);
+        }
+        if length > MAX_MEDIA_BYTES.saturating_sub(self.retained) {
+            return Err(SourceBufferError::QuotaExceeded);
+        }
+        Ok(())
+    }
+
     /// Queue an immutable byte snapshot. No samples become visible yet.
     ///
     /// # Errors
     /// Pending append, failed/ended parser or retained byte quota.
     pub fn queue_append(&mut self, bytes: Vec<u8>) -> Result<(), SourceBufferError> {
-        let stream = self.stream.borrow();
-        if self.updating() || stream.is_failed() || stream.is_ended() {
-            return Err(SourceBufferError::InvalidState);
-        }
-        if bytes.len() > MAX_MEDIA_BYTES.saturating_sub(self.retained) {
-            return Err(SourceBufferError::QuotaExceeded);
-        }
-        drop(stream);
+        self.check_append(bytes.len())?;
         self.pending = Some(bytes);
         Ok(())
+    }
+
+    pub(crate) fn initialized(&self) -> bool {
+        self.stream.borrow().sample_rate().is_some()
+    }
+
+    pub(crate) fn failed(&self) -> bool {
+        self.stream.borrow().is_failed()
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.stream.borrow().is_ended()
+    }
+
+    pub(crate) const fn attached(&self) -> bool {
+        self.attached
+    }
+
+    pub(crate) fn can_finish(&self) -> bool {
+        !self.updating() && self.stream.borrow().can_finish()
+    }
+
+    pub(crate) fn mark_decode_failed(&mut self) {
+        self.pending = None;
+        self.stream.borrow_mut().invalidate();
     }
 
     /// Commit pending input through the actual fragmented AAC parser.

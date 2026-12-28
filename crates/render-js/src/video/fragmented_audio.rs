@@ -144,6 +144,18 @@ impl FragmentedAacParser {
         Ok(())
     }
 
+    pub(crate) fn can_finish(&self) -> bool {
+        !self.failed
+            && !self.ended
+            && !self.units.is_empty()
+            && self.cursor == self.bytes.len()
+            && self.pending_moof.is_none()
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.failed = true;
+    }
+
     /// Close the parser after at least one complete media segment.
     ///
     /// # Errors
