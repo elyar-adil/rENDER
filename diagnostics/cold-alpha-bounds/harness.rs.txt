@@ -1,0 +1,205 @@
+//! Local measurement-only fixed layer trim profile.
+use super::*;
+use crate::layout::{PhysicalPoint, PhysicalSize, SimpleTextMeasurer};
+use crate::paint::{
+    CompositorCache, CpuRasterizer, FontInstanceId, GlyphId, GlyphMask, GlyphMaskProvider,
+    NoRasterCancellation, PaintScene, RasterRequest, ReferenceTextShaper, Surface,
+};
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+struct RealMasks {
+    font: fontdue::Font,
+    cache: Mutex<HashMap<(FontInstanceId, GlyphId, u32), Arc<GlyphMask>>>,
+}
+impl RealMasks {
+    fn load() -> Self {
+        let path = std::env::var_os("RENDER_GRID_PROFILE_FONT").expect("explicit neutral font");
+        Self {
+            font: fontdue::Font::from_bytes(
+                std::fs::read(path).expect("font"),
+                fontdue::FontSettings::default(),
+            )
+            .expect("font"),
+            cache: Mutex::new(HashMap::new()),
+        }
+    }
+}
+impl GlyphMaskProvider for RealMasks {
+    fn mask(&self, font: FontInstanceId, glyph: GlyphId, size: f32) -> Option<GlyphMask> {
+        self.shared_mask(font, glyph, size)
+            .map(|mask| mask.as_ref().clone())
+    }
+    fn shared_mask(
+        &self,
+        font: FontInstanceId,
+        glyph: GlyphId,
+        size: f32,
+    ) -> Option<Arc<GlyphMask>> {
+        let key = (font, glyph, size.to_bits());
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(mask) = cache.get(&key) {
+            return Some(Arc::clone(mask));
+        }
+        let (metrics, coverage) = self.font.rasterize(char::from_u32(glyph.0)?, size);
+        let mask = Arc::new(GlyphMask {
+            width: u32::try_from(metrics.width).ok()?,
+            height: u32::try_from(metrics.height).ok()?,
+            left: metrics.xmin,
+            top: metrics
+                .ymin
+                .checked_add(i32::try_from(metrics.height).ok()?)?,
+            coverage,
+        });
+        cache.insert(key, Arc::clone(&mask));
+        Some(mask)
+    }
+}
+fn write_rgba(path: &Path, surface: &Surface) {
+    let mut bytes = Vec::with_capacity(surface.pixels().len() * 4);
+    for p in surface.pixels() {
+        bytes.extend_from_slice(&[p.red, p.green, p.blue, p.alpha]);
+    }
+    std::fs::write(path, bytes).unwrap();
+}
+fn render_case(
+    name: &str,
+    html: &str,
+    viewport: PhysicalSize,
+    dpr: f32,
+    out: &Path,
+    font: &RealMasks,
+    scroll: bool,
+) {
+    eprintln!("GRID_CASE_BEGIN name={name} html_bytes={}", html.len());
+    let started = std::time::Instant::now();
+    let document = Document::parse(html);
+    let parse_us = started.elapsed().as_micros();
+    let mut options = DocumentRenderOptions::default();
+    options.layout.viewport = viewport;
+    options.device_scale = dpr;
+    let started = std::time::Instant::now();
+    let rendered = document.render(
+        options,
+        DocumentBackends {
+            text_measurer: &SimpleTextMeasurer,
+            text_shaper: &ReferenceTextShaper,
+            glyph_masks: font,
+            font_face_installer: None,
+        },
+    );
+    let wall_us = started.elapsed().as_micros();
+    let stages = &rendered.stage_timings;
+    eprintln!(
+        "GRID_CASE_RESULT name={name} parse_us={parse_us} wall_us={wall_us} style_us={} formatting_us={} layout_us={} display_us={} raster_us={} fragments={} layout_diag={} raster_diag={}",
+        stages.style,
+        stages.formatting,
+        stages.layout,
+        stages.display,
+        stages.raster,
+        rendered.layout.fragments.iter().count(),
+        rendered.layout.diagnostics.len(),
+        rendered.raster.diagnostics.len()
+    );
+    let mut geom = std::fs::File::create(out.join(format!("{name}-geometry.txt"))).unwrap();
+    for fragment in rendered.layout.fragments.iter() {
+        writeln!(geom, "{fragment:?}").unwrap();
+    }
+    writeln!(
+        geom,
+        "DIAGNOSTICS {:?} / {:?}",
+        rendered.layout.diagnostics, rendered.raster.diagnostics
+    )
+    .unwrap();
+    write_rgba(
+        &out.join(format!("{name}-initial.rgba")),
+        &rendered.raster.surface,
+    );
+    if scroll {
+        let list = Arc::new(rendered.display.list.scaled(dpr));
+        if let Some(cache) =
+            CompositorCache::from_display_list(Arc::clone(&list), options.raster_background)
+        {
+            let scene = PaintScene::from_shared_display_list(list);
+            for offset in [0.0, 200.0, 600.0] {
+                let physical = PhysicalPoint {
+                    x: 0.0,
+                    y: offset * dpr,
+                };
+                let start = std::time::Instant::now();
+                let actual = cache.render(physical, font, None, Some(&NoRasterCancellation));
+                let elapsed = start.elapsed().as_micros();
+                let expected = CpuRasterizer
+                    .rasterize_request(
+                        RasterRequest::new(&scene, options.raster_background, font)
+                            .with_viewport_origin(physical),
+                        &NoRasterCancellation,
+                    )
+                    .unwrap();
+                let mismatch = actual
+                    .surface
+                    .pixels()
+                    .iter()
+                    .zip(expected.surface.pixels())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                eprintln!(
+                    "GRID_CASE_SCROLL name={name} offset={offset} exact_pixel_differences={mismatch} bands={} render_us={elapsed}",
+                    cache.stats().last_frame_bands
+                );
+                let stats = cache.stats();
+                eprintln!(
+                    "TRIM_CACHE_STATS name={name} offset={offset} frames={} rasterized={} last={} cached_bands={} cached_bytes={} evicted={}",
+                    stats.frames, stats.bands_rasterized, stats.last_frame_bands,
+                    stats.cached_bands, stats.cached_bytes, stats.evicted_bands
+                );
+                write_rgba(
+                    &out.join(format!("{name}-scroll-{offset}.rgba")),
+                    &actual.surface,
+                );
+                write_rgba(
+                    &out.join(format!("{name}-reference-{offset}.rgba")),
+                    &expected.surface,
+                );
+            }
+        } else {
+            eprintln!("GRID_CASE_SCROLL name={name} fallback=true");
+        }
+    }
+}
+#[test]
+#[ignore = "local fixed layer trim profile"]
+fn cold_fixed_trim_measurement() {
+    let out = std::path::PathBuf::from(std::env::var_os("RENDER_GRID_PROFILE_OUT").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let font = RealMasks::load();
+    let css = "*{box-sizing:border-box}html,body{margin:0;padding:0;background:#f3f5f8;color:#20304b;font:14px sans-serif}
+        main{position:relative;min-height:1550px;padding-top:100px}
+        #fixed{position:fixed;top:0;left:0;width:100%;height:48px;background:rgb(18,81,156);z-index:20}
+        #fixed-button{position:absolute;left:12px;top:7px;width:92px;height:32px;border:0;background:#d8e2f2}
+        #sticky{position:sticky;top:48px;height:32px;background:rgb(30,163,94);z-index:5}
+        #sticky-button{width:120px;height:28px;margin:2px 12px;border:0;background:#bfebcf}
+        .row{height:84px;margin:8px 18px;padding:12px;background:#cf6b6b}
+        .panel{position:fixed;width:106px;height:32px;opacity:.85;background:#32465c;color:white;padding:4px}";
+    let rows = "<article class=row>Neutral row</article>".repeat(16);
+    let header = "<header id=fixed><button id=fixed-button>Fixed</button></header>";
+    let body = format!("<main><div style='height:40px'></div><header id=sticky><button id=sticky-button>Sticky</button></header>{rows}</main>");
+    let fixed = format!("<!doctype html><style>{css}</style>{header}{body}");
+    let panels = (0..8).map(|i| format!("<div class=panel style='left:{}px;top:{}px;z-index:{}'>Panel {i}</div>",20+i%4*130,100+i/4*84,30+i)).collect::<String>();
+    let many = format!("<!doctype html><style>{css}</style>{header}{body}{panels}");
+    for dpr in [1.0, 2.0] {
+        for (name, html) in [("fixed", &fixed), ("multi", &many)] {
+            render_case(
+                &format!("{name}-{dpr}"),
+                html,
+                PhysicalSize { width: 640.0, height: 480.0 },
+                dpr,
+                &out,
+                &font,
+                true,
+            );
+        }
+    }
+}

@@ -1,0 +1,128 @@
+name: Cold alpha bounds actual raster measurement
+
+on:
+  push:
+    branches: [diagnostics/cold-alpha-bounds-baeaf75]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          components: rustfmt, clippy
+      - name: Install existing native and font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+          sha256sum /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf
+      - name: Verify exact source candidate and isolate both build targets
+        run: |
+          set -euo pipefail
+          base=baeaf75e2004db5a8b467c4a31e459ea1a851624
+          source=8bd347124982477ad1a7a656c41447df2cd06fbe
+          test "$(git rev-parse HEAD^)" = "$source"
+          test "$(git rev-parse HEAD^^)" = "$base"
+          test "$(git rev-parse "$source^{tree}")" = 8e573b51d99f4397e2bb79ca3e5805490f36b1fe
+          test "$(git rev-parse "$base^{tree}")" = e7109a3d6ad4d0e4232cf60741b74fef983ef846
+          test -z "$(git diff --name-only "$source" HEAD -- crates Cargo.toml Cargo.lock)"
+          test "$(git diff --name-only "$base" "$source")" = crates/render-core/src/paint/raster.rs
+          mkdir -p "$GITHUB_WORKSPACE/measurement-output" "$RUNNER_TEMP/alpha-binaries"
+          git worktree add --detach "$RUNNER_TEMP/alpha-base" "$base"
+          git worktree add --detach "$RUNNER_TEMP/alpha-candidate" "$source"
+          test "$(git -C "$RUNNER_TEMP/alpha-base" rev-parse HEAD^{tree})" = e7109a3d6ad4d0e4232cf60741b74fef983ef846
+          test "$(git -C "$RUNNER_TEMP/alpha-candidate" rev-parse HEAD^{tree})" = 8e573b51d99f4397e2bb79ca3e5805490f36b1fe
+          test ! -e "$RUNNER_TEMP/alpha-target-A"
+          test ! -e "$RUNNER_TEMP/alpha-target-B"
+      - name: Strict exact source-only core validation
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/alpha-candidate"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/alpha-target-B"
+          cargo fmt --all --check
+          cargo clippy --locked -p render-core --all-targets -- -D warnings
+          cargo test --locked --release -p render-core --lib 2>&1 | tee "$GITHUB_WORKSPACE/measurement-output/full-core-B.log"
+      - name: Build exact uninstrumented native source arms in never-shared targets
+        run: |
+          set -euo pipefail
+          for arm in A B; do
+            if [ "$arm" = A ]; then checkout="$RUNNER_TEMP/alpha-base"; else checkout="$RUNNER_TEMP/alpha-candidate"; fi
+            cd "$checkout"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/alpha-target-$arm"
+            test ! -e "$CARGO_TARGET_DIR/release/render-headless"
+            test -z "$(git status --porcelain)"
+            cargo build --locked --release -p render-browser --bin render-headless 2>&1 | tee "$GITHUB_WORKSPACE/measurement-output/native-build-$arm.log"
+            if [ "$arm" = B ]; then
+              cat "$GITHUB_WORKSPACE/measurement-output/full-core-B.log" "$GITHUB_WORKSPACE/measurement-output/native-build-B.log" > "$GITHUB_WORKSPACE/measurement-output/components-B.log"
+            else
+              cp "$GITHUB_WORKSPACE/measurement-output/native-build-A.log" "$GITHUB_WORKSPACE/measurement-output/components-A.log"
+            fi
+            for component in render-layout render-core render-browser; do
+              grep -F "Compiling $component " "$GITHUB_WORKSPACE/measurement-output/components-$arm.log" | grep -F "($checkout/crates/$component)"
+            done
+            test -z "$(git status --porcelain)"
+            cp "$CARGO_TARGET_DIR/release/render-headless" "$RUNNER_TEMP/alpha-binaries/native-$arm"
+          done
+          test "$(realpath "$RUNNER_TEMP/alpha-target-A")" != "$(realpath "$RUNNER_TEMP/alpha-target-B")"
+          sha256sum "$RUNNER_TEMP/alpha-binaries/native-A" "$RUNNER_TEMP/alpha-binaries/native-B" | tee "$GITHUB_WORKSPACE/measurement-output/native-binary-sha256.txt"
+          test "$(sha256sum "$RUNNER_TEMP/alpha-binaries/native-A" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/alpha-binaries/native-B" | cut -d' ' -f1)"
+      - name: Build identical neutral test harness separately on both source arms
+        run: |
+          set -euo pipefail
+          for arm in A B; do
+            if [ "$arm" = A ]; then checkout="$RUNNER_TEMP/alpha-base"; else checkout="$RUNNER_TEMP/alpha-candidate"; fi
+            cd "$checkout"
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/alpha-target-$arm"
+            test -z "$(git status --porcelain)"
+            mkdir -p crates/render-core/src/document
+            cp "$GITHUB_WORKSPACE/diagnostics/cold-alpha-bounds/harness.rs.txt" crates/render-core/src/document/cold_fixed_trim_measurement.rs
+            cat >> crates/render-core/src/document.rs <<'RS'
+
+          #[cfg(test)]
+          #[path = "document/cold_fixed_trim_measurement.rs"]
+          mod cold_fixed_trim_measurement;
+          RS
+            cargo test --locked --release -p render-core --lib --no-run --message-format=json > "$GITHUB_WORKSPACE/measurement-output/core-build-$arm.json"
+            core_binary=$(python - "$GITHUB_WORKSPACE/measurement-output/core-build-$arm.json" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          records = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+          names=[r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("profile",{}).get("test") and r["target"]["name"]=="render_core"]
+          assert len(names)==1,names
+          print(names[0])
+          PY
+          )
+            cp "$core_binary" "$RUNNER_TEMP/alpha-binaries/core-$arm"
+          done
+          sha256sum "$RUNNER_TEMP/alpha-binaries/core-A" "$RUNNER_TEMP/alpha-binaries/core-B" | tee "$GITHUB_WORKSPACE/measurement-output/core-binary-sha256.txt"
+          test "$(sha256sum "$RUNNER_TEMP/alpha-binaries/core-A" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/alpha-binaries/core-B" | cut -d' ' -f1)"
+      - name: Actual cold raster and native full product matched ABBA
+        run: |
+          set -euo pipefail
+          python -u diagnostics/cold-alpha-bounds/ab.py "$RUNNER_TEMP/alpha-binaries"             diagnostics/cold-alpha-bounds/multi-fixed.html measurement-output/abba 2>&1 | tee measurement-output/abba.log
+      - name: Preserve exact generic benchmark logs and output hashes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cold-alpha-bounds-actual-measurement
+          path: |
+            measurement-output/*.log
+            measurement-output/*.txt
+            measurement-output/abba/*.log
+            measurement-output/abba/summary.json
+            measurement-output/abba/exact-output-sha256.txt
+          retention-days: 14
