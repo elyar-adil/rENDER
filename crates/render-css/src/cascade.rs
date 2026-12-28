@@ -101,6 +101,10 @@ struct ContextBuckets {
     by_type: HashMap<String, Vec<usize>>,
     by_id: HashMap<String, Vec<usize>>,
     by_class: HashMap<String, Vec<usize>>,
+    /// High-fanout plain class subjects whose selectors also require an
+    /// ancestor class. The second key avoids trying every scoped variant
+    /// against a subject shared by a repeated list of ordinary components.
+    by_class_ancestor: HashMap<String, HashMap<String, Vec<usize>>>,
     by_attribute: HashMap<String, Vec<usize>>,
     /// Rules whose subject has no id, class, type or attribute key (`*`,
     /// `:root`, a bare `:not(...)`).
@@ -190,6 +194,77 @@ impl ContextBuckets {
         true
     }
 
+    fn insert_class_ancestor(&mut self, subject: String, ancestor: String, rule: usize) -> bool {
+        let list = self
+            .by_class_ancestor
+            .entry(subject)
+            .or_default()
+            .entry(ancestor)
+            .or_default();
+        if list.last() == Some(&rule) {
+            return false;
+        }
+        list.push(rule);
+        true
+    }
+
+    /// Walking ancestors for a class with only a few candidate rules costs
+    /// more than matching those rules. Keep paired indexing only for
+    /// diverse, high-fanout buckets; all smaller buckets go back to the
+    /// ordinary class index. The caller already sorts/deduplicates candidates.
+    fn finish_class_ancestors(&mut self) {
+        let regular = &mut self.by_class;
+        self.by_class_ancestor.retain(|subject, ancestors| {
+            let pairs = ancestors.values().map(Vec::len).sum::<usize>();
+            if ancestors.len() >= 4 && pairs >= 8 {
+                return true;
+            }
+            let rules = regular.entry(subject.clone()).or_default();
+            for list in ancestors.values() {
+                rules.extend_from_slice(list);
+            }
+            false
+        });
+        if self.by_class_ancestor.is_empty() {
+            self.by_class_ancestor.shrink_to_fit();
+        }
+    }
+
+    fn append_class_ancestor_rules(
+        &self,
+        subject: &str,
+        dom: &Dom,
+        element: NodeId,
+        out: &mut Vec<usize>,
+    ) {
+        if self.by_class_ancestor.is_empty() {
+            return;
+        }
+        let lowered;
+        let subject = if subject.bytes().any(|b| b.is_ascii_uppercase()) {
+            lowered = subject.to_ascii_lowercase();
+            lowered.as_str()
+        } else {
+            subject
+        };
+        let Some(rules) = self.by_class_ancestor.get(subject) else {
+            return;
+        };
+        let mut current = dom.parent(element);
+        while let Some(node) = current {
+            if let Some(NodeKind::Element(data)) = dom.node(node).map(Node::kind) {
+                for attr in &data.attributes {
+                    if attr.namespace.is_none() && attr.local_name.eq_ignore_ascii_case("class") {
+                        for class in attr.value.split_ascii_whitespace() {
+                            self.extend_for(class, rules, out);
+                        }
+                    }
+                }
+            }
+            current = dom.parent(node);
+        }
+    }
+
     fn extend_for(&self, key: &str, map: &HashMap<String, Vec<usize>>, out: &mut Vec<usize>) {
         if key.bytes().any(|byte| byte.is_ascii_uppercase()) {
             let lower = key.to_ascii_lowercase();
@@ -208,7 +283,6 @@ impl ContextBuckets {
 fn conjunctive_key_frequency(sheet: &StyleSheet) -> HashMap<SubjectKey, usize> {
     let mut frequencies = HashMap::new();
     let mut keys = Vec::new();
-    let mut found_compound = false;
     for rule in &sheet.rules {
         if !rule.scopes.is_empty() {
             continue;
@@ -219,14 +293,10 @@ fn conjunctive_key_frequency(sheet: &StyleSheet) -> HashMap<SubjectKey, usize> {
             }
             keys.clear();
             selector.subject_keys(&mut keys);
-            found_compound |= keys.len() > 1;
             for key in keys.drain(..) {
                 *frequencies.entry(key).or_insert(0) += 1;
             }
         }
-    }
-    if !found_compound {
-        frequencies.clear();
     }
     frequencies
 }
@@ -330,6 +400,36 @@ impl CascadeRuleIndex {
                             }
                         }
                     }
+                    // Only ordinary light-tree selectors with a direct class
+                    // subject and a mandatory ancestor class are eligible.
+                    // The ancestor-key helper returns no keys for sibling
+                    // combinators. Pseudo/alias/shadow/scoped selectors keep
+                    // their existing conservative candidate path.
+                    if pseudo.is_empty()
+                        && !dom.has_shadow_roots()
+                        && rule.scopes.is_empty()
+                        && selector.has_plain_conjunctive_subject()
+                        && let [key @ SubjectKey::Class(subject)] = keys.as_slice()
+                        && key_frequency.get(key).copied().unwrap_or(0) >= 8
+                    {
+                        let mut ancestor_keys = Vec::new();
+                        selector.ancestor_keys(&mut ancestor_keys);
+                        if let Some(SubjectKey::Class(ancestor)) = ancestor_keys
+                            .into_iter()
+                            .filter(|key| matches!(key, SubjectKey::Class(_)))
+                            .min_by_key(|key| key_frequency.get(key).copied().unwrap_or(0))
+                        {
+                            if buckets
+                                .contexts
+                                .entry(pseudo)
+                                .or_default()
+                                .insert_class_ancestor(subject.clone(), ancestor, rule_index)
+                            {
+                                indexed.keyed_entries += 1;
+                            }
+                            continue;
+                        }
+                    }
                     let root_only = keys.is_empty() && selector.is_bare_root();
                     let unconditional = single_selector
                         && rule.scopes.is_empty()
@@ -380,6 +480,9 @@ impl CascadeRuleIndex {
                         }
                     }
                 }
+            }
+            for context in buckets.contexts.values_mut() {
+                context.finish_class_ancestors();
             }
             indexed.sources.push(buckets);
         }
@@ -476,6 +579,7 @@ impl CascadeRuleIndex {
         if let Some(classes) = attribute("class") {
             for class in classes.split_ascii_whitespace() {
                 context.extend_for(class, &context.by_class, out);
+                context.append_class_ancestor_rules(class, dom, element, out);
             }
         }
         for attribute in &data.attributes {
@@ -3709,6 +3813,76 @@ mod tests {
             &MatchContext::default(),
         )[0];
         (output.dom, target)
+    }
+
+    #[test]
+    fn high_fanout_ancestor_class_index_preserves_full_selector_cascade() {
+        use std::fmt::Write as _;
+        let output = parse_document(
+            "<!doctype html><main class='scope2'>             <section class='scope5'><p class='item'><i class='item'></i></p></section>             <section class='Scope9'><p class='Item'></p></section>             <section class='scope12'><p class='item alt'></p></section>             <p class='item'></p><section class='scope0'></section><p class='item'></p>             <div class='single'><p class='small'></p></div></main>",
+        );
+        let dom = &output.dom;
+        let mut css = String::from(
+            ".item { color: black; } .scope0 + .item { width: 13px }              .scope2 > .item { width: 19px }              .scope5 .item, .item { height: 23px }              .scope12 .item.alt { color: purple }              .scope5 .item::before { content: 'before' }              .single .small { color: green }",
+        );
+        for i in 0..64 {
+            writeln!(css, ".scope{i} .item {{ color: rgb({i}, 40, 55) }}").unwrap();
+        }
+        let sheet = parse_stylesheet(&css);
+        let sources = [CascadeInput {
+            sheet: &sheet,
+            origin: CascadeOrigin::Author,
+        }];
+        let base = MatchContext::default();
+        let index = CascadeRuleIndex::new(dom, &sources, Some(&base));
+        let bucket = &index.sources[0].contexts[""];
+        assert_eq!(bucket.by_class_ancestor["item"].len(), 64);
+        assert!(!bucket.by_class_ancestor.contains_key("small"));
+        let lookup = CascadeLookup {
+            rule_index: Some(&index),
+            style_queries: &NoStyleQueries,
+            include_starting_style: false,
+        };
+        let target = select_all(
+            dom,
+            dom.document(),
+            &parse_selector_list("section.scope5 > p.item").unwrap(),
+            &base,
+        )[0];
+        let mut candidates = Vec::new();
+        index.candidates(0, "", dom, target, None, &mut candidates);
+        assert!(
+            candidates.len() < 12,
+            "high fanout did not narrow: {candidates:?}"
+        );
+        for (node, data) in dom.nodes() {
+            if !matches!(data.kind(), render_dom::NodeKind::Element(_)) {
+                continue;
+            }
+            for quirks_mode in [false, true] {
+                for pseudo in [None, Some("before".to_owned())] {
+                    let context = MatchContext {
+                        quirks_mode,
+                        pseudo_element: pseudo,
+                        ..base.clone()
+                    };
+                    let indexed = cascade_element_with_origins_indexed(
+                        dom,
+                        node,
+                        &sources,
+                        &context,
+                        &[],
+                        &[],
+                        &lookup,
+                    );
+                    assert_eq!(
+                        indexed,
+                        cascade_element(dom, node, &sources, &context),
+                        "{node:?} {context:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
