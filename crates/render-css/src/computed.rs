@@ -179,6 +179,7 @@ impl PropertyRegistry {
             ("background-position", "0% 0%"),
             ("background-size", "auto"),
             ("object-fit", "fill"),
+            ("object-position", "50% 50%"),
             ("display", "inline"),
             ("position", "static"),
             ("float", "none"),

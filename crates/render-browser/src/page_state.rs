@@ -198,6 +198,8 @@ pub(super) struct PageState {
     /// Native page text selection for this tab.
     pub(super) page_selection: PageSelection,
     pub(super) paint_scene: Option<Arc<PaintScene>>,
+    /// Resource IDs are local to the accepted scene, not the live network store.
+    pub(super) paint_images: ImageResources,
     /// Retained compositor for scroll frames, when the scene is compositable.
     pub(super) compositor: Option<Arc<CompositorCache>>,
     pub(super) geometry: BTreeMap<u64, ElementRect>,
@@ -474,6 +476,7 @@ impl PageState {
             fragments: None,
             page_selection: PageSelection::default(),
             paint_scene: None,
+            paint_images: ImageResources::default(),
             compositor: None,
             geometry: BTreeMap::new(),
             hit_bands: std::cell::OnceCell::new(),
@@ -623,6 +626,7 @@ impl PageState {
         // The replaced document cannot keep offsets into the old DOM.
         self.page_selection.clear();
         self.paint_scene = None;
+        self.paint_images = ImageResources::default();
         self.compositor = None;
         self.geometry.clear();
         self.hit_bands.take();

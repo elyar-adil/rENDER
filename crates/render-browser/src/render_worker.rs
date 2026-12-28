@@ -108,6 +108,8 @@ pub(super) struct PageRenderFrame {
     pub(super) fragments: Option<Arc<FragmentTree>>,
     pub(super) display_list: Option<Arc<DisplayList>>,
     pub(super) paint_scene: Option<Arc<PaintScene>>,
+    /// Exact image ID table used to build the returned scene, including live media.
+    pub(super) paint_images: Option<ImageResources>,
     /// A fresh retained compositor for a full render.
     pub(super) compositor: Option<Arc<CompositorCache>>,
     pub(super) raster_background: Color,
@@ -280,6 +282,7 @@ pub(super) fn process_page_render(
                 };
             let mut options = DocumentRenderOptions {
                 animation_time,
+                retain_paint_images: true,
                 device_scale,
                 color_scheme: if job.identity.dark_mode {
                     render_core::css::selector::ColorScheme::Dark
@@ -468,6 +471,7 @@ pub(super) fn process_page_render(
                 fragments: Some(fragments),
                 display_list: Some(display_list),
                 paint_scene: Some(paint_scene),
+                paint_images: Some(output.augmented_paint_images.unwrap_or(images)),
                 compositor,
                 raster_background,
                 content_height,
@@ -518,6 +522,7 @@ pub(super) fn process_page_render(
                 fragments: None,
                 display_list: None,
                 paint_scene: None,
+                paint_images: None,
                 compositor: None,
                 raster_background,
                 content_height,

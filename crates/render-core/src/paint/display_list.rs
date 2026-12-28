@@ -2554,7 +2554,7 @@ impl<'a> Builder<'a> {
         if width == 0 || height == 0 || content.size.width <= 0.0 || content.size.height <= 0.0 {
             return;
         }
-        let destination = Self::object_fit_rect(
+        let mut destination = Self::object_fit_rect(
             content,
             image_dimension_to_f32(width),
             image_dimension_to_f32(height),
@@ -2566,14 +2566,29 @@ impl<'a> Builder<'a> {
                 })
                 .unwrap_or(ObjectFit::Fill),
         );
-        let clips = destination != content;
+        self.apply_object_position(fragment, style, content, &mut destination);
+        // CSS Images content is clipped to the content-edge curve of replaced
+        // boxes even when overflow is visible. Subtract both border and padding
+        // from the outer corner radius; the ordinary rectangular path is kept
+        // for the common zero-radius, exact-fill case.
+        let radii = normalize_corner_radii(
+            inset_corner_radii(
+                corner_radii(style, geometry.border_rect()),
+                geometry.border.top + geometry.padding.top,
+                geometry.border.right + geometry.padding.right,
+                geometry.border.bottom + geometry.padding.bottom,
+                geometry.border.left + geometry.padding.left,
+            ),
+            content,
+        );
+        let clips = destination != content || has_corner_radius(radii);
         if clips {
             self.push(
                 fragment,
                 PaintPhase::Content,
                 content,
                 coordinate_space,
-                DisplayCommand::PushClip(ClipShape::Rect(content)),
+                DisplayCommand::PushClip(background_clip_shape(content, radii)),
             );
         }
         self.push(
@@ -2603,6 +2618,43 @@ impl<'a> Builder<'a> {
                 DisplayCommand::PopClip,
             );
         }
+    }
+
+    fn apply_object_position(
+        &self,
+        fragment: &Fragment,
+        style: Option<&ComputedStyle>,
+        content: PhysicalRect,
+        destination: &mut PhysicalRect,
+    ) {
+        let Some(style) = style else {
+            return;
+        };
+        let Some(TypedPropertyValue::ObjectPosition(position)) = style.typed("object-position")
+        else {
+            return;
+        };
+        // Preserve the centered path for the common default. Explicit lengths
+        // and percentages resolve against *signed* free space, including cover.
+        if matches!((&position.0, &position.1), (LengthPercentage::Percentage(x), LengthPercentage::Percentage(y)) if x.to_bits() == 0.5_f32.to_bits() && y.to_bits() == 0.5_f32.to_bits())
+        {
+            return;
+        }
+        let resolve = |value, free| {
+            resolve_transform_length(
+                value,
+                free,
+                style_font_size(style),
+                self.fragments.viewport,
+                fragment.source,
+                self.dom,
+                self.containers,
+            )
+        };
+        destination.origin.x =
+            content.origin.x + resolve(&position.0, content.size.width - destination.size.width);
+        destination.origin.y =
+            content.origin.y + resolve(&position.1, content.size.height - destination.size.height);
     }
 
     /// Recovers a fragment's content box when layout collapsed a percentage

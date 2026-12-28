@@ -1319,3 +1319,177 @@ document.addEventListener('DOMContentLoaded',function(){
     assert_eq!(png_pixel(&run.png, 25, 150), [32, 224, 32, 255]);
     run.finish();
 }
+
+// Original, silent 160x90 green AVC. Pixel classification tolerates codec
+// color conversion; Chrome's curved-edge antialiasing is not bit-identical.
+const VIDEO_GEOMETRY_AVC: &[u8] = include_bytes!("fixtures/video-geometry-green.mp4");
+
+fn is_video_green(pixel: [u8; 4]) -> bool {
+    pixel[1] > 130
+        && i16::from(pixel[1]) > i16::from(pixel[0]) + 50
+        && i16::from(pixel[1]) > i16::from(pixel[2]) + 50
+}
+
+fn video_green_mask(bytes: &[u8]) -> ([u32; 4], usize) {
+    let image = image_codec::load_from_memory_with_format(bytes, image_codec::ImageFormat::Png)
+        .expect("actual video screenshot decodes")
+        .to_rgba8();
+    let mut bounds = [u32::MAX, u32::MAX, 0, 0];
+    let mut count = 0;
+    for (x, y, pixel) in image.enumerate_pixels() {
+        if is_video_green(pixel.0) {
+            count += 1;
+            bounds[0] = bounds[0].min(x);
+            bounds[1] = bounds[1].min(y);
+            bounds[2] = bounds[2].max(x + 1);
+            bounds[3] = bounds[3].max(y + 1);
+        }
+    }
+    (bounds, count)
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one matrix of measured Chrome AVC geometry reference controls"
+)]
+fn headless_decoded_video_object_geometry_and_round_clip() {
+    struct Case {
+        name: &'static str,
+        style: &'static str,
+        bounds: [[u32; 4]; 3],
+        counts: [usize; 3],
+        tolerance: [usize; 3],
+        rounded: bool,
+    }
+    // DPR 1/1.5/2, real Chromium 158 decoded AVC reference bounds/counts.
+    let cases = [
+        Case {
+            name: "radius",
+            style: "width:160px;height:90px;border-radius:25px;object-fit:fill",
+            bounds: [[60, 40, 220, 130], [90, 60, 330, 195], [120, 80, 440, 260]],
+            counts: [13833, 31139, 55409],
+            tolerance: [40, 60, 80],
+            rounded: true,
+        },
+        Case {
+            name: "border-padding-radius",
+            style: "width:160px;height:90px;border:8px solid #2040e0;padding:6px;border-radius:25px;object-fit:fill;background:#e02020",
+            bounds: [
+                [74, 54, 234, 144],
+                [111, 81, 351, 216],
+                [148, 108, 468, 288],
+            ],
+            counts: [14292, 32155, 57158],
+            tolerance: [20, 30, 40],
+            rounded: true,
+        },
+        Case {
+            name: "cover-radius",
+            style: "width:100px;height:160px;border-radius:20px;object-fit:cover",
+            bounds: [[60, 40, 160, 200], [90, 60, 240, 300], [120, 80, 320, 400]],
+            counts: [15638, 35200, 62570],
+            tolerance: [40, 60, 80],
+            rounded: true,
+        },
+        Case {
+            name: "default-fit",
+            style: "width:160px;height:160px",
+            bounds: [
+                [60, 75, 220, 165],
+                [90, 113, 330, 248],
+                [120, 150, 440, 330],
+            ],
+            counts: [14400, 32400, 57600],
+            tolerance: [0, 240, 0],
+            rounded: false,
+        },
+        Case {
+            name: "author-fill",
+            style: "width:160px;height:160px;object-fit:fill",
+            bounds: [[60, 40, 220, 200], [90, 60, 330, 300], [120, 80, 440, 400]],
+            counts: [25_600, 57_600, 102_400],
+            tolerance: [0, 0, 0],
+            rounded: false,
+        },
+        Case {
+            name: "position-top",
+            style: "width:160px;height:160px;object-fit:contain;object-position:left top",
+            bounds: [[60, 40, 220, 130], [90, 60, 330, 195], [120, 80, 440, 260]],
+            counts: [14400, 32400, 57600],
+            tolerance: [0, 0, 0],
+            rounded: false,
+        },
+        Case {
+            name: "position-edge",
+            style: "width:100px;height:60px;object-fit:none;object-position:right 10px bottom 20px",
+            bounds: [[60, 40, 150, 80], [90, 60, 225, 120], [120, 80, 300, 160]],
+            counts: [3600, 8100, 14400],
+            tolerance: [0, 0, 0],
+            rounded: false,
+        },
+    ];
+    for case in cases {
+        let page = format!(
+            r"<!doctype html><style>html,body{{margin:0;padding:0;background:white}} #shell{{margin:40px 60px;background:#e02020;width:max-content}} video{{display:block;{}}} #log{{position:fixed;top:0;left:0;color:black;font:9px monospace}}</style><div id=shell><video id=v></video></div><p id=log></p><script>var v=document.getElementById('v');v.muted=true;v.src='/green.mp4';v.play();function report(){{document.getElementById('log').textContent=v.videoWidth+'x'+v.videoHeight+':'+v.readyState}} v.addEventListener('loadeddata',report);setTimeout(report,700);</script>",
+            case.style
+        );
+        let server = TestServer::with_handler(move |stream, path, _| match path {
+            "/" => reply(
+                stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                "",
+                page.as_bytes(),
+            ),
+            "/green.mp4" => reply(stream, "200 OK", "video/mp4", "", VIDEO_GEOMETRY_AVC),
+            _ => reply(stream, "404 Not Found", "text/plain", "", b""),
+        });
+        for (index, dpr) in ["1", "1.5", "2"].into_iter().enumerate() {
+            let run = run_server_fixture_at_dpr(
+                &format!("video-{}-{dpr}", case.name),
+                &server,
+                "/",
+                5_000,
+                dpr,
+            );
+            assert!(
+                run.dom.contains("160x90:"),
+                "actual decoded dimensions {}\n{}",
+                run.dom,
+                run.stderr
+            );
+            assert!(run.stdout.contains("\"scripts_threw\":0"));
+            let (bounds, count) = video_green_mask(&run.png);
+            let bound_tolerance = u32::from(case.name == "default-fit" && index == 1);
+            assert!(
+                bounds
+                    .iter()
+                    .zip(case.bounds[index])
+                    .all(|(a, b)| a.abs_diff(b) <= bound_tolerance),
+                "{} DPR {dpr}: {bounds:?} vs {:?}",
+                case.name,
+                case.bounds[index]
+            );
+            assert!(
+                count.abs_diff(case.counts[index]) <= case.tolerance[index],
+                "{} DPR {dpr}: green count {count}, Chrome {}",
+                case.name,
+                case.counts[index]
+            );
+            let [l, t, r, b] = bounds;
+            assert!(
+                is_video_green(png_pixel(&run.png, l + (r - l) / 2, t + (b - t) / 2)),
+                "decoded interior must appear"
+            );
+            if case.rounded {
+                assert!(
+                    !is_video_green(png_pixel(&run.png, l, t)),
+                    "{} DPR {dpr} video escapes its content-edge corner",
+                    case.name
+                );
+            }
+            run.finish();
+        }
+    }
+}

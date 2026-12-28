@@ -122,6 +122,7 @@ use render_browser::worker::RenderOffset;
 use render_browser::worker::RenderViewport;
 use render_core::dom::ImageLoadState;
 use render_core::image::ImageLimits;
+use render_core::image::ImageResources;
 use render_core::image::ImageSelectionContext;
 use render_core::image::ImageSource;
 use render_core::interaction::FocusNavigationDirection;
@@ -759,6 +760,7 @@ impl BrowserApp {
         // raster must never be reused at a different scale.
         page.compositor = None;
         page.paint_scene = None;
+        page.paint_images = ImageResources::default();
         page.expected_compositor = None;
         page.compositor_dirty = false;
         if let Some(worker) = &self.compositor_worker {
@@ -953,7 +955,7 @@ impl BrowserApp {
                     .paint_scene
                     .as_ref()
                     .map(|scene| (Arc::clone(scene), page.raster_background)),
-                images: page.images.clone(),
+                images: page.paint_images.clone(),
                 content_height: page.scroll.content_height(),
                 viewport_height: page.scroll.viewport_height(),
             };
@@ -992,7 +994,7 @@ impl BrowserApp {
                         .expect("retained paint scene was checked"),
                 ),
                 raster_background: page.raster_background,
-                images: page.images.clone(),
+                images: page.paint_images.clone(),
                 content_height: page.scroll.content_height(),
                 viewport_height: page.scroll.viewport_height(),
             }
@@ -1332,6 +1334,7 @@ impl BrowserApp {
                 // scene's bands. Raster-only results carry neither and keep
                 // the already accepted pair.
                 page.paint_scene = Some(paint_scene);
+                page.paint_images = frame.paint_images.unwrap_or_default();
                 page.compositor = frame.compositor;
             }
             page.raster_background = frame.raster_background;
