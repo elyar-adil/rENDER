@@ -437,48 +437,111 @@ def png_window_corners(path):
     return {"width": width, "height": height, "corner_alpha": corners, "center_alpha": middle}
 
 
+# These light-mode swatches are the current Palette::new(ChromeTheme::Light)
+# values from crates/render-browser/src/chrome.rs. The packaging self-test
+# checks that they stay in sync with the product palette. Address hover and
+# focus are real paint states, not alternate acceptance tolerances.
+WINDOW_CHROME_LIGHT = {
+    "tab_strip": (224, 232, 246),
+    "toolbar": (246, 247, 249),
+    "address": (255, 255, 255),
+    "address_hover": (242, 246, 255),
+    "address_focused": (255, 255, 255),
+    "address_border": (210, 220, 234),
+    "accent": (0, 122, 255),
+}
+
+
 def png_window_content(path):
-    """Measure visible fixture and browser chrome in the WindowServer capture."""
+    """Measure visible fixture and both actual browser control rows."""
     width, height, channels, rows = png_rows(path)
     result = {"fixture_green_pixels": 0, "tab_strip_pixels": 0,
-              "address_field_pixels": 0, "chrome_ink_pixels": 0}
-    # Inspect the top quarter, including the browser's two control rows and
-    # the fixture's green patch immediately below them. Leave room for Retina
-    # and WindowServer display fitting; ignore the native traffic-light group
-    # when measuring the browser's own glyphs.
+              "address_field_pixels": 0, "chrome_ink_pixels": 0,
+              "toolbar_pixels": 0, "address_border_pixels": 0,
+              "tab_ink_pixels": 0, "toolbar_ink_pixels": 0}
+    # The fixture's 50x40 green patch starts at the page's top-left,
+    # immediately after the two chrome rows. Its observed first row gives
+    # the chrome height even on Retina or when WindowServer fits a window
+    # to the available display. Keep the previous top-quarter search and
+    # exclude the traffic-light group when measuring browser glyphs.
     bottom = min(height, max(120, height // 4))
-    chrome_bottom = min(height, max(64, height // 6))
     chrome_left = max(8, width // 8)
+    left_probe = max(4, width // 100)
+    top_rows = []
+    green_top = None
     for y, row in enumerate(rows):
         if y >= bottom:
             break
+        top_rows.append(row)
         for x in range(width):
             i = x * channels
             if channels == 4 and row[i + 3] < 240:
                 continue
             red, green, blue = row[i:i+3]
-            # The native capture may be color-managed rather than raw sRGB.
-            # Tolerate reasonable component shifts, but not green traffic
-            # lights or pixels from a blank, system-gray window.
             if abs(red - 23) <= 24 and abs(green - 165) <= 24 and abs(blue - 107) <= 24:
                 result["fixture_green_pixels"] += 1
-            if x < chrome_left or y >= chrome_bottom:
+                # The left edge distinguishes the actual fixture patch
+                # from any similarly colored native controls.
+                if x < left_probe and green_top is None:
+                    green_top = y
+    if green_top is None or green_top < 32:
+        return result
+
+    # The native Mac layout has a 40-point tab strip and 50-point toolbar;
+    # derive their physical split from the observed page origin. Never count
+    # the white page itself as the now-white address field.
+    tab_bottom = round(green_top * 40 / 90)
+    toolbar_height = green_top - tab_bottom
+    address_left = max(chrome_left, width // 4)
+    address_inner_top = tab_bottom + toolbar_height // 4
+    address_inner_bottom = green_top - toolbar_height // 4
+    toolbar_swatches = ("toolbar", "address", "address_hover", "address_border", "accent")
+
+    def distance(rgb, expected):
+        return max(abs(value - wanted) for value, wanted in zip(rgb, expected))
+
+    for y, row in enumerate(top_rows[:green_top]):
+        for x in range(chrome_left, width):
+            i = x * channels
+            if channels == 4 and row[i + 3] < 240:
                 continue
-            if max(abs(red - 233), abs(green - 235), abs(blue - 240)) <= 7:
-                result["tab_strip_pixels"] += 1
-            if max(abs(red - 236), abs(green - 238), abs(blue - 242)) <= 7:
-                result["address_field_pixels"] += 1
-            if max(red, green, blue) < 170:
-                result["chrome_ink_pixels"] += 1
+            rgb = row[i:i+3]
+            dark = max(rgb) < 170
+            if y < tab_bottom:
+                if distance(rgb, WINDOW_CHROME_LIGHT["tab_strip"]) <= 7:
+                    result["tab_strip_pixels"] += 1
+                if dark:
+                    result["tab_ink_pixels"] += 1
+            else:
+                # A single nearest intended swatch avoids overlapping
+                # white/toolbar/hover tolerances counting the same area.
+                best = min(toolbar_swatches,
+                           key=lambda name: distance(rgb, WINDOW_CHROME_LIGHT[name]))
+                if distance(rgb, WINDOW_CHROME_LIGHT[best]) <= 7:
+                    if best == "toolbar":
+                        result["toolbar_pixels"] += 1
+                    elif x >= address_left:
+                        if best in ("address", "address_hover") and address_inner_top <= y < address_inner_bottom:
+                            result["address_field_pixels"] += 1
+                        elif best in ("address_border", "accent"):
+                            result["address_border_pixels"] += 1
+                if dark:
+                    result["toolbar_ink_pixels"] += 1
+    result["chrome_ink_pixels"] = result["tab_ink_pixels"] + result["toolbar_ink_pixels"]
     return result
 
 
 def window_content_ready(measurement):
+    # Preserve each original threshold and require separated chrome geometry:
+    # visible text/icons in both rows, a distinct toolbar and address outline.
     return (measurement["fixture_green_pixels"] >= 300
             and measurement["tab_strip_pixels"] >= 200
             and measurement["address_field_pixels"] >= 200
-            and measurement["chrome_ink_pixels"] >= 30)
-
+            and measurement["chrome_ink_pixels"] >= 30
+            and measurement["toolbar_pixels"] >= 200
+            and measurement["address_border_pixels"] >= 200
+            and measurement["tab_ink_pixels"] >= 30
+            and measurement["toolbar_ink_pixels"] >= 30)
 
 MACOS_WINDOW_ID_SWIFT = """import Foundation
 import CoreGraphics
