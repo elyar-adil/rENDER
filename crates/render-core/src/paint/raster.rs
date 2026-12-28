@@ -629,6 +629,21 @@ pub struct GlyphMask {
 pub trait GlyphMaskProvider: Sync {
     fn mask(&self, font: FontInstanceId, glyph: GlyphId, font_size: f32) -> Option<GlyphMask>;
 
+    /// Returns an already cached, immutable mask for bounded parallel raster
+    /// work, without generating new coverage or mutating the provider.
+    ///
+    /// The returned mask must be exactly what `shared_mask` would return for
+    /// these keys. Providers which cannot guarantee a stable read-only cache
+    /// leave the default refusal; the compositor keeps their serial path.
+    fn cached_mask_for_parallel(
+        &self,
+        _font: FontInstanceId,
+        _glyph: GlyphId,
+        _font_size: f32,
+    ) -> Option<Arc<GlyphMask>> {
+        None
+    }
+
     /// Returns a shareable glyph mask for raster hot paths.
     ///
     /// Providers that do not maintain their own shared cache retain the
@@ -683,6 +698,14 @@ pub struct CpuRasterOutput {
 pub trait RasterControl: Sync {
     #[must_use]
     fn is_cancelled(&self) -> bool;
+
+    /// Whether concurrent polling from two raster inputs observes one
+    /// coherent, monotonic cancellation state. Custom controls opt in only
+    /// when that is safe; the default keeps their polling serial.
+    #[must_use]
+    fn supports_parallel_checks(&self) -> bool {
+        false
+    }
 }
 
 /// The default control used by the legacy, infallible raster APIs.
@@ -692,6 +715,10 @@ pub struct NoRasterCancellation;
 impl RasterControl for NoRasterCancellation {
     fn is_cancelled(&self) -> bool {
         false
+    }
+
+    fn supports_parallel_checks(&self) -> bool {
+        true
     }
 }
 
@@ -1266,6 +1293,13 @@ struct ClipRegion {
 }
 
 const MAX_CLIP_SHAPES: usize = 16;
+// The helper only accepts balanced clip stacks of this depth. The Vec
+// reserve uses twice the maximum live entries to cover geometric growth.
+pub(super) const PARALLEL_BAND_MAX_CLIP_DEPTH: usize = 16;
+
+pub(super) const fn parallel_clip_storage_bound() -> usize {
+    (PARALLEL_BAND_MAX_CLIP_DEPTH + 1) * 2 * size_of::<ClipRegion>()
+}
 /// Offscreen surfaces kept for reuse between sibling stacking contexts. Each
 /// is one viewport at physical resolution, so the bound is deliberately small.
 const MAX_POOLED_LAYERS: usize = 4;

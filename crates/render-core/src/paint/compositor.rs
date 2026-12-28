@@ -47,6 +47,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::image::ImageResources;
@@ -54,14 +55,15 @@ use crate::layout::{PhysicalPoint, PhysicalRect, PhysicalSize, StickyConstraint}
 
 use super::color::Color;
 use super::display_list::{
-    BlendMode, ClipShape, DisplayCommand, DisplayItem, DisplayList, FilterEffect, MaskLayer,
-    PaintCoordinateSpace, Transform2D,
+    BlendMode, ClipShape, DisplayCommand, DisplayItem, DisplayList, FilterEffect, FontInstanceId,
+    GlyphId, MaskLayer, PaintCoordinateSpace, Transform2D,
 };
 use super::raster::{
-    CpuRasterOutput, CpuRasterizer, FilterOutset, GlyphMaskProvider, RasterCancelled,
-    RasterControl, Surface, apply_layer_effects, clip_shape_bounds, composite_cached_surface,
-    composite_surface, composite_surface_with_clip_shapes, composite_surface_with_source_clip,
-    filter_outset, translate_clip_shape,
+    CpuRasterOutput, CpuRasterizer, FilterOutset, GlyphMask, GlyphMaskProvider,
+    PARALLEL_BAND_MAX_CLIP_DEPTH, RasterCancelled, RasterControl, Surface, apply_layer_effects,
+    clip_shape_bounds, composite_cached_surface, composite_surface,
+    composite_surface_with_clip_shapes, composite_surface_with_source_clip, filter_outset,
+    parallel_clip_storage_bound, translate_clip_shape,
 };
 use super::sticky::sticky_displacement;
 
@@ -190,9 +192,181 @@ pub struct CompositorStats {
     pub cached_bytes: usize,
     /// Surfaces dropped to make room since the cache was built.
     pub evicted_bands: u64,
+    /// Cold band pairs actually started with a scoped helper.
+    pub parallel_band_pairs: u64,
 }
 
 type BandKey = (u8, usize, u32);
+
+// A single scoped helper across all compositor caches in this process. The
+// permit stays held until the prefetched surface is consumed or discarded,
+// not merely until its helper thread joins.
+const MAX_COLD_BAND_EXTRA_BYTES: usize = 8 * 1024 * 1024;
+const COLD_BAND_HELPER_STACK: usize = 512 * 1024;
+const MIN_PARALLEL_BAND_BYTES: usize = 512 * 1024;
+const MAX_PARALLEL_CACHED_GLYPHS: usize = 512;
+const MAX_PARALLEL_PREFLIGHT_ITEMS: usize = 4096;
+const MAX_PARALLEL_PREFLIGHT_GLYPHS: usize = 65_536;
+const GLYPH_SNAPSHOT_ENTRY_RESERVE: usize = 256;
+const PARALLEL_FIXED_METADATA_RESERVE: usize = 64 * 1024;
+static COLD_BAND_HELPER_IN_USE: AtomicBool = AtomicBool::new(false);
+
+struct ColdBandPermit;
+
+impl ColdBandPermit {
+    fn try_acquire() -> Option<Self> {
+        COLD_BAND_HELPER_IN_USE
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ColdBandPermit {
+    fn drop(&mut self) {
+        COLD_BAND_HELPER_IN_USE.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParallelBandInput {
+    viewport: PhysicalSize,
+    origin: PhysicalPoint,
+}
+
+struct ParallelBandPair {
+    permit: ColdBandPermit,
+    first: Result<CpuRasterOutput, RasterCancelled>,
+    second: Result<CpuRasterOutput, RasterCancelled>,
+}
+
+struct PrefetchedBand {
+    key: BandKey,
+    raster: Result<CpuRasterOutput, RasterCancelled>,
+    _permit: ColdBandPermit,
+}
+
+// Only ordinary paint commands without effect surfaces or image resampling
+// qualify. Reserve the helper's stack, bounded clip stack and cached-mask map
+// before allocating its one extra surface. Cached glyph coverage is shared,
+// not copied; no new glyph-cache allocation or missing-glyph diagnostic is
+// permitted on this path.
+fn parallel_band_size_allowed(viewport: PhysicalSize) -> bool {
+    let Some(pixel_bytes) = usize::try_from(ceil_to_u32(viewport.width))
+        .ok()
+        .and_then(|width| {
+            usize::try_from(ceil_to_u32(viewport.height))
+                .ok()
+                .and_then(|height| width.checked_mul(height))
+        })
+        .and_then(|pixels| pixels.checked_mul(size_of::<Color>()))
+    else {
+        return false;
+    };
+    let reserve = COLD_BAND_HELPER_STACK
+        + parallel_clip_storage_bound()
+        + MAX_PARALLEL_CACHED_GLYPHS * GLYPH_SNAPSHOT_ENTRY_RESERVE
+        + PARALLEL_FIXED_METADATA_RESERVE;
+    pixel_bytes >= MIN_PARALLEL_BAND_BYTES
+        && pixel_bytes
+            .checked_add(reserve)
+            .is_some_and(|bytes| bytes <= MAX_COLD_BAND_EXTRA_BYTES)
+}
+
+type ParallelGlyphKey = (FontInstanceId, GlyphId, u32);
+
+struct ParallelGlyphSnapshot {
+    masks: HashMap<ParallelGlyphKey, Arc<GlyphMask>>,
+}
+
+impl GlyphMaskProvider for ParallelGlyphSnapshot {
+    fn mask(&self, font: FontInstanceId, glyph: GlyphId, font_size: f32) -> Option<GlyphMask> {
+        self.shared_mask(font, glyph, font_size)
+            .map(|mask| (*mask).clone())
+    }
+
+    fn shared_mask(
+        &self,
+        font: FontInstanceId,
+        glyph: GlyphId,
+        font_size: f32,
+    ) -> Option<Arc<GlyphMask>> {
+        self.masks
+            .get(&(font, glyph, font_size.to_bits()))
+            .map(Arc::clone)
+    }
+}
+
+fn parallel_glyph_snapshot(
+    items: &[DisplayItem],
+    glyphs: &dyn GlyphMaskProvider,
+    control: Option<&dyn RasterControl>,
+) -> Option<ParallelGlyphSnapshot> {
+    use crate::css::properties::BorderStyle;
+
+    if items.len() > MAX_PARALLEL_PREFLIGHT_ITEMS {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut glyph_count = 0_usize;
+    let mut masks = HashMap::new();
+    for item in items {
+        if control.is_some_and(RasterControl::is_cancelled) {
+            return None;
+        }
+        match &item.command {
+            DisplayCommand::SolidRect { .. }
+            | DisplayCommand::TextDecoration(_)
+            | DisplayCommand::ListMarker(_)
+            | DisplayCommand::LinearGradient(_)
+            | DisplayCommand::RadialGradient(_)
+            | DisplayCommand::ConicGradient(_) => {}
+            DisplayCommand::Border(border)
+                if border.styles.iter().all(|style| {
+                    matches!(
+                        style,
+                        BorderStyle::None | BorderStyle::Hidden | BorderStyle::Solid
+                    )
+                }) => {}
+            DisplayCommand::PushClip(_) => {
+                depth += 1;
+                if depth > PARALLEL_BAND_MAX_CLIP_DEPTH {
+                    return None;
+                }
+            }
+            DisplayCommand::PopClip => depth = depth.checked_sub(1)?,
+            DisplayCommand::GlyphRun(run) => {
+                glyph_count = glyph_count.checked_add(run.glyphs.len())?;
+                if glyph_count > MAX_PARALLEL_PREFLIGHT_GLYPHS {
+                    return None;
+                }
+                for (index, glyph) in run.glyphs.iter().enumerate() {
+                    if index.is_multiple_of(128) && control.is_some_and(RasterControl::is_cancelled)
+                    {
+                        return None;
+                    }
+                    let key = (run.font, glyph.glyph, run.font_size.to_bits());
+                    let at_limit = masks.len() >= MAX_PARALLEL_CACHED_GLYPHS;
+                    if let std::collections::hash_map::Entry::Vacant(entry) = masks.entry(key) {
+                        if at_limit {
+                            return None;
+                        }
+                        let mask = glyphs.cached_mask_for_parallel(
+                            run.font,
+                            glyph.glyph,
+                            run.font_size,
+                        )?;
+                        entry.insert(mask);
+                    }
+                }
+            }
+            // No provider side effects, unbounded image/shadow scratch,
+            // stacking scopes, or diagnostic-bearing commands in a helper.
+            _ => return None,
+        }
+    }
+    (depth == 0).then_some(ParallelGlyphSnapshot { masks })
+}
 
 /// At 1920 pixels wide, 64 MiB holds seventeen full-height document bands.
 /// Bound metadata separately for scenes with many small layers.
@@ -945,6 +1119,8 @@ impl CompositorCache {
         let band_count = (source_height / band_height as f32).ceil().max(0.0) as u32;
         let last = last.min(band_count);
         let mut rasterized = 0_u32;
+        let mut prefetched: Option<PrefetchedBand> = None;
+        let mut parallel_refused = false;
         for band in first..last {
             if control.is_some_and(RasterControl::is_cancelled) {
                 break;
@@ -1007,16 +1183,71 @@ impl CompositorCache {
                     && !clips.is_empty()
                     && sticky.is_none()
                     && deferred_clip_shapes.is_none();
-                let Ok(raster) = self.rasterize_cache_input(
-                    start,
-                    end,
-                    band_size,
-                    raster_origin,
-                    glyphs,
-                    images,
-                    if bake_clips { clips } else { &[] },
-                    control,
-                ) else {
+                let mut raster = prefetched
+                    .take()
+                    .and_then(|next| (next.key == key).then_some(next.raster));
+                if raster.is_none()
+                    && !parallel_refused
+                    && kind == 0
+                    && space == PaintCoordinateSpace::Document
+                    && transform.is_identity()
+                    && opacity >= 1.0
+                    && sticky.is_none()
+                    && clips.is_empty()
+                    && !self.exact_alpha
+                {
+                    let next_band = band.saturating_add(1);
+                    let next_key = (kind, index, next_band);
+                    if next_band < last
+                        && !state.bands.entries.contains_key(&next_key)
+                        && !state.direct_bands.contains(&next_key)
+                    {
+                        let next_y = next_band as f32 * self.band_height as f32;
+                        let next_size = PhysicalSize {
+                            width: source_width,
+                            height: (source_height - next_y)
+                                .min(self.band_height as f32)
+                                .max(0.0),
+                        };
+                        let first = ParallelBandInput {
+                            viewport: band_size,
+                            origin: raster_origin,
+                        };
+                        let second = ParallelBandInput {
+                            viewport: next_size,
+                            origin: PhysicalPoint {
+                                x: bounds.origin.x,
+                                y: bounds.origin.y + next_y,
+                            },
+                        };
+                        if let Some(pair) = self
+                            .try_rasterize_parallel_pair(start, end, first, second, glyphs, control)
+                        {
+                            state.stats.parallel_band_pairs =
+                                state.stats.parallel_band_pairs.saturating_add(1);
+                            raster = Some(pair.first);
+                            prefetched = Some(PrefetchedBand {
+                                key: next_key,
+                                raster: pair.second,
+                                _permit: pair.permit,
+                            });
+                        } else {
+                            parallel_refused = true;
+                        }
+                    }
+                }
+                let Ok(raster) = raster.unwrap_or_else(|| {
+                    self.rasterize_cache_input(
+                        start,
+                        end,
+                        band_size,
+                        raster_origin,
+                        glyphs,
+                        images,
+                        if bake_clips { clips } else { &[] },
+                        control,
+                    )
+                }) else {
                     break;
                 };
                 if control.is_some_and(RasterControl::is_cancelled) {
@@ -1150,6 +1381,69 @@ impl CompositorCache {
             }
         }
         rasterized
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "two immutable cache inputs share one display range, font provider and cancellation token"
+    )]
+    fn try_rasterize_parallel_pair(
+        &self,
+        start: usize,
+        end: usize,
+        first: ParallelBandInput,
+        second: ParallelBandInput,
+        glyphs: &dyn GlyphMaskProvider,
+        control: Option<&dyn RasterControl>,
+    ) -> Option<ParallelBandPair> {
+        if std::thread::available_parallelism().ok()?.get() < 2
+            || !parallel_band_size_allowed(first.viewport)
+            || !parallel_band_size_allowed(second.viewport)
+            || control.is_some_and(|control| !control.supports_parallel_checks())
+        {
+            return None;
+        }
+        let permit = ColdBandPermit::try_acquire()?;
+        let snapshot =
+            parallel_glyph_snapshot(&self.display_list.items()[start..end], glyphs, control)?;
+        let (first, second) = std::thread::scope(|scope| {
+            let helper = std::thread::Builder::new()
+                .name("render-cold-band".to_owned())
+                .stack_size(COLD_BAND_HELPER_STACK)
+                .spawn_scoped(scope, || {
+                    self.rasterize_cache_input(
+                        start,
+                        end,
+                        second.viewport,
+                        second.origin,
+                        &snapshot,
+                        None,
+                        &[],
+                        control,
+                    )
+                })
+                .ok()?;
+            let first = self.rasterize_cache_input(
+                start,
+                end,
+                first.viewport,
+                first.origin,
+                &snapshot,
+                None,
+                &[],
+                control,
+            );
+            let second = match helper.join() {
+                Ok(result) => result,
+                Err(payload) => std::panic::resume_unwind(payload),
+            };
+            Some((first, second))
+        })?;
+        Some(ParallelBandPair {
+            permit,
+            first,
+            second,
+        })
     }
 
     /// Paint one complete cache input, with the same inherited clips and
@@ -3951,5 +4245,228 @@ mod tests {
             assert_eq!(cache.stats().frames, 1);
             assert_eq!(cache.stats().cached_bytes, resumed_stats.cached_bytes);
         }
+    }
+    struct ReadyParallelGlyphs {
+        mask: Arc<crate::paint::GlyphMask>,
+    }
+
+    impl crate::paint::GlyphMaskProvider for ReadyParallelGlyphs {
+        fn mask(
+            &self,
+            _font: crate::paint::FontInstanceId,
+            glyph: crate::paint::GlyphId,
+            _font_size: f32,
+        ) -> Option<crate::paint::GlyphMask> {
+            (glyph.0 == 65).then(|| (*self.mask).clone())
+        }
+
+        fn shared_mask(
+            &self,
+            _font: crate::paint::FontInstanceId,
+            glyph: crate::paint::GlyphId,
+            _font_size: f32,
+        ) -> Option<Arc<crate::paint::GlyphMask>> {
+            (glyph.0 == 65).then(|| Arc::clone(&self.mask))
+        }
+
+        fn cached_mask_for_parallel(
+            &self,
+            font: crate::paint::FontInstanceId,
+            glyph: crate::paint::GlyphId,
+            font_size: f32,
+        ) -> Option<Arc<crate::paint::GlyphMask>> {
+            self.shared_mask(font, glyph, font_size)
+        }
+    }
+
+    fn ready_parallel_glyphs() -> ReadyParallelGlyphs {
+        ReadyParallelGlyphs {
+            mask: Arc::new(crate::paint::GlyphMask {
+                width: 4,
+                height: 4,
+                left: 0,
+                top: 4,
+                coverage: vec![255; 16],
+            }),
+        }
+    }
+
+    fn parallel_glyph_item(glyph: u32, bounds: PhysicalRect) -> DisplayItem {
+        use crate::paint::{FontInstanceId, GlyphId, GlyphInstance, GlyphRun};
+        item(
+            1,
+            bounds,
+            DisplayCommand::GlyphRun(GlyphRun {
+                font: FontInstanceId(0),
+                font_size: 12.0,
+                color: Color::BLACK,
+                glyphs: (0..128)
+                    .map(|index| GlyphInstance {
+                        glyph: GlyphId(glyph),
+                        position: PhysicalPoint {
+                            x: 10.0 + f32::from(u16::try_from(index % 16).unwrap()) * 5.0,
+                            y: 20.0 + f32::from(u16::try_from(index / 16).unwrap()) * 120.0,
+                        },
+                        advance: 5.0,
+                    })
+                    .collect(),
+            }),
+        )
+    }
+
+    #[test]
+    fn parallel_band_memory_cap_and_immutable_glyph_snapshot_refusals() {
+        use super::{parallel_band_size_allowed, parallel_glyph_snapshot};
+        assert!(parallel_band_size_allowed(PhysicalSize {
+            width: 2560.0,
+            height: 512.0,
+        }));
+        assert!(!parallel_band_size_allowed(PhysicalSize {
+            width: 4096.0,
+            height: 512.0,
+        }));
+        assert!(!parallel_band_size_allowed(PhysicalSize {
+            width: 40.0,
+            height: 40.0,
+        }));
+
+        let glyphs = ready_parallel_glyphs();
+        let bounds = PhysicalRect::new(0.0, 0.0, 1024.0, 1000.0);
+        let present = parallel_glyph_item(65, bounds);
+        let snapshot = parallel_glyph_snapshot(std::slice::from_ref(&present), &glyphs, None)
+            .expect("all glyph keys are already cached");
+        assert_eq!(snapshot.masks.len(), 1);
+        assert!(Arc::ptr_eq(
+            snapshot.masks.values().next().unwrap(),
+            &glyphs.mask
+        ));
+        assert!(parallel_glyph_snapshot(&[present], &NoGlyphMasks, None).is_none());
+        assert!(
+            parallel_glyph_snapshot(&[parallel_glyph_item(66, bounds)], &glyphs, None).is_none()
+        );
+        assert!(
+            parallel_glyph_snapshot(&[item(0, bounds, DisplayCommand::PopClip)], &glyphs, None)
+                .is_none()
+        );
+        assert!(
+            parallel_glyph_snapshot(
+                &[item(
+                    0,
+                    bounds,
+                    DisplayCommand::PushStackingContext(context(Transform2D::default(), 0.5))
+                )],
+                &glyphs,
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn paired_cold_inputs_preserve_full_pixels_cache_order_and_scroll() {
+        struct SerialGlyphs<'a>(&'a ReadyParallelGlyphs);
+        impl crate::paint::GlyphMaskProvider for SerialGlyphs<'_> {
+            fn mask(
+                &self,
+                font: crate::paint::FontInstanceId,
+                glyph: crate::paint::GlyphId,
+                size: f32,
+            ) -> Option<crate::paint::GlyphMask> {
+                crate::paint::GlyphMaskProvider::mask(self.0, font, glyph, size)
+            }
+            fn shared_mask(
+                &self,
+                font: crate::paint::FontInstanceId,
+                glyph: crate::paint::GlyphId,
+                size: f32,
+            ) -> Option<Arc<crate::paint::GlyphMask>> {
+                crate::paint::GlyphMaskProvider::shared_mask(self.0, font, glyph, size)
+            }
+        }
+        let viewport = PhysicalSize {
+            width: 1024.0,
+            height: 768.0,
+        };
+        let bounds = PhysicalRect::new(0.0, 0.0, 1024.0, 1800.0);
+        let items = vec![
+            item(
+                0,
+                bounds,
+                rect(0.0, 0.0, 1024.0, 1800.0, Color::rgb(240, 245, 251)),
+            ),
+            parallel_glyph_item(65, bounds),
+        ];
+        let display = Arc::new(list(viewport, items));
+        let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+            .expect("ordinary document bands");
+        let glyphs = ready_parallel_glyphs();
+        let serial = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+            .expect("serial control");
+        let serial_glyphs = SerialGlyphs(&glyphs);
+        for y in [0.0, 200.0, 1024.0, 1400.0, 0.0] {
+            let offset = PhysicalPoint { x: 0.0, y };
+            let expected =
+                CpuRasterizer.rasterize_viewport(display.as_ref(), Color::WHITE, &glyphs, offset);
+            let actual = cache.render(offset, &glyphs, None, None);
+            let sequential = serial.render(offset, &serial_glyphs, None, None);
+            assert_eq!(actual, expected);
+            assert_eq!(actual, sequential);
+            let mut parallel_stats = cache.stats();
+            let serial_stats = serial.stats();
+            parallel_stats.parallel_band_pairs = 0;
+            assert_eq!(parallel_stats, serial_stats, "exact ordered cache work");
+        }
+        eprintln!(
+            "actual scoped cold pairs: {}",
+            cache.stats().parallel_band_pairs
+        );
+    }
+
+    #[test]
+    fn cancellation_of_paired_cold_inputs_leaves_no_partial_band() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CancelRows(AtomicUsize);
+        impl crate::paint::RasterControl for CancelRows {
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed) >= 12
+            }
+            fn supports_parallel_checks(&self) -> bool {
+                true
+            }
+        }
+        let viewport = PhysicalSize {
+            width: 1024.0,
+            height: 768.0,
+        };
+        let bounds = PhysicalRect::new(0.0, 0.0, 1024.0, 1600.0);
+        let display = Arc::new(list(
+            viewport,
+            vec![item(
+                0,
+                bounds,
+                rect(0.0, 0.0, 1024.0, 1600.0, Color::BLACK),
+            )],
+        ));
+        let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE).unwrap();
+        let control = CancelRows(AtomicUsize::new(0));
+        let _cancelled = cache.render(
+            PhysicalPoint::default(),
+            &NoGlyphMasks,
+            None,
+            Some(&control),
+        );
+        let stats = cache.stats();
+        assert_eq!(stats.frames, 0);
+        assert_eq!(stats.cached_bands, 0);
+        assert_eq!(stats.cached_bytes, 0);
+        assert_eq!(stats.bands_rasterized, 0);
+        let actual = cache.render(PhysicalPoint::default(), &NoGlyphMasks, None, None);
+        let expected = CpuRasterizer.rasterize_viewport(
+            display.as_ref(),
+            Color::WHITE,
+            &NoGlyphMasks,
+            PhysicalPoint::default(),
+        );
+        assert_eq!(actual, expected);
     }
 }

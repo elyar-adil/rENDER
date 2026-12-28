@@ -264,6 +264,10 @@ impl RasterControl for WorkerRasterControl<'_> {
         fractional_tests::before_raster_cancel_check(self.probe_tab);
         self.cancellation.is_cancelled()
     }
+
+    fn supports_parallel_checks(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]

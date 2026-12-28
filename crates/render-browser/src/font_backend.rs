@@ -1858,6 +1858,16 @@ impl GlyphMaskProvider for SystemFontBackend {
             .map(|mask| (*mask).clone())
     }
 
+    fn cached_mask_for_parallel(
+        &self,
+        font: FontInstanceId,
+        glyph: GlyphId,
+        font_size: f32,
+    ) -> Option<Arc<GlyphMask>> {
+        let key = (font, glyph, font_size.to_bits());
+        self.glyph_cache.lock().ok()?.get(&key).map(Arc::clone)
+    }
+
     fn shared_mask(
         &self,
         font: FontInstanceId,
