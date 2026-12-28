@@ -91,7 +91,7 @@ pub struct DynamicModuleUnit {
 
 #[derive(Clone, Debug)]
 pub(super) struct PendingModuleImportState {
-    promise: usize,
+    pub(super) promise: usize,
     object: ObjectId,
     phase: ImportPhase,
 }

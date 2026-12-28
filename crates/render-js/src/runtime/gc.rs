@@ -141,8 +141,13 @@ pub(super) fn mark_promise(
     runtime: &JsRuntime,
     marked: &mut [bool],
     work: &mut Vec<ObjectId>,
+    marked_promises: &mut [bool],
     promise_index: usize,
 ) {
+    let Some(marked_promise) = marked_promises.get_mut(promise_index) else {
+        return;
+    };
+    *marked_promise = true;
     let Some(promise) = runtime.promises.get(promise_index) else {
         return;
     };
@@ -160,7 +165,7 @@ pub(super) fn mark_promise(
             mark_object(runtime, marked, work, handler);
         }
         if let Some(capability) = &reaction.capability {
-            mark_capability(runtime, marked, work, capability);
+            mark_capability(runtime, marked, work, marked_promises, capability);
         }
     }
 }
@@ -171,10 +176,17 @@ fn mark_capability(
     runtime: &JsRuntime,
     marked: &mut [bool],
     work: &mut Vec<ObjectId>,
+    marked_promises: &mut [bool],
     capability: &PromiseCapability,
 ) {
     match capability {
-        PromiseCapability::Record { object, .. } => {
+        PromiseCapability::Record { object, promise } => {
+            // Capabilities also carry the bare record index. Preserve its
+            // payload even while the wrapper is being queued; its reachable
+            // wrapper will trace the actual graph through mark_host.
+            if let Some(live) = marked_promises.get_mut(*promise) {
+                *live = true;
+            }
             mark_object(runtime, marked, work, *object);
         }
         PromiseCapability::Functions { resolve, reject } => {
@@ -189,6 +201,7 @@ pub(super) fn mark_host(
     marked: &mut [bool],
     work: &mut Vec<ObjectId>,
     marked_environments: &mut BTreeSet<usize>,
+    marked_promises: &mut [bool],
     host: &ObjectHost,
 ) {
     match host {
@@ -334,13 +347,16 @@ pub(super) fn mark_host(
                 mark_value(runtime, marked, work, completion);
             }
             if let Some(disposal) = &state.disposal {
-                mark_promise(runtime, marked, work, disposal.promise);
+                mark_promise(runtime, marked, work, marked_promises, disposal.promise);
             }
         }
         ObjectHost::DisposeAwaitResume { stack, .. } => {
             mark_object(runtime, marked, work, *stack);
         }
-        ObjectHost::DynamicImportLinked { object, .. } => {
+        ObjectHost::DynamicImportLinked {
+            object, promise, ..
+        } => {
+            mark_promise(runtime, marked, work, marked_promises, *promise);
             mark_object(runtime, marked, work, *object);
         }
         ObjectHost::Arguments(Some(map)) => {
@@ -366,6 +382,7 @@ pub(super) fn mark_host(
             // Pending `play()` promises stay reachable until the media load
             // settles, mirroring the fetch-transfer target roots below.
             for play_promise in &state.pending_play_promises {
+                mark_promise(runtime, marked, work, marked_promises, play_promise.record);
                 mark_object(runtime, marked, work, play_promise.object);
             }
         }
@@ -407,7 +424,7 @@ pub(super) fn mark_host(
             }
         }
         ObjectHost::Promise(index) | ObjectHost::PromiseSettler { promise: index, .. } => {
-            mark_promise(runtime, marked, work, *index);
+            mark_promise(runtime, marked, work, marked_promises, *index);
         }
         ObjectHost::AsyncFromSyncIterator { iterator, next } => {
             mark_object(runtime, marked, work, *iterator);
@@ -527,6 +544,7 @@ impl JsRuntime {
             return 0;
         }
         let mut marked = vec![false; total];
+        let mut marked_promises = vec![false; self.promises.len()];
         let mut work: Vec<ObjectId> = Vec::new();
         let mut marked_environments: BTreeSet<usize> = BTreeSet::new();
         for root in self.realm.gc_identity_roots() {
@@ -597,6 +615,13 @@ impl JsRuntime {
         // An `Atomics.waitAsync` promise stays reachable until its waiter is
         // notified or times out, whether or not the script still holds it.
         for waiter in &self.atomics_waiters {
+            mark_promise(
+                self,
+                &mut marked,
+                &mut work,
+                &mut marked_promises,
+                waiter.promise,
+            );
             mark_object(self, &mut marked, &mut work, waiter.promise_object);
         }
         for observer in &self.intersection_observers {
@@ -615,16 +640,36 @@ impl JsRuntime {
         // a late settle still reaches registered reactions and callbacks.
         for state in self.dom_video_states.values() {
             for promise in &state.pending_play_promises {
+                mark_promise(
+                    self,
+                    &mut marked,
+                    &mut work,
+                    &mut marked_promises,
+                    promise.record,
+                );
                 mark_object(self, &mut marked, &mut work, promise.object);
             }
         }
         for target in self.pending_fetch_targets.values() {
             mark_object(self, &mut marked, &mut work, *target);
         }
+        // Also keep the bare host record IDs, not just their wrappers.
+        for &promise in self.pending_fetch_promises.values() {
+            mark_promise(self, &mut marked, &mut work, &mut marked_promises, promise);
+        }
         // The same lifetime rule for asynchronous dynamic imports: their
         // promise object must survive until the embedding resolves or rejects.
         for target in self.pending_module_targets.values() {
             mark_object(self, &mut marked, &mut work, *target);
+        }
+        for import in self.pending_module_imports.values() {
+            mark_promise(
+                self,
+                &mut marked,
+                &mut work,
+                &mut marked_promises,
+                import.promise,
+            );
         }
         // A pending promise's reaction list is the only reference to the
         // `AsyncResume` callback that continues an async function. The promise
@@ -637,7 +682,7 @@ impl JsRuntime {
                 continue;
             };
             if matches!(record.state, PromiseState::Pending) && !record.reactions.is_empty() {
-                mark_promise(self, &mut marked, &mut work, index);
+                mark_promise(self, &mut marked, &mut work, &mut marked_promises, index);
             }
         }
         for microtask in &self.pending_microtasks[self.microtask_cursor..] {
@@ -670,7 +715,13 @@ impl JsRuntime {
                     }
                     mark_value(self, &mut marked, &mut work, argument);
                     if let Some(capability) = capability {
-                        mark_capability(self, &mut marked, &mut work, capability);
+                        mark_capability(
+                            self,
+                            &mut marked,
+                            &mut work,
+                            &mut marked_promises,
+                            capability,
+                        );
                     }
                 }
             }
@@ -687,13 +738,16 @@ impl JsRuntime {
                 mark_object(self, &mut marked, &mut work, namespace);
             }
             if let Some(promise) = record.top_level_capability {
-                mark_promise(self, &mut marked, &mut work, promise);
+                mark_promise(self, &mut marked, &mut work, &mut marked_promises, promise);
             }
         }
         // A suspended generator or async function is kept alive by its saved
         // scope chain, which also holds the hidden bindings that stand in for
         // its registers. (A running one is covered by `self.environment`.)
         for coroutine in self.coroutines.iter().flatten() {
+            if let Some(promise) = coroutine.gc_result_promise() {
+                mark_promise(self, &mut marked, &mut work, &mut marked_promises, promise);
+            }
             for environment in &coroutine.environment {
                 mark_environment(
                     self,
@@ -711,7 +765,13 @@ impl JsRuntime {
                 let (Resume::Next(value) | Resume::Throw(value) | Resume::Return(value)) =
                     &request.completion;
                 mark_value(self, &mut marked, &mut work, value);
-                mark_promise(self, &mut marked, &mut work, request.promise);
+                mark_promise(
+                    self,
+                    &mut marked,
+                    &mut work,
+                    &mut marked_promises,
+                    request.promise,
+                );
             }
         }
         // Collecting mid-execution must also treat the active scopes as
@@ -780,6 +840,7 @@ impl JsRuntime {
                     &mut marked,
                     &mut work,
                     &mut marked_environments,
+                    &mut marked_promises,
                     &current.host,
                 );
                 if matches!(
@@ -827,6 +888,22 @@ impl JsRuntime {
                 .live_slot(*object)
                 .is_some_and(|slot| marked[slot])
         });
+        // Settled records may outlive their last wrapper, resolver and host
+        // capability. In particular a record holding the text of a completed
+        // fetch keeps that string alive even after its JS object is swept.
+        // Preserve its index and settled kind: delayed requests must remain
+        // no-ops, never resolve a reused record. Pending records and any
+        // record with outstanding reactions are conservatively left intact.
+        for (record, is_live) in self.promises.iter_mut().zip(marked_promises) {
+            if !is_live && record.reactions.is_empty() {
+                match &mut record.state {
+                    PromiseState::Fulfilled(value) | PromiseState::Rejected(value) => {
+                        *value = JsValue::Undefined;
+                    }
+                    PromiseState::Pending => {}
+                }
+            }
+        }
         let before = self.realm.object_count();
         let reclaimed = self.realm.sweep_unmarked(
             &marked,
@@ -882,6 +959,94 @@ impl JsRuntime {
 mod tests {
     use super::{JsRuntime, JsValue};
     use render_html::parse_document;
+
+    #[test]
+    fn settled_promises_reclaim_only_unreachable_payloads_without_reusing_ids() {
+        use super::PromiseState;
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                r#"
+            var live = Promise.resolve("kept");
+            var rejected = Promise.reject("reason");
+            var resolver;
+            var pending = new Promise(r => { resolver = r; });
+        "#,
+            )
+            .unwrap();
+        let first_dead = runtime.promises.len();
+        runtime
+            .execute(
+                &mut dom,
+                r#"
+            (function() {
+                for (let i = 0; i < 256; i++) {
+                    Promise.resolve("dead-" + i);
+                    Promise.reject("dead-error-" + i);
+                }
+            })();
+        "#,
+            )
+            .unwrap();
+        let end_dead = runtime.promises.len();
+        assert_eq!(end_dead - first_dead, 512);
+        for _ in 0..2 {
+            runtime.collect_garbage();
+            assert_eq!(runtime.promises.len(), end_dead);
+            for (i, promise) in runtime.promises[first_dead..end_dead].iter().enumerate() {
+                if i % 2 == 0 {
+                    assert!(matches!(
+                        promise.state,
+                        PromiseState::Fulfilled(JsValue::Undefined)
+                    ));
+                } else {
+                    assert!(matches!(
+                        promise.state,
+                        PromiseState::Rejected(JsValue::Undefined)
+                    ));
+                }
+            }
+        }
+        runtime.settle_promise(first_dead, &JsValue::Number(42.0), true);
+        assert!(matches!(
+            runtime.promises[first_dead].state,
+            PromiseState::Fulfilled(JsValue::Undefined)
+        ));
+        runtime
+            .execute(
+                &mut dom,
+                r#"
+            var thenValue, catchValue, finallyValue, awaitValue;
+            live.then(v => thenValue = v).finally(() => finallyValue = true);
+            rejected.catch(e => catchValue = e);
+            (async () => { awaitValue = await pending; })();
+            resolver("later");
+        "#,
+            )
+            .unwrap();
+        assert!(runtime.promises.len() > end_dead);
+        // Jobs may be queued and then collected before execution.
+        runtime.collect_garbage();
+        while let Some(job) = runtime.take_next_microtask() {
+            runtime.invoke_microtask(&mut dom, job).unwrap();
+            runtime.collect_garbage();
+        }
+        assert_eq!(
+            runtime
+                .execute(
+                    &mut dom,
+                    r#"
+            thenValue === "kept" && catchValue === "reason" &&
+            finallyValue === true && awaitValue === "later"
+        "#
+                )
+                .unwrap()
+                .value,
+            JsValue::Boolean(true)
+        );
+    }
 
     #[test]
     fn accessors_share_their_bindings_without_retaining_temporary_objects() {

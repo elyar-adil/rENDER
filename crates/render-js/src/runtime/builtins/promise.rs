@@ -258,22 +258,30 @@ impl JsRuntime {
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let Some(ObjectHost::Promise(promise)) = self.realm.host(receiver) else {
-            return Err(JsError::type_error("incompatible Promise method receiver"));
-        };
-        let on_fulfilled = callable_argument(arguments.first(), &self.realm);
-        let on_rejected = callable_argument(arguments.get(1), &self.realm);
-        let (index, object) = self.create_promise_record()?;
-        self.perform_then(
-            promise,
-            on_fulfilled,
-            on_rejected,
-            Some(PromiseCapability::Record {
-                promise: index,
-                object,
-            }),
-        )?;
-        Ok(JsValue::Object(object))
+        // This helper also enters from Rust await/iterator plumbing without
+        // a native call frame. Its receiver and handlers remain live across
+        // allocating the new result promise.
+        self.with_transient_roots(&[receiver], |runtime| {
+            for argument in arguments {
+                runtime.pin_value(argument);
+            }
+            let Some(ObjectHost::Promise(promise)) = runtime.realm.host(receiver) else {
+                return Err(JsError::type_error("incompatible Promise method receiver"));
+            };
+            let on_fulfilled = callable_argument(arguments.first(), &runtime.realm);
+            let on_rejected = callable_argument(arguments.get(1), &runtime.realm);
+            let (index, object) = runtime.create_promise_record()?;
+            runtime.perform_then(
+                promise,
+                on_fulfilled,
+                on_rejected,
+                Some(PromiseCapability::Record {
+                    promise: index,
+                    object,
+                }),
+            )?;
+            Ok(JsValue::Object(object))
+        })
     }
 
     /// `PerformPromiseThen(promise, onFulfilled, onRejected, resultCapability)`.

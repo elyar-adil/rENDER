@@ -168,6 +168,17 @@ pub(super) struct Coroutine {
     after_await: Option<AfterAwait>,
 }
 
+impl Coroutine {
+    /// An unfinished async activation still owns its result capability.
+    pub(super) fn gc_result_promise(&self) -> Option<usize> {
+        if self.state == CoState::Done {
+            None
+        } else {
+            self.promise
+        }
+    }
+}
+
 /// What a `finally` block must do when it ends.
 enum Pending {
     Normal,
@@ -322,12 +333,14 @@ impl JsRuntime {
                 self.realm.async_generator_object(id, generator_prototype),
             ));
         }
-        let (promise, result) = self.create_promise()?;
+        let (promise, object) = self.create_promise_record()?;
         if let Some(Some(coroutine)) = self.coroutines.get_mut(id) {
             coroutine.promise = Some(promise);
         }
-        self.async_continue(dom, id, Resume::Next(JsValue::Undefined));
-        Ok(result)
+        self.with_transient_roots(&[object], |runtime| {
+            runtime.async_continue(dom, id, Resume::Next(JsValue::Undefined));
+        });
+        Ok(JsValue::Object(object))
     }
 
     /// Run the body of an asynchronous module (ECMA-262 16.2.1.5.3.2 AsyncBlockStart):
@@ -480,14 +493,16 @@ impl JsRuntime {
         value: &JsValue,
     ) -> Result<(), JsError> {
         let promise = self.promise_resolve(dom, value)?;
-        self.ensure_heap_capacity(2)?;
-        let on_fulfilled = self.realm.async_resume(id, false);
-        let on_rejected = self.realm.async_resume(id, true);
-        self.perform_promise_then(
-            promise,
-            &[JsValue::Object(on_fulfilled), JsValue::Object(on_rejected)],
-        )?;
-        Ok(())
+        self.with_transient_roots(&[promise], |runtime| {
+            runtime.ensure_heap_capacity(2)?;
+            let on_fulfilled = runtime.realm.async_resume(id, false);
+            let on_rejected = runtime.realm.async_resume(id, true);
+            runtime.perform_promise_then(
+                promise,
+                &[JsValue::Object(on_fulfilled), JsValue::Object(on_rejected)],
+            )?;
+            Ok(())
+        })
     }
 
     /// ECMA-262 `PromiseResolve(%Promise%, value)`, including thenable adoption.
@@ -496,27 +511,28 @@ impl JsRuntime {
         dom: &mut Dom,
         value: &JsValue,
     ) -> Result<ObjectId, JsError> {
-        if let JsValue::Object(object) = value
-            && matches!(self.realm.host(*object), Some(ObjectHost::Promise(_)))
-        {
-            // ECMA-262 27.2.4.7.1: a promise is returned as it is only when its
-            // `constructor` is %Promise%; a subclass instance is wrapped.
-            let constructor = self.get_member(dom, *object, "constructor")?;
-            if let JsValue::Object(constructor) = constructor
-                && matches!(
-                    self.realm.host(constructor),
-                    Some(ObjectHost::PromiseConstructor)
-                )
+        self.with_transient_roots(&[], |runtime| {
+            runtime.pin_value(value);
+            if let JsValue::Object(object) = value
+                && matches!(runtime.realm.host(*object), Some(ObjectHost::Promise(_)))
             {
-                return Ok(*object);
+                // ECMA-262 27.2.4.7.1: a promise is returned as it is only when its
+                // `constructor` is %Promise%; a subclass instance is wrapped.
+                let constructor = runtime.get_member(dom, *object, "constructor")?;
+                if let JsValue::Object(constructor) = constructor
+                    && matches!(
+                        runtime.realm.host(constructor),
+                        Some(ObjectHost::PromiseConstructor)
+                    )
+                {
+                    return Ok(*object);
+                }
             }
-        }
-        let (index, wrapper) = self.create_promise()?;
-        let JsValue::Object(wrapper) = wrapper else {
-            unreachable!("create_promise returns a promise object");
-        };
-        self.resolve_promise_with(dom, index, value)?;
-        Ok(wrapper)
+            let (index, wrapper) = runtime.create_promise_record()?;
+            runtime.transient_roots.push(wrapper);
+            runtime.resolve_promise_with(dom, index, value)?;
+            Ok(wrapper)
+        })
     }
 
     // ------------------------------------------------------------------ driver
