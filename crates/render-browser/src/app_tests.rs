@@ -110,6 +110,7 @@ fn empty_render_frame(viewport: WindowSize<u32>, pixel: u32, revision: u64) -> P
         fragments: None,
         display_list: None,
         paint_scene: None,
+        paint_images: None,
         compositor: None,
         raster_background: Color::WHITE,
         content_height: 600.0,
@@ -1417,6 +1418,7 @@ fn script_inserted_stylesheet_is_discovered_after_initial_styles_resolve() {
             fragments: None,
             display_list: None,
             paint_scene: None,
+            paint_images: None,
             compositor: None,
             raster_background: Color::rgb(255, 255, 255),
             content_height: 0.0,
@@ -1482,6 +1484,7 @@ fn first_paint_waits_for_blocking_stylesheets() {
             fragments: None,
             display_list: None,
             paint_scene: None,
+            paint_images: None,
             compositor: None,
             raster_background: Color::rgb(255, 255, 255),
             content_height: 0.0,
@@ -1930,6 +1933,7 @@ fn gated_render_worker() -> (
                     fragments: None,
                     display_list: None,
                     paint_scene: None,
+                    paint_images: None,
                     compositor: None,
                     raster_background: Color::rgb(0xff, 0xff, 0xff),
                     content_height: height_css,
@@ -6982,4 +6986,235 @@ fn navigation_cancels_early_first_paint_fetches_without_blocking_replacement() {
     assert!(app.pages[&tab].style_sheets.is_empty());
     assert_eq!(app.pages[&tab].navigation.committed().title, "Replacement");
     assert_eq!(app.pages[&tab].script_runtime_errors, 0);
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one end-to-end decoded-frame, render-worker and retained compositor regression"
+)]
+fn native_decoded_video_round_clip_survives_retained_root_scroll() {
+    use render_core::image::{
+        DecodedImage, ImageLimits, ImageResourceKey, ImageSelectionContext, ImageSource,
+    };
+    const AVC: &[u8] = include_bytes!("../tests/fixtures/video-geometry-green.mp4");
+    let fonts = Arc::new(SystemFontBackend::load().unwrap());
+    let worker_fonts = Arc::clone(&fonts);
+    let loader = render_browser::font_faces::DocumentFontLoader::new();
+    let worker = crate::render_worker::PageRenderWorker::start(
+        RenderWorkerOptions::default(),
+        move |job, cancellation| {
+            crate::render_worker::process_page_render(job, cancellation, &worker_fonts, &loader)
+        },
+        || {},
+    )
+    .unwrap();
+    let (mut app, tab) = headless_app_with_render_worker(
+        "<!doctype html><style>html,body{margin:0;padding:0;background:white} #spacer{height:150px} #shell{margin:40px 60px;width:160px;height:90px;background:#e02020} video{display:block;width:160px;height:90px;border-radius:25px;object-fit:fill} #tail{height:1000px}</style><div id=spacer></div><div id=shell><video id=v src='https://example.test/green.mp4'></video></div><div id=tail></div>",
+        worker,
+        Arc::clone(&fonts),
+    );
+    app.compositor_worker =
+        Some(render_browser::compositor::start_compositor_worker(fonts, || {}).unwrap());
+    app.layout = Some(ChromeLayout::new(800, 600, 1.5, app.tabs.tabs()));
+    {
+        let page = &mut app.pages.get_mut(&tab).unwrap().page;
+        page.queue_script("document.getElementById('v').play()")
+            .unwrap();
+        page.pump_until_idle_without_render(Duration::ZERO).unwrap();
+        let requests = page.take_pending_fetch_requests();
+        assert_eq!(requests.len(), 1, "actual video fetch must be requested");
+        page.settle_fetch(
+            requests[0].id,
+            Ok(render_core::js::FetchOutcome {
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers: Vec::new(),
+                body: AVC.to_vec(),
+            }),
+        )
+        .unwrap();
+        page.pump_until_idle_without_render(Duration::ZERO).unwrap();
+        let node = find_id(page.document().dom(), "v");
+        let (_, images) = page.publish_render_resources();
+        let image = &images
+            .get_for_node(node)
+            .expect("actual decoded AVC published")
+            .image;
+        assert_eq!(image.intrinsic_size(), (160, 90));
+        assert!(images.video_frame_nodes().contains(&node));
+    }
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.dom_revision = page.page.document().dom().revision().as_u64();
+    app.schedule_page_render_for_tab(tab);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        app.poll_render_worker();
+        app.recover_unresolved_render_requests();
+        let page = &app.pages[&tab];
+        if page.committed_render.is_some() && page.expected_render.is_none() && !page.render_dirty {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "native video full frame did not commit"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let green = |pixel: u32| {
+        let r = (pixel >> 16) & 255;
+        let g = (pixel >> 8) & 255;
+        let b = pixel & 255;
+        g > 130 && g > r + 50 && g > b + 50
+    };
+    let check = |page: &PageState, top: usize, expected: usize, tolerance: usize| {
+        let width = page.surface_size.width as usize;
+        let pixel = |x: usize, y: usize| page.frame[y * width + x];
+        let mut mask_bounds = [usize::MAX, usize::MAX, 0, 0];
+        let mut count: usize = 0;
+        for (index, &value) in page.frame.iter().enumerate() {
+            if green(value) {
+                let (x, y) = (index % width, index / width);
+                mask_bounds = [
+                    mask_bounds[0].min(x),
+                    mask_bounds[1].min(y),
+                    mask_bounds[2].max(x + 1),
+                    mask_bounds[3].max(y + 1),
+                ];
+                count += 1;
+            }
+        }
+        let height = if page.scroll.offset_y().to_bits() == 101.0_f32.to_bits() {
+            134
+        } else {
+            135
+        };
+        assert_eq!(
+            mask_bounds,
+            [90, top, 330, top + height],
+            "decoded video must follow accepted content box"
+        );
+        assert!(
+            !green(pixel(90, top)),
+            "video must not leak at rounded corner"
+        );
+        assert!(
+            green(pixel(210, top + 60)),
+            "real decoded video interior missing"
+        );
+        assert!(
+            count.abs_diff(expected) <= tolerance,
+            "DPR1.5 AVC rounded coverage: got {count}, expected near {expected}"
+        );
+        count
+    };
+    let page = &app.pages[&tab];
+    let before = check(page, 285, 31_139, 60); // 190 CSS px at DPR1.5.
+    assert!(
+        page.compositor.is_some(),
+        "video clip fixture must exercise retained compositor"
+    );
+    let viewport = page.viewport;
+    // Simulate a network image arriving after the accepted full scene. Its
+    // local ID collides with the video in the accepted merged resource table.
+    // Neither retained replay may look up that ID in the live network table.
+    let page = app.pages.get_mut(&tab).unwrap();
+    let node = find_id(page.page.document().dom(), "v");
+    let accepted_id = page.paint_images.get_for_node(node).unwrap().id;
+    let new_id = page
+        .images
+        .insert(
+            ImageResourceKey {
+                owner: node,
+                requested_url: Url::parse("https://example.test/poster.png").unwrap(),
+                source_snapshot: "poster.png".to_owned(),
+                source: ImageSource::VideoPoster,
+                selection_context: ImageSelectionContext::default(),
+            },
+            DecodedImage::from_rgba8(1, 1, &[224, 32, 32, 255]).unwrap(),
+            ImageLimits::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        accepted_id, new_id,
+        "fixture must exercise colliding resource identities"
+    );
+    assert!(app.pages.get_mut(&tab).unwrap().scroll.scroll_by(100.0));
+    app.schedule_page_render(tab, viewport, true);
+    assert!(
+        app.pages[&tab].expected_compositor.is_some(),
+        "retained worker submitted"
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.pages[&tab].expected_compositor.is_some() {
+        app.poll_compositor_worker();
+        assert!(
+            Instant::now() < deadline,
+            "retained video frame did not commit"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let page = &app.pages[&tab];
+    let after = check(page, 135, 31_139, 60); // 90 CSS px after 100 CSS px root scroll.
+    assert_eq!(
+        before, after,
+        "integer-device-pixel scroll should preserve coverage"
+    );
+    assert!(
+        !green(page.frame[352 * page.surface_size.width as usize + 210]),
+        "old video frame must not remain at stale position"
+    );
+    // At DPR1.5 a one-CSS-pixel scroll uses exact-scene fractional replay.
+    assert!(app.pages.get_mut(&tab).unwrap().scroll.scroll_by(1.0));
+    app.schedule_page_render(tab, viewport, true);
+    assert!(app.pages[&tab].expected_compositor.is_some());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.pages[&tab].expected_compositor.is_some() {
+        app.poll_compositor_worker();
+        assert!(
+            Instant::now() < deadline,
+            "fractional video frame did not commit"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // The independent full headless rENDER result at scrollY=101 has
+    // exactly 30,992 green pixels. Chromium's 31,139 differ only at the
+    // one-physical-pixel antialias boundary, not interior or outside.
+    check(&app.pages[&tab], 134, 30_992, 0);
+    let fractional = app.pages[&tab].frame.clone();
+    app.schedule_page_render(tab, viewport, false);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        app.poll_render_worker();
+        app.recover_unresolved_render_requests();
+        let page = &app.pages[&tab];
+        if page.expected_render.is_none() && !page.render_dirty {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "full fractional comparison did not commit"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        fractional, app.pages[&tab].frame,
+        "retained fractional replay must agree with fresh full render"
+    );
+    // The main render worker is also used for retained-raster fallback.
+    app.compositor_worker = None;
+    assert!(app.pages.get_mut(&tab).unwrap().scroll.scroll_by(-1.0));
+    app.schedule_page_render(tab, viewport, true);
+    assert!(app.pages[&tab].expected_render.is_some());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.pages[&tab].expected_render.is_some() {
+        app.poll_render_worker();
+        app.recover_unresolved_render_requests();
+        assert!(
+            Instant::now() < deadline,
+            "fallback retained video frame did not commit"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(before, check(&app.pages[&tab], 135, 31_139, 60));
 }

@@ -100,6 +100,8 @@ input[type="hidden" i] { display: none; }
 
 /* §15.3.2 The page. */
 html, body { display: block; }
+/* HTML video rendering fits the object inside its playback area by default. */
+video { object-fit: contain; }
 /* DOM §4.2.2.2 and HTML §15.3.1: a slot generates no box of its own; its flat
    tree children are the nodes assigned to it. */
 slot { display: contents; }
@@ -962,6 +964,9 @@ pub struct DocumentRenderOptions {
     pub color_scheme: ColorScheme,
     pub display_list: DisplayListBuilderOptions,
     pub raster_background: Color,
+    /// Preserve the augmented resource ID table for an embedder replaying the
+    /// accepted display list. One-shot renders do not keep this extra table.
+    pub retain_paint_images: bool,
     /// The document's scripting mode, as HTML 13.2.4.5 defines it.
     ///
     /// It is a property of the parse, not a rendering preference, so it must
@@ -995,6 +1000,7 @@ impl Default for DocumentRenderOptions {
             raster_background: display_list.palette.canvas,
             display_list,
             scripting_enabled: true,
+            retain_paint_images: false,
         }
     }
 }
@@ -1753,6 +1759,10 @@ pub struct DocumentRenderOutput {
     /// Effective, clamped document-space origin used for this raster.
     pub paint_viewport_origin: PhysicalPoint,
     pub display: DisplayListBuildOutput,
+    /// Owned image table when rendering generated additional resources and
+    /// the embedder requested retained replay. Otherwise the caller already
+    /// owns the unchanged input table.
+    pub augmented_paint_images: Option<ImageResources>,
     pub raster: CpuRasterOutput,
     pub diagnostics: DocumentRenderDiagnostics,
     /// Wall-clock split of the stages that produced this output.
@@ -2715,6 +2725,11 @@ fn render_dom(
         inline_svg: inline_svg_diagnostics,
     };
 
+    let augmented_paint_images = if options.retain_paint_images {
+        frame_images.or(inline_images)
+    } else {
+        None
+    };
     DocumentRenderOutput {
         revision: dom.revision(),
         styles,
@@ -2722,6 +2737,7 @@ fn render_dom(
         layout,
         paint_viewport_origin,
         display,
+        augmented_paint_images,
         raster,
         diagnostics,
         stage_timings: stages,
@@ -2929,6 +2945,7 @@ fn render_nested_frames(
         // its own boxes cover. A child `body` background is a normal box and
         // still hides the embedding background, as browsers do.
         child_options.raster_background = Color::TRANSPARENT;
+        child_options.retain_paint_images = false;
         // A child @font-face must not replace the embedding document's face
         // table mid-frame; webfonts inside frames remain unsupported. The
         // measurer and shaper still use whatever faces the embedding installed.
@@ -4802,6 +4819,25 @@ mod tests {
     }
 
     #[test]
+    fn video_ua_contain_does_not_change_img_or_author_object_fit() {
+        let doc = Document::parse(
+            "<!doctype html><video id=video></video><img id=image><video id=override style='object-fit:fill;object-position:right 10px bottom 20px'></video>",
+        );
+        let out = doc.render_reference(DocumentRenderOptions::default());
+        assert_eq!(typed_css(&doc, &out, "#video", "object-fit"), "contain");
+        assert_eq!(typed_css(&doc, &out, "#image", "object-fit"), "fill");
+        assert_eq!(typed_css(&doc, &out, "#override", "object-fit"), "fill");
+        assert_eq!(
+            typed_css(&doc, &out, "#override", "object-position"),
+            "calc(100% - 10px) calc(100% - 20px)"
+        );
+        assert_eq!(
+            typed_css(&doc, &out, "#video", "object-position"),
+            "50% 50%"
+        );
+    }
+
+    #[test]
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -6559,6 +6595,58 @@ mod tests {
                 Some(Color::WHITE)
             );
         }
+    }
+
+    #[test]
+    fn retained_paint_owns_generated_image_ids_only_when_requested() {
+        let document = Document::parse(
+            r#"<!doctype html><style>body{margin:0}svg{display:block}</style><svg width="16" height="16" viewBox="0 0 16 16"><rect width="16" height="16" fill="red"/></svg>"#,
+        );
+        let options = DocumentRenderOptions::default();
+        assert!(
+            document
+                .render_reference(options)
+                .augmented_paint_images
+                .is_none()
+        );
+        let retained = document.render_reference(DocumentRenderOptions {
+            retain_paint_images: true,
+            ..options
+        });
+        let images = retained
+            .augmented_paint_images
+            .as_ref()
+            .expect("generated inline image table retained");
+        let commands: Vec<_> = retained
+            .display
+            .list
+            .items()
+            .iter()
+            .filter_map(|item| match &item.command {
+                DisplayCommand::Image(image) => Some(image.resource),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(commands.len(), 1);
+        assert!(images.get(commands[0]).is_some());
+        let replay = crate::paint::CpuRasterizer.rasterize_viewport_with_images(
+            &retained.display.list,
+            options.raster_background,
+            &crate::paint::NoGlyphMasks,
+            PhysicalPoint::default(),
+            Some(images),
+        );
+        assert_eq!(replay.surface.pixels(), retained.raster.surface.pixels());
+        let ordinary = Document::parse("<!doctype html><p>no generated resources</p>");
+        assert!(
+            ordinary
+                .render_reference(DocumentRenderOptions {
+                    retain_paint_images: true,
+                    ..options
+                })
+                .augmented_paint_images
+                .is_none()
+        );
     }
 
     /// An inline `svg` is laid out as a box and its raster is painted into that

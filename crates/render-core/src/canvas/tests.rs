@@ -1205,3 +1205,208 @@ fn image_load_state_drives_complete_and_natural_size() {
         "false,true,0"
     );
 }
+
+#[test]
+fn decoded_image_sampler_matches_eager_premultiplied_bitmap_exhaustively() {
+    use super::{Bitmap, CanvasImagePixels, sample_premultiplied};
+    use crate::image::DecodedImage;
+    use crate::paint::Color;
+    // Every possible (channel, alpha) pair occurs in each channel, with
+    // independently permuted colors. The eager reference is the former
+    // actual Canvas install path, including its exact rounding.
+    let mut colors = Vec::with_capacity(65536);
+    let mut rgba = Vec::with_capacity(65536 * 4);
+    for alpha in 0..=255u8 {
+        for red in 0..=255u8 {
+            let green = red.wrapping_mul(3).wrapping_add(29);
+            let blue = red.wrapping_mul(5).wrapping_add(83);
+            colors.push(Color::rgba(red, green, blue, alpha));
+            rgba.extend_from_slice(&[red, green, blue, alpha]);
+        }
+    }
+    let image = DecodedImage::from_pixels(256, 256, colors).unwrap();
+    let mut eager = Bitmap::new(256, 256);
+    eager.write_straight(&rgba, 256, 256, 0, 0, (0, 0, 256, 256));
+    for y in -1..=256 {
+        for x in -1..=256 {
+            assert_eq!(image.premultiplied_clamped(x, y), eager.pixel_clamped(x, y));
+        }
+    }
+    // Bilinear and nearest with subpixel offsets, clipping and edge clamp.
+    for y in (-2..=257).step_by(3) {
+        for x in (-2..=257).step_by(3) {
+            for (fx, fy) in [(0.0, 0.0), (0.25, 0.75), (0.5, 0.5), (0.999, 0.001)] {
+                let sx = f64::from(x) + fx;
+                let sy = f64::from(y) + fy;
+                for smooth in [false, true] {
+                    assert_eq!(
+                        sample_premultiplied(&image, sx, sy, smooth),
+                        sample_premultiplied(&eager, sx, sy, smooth)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn actual_draw_image_shared_rgba_matches_canvas_snapshot_for_clip_and_composite() {
+    use crate::image::DecodedImage;
+    use crate::paint::Color;
+    let rgba = [
+        250, 20, 33, 0, 129, 249, 12, 23, 5, 100, 250, 127, 255, 5, 10, 250, 15, 255, 45, 128, 60,
+        120, 180, 255, 12, 34, 56, 1, 240, 130, 45, 180, 89, 199, 239, 64,
+    ];
+    let colors = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| Color::rgba(p[0], p[1], p[2], p[3]))
+        .collect();
+    let image = DecodedImage::from_pixels(3, 3, colors).unwrap();
+    let script = format!(
+        r"
+        {SETUP}
+        var im=document.getElementById('i'), src=new OffscreenCanvas(3,3);
+        var raw=new ImageData(3,3), values={rgba:?};
+        for(var i=0;i<values.length;i++) raw.data[i]=values[i];
+        src.getContext('2d').putImageData(raw,0,0);
+        var dest=new OffscreenCanvas(10,10), reference=dest.getContext('2d');
+        function draw(g,source,smooth,mode) {{
+            g.fillStyle='rgba(60,90,220,0.7)';g.fillRect(0,0,10,10);
+            g.save();g.beginPath();g.rect(1,1,8,7);g.clip();
+            g.globalAlpha=0.61;g.imageSmoothingEnabled=smooth;g.globalCompositeOperation=mode;
+            g.translate(0.5,0.25);g.drawImage(source,-0.5,0.25,4,3.5,0,0,9,8);
+            g.restore();
+        }}
+        var all=true;
+        for(var smooth of [false,true]) for(var mode of ['source-over','source-in','copy','destination-over','multiply']) {{
+            ctx.clearRect(0,0,10,10); reference.clearRect(0,0,10,10);
+            draw(ctx,im,smooth,mode);draw(reference,src,smooth,mode);
+            var a=ctx.getImageData(0,0,10,10).data,b=reference.getImageData(0,0,10,10).data;
+            for(var j=0;j<a.length;j++) if(a[j]!==b[j]) all=false;
+        }}
+        String(all)
+    "
+    );
+    assert_eq!(
+        run_with_image(
+            render_dom::ImageLoadState::Loaded {
+                width: 3,
+                height: 3
+            },
+            Some(image),
+            &script
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn shared_image_install_replacement_and_removal_own_the_exact_resource() {
+    use crate::image::DecodedImage;
+    use crate::paint::Color;
+    use std::sync::Arc;
+    let output = render_html::parse_document(
+        "<!doctype html><body><canvas id=c width=10 height=10></canvas><img id=i>",
+    );
+    let mut dom = output.dom;
+    let node = find_id(&dom, "i");
+    let handle = CanvasHandle::default();
+    let engine = handle.engine();
+    let red = Arc::new(DecodedImage::from_pixels(1, 1, vec![Color::rgba(255, 0, 0, 127)]).unwrap());
+    let green =
+        Arc::new(DecodedImage::from_pixels(1, 1, vec![Color::rgba(0, 255, 0, 64)]).unwrap());
+    engine
+        .borrow_mut()
+        .install_shared_image(node, Arc::clone(&red));
+    assert!(Arc::ptr_eq(
+        &red,
+        engine.borrow().images.get(&node).unwrap()
+    ));
+    assert_eq!(Arc::strong_count(&red), 2);
+    dom.set_image_state(
+        node,
+        render_dom::ImageLoadState::Loaded {
+            width: 1,
+            height: 1,
+        },
+    );
+    let mut runtime = JsRuntime::new(&dom);
+    runtime.install_canvas_host(Box::new(handle));
+    let evaluate = |runtime: &mut JsRuntime, dom: &mut render_dom::Dom, script: &str| {
+        let out = runtime.execute(dom, script).unwrap();
+        if let JsValue::String(text) = out.value {
+            text.to_lossy()
+        } else {
+            panic!("unexpected draw result")
+        }
+    };
+    let sample = |x: u32| {
+        format!(
+            "{SETUP} ctx.drawImage(document.getElementById('i'),{x},0); {}",
+            pixel(x, 0)
+        )
+    };
+    assert_eq!(evaluate(&mut runtime, &mut dom, &sample(0)), "255,0,0,127");
+    // Simulate embedder source change: invalidate old image before new
+    // decoding completes. Existing pixels remain a completed draw only.
+    engine.borrow_mut().remove_image(node);
+    assert_eq!(Arc::strong_count(&red), 1);
+    dom.set_image_state(node, render_dom::ImageLoadState::Pending);
+    assert_eq!(
+        evaluate(
+            &mut runtime,
+            &mut dom,
+            &format!(
+                "{SETUP} var name='none';try{{ctx.drawImage(document.getElementById('i'),1,0)}}catch(e){{name=e.name}} name"
+            )
+        ),
+        "InvalidStateError"
+    );
+    engine
+        .borrow_mut()
+        .install_shared_image(node, Arc::clone(&green));
+    dom.set_image_state(
+        node,
+        render_dom::ImageLoadState::Loaded {
+            width: 1,
+            height: 1,
+        },
+    );
+    assert_eq!(evaluate(&mut runtime, &mut dom, &sample(1)), "0,255,0,64");
+    assert_eq!(
+        evaluate(&mut runtime, &mut dom, &format!("{SETUP} {}", pixel(0, 0))),
+        "255,0,0,127"
+    );
+    assert!(Arc::ptr_eq(
+        &green,
+        engine.borrow().images.get(&node).unwrap()
+    ));
+    engine.borrow_mut().clear_images();
+    assert_eq!(Arc::strong_count(&green), 1);
+}
+
+#[test]
+fn independent_page_lifetimes_release_shared_img_resources() {
+    use crate::image::DecodedImage;
+    use crate::page::Page;
+    use crate::paint::Color;
+    use std::sync::Arc;
+    let image = Arc::new(DecodedImage::from_pixels(1, 1, vec![Color::rgb(23, 45, 67)]).unwrap());
+    let mut first = Page::new("<img id=i>");
+    let mut second = Page::new("<img id=i>");
+    let first_node = find_id(first.document().dom(), "i");
+    let second_node = find_id(second.document().dom(), "i");
+    first.install_canvas_image_shared(first_node, Arc::clone(&image));
+    second.install_canvas_image_shared(second_node, Arc::clone(&image));
+    assert_eq!(Arc::strong_count(&image), 3);
+    drop(first);
+    assert_eq!(Arc::strong_count(&image), 2);
+    second.remove_canvas_image(second_node);
+    assert_eq!(Arc::strong_count(&image), 1);
+    second.install_canvas_image_shared(second_node, Arc::clone(&image));
+    assert_eq!(Arc::strong_count(&image), 2);
+    drop(second);
+    assert_eq!(Arc::strong_count(&image), 1);
+}

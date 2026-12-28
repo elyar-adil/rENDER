@@ -1656,6 +1656,18 @@ impl TransformOrigin {
     }
 }
 
+/// Computed CSS Images `<position>` for replaced content. Percentages resolve
+/// against the signed free space between the content box and concrete object.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjectPosition(pub LengthPercentage, pub LengthPercentage);
+
+impl ObjectPosition {
+    #[must_use]
+    pub fn to_css(&self) -> String {
+        format!("{} {}", self.0.to_css(), self.1.to_css())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TypedPropertyValue {
     Display(Display),
@@ -1668,6 +1680,7 @@ pub enum TypedPropertyValue {
     Visibility(Visibility),
     Contain(Containment),
     ObjectFit(ObjectFit),
+    ObjectPosition(ObjectPosition),
     Opacity(f32),
     Size(Size),
     MaxSize(MaxSize),
@@ -1737,6 +1750,7 @@ impl TypedPropertyValue {
             Self::Visibility(_) => "visibility",
             Self::Contain(_) => "contain",
             Self::ObjectFit(_) => "object-fit",
+            Self::ObjectPosition(_) => "object-position",
             Self::Opacity(_) => "opacity",
             Self::Size(_) => "size",
             Self::MaxSize(_) => "max-size",
@@ -1806,6 +1820,7 @@ impl TypedPropertyValue {
             Self::Visibility(value) => value.as_str().to_owned(),
             Self::Contain(value) => value.to_css(),
             Self::ObjectFit(value) => value.as_str().to_owned(),
+            Self::ObjectPosition(value) => value.to_css(),
             Self::Opacity(value) | Self::FlexGrow(value) | Self::FlexShrink(value) => {
                 format_number(*value)
             }
@@ -2126,6 +2141,7 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "overflow-y",
     "visibility",
     "object-fit",
+    "object-position",
     "opacity",
     "width",
     "height",
@@ -2430,6 +2446,7 @@ fn parse_property<'i>(
         "visibility" => parse_keyword(input, Visibility::parse).map(TypedPropertyValue::Visibility),
         "contain" => parse_containment(input).map(TypedPropertyValue::Contain),
         "object-fit" => parse_keyword(input, ObjectFit::parse).map(TypedPropertyValue::ObjectFit),
+        "object-position" => parse_object_position(input).map(TypedPropertyValue::ObjectPosition),
         "opacity" => parse_opacity(input).map(TypedPropertyValue::Opacity),
         "flex-direction" => {
             parse_keyword(input, FlexDirection::parse).map(TypedPropertyValue::FlexDirection)
@@ -4490,6 +4507,117 @@ fn parse_angle_argument<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, f32> {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ObjectPositionPart {
+    Keyword(String),
+    Offset(LengthPercentage),
+}
+
+impl ObjectPositionPart {
+    fn axis(&self, horizontal: bool) -> Option<LengthPercentage> {
+        match self {
+            Self::Offset(offset) => Some(offset.clone()),
+            Self::Keyword(keyword) => {
+                let fraction = match (horizontal, keyword.as_str()) {
+                    (true, "left") | (false, "top") => 0.0,
+                    (true, "right") | (false, "bottom") => 1.0,
+                    (_, "center") => 0.5,
+                    _ => return None,
+                };
+                Some(LengthPercentage::Percentage(fraction))
+            }
+        }
+    }
+}
+
+/// CSS Images object-position uses one-, two-, or four-component positions
+/// (not the three-value background-position extension). Vertical/horizontal
+/// keywords can be reversed only in the keyword pair form.
+fn parse_object_position<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, ObjectPosition> {
+    let mut parts = Vec::new();
+    while !input.is_exhausted() && parts.len() < 4 {
+        let location = input.current_source_location();
+        let ident = input.try_parse(|p| p.expect_ident().map(|v| v.to_ascii_lowercase()));
+        match ident {
+            Ok(keyword) if transform_origin_keyword(&keyword).is_some() => {
+                parts.push(ObjectPositionPart::Keyword(keyword))
+            }
+            Ok(_) => return Err(location.new_custom_error(())),
+            Err(_) => parts.push(ObjectPositionPart::Offset(parse_length_percentage(
+                input, false,
+            )?)),
+        }
+    }
+    let center = || LengthPercentage::Percentage(0.5);
+    let pair = match parts.as_slice() {
+        [single] => single
+            .axis(true)
+            .map(|x| (x, center()))
+            .or_else(|| single.axis(false).map(|y| (center(), y))),
+        [a, b] => a.axis(true).zip(b.axis(false)).or_else(|| {
+            if matches!(a, ObjectPositionPart::Keyword(_))
+                && matches!(b, ObjectPositionPart::Keyword(_))
+            {
+                b.axis(true).zip(a.axis(false))
+            } else {
+                None
+            }
+        }),
+        [
+            ObjectPositionPart::Keyword(a),
+            ObjectPositionPart::Offset(da),
+            ObjectPositionPart::Keyword(b),
+            ObjectPositionPart::Offset(db),
+        ] => match (a.as_str(), b.as_str()) {
+            ("left" | "right", "top" | "bottom") => {
+                Some((position_edge_offset(a, da), position_edge_offset(b, db)))
+            }
+            ("top" | "bottom", "left" | "right") => {
+                Some((position_edge_offset(b, db), position_edge_offset(a, da)))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let (x, y) = pair.ok_or_else(|| input.new_custom_error(()))?;
+    Ok(ObjectPosition(x, y))
+}
+
+fn position_edge_offset(edge: &str, offset: &LengthPercentage) -> LengthPercentage {
+    if matches!(edge, "left" | "top") {
+        return offset.clone();
+    }
+    let (operator, expression) = match offset {
+        LengthPercentage::Zero => return LengthPercentage::Percentage(1.0),
+        LengthPercentage::Percentage(fraction) => {
+            return LengthPercentage::Percentage(1.0 - fraction);
+        }
+        LengthPercentage::Length(length) if length.value < 0.0 => (
+            SumOperator::Add,
+            CalcNode::Value(CalcValue::Length(Length {
+                value: -length.value,
+                ..*length
+            })),
+        ),
+        LengthPercentage::Length(length) => (
+            SumOperator::Subtract,
+            CalcNode::Value(CalcValue::Length(*length)),
+        ),
+        LengthPercentage::Calculation(calc) => (
+            SumOperator::Subtract,
+            CalcNode::Parentheses(Box::new(calc.expression.clone())),
+        ),
+    };
+    LengthPercentage::Calculation(Calculation {
+        function: MathFunction::Calc,
+        value_type: NumericType::LengthPercentage,
+        expression: CalcNode::Sum {
+            first: Box::new(CalcNode::Value(CalcValue::Percentage(1.0))),
+            rest: vec![(operator, expression)],
+        },
+    })
+}
+
 fn parse_transform_origin<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, TransformOrigin> {
     // Slot-based assignment (CSS Transforms §4): `top`/`bottom` are
     // vertical-only, `left`/`right` horizontal-only, `center` fits whichever
@@ -5792,6 +5920,50 @@ mod tests {
                 .expect("direction is supported")
                 .is_err()
         );
+    }
+
+    #[test]
+    fn object_position_uses_css_images_position_grammar() {
+        for (input, expected) in [
+            ("left top", "0% 0%"),
+            ("top left", "0% 0%"),
+            ("center right", "100% 50%"),
+            ("bottom", "50% 100%"),
+            ("left 10px", "0% 10px"),
+            ("20% 80%", "20% 80%"),
+            ("left 10px top 20px", "10px 20px"),
+            (
+                "right 10px bottom 20px",
+                "calc(100% - 10px) calc(100% - 20px)",
+            ),
+            ("bottom 20% right 10%", "90% 80%"),
+            ("calc(100% - 10px) 50%", "calc(100% - 10px) 50%"),
+        ] {
+            assert_eq!(
+                parse("object-position", input).to_css(),
+                expected,
+                "{input}"
+            );
+        }
+        for invalid in [
+            "top 10px",
+            "10px right",
+            "left right",
+            "top bottom",
+            "left 10px top",
+            "center bottom 10px",
+            "left 10px right 20px",
+            "left 10px top 20px extra",
+            "bogus",
+            "10px, 20px",
+        ] {
+            assert!(
+                parse_typed_property("object-position", invalid)
+                    .unwrap()
+                    .is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

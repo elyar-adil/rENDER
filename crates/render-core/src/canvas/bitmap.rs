@@ -734,7 +734,7 @@ fn unpremultiply(pixel: [u8; 4]) -> [u8; 4] {
 }
 
 /// The premultiplied form of a straight-alpha pixel, rounded to bytes.
-fn premultiply(pixel: [u8; 4]) -> [u8; 4] {
+pub(super) fn premultiply(pixel: [u8; 4]) -> [u8; 4] {
     let alpha = f32::from(pixel[3]) / 255.0;
     [
         round_byte(f32::from(pixel[0]) * alpha),

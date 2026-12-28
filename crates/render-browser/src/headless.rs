@@ -1571,7 +1571,8 @@ impl HeadlessSession {
                     },
                 );
                 if let Some(image) = self.images.get_for_node(loaded.owner) {
-                    self.page.install_canvas_image(loaded.owner, &image.image);
+                    self.page
+                        .install_canvas_image_shared(loaded.owner, Arc::clone(&image.image));
                 }
             }
             if matches!(
