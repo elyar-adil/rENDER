@@ -634,6 +634,7 @@ impl PageState {
         self.compositor_dirty = false;
         self.created_at = Instant::now();
         self.native_input_task = None;
+        render_core::paint::prune_unused_scaled_images();
     }
 
     /// Start a page selection at `point` when it lands on rendered text.

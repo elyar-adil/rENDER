@@ -2452,6 +2452,7 @@ impl BrowserApp {
                     page.sync_indexed_db(&mut self.storage);
                     page.cancel_pending();
                 }
+                render_core::paint::prune_unused_scaled_images();
                 if let Some(created) = self.tabs.apply(intent) {
                     self.pages
                         .insert(created, PageState::new(self.session_home()));

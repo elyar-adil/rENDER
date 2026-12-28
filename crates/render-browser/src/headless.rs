@@ -904,6 +904,7 @@ impl HeadlessSession {
         self.attempted_fonts.clear();
         self.transitions = TransitionState::default();
         self.last_render = None;
+        render_core::paint::prune_unused_scaled_images();
         self.computed_styles.clear();
         self.last_geometry.clear();
         self.rendered_revision = None;

@@ -28,7 +28,7 @@ pub use display_list::{
 pub use raster::{
     CpuRasterOutput, CpuRasterizer, GlyphMask, GlyphMaskProvider, NoGlyphMasks,
     NoRasterCancellation, RasterCancelled, RasterControl, RasterDiagnostic, RasterDiagnosticCode,
-    RasterRequest, Surface, composite_surface,
+    RasterRequest, Surface, composite_surface, prune_unused_scaled_images,
 };
 pub use scene::{
     DEFAULT_PAINT_TILE_SIZE, PaintChunk, PaintChunkClassification, PaintDamage,
