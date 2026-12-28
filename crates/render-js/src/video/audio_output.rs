@@ -1,6 +1,10 @@
-//! Short, media-clock-driven audio queue for progressive video. The platform
+//! Short, media-clock-driven audio queue for progressive or paired fragmented video. The platform
 //! callback only consumes PCM. Parsing and decoding stay outside that callback.
-use super::{VideoPipeline, audio::AudioTrack};
+use super::{
+    VideoCodec, VideoError, VideoPipeline, audio::AudioTrack, fragmented::FragmentedAacParser,
+};
+use std::cell::RefCell;
+use std::rc::Weak;
 
 /// Open a stereo output accepting interleaved PCM at the source sample rate.
 pub type AudioOutputFactory = fn(u32) -> Option<Box<dyn AudioOutput>>;
@@ -13,8 +17,35 @@ pub trait AudioOutput {
     fn set_gain(&mut self, gain: f32);
 }
 
+enum PlaybackAudioTrack {
+    Progressive(Box<AudioTrack>),
+    Fragmented(Weak<RefCell<FragmentedAacParser>>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum AudioGate {
+    Unbound,
+    Waiting,
+    Failed,
+    Buffered {
+        start: f64,
+        end: f64,
+        terminal: bool,
+    },
+}
+
+impl AudioGate {
+    pub(super) fn covers(self, position: f64) -> bool {
+        match self {
+            Self::Unbound => true,
+            Self::Buffered { start, end, .. } => position >= start && position <= end,
+            Self::Waiting | Self::Failed => false,
+        }
+    }
+}
+
 pub(super) struct PlaybackAudio {
-    track: AudioTrack,
+    track: PlaybackAudioTrack,
     open: AudioOutputFactory,
     device: Option<Box<dyn AudioOutput>>,
     next: Option<f64>,
@@ -26,11 +57,94 @@ impl VideoPipeline {
             && let Some(track) = self.progressive_metadata().and_then(AudioTrack::open)
         {
             self.audio = Some(PlaybackAudio {
-                track,
+                track: PlaybackAudioTrack::Progressive(Box::new(track)),
                 open,
                 device: None,
                 next: None,
             });
+        }
+    }
+
+    pub(super) fn install_fragmented_audio(
+        &mut self,
+        track: Weak<RefCell<FragmentedAacParser>>,
+        open: AudioOutputFactory,
+    ) -> Result<(), VideoError> {
+        if self.audio.is_some()
+            || !self.is_fragmented()
+            || self.track.info.codec != VideoCodec::H264
+        {
+            return Err(VideoError::Container(
+                "fragmented audio requires an independent AVC pipeline".into(),
+            ));
+        }
+        self.audio = Some(PlaybackAudio {
+            track: PlaybackAudioTrack::Fragmented(track),
+            open,
+            device: None,
+            next: None,
+        });
+        Ok(())
+    }
+
+    pub(super) fn detach_fragmented_audio(
+        &mut self,
+        track: &Weak<RefCell<FragmentedAacParser>>,
+    ) -> bool {
+        if self.audio.as_ref().is_none_or(|audio| !matches!(&audio.track, PlaybackAudioTrack::Fragmented(current) if current.ptr_eq(track))) {
+            return false;
+        }
+        self.flush_audio();
+        self.audio = None;
+        true
+    }
+
+    pub(super) fn audio_gate(&self) -> AudioGate {
+        let Some(PlaybackAudioTrack::Fragmented(track)) =
+            self.audio.as_ref().map(|audio| &audio.track)
+        else {
+            return AudioGate::Unbound;
+        };
+        let Some(track) = track.upgrade() else {
+            return AudioGate::Failed;
+        };
+        let track = track.borrow();
+        if track.is_failed() {
+            return AudioGate::Failed;
+        }
+        let (Some((a0, a1)), Some((v0, v1))) =
+            (track.buffered_range(), self.fragmented_buffered_range())
+        else {
+            return AudioGate::Waiting;
+        };
+        let (start, end) = (a0.max(v0), a1.min(v1));
+        let terminal = track.is_ended() && !self.is_fragmented_open();
+        if end <= start {
+            return if terminal {
+                AudioGate::Failed
+            } else {
+                AudioGate::Waiting
+            };
+        }
+        // This initial typed subset only handles coincident terminal track
+        // ends; general MSE ended-range normalization is a later DOM task.
+        if terminal && (a1 - v1).abs() > 1e-9 {
+            return AudioGate::Failed;
+        }
+        AudioGate::Buffered {
+            start,
+            end,
+            terminal,
+        }
+    }
+
+    /// Common coded retention of the exact attached independent streams.
+    /// This is not a DOM `HTMLMediaElement.buffered` implementation.
+    #[must_use]
+    pub fn paired_fragmented_range(&self) -> Option<(f64, f64)> {
+        match self.audio_gate() {
+            AudioGate::Buffered { start, end, .. } => Some((start, end)),
+            _ => None,
         }
     }
 
@@ -56,16 +170,40 @@ impl VideoPipeline {
             self.flush_audio();
             return;
         }
+        let gate = self.audio_gate();
         let now = self.published_position();
+        if !gate.covers(now)
+            || (matches!(gate, AudioGate::Buffered { .. }) && self.waiting_for_fragment())
+        {
+            self.flush_audio();
+            return;
+        }
         let Some(audio) = self.audio.as_mut() else {
             return;
         };
-        let rate = audio.track.sample_rate();
+        let rate = match &audio.track {
+            PlaybackAudioTrack::Progressive(track) => track.sample_rate(),
+            PlaybackAudioTrack::Fragmented(track) => {
+                let Some(track) = track.upgrade() else {
+                    return;
+                };
+                let Some(rate) = track.borrow().sample_rate() else {
+                    return;
+                };
+                rate
+            }
+        };
         if audio.device.is_none() {
             audio.device = (audio.open)(rate);
         }
         let Some(device) = audio.device.as_mut() else {
-            self.audio = None;
+            // Preserve optional progressive behavior; a missing required
+            // fragmented audio device is not silent successful playback.
+            if matches!(audio.track, PlaybackAudioTrack::Progressive(_)) {
+                self.audio = None;
+            } else {
+                self.presentation.mark_failed();
+            }
             return;
         };
         device.set_gain(gain);
@@ -77,14 +215,39 @@ impl VideoPipeline {
             queued = 0;
             next = now;
         }
-        let frames = (rate as usize / 12).saturating_sub(queued);
+        let mut frames = (rate as usize / 12).saturating_sub(queued);
+        if let AudioGate::Buffered { end, .. } = gate {
+            // Use the same integer sample-clock boundary as the decoder,
+            // conservatively truncating a fractional end from the video track.
+            let start_frame = (next * f64::from(rate)).round() as u64;
+            let end_frame = (end * f64::from(rate)).floor() as u64;
+            frames = frames.min(end_frame.saturating_sub(start_frame) as usize);
+            next = start_frame as f64 / f64::from(rate);
+        }
         if frames == 0 {
             return;
         }
         let base = self.progressive.as_ref().map_or(0, |window| window.start);
-        let samples = audio
-            .track
-            .render_window(&self.container, base, next, frames);
+        let samples = match &mut audio.track {
+            PlaybackAudioTrack::Progressive(track) => {
+                track.render_window(&self.container, base, next, frames)
+            }
+            PlaybackAudioTrack::Fragmented(track) => {
+                let Some(track) = track.upgrade() else {
+                    return;
+                };
+                let decoded = track
+                    .borrow_mut()
+                    .decode_window((next * f64::from(rate)).round() as u64, frames);
+                let Ok(samples) = decoded else {
+                    device.clear();
+                    audio.next = None;
+                    self.presentation.mark_failed();
+                    return;
+                };
+                samples
+            }
+        };
         device.write(&samples);
         audio.next = Some(next + frames as f64 / f64::from(rate));
     }
@@ -93,7 +256,9 @@ impl VideoPipeline {
 #[cfg(test)]
 mod tests {
     use super::{AudioOutput, VideoPipeline};
+    use crate::video::{AacSourceBuffer, PlaybackSignal, source_buffer::AvcSourceBuffer};
     use std::cell::RefCell;
+    use std::time::Duration;
 
     thread_local! {
         static OUTPUT: RefCell<(f32, Vec<f32>)> = const { RefCell::new((0.0, Vec::new())) };
@@ -114,6 +279,254 @@ mod tests {
         fn clear(&mut self) {
             OUTPUT.with(|v| v.borrow_mut().1.clear());
         }
+    }
+
+    const VIDEO: &[u8] = include_bytes!("../../tests/fixtures/fragmented-avc-silent.mp4");
+    const AUDIO: &[u8] = include_bytes!("../../tests/fixtures/fragmented-aac-signal.mp4");
+
+    fn independent_video() -> AvcSourceBuffer {
+        let mut video = AvcSourceBuffer::new();
+        video.queue_append(VIDEO.to_vec()).unwrap();
+        video.complete_append().unwrap();
+        video
+    }
+
+    fn capture(rate: u32) -> Option<Box<dyn AudioOutput>> {
+        (rate == 16_000).then(|| Box::new(Capture) as Box<dyn AudioOutput>)
+    }
+
+    fn tick(video: &mut VideoPipeline, millis: u64) -> Vec<PlaybackSignal> {
+        let signals = video.advance_playback(Duration::from_millis(millis), false);
+        video.advance_audio(1.0);
+        signals
+    }
+
+    #[test]
+    fn separate_real_tracks_share_clock_queue_seek_stall_resume_and_exact_detach() {
+        let video_buffer = independent_video();
+        let pipeline = video_buffer.pipeline().unwrap();
+        let mut video = pipeline.borrow_mut();
+        let mut audio = AacSourceBuffer::new();
+        let mut foreign = AacSourceBuffer::new();
+        audio.attach(&mut video, capture).unwrap();
+        assert!(audio.attach(&mut video, capture).is_err());
+        assert!(foreign.attach(&mut video, capture).is_err());
+        assert!(foreign.detach(&mut video).is_err());
+        Capture.clear();
+        video.start_playback();
+        video.seek_to(0.0);
+        tick(&mut video, 0);
+        tick(&mut video, 1000);
+        assert!(video.is_seeking() && video.waiting_for_fragment());
+        assert_eq!(video.published_position(), 0.0);
+        assert_eq!(Capture.queued_frames(), 0);
+        // This is the end of the first complete mdat in the generated tone.
+        let first = 1657;
+        audio.queue_append(AUDIO[..first - 1].to_vec()).unwrap();
+        assert!(audio.updating());
+        assert!(audio.queue_append(vec![]).is_err());
+        assert_eq!(audio.buffered_range(), None);
+        assert_eq!(audio.complete_append().unwrap().committed_samples, 0);
+        audio
+            .queue_append(AUDIO[first - 1..first].to_vec())
+            .unwrap();
+        assert_eq!(audio.complete_append().unwrap().committed_samples, 4);
+        assert_eq!(video.paired_fragmented_range(), Some((0.0, 0.256)));
+        tick(&mut video, 2000);
+        assert!(!video.is_seeking());
+        assert_eq!(video.published_position(), 0.0);
+        assert!(video.current_frame_rgba().is_some());
+        assert!(Capture.queued_frames() > 0);
+        tick(&mut video, 2128);
+        assert!((video.published_position() - 0.128).abs() < 1e-9);
+        OUTPUT.with(|v| assert!(v.borrow().1.iter().any(|s| s.abs() > 0.02)));
+        video.seek_to(0.24);
+        tick(&mut video, 2200);
+        assert!(
+            Capture.queued_frames() > 0 && Capture.queued_frames() <= 256,
+            "audio must not queue beyond the common 0.256s boundary"
+        );
+        tick(&mut video, 3000);
+        assert!((video.published_position() - 0.256).abs() < 1e-9);
+        assert!(video.waiting_for_fragment());
+        assert_eq!(Capture.queued_frames(), 0);
+        assert_eq!(video.current_frame_timestamp(), Some(1.0 / 6.0));
+        tick(&mut video, 4000);
+        assert_eq!(video.published_position(), 0.256);
+        audio.queue_append(AUDIO[first..].to_vec()).unwrap();
+        tick(&mut video, 5000);
+        assert_eq!(video.published_position(), 0.256);
+        assert_eq!(audio.complete_append().unwrap().committed_samples, 5);
+        assert_eq!(video.paired_fragmented_range(), Some((0.0, 0.576)));
+        tick(&mut video, 6000);
+        assert_eq!(
+            video.published_position(),
+            0.256,
+            "waiting wall time must not accrue"
+        );
+        tick(&mut video, 6150);
+        assert!((video.published_position() - 0.406).abs() < 1e-9);
+        assert_eq!(video.current_frame_timestamp(), Some(2.0 / 6.0));
+        OUTPUT.with(|v| assert!(v.borrow().1.iter().any(|s| s.abs() > 0.02)));
+        video.seek_to(0.5);
+        assert_eq!(Capture.queued_frames(), 0);
+        tick(&mut video, 6200);
+        assert_eq!(video.published_position(), 0.5);
+        assert!(!video.is_seeking());
+        assert!(Capture.queued_frames() > 0);
+        video.pause_playback();
+        assert_eq!(Capture.queued_frames(), 0);
+        video.start_playback();
+        video.seek_to(0.75);
+        assert!(video.is_seeking());
+        tick(&mut video, 7100);
+        assert!(video.is_seeking());
+        assert_eq!(Capture.queued_frames(), 0);
+        audio.detach(&mut video).unwrap();
+        assert_eq!(video.paired_fragmented_range(), None);
+        assert!(audio.detach(&mut video).is_err());
+        tick(&mut video, 7200);
+        assert!(!video.is_seeking());
+        assert_eq!(video.published_position(), 0.75);
+        tick(&mut video, 7300);
+        assert!((video.published_position() - 0.85).abs() < 1e-9);
+        assert_eq!(Capture.queued_frames(), 0);
+    }
+
+    // Version-1 tfdt boxes of our generated fixture: shift exact sample
+    // clock without changing encoded packets or inventing duration.
+    fn shifted_audio(ticks: u64) -> Vec<u8> {
+        let mut bytes = AUDIO.to_vec();
+        for (offset, base) in [(792usize, 0u64), (1721, 4096), (2491, 8192)] {
+            assert_eq!(&AUDIO[offset..offset + 4], b"tfdt");
+            assert_eq!(AUDIO[offset + 4], 1);
+            assert_eq!(
+                u64::from_be_bytes(AUDIO[offset + 8..offset + 16].try_into().unwrap()),
+                base
+            );
+            bytes[offset + 8..offset + 16].copy_from_slice(&(base + ticks).to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn shorter_video_retention_constrains_audio_and_valid_final_end_requires_both() {
+        const FIRST_VIDEO: usize = 9682;
+        let mut video_buffer = AvcSourceBuffer::new();
+        video_buffer
+            .queue_append(VIDEO[..FIRST_VIDEO].to_vec())
+            .unwrap();
+        video_buffer.complete_append().unwrap();
+        let pipeline = video_buffer.pipeline().unwrap();
+        let mut audio = AacSourceBuffer::new();
+        // Same synthetic calibration signal extended to 2.496s source
+        // duration, including one AAC priming unit = 2.56s coded duration.
+        // ffmpeg -f lavfi -i sine=frequency=437:sample_rate=16000:duration=2.496
+        // -c:a aac -b:a 20k -movflags +empty_moov+default_base_moof+frag_keyframe
+        // -frag_duration 256000 -f mp4 fragmented-aac-long-signal.mp4
+        let longer = include_bytes!("../../tests/fixtures/fragmented-aac-long-signal.mp4");
+        audio.queue_append(longer.to_vec()).unwrap();
+        assert!(audio.finish().is_err());
+        audio.complete_append().unwrap();
+        {
+            let mut video = pipeline.borrow_mut();
+            audio.attach(&mut video, capture).unwrap();
+            assert_eq!(video.paired_fragmented_range(), Some((0.0, 2.0)));
+            video.start_playback();
+            video.seek_to(0.5);
+            for ms in 0..4 {
+                tick(&mut video, ms);
+                if !video.is_seeking() {
+                    break;
+                }
+            }
+            assert!(!video.is_seeking());
+            assert_eq!(video.published_position(), 0.5);
+            assert!(Capture.queued_frames() > 0);
+            tick(&mut video, 3000);
+            assert!(video.published_position() <= 2.0);
+            assert!(video.waiting_for_fragment());
+            assert_eq!(Capture.queued_frames(), 0);
+        }
+        video_buffer
+            .queue_append(VIDEO[FIRST_VIDEO..].to_vec())
+            .unwrap();
+        video_buffer.complete_append().unwrap();
+        {
+            let mut video = pipeline.borrow_mut();
+            assert_eq!(video.paired_fragmented_range(), Some((0.0, 2.56)));
+            let frozen = video.published_position();
+            tick(&mut video, 4000);
+            assert!((video.published_position() - frozen).abs() < 1e-9);
+            tick(&mut video, 4100);
+            assert!(video.published_position() > frozen && video.published_position() < 2.56);
+        }
+        audio.finish().unwrap();
+        video_buffer.finish().unwrap();
+        assert_eq!(
+            tick(&mut pipeline.borrow_mut(), 5000),
+            vec![PlaybackSignal::DecodeFailed]
+        );
+
+        let mut video_buffer = independent_video();
+        video_buffer.finish().unwrap();
+        let pipeline = video_buffer.pipeline().unwrap();
+        let mut video = pipeline.borrow_mut();
+        let mut audio = AacSourceBuffer::new();
+        audio.queue_append(shifted_audio(54784)).unwrap();
+        audio.complete_append().unwrap();
+        audio.finish().unwrap();
+        audio.attach(&mut video, capture).unwrap();
+        assert_eq!(video.paired_fragmented_range(), Some((3.424, 4.0)));
+        video.start_playback();
+        video.seek_to(3.5);
+        for ms in 0..4 {
+            tick(&mut video, ms);
+            if !video.is_seeking() {
+                break;
+            }
+        }
+        assert!(!video.is_seeking());
+        assert!(Capture.queued_frames() > 0);
+        let signals = tick(&mut video, 1000);
+        assert!(signals.contains(&PlaybackSignal::Ended));
+        assert!(video.playback_ended());
+        assert_eq!(video.published_position(), 4.0);
+        assert_eq!(Capture.queued_frames(), 0);
+        assert_eq!(tick(&mut video, 2000), []);
+    }
+
+    #[test]
+    fn required_audio_failure_is_not_silent_success_and_dead_source_does_not_play() {
+        let video_buffer = independent_video();
+        let pipeline = video_buffer.pipeline().unwrap();
+        let mut video = pipeline.borrow_mut();
+        let mut audio = AacSourceBuffer::new();
+        audio.queue_append(AUDIO.to_vec()).unwrap();
+        audio.complete_append().unwrap();
+        audio.attach(&mut video, |_| None).unwrap();
+        video.start_playback();
+        video.seek_to(0.1);
+        tick(&mut video, 0);
+        assert!(video.presentation_failed());
+        assert_eq!(tick(&mut video, 100), vec![PlaybackSignal::DecodeFailed]);
+        assert_eq!(tick(&mut video, 200), []);
+
+        let video_buffer = independent_video();
+        let pipeline = video_buffer.pipeline().unwrap();
+        let mut video = pipeline.borrow_mut();
+        let mut audio = AacSourceBuffer::new();
+        audio.queue_append(AUDIO.to_vec()).unwrap();
+        audio.complete_append().unwrap();
+        audio.attach(&mut video, capture).unwrap();
+        video.start_playback();
+        video.seek_to(0.15);
+        tick(&mut video, 0);
+        assert!(Capture.queued_frames() > 0);
+        drop(audio);
+        assert_eq!(tick(&mut video, 100), vec![PlaybackSignal::DecodeFailed]);
+        assert_eq!(Capture.queued_frames(), 0);
+        assert_eq!(tick(&mut video, 200), []);
     }
 
     #[test]

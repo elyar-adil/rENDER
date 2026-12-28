@@ -40,7 +40,9 @@
 //!   backend. Metadata remains attached to pictures through AVC reorder.
 //!   [`PlaceholderDecoder`] is retained only as an explicit negative test backend.
 
+mod aac_source_buffer;
 mod audio;
+pub use aac_source_buffer::AacSourceBuffer;
 mod audio_output;
 pub(crate) mod av1_ipc;
 pub use audio_output::{AudioOutput, AudioOutputFactory};
