@@ -731,6 +731,40 @@ impl JsRuntime {
         self.media_source_observed_revision = None;
     }
 
+    /// The selected single video track was removed, not the media element's
+    /// source. Keep the attachment, current time and play intent; release the
+    /// decoder and invalidate queued events from it. The next page pump drops
+    /// the old frame because this element no longer publishes a pipeline.
+    pub(in crate::runtime) fn remove_mse_video_pipeline(&mut self, receiver: ObjectId) {
+        let playing = matches!(
+            self.realm.get_property(receiver, "paused"),
+            Some(JsValue::Boolean(false))
+        );
+        if let Some(pipeline) = self.video_pipeline_handle(receiver) {
+            let mut pipeline = pipeline.borrow_mut();
+            pipeline.pause_playback();
+            pipeline.abort_background_decode();
+        }
+        let waiting = self
+            .with_video_state_mut(receiver, |state| {
+                state.generation += 1;
+                state.media = None;
+                state.initial_seek = false;
+                state.playing_task = None;
+                std::mem::replace(&mut state.waiting_for_media, playing)
+            })
+            .unwrap_or(false);
+        if self.number_property(receiver, "readyState") > 1.0 {
+            self.realm
+                .set_property(receiver, "readyState".to_owned(), JsValue::Number(1.0));
+        }
+        self.realm
+            .set_property(receiver, "seeking".to_owned(), JsValue::Boolean(false));
+        if playing && !waiting {
+            self.queue_video_event(receiver, "waiting");
+        }
+    }
+
     fn mse_play(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
         let (promise, value) = self.create_promise()?;
         if !matches!(
@@ -879,19 +913,28 @@ impl JsRuntime {
                     info.duration_seconds.unwrap_or(f64::INFINITY),
                 )
             };
+            let had_metadata = self.number_property(receiver, "readyState") >= 1.0;
+            let old_duration = self.number_property(receiver, "duration");
             for (name, value) in [
                 ("readyState", JsValue::Number(1.0)),
                 ("duration", JsValue::Number(duration)),
                 ("videoWidth", JsValue::Number(f64::from(width))),
                 ("videoHeight", JsValue::Number(f64::from(height))),
-                ("currentTime", JsValue::Number(0.0)),
                 ("ended", JsValue::Boolean(false)),
                 ("error", JsValue::Null),
             ] {
                 self.realm.set_property(receiver, name.to_owned(), value);
             }
-            self.queue_video_event(receiver, "durationchange");
-            self.queue_video_event(receiver, "loadedmetadata");
+            if !had_metadata {
+                self.realm
+                    .set_property(receiver, "currentTime".to_owned(), JsValue::Number(0.0));
+            }
+            if old_duration != duration {
+                self.queue_video_event(receiver, "durationchange");
+            }
+            if !had_metadata {
+                self.queue_video_event(receiver, "loadedmetadata");
+            }
             if matches!(
                 self.realm.get_property(receiver, "paused"),
                 Some(JsValue::Boolean(false))
@@ -903,7 +946,8 @@ impl JsRuntime {
             && pipeline.borrow().current_frame_timestamp().is_none()
             && !pipeline.borrow().is_seeking()
         {
-            pipeline.borrow_mut().seek_to(0.0);
+            let position = self.number_property(receiver, "currentTime");
+            pipeline.borrow_mut().seek_to(position);
             self.with_video_state_mut(receiver, |state| {
                 state.initial_seek = pipeline.borrow().is_seeking();
             });

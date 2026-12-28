@@ -11567,6 +11567,7 @@ impl Realm {
                 ObjectHost::MediaSourceConstructor,
                 &[
                     ("addSourceBuffer", MseOp::AddSourceBuffer),
+                    ("removeSourceBuffer", MseOp::RemoveSourceBuffer),
                     ("endOfStream", MseOp::EndOfStream),
                 ][..],
                 &[
