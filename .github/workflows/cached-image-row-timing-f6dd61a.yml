@@ -1,0 +1,56 @@
+name: Cached image rows isolated release measurement
+
+on:
+  push:
+    branches: [validation/cached-image-row-timing-f6dd61a]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_BUILD_JOBS: '2'
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  CARGO_TARGET_DIR: target
+
+jobs:
+  measurement:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify exact source ancestry and test harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 9f4cf0dc693c64febe0fa9e9834fcc033739caa8
+          test "$(git rev-parse HEAD^^)" = 0266528627bfa164f2ee54a3f2a2e2303ca139c9
+          test "$(git rev-parse 'HEAD^1^{tree}')" = f6dd61ad3ae7418f54269cb57441cd166e62f07d
+          test "$(git rev-parse HEAD:crates/render-core/src/paint/raster.rs)" = 25d7c3f83b2225139d7bced9bccb5a11b9ff598c
+          test "$(git rev-parse HEAD:crates/render-core/src/paint/raster/cached_image_row_tests.rs)" = b843876cea9ca6dd1c3c047f6a3833132dc95633
+          git diff --name-only HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD | wc -l)" = 2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.101.0'
+      - name: Install existing Linux fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Build source pair and execute one guarded exact release ABBA
+        shell: bash
+        run: |
+          set -euo pipefail
+          python .github/diagnostics/cached-image-row-timing-f6dd61a.py "$RUNNER_TEMP/cached-image-rows-timing"
+      - name: Preserve exact controls, neutral raw pixels and measurement guard
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cached-image-rows-timing-f6dd61a
+          path: ${{ runner.temp }}/cached-image-rows-timing/evidence
+          if-no-files-found: warn
+          retention-days: 14
