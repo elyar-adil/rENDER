@@ -123,6 +123,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 mod glyphs;
+mod startup;
 use fontdue::{Font, FontSettings};
 use glyphs::RasterFace;
 use render_core::layout::{
@@ -926,10 +927,14 @@ impl Coverage {
     /// mappings. A face with no cmap has an empty set, which is the same face
     /// `fontdue` would build with an empty character map.
     fn of_face(face: &ttf_parser::Face<'_>) -> Self {
+        Self::from_cmap(face.tables().cmap)
+    }
+
+    fn from_cmap(cmap: Option<ttf_parser::cmap::Table<'_>>) -> Self {
         let mut coverage = Self {
             bits: vec![0; UNICODE_SCALARS.div_ceil(64)],
         };
-        if let Some(cmap) = face.tables().cmap {
+        if let Some(cmap) = cmap {
             for subtable in cmap.subtables {
                 subtable.codepoints(|codepoint| {
                     if subtable
@@ -961,6 +966,46 @@ impl Coverage {
     }
 }
 
+/// An immutable snapshot of the validated startup cmap, consumed only once
+/// when matching first reaches this face. At steady state the snapshot and
+/// bitset are mutually exclusive; untouched faces retain only bounded bytes.
+enum InstalledCoverage {
+    Ready(Coverage),
+    Snapshot {
+        source: Mutex<Option<Box<[u8]>>>,
+        materialized: OnceLock<Coverage>,
+    },
+}
+
+impl InstalledCoverage {
+    fn snapshot(cmap: Option<Box<[u8]>>) -> Self {
+        match cmap {
+            Some(bytes) => Self::Snapshot {
+                source: Mutex::new(Some(bytes)),
+                materialized: OnceLock::new(),
+            },
+            None => Self::Ready(Coverage { bits: Vec::new() }),
+        }
+    }
+
+    fn contains(&self, character: char) -> bool {
+        self.materialized().contains(character)
+    }
+
+    fn materialized(&self) -> &Coverage {
+        match self {
+            Self::Ready(coverage) => coverage,
+            Self::Snapshot {
+                source,
+                materialized,
+            } => materialized.get_or_init(|| {
+                let bytes = source.lock().unwrap_or_else(PoisonError::into_inner).take();
+                Coverage::from_cmap(bytes.as_deref().and_then(ttf_parser::cmap::Table::parse))
+            }),
+        }
+    }
+}
+
 /// An installed face whose outlines are decoded on first use.
 ///
 /// The file and its collection index are resolved at start-up, so a load later
@@ -971,7 +1016,7 @@ impl Coverage {
 struct LazyFace {
     path: PathBuf,
     collection_index: u32,
-    coverage: Coverage,
+    coverage: InstalledCoverage,
     font: OnceLock<Option<Arc<RasterFace>>>,
 }
 
@@ -2089,27 +2134,44 @@ fn shear_coverage(coverage: &[u8], width: u32, height: u32, degrees: f32) -> Opt
 /// Loads the installed faces: the declared table, the character map behind each
 /// face, and the `local()` names §4.3.3.1 matches against.
 ///
-/// No outline is built here. Each face's cmap is read with `ttf-parser` - the
-/// same parser and version `fontdue` uses - and the rest of the file is dropped.
-/// A face is decoded by [`LazyFace::font`] the first time a glyph needs it.
+/// No outline is built here. The conservative installed-file reader validates
+/// mandatory tables with the same parser as `fontdue` and snapshots only the
+/// bounded cmap. Unsupported inputs retain the original full-file parser.
+/// Coverage is materialized exactly once on matching. A face is decoded by [`LazyFace::font`] the first time a glyph needs it.
 fn load_installed_faces() -> InstalledFaces {
     let mut families: Vec<Family> = Vec::new();
     let mut loaded: Vec<Vec<FaceSlot>> = Vec::new();
     let mut local_names: Vec<Vec<&'static [&'static str]>> = Vec::new();
     let mut family_index: HashMap<&'static str, usize> = HashMap::new();
+    let mut snapshot_faces = 0usize;
+    let mut snapshot_bytes = 0usize;
+    let mut retained_cmap = 0usize;
+    let mut fallback_faces = 0usize;
+    let mut fallback_full_bytes = 0usize;
     for source in PLATFORM_FACES {
         let Ok(path) = find_face_file(source) else {
             continue;
         };
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        // The same parse `Font::from_bytes` performs first, so a file that
-        // cannot be a face here is a file that could not have been one eagerly.
-        let Ok(face) = ttf_parser::Face::parse(&bytes, source.collection_index) else {
-            continue;
-        };
-        let coverage = Coverage::of_face(&face);
+        let coverage =
+            if let Some(snapshot) = startup::read_snapshot(&path, source.collection_index) {
+                snapshot_faces += 1;
+                snapshot_bytes = snapshot_bytes.saturating_add(snapshot.bytes_read);
+                retained_cmap = retained_cmap
+                    .saturating_add(snapshot.cmap.as_ref().map_or(0, |bytes| bytes.len()));
+                InstalledCoverage::snapshot(snapshot.cmap)
+            } else {
+                // Preserve the exact full-file parser/acceptance behavior for
+                // anything outside the conservative fast path.
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                fallback_full_bytes = fallback_full_bytes.saturating_add(bytes.len());
+                let Ok(face) = ttf_parser::Face::parse(&bytes, source.collection_index) else {
+                    continue;
+                };
+                fallback_faces += 1;
+                InstalledCoverage::Ready(Coverage::of_face(&face))
+            };
         let family = if let Some(index) = family_index.get(source.family) {
             *index
         } else {
@@ -2139,6 +2201,11 @@ fn load_installed_faces() -> InstalledFaces {
             font: OnceLock::new(),
         })));
         local_names[family].push(source.local_names);
+    }
+    if env::var_os("RENDER_DEBUG_FONTS").is_some() {
+        eprintln!(
+            "font-backend installed-snapshot fast={snapshot_faces} fast_bytes_read={snapshot_bytes} retained_cmap_bytes={retained_cmap} fallback={fallback_faces} fallback_full_bytes={fallback_full_bytes}"
+        );
     }
     let fallback = FALLBACK_FAMILIES
         .iter()
@@ -2804,6 +2871,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn installed_metadata_snapshots_match_original_cmap_and_defer_coverage() {
+        use super::{InstalledCoverage, startup};
+        let mut selected = 0;
+        let mut saved_bytes = 0usize;
+        let mut old_bytes = 0usize;
+        for source in PLATFORM_FACES {
+            let Ok(path) = super::find_face_file(source) else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(parsed) = ttf_parser::Face::parse(&bytes, source.collection_index) else {
+                continue;
+            };
+            let Some(snapshot) = startup::read_snapshot(&path, source.collection_index) else {
+                continue;
+            };
+            selected += 1;
+            old_bytes += bytes.len();
+            saved_bytes += snapshot.bytes_read;
+            assert_eq!(snapshot.glyph_count, parsed.number_of_glyphs());
+            let expected = super::Coverage::of_face(&parsed);
+            let coverage = InstalledCoverage::snapshot(snapshot.cmap);
+            if let InstalledCoverage::Snapshot {
+                source,
+                materialized,
+            } = &coverage
+            {
+                assert!(materialized.get().is_none());
+                assert!(source.lock().unwrap().is_some());
+                assert_eq!(coverage.materialized().bits, expected.bits);
+                assert!(materialized.get().is_some());
+                assert!(
+                    source.lock().unwrap().is_none(),
+                    "snapshot discarded after once-only matching"
+                );
+            } else {
+                assert!(expected.bits.iter().all(|bits| *bits == 0));
+            }
+            for ch in ['A', '你', 'α', 'é', char::MAX] {
+                assert_eq!(coverage.contains(ch), expected.contains(ch));
+            }
+        }
+        #[cfg(target_os = "linux")]
+        assert!(
+            selected >= 5 && saved_bytes < old_bytes / 2,
+            "actual installed Latin/CJK snapshots save reads"
+        );
+        #[cfg(not(target_os = "linux"))]
+        let _ = (selected, saved_bytes, old_bytes);
     }
 
     /// The §5 walk must answer the same family and face whether it asks a lazy
