@@ -58,10 +58,10 @@ use super::display_list::{
     PaintCoordinateSpace, Transform2D,
 };
 use super::raster::{
-    CpuRasterOutput, CpuRasterizer, FilterOutset, GlyphMaskProvider, RasterControl, Surface,
-    apply_layer_effects, clip_shape_bounds, composite_cached_surface, composite_surface,
-    composite_surface_with_clip_shapes, composite_surface_with_source_clip, filter_outset,
-    translate_clip_shape,
+    AlphaRunPlan, CachedAlpha, CpuRasterOutput, CpuRasterizer, FilterOutset, GlyphMaskProvider,
+    RasterControl, Surface, apply_layer_effects, clip_shape_bounds, composite_cached_surface,
+    composite_surface, composite_surface_with_clip_shapes, composite_surface_with_source_clip,
+    filter_outset, translate_clip_shape,
 };
 use super::sticky::sticky_displacement;
 
@@ -186,7 +186,8 @@ pub struct CompositorStats {
     pub last_frame_bands: u32,
     /// Bands currently retained.
     pub cached_bands: u32,
-    /// Pixel storage retained by bands and effect surfaces (excludes scratch space).
+    /// Pixel storage and dynamic alpha-run metadata retained by bands and
+    /// effect surfaces (excludes scratch space).
     pub cached_bytes: usize,
     /// Surfaces dropped to make room since the cache was built.
     pub evicted_bands: u64,
@@ -204,6 +205,8 @@ struct CachedBand {
     surface: Surface,
     offset: PhysicalPoint,
     opaque: bool,
+    prepare_alpha_runs: bool,
+    alpha_runs: Option<Box<AlphaRunPlan>>,
     reused: bool,
 }
 
@@ -219,7 +222,27 @@ impl CachedBand {
             surface,
             offset,
             opaque,
+            prepare_alpha_runs: check_opacity && !opaque,
+            alpha_runs: None,
             reused: false,
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        size_of_val(self.surface.pixels())
+            + self
+                .alpha_runs
+                .as_ref()
+                .map_or(0, |plan| plan.retained_bytes())
+    }
+
+    fn alpha_coverage(&self) -> CachedAlpha<'_> {
+        if self.opaque {
+            CachedAlpha::Opaque
+        } else if let Some(plan) = &self.alpha_runs {
+            CachedAlpha::Runs(plan)
+        } else {
+            CachedAlpha::Unknown
         }
     }
 }
@@ -233,8 +256,24 @@ struct BandCache {
 }
 
 impl BandCache {
-    fn get(&mut self, key: BandKey) -> Option<&CachedBand> {
+    fn get(
+        &mut self,
+        key: BandKey,
+        budget: usize,
+        prepare_alpha: bool,
+        control: Option<&dyn RasterControl>,
+    ) -> Option<&CachedBand> {
         let band = self.entries.get_mut(&key)?;
+        // Only a reused, eligible band can amortize classification. Never
+        // evict other pixels to make room for an optional acceleration plan.
+        if prepare_alpha
+            && std::mem::take(&mut band.prepare_alpha_runs)
+            && let Some(plan) =
+                AlphaRunPlan::for_surface(&band.surface, budget.saturating_sub(self.bytes), control)
+        {
+            self.bytes += plan.retained_bytes();
+            band.alpha_runs = Some(plan);
+        }
         band.reused = true;
         Some(band)
     }
@@ -242,7 +281,7 @@ impl BandCache {
     /// Called only on a miss. Give recently reused bands a second chance
     /// without moving queue entries on every scroll frame.
     fn insert(&mut self, key: BandKey, band: CachedBand, budget: usize) -> Cow<'_, CachedBand> {
-        let bytes = size_of_val(band.surface.pixels());
+        let bytes = band.retained_bytes();
         if bytes > budget {
             // A large fixed layer can still be composited this frame.
             return Cow::Owned(band);
@@ -254,7 +293,7 @@ impl BandCache {
                 self.order.push_back(oldest);
                 continue;
             }
-            self.bytes -= size_of_val(entry.surface.pixels());
+            self.bytes -= entry.retained_bytes();
             self.entries.remove(&oldest);
             self.evictions = self.evictions.saturating_add(1);
         }
@@ -985,7 +1024,16 @@ impl CompositorCache {
                 }
                 continue;
             }
-            let source = if let Some(source) = state.bands.get(key) {
+            let prepare_alpha = deferred_clip_shapes.is_none()
+                && opacity >= 1.0
+                && mapped.is_translation()
+                && mapped.translate_x.fract() == 0.0
+                && mapped.translate_y.fract() == 0.0;
+            let source = if let Some(source) =
+                state
+                    .bands
+                    .get(key, self.band_budget, prepare_alpha, control)
+            {
                 Cow::Borrowed(source)
             } else {
                 let raster_origin = if space == PaintCoordinateSpace::Viewport {
@@ -1140,7 +1188,7 @@ impl CompositorCache {
                 composite_cached_surface(
                     output,
                     source,
-                    band.opaque,
+                    band.alpha_coverage(),
                     mapped,
                     opacity,
                     clip,
@@ -1302,7 +1350,7 @@ impl CompositorCache {
         }
         let key = (2_u8, layer_index, EFFECT_SURFACE_BAND);
         let mut rasterized = 0_u32;
-        let source = if let Some(source) = state.bands.get(key) {
+        let source = if let Some(source) = state.bands.get(key, self.band_budget, false, control) {
             Cow::Borrowed(source)
         } else {
             // Effects inside an inherited clip paint the clip into their input
@@ -2271,7 +2319,11 @@ mod tests {
         assert_eq!(bands.entries.len(), super::MAX_BANDS);
         assert_eq!(bands.order.len(), super::MAX_BANDS);
         assert_eq!(bands.bytes, super::MAX_BANDS * size_of::<Color>());
-        assert!(bands.get((1, 0, 0)).is_none());
+        assert!(
+            bands
+                .get((1, 0, 0), super::MAX_BAND_BYTES, false, None)
+                .is_none()
+        );
     }
 
     #[test]
@@ -3782,5 +3834,213 @@ mod tests {
                 .is_none(),
             "a scaled effect inside a clip must keep the fallback"
         );
+    }
+
+    fn alpha_plan_surface() -> super::Surface {
+        let mut surface = super::Surface::new(512, 128, Color::TRANSPARENT);
+        for row in surface.pixels_mut().as_chunks_mut::<512>().0 {
+            row[64..448].fill(Color::rgb(45, 89, 155));
+        }
+        surface
+    }
+
+    #[test]
+    fn reused_alpha_metadata_is_charged_and_never_evicts_pixels_for_a_plan() {
+        let surface = alpha_plan_surface();
+        let pixels = size_of_val(surface.pixels());
+        let plan = super::AlphaRunPlan::for_surface(&surface, usize::MAX, None).unwrap();
+        let metadata = plan.retained_bytes();
+        let key = (0, 0, 0);
+
+        let mut full = super::BandCache::default();
+        let _ = full.insert(
+            key,
+            super::CachedBand::new(surface.clone(), false, true),
+            pixels,
+        );
+        assert!(
+            full.get(key, pixels, true, None)
+                .unwrap()
+                .alpha_runs
+                .is_none()
+        );
+        assert_eq!(full.bytes, pixels);
+        assert_eq!(full.evictions, 0);
+
+        let mut room = super::BandCache::default();
+        let budget = pixels + metadata;
+        let _ = room.insert(
+            key,
+            super::CachedBand::new(surface.clone(), false, true),
+            budget,
+        );
+        assert_eq!(room.bytes, pixels, "cold band has no run metadata");
+        assert!(
+            room.get(key, budget, true, None)
+                .unwrap()
+                .alpha_runs
+                .is_some()
+        );
+        assert_eq!(room.bytes, budget);
+        assert_eq!(room.evictions, 0);
+        let _ = room.insert(
+            (0, 0, 1),
+            super::CachedBand::new(surface, false, true),
+            budget,
+        );
+        assert_eq!(room.evictions, 1);
+        assert_eq!(
+            room.bytes, pixels,
+            "evicting the reused band releases all metadata"
+        );
+        assert!(room.get(key, budget, true, None).is_none());
+    }
+
+    fn ordinary_sticky_page(dpr: f32) -> Arc<DisplayList> {
+        use crate::document::{Document, DocumentRenderOptions};
+        let html = "<!doctype html><style>
+            html,body{margin:0;background:#edf1f4}
+            main{position:relative;height:1600px;padding-top:92px}
+            #fixed{position:fixed;top:0;left:0;width:640px;height:48px;z-index:20}
+            #fixed .left{position:absolute;left:12px;top:6px;width:210px;height:32px;background:#285680}
+            #fixed .right{position:absolute;right:12px;top:6px;width:132px;height:32px;background:#389b78}
+            #sticky{position:sticky;top:48px;height:34px;z-index:5}
+            #sticky .left{position:absolute;left:18px;width:152px;height:28px;background:#c9d5e4}
+            #sticky .right{position:absolute;right:40px;width:176px;height:28px;background:#9db5cc}
+            article{margin:12px 24px;width:460px;height:96px;background:#8aa6bd}
+            </style><header id=fixed><span class=left></span><span class=right></span></header>
+            <main><div id=sticky><span class=left></span><span class=right></span></div>
+            <article></article><article></article><article></article><article></article>
+            <article></article><article></article><article></article><article></article>
+            <article></article><article></article><article></article><article></article></main>";
+        let document = Document::parse(html);
+        let mut options = DocumentRenderOptions::default();
+        options.layout.viewport = PhysicalSize {
+            width: 640.0,
+            height: 480.0,
+        };
+        options.device_scale = dpr;
+        let output = document.render_reference(options);
+        Arc::new(output.display.list.scaled(dpr))
+    }
+
+    fn disable_alpha_plans(cache: &CompositorCache) {
+        let mut state = cache.state.lock().unwrap();
+        let mut removed = 0;
+        for band in state.bands.entries.values_mut() {
+            band.prepare_alpha_runs = false;
+            if let Some(plan) = band.alpha_runs.take() {
+                removed += plan.retained_bytes();
+            }
+        }
+        state.bands.bytes -= removed;
+    }
+
+    // Optional same-process timing evidence. Every warm pair is still checked
+    // for exact pixels and equal band work. Timing is descriptive, not a gate.
+    fn compare_warm_alpha_abba(old: &CompositorCache, new: &CompositorCache, dpr: f32) {
+        let timed = |cache: &CompositorCache, offset| {
+            let started = std::time::Instant::now();
+            let output = cache.render(offset, &NoGlyphMasks, None, None);
+            (output, started.elapsed().as_micros())
+        };
+        for repeat in 0..4 {
+            for (index, scroll) in [0.0, 200.0, 600.0, 200.0, 0.0, 600.0]
+                .into_iter()
+                .enumerate()
+            {
+                let offset = PhysicalPoint {
+                    x: 0.0,
+                    y: scroll * dpr,
+                };
+                let old_first = repeat % 2 == 0;
+                let ((old_frame, old_us), (new_frame, new_us)) = if old_first {
+                    let baseline = timed(old, offset);
+                    (baseline, timed(new, offset))
+                } else {
+                    let candidate = timed(new, offset);
+                    (timed(old, offset), candidate)
+                };
+                assert_eq!(old_frame.surface, new_frame.surface);
+                assert_eq!(old.stats().last_frame_bands, 0);
+                assert_eq!(new.stats().last_frame_bands, 0);
+                eprintln!(
+                    "ALPHA_WARM_ABBA dpr={dpr} repeat={repeat} index={index} old_first={old_first} old_us={old_us} new_us={new_us} pixels=exact bands=0"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn warm_fixed_and_sticky_page_alpha_runs_preserve_full_raster_and_band_work() {
+        for dpr in [1.0, 1.5, 2.0] {
+            let display = ordinary_sticky_page(dpr);
+            let old =
+                CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE).unwrap();
+            let new =
+                CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE).unwrap();
+            for scroll in [0.0, 200.0, 600.0, 200.0, 0.0, 600.0] {
+                let offset = PhysicalPoint {
+                    x: 0.0,
+                    y: scroll * dpr,
+                };
+                let baseline = old.render(offset, &NoGlyphMasks, None, None);
+                disable_alpha_plans(&old);
+                let candidate = new.render(offset, &NoGlyphMasks, None, None);
+                let full = CpuRasterizer.rasterize_viewport(
+                    display.as_ref(),
+                    Color::WHITE,
+                    &NoGlyphMasks,
+                    offset,
+                );
+                assert_eq!(baseline.surface, full.surface);
+                assert_eq!(candidate.surface, full.surface);
+                assert_eq!(old.stats().bands_rasterized, new.stats().bands_rasterized);
+            }
+            let state = new.state.lock().unwrap();
+            let metadata: usize = state
+                .bands
+                .entries
+                .values()
+                .filter_map(|band| band.alpha_runs.as_ref())
+                .map(|plan| plan.retained_bytes())
+                .sum();
+            let plans = state
+                .bands
+                .entries
+                .values()
+                .filter(|band| band.alpha_runs.is_some())
+                .count();
+            assert!(
+                metadata > 0,
+                "DPR {dpr} actual warm page should exercise the new path"
+            );
+            assert!(state.bands.bytes <= new.band_budget);
+            drop(state);
+            let mut work = [0_usize; 3];
+            for scroll in [200.0, 0.0, 600.0] {
+                let offset = PhysicalPoint {
+                    x: 0.0,
+                    y: scroll * dpr,
+                };
+                let baseline = old.render(offset, &NoGlyphMasks, None, None);
+                super::super::raster::begin_alpha_run_work();
+                let candidate = new.render(offset, &NoGlyphMasks, None, None);
+                let current = super::super::raster::take_alpha_run_work();
+                for (sum, value) in work.iter_mut().zip(current) {
+                    *sum += value;
+                }
+                assert_eq!(baseline.surface, candidate.surface);
+                assert_eq!(old.stats().last_frame_bands, new.stats().last_frame_bands);
+            }
+            assert!(work[0] > 0 && work[1] > 0);
+            eprintln!(
+                "WARM_ALPHA_RUNS dpr={dpr} plans={plans} metadata_bytes={metadata} skipped_pixels={} copied_pixels={} mixed_pixels={} frames=3",
+                work[0], work[1], work[2]
+            );
+            if std::env::var_os("RENDER_ALPHA_RUN_MEASURE").is_some() {
+                compare_warm_alpha_abba(&old, &new, dpr);
+            }
+        }
     }
 }

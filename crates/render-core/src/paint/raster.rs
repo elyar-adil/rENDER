@@ -2143,7 +2143,7 @@ impl<'a> RasterState<'a> {
                 parent,
                 &layer,
                 bounds,
-                false,
+                CachedAlpha::Unknown,
                 translate_x,
                 translate_y,
                 opacity,
@@ -5272,18 +5272,232 @@ pub fn composite_surface(
     )
 }
 
+// A compact plan for repeated integer, full-opacity blits. Large opaque
+// spans can be copied as slices and transparent spans need no destination
+// access. Mixed spans retain precisely the original per-pixel blend.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlphaRunKind {
+    Transparent,
+    Opaque,
+    Mixed,
+}
+
+impl AlphaRunKind {
+    const fn from_alpha(alpha: u8) -> Self {
+        match alpha {
+            0 => Self::Transparent,
+            u8::MAX => Self::Opaque,
+            _ => Self::Mixed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AlphaRun {
+    end: u32,
+    kind: AlphaRunKind,
+}
+
+// Only cached rows with a meaningful number of long runs benefit. Bound
+// both metadata bytes and work on adversarial alternating-alpha rows.
+const MIN_ALPHA_RUN: usize = 16;
+const MAX_ALPHA_RUNS_PER_ROW: usize = 16;
+const MAX_ALPHA_RUN_BYTES: usize = 64 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    static ALPHA_RUN_WORK: std::cell::Cell<Option<[usize; 3]>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn begin_alpha_run_work() {
+    ALPHA_RUN_WORK.set(Some([0; 3]));
+}
+
+#[cfg(test)]
+pub(super) fn take_alpha_run_work() -> [usize; 3] {
+    ALPHA_RUN_WORK.take().unwrap_or_default()
+}
+
+#[cfg(test)]
+fn record_alpha_run_work(kind: AlphaRunKind, len: usize) {
+    ALPHA_RUN_WORK.with(|work| {
+        if let Some(mut counts) = work.get() {
+            let index = match kind {
+                AlphaRunKind::Transparent => 0,
+                AlphaRunKind::Opaque => 1,
+                AlphaRunKind::Mixed => 2,
+            };
+            counts[index] += len;
+            work.set(Some(counts));
+        }
+    });
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AlphaRunPlan {
+    row_offsets: Box<[u32]>,
+    runs: Box<[AlphaRun]>,
+}
+
+impl AlphaRunPlan {
+    pub(super) fn for_surface(
+        source: &Surface,
+        remaining_budget: usize,
+        control: Option<&dyn RasterControl>,
+    ) -> Option<Box<Self>> {
+        let width = usize::try_from(source.width()).ok()?;
+        let height = usize::try_from(source.height()).ok()?;
+        if width < 64 || height == 0 {
+            return None;
+        }
+        let slots = height.checked_add(1)?;
+        let fixed_bytes = size_of::<Self>().checked_add(slots.checked_mul(size_of::<u32>())?)?;
+        let budget = (size_of_val(source.pixels()) / 16)
+            .min(MAX_ALPHA_RUN_BYTES)
+            .min(remaining_budget);
+        let max_runs = budget.checked_sub(fixed_bytes)? / size_of::<AlphaRun>();
+        if max_runs < height {
+            return None;
+        }
+        let mut row_offsets = Vec::with_capacity(slots);
+        let mut runs = Vec::with_capacity(max_runs);
+        let mut fast_pixels = 0;
+        for (row_index, row) in source.pixels().chunks_exact(width).enumerate() {
+            if row_index.is_multiple_of(64) && control.is_some_and(RasterControl::is_cancelled) {
+                return None;
+            }
+            row_offsets.push(u32::try_from(runs.len()).ok()?);
+            fast_pixels += Self::append_row(row, &mut runs, max_runs)?;
+        }
+        // Do not retain metadata for low-benefit bands.
+        if fast_pixels < source.pixels().len() / 2 {
+            return None;
+        }
+        row_offsets.push(u32::try_from(runs.len()).ok()?);
+        let plan = Box::new(Self {
+            row_offsets: row_offsets.into_boxed_slice(),
+            runs: runs.into_boxed_slice(),
+        });
+        debug_assert!(plan.retained_bytes() <= budget);
+        Some(plan)
+    }
+
+    fn append_row(row: &[Color], runs: &mut Vec<AlphaRun>, max_runs: usize) -> Option<usize> {
+        let row_start = runs.len();
+        let mut start = 0;
+        let mut fast_pixels = 0;
+        while start < row.len() {
+            let original = AlphaRunKind::from_alpha(row[start].alpha);
+            let mut end = start + 1;
+            while end < row.len() && AlphaRunKind::from_alpha(row[end].alpha) == original {
+                end += 1;
+            }
+            let kind = if end - start < MIN_ALPHA_RUN {
+                AlphaRunKind::Mixed
+            } else {
+                original
+            };
+            if kind != AlphaRunKind::Mixed {
+                fast_pixels += end - start;
+            }
+            if runs.len() > row_start && runs.last().is_some_and(|run| run.kind == kind) {
+                runs.last_mut().expect("row run exists").end = u32::try_from(end).ok()?;
+            } else {
+                if runs.len() - row_start == MAX_ALPHA_RUNS_PER_ROW {
+                    // A complex row falls back to the original pixel blend.
+                    // Never allocate one entry per alternating alpha pixel.
+                    runs.truncate(row_start);
+                    runs.push(AlphaRun {
+                        end: u32::try_from(row.len()).ok()?,
+                        kind: AlphaRunKind::Mixed,
+                    });
+                    return Some(0);
+                }
+                if runs.len() == max_runs {
+                    return None;
+                }
+                runs.push(AlphaRun {
+                    end: u32::try_from(end).ok()?,
+                    kind,
+                });
+            }
+            start = end;
+        }
+        Some(fast_pixels)
+    }
+
+    pub(super) fn retained_bytes(&self) -> usize {
+        size_of::<Self>() + size_of_val(self.row_offsets.as_ref()) + size_of_val(self.runs.as_ref())
+    }
+
+    fn blit_row(
+        &self,
+        row: usize,
+        column: usize,
+        source: &[Color],
+        destination: &mut [Color],
+        opacity: f32,
+    ) {
+        let row_start = self.row_offsets[row] as usize;
+        let row_end = self.row_offsets[row + 1] as usize;
+        let column_end = column + source.len();
+        let mut run_start = 0;
+        for run in &self.runs[row_start..row_end] {
+            let run_end = run.end as usize;
+            // Metadata describes the complete row. Clip each span to the
+            // exact same source columns chosen by the existing integer blit.
+            let start = run_start.max(column);
+            let end = run_end.min(column_end);
+            if start < end {
+                #[cfg(test)]
+                record_alpha_run_work(run.kind, end - start);
+                let range = start - column..end - column;
+                match run.kind {
+                    AlphaRunKind::Transparent => {}
+                    AlphaRunKind::Opaque => {
+                        destination[range.clone()].copy_from_slice(&source[range]);
+                    }
+                    AlphaRunKind::Mixed => {
+                        for (destination, source) in
+                            destination[range.clone()].iter_mut().zip(&source[range])
+                        {
+                            match source.alpha {
+                                0 => {}
+                                u8::MAX if opacity >= 1.0 => *destination = *source,
+                                _ => *destination = blend(*destination, *source, opacity),
+                            }
+                        }
+                    }
+                }
+            }
+            if run_end >= column_end {
+                break;
+            }
+            run_start = run_end;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CachedAlpha<'a> {
+    Unknown,
+    Opaque,
+    Runs(&'a AlphaRunPlan),
+}
+
 /// A retained band can prove opacity once when it enters the cache. Only
 /// whole-pixel translations at full opacity can skip checking each row.
 pub(super) fn composite_cached_surface(
     destination: &mut Surface,
     source: &Surface,
-    opaque: bool,
+    coverage: CachedAlpha<'_>,
     transform: Transform2D,
     opacity: f32,
     clip: Option<PhysicalRect>,
     control: Option<&dyn RasterControl>,
 ) -> bool {
-    if opaque
+    if !matches!(coverage, CachedAlpha::Unknown)
         && opacity >= 1.0
         && let Some((x, y)) = integer_translation(&transform)
     {
@@ -5291,7 +5505,7 @@ pub(super) fn composite_cached_surface(
             destination,
             source,
             (0, 0, source.width(), source.height()),
-            true,
+            coverage,
             x,
             y,
             opacity,
@@ -5339,7 +5553,7 @@ pub fn composite_surface_with_source_clip(
             destination,
             source,
             bounds,
-            false,
+            CachedAlpha::Unknown,
             x + source_offset.x as i64,
             y + source_offset.y as i64,
             opacity,
@@ -5532,7 +5746,7 @@ fn composite_clip_shapes_translated(
             destination,
             source,
             (0, 0, source.width(), source.height()),
-            false,
+            CachedAlpha::Unknown,
             translate_x,
             translate_y,
             opacity,
@@ -5737,7 +5951,7 @@ fn blit_translated(
     destination: &mut Surface,
     source: &Surface,
     source_bounds: (u32, u32, u32, u32),
-    known_opaque: bool,
+    coverage: CachedAlpha<'_>,
     translate_x: i64,
     translate_y: i64,
     opacity: f32,
@@ -5773,15 +5987,14 @@ fn blit_translated(
         usize::try_from(destination_width).expect("destination width fits usize");
     let source_width = usize::try_from(source_width).expect("source width fits usize");
     let copy_width = usize::try_from(column_end - column_start).expect("blit width fits usize");
+    let source_column = usize::try_from(column_start).expect("source column fits usize");
     for source_y in row_start..row_end {
         if source_y % 64 == 0 && control.is_some_and(RasterControl::is_cancelled) {
             return false;
         }
         let destination_y = source_y + translate_y;
-        let source_start = usize::try_from(source_y)
-            .expect("source row fits usize")
-            .saturating_mul(source_width)
-            + usize::try_from(column_start).expect("source column fits usize");
+        let source_index = usize::try_from(source_y).expect("source row fits usize");
+        let source_start = source_index.saturating_mul(source_width) + source_column;
         let destination_start = usize::try_from(destination_y)
             .expect("destination row fits usize")
             .saturating_mul(destination_width)
@@ -5789,10 +6002,28 @@ fn blit_translated(
         let source_row = &source.pixels()[source_start..source_start + copy_width];
         let destination_row =
             &mut destination.pixels_mut()[destination_start..destination_start + copy_width];
-        if opacity >= 1.0 && (known_opaque || source_row.iter().all(|color| color.alpha == u8::MAX))
-        {
-            destination_row.copy_from_slice(source_row);
-            continue;
+        if opacity >= 1.0 {
+            match coverage {
+                CachedAlpha::Opaque => {
+                    destination_row.copy_from_slice(source_row);
+                    continue;
+                }
+                CachedAlpha::Runs(plan) => {
+                    plan.blit_row(
+                        source_index,
+                        source_column,
+                        source_row,
+                        destination_row,
+                        opacity,
+                    );
+                    continue;
+                }
+                CachedAlpha::Unknown if source_row.iter().all(|color| color.alpha == u8::MAX) => {
+                    destination_row.copy_from_slice(source_row);
+                    continue;
+                }
+                CachedAlpha::Unknown => {}
+            }
         }
         for (destination, source) in destination_row.iter_mut().zip(source_row) {
             match source.alpha {
@@ -6290,6 +6521,10 @@ mod gradient_clip_interior_tests;
 mod mask_alpha_zero_tests;
 #[cfg(test)]
 mod opaque_row_tests;
+
+#[cfg(test)]
+#[path = "raster/alpha_run_tests.rs"]
+mod alpha_run_tests;
 
 #[cfg(test)]
 mod tests {
