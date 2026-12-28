@@ -7335,3 +7335,121 @@ fn native_lazy_admission_load_scroll_and_resize() {
     assert!(app.flush_pending_scroll());
     assert!(!app.pages[&tab].deferred_lazy_image_reaches_viewport());
 }
+
+fn install_scaled_cache_test_image(
+    app: &mut BrowserApp,
+    tab: TabId,
+    color: Color,
+) -> std::sync::Weak<render_core::image::DecodedImage> {
+    use render_core::image::{
+        DecodedImage, ImageLimits, ImageResourceKey, ImageSelectionContext, ImageSource,
+    };
+    let page = app.pages.get_mut(&tab).unwrap();
+    let node = find_id(page.page.document().dom(), "photo");
+    let key = ImageResourceKey {
+        owner: node,
+        requested_url: Url::parse("file:///rENDER-test-fixtures/photo.png").unwrap(),
+        source_snapshot: "photo.png".to_owned(),
+        source: ImageSource::Element,
+        selection_context: ImageSelectionContext::default(),
+    };
+    let image = DecodedImage::from_pixels(1024, 768, vec![color; 1024 * 768]).unwrap();
+    let id = page
+        .images
+        .insert(key, image, ImageLimits::default())
+        .unwrap();
+    let image = page.images.get_shared(id).unwrap();
+    let weak = Arc::downgrade(&image);
+    page.page.install_canvas_image_shared(node, image);
+    weak
+}
+
+/// Exercise an actual native-shell render worker and its tab/document
+/// lifecycle without requiring a platform window or GPU. The original
+/// decoded image must not outlive every scene and page that can use it.
+#[test]
+fn scaled_image_cache_releases_native_tab_and_navigation_sources() {
+    use render_browser::font_faces::DocumentFontLoader;
+    use render_browser::model::TabIntent;
+    const HTML: &str = "<img id=photo src=photo.png style='width:320px;height:240px'>";
+    let fonts = Arc::new(SystemFontBackend::load().unwrap());
+    let worker_fonts = Arc::clone(&fonts);
+    let loader = DocumentFontLoader::new();
+    let worker = crate::render_worker::PageRenderWorker::start(
+        RenderWorkerOptions {
+            queue_capacity: 4,
+            worker_count: 1,
+        },
+        move |job, cancel| {
+            crate::render_worker::process_page_render(job, cancel, &worker_fonts, &loader)
+        },
+        || {},
+    )
+    .unwrap();
+    let (mut app, first) = headless_app_with_render_worker(HTML, worker, fonts);
+    let settle = |app: &mut BrowserApp, tab: TabId| {
+        app.schedule_page_render(tab, RENDER_TEST_VIEWPORT, false);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            app.poll_render_worker();
+            app.recover_unresolved_render_requests();
+            if app.pages[&tab].committed_render.is_some()
+                && app.pages[&tab].expected_render.is_none()
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "native render did not commit");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let red = Color::rgb(217, 32, 71);
+    let first_image = install_scaled_cache_test_image(&mut app, first, red);
+    settle(&mut app, first);
+    assert!(app.pages[&first].frame.contains(&0x00d9_2047));
+    let first_frame = app.pages[&first].frame.clone();
+
+    app.handle_tab_intent(TabIntent::New);
+    let second = app.tabs.active_id();
+    app.install_source(
+        second,
+        PageSource {
+            html: HTML.into(),
+            title: "Second".into(),
+            target: NavigationTarget::Url(
+                Url::parse("file:///rENDER-test-fixtures/second.html").unwrap(),
+            ),
+        },
+        false,
+    );
+    let second_image = install_scaled_cache_test_image(&mut app, second, Color::rgb(39, 132, 218));
+    settle(&mut app, second);
+    assert!(app.pages[&second].frame.contains(&0x0027_84da));
+    assert!(first_image.strong_count() > 0);
+
+    app.handle_tab_intent(TabIntent::Activate(first));
+    settle(&mut app, first);
+    assert_eq!(app.pages[&first].frame, first_frame);
+    app.handle_tab_intent(TabIntent::Close(second));
+    assert!(!app.pages.contains_key(&second));
+    assert!(first_image.strong_count() > 0);
+    assert_eq!(
+        second_image.strong_count(),
+        0,
+        "closed tab original retained"
+    );
+
+    app.install_source(
+        first,
+        PageSource {
+            html: "<main>New document</main>".into(),
+            title: "Next".into(),
+            target: NavigationTarget::Url(
+                Url::parse("file:///rENDER-test-fixtures/next.html").unwrap(),
+            ),
+        },
+        false,
+    );
+    settle(&mut app, first);
+    assert!(!app.pages[&first].frame.contains(&0x00d9_2047));
+    assert_eq!(first_image.strong_count(), 0, "navigated original retained");
+}
