@@ -2479,6 +2479,7 @@ impl BrowserApp {
                     page.sync_indexed_db(&mut self.storage);
                     page.cancel_pending();
                 }
+                render_core::paint::prune_unused_scaled_images();
                 if let Some(created) = self.tabs.apply(intent) {
                     self.pages
                         .insert(created, PageState::new(self.session_home()));
@@ -3379,6 +3380,7 @@ impl BrowserApp {
                 .retain(|key| plan.resources.iter().any(|resource| &resource.key == key));
             plan.resources
                 .retain(|resource| !page.attempted_images.contains(&resource.key));
+            plan.resources = page.admit_image_resources(plan.resources);
             page.attempted_images
                 .extend(plan.resources.iter().map(|resource| resource.key.clone()));
             // A planned element image is loading from now on, so
@@ -6597,6 +6599,16 @@ impl BrowserApp {
             }
             if shifted && let Some(size) = self.window.as_ref().map(|window| window.inner_size()) {
                 self.mark_page_damage(size);
+            }
+            // Do not rediscover every image on an ordinary wheel event.
+            // Only a previously accepted deferred rectangle can trigger this
+            // extra admission check; render/resize/mutation commits replan.
+            if self
+                .pages
+                .get(&id)
+                .is_some_and(PageState::deferred_lazy_image_reaches_viewport)
+            {
+                self.start_images(id);
             }
             self.repaint_chrome();
         }

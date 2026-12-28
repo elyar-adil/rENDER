@@ -451,14 +451,16 @@ impl JsRuntime {
                 return Err(error);
             }
         };
-        self.ensure_heap_capacity(2)?;
-        let on_fulfilled = self.realm.async_from_sync_value(done);
-        let on_rejected = if done || !close_on_rejection {
-            JsValue::Undefined
-        } else {
-            JsValue::Object(self.realm.async_from_sync_close(iterator))
-        };
-        self.perform_promise_then(wrapper, &[JsValue::Object(on_fulfilled), on_rejected])
+        self.with_transient_roots(&[wrapper, iterator], |runtime| {
+            runtime.ensure_heap_capacity(2)?;
+            let on_fulfilled = runtime.realm.async_from_sync_value(done);
+            let on_rejected = if done || !close_on_rejection {
+                JsValue::Undefined
+            } else {
+                JsValue::Object(runtime.realm.async_from_sync_close(iterator))
+            };
+            runtime.perform_promise_then(wrapper, &[JsValue::Object(on_fulfilled), on_rejected])
+        })
     }
 
     /// The `[[Get]]` of an optional method (ECMA-262 7.3.11 `GetMethod`).

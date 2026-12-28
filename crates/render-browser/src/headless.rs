@@ -64,8 +64,8 @@ use crate::font_faces::{
     DocumentFontLoader, FontFetchPlan, SystemFontFaceInstaller, apply_font_batch,
 };
 use crate::images::{
-    ImageFetchPlan, ImageResourceDiagnosticCode, apply_image_batch,
-    plan_images_with_styles_and_context,
+    ImageFetchPlan, ImageResourceDiagnosticCode, LazyImageViewport, admit_image_batch,
+    apply_image_batch, plan_images_with_styles_and_context,
 };
 use crate::resources::{
     StylesheetFetchPlan, StylesheetResourceDiagnostic, apply_stylesheet_batch,
@@ -583,7 +583,7 @@ impl HeadlessSession {
             let output = self.last_render.take();
             if let Some(output) = output.as_ref() {
                 let fonts_changed = self.apply_fonts(output);
-                let images_changed = self.apply_images(Some(output));
+                let images_changed = self.apply_images(Some(output), false);
                 if fonts_changed || images_changed {
                     self.refresh_geometry_context();
                 }
@@ -666,7 +666,7 @@ impl HeadlessSession {
             let mut applied = false;
             if let Some(output) = output.as_ref() {
                 applied |= self.apply_fonts(output);
-                applied |= self.apply_images(Some(output));
+                applied |= self.apply_images(Some(output), true);
             }
             self.last_render = output;
             let mut page_activity = false;
@@ -904,6 +904,7 @@ impl HeadlessSession {
         self.attempted_fonts.clear();
         self.transitions = TransitionState::default();
         self.last_render = None;
+        render_core::paint::prune_unused_scaled_images();
         self.computed_styles.clear();
         self.last_geometry.clear();
         self.rendered_revision = None;
@@ -1504,7 +1505,7 @@ impl HeadlessSession {
         clippy::too_many_lines,
         reason = "one batch tracks planning, per-element load state, decode results and error events in order"
     )]
-    fn apply_images(&mut self, output: Option<&DocumentRenderOutput>) -> bool {
+    fn apply_images(&mut self, output: Option<&DocumentRenderOutput>, final_pass: bool) -> bool {
         self.images_pending = false;
         let context = ImageSelectionContext {
             viewport_width: self.options.viewport_width.max(1),
@@ -1529,6 +1530,24 @@ impl HeadlessSession {
             .filter(|resource| !self.attempted_images.contains(&resource.key))
             .cloned()
             .collect();
+        let viewport = LazyImageViewport {
+            geometry: &self.last_geometry,
+            x: self.scroll_x,
+            y: self.scroll_y,
+            width: context.viewport_width as f32,
+            height: context.viewport_height as f32,
+        };
+        let accepted = (self.rendered_revision
+            == Some(self.page.document().dom().revision().as_u64()))
+        .then_some(&viewport);
+        let fresh = admit_image_batch(
+            fresh,
+            self.page.document().dom(),
+            styles,
+            accepted,
+            self.load_fired || final_pass,
+        )
+        .resources;
         if fresh.is_empty() {
             return false;
         }

@@ -113,6 +113,9 @@ impl JsRuntime {
         let referrer = self.active_script_or_module();
         let import = self.with_realm(shadow, |runtime| {
             let (import, import_object) = runtime.create_promise_record()?;
+            // The outer native frame still attaches reactions by index,
+            // even when loading rejects synchronously in the shadow realm.
+            runtime.transient_roots.push(import_object);
             runtime.start_import(
                 &referrer,
                 Ok((specifier, Vec::new())),

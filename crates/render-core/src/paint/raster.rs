@@ -41,9 +41,9 @@ struct ScaledImageKey {
 }
 
 struct ScaledImageEntry {
-    /// Keeps the image alive, so the raw pointer in the key cannot be reused by
-    /// a different image while this entry exists.
-    _image: Arc<DecodedImage>,
+    /// Weak identity reserves the allocation address while this entry exists,
+    /// without retaining the full decoded pixels after the last live owner.
+    image: Weak<DecodedImage>,
     surface: Arc<Surface>,
     pixels: usize,
 }
@@ -63,6 +63,32 @@ const MAX_SCALED_IMAGE_PIXELS: usize = 8 * 1024 * 1024;
 const MAX_SCALED_IMAGE_SURFACE_PIXELS: usize = 2 * 1024 * 1024;
 
 static SCALED_IMAGE_CACHE: OnceLock<Mutex<ScaledImageCache>> = OnceLock::new();
+
+impl ScaledImageCache {
+    fn prune_unused(&mut self) {
+        self.entries.retain(|_, entry| {
+            if entry.image.strong_count() == 0 {
+                self.pixels = self.pixels.saturating_sub(entry.pixels);
+                false
+            } else {
+                true
+            }
+        });
+        self.order.retain(|key| self.entries.contains_key(key));
+    }
+}
+
+/// Drop derived cached still-image surfaces whose last original owner has
+/// gone away. A live source keeps its original cache admission and FIFO
+/// budget; an in-flight raster retains its own returned surface.
+pub fn prune_unused_scaled_images() {
+    if let Some(cache) = SCALED_IMAGE_CACHE.get() {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prune_unused();
+    }
+}
 
 /// Video frames change on every display tick. Unlike still-image caching,
 /// retain only a few destination-sized results and weak source identities.
@@ -316,8 +342,9 @@ fn scaled_image_surface(
     let image_pixels = usize::try_from(image.width())
         .ok()?
         .checked_mul(usize::try_from(image.height()).ok()?)?;
-    // A cache entry retains the decoded image as well as the scaled surface.
-    // Keeping one very large source would cost more than it saves.
+    // Preserve the existing conservative admission and budget accounting
+    // for live source pixels plus the scaled surface. The cache does not
+    // own the original allocation, including after navigation or tab close.
     if image_pixels > MAX_SCALED_IMAGE_SURFACE_PIXELS {
         return None;
     }
@@ -363,6 +390,13 @@ fn scaled_image_surface(
     let mut cache = cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Another raster may have inserted this exact immutable derivative
+    // during our unlocked sampling. Reuse it without duplicating FIFO keys
+    // or pixel accounting.
+    if let Some(entry) = cache.entries.get(&key) {
+        return Some(Arc::clone(&entry.surface));
+    }
+    cache.prune_unused();
     while cache.entries.len() >= MAX_SCALED_IMAGE_ENTRIES
         || cache.pixels.saturating_add(retained_pixels) > MAX_SCALED_IMAGE_PIXELS
     {
@@ -378,7 +412,7 @@ fn scaled_image_surface(
     cache.entries.insert(
         key,
         ScaledImageEntry {
-            _image: Arc::clone(image),
+            image: Arc::downgrade(image),
             surface: Arc::clone(&surface),
             pixels: retained_pixels,
         },
@@ -1099,6 +1133,7 @@ impl CpuRasterizer {
         viewport_origin: PhysicalPoint,
         images: Option<&ImageResources>,
     ) -> CpuRasterOutput {
+        prune_unused_scaled_images();
         let width = ceil_to_u32(list.viewport.width);
         let height = ceil_to_u32(list.viewport.height);
         let mut state = RasterState::new(width, height, background, viewport_origin, images);
@@ -1124,6 +1159,7 @@ impl CpuRasterizer {
         images: Option<&ImageResources>,
         control: &dyn RasterControl,
     ) -> Result<CpuRasterOutput, RasterCancelled> {
+        prune_unused_scaled_images();
         let width = ceil_to_u32(list.viewport.width);
         let height = ceil_to_u32(list.viewport.height);
         let mut state = RasterState::new_with_control(
@@ -8817,5 +8853,49 @@ mod tests {
                 assert_eq!(destination.pixel(x, y), Some(expected), "pixel ({x}, {y})");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod scaled_image_lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn scaled_cache_does_not_own_original_after_last_scene() {
+        let image = Arc::new(
+            DecodedImage::from_pixels(1024, 768, vec![Color::rgb(17, 83, 149); 1024 * 768])
+                .unwrap(),
+        );
+        let weak = Arc::downgrade(&image);
+        let bounds = PhysicalRect::new(0.0, 0.0, 1024.0, 768.0);
+        let first = scaled_image_surface(&image, bounds, 160, 120).unwrap();
+        let second = scaled_image_surface(&image, bounds, 160, 120).unwrap();
+        assert!(Arc::ptr_eq(&first, &second), "active source cache hit");
+        assert_eq!(first.pixel(0, 0), Some(Color::rgb(17, 83, 149)));
+        drop(image);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "cache kept the full source allocation"
+        );
+        let surface = Arc::downgrade(&first);
+        prune_unused_scaled_images();
+        assert_eq!(
+            surface.strong_count(),
+            2,
+            "only two callers own the derivative"
+        );
+        // An already returned derivative is independently usable after
+        // source disposal, including while a render worker finishes.
+        assert_eq!(second.pixel(159, 119), Some(Color::rgb(17, 83, 149)));
+        drop(first);
+        drop(second);
+        assert_eq!(surface.strong_count(), 0);
+        let replacement = Arc::new(
+            DecodedImage::from_pixels(1024, 768, vec![Color::rgb(180, 26, 31); 1024 * 768])
+                .unwrap(),
+        );
+        let new = scaled_image_surface(&replacement, bounds, 160, 120).unwrap();
+        assert_eq!(new.pixel(0, 0), Some(Color::rgb(180, 26, 31)));
     }
 }

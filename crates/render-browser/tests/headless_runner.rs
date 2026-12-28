@@ -1615,3 +1615,201 @@ fn headless_decoded_video_object_geometry_and_round_clip() {
         }
     }
 }
+
+/// Actual HTTP requests and final paint, including the load event's view of
+/// deferred images and a source change before a far image is promoted.
+#[test]
+fn headless_lazy_images_promote_on_scroll_without_blocking_load() {
+    const PAGE: &str = r"<!doctype html><style>
+    html,body {margin:0} img{display:block} .gap{height:4000px}
+    </style><body>
+    <img id=eager src=/eager.svg width=60 height=40>
+    <img id=near src=/near.svg loading=lazy width=60 height=40>
+    <div class=gap></div>
+    <img id=far src=/far-old.svg loading=lazy width=60 height=40>
+    <div class=gap></div>
+    <img id=never src=/never.svg loading=lazy width=60 height=40>
+    <div class=gap></div>
+    <img id=offscreen-eager src=/offscreen-eager.svg width=60 height=40>
+    <script>
+    var far=document.getElementById('far'), near=document.getElementById('near');
+    window.addEventListener('load',function(){
+      document.body.setAttribute('data-load',
+        [document.getElementById('eager').complete,
+         document.getElementById('offscreen-eager').complete,
+         near.complete,far.complete,far.naturalWidth].join(','));
+      far.src='/far-new.svg';
+    });
+    near.addEventListener('load',function(){
+      window.scrollTo(0,far.getBoundingClientRect().top+window.scrollY);
+    });
+    far.addEventListener('load',function(){
+      document.body.setAttribute('data-far',far.complete+':'+far.naturalWidth);
+    });
+    </script></body>";
+    const GREEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="green"/></svg>"#;
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&requests);
+    let server = TestServer::with_handler(move |stream, path, _| {
+        log.lock().unwrap().push(path.to_owned());
+        if path == "/" {
+            reply(stream, "200 OK", "text/html", "", PAGE.as_bytes());
+        } else {
+            reply(stream, "200 OK", "image/svg+xml", "", GREEN.as_bytes());
+        }
+    });
+    let run = run_server_fixture("lazy-scroll-promote", &server, "/", 8_000);
+    let paths = requests.lock().unwrap();
+    for p in [
+        "/eager.svg",
+        "/offscreen-eager.svg",
+        "/near.svg",
+        "/far-new.svg",
+    ] {
+        assert_eq!(
+            paths.iter().filter(|x| x.as_str() == p).count(),
+            1,
+            "{paths:?}"
+        );
+    }
+    for p in ["/far-old.svg", "/never.svg"] {
+        assert!(!paths.iter().any(|x| x == p), "{paths:?}");
+    }
+    assert!(
+        run.dom.contains("data-load=\"true,true,false,false,0\""),
+        "{}",
+        run.dom
+    );
+    assert!(run.dom.contains("data-far=\"true:60\""), "{}", run.dom);
+    assert_eq!(png_pixel(&run.png, 10, 10), [0, 128, 0, 255]);
+    assert_eq!(health_number(&run.stdout, "images_loaded"), Some(4));
+    assert!(run.stdout.contains("\"timed_out\":false"), "{}", run.stdout);
+    run.finish();
+}
+
+#[test]
+fn headless_lazy_far_images_stay_pending_but_invalid_loading_is_eager() {
+    const PAGE: &str = r#"<!doctype html><style>
+    html,body{margin:0} img{display:block}
+    </style><img src=/near.svg loading=LaZy width=60 height=40>
+    <div style="height:4500px"></div>
+    <img id=far src=/far.svg loading=lazy width=60 height=40>
+    <img id=invalid src=/invalid.svg loading=unsupported width=60 height=40>
+    <script>window.addEventListener('load',function(){
+      document.body.setAttribute('data-state',
+      [document.getElementById('far').complete, document.getElementById('far').naturalWidth,
+       document.getElementById('invalid').complete].join(','));
+    });</script>"#;
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&requests);
+    let server = TestServer::with_handler(move |stream, path, _| {
+        log.lock().unwrap().push(path.to_owned());
+        if path == "/" {
+            reply(stream, "200 OK", "text/html", "", PAGE.as_bytes());
+        } else {
+            reply(stream, "200 OK", "image/svg+xml", "", IMAGE.as_bytes());
+        }
+    });
+    let run = run_server_fixture("lazy-far-pending", &server, "/", 5_000);
+    let paths = requests.lock().unwrap();
+    assert!(
+        paths.iter().any(|x| x == "/near.svg") && paths.iter().any(|x| x == "/invalid.svg"),
+        "{paths:?}"
+    );
+    assert!(!paths.iter().any(|x| x == "/far.svg"), "{paths:?}");
+    assert!(
+        run.dom.contains("data-state=\"false,0,true\""),
+        "{}",
+        run.dom
+    );
+    assert_eq!(health_number(&run.stdout, "images_loaded"), Some(2));
+    assert_eq!(png_pixel(&run.png, 2, 2), [0, 170, 0, 255]);
+    assert!(run.stdout.contains("\"ready_state\":\"complete\""));
+    run.finish();
+}
+
+#[test]
+fn headless_lazy_picture_selection_and_loading_mutation_survive_deferral() {
+    const PAGE: &str = r#"<!doctype html><style>
+    html,body{margin:0} img{display:block}
+    </style><body>
+    <div style="height:4000px"></div>
+    <picture><source media="(min-width: 300px)" srcset="/selected.svg 1x, /selected2.svg 2x">
+    <img id=picture loading=lazy src=/fallback.svg width=60 height=40></picture>
+    <div style="height:4000px"></div>
+    <img id=changed loading=lazy src=/changed.svg width=60 height=40>
+    <script>
+    window.addEventListener('load',function(){
+      var p=document.getElementById('picture'), c=document.getElementById('changed');
+      document.body.setAttribute('data-before',p.complete+':'+c.complete);
+      c.setAttribute('loading','eager');
+      c.addEventListener('load',function(){
+        window.scrollTo(0,p.getBoundingClientRect().top+window.scrollY);
+      });
+    });
+    </script></body>"#;
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&requests);
+    let server = TestServer::with_handler(move |stream, path, _| {
+        log.lock().unwrap().push(path.to_owned());
+        if path == "/" {
+            reply(stream, "200 OK", "text/html", "", PAGE.as_bytes());
+        } else {
+            reply(stream, "200 OK", "image/svg+xml", "", IMAGE.as_bytes());
+        }
+    });
+    let run = run_server_fixture("lazy-picture-mutation", &server, "/", 5_000);
+    let paths = requests.lock().unwrap();
+    assert!(
+        run.dom.contains("data-before=\"false:false\""),
+        "{}",
+        run.dom
+    );
+    for p in ["/changed.svg", "/selected.svg"] {
+        assert_eq!(
+            paths.iter().filter(|x| x.as_str() == p).count(),
+            1,
+            "{paths:?}"
+        );
+    }
+    for p in ["/fallback.svg", "/selected2.svg"] {
+        assert!(!paths.iter().any(|x| x == p), "{paths:?}");
+    }
+    assert_eq!(png_pixel(&run.png, 2, 2), [0, 170, 0, 255]);
+    assert_eq!(health_number(&run.stdout, "images_loaded"), Some(2));
+    run.finish();
+}
+
+#[test]
+fn headless_lazy_unproven_fixed_and_nested_geometry_still_loads() {
+    const PAGE: &str = r#"<!doctype html><style>
+    html,body{margin:0} img{display:block}
+    </style><body>
+    <div style="height:4000px"></div>
+    <img id=normal loading=lazy src=/normal.svg width=60 height=40>
+    <img loading=lazy style="position:fixed;top:4000px" src=/fixed.svg width=60 height=40>
+    <div style="height:30px;overflow:auto"><div style="height:3500px"></div>
+    <img loading=lazy src=/nested.svg width=60 height=40></div></body>"#;
+    let requests = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&requests);
+    let server = TestServer::with_handler(move |stream, path, _| {
+        log.lock().unwrap().push(path.to_owned());
+        if path == "/" {
+            reply(stream, "200 OK", "text/html", "", PAGE.as_bytes());
+        } else {
+            reply(stream, "200 OK", "image/svg+xml", "", IMAGE.as_bytes());
+        }
+    });
+    let run = run_server_fixture("lazy-unproven-geometry", &server, "/", 5_000);
+    let paths = requests.lock().unwrap();
+    for p in ["/fixed.svg", "/nested.svg"] {
+        assert_eq!(
+            paths.iter().filter(|x| x.as_str() == p).count(),
+            1,
+            "{paths:?}"
+        );
+    }
+    assert!(!paths.iter().any(|x| x == "/normal.svg"), "{paths:?}");
+    assert_eq!(health_number(&run.stdout, "images_loaded"), Some(2));
+    run.finish();
+}
