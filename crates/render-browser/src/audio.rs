@@ -126,7 +126,7 @@ fn stream<T: SizedSample + FromSample<f32>>(
                 for frame in out.chunks_exact_mut(channels) {
                     let [l, r] = queue.next_sample();
                     if channels == 1 {
-                        frame[0] = T::from_sample((l + r) * 0.5);
+                        frame[0] = T::from_sample(f32::midpoint(l, r));
                     } else {
                         frame[0] = T::from_sample(l);
                         frame[1] = T::from_sample(r);
