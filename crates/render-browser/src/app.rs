@@ -3943,7 +3943,8 @@ impl BrowserApp {
                     },
                 );
                 if let Some(image) = page.images.get_for_node(loaded.owner) {
-                    page.page.install_canvas_image(loaded.owner, &image.image);
+                    page.page
+                        .install_canvas_image_shared(loaded.owner, Arc::clone(&image.image));
                 }
             }
             if matches!(

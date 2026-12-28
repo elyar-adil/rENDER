@@ -631,6 +631,16 @@ impl Page {
         self.canvas.install_image(node, image);
     }
 
+    /// Install the same immutable decoded resource the renderer already
+    /// owns, without materializing a second canvas bitmap.
+    pub fn install_canvas_image_shared(
+        &mut self,
+        node: NodeId,
+        image: std::sync::Arc<DecodedImage>,
+    ) {
+        self.canvas.install_shared_image(node, image);
+    }
+
     /// Drops the pixels installed for an image element.
     pub fn remove_canvas_image(&mut self, node: NodeId) {
         self.canvas.remove_image(node);

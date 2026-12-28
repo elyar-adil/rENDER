@@ -56,9 +56,10 @@ use render_js::canvas::{
     CanvasStyle, CanvasValue, FillRule, GradientKind, GradientOp, MAX_IMAGE_PIXELS, PixelBuffer,
 };
 
+use crate::image::DecodedImage;
 use crate::paint::coverage::{contains, polygon_coverage};
 
-use bitmap::{Bitmap, ClipMask, CompositeMode, Source};
+use bitmap::{Bitmap, ClipMask, CompositeMode, Source, premultiply};
 use path::{
     IDENTITY, Matrix, Path, Point, apply, arc_points, arc_to_geometry, invert, multiply,
     sweep_points,
@@ -609,7 +610,7 @@ impl Canvas {
         &mut self,
         op: CanvasOp,
         gradients: &BTreeMap<u64, Gradient>,
-        image: Option<&Bitmap>,
+        image: Option<&ImageSnapshot>,
     ) -> Result<CanvasValue, CanvasError> {
         let matrix = self.state.transform;
         match op {
@@ -882,7 +883,14 @@ impl Canvas {
                 let Some(source) = image else {
                     return Ok(CanvasValue::Undefined);
                 };
-                self.draw_image(source, source_rect, dest_rect);
+                match source {
+                    ImageSnapshot::Canvas(bitmap) => {
+                        self.draw_image(bitmap.as_ref(), source_rect, dest_rect);
+                    }
+                    ImageSnapshot::Decoded(image) => {
+                        self.draw_image(image.as_ref(), source_rect, dest_rect);
+                    }
+                }
             }
         }
         Ok(CanvasValue::Undefined)
@@ -896,7 +904,12 @@ impl Canvas {
     /// requires. Painting honours global alpha, the clip region, the
     /// compositing operator and `imageSmoothingEnabled`; the filter reads the
     /// image with clamp-to-edge at its border.
-    fn draw_image(&mut self, source: &Bitmap, source_rect: [f64; 4], dest_rect: [f64; 4]) {
+    fn draw_image(
+        &mut self,
+        source: &impl CanvasImagePixels,
+        source_rect: [f64; 4],
+        dest_rect: [f64; 4],
+    ) {
         let [sx, sy, sw, sh] = source_rect;
         let [dx, dy, dw, dh] = dest_rect;
         if !all_finite(&[sx, sy, sw, sh, dx, dy, dw, dh]) {
@@ -1008,6 +1021,47 @@ impl Canvas {
     }
 }
 
+/// Read-only source pixels in the same premultiplied representation that
+/// the existing drawImage sampler expects. Fetched still images remain
+/// straight-alpha until the *individual source pixel* is read; premultiply
+/// before interpolation, with exactly the bitmap writer's rounding.
+trait CanvasImagePixels {
+    fn image_size(&self) -> (u32, u32);
+    fn premultiplied_clamped(&self, x: i64, y: i64) -> [u8; 4];
+}
+
+impl CanvasImagePixels for Bitmap {
+    fn image_size(&self) -> (u32, u32) {
+        (self.width(), self.height())
+    }
+    fn premultiplied_clamped(&self, x: i64, y: i64) -> [u8; 4] {
+        self.pixel_clamped(x, y)
+    }
+}
+
+impl CanvasImagePixels for DecodedImage {
+    fn image_size(&self) -> (u32, u32) {
+        self.intrinsic_size()
+    }
+    fn premultiplied_clamped(&self, x: i64, y: i64) -> [u8; 4] {
+        let (width, height) = self.intrinsic_size();
+        if width == 0 || height == 0 {
+            return [0; 4];
+        }
+        let x = x.clamp(0, i64::from(width) - 1) as u32;
+        let y = y.clamp(0, i64::from(height) - 1) as u32;
+        self.pixel(x, y)
+            .map_or([0; 4], |p| premultiply([p.red, p.green, p.blue, p.alpha]))
+    }
+}
+
+// A mutable canvas still needs a snapshot before painting (including
+// self-draw); a fetched image already is an immutable source snapshot.
+enum ImageSnapshot {
+    Canvas(Arc<Bitmap>),
+    Decoded(Arc<DecodedImage>),
+}
+
 /// The engine behind every canvas of a page. The page and the script runtime
 /// share one, through [`CanvasHandle`].
 #[derive(Debug, Default)]
@@ -1023,21 +1077,22 @@ pub struct CanvasEngine {
     /// Decoded pixels for `<img>` sources of `drawImage`, keyed by element
     /// node. The embedder installs them when a load completes; the engine
     /// never fetches or decodes.
-    images: BTreeMap<NodeId, Arc<Bitmap>>,
+    images: BTreeMap<NodeId, Arc<DecodedImage>>,
 }
 
 impl CanvasEngine {
     /// Installs decoded pixels for an image element, so `drawImage` can use
     /// it as a source (HTML §4.12.5.1.15).
-    pub fn install_image(&mut self, node: NodeId, image: &crate::image::DecodedImage) {
-        let (width, height) = image.intrinsic_size();
-        let mut bitmap = Bitmap::new(width, height);
-        let mut rgba = Vec::with_capacity(image.pixels().len() * 4);
-        for colour in image.pixels() {
-            rgba.extend_from_slice(&[colour.red, colour.green, colour.blue, colour.alpha]);
-        }
-        bitmap.write_straight(&rgba, width, height, 0, 0, (0, 0, width, height));
-        self.images.insert(node, Arc::new(bitmap));
+    pub fn install_image(&mut self, node: NodeId, image: &DecodedImage) {
+        // Legacy borrowed-image caller transfers its own immutable snapshot.
+        // Browser loaders use install_shared_image on the resource's Arc.
+        self.install_shared_image(node, Arc::new(image.clone()));
+    }
+
+    /// Share the renderer's already decoded immutable image. No page-load
+    /// premultiplied copy or temporary packed RGBA buffer is allocated.
+    pub fn install_shared_image(&mut self, node: NodeId, image: Arc<DecodedImage>) {
+        self.images.insert(node, image);
     }
 
     /// Drops the pixels installed for an image element, so a later
@@ -1146,24 +1201,24 @@ impl CanvasEngine {
         // A `drawImage` source is snapshotted before the destination is
         // touched: the specification requires a canvas drawn onto itself to
         // read the bitmap as it was before the call.
-        let image: Option<Arc<Bitmap>> = match &op {
+        let image: Option<ImageSnapshot> = match &op {
             CanvasOp::DrawImage {
                 source: CanvasImageSource::Canvas(source),
                 ..
             } => self
                 .canvases
                 .get(source)
-                .map(|canvas| Arc::new(canvas.bitmap.clone())),
+                .map(|canvas| ImageSnapshot::Canvas(Arc::new(canvas.bitmap.clone()))),
             CanvasOp::DrawImage {
                 source: CanvasImageSource::Node(node),
                 ..
-            } => self.images.get(node).cloned(),
+            } => self.images.get(node).cloned().map(ImageSnapshot::Decoded),
             _ => None,
         };
         let Some(canvas) = self.canvases.get_mut(&id) else {
             return Ok(CanvasValue::Undefined);
         };
-        let result = canvas.run(op, &self.gradients, image.as_deref());
+        let result = canvas.run(op, &self.gradients, image.as_ref());
         if !reads_only && result.is_ok() {
             self.dirty.insert(id);
         }
@@ -1214,6 +1269,11 @@ impl CanvasHandle {
     /// it as a source (HTML §4.12.5.1.15).
     pub fn install_image(&mut self, node: NodeId, image: &crate::image::DecodedImage) {
         self.0.borrow_mut().install_image(node, image);
+    }
+
+    /// Share the decoded immutable renderer resource for drawImage.
+    pub fn install_shared_image(&mut self, node: NodeId, image: Arc<DecodedImage>) {
+        self.0.borrow_mut().install_shared_image(node, image);
     }
 
     /// Drops the pixels installed for an image element.
@@ -1351,12 +1411,13 @@ fn all_finite(values: &[f64]) -> bool {
 /// original direction, so the mapping from source to destination stays affine
 /// and the sign only mirrors the result.
 fn clip_image_rects(
-    source: &Bitmap,
+    source: &impl CanvasImagePixels,
     [sx, sy, sw, sh]: [f64; 4],
     [dx, dy, dw, dh]: [f64; 4],
 ) -> Option<([f64; 4], [f64; 4])> {
-    let width = f64::from(source.width());
-    let height = f64::from(source.height());
+    let (width, height) = source.image_size();
+    let width = f64::from(width);
+    let height = f64::from(height);
     let (u0, u1) = span_overlap(sx, sw, width)?;
     let (v0, v1) = span_overlap(sy, sh, height)?;
     Some((
@@ -1394,9 +1455,14 @@ fn span_overlap(origin: f64, length: f64, bound: f64) -> Option<(f64, f64)> {
 /// pixels, or the enclosing pixel for nearest-neighbour. Samples outside the
 /// image clamp to the nearest edge pixel, which is the filter behaviour HTML
 /// §4.12.5.1.15 names.
-fn sample_premultiplied(source: &Bitmap, x: f64, y: f64, smoothing: bool) -> [u8; 4] {
+fn sample_premultiplied(
+    source: &impl CanvasImagePixels,
+    x: f64,
+    y: f64,
+    smoothing: bool,
+) -> [u8; 4] {
     if !smoothing {
-        return source.pixel_clamped(x.floor() as i64, y.floor() as i64);
+        return source.premultiplied_clamped(x.floor() as i64, y.floor() as i64);
     }
     // Pixel centres sit at half-integers, so the enclosing pixel pair around
     // `x` shifts by 0.5 before the floor.
@@ -1407,10 +1473,10 @@ fn sample_premultiplied(source: &Bitmap, x: f64, y: f64, smoothing: bool) -> [u8
     let fx = (x - x0) as f32;
     let fy = (y - y0) as f32;
     let (x0, y0) = (x0 as i64, y0 as i64);
-    let top_left = source.pixel_clamped(x0, y0);
-    let top_right = source.pixel_clamped(x0 + 1, y0);
-    let bottom_left = source.pixel_clamped(x0, y0 + 1);
-    let bottom_right = source.pixel_clamped(x0 + 1, y0 + 1);
+    let top_left = source.premultiplied_clamped(x0, y0);
+    let top_right = source.premultiplied_clamped(x0 + 1, y0);
+    let bottom_left = source.premultiplied_clamped(x0, y0 + 1);
+    let bottom_right = source.premultiplied_clamped(x0 + 1, y0 + 1);
     let mut out = [0; 4];
     for channel in 0..4 {
         let top = f32::from(top_left[channel]) * (1.0 - fx) + f32::from(top_right[channel]) * fx;
