@@ -327,6 +327,19 @@ impl ComplexSelector {
             })
     }
 
+    /// The ordinary subject keys are a conjunction when the selector has
+    /// no pseudo-class or pseudo-element anywhere. Keep the conservative
+    /// union index for complex pseudo alternatives and aliased subjects.
+    pub(crate) fn has_plain_conjunctive_subject(&self) -> bool {
+        self.compounds.iter().all(|compound| {
+            compound.pseudo_element.is_none()
+                && compound
+                    .simple
+                    .iter()
+                    .all(|simple| !matches!(simple, SimpleSelector::Pseudo(_)))
+        })
+    }
+
     /// Appends the rightmost compound's id, class and type keys.
     ///
     /// An empty result means the selector has no subject key (a universal,
