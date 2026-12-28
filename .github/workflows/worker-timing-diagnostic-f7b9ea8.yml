@@ -21,11 +21,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 3
       - name: Verify exact baseline and measurement-only patch
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = f7b9ea8af363e56e83284fda8d3bb1de54eccf17
+          test "$(git rev-parse HEAD^)" = 931f5d152f679cb16afe795f181be5605f2b95cf
+          test "$(git rev-parse HEAD^^)" = f7b9ea8af363e56e83284fda8d3bb1de54eccf17
           test "$(git rev-parse HEAD:crates/render-browser/src/compositor.rs)" = c1f92f76573f2fb4522050f4290e50e9055bb18f
           test "$(git rev-parse HEAD:crates/render-browser/src/compositor_fractional_tests.rs)" = 56743ae10cf660bf2ce79c7c92a7e4fb28fe97aa
           git apply --check .github/diagnostics/worker-timing-f7b9ea8.patch
