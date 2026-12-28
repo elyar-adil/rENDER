@@ -346,6 +346,7 @@ pub struct JsRuntime {
     /// media. A transfer roots its target separately until settlement.
     active_standalone_media: Vec<ObjectId>,
     native_background_mse: bool,
+    experimental_paired_mse: bool,
     audio_output: Option<crate::video::AudioOutputFactory>,
     media_source_registry: crate::video::source_registry::MediaSourceRegistry,
     media_source_observed_revision: Option<DomRevision>,
@@ -659,6 +660,7 @@ impl JsRuntime {
             dom_video_states: BTreeMap::new(),
             active_standalone_media: Vec::new(),
             native_background_mse: false,
+            experimental_paired_mse: false,
             audio_output: None,
             media_source_registry: crate::video::source_registry::MediaSourceRegistry::default(),
             media_source_observed_revision: None,

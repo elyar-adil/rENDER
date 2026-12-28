@@ -188,6 +188,16 @@ impl AvcSourceBuffer {
         self.parser = None;
     }
 
+    pub(super) fn can_finish_avc(&self) -> bool {
+        !self.updating()
+            && !self.failed
+            && !self.ended
+            && self
+                .pipeline
+                .as_ref()
+                .is_some_and(|p| p.borrow().can_finish_fragmented_avc())
+    }
+
     /// Finish a complete, unfailed stream. The actual duration derives from
     /// coded sample ends. End is invalid while an append is still updating.
     ///

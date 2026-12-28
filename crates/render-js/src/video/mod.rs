@@ -40,7 +40,9 @@
 //!   backend. Metadata remains attached to pictures through AVC reorder.
 //!   [`PlaceholderDecoder`] is retained only as an explicit negative test backend.
 
+mod aac_source_buffer;
 mod audio;
+pub use aac_source_buffer::AacSourceBuffer;
 mod audio_output;
 pub(crate) mod av1_ipc;
 pub use audio_output::{AudioOutput, AudioOutputFactory};
@@ -465,6 +467,10 @@ impl VideoPipeline {
         self.presentation_order
             .extend(Self::ordered_samples(&self.track.samples, start));
         Ok(committed)
+    }
+
+    pub(super) fn can_finish_fragmented_avc(&self) -> bool {
+        matches!(&self.fragmented, Some(FragmentedVideoParser::Avc(parser)) if parser.can_finish())
     }
 
     /// Complete the fragmented stream. Only now may decoder drain/flush be

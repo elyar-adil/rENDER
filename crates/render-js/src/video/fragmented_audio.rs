@@ -144,6 +144,18 @@ impl FragmentedAacParser {
         Ok(())
     }
 
+    pub(crate) fn can_finish(&self) -> bool {
+        !self.failed
+            && !self.ended
+            && !self.units.is_empty()
+            && self.cursor == self.bytes.len()
+            && self.pending_moof.is_none()
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.failed = true;
+    }
+
     /// Close the parser after at least one complete media segment.
     ///
     /// # Errors
@@ -165,6 +177,18 @@ impl FragmentedAacParser {
     #[must_use]
     pub fn sample_rate(&self) -> Option<u32> {
         self.init.as_ref().map(|init| init.track.timescale as u32)
+    }
+
+    /// Whether a malformed parse/decode permanently invalidated this stream.
+    #[must_use]
+    pub const fn is_failed(&self) -> bool {
+        self.failed
+    }
+
+    /// Whether the complete byte stream has ended.
+    #[must_use]
+    pub const fn is_ended(&self) -> bool {
+        self.ended
     }
 
     /// Complete units in decode order. No partial mdat is published.
