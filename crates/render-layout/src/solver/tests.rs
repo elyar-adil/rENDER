@@ -4039,6 +4039,302 @@ fn an_in_flow_wrapper_does_not_float_above_later_siblings_because_of_a_fixed_des
 }
 
 #[test]
+fn bounded_run_measure_cache_keys_cover_every_typographic_input() {
+    use super::{
+        InlineRunMeasureCache, InlineRunMeasureKey, MAX_INLINE_MEASURE_ENTRIES,
+        MAX_INLINE_MEASURE_RUN_BYTES, MAX_INLINE_MEASURE_TEXT_BYTES,
+    };
+    use crate::{FontRequest, FontStyle, TextMeasure, TextSpacing, TextStyle};
+    let style = TextStyle::default();
+    let plain = TextSpacing::default();
+    let key = InlineRunMeasureKey::new(style, plain);
+    assert_ne!(
+        key,
+        InlineRunMeasureKey::new(
+            TextStyle {
+                line_height: 32.0,
+                ..style
+            },
+            plain
+        )
+    );
+    assert_ne!(
+        key,
+        InlineRunMeasureKey::new(
+            TextStyle {
+                font_size: 17.0,
+                ..style
+            },
+            plain
+        )
+    );
+    for font in [
+        FontRequest {
+            family: "monospace",
+            ..style.font
+        },
+        FontRequest {
+            weight: 700,
+            ..style.font
+        },
+        FontRequest {
+            style: FontStyle::Oblique(12.0),
+            ..style.font
+        },
+        FontRequest {
+            synthesis: crate::FontSynthesis {
+                weight: false,
+                ..style.font.synthesis
+            },
+            ..style.font
+        },
+    ] {
+        assert_ne!(
+            key,
+            InlineRunMeasureKey::new(TextStyle { font, ..style }, plain)
+        );
+    }
+    assert_ne!(
+        key,
+        InlineRunMeasureKey::new(
+            style,
+            TextSpacing {
+                letter_spacing: 1.0,
+                ..plain
+            }
+        )
+    );
+    assert_ne!(
+        key,
+        InlineRunMeasureKey::new(
+            style,
+            TextSpacing {
+                word_spacing: 1.0,
+                ..plain
+            }
+        )
+    );
+    let result = TextMeasure {
+        advance: 19.5,
+        ascent: 8.5,
+        descent: 2.5,
+    };
+    let mut cache = InlineRunMeasureCache::default();
+    cache.insert(key, &"x".repeat(MAX_INLINE_MEASURE_RUN_BYTES + 1), result);
+    assert_eq!(cache.entries, 0);
+    for i in 0..MAX_INLINE_MEASURE_ENTRIES + 100 {
+        cache.insert(key, &format!("word-{i}"), result);
+    }
+    assert_eq!(cache.entries, MAX_INLINE_MEASURE_ENTRIES);
+    assert_eq!(cache.get(&key, "word-0"), Some(result));
+    assert_eq!(cache.get(&key, "word-not-seen"), None);
+    let mut byte_limited = InlineRunMeasureCache::default();
+    for i in 0..MAX_INLINE_MEASURE_ENTRIES {
+        let text = format!("{i:06}{}", "x".repeat(MAX_INLINE_MEASURE_RUN_BYTES - 6));
+        byte_limited.insert(key, &text, result);
+    }
+    assert_eq!(byte_limited.text_bytes, MAX_INLINE_MEASURE_TEXT_BYTES);
+    assert!(byte_limited.entries < MAX_INLINE_MEASURE_ENTRIES);
+}
+
+#[test]
+fn repeated_short_runs_reuse_native_measurement_without_changing_layout() {
+    use crate::{TextMeasure, TextMeasurer, TextSpacing, TextStyle};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Counting {
+        empty: AtomicUsize,
+        spaced: AtomicUsize,
+    }
+    impl TextMeasurer for Counting {
+        fn measure(&self, text: &str, style: TextStyle<'_>) -> TextMeasure {
+            if text.is_empty() {
+                self.empty.fetch_add(1, Ordering::Relaxed);
+            }
+            SimpleTextMeasurer.measure(text, style)
+        }
+        fn measure_spaced(
+            &self,
+            text: &str,
+            style: TextStyle<'_>,
+            spacing: TextSpacing,
+        ) -> TextMeasure {
+            self.spaced.fetch_add(1, Ordering::Relaxed);
+            SimpleTextMeasurer.measure_spaced(text, style, spacing)
+        }
+    }
+    let mut html = String::from("<!doctype html><body>");
+    for _ in 0..30 {
+        html.push_str(
+            "<p>repeat word</p><p class='spaced'>repeat word</p><p class='tall'>repeat word</p>",
+        );
+    }
+    html.push_str("</body>");
+    let (output, styles, expected) = pipeline(
+        &html,
+        "html,body,p{display:block;margin:0;padding:0;font:16px/20px sans-serif} .spaced{letter-spacing:1px;word-spacing:2px} .tall{line-height:36px}",
+        400.0,
+    );
+    let formatting = build_formatting_tree(&output.dom, &styles, &FormattingLimits::default());
+    let counter = Counting::default();
+    let actual = layout_formatting_tree(
+        &output.dom,
+        &formatting,
+        &styles,
+        LayoutOptions {
+            viewport: crate::PhysicalSize {
+                width: 400.0,
+                height: 600.0,
+            },
+            ..LayoutOptions::default()
+        },
+        &counter,
+    );
+    assert_eq!(actual, expected);
+    assert_eq!(
+        counter.spaced.load(Ordering::Relaxed),
+        3,
+        "one exact measurement for each distinct run typography"
+    );
+    assert!(
+        counter.empty.load(Ordering::Relaxed) <= 3,
+        "repeated struts also reuse their raw empty-run metrics"
+    );
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "one regression covers ordinary, unsupported, nested font and container lengths"
+)]
+fn ordinary_lengths_do_not_measure_zero_and_nested_ch_cq_math_still_resolves() {
+    use crate::{TextMeasure, TextMeasurer, TextStyle};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Measurer(AtomicUsize);
+    impl TextMeasurer for Measurer {
+        fn measure(&self, text: &str, style: TextStyle<'_>) -> TextMeasure {
+            let mut result = SimpleTextMeasurer.measure(text, style);
+            if text == "0" {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                result.advance = 7.5;
+            }
+            result
+        }
+    }
+    let (ordinary, ordinary_styles, _) = pipeline(
+        "<!doctype html><body><div id='parent'><div id='box'></div></div></body>",
+        "html, body, div { display:block; margin:0; padding:0 } \
+         #parent { width:200px; height:100px } \
+         #box { width:calc(25% + 10px);height:20px;margin:2px;padding:3px;border:1px solid }",
+        400.0,
+    );
+    let options = LayoutOptions {
+        viewport: crate::PhysicalSize {
+            width: 400.0,
+            height: 600.0,
+        },
+        ..LayoutOptions::default()
+    };
+    let layout =
+        |output: &render_html::ParseOutput,
+         styles: &std::collections::BTreeMap<NodeId, render_css::computed::ComputedStyle>,
+         measurer: &Measurer,
+         containers: Option<&ContainerContext>| {
+            let formatting =
+                build_formatting_tree(&output.dom, styles, &FormattingLimits::default());
+            layout_formatting_tree_with_containers(
+                &output.dom,
+                &formatting,
+                styles,
+                options,
+                measurer,
+                containers,
+            )
+        };
+    let measurer = Measurer::default();
+    let plain = layout(&ordinary, &ordinary_styles, &measurer, None);
+    let FragmentKind::Box(geometry) = &fragment(&plain, find(&ordinary.dom, "#box")).kind else {
+        panic!("box expected");
+    };
+    assert_eq!(geometry.content_rect.size.width, 60.0);
+    assert_eq!(
+        measurer.0.load(Ordering::Relaxed),
+        0,
+        "px/percentage/zero lengths must not query a glyph"
+    );
+    assert_eq!(plain.diagnostics, Vec::<super::LayoutDiagnostic>::new());
+
+    let (unsupported, unsupported_styles, _) = pipeline(
+        "<!doctype html><body><div id='ex'></div><div id='em'></div></body>",
+        "html,body,div{display:block;margin:0} #ex{width:2ex} #em{width:2em;font-size:15px}",
+        400.0,
+    );
+    let missing_metric = layout(&unsupported, &unsupported_styles, &measurer, None);
+    let ex = find(&unsupported.dom, "#ex");
+    assert!(missing_metric.diagnostics.iter().any(|diagnostic| {
+        diagnostic.node == Some(ex) && diagnostic.message.contains("x-height")
+    }));
+    let FragmentKind::Box(em_geometry) =
+        &fragment(&missing_metric, find(&unsupported.dom, "#em")).kind
+    else {
+        panic!("expected em box");
+    };
+    assert_eq!(em_geometry.content_rect.size.width, 30.0);
+    assert_eq!(measurer.0.load(Ordering::Relaxed), 0);
+
+    let (mixed, mixed_styles, _) = pipeline(
+        "<!doctype html><body><div id='owner'><div id='direct'></div>\
+         <div id='nested'></div><div id='combined'></div></div><div id='fallback'></div></body>",
+        "html,body,div {display:block;margin:0;padding:0} #owner{width:200px;height:100px} \
+         #direct{width:2ch;height:8px} \
+         #nested{width:clamp(1ch,calc((2ch + 1px) * 2),40px);height:8px} \
+         #combined{width:calc(10cqw + max(1ch,2px));height:8px} \
+         #fallback{width:calc(10cqw + min(2ch,50px));height:8px}",
+        400.0,
+    );
+    let owner = find(&mixed.dom, "#owner");
+    let containers = ContainerContext {
+        containers: [(
+            owner,
+            ContainerGeometry {
+                container_type: ContainerType::InlineSize,
+                names: Vec::new(),
+                width: 200.0,
+                height: 100.0,
+                font_size: 16.0,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        viewport_width: 400.0,
+        viewport_height: 600.0,
+        root_font_size: 16.0,
+    };
+    let mixed_layout = layout(&mixed, &mixed_styles, &measurer, Some(&containers));
+    assert_eq!(
+        mixed_layout.diagnostics,
+        Vec::<super::LayoutDiagnostic>::new()
+    );
+    for (selector, expected) in [
+        ("#direct", 15.0),
+        ("#nested", 32.0),
+        ("#combined", 27.5),
+        ("#fallback", 55.0),
+    ] {
+        let FragmentKind::Box(geometry) = &fragment(&mixed_layout, find(&mixed.dom, selector)).kind
+        else {
+            panic!("expected box");
+        };
+        assert_eq!(geometry.content_rect.size.width, expected, "{selector}");
+    }
+    assert!(
+        measurer.0.load(Ordering::Relaxed) > 0,
+        "ch must still use the backend zero advance"
+    );
+}
+
+#[test]
 fn container_units_use_their_own_axis_container_and_the_viewport_fallback() {
     let output = parse_document(
         "<!doctype html><body>\

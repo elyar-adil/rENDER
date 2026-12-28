@@ -494,6 +494,8 @@ fn run_reference_layout(
         min_content_widths: HashMap::new(),
         max_content_widths: HashMap::new(),
         inline_advances: RefCell::new(HashMap::new()),
+        inline_run_measures: RefCell::new(InlineRunMeasureCache::default()),
+        inline_empty_measures: RefCell::new(HashMap::new()),
         sticky_boxes: Vec::new(),
         clipping_boxes: Vec::new(),
         fixed_positioning_containing: None,
@@ -650,6 +652,11 @@ struct Solver<'a> {
     /// the measurer for the same characters, and a list of cards repeats a
     /// handful of styles across thousands of runs.
     inline_advances: RefCell<HashMap<InlineAdvanceKey, f32>>,
+    /// Whole-run and empty-strut metrics are keyed by full typography and
+    /// exact text bytes. They live only for the immutable layout pass; the
+    /// bounded short-run working set avoids retaining arbitrary page text.
+    inline_run_measures: RefCell<InlineRunMeasureCache<'a>>,
+    inline_empty_measures: RefCell<HashMap<InlineRunMeasureKey<'a>, TextMeasure>>,
     /// Boxes whose computed `position` is `sticky`, in allocation order. The
     /// displacement itself is not applied here (§4.1): it depends on the scroll
     /// offset, which layout never sees, so these are resolved into constraints
@@ -831,6 +838,75 @@ impl InlineAdvanceKey {
             font_size_bits: style.font_size.to_bits(),
             character,
         }
+    }
+}
+
+/// The complete public inputs to a `TextMeasurer` call other than its text.
+/// The family is borrowed from the immutable computed style, not copied.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct InlineRunMeasureKey<'a> {
+    family: &'a str,
+    weight: u16,
+    style: (u8, u32),
+    synthesis: (bool, bool),
+    font_size: u32,
+    line_height: u32,
+    letter_spacing: u32,
+    word_spacing: u32,
+}
+
+impl<'a> InlineRunMeasureKey<'a> {
+    fn new(style: TextStyle<'a>, spacing: TextSpacing) -> Self {
+        let style_axis = match style.font.style {
+            crate::font::FontStyle::Normal => (0, 0),
+            crate::font::FontStyle::Italic => (1, 0),
+            crate::font::FontStyle::Oblique(degrees) => (2, degrees.to_bits()),
+        };
+        Self {
+            family: style.font.family,
+            weight: style.font.weight,
+            style: style_axis,
+            synthesis: (style.font.synthesis.weight, style.font.synthesis.style),
+            font_size: style.font_size.to_bits(),
+            line_height: style.line_height.to_bits(),
+            letter_spacing: spacing.letter_spacing.to_bits(),
+            word_spacing: spacing.word_spacing.to_bits(),
+        }
+    }
+}
+
+const MAX_INLINE_MEASURE_ENTRIES: usize = 2_048;
+const MAX_INLINE_MEASURE_TEXT_BYTES: usize = 128 * 1_024;
+const MAX_INLINE_MEASURE_RUN_BYTES: usize = 128;
+const MAX_INLINE_EMPTY_MEASURES: usize = 256;
+
+#[derive(Default)]
+struct InlineRunMeasureCache<'a> {
+    // Per-typography maps support allocation-free borrowed &str lookup.
+    metrics: HashMap<InlineRunMeasureKey<'a>, HashMap<Box<str>, TextMeasure>>,
+    entries: usize,
+    text_bytes: usize,
+}
+
+impl<'a> InlineRunMeasureCache<'a> {
+    fn get(&self, key: &InlineRunMeasureKey<'a>, text: &str) -> Option<TextMeasure> {
+        self.metrics.get(key)?.get(text).copied()
+    }
+
+    fn insert(&mut self, key: InlineRunMeasureKey<'a>, text: &str, result: TextMeasure) {
+        if text.len() > MAX_INLINE_MEASURE_RUN_BYTES
+            || self.entries >= MAX_INLINE_MEASURE_ENTRIES
+            || self.text_bytes.saturating_add(text.len()) > MAX_INLINE_MEASURE_TEXT_BYTES
+        {
+            return;
+        }
+        let group = self.metrics.entry(key).or_default();
+        if group.contains_key(text) {
+            return;
+        }
+        group.insert(text.into(), result);
+        self.entries += 1;
+        self.text_bytes += text.len();
     }
 }
 

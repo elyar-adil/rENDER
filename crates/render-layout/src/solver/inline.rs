@@ -1219,7 +1219,7 @@ impl<'a> Solver<'a> {
                 spacing: TextSpacing::default(),
             }
         };
-        let metrics = self.text_measurer.measure("", style.style);
+        let metrics = self.measure_inline_empty(style.style);
         let half_leading = (style.style.line_height - (metrics.ascent + metrics.descent)) / 2.0;
         LineStrut {
             ascent: half_leading + metrics.ascent,
@@ -1619,6 +1619,44 @@ impl<'a> Solver<'a> {
         advance
     }
 
+    /// Memoize an exact whole-run measurement for repeated short runs in
+    /// intrinsic sizing and final line layout. Do not synthesize metrics by
+    /// adding character advances: custom backends can shape the entire run.
+    fn measure_inline_run(
+        &self,
+        text: &str,
+        style: TextStyle<'a>,
+        spacing: TextSpacing,
+    ) -> super::TextMeasure {
+        if text.len() > super::MAX_INLINE_MEASURE_RUN_BYTES {
+            return self.text_measurer.measure_spaced(text, style, spacing);
+        }
+        let key = super::InlineRunMeasureKey::new(style, spacing);
+        if let Some(measurement) = self.inline_run_measures.borrow().get(&key, text) {
+            return measurement;
+        }
+        let measurement = self.text_measurer.measure_spaced(text, style, spacing);
+        self.inline_run_measures
+            .borrow_mut()
+            .insert(key, text, measurement);
+        measurement
+    }
+
+    /// A strut needs the raw empty-run face metrics, not `measure_spaced`:
+    /// an embedder may override the latter with its own whole-run shaper.
+    fn measure_inline_empty(&self, style: TextStyle<'a>) -> super::TextMeasure {
+        let key = super::InlineRunMeasureKey::new(style, TextSpacing::default());
+        if let Some(measurement) = self.inline_empty_measures.borrow().get(&key).copied() {
+            return measurement;
+        }
+        let measurement = self.text_measurer.measure("", style);
+        let mut cache = self.inline_empty_measures.borrow_mut();
+        if cache.len() < super::MAX_INLINE_EMPTY_MEASURES {
+            cache.insert(key, measurement);
+        }
+        measurement
+    }
+
     /// The advance of one typographic character unit, including the CSS Text
     /// 3 §7 spacing that precedes it.
     pub(super) fn measure_inline_unit(
@@ -1675,8 +1713,7 @@ impl<'a> Solver<'a> {
         let preserves_whitespace = self.preserves_whitespace(source);
         if preserves_whitespace {
             return self
-                .text_measurer
-                .measure_spaced(text, style.style, style.spacing)
+                .measure_inline_run(text, style.style, style.spacing)
                 .advance;
         }
         // With no letter or word spacing the total is the plain sum of the
@@ -1706,8 +1743,7 @@ impl<'a> Solver<'a> {
                 return 0.0;
             }
             return self
-                .text_measurer
-                .measure_spaced(&collapsed, style.style, style.spacing)
+                .measure_inline_run(&collapsed, style.style, style.spacing)
                 .advance;
         }
         let mut width = 0.0;
@@ -1865,7 +1901,7 @@ impl<'a> Solver<'a> {
             Some(_) => InlineVerticalAlign::Baseline,
         };
         let parent_style = self.inline_text_style(self.parent_style_source(source));
-        let metrics = self.text_measurer.measure("", parent_style.style);
+        let metrics = self.measure_inline_empty(parent_style.style);
         let parent_x_height = self
             .text_measurer
             .x_height(parent_style.style.font_size, &parent_style.style.font);
@@ -2756,11 +2792,10 @@ impl<'a> Solver<'a> {
             let style = self.inline_text_style(node.style_source);
             let options = self.line_break_options(node.style_source);
             let spacing = style.spacing;
-            let measurer = self.text_measurer;
             return crate::linebreak::widest_unbreakable_run(
                 &text.chars().collect::<Vec<char>>(),
                 options,
-                |run| measurer.measure_spaced(run, style.style, spacing).advance,
+                |run| self.measure_inline_run(run, style.style, spacing).advance,
             );
         }
         if matches!(node.kind, FormattingNodeKind::AtomicInline { .. }) {
@@ -3201,11 +3236,8 @@ impl<'a> Solver<'a> {
         let Some(run) = run.take() else {
             return;
         };
-        let metrics = self.text_measurer.measure_spaced(
-            &run.text,
-            run.typography.style,
-            run.typography.spacing,
-        );
+        let metrics =
+            self.measure_inline_run(&run.text, run.typography.style, run.typography.spacing);
         let rect = PhysicalRect::new(run.x, run.y, run.width, run.typography.style.line_height);
         // CSS 2.1 §10.8.1: the difference between `line-height` and the font's
         // ascent + descent is half-leading, split equally above and below the
