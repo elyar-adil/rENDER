@@ -1820,7 +1820,7 @@ fn headless_lazy_unproven_fixed_and_nested_geometry_still_loads() {
 /// rendering or scroll operations publish fresh geometry snapshots.
 #[test]
 fn headless_intersection_observer_drives_fetch_on_threshold_crossing() {
-    const PAGE: &str = r#"<!doctype html><style>html,body{margin:0;padding:0;height:2000px} #sentinel{position:absolute;top:400px;left:5px;width:100px;height:100px;background:red}</style><div id=sentinel></div><script>
+    const PAGE: &str = r"<!doctype html><style>html,body{margin:0;padding:0;height:2000px} #sentinel{position:absolute;top:400px;left:5px;width:100px;height:100px;background:red}</style><div id=sentinel></div><script>
     var target=document.getElementById('sentinel'), log=[], loaded=false;
     var stages=[0,25,50,60,100,110,500,600,601,0,150], n=0;
     function tick(){window.scrollTo(0,stages[n++]); if(n<stages.length) setTimeout(tick,100);else setTimeout(function(){document.body.setAttribute('data-observed',log.join('|'));document.body.setAttribute('data-final',String(window.scrollY));},100);}
@@ -1829,7 +1829,7 @@ fn headless_intersection_observer_drives_fetch_on_threshold_crossing() {
         for(var e of entries){log.push([e.isIntersecting,e.intersectionRatio,e.rootBounds.height,e.rootBounds.y].join(':'));if(e.intersectionRatio>=0.5&&!loaded){loaded=true;fetch('/row').then(function(r){return r.text()}).then(function(color){target.style.backgroundColor=color;document.body.setAttribute('data-row','loaded')});}}
       },{rootMargin:'100px 0px',threshold:[1,0.5,0]});observeTarget(observer);setTimeout(tick,100);
     },100);});function observeTarget(observer){observer.observe(target);}
-    </script>"#;
+    </script>";
     let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let log = Arc::clone(&hits);
     let server = TestServer::with_handler(move |stream, path, _| match path {
