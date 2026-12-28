@@ -10,6 +10,7 @@
 #![allow(clippy::float_cmp)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use render_css::cascade::{CascadeInput, CascadeOrigin};
 use render_css::computed::{
@@ -25,6 +26,7 @@ use crate::fragment::FragmentKind;
 use crate::solver::LayoutOptions;
 use crate::solver::LayoutOutput;
 use crate::solver::SimpleTextMeasurer;
+use crate::solver::TextMeasure;
 use crate::solver::TextMeasurer;
 use crate::solver::TextSpacing;
 use crate::solver::TextStyle;
@@ -1014,4 +1016,88 @@ fn text_overflow_clip_leaves_the_text_alone() {
     let runs = text_runs(&layout);
     assert_eq!(runs[0].0, "abcdefghij", "{runs:?}");
     let _ = find(&output.dom, "#d");
+}
+
+/// Model a face with a distinctive zero advance and count only the calls
+/// that request that character. Blank boxes do not need to shape any text.
+#[derive(Default)]
+struct ZeroAdvanceMeasurer {
+    zero_calls: AtomicUsize,
+}
+
+impl TextMeasurer for ZeroAdvanceMeasurer {
+    fn measure(&self, text: &str, style: TextStyle<'_>) -> TextMeasure {
+        let mut metrics = SimpleTextMeasurer.measure(text, style);
+        if text == "0" {
+            self.zero_calls.fetch_add(1, Ordering::Relaxed);
+            metrics.advance = 11.0;
+        }
+        metrics
+    }
+}
+
+#[test]
+fn non_ch_lengths_do_not_measure_an_unused_zero_advance() {
+    let backend = ZeroAdvanceMeasurer::default();
+    let (output, _, layout) = pipeline_measuring(
+        "<!doctype html><body><div id='px'></div><div id='percent'></div>\
+         <div id='em'></div><div id='viewport'></div><div id='ex'></div></body>",
+        &format!(
+            "{RESET} #px {{width:24px}} #percent {{width:50%}} \
+             #em {{width:2em;font-size:15px}} #viewport {{width:10vw}} \
+             #ex {{width:2ex}}"
+        ),
+        400.0,
+        &backend,
+    );
+    for (id, width) in [
+        ("#px", 24.0),
+        ("#percent", 200.0),
+        ("#em", 30.0),
+        ("#viewport", 40.0),
+    ] {
+        assert_eq!(
+            box_rect(&layout, find(&output.dom, id)).size.width,
+            width,
+            "{id}"
+        );
+    }
+    let ex = find(&output.dom, "#ex");
+    assert!(layout.diagnostics.iter().any(|diagnostic| {
+        diagnostic.node == Some(ex) && diagnostic.message.contains("x-height")
+    }));
+    assert_eq!(backend.zero_calls.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn ch_and_math_still_use_the_selected_faces_zero_advance() {
+    let backend = ZeroAdvanceMeasurer::default();
+    let (output, _, layout) = pipeline_measuring(
+        "<!doctype html><body><div id='ch'></div><div id='calc'></div>\
+         <div id='min'></div><div id='max'></div><div id='clamp'></div>\
+         <div id='percent'></div></body>",
+        &format!(
+            "{RESET} #ch {{width:3ch}} #calc {{width:calc(2ch + 4px)}} \
+             #min {{width:min(4ch,30px)}} #max {{width:max(2ch,25px)}} \
+             #clamp {{width:clamp(10px,3ch,40px)}} #percent {{width:calc(50% - 1ch)}}"
+        ),
+        400.0,
+        &backend,
+    );
+    for (id, width) in [
+        ("#ch", 33.0),
+        ("#calc", 26.0),
+        ("#min", 30.0),
+        ("#max", 25.0),
+        ("#clamp", 33.0),
+        ("#percent", 189.0),
+    ] {
+        assert_eq!(
+            box_rect(&layout, find(&output.dom, id)).size.width,
+            width,
+            "{id}: {:?}",
+            layout.diagnostics
+        );
+    }
+    assert!(backend.zero_calls.load(Ordering::Relaxed) >= 6);
 }

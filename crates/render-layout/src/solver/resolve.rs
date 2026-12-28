@@ -27,6 +27,7 @@ use render_css::properties::DisplayOutside;
 use render_css::properties::Gap;
 use render_css::properties::LengthPercentage;
 use render_css::properties::LengthResolutionContext;
+use render_css::properties::LengthUnit;
 use render_css::properties::MaxSize;
 use render_css::properties::NumericType;
 use render_css::properties::Position;
@@ -742,8 +743,20 @@ impl Solver<'_> {
         let line_height = text_style.map_or(self.options.default_line_height, |style| {
             style.style.line_height
         });
-        let zero_advance =
-            text_style.map(|style| self.text_measurer.measure("0", style.style).advance);
+        // Only `ch` consumes the zero advance. A calculation can contain
+        // `ch` anywhere in its tree; keep resolving its metric eagerly.
+        // Other values still use the shared inline text style (including
+        // diagnostic replay), but do not ask the font backend for unused ink.
+        let needs_zero_advance = match value {
+            LengthPercentage::Length(length) => length.unit == LengthUnit::Ch,
+            LengthPercentage::Calculation(_) => true,
+            LengthPercentage::Zero | LengthPercentage::Percentage(_) => false,
+        };
+        let zero_advance = if needs_zero_advance {
+            text_style.map(|style| self.text_measurer.measure("0", style.style).advance)
+        } else {
+            None
+        };
         let mut context = LengthResolutionContext {
             percentage_basis: Some(basis),
             font_size,
