@@ -2933,6 +2933,17 @@ fn headless_app_with_render_worker(
     render_worker: crate::render_worker::PageRenderWorker,
     fonts: Arc<SystemFontBackend>,
 ) -> (BrowserApp, TabId) {
+    let network = NetworkWorker::start(HttpTransport::new(FetchConfig::default()))
+        .expect("network worker starts");
+    headless_app_with_render_worker_and_network(html, render_worker, fonts, network)
+}
+
+fn headless_app_with_render_worker_and_network(
+    html: &str,
+    render_worker: crate::render_worker::PageRenderWorker,
+    fonts: Arc<SystemFontBackend>,
+    network: NetworkWorker,
+) -> (BrowserApp, TabId) {
     let url = Url::parse("file:///rENDER-test-fixtures/page.html").expect("test document URL");
     let source = PageSource {
         html: html.into(),
@@ -2942,9 +2953,6 @@ fn headless_app_with_render_worker(
     let tabs = TabModel::new(source.title.clone(), source.target.display_address());
     let active = tabs.active_id();
     let page = PageState::new(source);
-
-    let network = NetworkWorker::start(HttpTransport::new(FetchConfig::default()))
-        .expect("network worker starts");
 
     let mut app = BrowserApp {
         activity: render_browser::home::HomeActivity::default(),
@@ -6500,4 +6508,385 @@ fn root_wheel_does_not_scroll_unreachable_nested_overflow() {
             }
         }
     }
+}
+
+/// A real localhost response whose body is held until the test releases it.
+/// Arrival is sent after reading the HTTP request, never inferred from a
+/// queued handle. Cancellation may close the socket before the write.
+struct FirstPaintPeer {
+    url: Url,
+    arrived: std::sync::mpsc::Receiver<Instant>,
+    release: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<(ReceivedRequest, std::io::Result<()>)>,
+}
+
+impl FirstPaintPeer {
+    fn new(path: &str, status: &'static str, mime: &'static str, body: &'static str) -> Self {
+        use std::io::Write as _;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = Url::parse(&format!(
+            "http://{}{}",
+            listener.local_addr().unwrap(),
+            path
+        ))
+        .unwrap();
+        let (arrived_tx, arrived) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "no HTTP request reached the peer"
+                        );
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("accept request: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let request = read_http_request(&mut stream);
+            arrived_tx.send(Instant::now()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(20)).unwrap();
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let written = stream.write_all(response.as_bytes());
+            (request, written)
+        });
+        Self {
+            url,
+            arrived,
+            release,
+            thread,
+        }
+    }
+
+    fn wait_started(&self) -> Instant {
+        self.arrived
+            .recv_timeout(Duration::from_secs(20))
+            .expect("actual request arrived")
+    }
+
+    fn finish(self) -> (ReceivedRequest, std::io::Result<()>) {
+        self.release.send(()).unwrap();
+        self.thread.join().unwrap()
+    }
+}
+
+/// Use the actual native worker and report whether each render starts with an
+/// already fetched stylesheet batch. Two transfer threads make the network
+/// control deterministic even on a single-CPU test runner.
+fn first_paint_app() -> (
+    BrowserApp,
+    TabId,
+    std::sync::mpsc::Receiver<(Instant, bool)>,
+) {
+    let fonts = Arc::new(SystemFontBackend::load().unwrap());
+    let worker_fonts = Arc::clone(&fonts);
+    let loader = render_browser::font_faces::DocumentFontLoader::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = crate::render_worker::PageRenderWorker::start(
+        RenderWorkerOptions::default(),
+        move |job: RenderJob<PageRenderPayload>, cancellation: &RenderCancellation| {
+            let styled =
+                matches!(&job.payload, PageRenderPayload::Full(full) if full.style_batch.is_some());
+            tx.send((Instant::now(), styled)).unwrap();
+            crate::render_worker::process_page_render(job, cancellation, &worker_fonts, &loader)
+        },
+        || {},
+    )
+    .unwrap();
+    let network = NetworkWorker::start_with_config(
+        HttpTransport::new(FetchConfig::default()),
+        render_net::NetworkWorkerConfig {
+            worker_count: 2,
+            ..render_net::NetworkWorkerConfig::default()
+        },
+    )
+    .unwrap();
+    let (app, tab) = headless_app_with_render_worker_and_network("", worker, fonts, network);
+    (app, tab, rx)
+}
+
+fn install_first_paint_document(app: &mut BrowserApp, tab: TabId, base: Url, html: String) {
+    app.install_source(
+        tab,
+        PageSource {
+            html: html.into(),
+            title: "Static".into(),
+            target: NavigationTarget::Url(base),
+        },
+        true,
+    );
+    // The real window calls this from relayout_and_render. The test has no
+    // window but owns a ChromeLayout and the same page render coordinator.
+    app.schedule_page_render_for_tab(tab);
+}
+
+fn wait_first_paint(app: &mut BrowserApp, tab: TabId, title: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        app.poll_network();
+        app.poll_render_worker();
+        app.recover_unresolved_render_requests();
+        // A native event-loop iteration also pumps page/script turns. The
+        // stylesheet load event can precede a script and exhaust the bounded
+        // turn budget, so polling only transfers and frames would strand it.
+        if app.pages[&tab].committed_render.is_some() {
+            let changed = app.pages.get_mut(&tab).unwrap().run_page_turns().0;
+            if changed {
+                app.schedule_page_render_for_tab(tab);
+            }
+            app.sync_page_title(tab);
+            app.start_classic_scripts(tab);
+        }
+        let page = &app.pages[&tab];
+        if page.styles_resolved
+            && page.scripts_resolved
+            && page.navigation.committed().title == title
+            && page.committed_render.is_some()
+            && page.expected_render.is_none()
+            && !page.render_dirty
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "first styled paint did not settle: title={}",
+            page.navigation.committed().title
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn assert_initial_discovery_path(
+    app: &mut BrowserApp,
+    tab: TabId,
+    render_started: &std::sync::mpsc::Receiver<(Instant, bool)>,
+    css: &FirstPaintPeer,
+    script: &FirstPaintPeer,
+    early: bool,
+) {
+    if !early {
+        // With the eager path disabled, exercise the original render-discovery
+        // fallback. Neither request has reached a peer at the start of the
+        // discarded unstyled render; committing its plan starts them.
+        let (_, styled) = render_started
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap();
+        assert!(!styled);
+        assert!(css.arrived.try_recv().is_err());
+        assert!(script.arrived.try_recv().is_err());
+        assert!(app.pages[&tab].pending_style_sheets.is_none());
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.pages[&tab].pending_style_sheets.is_none() {
+            app.poll_render_worker();
+            assert!(
+                Instant::now() < deadline,
+                "fallback render did not dispatch stylesheet batch"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    assert!(app.pages[&tab].pending_style_sheets.is_some());
+    assert!(app.pages[&tab].pending_scripts.is_some());
+    assert!(app.pages[&tab].expected_render.is_none());
+    assert!(app.pages[&tab].committed_render.is_none());
+}
+
+fn first_paint_overlap_frame(early: bool) -> Vec<u32> {
+    let css = FirstPaintPeer::new(
+        "/sheet.css",
+        "200 OK",
+        "text/css",
+        "html,body{margin:0}#box{width:140px;height:60px;background:rgb(32,224,32)}",
+    );
+    let script = FirstPaintPeer::new(
+        "/app.js",
+        "200 OK",
+        "text/javascript",
+        "document.title='Ran:'+document.getElementById('box').offsetWidth;",
+    );
+    assert_ne!(
+        render_net::Origin::from_url(&css.url),
+        render_net::Origin::from_url(&script.url)
+    );
+    let (mut app, tab, render_started) = first_paint_app();
+    let base = css.url.join("/page.html").unwrap();
+    app.cookies
+        .set_cookie(&base, "fixture=yes; Path=/")
+        .unwrap();
+    // loading=false is the unchanged render-discovery fallback, not a
+    // second binary or a timing result. The document and responses match.
+    app.install_source(tab, PageSource {
+        html: format!("<!doctype html><title>Static</title><link rel=stylesheet href='{}'><div id=box></div><script src='{}'></script>", css.url, script.url).into(),
+        title: "Static".into(),
+        target: NavigationTarget::Url(base),
+    }, early);
+    app.schedule_page_render_for_tab(tab);
+    assert_initial_discovery_path(&mut app, tab, &render_started, &css, &script, early);
+    let css_started = css.wait_started();
+    let script_started = script.wait_started();
+    let (script_request, script_write) = script.finish();
+    script_write.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.pages[&tab].held_scripts.is_none() {
+        app.poll_network();
+        assert!(
+            Instant::now() < deadline,
+            "script was not prepared during CSS transfer"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.pages[&tab].pending_style_sheets.is_some());
+    assert!(!app.pages[&tab].styles_resolved);
+    assert_eq!(app.pages[&tab].navigation.committed().title, "Static");
+    assert!(
+        render_started.try_recv().is_err(),
+        "no native render before both requests start and CSS settles"
+    );
+    let release_time = Instant::now();
+    let (css_request, css_write) = css.finish();
+    css_write.unwrap();
+    wait_first_paint(&mut app, tab, "Ran:140");
+    let (first_render, styled) = render_started.try_recv().unwrap();
+    assert!(styled, "the first native render carries fetched CSS");
+    assert!(
+        css_started <= release_time
+            && script_started <= release_time
+            && release_time <= first_render
+    );
+    assert_eq!(css_request.request_line, "GET /sheet.css HTTP/1.1");
+    assert_eq!(script_request.request_line, "GET /app.js HTTP/1.1");
+    assert_eq!(css_request.header("Cookie"), Some("fixture=yes"));
+    assert_eq!(script_request.header("Cookie"), Some("fixture=yes"));
+    let page = &app.pages[&tab];
+    assert_eq!(page.style_sheets.len(), 1);
+    assert_eq!(
+        page.frame[10], 0x0020_e020,
+        "first cascade paints its green box"
+    );
+    let box_node = find_id(page.page.document().dom(), "box");
+    assert!((page.geometry[&box_node.as_u64()].width - 140.0).abs() < 0.01);
+    assert_eq!(page.script_load_errors, 0);
+    assert_eq!(page.script_runtime_errors, 0);
+    assert_eq!(app.stylesheet_errors, 0);
+    eprintln!(
+        "FIRST_PAINT_OVERLAP early={early} discarded_unstyled_jobs={} css_received_before_release=true script_received_before_release=true first_styled_render_after_release=true",
+        usize::from(!early)
+    );
+    page.frame.clone()
+}
+
+#[test]
+fn initial_css_and_script_requests_overlap_before_first_native_render() {
+    let fallback = first_paint_overlap_frame(false);
+    let early = first_paint_overlap_frame(true);
+    assert_eq!(
+        early, fallback,
+        "the full framebuffer must match the unchanged fallback route"
+    );
+    eprintln!("FIRST_PAINT_PIXELS_EXACT count={}", early.len());
+}
+
+#[test]
+fn initial_empty_or_failed_css_still_releases_first_paint_and_inline_script() {
+    for (status, errors) in [("200 OK", 0), ("404 Not Found", 1)] {
+        let css = FirstPaintPeer::new("/sheet.css", status, "text/css", "");
+        let (mut app, tab, render_started) = first_paint_app();
+        let base = css.url.join("/page.html").unwrap();
+        install_first_paint_document(
+            &mut app,
+            tab,
+            base,
+            format!(
+                "<!doctype html><title>Static</title><link rel=stylesheet href='{}'><p>Shown</p><script>document.title='Ran';</script>",
+                css.url
+            ),
+        );
+        css.wait_started();
+        assert!(app.pages[&tab].held_scripts.is_some());
+        assert_eq!(app.pages[&tab].navigation.committed().title, "Static");
+        assert!(render_started.try_recv().is_err());
+        css.finish().1.unwrap();
+        wait_first_paint(&mut app, tab, "Ran");
+        assert!(render_started.try_recv().unwrap().1);
+        assert_ne!(app.pages[&tab].frame, [] as [u32; 0]);
+        assert_eq!(app.pages[&tab].script_runtime_errors, 0);
+        assert_eq!(app.stylesheet_errors, errors);
+    }
+}
+
+#[test]
+fn initial_without_eligible_external_css_starts_normal_first_render() {
+    for head in [
+        "",
+        "<style>p{color:red}</style>",
+        "<link rel=stylesheet media=print href='http://127.0.0.1:9/unused.css'>",
+    ] {
+        let (mut app, tab, render_started) = first_paint_app();
+        install_first_paint_document(
+            &mut app,
+            tab,
+            Url::parse("http://127.0.0.1:9/page.html").unwrap(),
+            format!(
+                "<!doctype html><title>Static</title>{head}<p>Shown</p><script>document.title='Ran';</script>"
+            ),
+        );
+        assert!(app.pages[&tab].pending_style_sheets.is_none());
+        let (_, styled) = render_started
+            .recv_timeout(Duration::from_secs(20))
+            .expect("normal first render starts");
+        assert!(!styled);
+        wait_first_paint(&mut app, tab, "Ran");
+        assert_eq!(app.stylesheet_errors, 0);
+        assert_eq!(app.pages[&tab].script_runtime_errors, 0);
+    }
+}
+
+#[test]
+fn navigation_cancels_early_first_paint_fetches_without_blocking_replacement() {
+    let css = FirstPaintPeer::new("/sheet.css", "200 OK", "text/css", "body{background:red}");
+    let script = FirstPaintPeer::new(
+        "/app.js",
+        "200 OK",
+        "text/javascript",
+        "document.title='Old script ran';",
+    );
+    let (mut app, tab, render_started) = first_paint_app();
+    let base = css.url.join("/page.html").unwrap();
+    install_first_paint_document(
+        &mut app,
+        tab,
+        base.clone(),
+        format!(
+            "<!doctype html><title>Static</title><link rel=stylesheet href='{}'><script src='{}'></script>",
+            css.url, script.url
+        ),
+    );
+    css.wait_started();
+    script.wait_started();
+    assert!(render_started.try_recv().is_err());
+    install_first_paint_document(&mut app, tab, base.join("/replacement.html").unwrap(),
+        "<!doctype html><title>Static</title><script>document.title='Replacement';</script><p>New</p>".into());
+    assert!(app.pages[&tab].pending_style_sheets.is_none());
+    assert!(app.pages[&tab].pending_scripts.is_none());
+    // Complete old server writes even if cancellation closed either socket.
+    // Their replies must not be applied to the replacement document.
+    let _old_css_write = css.finish().1;
+    let _old_script_write = script.finish().1;
+    wait_first_paint(&mut app, tab, "Replacement");
+    assert!(!render_started.try_recv().unwrap().1);
+    assert!(app.pages[&tab].style_sheets.is_empty());
+    assert_eq!(app.pages[&tab].navigation.committed().title, "Replacement");
+    assert_eq!(app.pages[&tab].script_runtime_errors, 0);
 }

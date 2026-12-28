@@ -104,6 +104,7 @@ use render_browser::navigation::NavigationTarget;
 use render_browser::navigation::intent_from_address;
 use render_browser::resources::StylesheetDiagnosticSeverity;
 use render_browser::resources::StylesheetFetchPlan;
+use render_browser::resources::plan_external_style_sheets;
 use render_browser::scripts::SCRIPT_ACCEPT;
 use render_browser::scripts::ScriptBatchPreparation;
 use render_browser::scripts::ScriptFetchPlan;
@@ -874,6 +875,16 @@ impl BrowserApp {
             if let Some(worker) = &self.compositor_worker {
                 worker.cancel_tab(id.as_u64());
             }
+            return;
+        }
+        // The first frame cannot commit before its blocking sheets settle.
+        // Their completion schedules a fresh frame with the current cascade
+        // and viewport. A previously painted page still rerenders normally
+        // while a later stylesheet loads.
+        if page.committed_render.is_none()
+            && page.pending_style_sheets.is_some()
+            && page.style_batch.is_none()
+        {
             return;
         }
         // Scroll frames are composed on a dedicated worker, so they do not
@@ -3050,6 +3061,27 @@ impl BrowserApp {
         }
         self.tabs.update(id, title, address);
         self.tabs.set_loading(id, loading);
+        // The DOM is already parsed here. Discover the first external style
+        // batch before starting layout/raster, rather than waiting for an
+        // unstyled frame that the first-paint gate would discard. Use the
+        // same discovery limits and fetch/prepare path as the render worker.
+        // No eligible sheet means the ordinary unstyled/inline first paint
+        // and its script ordering stay unchanged.
+        let initial_styles = self.pages.get(&id).and_then(|page| {
+            let base = page.navigation.committed().target.history_url();
+            if !loading || !matches!(base.scheme(), "http" | "https") {
+                return None;
+            }
+            let plan = plan_external_style_sheets(
+                page.page.document(),
+                &base,
+                render_core::document::DocumentRenderOptions::default().document_limits,
+            );
+            (!plan.is_empty()).then_some(plan)
+        });
+        if let Some(plan) = initial_styles {
+            self.start_external_style_sheets(id, plan);
+        }
         if id == self.tabs.active_id() {
             self.sync_active_address();
             self.relayout_and_render(true);
