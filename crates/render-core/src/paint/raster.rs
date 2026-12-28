@@ -4394,6 +4394,108 @@ fn paint_glyph(
     true
 }
 
+/// Paint the full-coverage rows of an integer-positioned cached image without
+/// rechecking its rectangle, coverage, and pixel indices for every texel.
+/// Fractional/non-rectangular clips retain the original sampling path.
+fn paint_cached_image_rect_rows(
+    surface: &mut Surface,
+    cached: &Surface,
+    origin: (i64, i64),
+    bounds: (u32, u32, u32, u32),
+    rect_clip: Option<RectCellClip>,
+    control: Option<&dyn RasterControl>,
+) -> Option<bool> {
+    // Below this bound, the old pixel_cell(x) calculation (x + 0.5).floor()
+    // is exactly x in f32. Larger coordinates keep the scalar reference.
+    const CELL_LIMIT: u32 = 1 << 22;
+    const CELL_LIMIT_F32: f32 = 4_194_304.0;
+    if [
+        surface.width(),
+        surface.height(),
+        cached.width(),
+        cached.height(),
+    ]
+    .into_iter()
+    .any(|size| size > CELL_LIMIT)
+        || origin.0.unsigned_abs() > u64::from(CELL_LIMIT)
+        || origin.1.unsigned_abs() > u64::from(CELL_LIMIT)
+    {
+        return None;
+    }
+    let (clip_left, clip_top, clip_right, clip_bottom) = if let Some(rect) = rect_clip {
+        if [rect.left, rect.top, rect.right, rect.bottom]
+            .into_iter()
+            .any(|edge| !edge.is_finite() || edge.abs() > CELL_LIMIT_F32 || edge.fract() != 0.0)
+        {
+            return None;
+        }
+        (
+            floor_to_u32(rect.left),
+            floor_to_u32(rect.top),
+            ceil_to_u32(rect.right),
+            ceil_to_u32(rect.bottom),
+        )
+    } else {
+        (0, 0, surface.width(), surface.height())
+    };
+    let (left, top, right, bottom) = bounds;
+    let (origin_x, origin_y) = origin;
+    let first = i64::from(left.max(clip_left)).max(origin_x);
+    let last = i64::from(right.min(clip_right)).min(origin_x + i64::from(cached.width()));
+    let span = if first < last {
+        Some((
+            usize::try_from(first).ok()?,
+            usize::try_from(first - origin_x).ok()?,
+            usize::try_from(last - first).ok()?,
+        ))
+    } else {
+        None
+    };
+    let source_stride = usize::try_from(cached.width()).ok()?;
+    let destination_stride = usize::try_from(surface.width()).ok()?;
+    for y in top..bottom {
+        // Keep the original cancellation sampling even on an empty span or
+        // a row outside the reduced clip.
+        if control.is_some_and(RasterControl::is_cancelled) {
+            return Some(false);
+        }
+        if y < clip_top || y >= clip_bottom {
+            continue;
+        }
+        let source_y = i64::from(y) - origin_y;
+        if source_y < 0 || source_y >= i64::from(cached.height()) {
+            continue;
+        }
+        let Some((destination_left, source_left, width)) = span else {
+            continue;
+        };
+        let source_start =
+            usize::try_from(source_y).expect("bounded source row") * source_stride + source_left;
+        let destination_start = usize::try_from(y).expect("bounded destination row")
+            * destination_stride
+            + destination_left;
+        let Some(source_row) = cached.pixels.get(source_start..source_start + width) else {
+            continue;
+        };
+        let Some(destination_row) = surface
+            .pixels
+            .get_mut(destination_start..destination_start + width)
+        else {
+            continue;
+        };
+        if source_row.iter().all(|color| color.alpha == u8::MAX) {
+            destination_row.copy_from_slice(source_row);
+        } else {
+            // Preserve the exact old blend, including zero-alpha pixels on a
+            // transparent destination (which may canonicalize hidden RGB).
+            for (destination, &source) in destination_row.iter_mut().zip(source_row) {
+                *destination = blend(*destination, source, 1.0);
+            }
+        }
+    }
+    Some(true)
+}
+
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -4434,6 +4536,20 @@ fn paint_image(
         if let Some(cached) = scaled_image_surface(image, source, width, height) {
             let origin_x = destination.origin.x as i64;
             let origin_y = destination.origin.y as i64;
+            if cached.width() == width
+                && cached.height() == height
+                && (clip.is_none() || rect_clip.is_some())
+                && let Some(result) = paint_cached_image_rect_rows(
+                    surface,
+                    &cached,
+                    (origin_x, origin_y),
+                    (left, top, right, bottom),
+                    rect_clip,
+                    control,
+                )
+            {
+                return result;
+            }
             for y in top..bottom {
                 if control.is_some_and(RasterControl::is_cancelled) {
                     return false;
@@ -6282,6 +6398,8 @@ fn intersection(first: Option<PhysicalRect>, second: PhysicalRect) -> Option<Phy
     (right > left && bottom > top).then(|| PhysicalRect::new(left, top, right - left, bottom - top))
 }
 
+#[cfg(test)]
+mod cached_image_row_tests;
 #[cfg(test)]
 mod color_filter_sparse_tests;
 #[cfg(test)]
