@@ -8,7 +8,8 @@
 //!
 //! **What is covered.** Primitives (including `undefined` and `NaN`), plain
 //! objects, arrays, `Map`, `Set`, `Date`, `RegExp`, every typed-array kind, and
-//! `ArrayBuffer`. Cycles and repeated references are preserved, because the
+//! `ArrayBuffer`, `DataView`, and ordinary `ArrayBuffer` transfer lists. Cycles
+//! and repeated references are preserved, because the
 //! algorithm memoises by source object rather than walking the graph
 //! repeatedly.
 //!
@@ -21,7 +22,8 @@
 //! properties, so a symbol-keyed property is skipped without error, exactly as
 //! a browser does.
 //!
-//! **Known limits, stated rather than hidden.** A DOM node, a `Blob`, a
+//! **Known limits, stated rather than hidden.** Transferable `MessagePort`s and
+//! shared-memory clone identity are not supported. A DOM node, a `Blob`, a
 //! `Storage` area and the other host objects are not cloneable here and throw,
 //! which is also what the real algorithm does for a node the embedder cannot
 //! transfer. The thrown value is a real `DOMException` named
@@ -52,13 +54,108 @@ pub(in crate::runtime) type TransferMap = BTreeMap<ObjectId, TypedBuffer>;
 impl JsRuntime {
     pub(in crate::runtime) fn dispatch_structured_clone_native(
         &mut self,
-        _dom: &mut Dom,
+        dom: &mut Dom,
         _function: NativeFunction,
         _receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-        self.structured_clone_value(&value, &mut Memo::new())
+        let value = crate::runtime::convert::required_argument(arguments, 0, "structuredClone")?;
+        let transfer = match arguments.get(1) {
+            Some(JsValue::Object(options)) => self.get_member(dom, *options, "transfer")?,
+            None | Some(JsValue::Undefined | JsValue::Null) => JsValue::Undefined,
+            Some(_) => {
+                return Err(JsError::type_error(
+                    "structuredClone options must be an object",
+                ));
+            }
+        };
+        if matches!(transfer, JsValue::Undefined) {
+            return self.structured_clone_value(value, &mut Memo::new());
+        }
+        self.clone_with_array_buffer_transfers(dom, value, &transfer)
+    }
+
+    /// The `WebIDL` transfer sequence is converted before buffer validation.
+    /// Pin each yielded object and the iterator across accessor/user-code calls;
+    /// detach only after every entry and the complete clone have succeeded.
+    fn clone_with_array_buffer_transfers(
+        &mut self,
+        dom: &mut Dom,
+        value: &JsValue,
+        transfer: &JsValue,
+    ) -> Result<JsValue, JsError> {
+        let JsValue::Object(list) = transfer else {
+            return Err(JsError::type_error("transfer must be an iterable object"));
+        };
+        let mark = self.transient_roots.len();
+        self.transient_roots.push(*list);
+        if let JsValue::Object(id) = value {
+            self.transient_roots.push(*id);
+        }
+        let result = (|| {
+            let Some((iterator, next)) = self.get_iterator(dom, transfer)? else {
+                return Err(JsError::type_error("transfer must be iterable"));
+            };
+            self.transient_roots.extend([iterator, next]);
+            let mut objects = Vec::new();
+            while let Some(item) = self.iterator_next(dom, iterator, next)? {
+                let JsValue::Object(object) = item else {
+                    return Err(JsError::type_error("transfer entries must be objects"));
+                };
+                if objects.len() >= super::array::MAX_MATERIALIZED_ELEMENTS {
+                    return Err(JsError::resource(
+                        "transfer sequence exceeds the materialization bound",
+                    ));
+                }
+                self.transient_roots.push(object);
+                objects.push(object);
+            }
+            let mut moved = TransferMap::new();
+            let mut sources = Vec::new();
+            for object in objects {
+                self.prepare_array_buffer_transfer(object, &mut moved, &mut sources)?;
+            }
+            let result =
+                self.structured_clone_value_with_transfers(value, &mut Memo::new(), Some(&moved))?;
+            if sources.iter().any(TypedBuffer::is_detached) {
+                return Err(self.dom_exception(
+                    DomExceptionName::DataClone,
+                    "ArrayBuffer was detached during serialization",
+                ));
+            }
+            for source in sources {
+                source.detach();
+            }
+            Ok(result)
+        })();
+        self.transient_roots.truncate(mark);
+        result
+    }
+
+    pub(in crate::runtime) fn prepare_array_buffer_transfer(
+        &mut self,
+        object: ObjectId,
+        moved: &mut TransferMap,
+        sources: &mut Vec<TypedBuffer>,
+    ) -> Result<(), JsError> {
+        let Some(ObjectHost::ArrayBufferHost(buffer)) = self.realm.host(object) else {
+            return Err(self.data_clone_error(&JsValue::Object(object)));
+        };
+        if buffer.is_detached() || buffer.is_immutable() || buffer.is_shared() {
+            return Err(self.dom_exception(
+                DomExceptionName::DataClone,
+                "ArrayBuffer is not transferable",
+            ));
+        }
+        if moved.contains_key(&object) {
+            return Err(self.dom_exception(
+                DomExceptionName::DataClone,
+                "ArrayBuffer appears twice in the transfer list",
+            ));
+        }
+        moved.insert(object, copy_buffer(&buffer));
+        sources.push(buffer);
+        Ok(())
     }
 
     pub(in crate::runtime) fn structured_clone_value(
@@ -98,6 +195,9 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let result = self.clone_value_inner(value, memo, transfers);
         if let Ok(JsValue::Object(copy)) = &result {
+            if let JsValue::Object(source) = value {
+                memo.insert(*source, *copy);
+            }
             self.transient_roots.push(*copy);
         }
         result
@@ -153,22 +253,55 @@ impl JsRuntime {
                 start,
                 length,
             }) => {
-                let size = kind.element_size();
-                let bytes = buffer.view_bytes(size, start, length)?;
-                let count = bytes.len() / size;
+                if buffer
+                    .view_length(kind.element_size(), start, length)
+                    .is_none()
+                {
+                    return Err(self.data_clone_error(value));
+                }
+                let copy = self.clone_buffer_for_view(&buffer, memo, transfers)?;
                 let prototype = self.typed_array_prototype(kind);
-                self.clone_typed_array(kind, &TypedBuffer::new(bytes), count, prototype)
+                self.ensure_heap_capacity(1)?;
+                Ok(JsValue::Object(
+                    self.realm.typed_array(kind, copy, start, length, prototype),
+                ))
+            }
+            Some(ObjectHost::DataView {
+                buffer,
+                byte_offset,
+                byte_length,
+            }) => {
+                if buffer.view_length(1, byte_offset, byte_length).is_none() {
+                    return Err(self.data_clone_error(value));
+                }
+                let copied = self.clone_buffer_for_view(&buffer, memo, transfers)?;
+                let prototype = self
+                    .realm
+                    .global("DataView")
+                    .and_then(|constructor| match constructor {
+                        JsValue::Object(id) => self.realm.get_property(id, "prototype"),
+                        _ => None,
+                    })
+                    .and_then(|value| match value {
+                        JsValue::Object(id) => Some(id),
+                        _ => None,
+                    });
+                self.ensure_heap_capacity(1)?;
+                let object = self.realm.create_object(prototype);
+                *self.realm.host_mut(object).expect("new DataView") = ObjectHost::DataView {
+                    buffer: copied,
+                    byte_offset,
+                    byte_length,
+                };
+                Ok(JsValue::Object(object))
             }
             Some(ObjectHost::ArrayBufferHost(buffer)) => {
-                let bytes = buffer.bytes();
-                // The immutable-arraybuffer proposal serializes the immutability
-                // slot, so a cloned immutable buffer is still immutable.
-                let copy = if buffer.is_immutable() {
-                    TypedBuffer::new_immutable(bytes)
-                } else {
-                    TypedBuffer::new(bytes)
-                };
-                Ok(JsValue::Object(self.array_buffer_object(&copy)?))
+                if buffer.is_detached() || buffer.is_shared() {
+                    return Err(self.data_clone_error(value));
+                }
+                Ok(JsValue::Object(
+                    self.array_buffer_object(&copy_buffer(&buffer))?,
+                ))
             }
             // A callable, a promise, a weak collection, a proxy, and every
             // other host the algorithm lists as non-cloneable.
@@ -285,21 +418,23 @@ impl JsRuntime {
         Ok(JsValue::Object(object))
     }
 
-    fn clone_typed_array(
+    /// A view serializes its entire backing buffer, not just its visible
+    /// slice. The same serialized buffer must back every cloned alias/view.
+    fn clone_buffer_for_view(
         &mut self,
-        kind: TypedArrayKind,
         buffer: &TypedBuffer,
-        length: usize,
-        prototype: Option<ObjectId>,
-    ) -> Result<JsValue, JsError> {
-        self.ensure_heap_capacity(1)?;
-        Ok(JsValue::Object(self.realm.typed_array(
-            kind,
-            buffer.clone(),
-            0,
-            Some(length),
-            prototype,
-        )))
+        memo: &mut Memo,
+        transfers: Option<&TransferMap>,
+    ) -> Result<TypedBuffer, JsError> {
+        let source = self.array_buffer_object(buffer)?;
+        let cloned = self.clone_value_pinned(&JsValue::Object(source), memo, transfers)?;
+        let JsValue::Object(object) = cloned else {
+            unreachable!("buffer clone is an object");
+        };
+        let Some(ObjectHost::ArrayBufferHost(copied)) = self.realm.host(object) else {
+            unreachable!("cloned buffer host");
+        };
+        Ok(copied)
     }
 
     fn typed_array_prototype(&self, kind: TypedArrayKind) -> Option<ObjectId> {
@@ -366,6 +501,17 @@ impl JsRuntime {
             DomExceptionName::DataClone,
             format!("{description} could not be cloned."),
         )
+    }
+}
+
+fn copy_buffer(buffer: &TypedBuffer) -> TypedBuffer {
+    let bytes = buffer.bytes();
+    if buffer.is_immutable() {
+        TypedBuffer::new_immutable(bytes)
+    } else if let Some(maximum) = buffer.max_byte_length() {
+        TypedBuffer::new_resizable(bytes, maximum)
+    } else {
+        TypedBuffer::new(bytes)
     }
 }
 
@@ -494,6 +640,39 @@ mod tests {
                 [keys.length, keys[0] !== key, copy.get(keys[0])].join('|')
             "),
             "1|true|v"
+        );
+    }
+
+    #[test]
+    fn transfer_options_detach_only_after_success_and_preserve_backing_graph() {
+        assert_eq!(
+            run(r"
+            var b=new ArrayBuffer(8,{maxByteLength:16}), v=new Uint8Array(b,2,3), d=new DataView(b,1,4);v[0]=42;
+            var invalid=[];try{structuredClone({b,f:function(){}},{transfer:[b]})}catch(e){invalid.push(e.name,b.byteLength)};
+            try{structuredClone(b,{transfer:[b,b]})}catch(e){invalid.push(e.name,b.byteLength)};
+            var c=structuredClone({a:b,b:b,v:v,alias:v,d:d},{transfer:new Set([b])});
+            [invalid.join(','),b.byteLength,c.a===c.b,c.v===c.alias,c.v.buffer===c.a,c.d.buffer===c.a,c.v.byteOffset,c.v.length,c.d.byteOffset,c.d.byteLength,c.v[0],c.d.getUint8(1),c.a.byteLength,c.a.resizable,c.a.maxByteLength].join('|')
+        "),
+            "DataCloneError,8,DataCloneError,8|0|true|true|true|true|2|3|1|4|42|42|8|true|16"
+        );
+        assert_eq!(
+            run(r"
+            var log=[];for(var options of [null,5,{}, {transfer:null},{transfer:5},{transfer:{}},{transfer:[1]},{transfer:[{}]}]){try{structuredClone(1,options);log.push('ok')}catch(e){log.push(e.name)}};log.join(',')
+        "),
+            "ok,TypeError,ok,TypeError,TypeError,TypeError,TypeError,DataCloneError"
+        );
+    }
+
+    #[test]
+    fn clone_without_transfer_preserves_buffer_view_aliases_and_rejects_detached_sources() {
+        assert_eq!(
+            run(r"
+            var b=new ArrayBuffer(8),v=new Uint8Array(b,2,3),d=new DataView(b,1,4);v[0]=42;
+            var c=structuredClone({a:b,b:b,v:v,alias:v,d:d});c.v[0]=5;
+            var error;structuredClone(b,{transfer:[b]});try{structuredClone(b)}catch(e){error=e.name};
+            [c.a===c.b,c.v===c.alias,c.v.buffer===c.a,c.d.buffer===c.a,c.v.byteOffset,c.v.length,c.d.getUint8(1),c.a.byteLength,error].join(',')
+        "),
+            "true,true,true,true,2,3,5,8,DataCloneError"
         );
     }
 

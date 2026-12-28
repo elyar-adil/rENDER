@@ -1813,3 +1813,37 @@ fn headless_lazy_unproven_fixed_and_nested_geometry_still_loads() {
     assert_eq!(health_number(&run.stdout, "images_loaded"), Some(2));
     run.finish();
 }
+
+/// A UI scheduler using `MessageChannel` must yield between posted tasks. An
+/// unstarted `EventTarget` port also retains queued transferred data until start.
+#[test]
+fn headless_message_channel_schedules_chunked_ui_and_array_buffer_transfer() {
+    const PAGE: &str = r"<!doctype html><style>html,body{margin:0;padding:0}#status{width:100px;height:100px;background:red}</style><div id=status></div><script>
+    var port=new MessageChannel(), scheduler=new MessageChannel(), log=[], statusNode=document.getElementById('status');
+    var ab=new ArrayBuffer(8), view=new Uint8Array(ab,2,3);view[0]=42;
+    port.port2.addEventListener('message',function(e){
+      log.push([e.data.a===e.data.b,e.data.v.buffer===e.data.a,e.data.v.byteOffset,e.data.v[0]].join(':'));
+      Promise.resolve().then(function(){log.push('received-micro')});scheduler.port2.postMessage(1);
+    });
+    scheduler.port1.onmessage=function(e){var n=e.data;log.push('task'+n);statusNode.textContent=String(n);
+      Promise.resolve().then(function(){log.push('micro'+n)});
+      if(n<4){scheduler.port2.postMessage(n+1)}else{scheduler.port1.close();scheduler.port2.postMessage(99);statusNode.style.backgroundColor='green';setTimeout(function(){document.body.setAttribute('data-log',log.join('|'));document.body.setAttribute('data-done',statusNode.textContent)},100)}
+    };
+    port.port1.postMessage({a:ab,b:ab,v:view},[ab]);document.body.setAttribute('data-detached',String(ab.byteLength));
+    setTimeout(function(){document.body.setAttribute('data-before',String(log.length));port.port2.start()},100);
+    </script>";
+    let run = run_fixture(
+        "message-channel-scheduler",
+        HashMap::from([("/", Response::ok("text/html", PAGE.as_bytes()))]),
+        "/",
+        5_000,
+    );
+    assert!(run.dom.contains("data-before=\"0\""), "{}", run.dom);
+    assert!(run.dom.contains("data-detached=\"0\""), "{}", run.dom);
+    assert!(run.dom.contains("data-log=\"true:true:2:42|received-micro|task1|micro1|task2|micro2|task3|micro3|task4|micro4\""),"{}\n{}\n{}",run.dom,run.stdout,run.stderr);
+    assert!(run.dom.contains("data-done=\"4\""));
+    assert_eq!(png_pixel(&run.png, 50, 50), [0, 128, 0, 255]);
+    assert!(run.stdout.contains("\"scripts_threw\":0"));
+    assert!(run.stdout.contains("\"timed_out\":false"));
+    run.finish();
+}

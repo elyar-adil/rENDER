@@ -193,16 +193,7 @@ impl JsRuntime {
         {
             return Ok(JsValue::Undefined);
         }
-        let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-        let transfers = self.worker_transfers(dom, arguments.get(1))?;
-        let data = self.structured_clone_value_with_transfers(
-            &value,
-            &mut BTreeMap::new(),
-            Some(&transfers.moved),
-        )?;
-        for source in &transfers.sources {
-            source.detach();
-        }
+        let data = self.clone_worker_message(dom, arguments)?;
         let Some(record) = self.workers.get_mut(&worker) else {
             return Ok(JsValue::Undefined);
         };
@@ -240,16 +231,7 @@ impl JsRuntime {
         {
             return Ok(JsValue::Undefined);
         }
-        let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-        let transfers = self.worker_transfers(dom, arguments.get(1))?;
-        let data = self.structured_clone_value_with_transfers(
-            &value,
-            &mut BTreeMap::new(),
-            Some(&transfers.moved),
-        )?;
-        for source in &transfers.sources {
-            source.detach();
-        }
+        let data = self.clone_worker_message(dom, arguments)?;
         self.schedule(InternalTask::WorkerPageMessage { worker, data });
         Ok(JsValue::Undefined)
     }
@@ -704,6 +686,40 @@ impl JsRuntime {
         Ok(event)
     }
 
+    /// Keep transfer-list getter results rooted until the full message graph
+    /// has serialized, even when no other script property refers to them.
+    fn clone_worker_message(
+        &mut self,
+        dom: &mut Dom,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+        let mark = self.transient_roots.len();
+        if let JsValue::Object(id) = value {
+            self.transient_roots.push(id);
+        }
+        let result = (|| {
+            let transfers = self.worker_transfers(dom, arguments.get(1))?;
+            let data = self.structured_clone_value_with_transfers(
+                &value,
+                &mut BTreeMap::new(),
+                Some(&transfers.moved),
+            )?;
+            if transfers.sources.iter().any(TypedBuffer::is_detached) {
+                return Err(self.dom_exception(
+                    DomExceptionName::DataClone,
+                    "ArrayBuffer was detached during serialization",
+                ));
+            }
+            for source in &transfers.sources {
+                source.detach();
+            }
+            Ok(data)
+        })();
+        self.transient_roots.truncate(mark);
+        result
+    }
+
     /// Turns the second `postMessage` argument into a transfer map. A
     /// duplicate, detached, immutable, shared, or non-ArrayBuffer entry is a
     /// `DataCloneError`, as the structured-clone transfer steps require.
@@ -725,31 +741,19 @@ impl JsRuntime {
         let JsValue::Object(list) = transfer else {
             return Err(self.worker_data_clone_error(transfer));
         };
+        self.transient_roots.push(*list);
         let length = self.array_like_length(dom, *list)?;
-        let mut seen = std::collections::BTreeSet::new();
         for index in 0..length {
             let item = self.get_member(dom, *list, &index.to_string())?;
             let JsValue::Object(object) = item else {
                 return Err(self.worker_data_clone_error(&item));
             };
-            let Some(ObjectHost::ArrayBufferHost(buffer)) = self.realm.host(object) else {
-                return Err(self.worker_data_clone_error(&JsValue::Object(object)));
-            };
-            if buffer.is_detached() || buffer.is_immutable() || buffer.is_shared() {
-                return Err(self.dom_exception(
-                    DomExceptionName::DataClone,
-                    "ArrayBuffer is not transferable",
-                ));
-            }
-            if !seen.insert(object) {
-                return Err(self.dom_exception(
-                    DomExceptionName::DataClone,
-                    "ArrayBuffer appears twice in the transfer list",
-                ));
-            }
-            let bytes = buffer.bytes();
-            transfers.moved.insert(object, TypedBuffer::new(bytes));
-            transfers.sources.push(buffer.clone());
+            self.transient_roots.push(object);
+            self.prepare_array_buffer_transfer(
+                object,
+                &mut transfers.moved,
+                &mut transfers.sources,
+            )?;
         }
         Ok(transfers)
     }

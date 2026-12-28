@@ -786,48 +786,114 @@
     }, 0);
   });
   if (typeof MessageChannel === 'undefined') {
+    // These state maps are ephemerons, not an indefinitely rooted registry of
+    // ports/channels. A pending delivery timer owns only the live receiver.
+    var portStates = new WeakMap();
+    var channelStates = new WeakMap();
+    var channelClone = global.structuredClone;
+    function requirePort(port) {
+      var state = portStates.get(port);
+      if (!state) throw new TypeError('Illegal invocation');
+      return state;
+    }
+    function requireChannel(channel) {
+      var ports = channelStates.get(channel);
+      if (!ports) throw new TypeError('Illegal invocation');
+      return ports;
+    }
     var MessagePort = function MessagePort() {
       throw new TypeError('Illegal constructor');
     };
     MessagePort.prototype = Object.create(EventTarget.prototype, {
       constructor: { value: MessagePort, writable: true, configurable: true }
     });
-    var makePort = function () {
+    function makePort() {
       var port = Object.create(MessagePort.prototype);
-      defineProperty(port, '__peer', { value: null, writable: true });
-      defineProperty(port, '__open', { value: false, writable: true });
-      defineProperty(port, '__onmessage', { value: null, writable: true });
+      portStates.set(port, {peer:null, started:false, closed:false, queue:[], head:0, timer:null, handler:null, listener:null});
       return port;
-    };
-    MessagePort.prototype.postMessage = function postMessage(message) {
-      var peer = this.__peer;
-      if (!peer) return;
-      var data = structuredClone(message);
-      setTimeout(function () {
-        peer.dispatchEvent(new MessageEventImpl('message', { data: data, source: null }));
+    }
+    function schedulePort(port, state) {
+      if (state.closed || !state.started || state.timer !== null || state.head === state.queue.length) return;
+      state.timer = setTimeout(function () {
+        state.timer = null;
+        if (state.closed || !state.started || state.head === state.queue.length) return;
+        var data = state.queue[state.head];
+        state.queue[state.head++] = undefined;
+        if (state.head === state.queue.length) {
+          state.queue = []; state.head = 0;
+        } else if (state.head > 1024 && state.head * 2 > state.queue.length) {
+          state.queue = state.queue.slice(state.head); state.head = 0;
+        }
+        // A separate task per event leaves a microtask checkpoint between
+        // messages, including when a handler posts another message or closes.
+        try {
+          port.dispatchEvent(new MessageEventImpl('message', {data:data, source:null, ports:[]}));
+        } finally {
+          schedulePort(port, state);
+        }
       }, 0);
+    }
+    function startPort(port, state) {
+      if (!state.closed) { state.started = true; schedulePort(port, state); }
+    }
+    MessagePort.prototype.postMessage = function postMessage(message) {
+      var state = requirePort(this);
+      if (arguments.length === 0) throw new TypeError('MessagePort.postMessage requires one argument');
+      // Closing this sender stops its sends. If only its peer closed, still
+      // serialize and transfer the message, then discard it (the HTML steps).
+      if (state.closed) return;
+      var options = arguments[1];
+      if (options !== null && options !== undefined) {
+        if (typeof options !== 'object' && typeof options !== 'function') throw new TypeError('Invalid postMessage options');
+        if (typeof options[Symbol.iterator] === 'function') options = {transfer:options};
+      }
+      var data = channelClone(message, options);
+      var peer = state.peer;
+      if (!peer) return;
+      var destination = requirePort(peer);
+      if (destination.closed) return;
+      destination.queue.push(data);
+      schedulePort(peer, destination);
     };
-    MessagePort.prototype.start = function start() { this.__open = true; };
-    MessagePort.prototype.close = function close() { this.__peer = null; };
+    MessagePort.prototype.start = function start() { startPort(this, requirePort(this)); };
+    MessagePort.prototype.close = function close() {
+      var state = requirePort(this);
+      if (state.closed) return;
+      state.closed = true;
+      state.queue = []; state.head = 0;
+      if (state.timer !== null) { clearTimeout(state.timer); state.timer = null; }
+      if (state.peer) {
+        var peer = requirePort(state.peer);
+        peer.peer = null;
+        state.peer = null;
+      }
+    };
     defineProperty(MessagePort.prototype, 'onmessage', {
-      get: function () { return this.__onmessage; },
+      get: function () { return requirePort(this).handler; },
       set: function (handler) {
-        if (this.__onmessage) this.removeEventListener('message', this.__onmessage);
-        this.__onmessage = typeof handler === 'function' ? handler : null;
-        if (this.__onmessage) this.addEventListener('message', this.__onmessage);
-        this.__open = true;
+        var state = requirePort(this), port = this;
+        state.handler = typeof handler === 'function' ? handler : null;
+        // Replacing a non-null event handler preserves its listener position.
+        if (state.handler && !state.listener) {
+          state.listener = function (event) { if (state.handler) state.handler.call(port, event); };
+          port.addEventListener('message', state.listener);
+        } else if (!state.handler && state.listener) {
+          port.removeEventListener('message', state.listener);
+          state.listener = null;
+        }
+        startPort(port, state);
       },
       configurable: true
     });
     var MessageChannelImpl = function MessageChannel() {
-      if (!(this instanceof MessageChannelImpl)) {
-        throw new TypeError("Failed to construct 'MessageChannel': Please use the 'new' operator");
-      }
-      this.port1 = makePort();
-      this.port2 = makePort();
-      this.port1.__peer = this.port2;
-      this.port2.__peer = this.port1;
+      if (!new.target) throw new TypeError("Failed to construct 'MessageChannel': Please use the 'new' operator");
+      var port1 = makePort(), port2 = makePort();
+      requirePort(port1).peer = port2;
+      requirePort(port2).peer = port1;
+      channelStates.set(this, [port1, port2]);
     };
+    defineProperty(MessageChannelImpl.prototype, 'port1', {get:function(){return requireChannel(this)[0];}, enumerable:true, configurable:true});
+    defineProperty(MessageChannelImpl.prototype, 'port2', {get:function(){return requireChannel(this)[1];}, enumerable:true, configurable:true});
     define(global, 'MessagePort', MessagePort);
     define(global, 'MessageChannel', MessageChannelImpl);
   }

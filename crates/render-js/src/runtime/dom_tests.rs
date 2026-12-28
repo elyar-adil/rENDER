@@ -1,6 +1,6 @@
 //! DOM methods and Web APIs that are self-hosted in `prelude.js`.
 
-use crate::JsRuntime;
+use crate::{JsRuntime, JsValue};
 use render_html::parse_document;
 
 const PAGE: &str = "<!doctype html><html><head><title>t</title></head><body>\
@@ -413,6 +413,93 @@ fn messaging_primitives_deliver_asynchronously() {
         .to_js_string()
         .to_lossy();
     assert_eq!(log, "sync-done,port2:1,window:hi:true,b:bc");
+}
+
+fn settle_port_messages(dom: &mut render_dom::Dom, runtime: &mut JsRuntime) {
+    for _ in 0..50 {
+        let tasks = runtime.take_pending_microtasks();
+        let timers = runtime.take_pending_timer_requests();
+        if tasks.is_empty() && timers.is_empty() {
+            return;
+        }
+        for task in tasks {
+            runtime.invoke_microtask(dom, task).unwrap();
+        }
+        for timer in timers {
+            if let crate::TimerRequest::Schedule { id, .. } = timer {
+                let _ = runtime.fire_timer(dom, id);
+            }
+        }
+    }
+    panic!("message task queue failed to settle");
+}
+
+#[test]
+fn message_channel_start_close_fifo_clone_and_microtask_lifecycle() {
+    let mut dom = parse_document(PAGE).dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime.execute(&mut dom,r"
+        var log=[], a=new MessageChannel();
+        a.port2.addEventListener('message',function(e){log.push(e.data.n);Promise.resolve().then(function(){log.push('micro:'+e.data.n)})});
+        var original={n:1}; a.port1.postMessage(original);original.n=99;a.port1.postMessage({n:2});
+    ").unwrap();
+    settle_port_messages(&mut dom, &mut runtime);
+    assert_eq!(
+        runtime.execute(&mut dom, "log.length").unwrap().value,
+        JsValue::Number(0.0)
+    );
+    runtime.collect_garbage();
+    runtime
+        .execute(&mut dom, "a.port2.start();a.port2.start()")
+        .unwrap();
+    settle_port_messages(&mut dom, &mut runtime);
+    assert_eq!(
+        runtime
+            .execute(&mut dom, "log.join(',')")
+            .unwrap()
+            .value
+            .to_js_string()
+            .to_lossy(),
+        "1,micro:1,2,micro:2"
+    );
+    runtime.execute(&mut dom,r"
+        var b=new MessageChannel();b.port2.addEventListener('message',function(e){log.push('null:'+e.data)});b.port1.postMessage('queued');b.port2.onmessage=null;
+        var c=new MessageChannel();c.port2.onmessage=function(e){log.push('sender:'+e.data)};c.port1.postMessage('before close');c.port1.close();c.port1.postMessage('after close');
+        var d=new MessageChannel();d.port2.onmessage=function(e){log.push('receiver:'+e.data)};d.port1.postMessage('discard');d.port2.close();d.port1.postMessage('also discard');
+    ").unwrap();
+    settle_port_messages(&mut dom, &mut runtime);
+    assert_eq!(
+        runtime
+            .execute(&mut dom, "log.join(',')")
+            .unwrap()
+            .value
+            .to_js_string()
+            .to_lossy(),
+        "1,micro:1,2,micro:2,null:queued,sender:before close"
+    );
+    let errors = runtime.execute(&mut dom,r"
+        var errors=[];for(var f of [function(){MessagePort.prototype.start.call({})},function(){a.port1.postMessage()},function(){d.port1.postMessage(function(){})},function(){c.port1.postMessage(function(){})}]){try{f();errors.push('none')}catch(e){errors.push(e.name)}};
+        errors.push(Object.hasOwn(a,'port1'));errors.push(!Object.getOwnPropertyDescriptor(MessageChannel.prototype,'port1').set);errors.join(',')
+    ").unwrap().value.to_js_string().to_lossy();
+    assert_eq!(errors, "TypeError,TypeError,DataCloneError,none,false,true");
+}
+
+#[test]
+fn message_channel_transfers_actual_array_buffer_and_preserves_aliases() {
+    let mut dom = parse_document(PAGE).dom;
+    let mut runtime = JsRuntime::new(&dom);
+    let detach=runtime.execute(&mut dom,r"
+        var channel=new MessageChannel(), buffer=new ArrayBuffer(8), view=new Uint8Array(buffer,2,3), dv=new DataView(buffer,1,4), received;
+        view[0]=42;channel.port2.onmessage=function(e){received=e.data};
+        channel.port1.postMessage({a:buffer,b:buffer,v:view,alias:view,d:dv},[buffer]);buffer.byteLength
+    ").unwrap().value;
+    assert_eq!(detach, JsValue::Number(0.0));
+    runtime.collect_garbage();
+    settle_port_messages(&mut dom, &mut runtime);
+    let result=runtime.execute(&mut dom,r"
+        [received.a===received.b,received.v===received.alias,received.v.buffer===received.a,received.d.buffer===received.a,received.v.byteOffset,received.v.length,received.d.byteOffset,received.d.byteLength,received.v[0],received.d.getUint8(1),received.a.byteLength].join(',')
+    ").unwrap().value.to_js_string().to_lossy();
+    assert_eq!(result, "true,true,true,true,2,3,1,4,42,42,8");
 }
 
 #[test]
