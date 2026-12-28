@@ -2,6 +2,7 @@
 
 import os
 import plistlib
+import re
 import shutil
 import struct
 import tempfile
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 from package_desktop import (
     APP_ID, ICON_DIR, ICON_SIZES, check_arch, icon_png_dimensions, png_patch, png_window_corners, macos_outer_window_smoke, png_window_content, window_content_ready,
-    smoke_environment, verify_linux_icons, verify_mac_icon, write_portable_zip,
+    smoke_environment, verify_linux_icons, verify_mac_icon, write_portable_zip, WINDOW_CHROME_LIGHT,
 )
 
 
@@ -61,35 +62,67 @@ class PackagingChecks(unittest.TestCase):
             png(path, (23, 165, 107), 0)
             self.assertIsNone(png_window_corners(path))
 
-    def test_window_content_rejects_blank_round_window(self):
+    def test_outer_window_swatches_match_product_light_palette(self):
+        source = (ICON_DIR.parent / "src/chrome.rs").read_text(encoding="utf-8")
+        palette = source.split("ChromeTheme::Light => Self {", 1)[1].split("ChromeTheme::Dark => Self {", 1)[0]
+        for name, expected in WINDOW_CHROME_LIGHT.items():
+            match = re.search(r"\\b" + re.escape(name) + r":\\s*0x([0-9a-f_]+)", palette)
+            self.assertIsNotNone(match, name)
+            value = int(match.group(1).replace("_", ""), 16)
+            self.assertEqual(tuple((value >> shift) & 255 for shift in (16, 8, 0)),
+                             expected, name)
+
+    def test_window_content_rejects_blank_or_missing_chrome(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "window.png"
-            width, height = 400, 300
-            header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-            def make_image(painted):
+
+            def make_image(mode, scale=1):
+                width, height = 800 * scale, 600 * scale
+                header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
                 rows = []
+                palette = WINDOW_CHROME_LIGHT
                 for y in range(height):
                     row = bytearray()
+                    logical_y = y // scale
                     for x in range(width):
-                        color = (246, 246, 246)
-                        if painted and y < 30:
-                            color = (233, 235, 240)
-                        elif painted and 35 <= y < 50:
-                            color = (236, 238, 242)
-                        elif painted and 65 <= y < 100 and x < 50:
+                        logical_x = x // scale
+                        color = (255, 255, 255)
+                        if mode == "blank":
+                            color = (246, 246, 246)
+                        elif logical_y < 40:
+                            color = ((233, 235, 240) if mode == "old_palette" else
+                                     palette["toolbar"] if mode == "missing_tab" else palette["tab_strip"])
+                            if mode != "missing_tab_ink" and 6 <= logical_y < 18 and 150 <= logical_x < 180:
+                                color = (60, 65, 70)
+                        elif logical_y < 90:
+                            color = palette["toolbar"]
+                            if mode != "missing_address" and 50 <= logical_y < 80 and 120 <= logical_x < 785:
+                                if logical_y in (50, 79) or logical_x in (120, 784):
+                                    color = ((213, 217, 223) if mode == "old_palette" else
+                                             palette["accent"] if mode == "focused" else palette["address_border"])
+                                else:
+                                    color = ((236, 238, 242) if mode == "old_palette" else
+                                             palette["address_hover"] if mode == "hover" else palette["address"])
+                            if mode != "missing_toolbar_ink" and 60 <= logical_y < 70 and 250 <= logical_x < 280:
+                                color = (60, 65, 70)
+                        elif mode != "blank" and logical_y < 130 and logical_x < 50:
                             color = (23, 165, 107)
-                        if painted and 6 <= y < 18 and 100 <= x < 130:
-                            color = (60, 65, 70)
                         corner = x in (0, width - 1) and y in (0, height - 1)
                         row.extend((*color, 0 if corner else 255))
-                    rows.append(b"\x00" + row)
-                path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
+                    rows.append(b"\\x00" + row)
+                path.write_bytes(b"\\x89PNG\\r\\n\\x1a\\n" + chunk(b"IHDR", header) +
                                  chunk(b"IDAT", zlib.compress(b"".join(rows))) + chunk(b"IEND", b""))
-            make_image(False)
-            self.assertEqual(png_window_corners(path)["corner_alpha"], [0, 0, 0, 0])
-            self.assertFalse(window_content_ready(png_window_content(path)))
-            make_image(True)
-            self.assertTrue(window_content_ready(png_window_content(path)))
+
+            for mode in ("blank", "old_palette", "missing_tab", "missing_address",
+                         "missing_tab_ink", "missing_toolbar_ink"):
+                with self.subTest(mode=mode):
+                    make_image(mode)
+                    self.assertEqual(png_window_corners(path)["corner_alpha"], [0, 0, 0, 0])
+                    self.assertFalse(window_content_ready(png_window_content(path)))
+            for mode, scale in (("current", 1), ("hover", 1), ("focused", 1), ("current", 2)):
+                with self.subTest(mode=mode, scale=scale):
+                    make_image(mode, scale)
+                    self.assertTrue(window_content_ready(png_window_content(path)))
 
     @patch("package_desktop.subprocess.Popen")
     @patch("package_desktop.run")
