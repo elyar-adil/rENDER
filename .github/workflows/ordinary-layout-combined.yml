@@ -1,0 +1,60 @@
+name: Ordinary bounded layout text metric differential
+
+on:
+  push:
+    branches: [validation/ordinary-layout-combined-20261228]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    if: github.repository == 'elyar-adil/rENDER' && github.ref == 'refs/heads/validation/ordinary-layout-combined-20261228'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Assert exact source-only parent and validation-only overlay
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^^)" = 3dd6210af2bcd673c894c9b38f8cbac21dd59ff0
+          test "$(git rev-parse HEAD^^^{tree})" = 09973e32dbf1498a7461d432857f520da5f5b4e9
+          test "$(git diff --name-only HEAD^^ HEAD^ | LC_ALL=C sort)" = "$(printf '%s\n' crates/render-layout/src/solver/inline.rs crates/render-layout/src/solver/mod.rs crates/render-layout/src/solver/resolve.rs crates/render-layout/src/solver/tests.rs)"
+          test "$(git diff --name-only HEAD^ HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/ordinary-layout-combined.yml tools/ordinary_layout_combined_benchmark.py)"
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/inline.rs)" = 1a9ea7412195181d142e5d27862e27c28902d5c0
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/mod.rs)" = c07ab14be34668a4f18dddcf33efdf45f2f9753e
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/resolve.rs)" = 37667bc84ed02cc3b3e60e6c7cea0aba2b5891cd
+          test "$(git rev-parse HEAD:crates/render-layout/src/solver/tests.rs)" = f00e565789c9345915bd2ea850fc9cd69d271575
+          git diff --exit-code HEAD^ HEAD -- crates Cargo.toml Cargo.lock
+      - name: Install build and local fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fontconfig fonts-dejavu-core fonts-liberation fonts-noto-cjk util-linux python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'from PIL import Image'
+      - name: Separate exact whole-tree release builds
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/media-base" HEAD^^
+          git worktree add --detach "$RUNNER_TEMP/media-candidate" HEAD^
+          for arm in base candidate; do
+            CARGO_TARGET_DIR="$RUNNER_TEMP/media-$arm-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/media-$arm/Cargo.toml" -p render-browser --bin render-headless
+            install -m 0755 "$RUNNER_TEMP/media-$arm-target/release/render-headless" "$RUNNER_TEMP/media-$arm-headless"
+            git -C "$RUNNER_TEMP/media-$arm" diff --exit-code HEAD -- crates Cargo.toml Cargo.lock
+          done
+          test "$(sha256sum "$RUNNER_TEMP/media-base-headless" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/media-candidate-headless" | cut -d' ' -f1)"
+      - name: Exact actual browser ABBA and BAAB generic ordinary pages
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 tools/ordinary_layout_combined_benchmark.py --old "$RUNNER_TEMP/media-base-headless" --new "$RUNNER_TEMP/media-candidate-headless" --base-dir "$RUNNER_TEMP/media-base" --candidate-dir "$RUNNER_TEMP/media-candidate" --candidate "$(git rev-parse HEAD^)" --candidate-tree "$(git rev-parse HEAD^^{tree})" --out ordinary-layout-combined-evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ordinary-layout-combined-evidence-${{ github.run_id }}
+          path: ordinary-layout-combined-evidence
+          if-no-files-found: ignore
+          retention-days: 7

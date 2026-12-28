@@ -1,0 +1,245 @@
+"""Real headless browser differential for lazy dependency metrics and bounded run/strut reuse.
+
+The responsive media fixture is deliberately a repeated feed/table UI, not
+a reproduction of a particular site. Plain control has comparable structure
+without @media blocks. This is not a live site or Chrome speed claim.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import time
+
+from PIL import Image
+from svg_stroke_differential import quiet, run_wait4
+
+BASE = "3dd6210af2bcd673c894c9b38f8cbac21dd59ff0"
+BASE_TREE = "09973e32dbf1498a7461d432857f520da5f5b4e9"
+ORDER = "ABBABAAB"
+CASES = (
+    ("news-wide", "news", True, 1180, 780, 1),
+    ("news-narrow", "news", True, 720, 780, 1),
+    ("dashboard-wide", "dashboard", True, 1180, 780, 1),
+    ("dashboard-dpr2", "dashboard", True, 1180, 780, 2),
+    ("plain-control", "news", False, 1180, 780, 1),
+)
+COMMON = """
+html,body{margin:0;background:#f8fafc;color:#24374c;font:14px/22px sans-serif}
+#media-probe{display:block;width:24px;height:18px;background-color:rgb(12,95,180)}
+header{height:51px;display:flex;align-items:center;padding:0 22px;gap:24px;background:#fff;border-bottom:1px solid #e1e5eb}
+.logo{font-size:21px;font-weight:bold;color:#1c4b71}.nav{display:flex;gap:20px;color:#64788b}
+main{margin:0 auto;max-width:1120px;padding:16px 24px}h1{font-size:24px;line-height:31px;margin:0 0 12px}
+.intro{color:#566e88;margin:0 0 12px}
+.shell{display:flex;gap:16px}.feed{flex:1;min-width:0;background:#fff}.side{width:215px;background:#fff;padding:12px}
+.row{display:flex;align-items:center;gap:12px;padding:7px 10px;border-bottom:1px solid #e1e7ef}
+.category{width:90px;color:#297c8c;font-size:13px}.headline{flex:1;font-weight:650;color:#274362;text-decoration:none}
+.details{width:35%;margin:0;font-size:13px;color:#566b80}.time{width:48px;color:#7a8b9a;font-size:12px}
+.featured::before{content:'• ';color:#275e98}
+.metrics{display:flex;gap:12px;margin-bottom:12px}.metric{flex:1;padding:10px;background:#fff;border:1px solid #dce6ef;border-radius:7px}
+.number{font-size:22px;line-height:28px;font-weight:bold;color:#1d577e}
+.name{font-weight:600;flex:1}.owner{width:118px;color:#50667b}.state{width:100px;color:#287555}
+.side h2{font-size:16px;margin:0 0 8px}.side p{margin:0;padding:7px 2px;border-bottom:1px solid #e4eaf1}
+"""
+TOPICS = ("Science", "Community", "Travel", "Technology", "Culture", "Business")
+HEADLINES = ("A new public library opens", "A field guide to coastal trails", "Weekly community update",
+             "Planning better public spaces", "New research from local teams", "Working with clear priorities")
+DETAILS = ("A short report from the weekend.", "Read the notes and recent highlights.",
+           "A closer look at the next milestone.", "Updates and practical information.")
+
+
+def fixture(kind, responsive):
+    css = COMMON
+    if responsive:
+        css += """
+@media (min-width:900px){#media-probe{width:44px;background-color:rgb(30,140,60)}.feed{border:1px solid #d9e3ed}}
+@media (max-width:899px){main{padding:12px}.side{display:none}.details{display:none}.row{gap:7px}.category{width:70px}}
+@media (prefers-reduced-motion:reduce){.featured::before{content:'Update '}}
+@media (min-width:900px){ @media (prefers-color-scheme:dark){.row{color:#e3e5ea;background:#203247}} }
+"""
+    for i in range(60):
+        rule = f".variant-{i} .headline,.variant-{i} .name{{color:rgb({38+i%45},{55+i%28},{90+i%40});padding:1px 2px}}"
+        if responsive:
+            css += "@media (min-width:900px) and (max-width:1600px) {" + rule + "}"
+            css += "@media (max-width:899px) {" + f".variant-{i} .category,.variant-{i} .state{{color:rgb(35,{95+i%42},115)}}" + "}"
+        else:
+            css += rule
+    html = ["<!doctype html><meta charset='utf-8'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none';style-src 'unsafe-inline';script-src 'none'\"><title>Local reading workspace</title><style>"+css+"</style>",
+            "<div id='media-probe'></div><header id='header'><span class='logo'>North Studio</span><nav class='nav'><span>Overview</span><span>Reports</span><span>Library</span></nav></header>",
+            "<main id='main'><h1>Workspace overview</h1><p class='intro'>A sample workspace with recent activity and illustrative data.</p>"]
+    if kind == "dashboard":
+        html.append("<section class='metrics' id='metrics'>")
+        for label, value in (("Projects",24),("Active",38),("Completed",112),("Updates",16)):
+            html.append(f"<article class='metric'><span>{label}</span><div class='number'>{value}</div></article>")
+        html.append("</section>")
+    html.append("<div class='shell'><section class='feed' id='feed'>")
+    rows = 280 if kind == "news" else 240
+    for i in range(rows):
+        featured = " featured" if i % 11 == 0 else ""
+        html.append(f"<article id='row{i}' class='row variant-{i%60}'>")
+        if kind == "news":
+            html.append(f"<span class='category'>{TOPICS[i%len(TOPICS)]}</span><a class='headline{featured}'>{HEADLINES[i%len(HEADLINES)]} {i+1}</a><p class='details'>{DETAILS[i%len(DETAILS)]}</p><time class='time'>09:{i%60:02}</time>")
+        else:
+            html.append(f"<span class='name{featured}'>Task {i+1}: {HEADLINES[i%len(HEADLINES)]}</span><span class='owner'>Team {i%8+1}</span><span class='state'>{('Ready','Review','In progress')[i%3]}</span><time class='time'>09:{i%60:02}</time>")
+        html.append("</article>")
+    html.append("</section><aside id='sidebar' class='side'><h2>Recent activity</h2>")
+    html.extend(f"<p>{text}</p>" for text in ("Notes updated","Review completed","New milestone","Document shared","Task assigned","Draft saved"))
+    html.append("</aside></div></main>")
+    return "".join(html), rows
+
+
+def sha(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def commit(repo, rev):
+    return subprocess.check_output(["git","-C",str(repo),"rev-parse",rev],text=True).strip()
+
+
+def checked_binaries(args):
+    facts = {}
+    for arm, source, tree, repo, binary in (
+        ("A", BASE, BASE_TREE, args.base_dir, args.old),
+        ("B", args.candidate, args.candidate_tree, args.candidate_dir, args.new),
+    ):
+        assert commit(repo,"HEAD")==source and commit(repo,"HEAD^{tree}")==tree
+        subprocess.run(["git","-C",str(repo),"diff","--exit-code","HEAD","--","crates","Cargo.toml","Cargo.lock"],check=True)
+        facts[arm] = {"source":source,"tree":tree,"binary":str(binary.resolve()),"sha256":sha(binary)}
+    assert facts["A"]["sha256"]!=facts["B"]["sha256"]
+    return facts
+
+
+def observe(fact, case, source, expected_rows, folder, diagnostic=False):
+    name, _, responsive, width, height, dpr = case
+    folder.mkdir()
+    load = quiet(folder/"quiet.json")
+    binary = Path(fact["binary"])
+    assert sha(binary) == fact["sha256"]
+    env = dict(os.environ)
+    for key in list(env):
+        if key.lower() in ("http_proxy","https_proxy","all_proxy","no_proxy") or key.startswith("RENDER_"):
+            env.pop(key,None)
+    env["RENDER_STAGE_TIMING"]="1"
+    env["RENDER_ANIMATION_TIME_MS"]="0"
+    if diagnostic: env["RENDER_FONT_STATS"]="1"
+    out, dom = folder/"actual.png", folder/"dom.html"
+    cmd=["/usr/bin/prlimit","--as=1073741824","--cpu=15","--",str(binary),"--url",source.as_uri(),"--proxy","http://127.0.0.1:1","--width",str(width),"--height",str(height),"--dpr",str(dpr),"--wait-ms","10000","--out",str(out),"--dump-dom",str(dom),"--print-health"]
+    usage=run_wait4(cmd,env,folder/"stdout",folder/"stderr",25)
+    assert usage["returncode"]==0 and not usage["timed_out"] and usage["peak_rss_kib"]<=256*1024,usage
+    stdout,stderr=(folder/"stdout").read_text(),(folder/"stderr").read_text()
+    assert "FAIL GET http" not in stdout+stderr
+    health=json.loads(next(line for line in reversed(stdout.splitlines()) if line.startswith("{")))
+    assert health["ready_state"]=="complete" and not health["timed_out"] and health["display_items"]>20
+    assert health["dom_elements"]>=expected_rows*4
+    for key in ("stylesheets_loaded","css_errors","scripts_queued","scripts_executed","scripts_failed","scripts_threw","page_fetches","navigations","images_failed"):
+        assert health[key]==0,(name,key,health[key])
+    geometry=health["geometry"]
+    ids={r["id"]:r for r in geometry if r.get("id")}
+    assert {"header","main","feed","media-probe","row0",f"row{expected_rows-1}"}<=ids.keys()
+    if name == "metric-control":
+        required={"metric-owner","metric-ch","metric-math","metric-cq","metric-nested","metric-fallback"}
+        assert required<=ids.keys()
+        ch=ids["metric-ch"]["width"]
+        assert 0<ch<100
+        for key,expected in (("metric-owner",200),("metric-math",10+ch),("metric-cq",20+ch),("metric-nested",2*ch+2),("metric-fallback",width/10+ch)):
+            assert abs(ids[key]["width"]-expected)<.02,(key,ids[key]["width"],expected)
+    probe=ids["media-probe"]
+    wide=responsive and width>=900
+    expect_width,expect_color=(44,(30,140,60,255)) if wide else (24,(12,95,180,255))
+    assert probe["width"]==expect_width and probe["height"]==18,(name,probe)
+    with Image.open(out) as image:
+        im=image.convert("RGBA")
+        assert im.size==(width*dpr,height*dpr)
+        assert any(a!=b for a,b in im.convert("RGB").getextrema())
+        assert im.getpixel((round((probe["x"]+4)*dpr),round((probe["y"]+4)*dpr)))==expect_color
+        rgba=hashlib.sha256(im.tobytes()).hexdigest()
+    stages={}
+    units={"ns":1e-6,"µs":1e-3,"us":1e-3,"ms":1,"s":1000}
+    for line in stderr.splitlines():
+        m=re.fullmatch(r"stage ([a-z-]+): ([0-9.]+)(ns|µs|us|ms|s)",line)
+        if m: stages.setdefault(m[1],[]).append(float(m[2])*units[m[3]])
+    assert {"cascade-match","layout","display","raster"}<=stages.keys(),stages.keys()
+    row={"usage":usage,"load":load,"stages":stages,"style_ms":sum(stages["cascade-match"]),
+         "cpu_ms":usage["user_cpu_ms"]+usage["system_cpu_ms"],"wall_ms":usage["wall_ms"],"layout_ms":sum(stages["layout"]),
+         "rss_kib":usage["peak_rss_kib"],"ready_ms":health["elapsed_ms"],"rgba":rgba,
+         "dom_sha256":sha(dom),"geometry":geometry,
+         "health":{k:v for k,v in health.items() if k not in ("url","final_url","elapsed_ms","geometry")}}
+    if diagnostic:
+        m=re.search(r"font-stats measure_calls=(\d+) measure_chars=(\d+) measure_ns=(\d+) shape_calls=(\d+) shape_chars=(\d+)",stderr)
+        assert m,"missing actual native font diagnostics"
+        row["font"]={key:int(v) for key,v in zip(("measure_calls","measure_chars","measure_ns","shape_calls","shape_chars"),m.groups())}
+    (folder/"row.json").write_text(json.dumps(row))
+    return row
+
+
+def main():
+    p=argparse.ArgumentParser();p.add_argument("--old",type=Path,required=True);p.add_argument("--new",type=Path,required=True)
+    p.add_argument("--base-dir",type=Path,required=True);p.add_argument("--candidate-dir",type=Path,required=True)
+    p.add_argument("--candidate",required=True);p.add_argument("--candidate-tree",required=True);p.add_argument("--out",type=Path,required=True)
+    args=p.parse_args();facts=checked_binaries(args);args.out.mkdir();groups=[];diagnostics=[];references={};deadline=time.monotonic()+420
+    def save(): (args.out/"summary.json").write_text(json.dumps({"scope":"independently authored generic actual headless browser, not live site","binaries":facts,"groups":groups,"font_diagnostics":diagnostics},indent=2))
+    try:
+        for case in CASES:
+            name,kind,responsive,*_=case;root=args.out/name;root.mkdir()
+            html,n=fixture(kind,responsive);source=(root/"fixture.html").resolve();source.write_text(html)
+            result={"A":[],"B":[]};reference=None
+            for i,arm in enumerate(ORDER):
+                assert time.monotonic()<deadline,"quiet or browser limit exceeded"
+                row=observe(facts[arm],case,source,n,root/f"{i+1}-{arm}")
+                same=(row["rgba"],row["dom_sha256"],row["geometry"],row["health"])
+                if reference is None: reference=same
+                assert same==reference,(name,arm,"exact full output differs")
+                result[arm].append(row)
+            references[name]=reference
+            stats={arm:{key:statistics.median(r[key] for r in rows) for key in ("style_ms","layout_ms","cpu_ms","wall_ms","rss_kib","ready_ms")} for arm,rows in result.items()}
+            for arm,rows in result.items():
+                stats[arm]["rss_max_kib"]=max(r["rss_kib"] for r in rows)
+                stats[arm]["wall_range_ms"]=[min(r["wall_ms"] for r in rows),max(r["wall_ms"] for r in rows)]
+            groups.append({"name":name,"responsive":responsive,"raw_exact":True,"stats":stats});save()
+            print("ORDINARY_LAYOUT_COMBINED",name,json.dumps(stats,sort_keys=True),flush=True)
+        assert len(groups)==len(CASES) and all(g["raw_exact"] for g in groups)
+        # Separate actual-font diagnostics after the uninstrumented ordinary
+        # measurements. The extra font statistics never contribute to timings.
+        for case in (CASES[0],CASES[2]):
+            name,kind,*_=case;root=args.out/name;source=(root/"fixture.html").resolve()
+            _,n=fixture(kind,case[2]);pair={}
+            for arm in "AB":
+                row=observe(facts[arm],case,source,n,root/f"font-{arm}",diagnostic=True)
+                assert (row["rgba"],row["dom_sha256"],row["geometry"],row["health"])==references[name]
+                pair[arm]=row["font"]
+            assert pair["B"]["measure_calls"]<=.35*pair["A"]["measure_calls"],pair
+            assert pair["A"]["shape_calls"]==pair["B"]["shape_calls"] and pair["A"]["shape_chars"]==pair["B"]["shape_chars"],pair
+            diagnostics.append({"group":name,"font":pair})
+            print("ORDINARY_LAYOUT_COMBINED_FONT",name,json.dumps(pair,sort_keys=True),flush=True);save()
+        # Explicit native ch/cq math control (not counted as ordinary timing).
+        case=("metric-control","news",True,1180,780,1);root=args.out/"metric-control";root.mkdir()
+        html,n=fixture("news",True)
+        css="#metric-owner{display:block;width:200px;container-type:inline-size} #metric-ch{width:2ch} #metric-math{width:calc(10px + 2ch)} #metric-cq{width:calc(10cqw + 2ch)} #metric-nested{width:clamp(1ch,calc((2ch + 1px) * 2),200px)} #metric-fallback{width:calc(10cqw + 2ch)} .metric-control-box{height:6px;display:block;background:#357a92}"
+        markup="<div id='metric-owner'>"+''.join("<div id='metric-"+k+"' class='metric-control-box'></div>" for k in ("ch","math","cq","nested"))+"</div><div id='metric-fallback' class='metric-control-box'></div>"
+        html=html.replace("</style>",css+"</style>",1).replace("<header id='header'>",markup+"<header id='header'>",1)
+        source=(root/"fixture.html").resolve();source.write_text(html)
+        expected=None
+        for arm in "AB":
+            row=observe(facts[arm],case,source,n,root/arm)
+            current=(row["rgba"],row["dom_sha256"],row["geometry"],row["health"])
+            if expected is None: expected=current
+            assert current==expected,"ch/cq native control error"
+        print("ORDINARY_LAYOUT_COMBINED_METRIC_CONTROL exact native ch/cq nested math and fallback",flush=True)
+        affected=[g["stats"] for g in groups]
+        # Fixed pre-measurement thresholds. Separate style benefit, total wall
+        # improvement, and plain/memory controls; never drop a failed group.
+        assert sum(s["B"]["layout_ms"]<=.92*s["A"]["layout_ms"] for s in affected)>=3,"no consistent actual layout benefit"
+        assert sum(s["B"]["wall_ms"] for s in affected)<=.97*sum(s["A"]["wall_ms"] for s in affected),"no material combined ordinary wall benefit"
+        assert sum(s["B"]["cpu_ms"] for s in affected)<=.97*sum(s["A"]["cpu_ms"] for s in affected),"no material combined ordinary CPU benefit"
+        for g in groups:
+            s=g["stats"];a,b=s["A"],s["B"]
+            assert b["wall_ms"]<=1.10*a["wall_ms"],(g["name"],"wall regression")
+            assert b["cpu_ms"]<=1.10*a["cpu_ms"],(g["name"],"CPU regression")
+            assert b["rss_max_kib"]<=a["rss_max_kib"]+max(8192,a["rss_max_kib"]*.10),(g["name"],"peak RSS regression")
+        print("ORDINARY_LAYOUT_COMBINED_COMPLETE exact outputs, breakpoint oracle, layout/wall/CPU/RSS gates pass")
+    finally: save()
+
+if __name__=="__main__": main()
