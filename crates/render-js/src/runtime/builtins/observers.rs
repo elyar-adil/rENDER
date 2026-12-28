@@ -13,6 +13,7 @@
     clippy::wrong_self_convention
 )]
 
+use super::dom_exception::DomExceptionName;
 use crate::JsError;
 use crate::JsValue;
 use crate::ObjectId;
@@ -21,10 +22,10 @@ use crate::runtime::convert::required_argument;
 use crate::runtime::types::ElementRect;
 use crate::runtime::types::JsMicrotask;
 use crate::utf16::JsString;
-use crate::value::MutationWatch;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
 use crate::value::ResizeWatch;
+use crate::value::{IntersectionMargin, IntersectionWatch, MutationWatch};
 use render_css::selector::MatchContext;
 use render_dom::Dom;
 use render_dom::MutationKind;
@@ -94,6 +95,48 @@ impl JsRuntime {
                 JsValue::Object(object) => Some(object),
                 _ => None,
             });
+        let options = arguments.get(1).and_then(|value| match value {
+            JsValue::Object(object) => Some(*object),
+            _ => None,
+        });
+        let root = options
+            .and_then(|object| self.realm.get_property(object, "root"))
+            .filter(|value| !matches!(value, JsValue::Undefined))
+            .unwrap_or(JsValue::Null);
+        let margin_text = match options.and_then(|o| self.realm.get_property(o, "rootMargin")) {
+            Some(value) if !matches!(value, JsValue::Undefined) => {
+                self.to_string_value(dom, &value)?.to_lossy()
+            }
+            _ => String::new(),
+        };
+        let root_margin = parse_intersection_margin(&margin_text)
+            .ok_or_else(|| self.dom_exception(DomExceptionName::Syntax, "Invalid rootMargin"))?;
+        let thresholds =
+            match options.and_then(|object| self.realm.get_property(object, "threshold")) {
+                Some(JsValue::Object(array)) => self.array_elements_for(dom, array)?,
+                Some(value) if !matches!(value, JsValue::Undefined) => vec![value],
+                _ => Vec::new(),
+            };
+        let mut thresholds = thresholds
+            .iter()
+            .map(|value| self.to_number_value(dom, value))
+            .collect::<Result<Vec<_>, _>>()?;
+        if thresholds.iter().any(|value| !value.is_finite()) {
+            return Err(JsError::type_error(
+                "IntersectionObserver threshold must be finite",
+            ));
+        }
+        if thresholds.iter().any(|value| !(0.0..=1.0).contains(value)) {
+            return Err(self.range_error("IntersectionObserver threshold must be between 0 and 1"));
+        }
+        if thresholds.is_empty() {
+            thresholds.push(0.0);
+        }
+        thresholds.sort_by(f64::total_cmp);
+        let threshold_values = thresholds
+            .iter()
+            .map(|&value| JsValue::Number(value))
+            .collect::<Vec<_>>();
         self.ensure_heap_capacity(2)?;
         let observer = self.realm.create_object(prototype);
         *self
@@ -102,35 +145,24 @@ impl JsRuntime {
             .expect("newly created observer has host storage") = ObjectHost::IntersectionObserver {
             callback,
             targets: Vec::new(),
+            thresholds,
+            root_margin,
+            viewport_root: matches!(root, JsValue::Null),
         };
-        let options = arguments.get(1).and_then(|value| match value {
-            JsValue::Object(object) => Some(*object),
-            _ => None,
-        });
-        let root = options
-            .and_then(|object| self.realm.get_property(object, "root"))
-            .unwrap_or(JsValue::Null);
-        let root_margin = options
-            .and_then(|object| self.realm.get_property(object, "rootMargin"))
-            .map_or_else(
-                || "0px 0px 0px 0px".to_owned(),
-                |value| (value.to_js_string()).to_lossy(),
-            );
-        let thresholds =
-            match options.and_then(|object| self.realm.get_property(object, "threshold")) {
-                Some(JsValue::Object(array)) => self.array_elements_for(dom, array)?,
-                Some(value) if !matches!(value, JsValue::Undefined) => vec![value],
-                _ => vec![JsValue::Number(0.0)],
-            };
-        let thresholds = self.create_array_from_values(&thresholds)?;
-        for (name, value) in [
-            ("root", root),
-            ("rootMargin", JsValue::String((root_margin).into())),
-            ("thresholds", JsValue::Object(thresholds)),
-        ] {
-            self.realm.set_property(observer, name.to_owned(), value);
-        }
-        self.intersection_observers.push(observer);
+        self.with_transient_roots(&[observer], |runtime| {
+            let threshold_array = runtime.create_array_from_values(&threshold_values)?;
+            for (name, value) in [
+                ("root", root),
+                (
+                    "rootMargin",
+                    JsValue::String(serialize_intersection_margin(root_margin).into()),
+                ),
+                ("thresholds", JsValue::Object(threshold_array)),
+            ] {
+                runtime.realm.set_property(observer, name.to_owned(), value);
+            }
+            Ok::<_, JsError>(())
+        })?;
         Ok(JsValue::Object(observer))
     }
 
@@ -146,8 +178,14 @@ impl JsRuntime {
                 "incompatible IntersectionObserver receiver",
             ));
         };
-        if !targets.contains(&target) {
-            targets.push(target);
+        if !targets.iter().any(|watch| watch.target == target) {
+            targets.push(IntersectionWatch {
+                target,
+                previous: None,
+            });
+            if !self.intersection_observers.contains(&receiver) {
+                self.intersection_observers.push(receiver);
+            }
             self.queue_intersection_observer(receiver);
         }
         Ok(JsValue::Undefined)
@@ -165,7 +203,10 @@ impl JsRuntime {
                 "incompatible IntersectionObserver receiver",
             ));
         };
-        targets.retain(|candidate| *candidate != target);
+        targets.retain(|watch| watch.target != target);
+        if targets.is_empty() {
+            self.intersection_observers.retain(|&id| id != receiver);
+        }
         Ok(JsValue::Undefined)
     }
 
@@ -180,9 +221,9 @@ impl JsRuntime {
             ));
         };
         targets.clear();
-        self.pending_microtasks.retain(
-            |task| !matches!(task, JsMicrotask::IntersectionObserver(observer) if *observer == receiver),
-        );
+        self.intersection_observers.retain(|&id| id != receiver);
+        // A scheduled delivery sees an empty target list and does nothing.
+        // Do not remove tasks from before the shared microtask cursor.
         Ok(JsValue::Undefined)
     }
 
@@ -771,8 +812,7 @@ impl JsRuntime {
     }
 
     pub(in crate::runtime) fn queue_intersection_observer(&mut self, observer: ObjectId) {
-        if !self
-            .pending_microtasks
+        if !self.pending_microtasks[self.microtask_cursor..]
             .iter()
             .any(|task| matches!(task, JsMicrotask::IntersectionObserver(id) if *id == observer))
         {
@@ -784,7 +824,7 @@ impl JsRuntime {
     pub(in crate::runtime) fn queue_intersection_observers(&mut self) {
         for observer in self.intersection_observers.clone() {
             if matches!(
-                self.realm.host(observer),
+                self.realm.host_ref(observer),
                 Some(ObjectHost::IntersectionObserver { targets, .. }) if !targets.is_empty()
             ) {
                 self.queue_intersection_observer(observer);
@@ -797,28 +837,83 @@ impl JsRuntime {
         dom: &mut Dom,
         observer: ObjectId,
     ) -> Result<JsValue, JsError> {
-        let Some(ObjectHost::IntersectionObserver { callback, targets }) =
-            self.realm.host(observer)
+        let Some(ObjectHost::IntersectionObserver {
+            callback,
+            targets,
+            thresholds,
+            root_margin,
+            viewport_root,
+        }) = self.realm.host_ref(observer)
         else {
             return Ok(JsValue::Undefined);
         };
-        let mut entries = Vec::with_capacity(targets.len());
-        for target in targets {
-            if dom.node(target).is_none() {
+        let callback = *callback;
+        let root_margin = if *viewport_root {
+            *root_margin
+        } else {
+            // Existing explicit-root fallback is still viewport-only. Do not
+            // pretend its rootMargin is correct for a nested clipping root.
+            [IntersectionMargin::Pixels(0.0); 4]
+        };
+        let root_bounds = intersection_root_bounds(self.viewport, root_margin);
+        let mut changed = Vec::new();
+        for (watch_index, watch) in targets.iter().enumerate() {
+            if dom.node(watch.target).is_none() {
                 continue;
             }
-            entries.push(self.intersection_entry(dom, target)?);
+            let geometry = self.element_geometry.get(&watch.target.as_u64()).copied();
+            let observation = intersection_geometry(geometry, self.viewport, root_bounds);
+            let index = thresholds.partition_point(|value| *value <= observation.ratio);
+            let state = (index, observation.is_intersecting);
+            if watch.previous != Some(state) {
+                changed.push((watch_index, watch.target, state, observation));
+            }
         }
-        if entries.is_empty() {
-            return Ok(JsValue::Undefined);
+        let mut entries = Vec::with_capacity(changed.len());
+        // Only allocate JS entry objects for genuine state crossings. Keep
+        // intermediate entries rooted while constructing a batched callback.
+        let mark = self.transient_roots.len();
+        let result = (|| {
+            for &(_, target, _, observation) in &changed {
+                let entry = self.intersection_entry(dom, target, observation)?;
+                if let JsValue::Object(id) = entry {
+                    self.transient_roots.push(id);
+                }
+                entries.push(entry);
+            }
+            if let Some(ObjectHost::IntersectionObserver { targets, .. }) =
+                self.realm.host_mut(observer)
+            {
+                for (index, target, state, _) in changed {
+                    if let Some(watch) = targets
+                        .get_mut(index)
+                        .filter(|watch| watch.target == target)
+                    {
+                        watch.previous = Some(state);
+                    }
+                }
+            }
+            Ok::<_, JsError>(())
+        })();
+        if let Err(error) = result {
+            self.transient_roots.truncate(mark);
+            return Err(error);
         }
-        let entries = self.create_array_from_values(&entries)?;
-        self.call_with_this(
-            dom,
-            callback,
-            &[JsValue::Object(entries), JsValue::Object(observer)],
-            JsValue::Object(observer),
-        )
+        let result = if entries.is_empty() {
+            Ok(JsValue::Undefined)
+        } else {
+            self.create_array_from_values(&entries).and_then(|entries| {
+                self.transient_roots.push(entries);
+                self.call_with_this(
+                    dom,
+                    callback,
+                    &[JsValue::Object(entries), JsValue::Object(observer)],
+                    JsValue::Object(observer),
+                )
+            })
+        };
+        self.transient_roots.truncate(mark);
+        result
     }
 
     /// `window.matchMedia(query)` (CSSOM View §"matchMedia").
@@ -1101,42 +1196,12 @@ impl JsRuntime {
         arguments.first().cloned().unwrap_or(JsValue::Undefined)
     }
 
-    pub(in crate::runtime) fn intersection_entry(
+    fn intersection_entry(
         &mut self,
         dom: &Dom,
         target: NodeId,
+        observation: IntersectionGeometry,
     ) -> Result<JsValue, JsError> {
-        let geometry = self.element_geometry.get(&target.as_u64()).copied();
-        let document_rect = geometry.unwrap_or(ElementRect {
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 0.0,
-        });
-        let left = document_rect.x.max(self.viewport.x);
-        let top = document_rect.y.max(self.viewport.y);
-        let right =
-            (document_rect.x + document_rect.width).min(self.viewport.x + self.viewport.width);
-        let bottom =
-            (document_rect.y + document_rect.height).min(self.viewport.y + self.viewport.height);
-        let intersection = ElementRect {
-            x: left - self.viewport.x,
-            y: top - self.viewport.y,
-            width: (right - left).max(0.0),
-            height: (bottom - top).max(0.0),
-        };
-        let area = document_rect.width.max(0.0) * document_rect.height.max(0.0);
-        let intersection_area = intersection.width * intersection.height;
-        // Intersection Observer §3.2.10 includes edge-adjacent rectangles.
-        // A missing layout box must not act like a point at the origin.
-        let is_intersecting = geometry.is_some() && right >= left && bottom >= top;
-        let ratio = if area > 0.0 {
-            intersection_area / area
-        } else if is_intersecting {
-            1.0
-        } else {
-            0.0
-        };
         let constructor = self
             .realm
             .global("IntersectionObserverEntry")
@@ -1152,31 +1217,155 @@ impl JsRuntime {
             });
         self.ensure_heap_capacity(5)?;
         let entry = self.realm.create_object(prototype);
-        let mut viewport_rect = document_rect;
-        viewport_rect.x -= self.viewport.x;
-        viewport_rect.y -= self.viewport.y;
-        let root_bounds = ElementRect {
-            x: 0.0,
-            y: 0.0,
-            width: self.viewport.width,
-            height: self.viewport.height,
-        };
-        let bounding = self.rect_value(viewport_rect);
-        let intersection_rect = self.rect_value(intersection);
-        let root = self.rect_value(root_bounds);
-        let target = self.wrap_node(dom, target)?;
-        for (name, value) in [
-            ("time", JsValue::Number(Self::monotonic_now_ms())),
-            ("target", target),
-            ("rootBounds", root),
-            ("boundingClientRect", bounding),
-            ("intersectionRect", intersection_rect),
-            ("isIntersecting", JsValue::Boolean(is_intersecting)),
-            ("intersectionRatio", JsValue::Number(f64::from(ratio))),
-        ] {
-            self.realm.set_property(entry, name.to_owned(), value);
-        }
+        self.with_transient_roots(&[entry], |runtime| {
+            for (name, rect) in [
+                ("boundingClientRect", observation.target_bounds),
+                ("intersectionRect", observation.intersection),
+                ("rootBounds", observation.root_bounds),
+            ] {
+                let value = runtime.rect_value(rect);
+                runtime.realm.set_property(entry, name.to_owned(), value);
+            }
+            let target = runtime.wrap_node(dom, target)?;
+            for (name, value) in [
+                ("time", JsValue::Number(Self::monotonic_now_ms())),
+                ("target", target),
+                (
+                    "isIntersecting",
+                    JsValue::Boolean(observation.is_intersecting),
+                ),
+                ("intersectionRatio", JsValue::Number(observation.ratio)),
+            ] {
+                runtime.realm.set_property(entry, name.to_owned(), value);
+            }
+            Ok::<_, JsError>(())
+        })?;
         Ok(JsValue::Object(entry))
+    }
+}
+
+fn parse_intersection_margin(input: &str) -> Option<[IntersectionMargin; 4]> {
+    let mut margins = Vec::with_capacity(4);
+    for token in input.split_ascii_whitespace() {
+        if margins.len() == 4 {
+            return None;
+        }
+        let lower = token.to_ascii_lowercase();
+        let (number, percent, scale) = if let Some(number) = lower.strip_suffix('%') {
+            (number, true, 1.0)
+        } else {
+            [
+                ("px", 1.0),
+                ("cm", 96.0 / 2.54),
+                ("mm", 96.0 / 25.4),
+                ("in", 96.0),
+                ("pt", 96.0 / 72.0),
+                ("pc", 16.0),
+                ("q", 96.0 / 101.6),
+            ]
+            .into_iter()
+            .find_map(|(unit, scale)| {
+                lower
+                    .strip_suffix(unit)
+                    .map(|number| (number, false, scale))
+            })?
+        };
+        let number = number.parse::<f64>().ok()? * scale;
+        if !number.is_finite() || number.abs() > f64::from(f32::MAX) {
+            return None;
+        }
+        // Absolute root margins are serialized as integral CSS pixels by the
+        // browser's root geometry conversion, including negative fractions.
+        margins.push(if percent {
+            IntersectionMargin::Percent(number as f32)
+        } else {
+            IntersectionMargin::Pixels(number.floor() as f32)
+        });
+    }
+    let zero = IntersectionMargin::Pixels(0.0);
+    Some(match margins.as_slice() {
+        [] => [zero; 4],
+        [a] => [*a; 4],
+        [a, b] => [*a, *b, *a, *b],
+        [a, b, c] => [*a, *b, *c, *b],
+        [a, b, c, d] => [*a, *b, *c, *d],
+        _ => return None,
+    })
+}
+
+fn serialize_intersection_margin(margins: [IntersectionMargin; 4]) -> String {
+    margins
+        .map(|margin| match margin {
+            IntersectionMargin::Pixels(value) => format!("{value}px"),
+            IntersectionMargin::Percent(value) => format!("{value}%"),
+        })
+        .join(" ")
+}
+
+fn intersection_root_bounds(
+    viewport: ElementRect,
+    margins: [IntersectionMargin; 4],
+) -> ElementRect {
+    let [top, right, bottom, left] = margins.map(|margin| match margin {
+        IntersectionMargin::Pixels(value) => value,
+        IntersectionMargin::Percent(value) => value / 100.0 * viewport.width,
+    });
+    ElementRect {
+        x: -left,
+        y: -top,
+        width: (viewport.width + left + right).max(0.0),
+        height: (viewport.height + top + bottom).max(0.0),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct IntersectionGeometry {
+    root_bounds: ElementRect,
+    target_bounds: ElementRect,
+    intersection: ElementRect,
+    is_intersecting: bool,
+    ratio: f64,
+}
+
+fn intersection_geometry(
+    geometry: Option<ElementRect>,
+    viewport: ElementRect,
+    root_bounds: ElementRect,
+) -> IntersectionGeometry {
+    let mut target_bounds = geometry.unwrap_or_default();
+    if geometry.is_some() {
+        target_bounds.x -= viewport.x;
+        target_bounds.y -= viewport.y;
+    }
+    let left = target_bounds.x.max(root_bounds.x);
+    let top = target_bounds.y.max(root_bounds.y);
+    let right = (target_bounds.x + target_bounds.width).min(root_bounds.x + root_bounds.width);
+    let bottom = (target_bounds.y + target_bounds.height).min(root_bounds.y + root_bounds.height);
+    let is_intersecting = geometry.is_some() && right >= left && bottom >= top;
+    let intersection = if is_intersecting {
+        ElementRect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        }
+    } else {
+        ElementRect::default()
+    };
+    let area = f64::from(target_bounds.width.max(0.0)) * f64::from(target_bounds.height.max(0.0));
+    let ratio = if area > 0.0 {
+        f64::from(intersection.width) * f64::from(intersection.height) / area
+    } else if is_intersecting {
+        1.0
+    } else {
+        0.0
+    };
+    IntersectionGeometry {
+        root_bounds,
+        target_bounds,
+        intersection,
+        is_intersecting,
+        ratio,
     }
 }
 
@@ -1241,7 +1430,7 @@ mod tests {
             var result;
             new IntersectionObserver(function(entries) {
                 result = entries[0].isIntersecting + ":" + entries[0].intersectionRatio;
-            }).observe(document.querySelector("p"));
+            }, {threshold:[0,0.5,1]}).observe(document.querySelector("p"));
         "#,
             )
             .unwrap();
@@ -1263,6 +1452,116 @@ mod tests {
                 "{rect:?}"
             );
         }
+    }
+
+    /// Same authored 800x700 viewport and 100x100 target geometry as the
+    /// real browser oracle. An unchanged threshold bucket must not allocate
+    /// another entry, even if the ratio itself changes inside that bucket.
+    #[test]
+    fn intersection_observer_viewport_margin_threshold_transitions() {
+        let mut parsed = parse_document("<!doctype html><p></p>");
+        let target = paragraph(&parsed.dom);
+        let mut runtime = JsRuntime::new(&parsed.dom);
+        runtime.install_viewport(800.0, 700.0, 0.0, 0.0);
+        install_rect(&mut runtime, target, 5.0, 800.0, 100.0, 100.0);
+        runtime.execute(&mut parsed.dom, r#"
+           var log = [], target = document.querySelector('p');
+           var observer = new IntersectionObserver(function(entries) {
+               for (var e of entries) log.push([e.isIntersecting,e.intersectionRatio,e.rootBounds.height,e.rootBounds.y,e.intersectionRect.x,e.intersectionRect.y,e.intersectionRect.width,e.intersectionRect.height].join(':'));
+           }, {rootMargin:'100px 0px',threshold:[1,0.5,0]});
+           observer.observe(target);
+        "#).unwrap();
+        drain(&mut runtime, &mut parsed.dom);
+        let evaluate = |runtime: &mut JsRuntime, dom: &mut Dom, source| {
+            runtime.execute(dom, source).unwrap().value
+        };
+        assert_eq!(
+            evaluate(
+                &mut runtime,
+                &mut parsed.dom,
+                "[observer.rootMargin,observer.thresholds.join(','),log.splice(0).join('|')].join(';')"
+            ),
+            JsValue::String("100px 0px 100px 0px;0,0.5,1;true:0:900:-100:5:800:100:0".into())
+        );
+        for (scroll, expected) in [
+            (0.0, ""),
+            (25.0, ""),
+            (50.0, "true:0.5:900:-100:5:750:100:50"),
+            (60.0, ""),
+            (100.0, "true:1:900:-100:5:700:100:100"),
+            (110.0, ""),
+            (900.0, ""),
+            (1000.0, "true:0:900:-100:5:-100:100:0"),
+            (1001.0, "false:0:900:-100:0:0:0:0"),
+            (0.0, "true:0:900:-100:5:800:100:0"),
+        ] {
+            runtime.install_viewport(800.0, 700.0, 0.0, scroll);
+            drain(&mut runtime, &mut parsed.dom);
+            assert_eq!(
+                evaluate(&mut runtime, &mut parsed.dom, "log.splice(0).join('|')"),
+                JsValue::String(expected.into()),
+                "scroll={scroll}"
+            );
+        }
+        runtime
+            .execute(
+                &mut parsed.dom,
+                "observer.unobserve(target); observer.observe(target);",
+            )
+            .unwrap();
+        drain(&mut runtime, &mut parsed.dom);
+        assert_eq!(
+            evaluate(&mut runtime, &mut parsed.dom, "log.splice(0).length"),
+            JsValue::Number(1.0)
+        );
+        runtime
+            .execute(&mut parsed.dom, "observer.disconnect();")
+            .unwrap();
+        runtime.install_viewport(800.0, 700.0, 0.0, 100.0);
+        drain(&mut runtime, &mut parsed.dom);
+        assert_eq!(
+            evaluate(&mut runtime, &mut parsed.dom, "log.length"),
+            JsValue::Number(0.0)
+        );
+        runtime
+            .execute(&mut parsed.dom, "observer.observe(target)")
+            .unwrap();
+        drain(&mut runtime, &mut parsed.dom);
+        assert_eq!(
+            evaluate(&mut runtime, &mut parsed.dom, "log.length"),
+            JsValue::Number(1.0)
+        );
+    }
+
+    #[test]
+    fn intersection_observer_options_and_percentage_root_width() {
+        let result = run(
+            r#"var vals = ['','0','2cm','10px 5%','-1px','1em','auto','1px 2px 3px 4px 5px','1e2px'];
+            var margins = vals.map(function(m){try{return new IntersectionObserver(function(){},{rootMargin:m}).rootMargin}catch(e){return e.name}});
+            var thresholds = [[1,.5,0,.5],[],[-.1],[1.1],[NaN],[Infinity],[null],['.5']].map(function(t){try{return new IntersectionObserver(function(){},{threshold:t}).thresholds.join(',')}catch(e){return e.name}});
+            margins.join('|')+';'+thresholds.join('|')"#,
+        );
+        assert_eq!(
+            result,
+            "0px 0px 0px 0px|SyntaxError|75px 75px 75px 75px|10px 5% 10px 5%|-1px -1px -1px -1px|SyntaxError|SyntaxError|SyntaxError|100px 100px 100px 100px;0,0.5,0.5,1|0|RangeError|RangeError|TypeError|TypeError|0|0.5"
+        );
+        assert_eq!(
+            intersection_root_bounds(
+                ElementRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 700.0
+                },
+                parse_intersection_margin("10% 5%").unwrap()
+            ),
+            ElementRect {
+                x: -40.0,
+                y: -80.0,
+                width: 880.0,
+                height: 860.0
+            }
+        );
     }
 
     /// Drive the frame loop the way an embedder does: publish a viewport, then

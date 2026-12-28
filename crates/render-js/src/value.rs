@@ -2859,7 +2859,10 @@ pub(crate) enum ObjectHost {
     IntersectionObserverConstructor,
     IntersectionObserver {
         callback: ObjectId,
-        targets: Vec<NodeId>,
+        targets: Vec<IntersectionWatch>,
+        thresholds: Vec<f64>,
+        root_margin: [IntersectionMargin; 4],
+        viewport_root: bool,
     },
     ResizeObserverConstructor,
     ResizeObserver {
@@ -3356,6 +3359,21 @@ pub(crate) struct MutationWatch {
     pub child_list: bool,
     pub attributes: bool,
     pub character_data: bool,
+}
+
+/// A parsed absolute pixel or root-width-relative percentage margin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum IntersectionMargin {
+    Pixels(f32),
+    Percent(f32),
+}
+
+/// The last reported threshold index and intersection state are independent:
+/// touching the root edge conveys an intersection even at a zero ratio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct IntersectionWatch {
+    pub target: NodeId,
+    pub previous: Option<(usize, bool)>,
 }
 
 /// One `ResizeObserver` observation: the target and the border-box geometry

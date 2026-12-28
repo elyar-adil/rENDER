@@ -1813,3 +1813,40 @@ fn headless_lazy_unproven_fixed_and_nested_geometry_still_loads() {
     assert_eq!(health_number(&run.stdout, "images_loaded"), Some(2));
     run.finish();
 }
+
+/// Infinite-list style real page: a root-margin observer crosses the threshold
+/// before the target appears on screen, then loads a row via real HTTP. The
+/// same threshold bucket must not repeatedly deliver callbacks, even when
+/// rendering or scroll operations publish fresh geometry snapshots.
+#[test]
+fn headless_intersection_observer_drives_fetch_on_threshold_crossing() {
+    const PAGE: &str = r#"<!doctype html><style>html,body{margin:0;padding:0;height:2000px} #sentinel{position:absolute;top:400px;left:5px;width:100px;height:100px;background:red}</style><div id=sentinel></div><script>
+    var target=document.getElementById('sentinel'), log=[], loaded=false;
+    var stages=[0,25,50,60,100,110,500,600,601,0,150], n=0;
+    function tick(){window.scrollTo(0,stages[n++]); if(n<stages.length) setTimeout(tick,100);else setTimeout(function(){document.body.setAttribute('data-observed',log.join('|'));document.body.setAttribute('data-final',String(window.scrollY));},100);}
+    window.addEventListener('load',function(){setTimeout(function(){
+      var observer=new IntersectionObserver(function(entries){
+        for(var e of entries){log.push([e.isIntersecting,e.intersectionRatio,e.rootBounds.height,e.rootBounds.y].join(':'));if(e.intersectionRatio>=0.5&&!loaded){loaded=true;fetch('/row').then(function(r){return r.text()}).then(function(color){target.style.backgroundColor=color;document.body.setAttribute('data-row','loaded')});}}
+      },{rootMargin:'100px 0px',threshold:[1,0.5,0]});observeTarget(observer);setTimeout(tick,100);
+    },100);});function observeTarget(observer){observer.observe(target);}
+    </script>"#;
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let log = Arc::clone(&hits);
+    let server = TestServer::with_handler(move |stream, path, _| match path {
+        "/" => reply(stream, "200 OK", "text/html", "", PAGE.as_bytes()),
+        "/row" => {
+            log.fetch_add(1, Ordering::SeqCst);
+            reply(stream, "200 OK", "text/plain", "", b"green");
+        }
+        _ => reply(stream, "404 Not Found", "text/plain", "", b""),
+    });
+    let run = run_server_fixture("intersection-threshold-fetch", &server, "/", 6_000);
+    assert!(run.dom.contains("data-observed=\"true:0:500:-100|true:0.5:500:-100|true:1:500:-100|true:0:500:-100|false:0:500:-100|true:0:500:-100|true:1:500:-100\""),"{}\n{}\n{}",run.dom,run.stdout,run.stderr);
+    assert!(run.dom.contains("data-row=\"loaded\""));
+    assert!(run.dom.contains("data-final=\"150\""));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(png_pixel(&run.png, 20, 260), [0, 128, 0, 255]);
+    assert!(run.stdout.contains("\"scripts_threw\":0"));
+    assert!(run.stdout.contains("\"timed_out\":false"));
+    run.finish();
+}
