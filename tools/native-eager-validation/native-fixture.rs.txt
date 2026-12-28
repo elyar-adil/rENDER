@@ -1,0 +1,113 @@
+fn diagnostic_eager_app(
+    worker_count: usize,
+) -> (
+    BrowserApp,
+    TabId,
+    std::sync::mpsc::Receiver<(Instant, bool)>,
+) {
+    let fonts = Arc::new(SystemFontBackend::load().unwrap());
+    let worker_fonts = Arc::clone(&fonts);
+    let loader = render_browser::font_faces::DocumentFontLoader::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = crate::render_worker::PageRenderWorker::start(
+        RenderWorkerOptions::default(),
+        move |job: RenderJob<PageRenderPayload>, cancellation: &RenderCancellation| {
+            let styled =
+                matches!(&job.payload, PageRenderPayload::Full(full) if full.style_batch.is_some());
+            // Observation only; test teardown may drop the receiver while
+            // a final render job is still unwinding.
+            let _ = tx.send((Instant::now(), styled));
+            crate::render_worker::process_page_render(job, cancellation, &worker_fonts, &loader)
+        },
+        || {},
+    )
+    .unwrap();
+    let network = NetworkWorker::start_with_config(
+        HttpTransport::new(FetchConfig::default()),
+        render_net::NetworkWorkerConfig {
+            worker_count,
+            ..render_net::NetworkWorkerConfig::default()
+        },
+    )
+    .unwrap();
+    let (app, tab) = headless_app_with_render_worker_and_network("", worker, fonts, network);
+    (app, tab, rx)
+}
+
+
+// Diagnostic only: same fixed held HTTP delay and same native render pump for
+// baseline and candidate. Never used as a wall threshold in production tests.
+#[test]
+fn diagnostic_eager_fixed_http_overlap_wall_and_frame() {
+    const GREEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="green"/></svg>"#;
+    let css = FirstPaintPeer::new("/sheet.css", "200 OK", "text/css",
+        "html,body{margin:0}img{display:block}");
+    let script = FirstPaintPeer::new("/app.js", "200 OK", "text/javascript",
+        "document.title='Ran';");
+    let hero = FirstPaintPeer::new("/hero.svg", "200 OK", "image/svg+xml", GREEN);
+    let (mut app, tab, _started) = diagnostic_eager_app(3);
+    install_first_paint_document(&mut app, tab, css.url.clone(), format!(
+        "<!doctype html><title>Static</title><link rel=stylesheet href='{}'><img id=hero src='{}' width=60 height=40><script src='{}'></script>",
+        css.url, hero.url, script.url));
+    let css_arrival=css.wait_started();
+    let script_arrival=script.wait_started();
+    let origin=css_arrival.max(script_arrival);
+    let critical_due=origin+Duration::from_secs(1);
+    let mut critical_release=None;
+    let mut image_arrival=None;
+    let mut image_release=None;
+    let owner=find_id(app.pages[&tab].page.document().dom(),"hero");
+    drive_lazy_native_until(&mut app,tab,|app| {
+        let now=Instant::now();
+        if critical_release.is_none() && now>=critical_due {
+            css.release.send(()).unwrap();
+            script.release.send(()).unwrap();
+            critical_release=Some(now);
+        }
+        if image_arrival.is_none() {
+            image_arrival=hero.arrived.try_recv().ok();
+        }
+        if let Some(arrival)=image_arrival
+            && image_release.is_none() && now>=arrival+Duration::from_millis(350) {
+            hero.release.send(()).unwrap();
+            image_release=Some(now);
+        }
+        let page=&app.pages[&tab];
+        page.images.get_for_node(owner).is_some() && page.expected_render.is_none()
+            && page.navigation.committed().title=="Ran" && !page.render_dirty
+            && page.pending_images.is_none()
+            && page.page.runtime().document_ready_state()==render_core::js::DocumentReadyState::Complete
+    });
+    let final_time=Instant::now();
+    css.thread.join().unwrap().1.unwrap();
+    script.thread.join().unwrap().1.unwrap();
+    hero.thread.join().unwrap().1.unwrap();
+    let page=&app.pages[&tab];
+    assert!(page.frame.contains(&0x0000_8000));
+    assert_eq!(page.image_errors,0);
+    let raw:Vec<u8>=page.frame.iter().flat_map(|pixel|pixel.to_le_bytes()).collect();
+    let output=std::path::PathBuf::from(std::env::var("RENDER_EAGER_WALL_OUTPUT").unwrap());
+    std::fs::write(output.join("frame.raw"),&raw).unwrap();
+    let rgba:Vec<u8>=page.frame.iter().flat_map(|pixel|{
+        let [_,r,g,b]=pixel.to_be_bytes(); [r,g,b,255]
+    }).collect();
+    let (width,height)=(page.surface_size.width,page.surface_size.height);
+    assert_eq!(page.frame.len(),usize::try_from(width).unwrap()*usize::try_from(height).unwrap());
+    image_codec::RgbaImage::from_raw(width,height,rgba).unwrap().save(output.join("frame.png")).unwrap();
+    let rect=page.geometry[&owner.as_u64()];
+    assert!((rect.width-60.0).abs()<0.01 && (rect.height-40.0).abs()<0.01);
+    assert_eq!(page.style_sheets.len(),1);
+    assert_eq!(page.images.len(),1);
+    assert_eq!(page.script_load_errors,0);
+    assert_eq!(page.script_runtime_errors,0);
+    assert_eq!(app.stylesheet_errors,0);
+    std::fs::write(output.join("health.json"),format!(
+        r#"{{"title":"Ran","ready":"complete","surface":[{},{}],"viewport":[{},{}],"hero_rect":[{},{},{},{}],"stylesheets":{},"images":{},"style_errors":{},"image_errors":{},"script_load_errors":{},"script_runtime_errors":{}}}"#,
+        width,height,page.viewport.width,page.viewport.height,rect.x,rect.y,rect.width,rect.height,
+        page.style_sheets.len(),page.images.len(),app.stylesheet_errors,page.image_errors,page.script_load_errors,page.script_runtime_errors
+    )).unwrap();
+    let elapsed=|at:Instant| if at>=origin { (at-origin).as_secs_f64()*1000.0 } else { -(origin-at).as_secs_f64()*1000.0 };
+    eprintln!("CONTROLLED_EAGER_WALL early={} critical_release_ms={:.3} image_arrival_ms={:.3} image_release_ms={:.3} delivered_frame_ms={:.3} rgba_words={}",
+       image_arrival.unwrap()<critical_release.unwrap(),elapsed(critical_release.unwrap()),
+       elapsed(image_arrival.unwrap()),elapsed(image_release.unwrap()),elapsed(final_time),page.frame.len());
+}
