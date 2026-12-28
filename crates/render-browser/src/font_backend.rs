@@ -958,6 +958,9 @@ struct LazyFace {
     path: PathBuf,
     collection_index: u32,
     coverage: Coverage,
+    /// Only small compiled installed faces are eligible for concurrent
+    /// decoding. Large indexed collections retain their existing lazy path.
+    preflight_small: bool,
     font: OnceLock<Option<Arc<RasterFace>>>,
 }
 
@@ -1041,6 +1044,10 @@ struct InstalledFaces {
     local_names: Vec<Vec<&'static [&'static str]>>,
     /// The families installed font fallback visits, by index into `families`.
     fallback: Vec<usize>,
+    /// Forked document tables share the same installed slots. Never let two
+    /// speculative preparation pairs compete for more than the two lanes.
+    /// Ordinary demand decoding never waits for this optional guard.
+    preflight_lock: Mutex<()>,
 }
 
 impl InstalledFaces {
@@ -1100,6 +1107,8 @@ pub struct SystemFontBackend {
     /// read lock. The id is therefore always consistent with the walk it is
     /// looked up in.
     published_generation: AtomicU64,
+    /// At most one bounded preflight request list per published font table.
+    preflight_generation: AtomicU64,
     /// The resolved §5 walk per request, so the per-character path is a
     /// coverage test rather than a search.
     instances: RwLock<HashMap<u64, Arc<ResolvedInstance>>>,
@@ -1160,6 +1169,7 @@ impl SystemFontBackend {
                 generation: 1,
             }),
             published_generation: AtomicU64::new(1),
+            preflight_generation: AtomicU64::new(0),
             instances: RwLock::new(HashMap::new()),
             glyph_cache: Mutex::new(HashMap::new()),
         })
@@ -1183,6 +1193,7 @@ impl SystemFontBackend {
                 generation: 1,
             }),
             published_generation: AtomicU64::new(1),
+            preflight_generation: AtomicU64::new(0),
             instances: RwLock::new(HashMap::new()),
             glyph_cache: Mutex::new(HashMap::new()),
         }
@@ -1394,6 +1405,51 @@ impl SystemFontBackend {
             request,
             self.published_generation.load(Ordering::Acquire),
         ))
+    }
+
+    /// Select at most two genuinely requested, still-cold small installed
+    /// faces with the same table walk and coverage predicate as normal
+    /// matching. Deduplicate by the shared lazy slot identity: aliases,
+    /// document `local()` references and forks all point to the same `OnceLock`.
+    /// This reads the current table under one short lock and publishes no
+    /// instance, glyph or metrics entry.
+    fn independent_cold_faces(
+        &self,
+        generation: u64,
+        requests: &[(FontRequest<'_>, char)],
+    ) -> Vec<Arc<LazyFace>> {
+        self.with_state(|state| {
+            let mut selected = Vec::new();
+            if state.generation != generation {
+                return selected;
+            }
+            for (request, character) in requests.iter().take(16) {
+                let walk = state.table.walk(request);
+                let Some(matched) = state.table.face_for(&walk, *character, |family, face| {
+                    has_glyph(state.loaded, family, face, *character)
+                }) else {
+                    continue;
+                };
+                let Some(FaceSlot::Lazy(face)) = state
+                    .loaded
+                    .get(matched.family)
+                    .and_then(|faces| faces.get(matched.face))
+                else {
+                    continue;
+                };
+                if !face.preflight_small
+                    || face.font.get().is_some()
+                    || selected.iter().any(|existing| Arc::ptr_eq(existing, face))
+                {
+                    continue;
+                }
+                selected.push(Arc::clone(face));
+                if selected.len() == 2 {
+                    break;
+                }
+            }
+            selected
+        })
     }
 
     /// The §5 resolution of `request`, memoised.
@@ -1714,6 +1770,64 @@ fn line_metrics(font: &RasterFace, font_size: f32) -> (f32, f32) {
 }
 
 impl TextMeasurer for SystemFontBackend {
+    fn begin_font_face_preflight(&self) -> bool {
+        // One current thread plus one helper. Warm layouts do not even scan
+        // the formatting tree again under the same published font generation.
+        let generation = self.generation();
+        let previous = self.preflight_generation.load(Ordering::Acquire);
+        if previous >= generation
+            || self
+                .preflight_generation
+                .compare_exchange(previous, generation, Ordering::AcqRel, Ordering::Relaxed)
+                .is_err()
+        {
+            return false;
+        }
+        std::thread::available_parallelism().is_ok_and(|cores| cores.get() >= 2)
+    }
+
+    fn preflight_font_faces(&self, requests: &[(FontRequest<'_>, char)]) {
+        let generation = self.generation();
+        if self.preflight_generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let Ok(_guard) = self.installed.preflight_lock.try_lock() else {
+            return;
+        };
+        let selected = self.independent_cold_faces(generation, requests);
+        let [first, second] = selected.as_slice() else {
+            // One font gives no independent work to overlap. Leave it lazy.
+            return;
+        };
+        if self.generation() != generation
+            || selected.iter().any(|face| {
+                fs::metadata(&face.path).map_or(true, |metadata| metadata.len() > 2 * 1_024 * 1_024)
+            })
+        {
+            return;
+        }
+        let started = std::time::Instant::now();
+        // No table or document lock is held across decoding. Each shared
+        // LazyFace's OnceLock is the same one the real measurement/paint path
+        // uses. Thread creation failure simply leaves both faces lazy.
+        let decoded = std::thread::scope(|scope| {
+            let Ok(worker) = std::thread::Builder::new()
+                .name("render-font-preflight".to_owned())
+                .spawn_scoped(scope, || first.font().is_some())
+            else {
+                return 0;
+            };
+            let right = second.font().is_some();
+            let left = worker.join().unwrap_or(false);
+            usize::from(left) + usize::from(right)
+        });
+        if env::var_os("RENDER_DEBUG_FONTS").is_some() {
+            eprintln!(
+                "font-backend preflight selected=2 decoded={decoded} generation={generation} elapsed_us={}",
+                started.elapsed().as_micros(),
+            );
+        }
+    }
     fn normal_line_height(&self, font_size: f32, font: &FontRequest<'_>) -> f32 {
         if font_stats_enabled() {
             STAT_LINE_HEIGHT_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -2096,6 +2210,7 @@ fn load_installed_faces() -> InstalledFaces {
             continue;
         };
         let coverage = Coverage::of_face(&face);
+        let preflight_small = bytes.len() <= 2 * 1_024 * 1_024 && face.number_of_glyphs() < 12_000;
         let family = if let Some(index) = family_index.get(source.family) {
             *index
         } else {
@@ -2122,6 +2237,7 @@ fn load_installed_faces() -> InstalledFaces {
             path,
             collection_index: source.collection_index,
             coverage,
+            preflight_small,
             font: OnceLock::new(),
         })));
         local_names[family].push(source.local_names);
@@ -2135,6 +2251,7 @@ fn load_installed_faces() -> InstalledFaces {
         families,
         local_names,
         fallback,
+        preflight_lock: Mutex::new(()),
     }
 }
 
@@ -3136,6 +3253,112 @@ mod tests {
             render(2.0).pixels(),
             "2x pixels do not depend on when the faces were decoded"
         );
+    }
+
+    /// The two cold slots are the actual installed regular/bold selections,
+    /// not an eager load of their family or of unrelated platform fallbacks.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bounded_font_preflight_decodes_two_selected_slots_once_and_preserves_raster() {
+        use render_core::layout::{FontRequest, TextMeasurer, TextStyle};
+        use render_core::paint::{Color, GlyphMaskProvider, TextShaper};
+        use std::sync::{Arc, atomic::Ordering};
+
+        let backend = super::SystemFontBackend::load().expect("platform faces");
+        let regular = FontRequest::of_family("sans-serif");
+        let bold = FontRequest {
+            weight: 700,
+            ..regular
+        };
+        let generation = backend.generation();
+        let single = [(regular, 'A'), (regular, 'B')];
+        assert_eq!(backend.independent_cold_faces(generation, &single).len(), 1);
+        // Claim the generation in the test independent of CI CPU quota.
+        backend
+            .preflight_generation
+            .store(generation, Ordering::Release);
+        backend.preflight_font_faces(&single);
+        assert_eq!(backend.eager_face_count(), 0, "one face remains lazy");
+
+        let requests = [(regular, 'A'), (regular, 'B'), (bold, 'B'), (bold, 'C')];
+        let selected = backend.independent_cold_faces(generation, &requests);
+        assert_eq!(
+            selected.len(),
+            2,
+            "Linux test installs both regular and bold"
+        );
+        // A second document table sharing these installed slots must not
+        // launch another optional preparation while the first owns the pair.
+        let fork = backend.fork_document_table();
+        fork.preflight_generation
+            .store(fork.generation(), Ordering::Release);
+        let guard = backend.installed.preflight_lock.lock().unwrap();
+        fork.preflight_font_faces(&requests);
+        assert_eq!(backend.eager_face_count(), 0);
+        drop(guard);
+        assert!(!Arc::ptr_eq(&selected[0], &selected[1]));
+        backend.preflight_font_faces(&requests);
+        assert_eq!(backend.eager_face_count(), 2);
+        assert_eq!(backend.generation(), generation);
+        let resident: Vec<_> = selected
+            .iter()
+            .map(|face| Arc::clone(face.font.get().unwrap().as_ref().unwrap()))
+            .collect();
+        assert!(
+            backend
+                .independent_cold_faces(generation, &requests)
+                .is_empty()
+        );
+        assert!(!backend.begin_font_face_preflight());
+        backend.preflight_font_faces(&requests);
+        assert_eq!(
+            backend.eager_face_count(),
+            2,
+            "warm call cannot decode another face"
+        );
+        for (slot, font) in selected.iter().zip(&resident) {
+            assert!(
+                Arc::ptr_eq(&slot.font().unwrap(), font),
+                "shared OnceLock identity"
+            );
+        }
+
+        let reference = super::SystemFontBackend::load().expect("independent lazy reference");
+        for request in [regular, bold] {
+            let style = TextStyle {
+                font_size: 24.0,
+                line_height: 28.8,
+                font: request,
+            };
+            assert_eq!(
+                backend.measure("ABC", style),
+                reference.measure("ABC", style)
+            );
+            let origin = render_core::layout::PhysicalPoint { x: 0.0, y: 0.0 };
+            let actual = backend.shape_font("ABC", &request, 24.0, origin, Color::BLACK);
+            let expected = reference.shape_font("ABC", &request, 24.0, origin, Color::BLACK);
+            assert_eq!(actual.glyphs, expected.glyphs);
+            for (glyph, reference_glyph) in actual.glyphs.iter().zip(&expected.glyphs) {
+                let mask = backend.shared_mask(actual.font, glyph.glyph, 24.0).unwrap();
+                let expected_mask = reference
+                    .shared_mask(expected.font, reference_glyph.glyph, 24.0)
+                    .unwrap();
+                assert_eq!(mask.coverage, expected_mask.coverage);
+            }
+        }
+        assert_eq!(
+            backend.eager_face_count(),
+            2,
+            "only actual request faces are resident"
+        );
+        backend.set_document_faces(&crate::font_faces::DocumentFonts::new());
+        assert!(
+            backend
+                .independent_cold_faces(generation, &requests)
+                .is_empty(),
+            "stale generation cannot select"
+        );
+        assert_eq!(backend.eager_face_count(), 2);
     }
 
     /// `loaded_face_count` still means the table's found faces, not the decoded

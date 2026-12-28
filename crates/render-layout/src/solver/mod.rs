@@ -187,6 +187,18 @@ pub trait TextMeasurer: Sync {
     /// [`crate::font::nominal_face`].
     fn measure(&self, text: &str, style: TextStyle<'_>) -> TextMeasure;
 
+    /// Opt into a bounded first-layout face preflight. Most embedders do not
+    /// benefit from it and do not pay for building the request list. A real
+    /// backend can consume a one-time generation-specific opportunity here.
+    fn begin_font_face_preflight(&self) -> bool {
+        false
+    }
+
+    /// Prepare independent faces for actual non-whitespace text in the
+    /// formatting tree. This must not alter face matching or text metrics.
+    /// The solver bounds the list, and backends may decline any/all requests.
+    fn preflight_font_faces(&self, _requests: &[(FontRequest<'_>, char)]) {}
+
     /// The used value of `line-height: normal` for one face, in CSS pixels.
     ///
     /// CSS 2.1 §10.8.1 leaves this to the user agent and recommends a value
@@ -499,6 +511,15 @@ fn run_reference_layout(
         fixed_positioning_containing: None,
         initial_containing_rtl: false,
     };
+    // The preflight is part of the timed layout pass, not invisible startup
+    // work. Reference/other measurers decline before any tree walk.
+    if solver.text_measurer.begin_font_face_preflight() {
+        let mut requests = Vec::new();
+        let mut remaining = 256;
+        solver.collect_font_preflight_requests(formatting.root(), 0, &mut remaining, &mut requests);
+        solver.text_measurer.preflight_font_faces(&requests);
+    }
+
     let viewport_rect = PhysicalRect::new(
         0.0,
         0.0,
@@ -925,6 +946,61 @@ struct PreviousUnit<'a> {
     /// Part of a consecutive run of atomic inlines, which §7.2 treats as a
     /// single typographic character unit.
     atomic: bool,
+}
+
+impl<'a> Solver<'a> {
+    /// A bounded preorder walk of genuinely formatted text. Keep only a
+    /// representative non-whitespace character per distinct font request,
+    /// never load from stylesheet declarations alone. Hidden contained
+    /// subtrees and replaced elements do not contribute text to this plan.
+    fn collect_font_preflight_requests(
+        &self,
+        id: FormattingNodeId,
+        depth: usize,
+        remaining: &mut usize,
+        requests: &mut Vec<(FontRequest<'a>, char)>,
+    ) {
+        if *remaining == 0 || requests.len() >= 16 || depth > self.options.limits.max_depth.min(64)
+        {
+            return;
+        }
+        *remaining -= 1;
+        let Some(node) = self.formatting.get(id) else {
+            return;
+        };
+        let computed = node
+            .style_source
+            .and_then(|source| self.styles.get(&source));
+        if block::content_visibility_hidden(computed) {
+            return;
+        }
+        if node.source.and_then(|source| self.dom.node(source)).is_some_and(|node|
+            matches!(node.kind(), NodeKind::Element(element)
+                if matches!(element.local_name.as_str(), "img" | "video" | "canvas" | "iframe" | "svg"))
+        ) {
+            return;
+        }
+        if let FormattingNodeKind::Text(text) = &node.kind {
+            if let Some(character) = text.chars().find(|character| !character.is_whitespace()) {
+                let request = self.font_request(computed, node.style_source);
+                if !requests.iter().any(|(existing, _)| *existing == request) {
+                    requests.push((request, character));
+                }
+            }
+            return;
+        }
+        for child in &node.children {
+            self.collect_font_preflight_requests(
+                *child,
+                depth.saturating_add(1),
+                remaining,
+                requests,
+            );
+            if *remaining == 0 || requests.len() >= 16 {
+                break;
+            }
+        }
+    }
 }
 
 impl Solver<'_> {

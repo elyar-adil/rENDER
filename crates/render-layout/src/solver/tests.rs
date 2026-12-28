@@ -106,6 +106,67 @@ fn intrinsic_sizing_observation_preserves_layout_and_ordered_diagnostics() {
 }
 
 #[test]
+fn font_face_preflight_uses_only_actual_bounded_formatted_text_requests() {
+    use crate::{FontRequest, TextMeasure, TextMeasurer, TextStyle};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    #[derive(Default)]
+    struct Recording {
+        began: AtomicBool,
+        requests: Mutex<Vec<(String, u16, char)>>,
+    }
+    impl TextMeasurer for Recording {
+        fn measure(&self, text: &str, style: TextStyle<'_>) -> TextMeasure {
+            SimpleTextMeasurer.measure(text, style)
+        }
+        fn begin_font_face_preflight(&self) -> bool {
+            !self.began.swap(true, Ordering::Relaxed)
+        }
+        fn preflight_font_faces(&self, requests: &[(FontRequest<'_>, char)]) {
+            self.requests
+                .lock()
+                .unwrap()
+                .extend(requests.iter().map(|(request, character)| {
+                    (request.family.to_owned(), request.weight, *character)
+                }));
+        }
+    }
+    let (output, styles, expected) = pipeline(
+        "<!doctype html><body><section class='none'>Excluded</section>\
+         <section class='hidden'><p>Hidden text</p></section>\
+         <div class='regular'>Regular content</div><div class='bold'>Bold content</div>\
+         <div class='regular'>Repeated content</div><canvas>Fallback</canvas></body>",
+        "html,body,section,div,p{display:block;margin:0} .none{display:none;font-family:missing} \
+         .hidden{content-visibility:hidden;font-family:hidden-face} \
+         .regular{font-family:sans-serif;font-weight:400} .bold{font-family:sans-serif;font-weight:700} \
+         canvas{display:block;font-family:unused-canvas}",
+        400.0,
+    );
+    let formatting = build_formatting_tree(&output.dom, &styles, &FormattingLimits::default());
+    let backend = Recording::default();
+    let options = LayoutOptions {
+        viewport: crate::PhysicalSize {
+            width: 400.0,
+            height: 600.0,
+        },
+        ..LayoutOptions::default()
+    };
+    let cold = layout_formatting_tree(&output.dom, &formatting, &styles, options, &backend);
+    let warm = layout_formatting_tree(&output.dom, &formatting, &styles, options, &backend);
+    assert_eq!(cold, expected);
+    assert_eq!(warm, expected);
+    assert_eq!(
+        *backend.requests.lock().unwrap(),
+        vec![
+            ("sans-serif".to_owned(), 400, 'R'),
+            ("sans-serif".to_owned(), 700, 'B')
+        ],
+    );
+}
+
+#[test]
 fn inline_text_uses_computed_font_size_and_line_height() {
     let (_, _, layout) = pipeline(
         "<!doctype html><body><p id='large'>hello</p></body>",

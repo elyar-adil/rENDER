@@ -1902,7 +1902,7 @@ impl<'a> Solver<'a> {
     /// here, in the same place and from the same `ComputedStyle` as
     /// `font-size` and `line-height`, which is what keeps measurement and paint
     /// from disagreeing about which face a run belongs to.
-    fn font_request(
+    pub(super) fn font_request(
         &self,
         computed: Option<&'a ComputedStyle>,
         source: Option<NodeId>,
