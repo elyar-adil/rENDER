@@ -2460,6 +2460,7 @@ fn geometry_host_reads_once_per_dirty_dom_revision() {
                         client_top: 4.0,
                         scroll_width: width + 40.0,
                         scroll_height: 80.0,
+                        ..crate::ElementMetrics::default()
                     },
                 )]),
                 styles: BTreeMap::new(),

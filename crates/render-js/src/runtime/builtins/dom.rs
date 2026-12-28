@@ -103,6 +103,7 @@ impl JsRuntime {
                 #[allow(clippy::cast_possible_truncation)]
                 let document_y = (y + f64::from(self.viewport.y)) as f32;
                 self.ensure_element_geometry(dom);
+                let _ = self.projected_element_metrics(root);
                 let mut best: Option<(f32, u64, NodeId)> = None;
                 for (raw, rect) in &self.element_geometry {
                     let Some(area) = self.geometry_hit_area(*raw, *rect, document_x, document_y)
@@ -113,7 +114,26 @@ impl JsRuntime {
                     if dom.root_node(node, false) != root {
                         continue;
                     }
-                    let replace = best.is_none_or(|(best_area, best_raw, _)| {
+                    let replace = best.is_none_or(|(best_area, best_raw, best_node)| {
+                        // A painted descendant is above its containing box even
+                        // if its un-clipped border area happens to be larger.
+                        if self.projected_geometry.as_ref().is_some_and(|cache| {
+                            cache
+                                .metrics
+                                .get(raw)
+                                .is_some_and(|metrics| metrics.hit_clip.is_some())
+                                || cache
+                                    .metrics
+                                    .get(&best_raw)
+                                    .is_some_and(|metrics| metrics.hit_clip.is_some())
+                        }) {
+                            if dom.is_shadow_including_inclusive_ancestor(best_node, node) {
+                                return true;
+                            }
+                            if dom.is_shadow_including_inclusive_ancestor(node, best_node) {
+                                return false;
+                            }
+                        }
                         area < best_area || (area == best_area && *raw > best_raw)
                     });
                     if replace {
@@ -139,6 +159,7 @@ impl JsRuntime {
                 #[allow(clippy::cast_possible_truncation)]
                 let document_y = (y + f64::from(self.viewport.y)) as f32;
                 self.ensure_element_geometry(dom);
+                let _ = self.projected_element_metrics(root);
                 let mut hits: Vec<(f32, u64, NodeId)> = Vec::new();
                 for (raw, rect) in &self.element_geometry {
                     let Some(area) = self.geometry_hit_area(*raw, *rect, document_x, document_y)
@@ -1274,13 +1295,27 @@ impl JsRuntime {
     // Existing area-based hit ordering is approximate, but must at least
     // require a real painted fragment rather than a point in that union gap.
     fn geometry_hit_area(&self, raw: u64, border: ElementRect, x: f32, y: f32) -> Option<f32> {
+        let projected = self
+            .projected_geometry
+            .as_ref()
+            .and_then(|cache| cache.metrics.get(&raw));
+        let (border, x, y) = projected.map_or((border, x, y), |metrics| {
+            (metrics.border, x - self.viewport.x, y - self.viewport.y)
+        });
+        if projected
+            .and_then(|metrics| metrics.hit_clip)
+            .is_some_and(|clip| {
+                x < clip.x || y < clip.y || x >= clip.x + clip.width || y >= clip.y + clip.height
+            })
+        {
+            return None;
+        }
         let area = |rect: &ElementRect| {
             (x >= rect.x && y >= rect.y && x < rect.x + rect.width && y < rect.y + rect.height)
                 .then_some(rect.width * rect.height)
         };
-        if let Some(rects) = self
-            .element_metrics
-            .get(&raw)
+        if let Some(rects) = projected
+            .or_else(|| self.element_metrics.get(&raw))
             .and_then(|metrics| metrics.fragmented_borders.as_ref())
         {
             rects.iter().filter_map(area).min_by(f32::total_cmp)

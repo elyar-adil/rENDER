@@ -2549,7 +2549,7 @@ pub(crate) fn translate_clip_shape(shape: ClipShape, offset: PhysicalPoint) -> C
     }
 }
 
-fn clip_shape_contains(shape: ClipShape, point: PhysicalPoint) -> bool {
+pub(super) fn clip_shape_contains(shape: ClipShape, point: PhysicalPoint) -> bool {
     match shape {
         ClipShape::Rect(rect) => point_in_rounded_rect(rect, CornerRadii::default(), point),
         ClipShape::RoundedRect { rect, radii } => point_in_rounded_rect(rect, radii, point),

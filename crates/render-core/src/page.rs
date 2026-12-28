@@ -621,6 +621,13 @@ impl Page {
         &mut self.runtime
     }
 
+    /// Scroll the painted element chain first, returning only the unconsumed wheel delta.
+    #[must_use]
+    pub fn scroll_element_wheel(&mut self, target: NodeId, delta_y: f32) -> f32 {
+        self.runtime
+            .scroll_element_wheel(self.document.dom(), target, delta_y)
+    }
+
     /// Installs decoded pixels for an image element, so `drawImage` can use
     /// the element as a source (HTML §4.12.5.1.15).
     ///

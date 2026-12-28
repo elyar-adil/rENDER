@@ -1319,3 +1319,125 @@ document.addEventListener('DOMContentLoaded',function(){
     assert_eq!(png_pixel(&run.png, 25, 150), [32, 224, 32, 255]);
     run.finish();
 }
+
+#[test]
+fn headless_element_scroll_moves_cssom_pixels_and_hit_target() {
+    const PAGE: &str = r"<!doctype html><style>
+html,body{margin:0;padding:0} #outer{width:160px;height:100px;overflow:MODE;scrollbar-width:none}
+#red,#green,#blue{height:100px;width:240px} #red{background:rgb(224,32,32)} #green{background:rgb(32,224,32)} #blue{background:rgb(32,64,224)}
+#result{position:fixed;left:260px;top:0;margin:0;font:10px monospace}
+</style><div id=outer><div id=red></div><div id=green></div><div id=blue></div></div><p id=result></p>
+<script>
+var s=document.getElementById('outer'), green=document.getElementById('green'), log=document.getElementById('result');
+var parts=[];
+var d=Object.getOwnPropertyDescriptor(Element.prototype,'scrollTop');
+parts.push([typeof d.get,typeof d.set,Element.prototype.scrollTo.length,!Node.prototype.hasOwnProperty('scrollTop')].join(','));
+var method=Object.getOwnPropertyDescriptor(Element.prototype,'scrollTo');
+parts.push([d.get.name,d.get.length,d.set.name,d.set.length,d.enumerable,d.configurable,method.value.name,method.value.length,method.enumerable,method.configurable,method.writable].join(','));
+s.scrollTop=80; s.scrollLeft=50;
+var p=s.scrollBy({top:20,left:20});
+parts.push([s.clientHeight,s.scrollHeight,s.scrollTop,s.scrollLeft,green.getBoundingClientRect().y,green.getBoundingClientRect().x,document.elementFromPoint(20,20).id].join(','));
+s.addEventListener('scroll',function(e){parts.push('event:'+e.isTrusted+':'+e.bubbles+':'+s.scrollTop);log.textContent=parts.join('|')});
+p.then(function(v){parts.push('promise:'+v.interrupted);log.textContent=parts.join('|')});
+log.textContent=parts.join('|');
+</script>";
+    for (mode, expected, color) in [
+        ("auto", "100,300,100,70,0,-70,green", [32, 224, 32, 255]),
+        ("hidden", "100,300,100,70,0,-70,green", [32, 224, 32, 255]),
+        ("clip", "100,300,0,0,100,0,red", [224, 32, 32, 255]),
+    ] {
+        let page = PAGE.replace("MODE", mode);
+        let server = TestServer::with_handler(move |stream, path, _| {
+            if path == "/" {
+                reply(
+                    stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    "",
+                    page.as_bytes(),
+                );
+            } else {
+                reply(stream, "404 Not Found", "text/plain", "", b"");
+            }
+        });
+        for (dpr, x, y) in [("1", 20, 20), ("1.5", 30, 30), ("2", 40, 40)] {
+            let run = run_server_fixture_at_dpr(
+                &format!("nested-scroll-{mode}-{dpr}"),
+                &server,
+                "/",
+                5_000,
+                dpr,
+            );
+            assert!(
+                run.dom.contains("function,function,0,true"),
+                "descriptor: {}",
+                run.dom
+            );
+            assert!(
+                run.dom.contains(
+                    "get scrollTop,0,set scrollTop,1,true,true,scrollTo,0,true,true,true"
+                ),
+                "{}",
+                run.dom
+            );
+            assert!(
+                run.dom.contains(expected),
+                "{mode} {dpr}: {}\nhealth:{}\nerrors:{}",
+                run.dom,
+                run.stdout,
+                run.stderr
+            );
+            assert!(run.dom.contains("promise:false"), "{}", run.dom);
+            if mode == "clip" {
+                assert!(!run.dom.contains("event:true"), "{}", run.dom);
+            } else {
+                assert_eq!(
+                    run.dom.matches("event:true:false:100").count(),
+                    1,
+                    "{}",
+                    run.dom
+                );
+            }
+            assert_eq!(png_pixel(&run.png, x, y), color, "{mode} at DPR {dpr}");
+            assert!(run.stdout.contains("\"scripts_threw\":0"));
+            run.finish();
+        }
+    }
+}
+
+#[test]
+fn headless_element_scroll_reclamps_and_validates_promise_overloads() {
+    const PAGE: &str = r"<!doctype html><style>html,body{margin:0} #s{width:120px;height:100px;overflow:hidden} #c{width:240px;height:300px;background:rgb(32,64,224)} #log{position:fixed;left:200px;top:0}</style><div id=s><div id=c></div></div><p id=log></p><script>
+var s=document.getElementById('s'),c=document.getElementById('c'),log=document.getElementById('log'), out=[];
+var order=[];
+s.scrollTo(0,150);s.scrollBy({top:NaN});s.scroll({left:30});
+out.push([s.scrollTop,s.scrollLeft,c.getBoundingClientRect().y,c.getBoundingClientRect().x].join(','));
+s.scrollTo({get behavior(){order.push('behavior');return 'instant'},get left(){order.push('left');return 40},get top(){order.push('top');return 200}});
+out.push(order.join(','));out.push([s.scrollTop,s.scrollLeft].join(','));
+var detached=document.createElement('div');detached.scrollTop=100;out.push('detached:'+detached.scrollTop);
+c.style.height='120px';out.push([s.scrollTop,s.scrollLeft,c.getBoundingClientRect().y].join(','));
+var failures=[s.scrollTo(1),s.scrollTo({behavior:'bogus'}),Element.prototype.scrollTo.call(document.createTextNode('x'))];
+Promise.all(failures.map(function(p){return p.then(function(){return 'resolved'},function(e){return e instanceof TypeError})})).then(function(v){out.push('bad:'+v.join(','));log.textContent=out.join('|')});
+log.textContent=out.join('|');
+</script>";
+    let run = run_fixture(
+        "nested-scroll-overloads-shrink",
+        HashMap::from([(
+            "/",
+            Response::ok("text/html; charset=utf-8", PAGE.as_bytes()),
+        )]),
+        "/",
+        5_000,
+    );
+    let expected =
+        "150,30,-150,-30|behavior,left,top|200,40|detached:0|20,40,-20|bad:true,true,true";
+    assert!(
+        run.dom.contains(expected),
+        "{}\nhealth:{}\nerrors:{}",
+        run.dom,
+        run.stdout,
+        run.stderr
+    );
+    assert!(run.stdout.contains("\"scripts_threw\":0"));
+    run.finish();
+}

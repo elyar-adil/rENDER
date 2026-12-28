@@ -201,6 +201,7 @@ pub(super) struct PageState {
     /// Retained compositor for scroll frames, when the scene is compositable.
     pub(super) compositor: Option<Arc<CompositorCache>>,
     pub(super) geometry: BTreeMap<u64, ElementRect>,
+    pub(super) nested_hit_clips: BTreeMap<u64, ElementRect>,
     pub(super) hit_bands: std::cell::OnceCell<crate::content_interaction::HitBands>,
     pub(super) raster_background: Color,
     pub(super) scroll: PageScrollState,
@@ -476,6 +477,7 @@ impl PageState {
             paint_scene: None,
             compositor: None,
             geometry: BTreeMap::new(),
+            nested_hit_clips: BTreeMap::new(),
             hit_bands: std::cell::OnceCell::new(),
             raster_background: DocumentRenderOptions::default().raster_background,
             scroll: PageScrollState::default(),
@@ -625,6 +627,7 @@ impl PageState {
         self.paint_scene = None;
         self.compositor = None;
         self.geometry.clear();
+        self.nested_hit_clips.clear();
         self.hit_bands.take();
         self.scroll.reset();
         self.dom_revision = self.page.document().dom().revision().as_u64();
@@ -1237,10 +1240,14 @@ impl PageState {
     /// coordinates; this updates the tab's scroll state, queues the document
     /// `scroll` event and reports whether a repaint is needed.
     pub(super) fn apply_pending_scroll_requests(&mut self) -> bool {
-        let requests = self.page.runtime_mut().take_pending_scroll_requests();
-        if requests.is_empty() {
-            return false;
+        let targets = self.page.runtime_mut().take_pending_element_scroll();
+        let nested_changed = !targets.is_empty();
+        for target in targets {
+            let _ = self
+                .page
+                .queue_dom_event(PageDomEvent::new(target, "scroll"));
         }
+        let requests = self.page.runtime_mut().take_pending_scroll_requests();
         let mut changed = false;
         for request in requests {
             #[allow(clippy::cast_possible_truncation)]
@@ -1260,7 +1267,7 @@ impl PageState {
                 .queue_dom_event(PageDomEvent::new(document, "scroll"));
             self.page.queue_pending_runtime_microtasks();
         }
-        changed
+        changed || nested_changed
     }
 
     /// Logs one script task failure, with the call-site lines the engine

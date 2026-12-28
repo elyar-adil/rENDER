@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use render_js::{ElementMetrics, ElementRect, ViewportGeometryProjection};
+use render_js::{ElementMetrics, ElementRect, ElementScrollOffsets, ViewportGeometryProjection};
 
 use super::display_list::{PaintCoordinateSpace, fixed_is_viewport, fragment_coordinate_space};
 use super::sticky::sticky_geometry_displacement;
@@ -23,6 +23,7 @@ struct StickyStep {
 struct Placement {
     space: PaintCoordinateSpace,
     sticky: Option<usize>,
+    scroll: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -32,13 +33,59 @@ struct ProjectedBox {
 }
 
 #[derive(Debug)]
+struct ScrollStep {
+    parent: Option<usize>,
+    node: NodeId,
+    max: PhysicalPoint,
+    clip: ElementRect,
+    space: PaintCoordinateSpace,
+}
+
+#[derive(Debug)]
 struct Projection {
     sticky: Vec<StickyStep>,
+    scroll: Vec<ScrollStep>,
     boxes: BTreeMap<u64, Vec<ProjectedBox>>,
 }
 
 impl ViewportGeometryProjection for Projection {
     fn project(&self, viewport: ElementRect) -> BTreeMap<u64, ElementMetrics> {
+        self.project_with_scroll(viewport, &ElementScrollOffsets::new())
+    }
+    fn project_with_scroll(
+        &self,
+        viewport: ElementRect,
+        offsets: &ElementScrollOffsets,
+    ) -> BTreeMap<u64, ElementMetrics> {
+        let mut scroll_displacements: Vec<PhysicalPoint> = Vec::with_capacity(self.scroll.len());
+        let mut scroll_clips: Vec<ElementRect> = Vec::with_capacity(self.scroll.len());
+        for step in &self.scroll {
+            let inherited = step.parent.map_or(PhysicalPoint::default(), |index| {
+                scroll_displacements[index]
+            });
+            let mut clip = step.clip;
+            clip.x -= inherited.x;
+            clip.y -= inherited.y;
+            if step.space == PaintCoordinateSpace::Document {
+                clip.x -= viewport.x;
+                clip.y -= viewport.y;
+            }
+            if let Some(parent) = step.parent {
+                let outer = scroll_clips[parent];
+                let right = (clip.x + clip.width).min(outer.x + outer.width);
+                let bottom = (clip.y + clip.height).min(outer.y + outer.height);
+                clip.x = clip.x.max(outer.x);
+                clip.y = clip.y.max(outer.y);
+                clip.width = (right - clip.x).max(0.0);
+                clip.height = (bottom - clip.y).max(0.0);
+            }
+            scroll_clips.push(clip);
+            let (x, y) = offsets.get(&step.node).copied().unwrap_or_default();
+            scroll_displacements.push(PhysicalPoint {
+                x: inherited.x + x.clamp(0.0, step.max.x),
+                y: inherited.y + y.clamp(0.0, step.max.y),
+            });
+        }
         let origin = PhysicalPoint {
             x: viewport.x,
             y: viewport.y,
@@ -63,6 +110,10 @@ impl ViewportGeometryProjection for Projection {
                         rect.x += displacements[index].x;
                         rect.y += displacements[index].y;
                     }
+                    if let Some(index) = item.placement.scroll {
+                        rect.x -= scroll_displacements[index].x;
+                        rect.y -= scroll_displacements[index].y;
+                    }
                     if item.placement.space == PaintCoordinateSpace::Document {
                         rect.x -= origin.x;
                         rect.y -= origin.y;
@@ -72,6 +123,10 @@ impl ViewportGeometryProjection for Projection {
                 let border = rects.next()?;
                 let mut metrics = ElementMetrics {
                     border,
+                    hit_clip: boxes
+                        .first()
+                        .and_then(|item| item.placement.scroll)
+                        .map(|index| scroll_clips[index]),
                     ..ElementMetrics::default()
                 };
                 for rect in rects {
@@ -90,6 +145,7 @@ pub(crate) fn build(
     fragments: &FragmentTree,
 ) -> Option<Arc<dyn ViewportGeometryProjection>> {
     if fragments.sticky_fragments().next().is_none()
+        && fragments.scrollports().all(|(_, p)| !p.clips_content)
         && !styles.values().any(|style| {
             matches!(
                 style.typed("position"),
@@ -100,6 +156,7 @@ pub(crate) fn build(
         return None;
     }
     let mut sticky = Vec::new();
+    let mut scroll = Vec::new();
     let mut affected = BTreeSet::new();
     let mut placements: BTreeMap<FragmentId, Placement> = BTreeMap::new();
     let mut stack = vec![(fragments.root(), Placement::default())];
@@ -130,28 +187,68 @@ pub(crate) fn build(
         } else {
             inherited.sticky
         };
+        let scroll_index = if fixed && fixed_is_viewport(Some(dom), styles, fragment.source) {
+            None
+        } else {
+            inherited.scroll
+        };
         let placement = Placement {
             space,
             sticky: sticky_index,
+            scroll: scroll_index,
         };
         if matches!(fragment.kind, FragmentKind::Box(_))
-            && (space == PaintCoordinateSpace::Viewport || sticky_index.is_some())
+            && (space == PaintCoordinateSpace::Viewport
+                || sticky_index.is_some()
+                || scroll_index.is_some())
             && let Some(source) = fragment.source
         {
             affected.insert(source.as_u64());
             placements.insert(id, placement);
+        }
+        let mut child_placement = placement;
+        if let (Some(node), Some(port)) = (fragment.source, fragments.scrollport(id)) {
+            let max = port.max_programmatic_offset();
+            if port.clips_content {
+                child_placement.scroll = Some(scroll.len());
+                scroll.push(ScrollStep {
+                    parent: scroll_index,
+                    node,
+                    max,
+                    clip: ElementRect {
+                        x: port.clip.origin.x,
+                        y: port.clip.origin.y,
+                        width: port.clip.size.width,
+                        height: port.clip.size.height,
+                    },
+                    space,
+                });
+            }
         }
         stack.extend(
             fragment
                 .children
                 .iter()
                 .rev()
-                .map(|child| (*child, placement)),
+                .map(|child| (*child, child_placement)),
         );
     }
     if affected.is_empty() {
         return None;
     }
+    let boxes = collect_projected_boxes(fragments, &affected, &placements);
+    Some(Arc::new(Projection {
+        sticky,
+        scroll,
+        boxes,
+    }))
+}
+
+fn collect_projected_boxes(
+    fragments: &FragmentTree,
+    affected: &BTreeSet<u64>,
+    placements: &BTreeMap<FragmentId, Placement>,
+) -> BTreeMap<u64, Vec<ProjectedBox>> {
     // Keep all fragments of an affected source, including any ordinary fragment,
     // so the union and client rect list use the same order and empty-box rules.
     let mut boxes: BTreeMap<u64, Vec<ProjectedBox>> = BTreeMap::new();
@@ -174,7 +271,7 @@ pub(crate) fn build(
             placement: placements.get(&fragment.id).copied().unwrap_or_default(),
         });
     }
-    Some(Arc::new(Projection { sticky, boxes }))
+    boxes
 }
 
 #[cfg(test)]

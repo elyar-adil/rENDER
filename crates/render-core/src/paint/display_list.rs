@@ -1221,6 +1221,34 @@ pub fn build_display_list_with_images_clip_paths_and_containers(
     clip_path_resolver: Option<&dyn ClipPathResolver>,
     containers: Option<&ContainerContext>,
 ) -> DisplayListBuildOutput {
+    build_display_list_with_nested_scroll(
+        dom,
+        fragments,
+        formatting,
+        styles,
+        options,
+        shaper,
+        images,
+        clip_path_resolver,
+        containers,
+        &render_js::ElementScrollOffsets::new(),
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_display_list_with_nested_scroll(
+    dom: Option<&Dom>,
+    fragments: &FragmentTree,
+    formatting: &FormattingTree,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    options: DisplayListBuilderOptions,
+    shaper: &dyn TextShaper,
+    images: Option<&ImageResources>,
+    clip_path_resolver: Option<&dyn ClipPathResolver>,
+    containers: Option<&ContainerContext>,
+    element_scroll_offsets: &render_js::ElementScrollOffsets,
+) -> DisplayListBuildOutput {
     let mut parents = vec![None; fragments.iter().count()];
     for fragment in fragments.iter() {
         for child in &fragment.children {
@@ -1250,6 +1278,7 @@ pub fn build_display_list_with_images_clip_paths_and_containers(
         images,
         clip_path_resolver,
         containers,
+        element_scroll_offsets,
         parents,
         formatting_parents,
         items: Vec::new(),
@@ -1289,6 +1318,7 @@ struct Builder<'a> {
     /// Query-container geometry from the layout that produced `fragments`,
     /// used only for container-relative transform lengths.
     containers: Option<&'a ContainerContext>,
+    element_scroll_offsets: &'a render_js::ElementScrollOffsets,
     parents: Vec<Option<FragmentId>>,
     formatting_parents: Vec<Option<FormattingNodeId>>,
     items: Vec<DisplayItem>,
@@ -1500,7 +1530,31 @@ impl<'a> Builder<'a> {
         // above following content. At the root, defer them until the whole
         // in-flow tree has painted; inside a stacking context (opacity,
         // transform), paint them locally after its in-flow children.
-        let child_hoist = hoist_positioned && stacking_context.is_none();
+        let nested_translation = fragment.source.and_then(|source| {
+            let (x, y) = self.element_scroll_offsets.get(&source).copied()?;
+            let max = fragments.scrollport(id)?.max_programmatic_offset();
+            let (x, y) = (x.clamp(0.0, max.x), y.clamp(0.0, max.y));
+            (x != 0.0 || y != 0.0).then_some(Transform2D {
+                translate_x: -x,
+                translate_y: -y,
+                ..Transform2D::default()
+            })
+        });
+        if let Some(transform) = nested_translation {
+            // Existing stacking translation is actually rasterized and retained;
+            // raw PushTransform is only a represented (unsupported) command.
+            if let Some(context) =
+                fragment_stacking_context(1.0, Some(transform), false, None, None, false)
+            {
+                self.push_scope(
+                    fragment,
+                    coordinate_space,
+                    DisplayCommand::PushStackingContext(context),
+                );
+            }
+        }
+        let child_hoist =
+            hoist_positioned && stacking_context.is_none() && nested_translation.is_none();
         // CSS 2.1 Appendix E: negative-z-index positioned descendants paint
         // after the stacking context's own background but before its in-flow
         // content. A generated `::after` pill (`z-index:-10`) belongs behind
@@ -1545,6 +1599,13 @@ impl<'a> Builder<'a> {
         local_positioned.sort_by_key(|(z_index, _)| *z_index);
         for (_, child) in local_positioned {
             self.paint_fragment(child, coordinate_space, false);
+        }
+        if nested_translation.is_some() {
+            self.push_scope(
+                fragment,
+                coordinate_space,
+                DisplayCommand::PopStackingContext,
+            );
         }
         if overflow_clip.is_some() {
             self.push(

@@ -11,7 +11,7 @@ use crate::geometry::PhysicalPoint;
 use crate::geometry::PhysicalRect;
 use crate::geometry::PhysicalSize;
 use crate::linebreak::LineBreakOptions;
-use crate::scrollport::{ClipMode, ScrollportGeometry};
+use crate::scrollport::{ClipMode, ScrollAxisMode, ScrollportGeometry};
 use crate::sticky::{StickyConstraint, StickyInsets};
 use crate::tree::FormattingNodeId;
 use crate::tree::FormattingNodeKind;
@@ -1243,6 +1243,35 @@ impl Solver<'_> {
     /// nearest clipping descendant. The reach of a box is the end direction only,
     /// since overflow past the start edge is clipped away rather than scrollable
     /// to.
+    fn scrollport_modes(
+        &self,
+    ) -> BTreeMap<FragmentId, (ClipMode, ScrollAxisMode, ScrollAxisMode, bool)> {
+        use render_css::properties::Overflow;
+        self.clipping_boxes
+            .iter()
+            .filter_map(|(fragment, source)| {
+                let style = source.and_then(|source| self.styles.get(&source));
+                let (x, y) = block::overflow_axes(style);
+                let propagated = source.is_some_and(|source| self.overflow_is_propagated(source));
+                let cross_normalizes = [x, y]
+                    .into_iter()
+                    .any(|axis| !matches!(axis, Overflow::Visible | Overflow::Clip));
+                let axis = |value| match value {
+                    _ if propagated => ScrollAxisMode::None,
+                    Overflow::Hidden => ScrollAxisMode::Programmatic,
+                    Overflow::Clip if cross_normalizes => ScrollAxisMode::Programmatic,
+                    Overflow::Visible if cross_normalizes => ScrollAxisMode::User,
+                    Overflow::Auto | Overflow::Scroll => ScrollAxisMode::User,
+                    _ => ScrollAxisMode::None,
+                };
+                let clips_content = !propagated
+                    && (cross_normalizes || (x != Overflow::Visible && y != Overflow::Visible));
+                block::overflow_clip_mode(style)
+                    .map(|mode| (*fragment, (mode, axis(x), axis(y), clips_content)))
+            })
+            .collect()
+    }
+
     fn scrollport_geometries(
         &mut self,
         root: FragmentId,
@@ -1251,14 +1280,7 @@ impl Solver<'_> {
         if self.clipping_boxes.is_empty() {
             return result;
         }
-        let modes: BTreeMap<FragmentId, ClipMode> = self
-            .clipping_boxes
-            .iter()
-            .filter_map(|(fragment, source)| {
-                let style = source.and_then(|source| self.styles.get(&source));
-                block::overflow_clip_mode(style).map(|mode| (*fragment, mode))
-            })
-            .collect();
+        let modes = self.scrollport_modes();
         // Each scrollport still open, with the content it can reach so far.
         let mut open: Vec<(FragmentId, PhysicalRect, PhysicalSize)> = Vec::new();
         // (fragment, next child, scrollports open before this box, first
@@ -1302,7 +1324,7 @@ impl Solver<'_> {
                     entry.2.width = entry.2.width.max(right - entry.1.origin.x);
                     entry.2.height = entry.2.height.max(bottom - entry.1.origin.y);
                 }
-                if let Some(mode) = modes.get(&id).copied() {
+                if let Some((mode, x_mode, y_mode, clips_content)) = modes.get(&id).copied() {
                     let clip = match &fragment.kind {
                         FragmentKind::Box(geometry) => geometry.padding_rect(),
                         FragmentKind::Text(_) => fragment.rect,
@@ -1311,6 +1333,9 @@ impl Solver<'_> {
                         id,
                         ScrollportGeometry {
                             mode,
+                            x_mode,
+                            y_mode,
+                            clips_content,
                             clip,
                             scrollable: clip.size,
                         },

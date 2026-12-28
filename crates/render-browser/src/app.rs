@@ -876,6 +876,12 @@ impl BrowserApp {
             }
             return;
         }
+        // A retained scene only contains the nested offsets at its own generation.
+        let prefer_retained_raster = prefer_retained_raster
+            && page
+                .committed_render
+                .map_or(0, |identity| identity.element_scroll_generation)
+                == page.page.runtime().element_scroll_generation();
         // Scroll frames are composed on a dedicated worker, so they do not
         // wait behind a full render. The older render stays committable; a
         // composited frame only replaces the page surface.
@@ -928,6 +934,7 @@ impl BrowserApp {
             generation: page.render_generation,
             document_serial: page.document_serial,
             dom_revision: page.dom_revision,
+            element_scroll_generation: page.page.runtime().element_scroll_generation(),
             viewport: RenderViewport {
                 width: viewport.width,
                 height: viewport.height,
@@ -1024,6 +1031,7 @@ impl BrowserApp {
                 interaction: page.interaction.clone(),
                 transition_state: page.transition_state.clone(),
                 frame_documents: page.page.runtime().frame_documents(),
+                element_scroll_offsets: page.page.runtime().element_scroll_offsets().clone(),
             }))
         };
         let source_snapshot = Arc::clone(&page.navigation.committed().html);
@@ -1076,6 +1084,8 @@ impl BrowserApp {
         let current_page = identity.tab_id == id.as_u64()
             && identity.document_serial == page.document_serial
             && identity.dom_revision == page.dom_revision
+            && identity.element_scroll_generation
+                == page.page.runtime().element_scroll_generation()
             && identity.external_styles_generation == page.external_styles_generation
             && identity.dark_mode == (self.theme == ChromeTheme::Dark)
             && page.viewport == viewport
@@ -1235,6 +1245,8 @@ impl BrowserApp {
         let window_scale = self.layout.as_ref().map(|_| self.page_scale(id));
         let accepted = self.pages.get(&id).is_some_and(|page| {
             completed.identity.document_serial == page.document_serial
+                && completed.identity.element_scroll_generation
+                    == page.page.runtime().element_scroll_generation()
                 && completed.identity.viewport.width == page.requested_viewport.width
                 && completed.identity.viewport.height == page.requested_viewport.height
                 && window_scale.is_none_or(|scale| {
@@ -1428,6 +1440,7 @@ impl BrowserApp {
             // their border map into the hit-test cache without cloning it.
             if let Some(geometry) = frame.geometry {
                 page.geometry = geometry;
+                page.nested_hit_clips = frame.nested_hit_clips.unwrap_or_default();
                 page.hit_bands.take();
             }
             // HTML's "update the style sheet" steps fire `load` after the
@@ -5423,6 +5436,19 @@ impl BrowserApp {
         let page = self.pages.get(&id)?;
         let content_cursor = self.content_cursor()?;
         let display_hit = page.display_list.as_ref().and_then(|display_list| {
+            if !page.nested_hit_clips.is_empty() {
+                return render_core::paint::hit_test_scoped_display_list(
+                    display_list,
+                    PhysicalPoint {
+                        x: content_cursor.x,
+                        y: content_cursor.y,
+                    },
+                    PhysicalPoint {
+                        x: 0.0,
+                        y: page.scroll.offset_y(),
+                    },
+                );
+            }
             content_interaction::hit_test_content_regions(
                 display_list
                     .items()
@@ -5503,6 +5529,19 @@ impl BrowserApp {
             .then_some((!editable, rect.width * rect.height, node))
         });
         let display_hit = page.display_list.as_ref().and_then(|display_list| {
+            if !page.nested_hit_clips.is_empty() {
+                return render_core::paint::hit_test_scoped_display_list(
+                    display_list,
+                    PhysicalPoint {
+                        x: content_cursor.x,
+                        y: content_cursor.y,
+                    },
+                    PhysicalPoint {
+                        x: 0.0,
+                        y: page.scroll.offset_y(),
+                    },
+                );
+            }
             content_interaction::hit_test_content_regions(
                 display_list
                     .items()
@@ -6440,7 +6479,31 @@ impl BrowserApp {
         if !delta_y.is_finite() || delta_y == 0.0 {
             return false;
         }
-        self.apply_scroll_delta(delta_y)
+        let id = self.tabs.active_id();
+        let target = self.content_hover_node_at_cursor();
+        let (remaining, nested_changed) =
+            self.pages.get_mut(&id).map_or((delta_y, false), |page| {
+                let generation = page.page.runtime().element_scroll_generation();
+                let remaining = target.map_or(delta_y, |target| {
+                    page.page.scroll_element_wheel(target, delta_y)
+                });
+                let changed = page.page.runtime().element_scroll_generation() != generation;
+                if changed {
+                    page.apply_pending_scroll_requests();
+                }
+                (remaining, changed)
+            });
+        // Never reuse a scene with stale nested placement. The root's leftover
+        // wheel motion is applied independently by its existing path.
+        if nested_changed
+            && let Some(viewport) = self
+                .layout
+                .as_ref()
+                .map(|layout| self.page_viewport(id, layout))
+        {
+            self.schedule_page_render(id, viewport, false);
+        }
+        self.apply_scroll_delta(remaining) || nested_changed
     }
 
     /// Applies one document-space scroll delta to the active tab and, when

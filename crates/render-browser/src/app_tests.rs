@@ -123,6 +123,7 @@ fn empty_render_frame(viewport: WindowSize<u32>, pixel: u32, revision: u64) -> P
         computed_styles: None,
         hover_dependencies: None,
         geometry: None,
+        nested_hit_clips: None,
         geometry_metrics: None,
         geometry_projection: None,
         geometry_fonts: None,
@@ -144,6 +145,7 @@ fn test_render_identity(
         generation,
         document_serial,
         dom_revision: generation,
+        element_scroll_generation: 0,
         viewport: RenderViewport {
             width: viewport.width,
             height: viewport.height,
@@ -1428,6 +1430,7 @@ fn script_inserted_stylesheet_is_discovered_after_initial_styles_resolve() {
             computed_styles: None,
             hover_dependencies: None,
             geometry: None,
+            nested_hit_clips: None,
             geometry_metrics: None,
             geometry_projection: None,
             geometry_fonts: None,
@@ -1492,6 +1495,7 @@ fn first_paint_waits_for_blocking_stylesheets() {
             computed_styles: None,
             hover_dependencies: None,
             geometry: None,
+            nested_hit_clips: None,
             geometry_metrics: None,
             geometry_projection: None,
             geometry_fonts: None,
@@ -1939,6 +1943,7 @@ fn gated_render_worker() -> (
                     computed_styles: None,
                     hover_dependencies: None,
                     geometry: None,
+                    nested_hit_clips: None,
                     geometry_metrics: None,
                     geometry_projection: None,
                     geometry_fonts: None,
@@ -6500,4 +6505,92 @@ fn root_wheel_does_not_scroll_unreachable_nested_overflow() {
             }
         }
     }
+}
+
+#[test]
+fn nested_wheel_consumes_inner_then_outer_then_root_with_real_worker() {
+    let fonts = Arc::new(SystemFontBackend::load().unwrap());
+    let worker_fonts = Arc::clone(&fonts);
+    let loader = render_browser::font_faces::DocumentFontLoader::new();
+    let worker = crate::render_worker::PageRenderWorker::start(
+        RenderWorkerOptions::default(),
+        move |job, cancellation| {
+            crate::render_worker::process_page_render(job, cancellation, &worker_fonts, &loader)
+        },
+        || {},
+    )
+    .unwrap();
+    let (mut app, tab) = headless_app_with_render_worker(
+        "<!doctype html><style>html,body{margin:0;padding:0} #outer{width:180px;height:150px;overflow:auto} #inner{width:160px;height:100px;overflow:auto} #red,#green{width:160px;height:100px} #red{background:#e02020} #green{background:#20e020} #outertail{height:150px;background:#2040e0} #roottail{height:1000px;background:white}</style><div id=outer><div id=inner><div id=red></div><div id=green></div></div><div id=outertail></div></div><div id=roottail></div>",
+        worker,
+        fonts,
+    );
+    let scale = 1.5;
+    app.layout = Some(ChromeLayout::new(800, 600, scale, app.tabs.tabs()));
+    let top = app.layout.as_ref().unwrap().chrome_height as f32;
+    app.cursor = Point {
+        x: 20.0 * scale,
+        y: top + 20.0 * scale,
+    };
+    let wait = |app: &mut BrowserApp| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            app.poll_render_worker();
+            app.recover_unresolved_render_requests();
+            let page = &app.pages[&tab];
+            if page.committed_render.is_some_and(|identity| {
+                identity.element_scroll_generation
+                    == page.page.runtime().element_scroll_generation()
+                    && identity.scroll_offset.y.to_bits() == page.scroll.offset_y().to_bits()
+            }) && page.expected_render.is_none()
+                && !page.render_dirty
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "real nested frame did not commit"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    app.schedule_page_render_for_tab(tab);
+    wait(&mut app);
+    let red = find_id(app.pages[&tab].page.document().dom(), "red");
+    let green = find_id(app.pages[&tab].page.document().dom(), "green");
+    let inner = find_id(app.pages[&tab].page.document().dom(), "inner");
+    let outer = find_id(app.pages[&tab].page.document().dom(), "outer");
+    assert_eq!(app.content_node_at_cursor(), Some(red));
+    let wheel = |app: &mut BrowserApp, delta: f64| {
+        app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+            0.0,
+            -delta * f64::from(scale),
+        )));
+        assert!(app.flush_pending_scroll());
+        wait(app);
+    };
+    wheel(&mut app, 100.0);
+    let page = &app.pages[&tab];
+    assert_eq!(
+        page.page.runtime().element_scroll_offsets().get(&inner),
+        Some(&(0.0, 100.0))
+    );
+    assert_eq!(page.scroll.offset_y(), 0.0);
+    assert_eq!(app.content_node_at_cursor(), Some(green));
+    let pixel = 30_usize; // 20 CSS px at the fixture's exact 1.5 DPR.
+    assert_eq!(
+        page.frame[pixel * page.surface_size.width as usize + pixel],
+        0x0020_e020
+    );
+    wheel(&mut app, 130.0);
+    let page = &app.pages[&tab];
+    assert_eq!(
+        page.page.runtime().element_scroll_offsets().get(&outer),
+        Some(&(0.0, 100.0))
+    );
+    assert_eq!(page.scroll.offset_y(), 0.0);
+    let tail = find_id(page.page.document().dom(), "outertail");
+    assert_eq!(app.content_node_at_cursor(), Some(tail));
+    wheel(&mut app, 30.0);
+    assert_eq!(app.pages[&tab].scroll.offset_y(), 30.0);
 }
