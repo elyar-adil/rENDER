@@ -1,0 +1,72 @@
+name: Fractional worker wait measurement only
+
+on:
+  push:
+    branches: [diagnostics/fractional-wake-measurement-baeaf75]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+      - name: Install existing native test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Verify exact unchanged product and install measurement-only test fixture
+        run: |
+          set -euo pipefail
+          base=baeaf75e2004db5a8b467c4a31e459ea1a851624
+          test "$(git rev-parse HEAD^)" = "$base"
+          test "$(git rev-parse "$base^{tree}")" = e7109a3d6ad4d0e4232cf60741b74fef983ef846
+          test -z "$(git diff --name-only "$base" HEAD -- crates Cargo.toml Cargo.lock)"
+          original=crates/render-browser/src/compositor_fractional_tests.rs
+          test "$(git hash-object "$original")" = de784fbdd73cc2b721b50f2ea9ca49e301cdbd0e
+          cp diagnostics/fractional-wake-measurement/fractional-tests.rs.txt "$original"
+          test "$(git diff --name-only HEAD)" = "$original"
+          git diff --check
+          git diff -- "$original"
+      - name: Compile one exact test executable for both waiting modes
+        run: |
+          set -euo pipefail
+          mkdir -p measurement-output
+          cargo test --locked -p render-browser --lib --no-run --message-format=json > measurement-output/build.json
+          python - <<'PY' > measurement-output/test-binary.txt
+          import json
+          from pathlib import Path
+          records = [json.loads(line) for line in Path("measurement-output/build.json").read_text().splitlines()]
+          names = [r["executable"] for r in records if r.get("reason")=="compiler-artifact" and r.get("executable") and r.get("profile",{}).get("test") and r["target"]["name"]=="render_browser"]
+          assert len(names)==1, names
+          print(names[0])
+          PY
+          sha256sum "$(cat measurement-output/test-binary.txt)"
+      - name: Guarded same-source four-process ABBA with original gates
+        run: |
+          set -euo pipefail
+          python -u diagnostics/fractional-wake-measurement/ab.py "$(cat measurement-output/test-binary.txt)" measurement-output/arms 2>&1 | tee measurement-output/summary.log
+      - name: Preserve all original gate and exact-control outcomes
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fractional-wake-measurement
+          if-no-files-found: ignore
+          path: |
+            measurement-output/arms/*.log
+            measurement-output/arms/summary.json
+            measurement-output/summary.log
+            measurement-output/test-binary.txt
+          retention-days: 14
