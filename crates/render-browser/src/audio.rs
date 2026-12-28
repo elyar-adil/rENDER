@@ -29,7 +29,7 @@ impl Queue {
     fn extend(&mut self, pcm: &[f32]) {
         let room = self.frames.capacity() - self.frames.len();
         self.frames
-            .extend(pcm.chunks_exact(2).take(room).map(|v| [v[0], v[1]]));
+            .extend(pcm.as_chunks::<2>().0.iter().take(room).copied());
     }
 
     #[allow(clippy::cast_precision_loss)]

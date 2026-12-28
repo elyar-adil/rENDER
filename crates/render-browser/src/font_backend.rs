@@ -2943,7 +2943,7 @@ mod tests {
             assert!(mask.iter().any(|&v| v > 0));
             assert!(mask.iter().any(|&v| v < 255));
         }
-        assert!(font.rasterize('你', f32::INFINITY).1.is_empty());
+        assert_eq!(font.rasterize('你', f32::INFINITY).1, [] as [u8; 0]);
     }
 
     /// The first CJK character decodes the CJK fallback face, and the mask it

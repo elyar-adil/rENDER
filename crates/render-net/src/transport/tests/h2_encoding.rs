@@ -142,7 +142,7 @@ fn h2_head_and_not_modified_keep_the_encoded_representation_metadata() {
     ] {
         let response = transport.fetch(&request, &CancelToken::default()).unwrap();
         assert_eq!(response.status.as_u16(), status);
-        assert!(response.body.is_empty());
+        assert_eq!(response.body, [] as [u8; 0]);
         assert_eq!(
             header_text(&response.headers, "content-encoding"),
             Some("gzip")

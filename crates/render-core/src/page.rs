@@ -2790,7 +2790,13 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(outcome.executed_turns, 0);
-            assert!(outcome.task_results.is_empty());
+            assert_eq!(
+                outcome.task_results,
+                [] as [(
+                    crate::event_loop::TaskId,
+                    Result<render_js::ScriptOutcome, render_js::JsError>
+                ); 0]
+            );
             assert!(page.has_suspended_checkpoint());
             assert!(page.has_pending_immediate_work());
             assert_eq!(text_of(page.document().dom(), "log"), expected);

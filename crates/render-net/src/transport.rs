@@ -3195,7 +3195,10 @@ mod tests {
         );
         assert_eq!(request.headers_for_hop(&secure), request.headers);
         assert_eq!(request.headers_for_hop(&local), request.headers);
-        assert!(FetchRequest::get(secure).headers_for_hop(&local).is_empty());
+        assert_eq!(
+            FetchRequest::get(secure).headers_for_hop(&local),
+            [] as [(String, String); 0]
+        );
     }
 
     #[test]

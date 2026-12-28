@@ -1789,7 +1789,13 @@ mod tests {
         let slice = state
             .pump_native_aware(Duration::ZERO, 4, Some(Instant::now()))
             .unwrap();
-        assert!(slice.task_results.is_empty());
+        assert_eq!(
+            slice.task_results,
+            [] as [(
+                render_core::event_loop::TaskId,
+                Result<render_core::js::ScriptOutcome, render_core::js::JsError>
+            ); 0]
+        );
         assert_eq!(state.take_native_input_result(watched), None);
         assert!(state.page.has_suspended_checkpoint());
         assert!(state.has_pending_script_work());

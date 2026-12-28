@@ -2523,7 +2523,10 @@ mod tests {
             assert!(harness.runtime.is_pending_video_fetch(request.id));
             assert!(!harness.runtime.is_pending_video_fetch(request.id + i + 1));
             assert!(!harness.runtime.has_playing_video());
-            assert!(harness.advance_ms(i * 16).is_empty());
+            assert_eq!(
+                harness.advance_ms(i * 16),
+                [] as [crate::video::present::FramePublication; 0]
+            );
         }
         eprintln!("media dispatch 64 turns: {:?}", start.elapsed());
         std::hint::black_box(harness);
@@ -2564,7 +2567,10 @@ mod tests {
         assert!(harness.runtime.is_pending_video_fetch(second.id));
         assert_eq!(harness.runtime.active_standalone_media.len(), 1);
         harness.settle_failed(second.id, "offline");
-        assert!(harness.runtime.active_standalone_media.is_empty());
+        assert_eq!(
+            harness.runtime.active_standalone_media,
+            [] as [crate::ObjectId; 0]
+        );
         harness.execute("v.src = 'movie.mp4'; v.play(); v = null;");
         let next = harness.take_video_fetch();
         harness.runtime.collect_garbage();
@@ -2573,7 +2579,10 @@ mod tests {
         harness.settle_ok(next.id, TestMp4Builder::new().build());
         assert!(harness.runtime.has_playing_video());
         harness.runtime.collect_garbage();
-        assert!(harness.runtime.active_standalone_media.is_empty());
+        assert_eq!(
+            harness.runtime.active_standalone_media,
+            [] as [crate::ObjectId; 0]
+        );
         assert!(!harness.runtime.has_playing_video());
     }
 

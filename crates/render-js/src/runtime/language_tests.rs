@@ -3655,7 +3655,7 @@ fn callback_prototypes_are_allocated_only_when_observed() {
         first
     );
     assert_eq!(runtime.realm.object_count(), count + 1);
-    assert!(runtime.transient_roots.is_empty());
+    assert_eq!(runtime.transient_roots, [] as [crate::ObjectId; 0]);
 }
 
 #[test]

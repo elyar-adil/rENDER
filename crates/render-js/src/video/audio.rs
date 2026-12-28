@@ -139,7 +139,14 @@ impl AudioTrack {
         }
         let left = audio.chan(0);
         let right = audio.chan(usize::from(audio.spec().channels.count() == 2));
-        for ((pair, l), r) in self.pcm.chunks_exact_mut(2).zip(left).zip(right) {
+        for ((pair, l), r) in self
+            .pcm
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(left)
+            .zip(right)
+        {
             pair[0] = if l.is_finite() {
                 l.clamp(-1.0, 1.0)
             } else {
@@ -279,11 +286,13 @@ mod tests {
         assert_eq!(track.end_frame, 8192);
         let pcm = track.render(&bytes, 0.0, 8192 + UNIT);
         assert_eq!(pcm.len(), 2 * (8192 + UNIT));
-        assert!(pcm.chunks_exact(2).all(|pair| pair[0] == pair[1]));
+        assert!(pcm.as_chunks::<2>().0.iter().all(|pair| pair[0] == pair[1]));
         assert!(pcm[8192 * 2..].iter().all(|v| *v == 0.0));
         // Correlate the decoded samples with the independent input signal.
         let projection: f64 = pcm[..8192 * 2]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .enumerate()
             .map(|(i, pair)| {
                 f64::from(pair[0]) * (std::f64::consts::TAU * 437.0 * i as f64 / 16_000.0).sin()

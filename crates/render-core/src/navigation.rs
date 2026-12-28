@@ -598,7 +598,6 @@ impl SessionHistory {
         self.current()
     }
 
-    #[must_use]
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &HistoryEntry> {
         self.entries.iter()
     }

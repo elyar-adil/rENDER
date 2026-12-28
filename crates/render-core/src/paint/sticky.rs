@@ -279,10 +279,16 @@ mod tests {
         for y in [950.0, 1000.0, 1040.0, 1080.0, 1110.0, 950.0] {
             let origin = PhysicalPoint { x: 0.0, y };
             let frame = cache.render(origin, &TestMasks, None, None);
-            assert!(frame.diagnostics.is_empty());
+            assert_eq!(
+                frame.diagnostics,
+                [] as [crate::paint::raster::RasterDiagnostic; 0]
+            );
             let full =
                 CpuRasterizer.rasterize_viewport(&output.display.list, WHITE, &TestMasks, origin);
-            assert!(full.diagnostics.is_empty());
+            assert_eq!(
+                full.diagnostics,
+                [] as [crate::paint::raster::RasterDiagnostic; 0]
+            );
             assert!(
                 frame.surface == full.surface,
                 "nested scroll differs at y={y}"

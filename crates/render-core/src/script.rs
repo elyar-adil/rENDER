@@ -497,7 +497,7 @@ mod tests {
             .expect("adopt parsed markup");
         assert_eq!(output.value.to_js_string().to_lossy(), "11,undefined");
         let discovery = discover_scripts(&document, &base_url(), ScriptDiscoveryLimits::default());
-        assert!(discovery.diagnostics.is_empty());
+        assert_eq!(discovery.diagnostics, [] as [super::ScriptDiagnostic; 0]);
         assert_eq!(discovery.scripts.len(), 1);
         assert!(matches!(
             &discovery.scripts[0].source,

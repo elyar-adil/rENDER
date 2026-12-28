@@ -1996,7 +1996,7 @@ mod tests {
             )
             .expect("parse images");
         let discovery = discover_images(&dom, &document_url, ImageLimits::default());
-        assert!(discovery.resources.is_empty());
+        assert_eq!(discovery.resources, [] as [super::DiscoveredImage; 0]);
         runtime
             .execute(
                 &mut dom,

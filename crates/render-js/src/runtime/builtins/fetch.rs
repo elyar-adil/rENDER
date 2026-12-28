@@ -1054,7 +1054,7 @@ mod tests {
         runtime.gc_threshold_objects = runtime.realm.object_count() + 32;
         let value = runtime.response_json(response).unwrap();
         assert!(runtime.realm.object(junk).is_none());
-        assert!(runtime.transient_roots.is_empty());
+        assert_eq!(runtime.transient_roots, [] as [ObjectId; 0]);
         let JsValue::Object(result) = value else {
             panic!("missing promise")
         };
@@ -1106,7 +1106,7 @@ mod tests {
             }),
         );
         assert!(runtime.realm.object(junk).is_none());
-        assert!(runtime.transient_roots.is_empty());
+        assert_eq!(runtime.transient_roots, [] as [ObjectId; 0]);
         drain(&mut runtime, &mut dom);
         assert_eq!(runtime.realm.global("seen"), Some(JsValue::Boolean(true)));
     }
@@ -1138,7 +1138,7 @@ mod tests {
             runtime.gc_threshold_objects = 0;
             runtime.settle_fetch(&mut dom, request.id, outcome);
             assert!(runtime.realm.object(junk).is_none());
-            assert!(runtime.transient_roots.is_empty());
+            assert_eq!(runtime.transient_roots, [] as [ObjectId; 0]);
             drain(&mut runtime, &mut dom);
         }
         assert_eq!(

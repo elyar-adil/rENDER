@@ -162,7 +162,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(body, b"first second");
-        assert!(headers.is_empty());
+        assert_eq!(headers, [] as [Header; 0]);
     }
 
     #[test]

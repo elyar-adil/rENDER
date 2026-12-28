@@ -566,7 +566,10 @@ mod tests {
             header("Content-Range", "bytes 1024-2047/4096"),
             header("ETag", "opaque"),
         ];
-        assert!(exposed_headers(&headers, true, false).is_empty());
+        assert_eq!(
+            exposed_headers(&headers, true, false),
+            [] as [(String, String); 0]
+        );
         let url = Url::parse(&request.url).unwrap();
         let mut response = FetchResponse {
             requested_url: url.clone(),
@@ -605,13 +608,9 @@ mod tests {
             ])
         );
         let author = Transfer::prepare(&page, &request, false, |request| request).unwrap();
-        assert!(
-            author
-                .policy
-                .finish(response, |_, _| {})
-                .unwrap()
-                .headers
-                .is_empty()
+        assert_eq!(
+            author.policy.finish(response, |_, _| {}).unwrap().headers,
+            [] as [(String, String); 0]
         );
     }
 
@@ -635,7 +634,10 @@ mod tests {
             &request,
             true
         ));
-        assert!(exposed_headers(&headers, true, true).is_empty());
+        assert_eq!(
+            exposed_headers(&headers, true, true),
+            [] as [(String, String); 0]
+        );
         assert!(
             !exposed_headers(&headers, true, false)
                 .iter()

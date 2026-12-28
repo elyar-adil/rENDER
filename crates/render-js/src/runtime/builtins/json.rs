@@ -999,7 +999,7 @@ mod tests {
             }
             assert_eq!(sum, 127.0);
             assert!(runtime.realm.object(junk).is_none());
-            assert!(runtime.transient_roots.is_empty());
+            assert_eq!(runtime.transient_roots, [] as [ObjectId; 0]);
         }
     }
 }

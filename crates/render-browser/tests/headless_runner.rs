@@ -419,7 +419,7 @@ fn headless_supports_reports_without_a_png_and_preserves_timeout_artifacts() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert!(output.stdout.is_empty());
+    assert_eq!(output.stdout, [] as [u8; 0]);
     assert!(String::from_utf8_lossy(&output.stderr).contains("settlement timed out"));
     assert!(
         fs::read_to_string(&report)

@@ -332,7 +332,7 @@ mod tests {
         assert!(html.contains("<strong>6</strong>网页访问次数"));
         assert!(html.contains(r#"<strong class="https">4</strong>HTTPS 访问次数"#));
         let document = Document::parse(&html);
-        assert!(document.html_errors().is_empty());
+        assert_eq!(document.html_errors(), []);
         let links = elements_named(document.dom(), "a")
             .filter_map(|(_, link)| attribute(link, "href"))
             .skip(8)
