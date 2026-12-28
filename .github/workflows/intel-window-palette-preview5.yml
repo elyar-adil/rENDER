@@ -1,0 +1,102 @@
+name: Intel window palette Preview 5 diagnostic
+
+on:
+  push:
+    branches: [diagnostics/intel-window-palette-preview5]
+
+permissions:
+  contents: read
+
+jobs:
+  exact-intel:
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      TARGET: darwin-x64
+      RUST_TARGET: x86_64-apple-darwin
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-darwin-x64
+      - name: Verify exact source-only ancestry and isolated diagnostic additions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 2a3b26350725b5639929a6de3adc4b5ff0ae8aed
+          test "$(git rev-parse HEAD^^)" = baeaf75e2004db5a8b467c4a31e459ea1a851624
+          test "$(git rev-parse baeaf75e2004db5a8b467c4a31e459ea1a851624^{tree})" = e7109a3d6ad4d0e4232cf60741b74fef983ef846
+          test "$(git rev-parse 2a3b26350725b5639929a6de3adc4b5ff0ae8aed^{tree})" = 516bf91a7d5144b6a93de2f533ef80a3d71795f2
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/intel-window-palette-preview5.yml
+          git diff --stat HEAD^^ HEAD^
+      - name: Set up compatible macOS native AVIF dependency
+        shell: bash
+        run: bash tools/setup_macos_dav1d.sh
+      - name: Packaging script self-tests
+        run: python tools/test_package_desktop.py
+      - name: macOS dependency setup decision self-tests
+        run: python tools/test_setup_macos_dav1d.py
+      - name: Build release desktop and headless binaries
+        run: cargo build --locked --release -p render-browser --bin render-browser --bin render-headless
+      - name: Record target dependency metadata
+        shell: bash
+        run: cargo metadata --locked --format-version 1 --filter-platform "$RUST_TARGET" > desktop-metadata.json
+      - name: Run original extracted package and actual WindowServer smoke with capture retained
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p diagnostic-captures
+          python - "$TARGET" --bin-dir target/release --cargo-metadata desktop-metadata.json             --dav1d-library "$DAV1D_LIBRARY" --dav1d-license "$DAV1D_LICENSE" --native-smoke <<'PY'
+          import json
+          import pathlib
+          import shutil
+          import sys
+          sys.path.insert(0, "tools")
+          import package_desktop as package
+          original = package.png_window_content
+          capture_dir = pathlib.Path("diagnostic-captures")
+          def preserve_actual_capture(path):
+              # Only the isolated authored fixture window is ever captured.
+              # Save actual pixels before the temporary package work is removed.
+              shutil.copy2(path, capture_dir / path.name)
+              result = original(path)
+              with (capture_dir / "observed-captures.jsonl").open("a", encoding="utf-8") as log:
+                  log.write(json.dumps({"capture": path.name, **result}) + "\n")
+              return result
+          package.png_window_content = preserve_actual_capture
+          package.main()
+          PY
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          report = json.loads(Path("release/smoke.json").read_text())
+          actual = report["macos_outer_window"]
+          assert actual["status"] == "passed", actual
+          assert actual["corner_alpha"] == [0, 0, 0, 0] or all(a <= 16 for a in actual["corner_alpha"]), actual
+          assert actual["center_alpha"] >= 240, actual
+          print("actual mandatory window capture passed", json.dumps(actual, sort_keys=True))
+          PY
+      - name: Preserve actual synthetic window captures even if package smoke fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: intel-preview5-window-captures
+          if-no-files-found: ignore
+          path: diagnostic-captures/
+      - name: Preserve fully validated extracted Intel package
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: intel-preview5-validated-package
+          if-no-files-found: error
+          compression-level: 0
+          path: release/
