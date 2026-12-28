@@ -99,9 +99,12 @@ impl JsRuntime {
         pattern: &JsString,
         flags: &str,
     ) -> Result<ObjectId, JsError> {
+        // Keep compilation errors ahead of the documented object-heap limit.
+        // Unlike the compile cache, a live wrapper's own record cannot be
+        // evicted. Charge its allocation through the normal collector.
         let record = self.compile_regex(pattern, flags)?;
-        let index = self.regexes.len();
-        self.regexes.push(record);
+        self.ensure_heap_capacity(1)?;
+        let index = self.regexes.insert(record);
         let object = self.realm.regexp_wrapper(index);
         // The flags and source are prototype accessors, not own properties; only
         // `lastIndex` is an own property of an instance.
@@ -179,26 +182,30 @@ impl JsRuntime {
                 _ => None,
             },
         };
-        let source = match source {
-            JsValue::Undefined => JsString::empty(),
-            value => self.to_string_coerced(dom, &value)?,
-        };
-        let flags_text = match flag_value {
-            JsValue::Undefined => String::new(),
-            value => self.to_string_coerced(dom, &value)?.to_lossy(),
-        };
-        let object = self.construct_regex(&source, &flags_text)?;
-        if let Some(prototype) = prototype {
-            self.realm.set_prototype(object, Some(prototype));
-        }
-        // Only an instance that %RegExp% itself allocates has legacy features
-        // (Annex B.2.4): a subclass's `new.target` clears the flag.
-        if new_target != active
-            && let Some(ObjectHost::RegExp(index)) = self.realm.host(object)
-        {
-            self.regexes[index].legacy = false;
-        }
-        Ok(JsValue::Object(object))
+        // A custom newTarget prototype getter can return a fresh object that
+        // only this frame holds. The conversions and allocation may now GC.
+        self.with_transient_roots(prototype.as_slice(), |runtime| {
+            let source = match source {
+                JsValue::Undefined => JsString::empty(),
+                value => runtime.to_string_coerced(dom, &value)?,
+            };
+            let flags_text = match flag_value {
+                JsValue::Undefined => String::new(),
+                value => runtime.to_string_coerced(dom, &value)?.to_lossy(),
+            };
+            let object = runtime.construct_regex(&source, &flags_text)?;
+            if let Some(prototype) = prototype {
+                runtime.realm.set_prototype(object, Some(prototype));
+            }
+            // Only an instance that %RegExp% itself allocates has legacy features
+            // (Annex B.2.4): a subclass's `new.target` clears the flag.
+            if new_target != active
+                && let Some(ObjectHost::RegExp(index)) = runtime.realm.host(object)
+            {
+                runtime.regexes[index].legacy = false;
+            }
+            Ok(JsValue::Object(object))
+        })
     }
 
     /// `RegExp.prototype.compile(pattern, flags)` (Annex B.2.4.1): recompiles the

@@ -139,10 +139,14 @@ impl JsRuntime {
         name: &str,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        match self.symbol_method_of(dom, &JsValue::Object(target), name)? {
-            Some(method) => self.call_with_this(dom, method, arguments, JsValue::Object(target)),
-            None => Err(JsError::type_error(format!("{name} is not a function"))),
-        }
+        self.with_transient_roots(&[target], |runtime| {
+            match runtime.symbol_method_of(dom, &JsValue::Object(target), name)? {
+                Some(method) => {
+                    runtime.call_with_this(dom, method, arguments, JsValue::Object(target))
+                }
+                None => Err(JsError::type_error(format!("{name} is not a function"))),
+            }
+        })
     }
 
     /// `RegExpCreate(P, F)` (§22.2.3.1): `P` undefined is the empty pattern,
@@ -425,25 +429,33 @@ impl JsRuntime {
         text: &JsString,
     ) -> Result<JsValue, JsError> {
         let constructor = self.regexp_species_constructor(dom, rx)?;
-        let flags = self.regexp_flags(dom, rx)?;
-        let matcher = self.construct(
-            dom,
-            constructor,
-            &[JsValue::Object(rx), JsValue::String((flags.clone()).into())],
-        )?;
+        let (flags, matcher) = self.with_transient_roots(&[constructor], |runtime| {
+            let flags = runtime.regexp_flags(dom, rx)?;
+            let matcher = runtime.construct(
+                dom,
+                constructor,
+                &[JsValue::Object(rx), JsValue::String((flags.clone()).into())],
+            )?;
+            Ok::<_, JsError>((flags, matcher))
+        })?;
         let JsValue::Object(matcher) = matcher else {
             return Err(JsError::type_error(
                 "RegExp species did not construct an object",
             ));
         };
-        let stored = self.get_member(dom, rx, "lastIndex")?;
-        let last_index = self.to_length_value(dom, &stored)?;
-        self.set_strict(dom, matcher, "lastIndex", JsValue::Number(last_index))?;
-        let (global, full_unicode) = global_and_unicode(&flags);
-        let iterator =
-            self.realm
-                .regexp_string_iterator(matcher, text.to_owned(), global, full_unicode);
-        Ok(JsValue::Object(iterator))
+        self.with_transient_roots(&[matcher], |runtime| {
+            let stored = runtime.get_member(dom, rx, "lastIndex")?;
+            let last_index = runtime.to_length_value(dom, &stored)?;
+            runtime.set_strict(dom, matcher, "lastIndex", JsValue::Number(last_index))?;
+            let (global, full_unicode) = global_and_unicode(&flags);
+            let iterator = runtime.realm.regexp_string_iterator(
+                matcher,
+                text.to_owned(),
+                global,
+                full_unicode,
+            );
+            Ok(JsValue::Object(iterator))
+        })
     }
 
     /// `%RegExpStringIteratorPrototype%.next()` (§22.2.9.2.1).
@@ -899,23 +911,40 @@ impl JsRuntime {
         limit: &JsValue,
     ) -> Result<JsValue, JsError> {
         let constructor = self.regexp_species_constructor(dom, rx)?;
-        let flags = self.regexp_flags(dom, rx)?;
-        let unicode_matching = flags.contains('u') || flags.contains('v');
-        let new_flags = if flags.contains('y') {
-            flags.clone()
-        } else {
-            format!("{flags}y")
-        };
-        let splitter = self.construct(
-            dom,
-            constructor,
-            &[JsValue::Object(rx), JsValue::String((new_flags).into())],
-        )?;
+        let (unicode_matching, splitter) =
+            self.with_transient_roots(&[constructor], |runtime| {
+                let flags = runtime.regexp_flags(dom, rx)?;
+                let unicode_matching = flags.contains('u') || flags.contains('v');
+                let new_flags = if flags.contains('y') {
+                    flags.clone()
+                } else {
+                    format!("{flags}y")
+                };
+                let splitter = runtime.construct(
+                    dom,
+                    constructor,
+                    &[JsValue::Object(rx), JsValue::String((new_flags).into())],
+                )?;
+                Ok::<_, JsError>((unicode_matching, splitter))
+            })?;
         let JsValue::Object(splitter) = splitter else {
             return Err(JsError::type_error(
                 "RegExp species did not construct an object",
             ));
         };
+        self.with_transient_roots(&[splitter], |runtime| {
+            runtime.symbol_split_pinned(dom, splitter, text, limit, unicode_matching)
+        })
+    }
+
+    fn symbol_split_pinned(
+        &mut self,
+        dom: &mut Dom,
+        splitter: ObjectId,
+        text: &JsString,
+        limit: &JsValue,
+        unicode_matching: bool,
+    ) -> Result<JsValue, JsError> {
         let limit = match limit {
             JsValue::Undefined => u32::MAX,
             value => crate::runtime::convert::uint32_of_number(self.to_number_value(dom, value)?),
