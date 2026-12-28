@@ -973,6 +973,52 @@ impl CpuRasterizer {
         state.finish()
     }
 
+    /// Rasterizes a retained cold band while honoring the scheduler's
+    /// cooperative cancellation token. In contrast to the infallible slice
+    /// API, a partially painted surface is never returned to a band cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the cold band carries its source range, viewport, providers, inherited clips and cancellation"
+    )]
+    pub(super) fn rasterize_item_slice_cancellable(
+        items: &[DisplayItem],
+        viewport: PhysicalSize,
+        background: Color,
+        glyphs: &dyn GlyphMaskProvider,
+        viewport_origin: PhysicalPoint,
+        images: Option<&ImageResources>,
+        inherited_clips: &[(ClipShape, PaintCoordinateSpace)],
+        control: &dyn RasterControl,
+    ) -> Result<CpuRasterOutput, RasterCancelled> {
+        if control.is_cancelled() {
+            return Err(RasterCancelled);
+        }
+        let width = ceil_to_u32(viewport.width);
+        let height = ceil_to_u32(viewport.height);
+        let mut state = RasterState::new_with_control(
+            width,
+            height,
+            background,
+            viewport_origin,
+            images,
+            Some(control),
+        );
+        for (shape, space) in inherited_clips {
+            if control.is_cancelled() {
+                return Err(RasterCancelled);
+            }
+            let offset = state.item_offset(*space);
+            state.push_clip(*shape, offset);
+        }
+        for item in items {
+            state.process_item(item, glyphs, images);
+            if state.was_cancelled() {
+                return Err(RasterCancelled);
+            }
+        }
+        state.finish_cancellable()
+    }
+
     /// Rasterizes a display-list slice directly over an existing destination.
     ///
     /// The retained compositor normally caches a band on a transparent surface

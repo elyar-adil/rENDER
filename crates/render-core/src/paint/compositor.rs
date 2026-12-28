@@ -58,10 +58,10 @@ use super::display_list::{
     PaintCoordinateSpace, Transform2D,
 };
 use super::raster::{
-    CpuRasterOutput, CpuRasterizer, FilterOutset, GlyphMaskProvider, RasterControl, Surface,
-    apply_layer_effects, clip_shape_bounds, composite_cached_surface, composite_surface,
-    composite_surface_with_clip_shapes, composite_surface_with_source_clip, filter_outset,
-    translate_clip_shape,
+    CpuRasterOutput, CpuRasterizer, FilterOutset, GlyphMaskProvider, RasterCancelled,
+    RasterControl, Surface, apply_layer_effects, clip_shape_bounds, composite_cached_surface,
+    composite_surface, composite_surface_with_clip_shapes, composite_surface_with_source_clip,
+    filter_outset, translate_clip_shape,
 };
 use super::sticky::sticky_displacement;
 
@@ -694,6 +694,8 @@ impl CompositorCache {
     ///
     /// `viewport_origin` is the document-space scroll offset, so a scroll by
     /// one pixel changes only the blit matrix; it does not invalidate a band.
+    /// A caller supplying a cancellation token must discard the unfinished
+    /// frame when cancelled; only fully rasterized inputs enter the cache.
     #[must_use]
     pub fn render(
         &self,
@@ -709,6 +711,9 @@ impl CompositorCache {
         let mut last_frame_bands = 0_u32;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for op in &self.ops {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                break;
+            }
             match *op {
                 LayerOp::Segment(index) => {
                     let segment = &self.segments[index];
@@ -770,8 +775,10 @@ impl CompositorCache {
                 }
             }
         }
-        state.stats.frames = state.stats.frames.saturating_add(1);
-        state.stats.last_frame_bands = last_frame_bands;
+        if !control.is_some_and(RasterControl::is_cancelled) {
+            state.stats.frames = state.stats.frames.saturating_add(1);
+            state.stats.last_frame_bands = last_frame_bands;
+        }
         state.stats.cached_bands = u32::try_from(state.bands.entries.len()).unwrap_or(u32::MAX);
         state.stats.cached_bytes = state.bands.bytes;
         state.stats.evicted_bands = state.bands.evictions;
@@ -1000,30 +1007,21 @@ impl CompositorCache {
                     && !clips.is_empty()
                     && sticky.is_none()
                     && deferred_clip_shapes.is_none();
-                let raster = if bake_clips {
-                    let inherited = clips
-                        .iter()
-                        .map(|clip| (clip.shape, clip.space))
-                        .collect::<Vec<_>>();
-                    CpuRasterizer.rasterize_item_slice_with_clips(
-                        &self.display_list.items()[start..end],
-                        band_size,
-                        Color::TRANSPARENT,
-                        glyphs,
-                        raster_origin,
-                        images,
-                        &inherited,
-                    )
-                } else {
-                    CpuRasterizer.rasterize_item_slice(
-                        &self.display_list.items()[start..end],
-                        band_size,
-                        Color::TRANSPARENT,
-                        glyphs,
-                        raster_origin,
-                        images,
-                    )
+                let Ok(raster) = self.rasterize_cache_input(
+                    start,
+                    end,
+                    band_size,
+                    raster_origin,
+                    glyphs,
+                    images,
+                    if bake_clips { clips } else { &[] },
+                    control,
+                ) else {
+                    break;
                 };
+                if control.is_some_and(RasterControl::is_cancelled) {
+                    break;
+                }
                 diagnostics.extend(raster.diagnostics);
                 state.stats.bands_rasterized = state.stats.bands_rasterized.saturating_add(1);
                 rasterized = rasterized.saturating_add(1);
@@ -1152,6 +1150,53 @@ impl CompositorCache {
             }
         }
         rasterized
+    }
+
+    /// Paint one complete cache input, with the same inherited clips and
+    /// coordinate space as the old uncancellable band path. Cancellation
+    /// discards the incomplete surface before it can enter the cache.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the cache input carries the display range, band geometry, providers, clips and control"
+    )]
+    fn rasterize_cache_input(
+        &self,
+        start: usize,
+        end: usize,
+        viewport: PhysicalSize,
+        origin: PhysicalPoint,
+        glyphs: &dyn GlyphMaskProvider,
+        images: Option<&ImageResources>,
+        clips: &[InheritedClip],
+        control: Option<&dyn RasterControl>,
+    ) -> Result<CpuRasterOutput, RasterCancelled> {
+        let inherited = clips
+            .iter()
+            .map(|clip| (clip.shape, clip.space))
+            .collect::<Vec<_>>();
+        let items = &self.display_list.items()[start..end];
+        if let Some(control) = control {
+            CpuRasterizer::rasterize_item_slice_cancellable(
+                items,
+                viewport,
+                Color::TRANSPARENT,
+                glyphs,
+                origin,
+                images,
+                &inherited,
+                control,
+            )
+        } else {
+            Ok(CpuRasterizer.rasterize_item_slice_with_clips(
+                items,
+                viewport,
+                Color::TRANSPARENT,
+                glyphs,
+                origin,
+                images,
+                &inherited,
+            ))
+        }
     }
 
     /// Paints one root-segment band directly over the destination.
@@ -1309,38 +1354,21 @@ impl CompositorCache {
             // before the filter runs, matching the reference offscreen pass.
             // The composite pass then reproduces only the offscreen's bounding
             // clip, exactly as the reference pop does.
-            let raster = if layer.clips.is_empty() {
-                CpuRasterizer.rasterize_item_slice(
-                    &self.display_list.items()[layer.start..layer.end],
-                    PhysicalSize {
-                        width: surface_bounds.size.width,
-                        height: surface_bounds.size.height,
-                    },
-                    Color::TRANSPARENT,
-                    glyphs,
-                    surface_bounds.origin,
-                    images,
-                )
-            } else {
-                let inherited = layer
-                    .clips
-                    .iter()
-                    .map(|clip| (clip.shape, clip.space))
-                    .collect::<Vec<_>>();
-                CpuRasterizer.rasterize_item_slice_with_clips(
-                    &self.display_list.items()[layer.start..layer.end],
-                    PhysicalSize {
-                        width: surface_bounds.size.width,
-                        height: surface_bounds.size.height,
-                    },
-                    Color::TRANSPARENT,
-                    glyphs,
-                    surface_bounds.origin,
-                    images,
-                    &inherited,
-                )
+            let Ok(raster) = self.rasterize_cache_input(
+                layer.start,
+                layer.end,
+                surface_bounds.size,
+                surface_bounds.origin,
+                glyphs,
+                images,
+                &layer.clips,
+                control,
+            ) else {
+                return 0;
             };
-            diagnostics.extend(raster.diagnostics);
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return 0;
+            }
             let mut surface = raster.surface;
             let mask_offset = match layer.space {
                 // `apply_mask_image` recovers the coordinate of pixel `(0, 0)`
@@ -1358,6 +1386,12 @@ impl CompositorCache {
                 mask_offset,
                 images,
             );
+            // Filters and masks remain an atomic effect operation. Do not
+            // retain the surface if cancellation arrived while that effect ran.
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return 0;
+            }
+            diagnostics.extend(raster.diagnostics);
             state.stats.bands_rasterized = state.stats.bands_rasterized.saturating_add(1);
             rasterized = 1;
             state.bands.insert(
@@ -3782,5 +3816,140 @@ mod tests {
                 .is_none(),
             "a scaled effect inside a clip must keep the fallback"
         );
+    }
+    struct ColdCancelGlyphs {
+        armed: std::sync::atomic::AtomicBool,
+        cancelled: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::paint::GlyphMaskProvider for ColdCancelGlyphs {
+        fn mask(
+            &self,
+            _font: crate::paint::FontInstanceId,
+            _glyph: crate::paint::GlyphId,
+            _font_size: f32,
+        ) -> Option<crate::paint::GlyphMask> {
+            use std::sync::atomic::Ordering;
+            let previous = self.calls.fetch_add(1, Ordering::Relaxed);
+            if previous == 0 && self.armed.load(Ordering::Relaxed) {
+                self.cancelled.store(true, Ordering::Release);
+            }
+            Some(crate::paint::GlyphMask {
+                width: 4,
+                height: 4,
+                left: 0,
+                top: 4,
+                coverage: vec![255; 16],
+            })
+        }
+    }
+
+    impl crate::paint::RasterControl for ColdCancelGlyphs {
+        fn is_cancelled(&self) -> bool {
+            self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn cancellation_inside_cold_band_never_caches_partial_raster() {
+        use crate::paint::{FontInstanceId, GlyphId, GlyphInstance, GlyphRun};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        for effect in [false, true] {
+            let viewport = PhysicalSize {
+                width: 120.0,
+                height: 100.0,
+            };
+            let bounds = PhysicalRect::new(8.0, 10.0, 100.0, 80.0);
+            let glyphs = (0..128)
+                .map(|index| GlyphInstance {
+                    glyph: GlyphId(65),
+                    position: PhysicalPoint {
+                        x: 10.0 + f32::from(u16::try_from(index % 16).unwrap()) * 5.0,
+                        y: 20.0 + f32::from(u16::try_from(index / 16).unwrap()) * 7.0,
+                    },
+                    advance: 5.0,
+                })
+                .collect();
+            let mut items = Vec::new();
+            if effect {
+                items.push(item(
+                    0,
+                    bounds,
+                    DisplayCommand::PushStackingContext(context_with_effects(
+                        Transform2D::default(),
+                        1.0,
+                        Some(FilterEffect {
+                            operations: vec![FilterOperation::Brightness(0.8)],
+                        }),
+                        None,
+                    )),
+                ));
+            }
+            items.push(item(
+                1,
+                bounds,
+                DisplayCommand::GlyphRun(GlyphRun {
+                    font: FontInstanceId(0),
+                    font_size: 12.0,
+                    color: Color::rgb(40, 100, 200),
+                    glyphs,
+                }),
+            ));
+            if effect {
+                items.push(item(2, bounds, DisplayCommand::PopStackingContext));
+            }
+            let display = Arc::new(list(viewport, items));
+            let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+                .expect("cold glyph/effect scene is retainable");
+            let backend = ColdCancelGlyphs {
+                armed: AtomicBool::new(true),
+                cancelled: AtomicBool::new(false),
+                calls: AtomicUsize::new(0),
+            };
+            let _cancelled = cache.render(PhysicalPoint::default(), &backend, None, Some(&backend));
+            let stats = cache.stats();
+            assert!(
+                backend.cancelled.load(Ordering::Acquire),
+                "fixture actually cancelled inside the first glyph"
+            );
+            assert_eq!(
+                backend.calls.load(Ordering::Relaxed),
+                1,
+                "newly superseded cold paint must stop at its first glyph (effect={effect})"
+            );
+            assert_eq!(stats.frames, 0, "cancelled frame is not completed");
+            assert_eq!(stats.bands_rasterized, 0, "incomplete input is not a band");
+            assert_eq!(stats.cached_bands, 0);
+            assert_eq!(stats.cached_bytes, 0);
+
+            backend.armed.store(false, Ordering::Relaxed);
+            backend.cancelled.store(false, Ordering::Release);
+            let expected = CpuRasterizer.rasterize_viewport(
+                display.as_ref(),
+                Color::WHITE,
+                &backend,
+                PhysicalPoint::default(),
+            );
+            let resumed = cache.render(PhysicalPoint::default(), &backend, None, Some(&backend));
+            assert_eq!(
+                resumed, expected,
+                "no poisoned partial pixels (effect={effect})"
+            );
+            let resumed_stats = cache.stats();
+            assert_eq!(resumed_stats.frames, 1);
+            assert_eq!(resumed_stats.bands_rasterized, 1);
+            assert_eq!(resumed_stats.cached_bands, 1);
+            assert!(resumed_stats.cached_bytes > 0);
+
+            backend.cancelled.store(true, Ordering::Release);
+            let before = backend.calls.load(Ordering::Relaxed);
+            let _cancelled_again =
+                cache.render(PhysicalPoint::default(), &backend, None, Some(&backend));
+            assert_eq!(backend.calls.load(Ordering::Relaxed), before);
+            assert_eq!(cache.stats().frames, 1);
+            assert_eq!(cache.stats().cached_bytes, resumed_stats.cached_bytes);
+        }
     }
 }
