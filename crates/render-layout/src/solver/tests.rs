@@ -4039,6 +4039,135 @@ fn an_in_flow_wrapper_does_not_float_above_later_siblings_because_of_a_fixed_des
 }
 
 #[test]
+fn ordinary_lengths_do_not_measure_zero_and_nested_ch_cq_math_still_resolves() {
+    use crate::{TextMeasure, TextMeasurer, TextStyle};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct Measurer(AtomicUsize);
+    impl TextMeasurer for Measurer {
+        fn measure(&self, text: &str, style: TextStyle<'_>) -> TextMeasure {
+            let mut result = SimpleTextMeasurer.measure(text, style);
+            if text == "0" {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                result.advance = 7.5;
+            }
+            result
+        }
+    }
+    let (ordinary, ordinary_styles, _) = pipeline(
+        "<!doctype html><body><div id='parent'><div id='box'></div></div></body>",
+        "html, body, div { display:block; margin:0; padding:0 } \
+         #parent { width:200px; height:100px } \
+         #box { width:calc(25% + 10px);height:20px;margin:2px;padding:3px;border:1px solid }",
+        400.0,
+    );
+    let options = LayoutOptions {
+        viewport: crate::PhysicalSize {
+            width: 400.0,
+            height: 600.0,
+        },
+        ..LayoutOptions::default()
+    };
+    let layout =
+        |output: &render_html::ParseOutput,
+         styles: &std::collections::BTreeMap<NodeId, render_css::computed::ComputedStyle>,
+         measurer: &Measurer,
+         containers: Option<&ContainerContext>| {
+            let formatting =
+                build_formatting_tree(&output.dom, styles, &FormattingLimits::default());
+            layout_formatting_tree_with_containers(
+                &output.dom,
+                &formatting,
+                styles,
+                options,
+                measurer,
+                containers,
+            )
+        };
+    let measurer = Measurer::default();
+    let plain = layout(&ordinary, &ordinary_styles, &measurer, None);
+    let FragmentKind::Box(geometry) = &fragment(&plain, find(&ordinary.dom, "#box")).kind else {
+        panic!("box expected");
+    };
+    assert_eq!(geometry.content_rect.size.width, 60.0);
+    assert_eq!(
+        measurer.0.load(Ordering::Relaxed),
+        0,
+        "px/percentage/zero lengths must not query a glyph"
+    );
+    assert!(plain.diagnostics.is_empty());
+
+    let (unsupported, unsupported_styles, _) = pipeline(
+        "<!doctype html><body><div id='ex'></div><div id='em'></div></body>",
+        "html,body,div{display:block;margin:0} #ex{width:2ex} #em{width:2em;font-size:15px}",
+        400.0,
+    );
+    let missing_metric = layout(&unsupported, &unsupported_styles, &measurer, None);
+    let ex = find(&unsupported.dom, "#ex");
+    assert!(missing_metric.diagnostics.iter().any(|diagnostic| {
+        diagnostic.node == Some(ex) && diagnostic.message.contains("x-height")
+    }));
+    let FragmentKind::Box(em_geometry) =
+        &fragment(&missing_metric, find(&unsupported.dom, "#em")).kind
+    else {
+        panic!("expected em box");
+    };
+    assert_eq!(em_geometry.content_rect.size.width, 30.0);
+    assert_eq!(measurer.0.load(Ordering::Relaxed), 0);
+
+    let (mixed, mixed_styles, _) = pipeline(
+        "<!doctype html><body><div id='owner'><div id='direct'></div>\
+         <div id='nested'></div><div id='combined'></div></div><div id='fallback'></div></body>",
+        "html,body,div {display:block;margin:0;padding:0} #owner{width:200px;height:100px} \
+         #direct{width:2ch;height:8px} \
+         #nested{width:clamp(1ch,calc((2ch + 1px) * 2),40px);height:8px} \
+         #combined{width:calc(10cqw + max(1ch,2px));height:8px} \
+         #fallback{width:calc(10cqw + min(2ch,50px));height:8px}",
+        400.0,
+    );
+    let owner = find(&mixed.dom, "#owner");
+    let containers = ContainerContext {
+        containers: [(
+            owner,
+            ContainerGeometry {
+                container_type: ContainerType::InlineSize,
+                names: Vec::new(),
+                width: 200.0,
+                height: 100.0,
+                font_size: 16.0,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        viewport_width: 400.0,
+        viewport_height: 600.0,
+        root_font_size: 16.0,
+    };
+    let measured = layout(&mixed, &mixed_styles, &measurer, Some(&containers));
+    assert!(
+        measured.diagnostics.is_empty(),
+        "{:?}",
+        measured.diagnostics
+    );
+    for (selector, expected) in [
+        ("#direct", 15.0),
+        ("#nested", 32.0),
+        ("#combined", 27.5),
+        ("#fallback", 55.0),
+    ] {
+        let FragmentKind::Box(geometry) = &fragment(&measured, find(&mixed.dom, selector)).kind
+        else {
+            panic!("expected box");
+        };
+        assert_eq!(geometry.content_rect.size.width, expected, "{selector}");
+    }
+    assert!(
+        measurer.0.load(Ordering::Relaxed) > 0,
+        "ch must still use the backend zero advance"
+    );
+}
+
+#[test]
 fn container_units_use_their_own_axis_container_and_the_viewport_fallback() {
     let output = parse_document(
         "<!doctype html><body>\

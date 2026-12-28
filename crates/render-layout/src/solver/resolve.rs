@@ -19,6 +19,8 @@ use render_css::properties::AutoLengthPercentage;
 use render_css::properties::BorderStyle;
 use render_css::properties::BorderWidth;
 use render_css::properties::BoxSizing;
+use render_css::properties::CalcNode;
+use render_css::properties::CalcValue;
 use render_css::properties::Direction;
 use render_css::properties::Display;
 use render_css::properties::DisplayBox;
@@ -27,6 +29,7 @@ use render_css::properties::DisplayOutside;
 use render_css::properties::Gap;
 use render_css::properties::LengthPercentage;
 use render_css::properties::LengthResolutionContext;
+use render_css::properties::LengthUnit;
 use render_css::properties::MaxSize;
 use render_css::properties::NumericType;
 use render_css::properties::Position;
@@ -101,6 +104,62 @@ pub(super) fn length_depends_on_percentage(value: &LengthPercentage) -> bool {
         ),
         LengthPercentage::Zero | LengthPercentage::Length(_) => false,
     }
+}
+
+/// Determine whether a typed length, including all nested CSS math
+/// operands, needs a particular environment metric. This is a dependency
+/// query, not a second implementation of numeric resolution: the existing
+/// used-value resolver still evaluates every number and reports every error.
+fn length_has_unit(
+    value: &LengthPercentage,
+    predicate: impl Fn(LengthUnit) -> bool + Copy,
+) -> bool {
+    fn node_has_unit(node: &CalcNode, predicate: impl Fn(LengthUnit) -> bool + Copy) -> bool {
+        match node {
+            CalcNode::Value(CalcValue::Length(length)) => predicate(length.unit),
+            CalcNode::Value(CalcValue::Number(_) | CalcValue::Percentage(_)) => false,
+            CalcNode::Parentheses(node) => node_has_unit(node, predicate),
+            CalcNode::Sum { first, rest } => {
+                node_has_unit(first, predicate)
+                    || rest.iter().any(|(_, node)| node_has_unit(node, predicate))
+            }
+            CalcNode::Product { first, rest } => {
+                node_has_unit(first, predicate)
+                    || rest.iter().any(|(_, node)| node_has_unit(node, predicate))
+            }
+            CalcNode::Min(nodes) | CalcNode::Max(nodes) => {
+                nodes.iter().any(|node| node_has_unit(node, predicate))
+            }
+            CalcNode::Clamp {
+                minimum,
+                preferred,
+                maximum,
+            } => {
+                node_has_unit(minimum, predicate)
+                    || node_has_unit(preferred, predicate)
+                    || node_has_unit(maximum, predicate)
+            }
+        }
+    }
+    match value {
+        LengthPercentage::Length(length) => predicate(length.unit),
+        LengthPercentage::Calculation(calculation) => {
+            node_has_unit(&calculation.expression, predicate)
+        }
+        LengthPercentage::Zero | LengthPercentage::Percentage(_) => false,
+    }
+}
+
+const fn is_container_length(unit: LengthUnit) -> bool {
+    matches!(
+        unit,
+        LengthUnit::Cqw
+            | LengthUnit::Cqh
+            | LengthUnit::Cqi
+            | LengthUnit::Cqb
+            | LengthUnit::Cqmin
+            | LengthUnit::Cqmax
+    )
 }
 
 /// Moves one fragment's own rectangle, and the content rectangle or baseline it
@@ -742,8 +801,16 @@ impl Solver<'_> {
         let line_height = text_style.map_or(self.options.default_line_height, |style| {
             style.style.line_height
         });
-        let zero_advance =
-            text_style.map(|style| self.text_measurer.measure("0", style.style).advance);
+        // Most box lengths are absolute pixels, percentages or zero. Their
+        // resolution cannot observe the selected face's zero advance. Avoid
+        // a font backend call per padding, margin, border, size and gap
+        // declaration; ch units inside any math branch still measure the
+        // exact same glyph with the exact same text style as before.
+        let zero_advance = if length_has_unit(value, |unit| unit == LengthUnit::Ch) {
+            text_style.map(|style| self.text_measurer.measure("0", style.style).advance)
+        } else {
+            None
+        };
         let mut context = LengthResolutionContext {
             percentage_basis: Some(basis),
             font_size,
@@ -755,7 +822,13 @@ impl Solver<'_> {
             viewport_height: self.options.viewport.height,
             ..LengthResolutionContext::default()
         };
-        if let (Some(containers), Some(node)) = (self.containers, node) {
+        // Container geometry is likewise only read by cq* units; the
+        // existing context default already has the horizontal inline axis
+        // used here. Even a document containing a query container need not
+        // walk its ancestor chain for each otherwise ordinary pixel length.
+        if let (Some(containers), Some(node)) = (self.containers, node)
+            && length_has_unit(value, is_container_length)
+        {
             containers.apply_container_sizes(self.dom, node, true, &mut context);
         }
         match value.resolve(&context) {
