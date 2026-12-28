@@ -1,0 +1,91 @@
+name: Cold parallel feed differential (measurement only)
+on:
+  push:
+    branches:
+      - validation/cold-band-parallel-differential
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native dependencies and check exact sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core time
+          pkg-config --atleast-version=1.3.0 dav1d
+          rustc --version
+          test "$(git rev-parse HEAD^)" = 43c74735179437811cd021d1ffaddfec0314838d
+          test "$(git rev-parse HEAD^^)" = 2d71f49fcf8bf24710aebef1257cb404955c401c
+          test "$(git rev-parse HEAD^{tree})" != 4fadaffd970befc7b969d4c878e91821f4107552
+          test "$(git rev-parse HEAD^1^{tree})" = 4fadaffd970befc7b969d4c878e91821f4107552
+          test "$(git rev-parse HEAD^^^{tree})" = 716445f175aa47c7e647e8dc57a7e4410898178c
+          git worktree add --detach "$RUNNER_TEMP/cold-A" 2d71f49fcf8bf24710aebef1257cb404955c401c
+          git worktree add --detach "$RUNNER_TEMP/cold-B" 43c74735179437811cd021d1ffaddfec0314838d
+          test "$(git -C "$RUNNER_TEMP/cold-A" rev-parse HEAD^{tree})" = 716445f175aa47c7e647e8dc57a7e4410898178c
+          test "$(git -C "$RUNNER_TEMP/cold-B" rev-parse HEAD^{tree})" = 4fadaffd970befc7b969d4c878e91821f4107552
+      - name: Build exact distinct source binaries with neutral feed
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cold-bench"
+          python - <<'PY'
+          from pathlib import Path
+          import os,re
+          root=Path(os.environ["RUNNER_TEMP"])
+          source=Path("tools/validation/cold-band-preflight-feed.rs").read_text()
+          for arm in "AB":
+              work=root/f"cold-{arm}"
+              content=source
+              if arm=="A":
+                  content,n=re.subn(r"(?ms)^    // CANDIDATE_ONLY_BEGIN.*?^    // CANDIDATE_ONLY_END\n","",content)
+                  assert n==1
+                  content,n=re.subn(r"(?ms)^                // PAIR_COUNTER_BEGIN.*?^                // PAIR_COUNTER_END\n","                let pairs = 0_u64;\n",content)
+                  assert n==1
+              target=work/"crates/render-core/src"
+              (target/"cold_band_measurement.rs").write_text(content)
+              with (target/"document.rs").open("a") as f:
+                  f.write('\n#[cfg(test)]\n#[path = "cold_band_measurement.rs"]\nmod cold_band_input_attribution;\n')
+          PY
+          for arm in A B; do
+            src="$RUNNER_TEMP/cold-$arm"
+            target="$RUNNER_TEMP/cold-target-$arm"
+            (
+              cd "$src"
+              export CARGO_TARGET_DIR="$target" CARGO_INCREMENTAL=0 CARGO_BUILD_JOBS=2
+              cargo test --release --locked -p render-core --lib --no-run --message-format=json > "$RUNNER_TEMP/cold-bench/$arm-build.json"
+            )
+            python - "$RUNNER_TEMP/cold-bench/$arm-build.json" "$RUNNER_TEMP/cold-bench/$arm" <<'PY'
+          import sys,json,shutil
+          from pathlib import Path
+          paths=[]
+          for line in Path(sys.argv[1]).read_text().splitlines():
+              d=json.loads(line)
+              if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="render_core" and d.get("profile",{}).get("test") and d.get("executable"):
+                  paths.append(d["executable"])
+          assert len(paths)==1, paths
+          shutil.copy2(paths[0],sys.argv[2])
+          PY
+            sha256sum "$RUNNER_TEMP/cold-bench/$arm"
+          done
+          test "$(sha256sum "$RUNNER_TEMP/cold-bench/A" | cut -d' ' -f1)" != "$(sha256sum "$RUNNER_TEMP/cold-bench/B" | cut -d' ' -f1)"
+      - name: Quiet guarded ABBA actual core document scroll and exact raw controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/validation/cold-band-preflight-compare.py "$RUNNER_TEMP/cold-bench/A" "$RUNNER_TEMP/cold-bench/B" "$RUNNER_TEMP/cold-bench/evidence" | tee "$RUNNER_TEMP/cold-bench/comparison.log"
+          grep -Fx 'COLD_PARALLEL_DIFFERENTIAL_COMPLETE arms=8 exact_raw_frames=160' "$RUNNER_TEMP/cold-bench/comparison.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cold-band-parallel-differential-logs
+          path: |
+            ${{ runner.temp }}/cold-bench/comparison.log
+            ${{ runner.temp }}/cold-bench/evidence/*.log
+            ${{ runner.temp }}/cold-bench/evidence/*.time
+          if-no-files-found: warn
