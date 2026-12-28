@@ -242,6 +242,7 @@ pub struct NetworkWorker {
     /// The same transport handle the worker threads use. Keeping it here lets
     /// the UI replace the proxy without restarting the pool.
     transport: Arc<HttpTransport>,
+    worker_count: usize,
 }
 
 impl NetworkWorker {
@@ -321,7 +322,17 @@ impl NetworkWorker {
             }
         }
 
-        Ok(Self { events, transport })
+        Ok(Self {
+            events,
+            transport,
+            worker_count: config.worker_count,
+        })
+    }
+
+    /// Number of bounded transfer threads in this pool.
+    #[must_use]
+    pub const fn worker_count(&self) -> usize {
+        self.worker_count
     }
 
     /// Replaces the proxy used by subsequent requests.

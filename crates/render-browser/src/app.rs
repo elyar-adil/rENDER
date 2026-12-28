@@ -30,6 +30,7 @@ use crate::page_source::error_source;
 use crate::page_source::settings_source;
 use crate::page_source::source_from_local_file;
 use crate::page_source::source_from_network_response;
+use crate::page_state::EarlyImage;
 use crate::page_state::ModulePhase;
 use crate::page_state::PageState;
 use crate::page_state::PendingDynamicImport;
@@ -95,6 +96,7 @@ use render_browser::images::ImageBatchApplication;
 use render_browser::images::ImageDiagnosticSeverity;
 use render_browser::images::ImageFetchPlan;
 use render_browser::images::apply_image_batch;
+use render_browser::images::early_plain_image;
 use render_browser::images::plan_images_with_styles_and_context;
 use render_browser::model::TabIntent;
 use render_browser::model::TabModel;
@@ -3098,6 +3100,7 @@ impl BrowserApp {
         });
         if let Some(plan) = initial_styles {
             self.start_external_style_sheets(id, plan);
+            self.start_initial_plain_image(id);
         }
         if id == self.tabs.active_id() {
             self.sync_active_address();
@@ -3350,6 +3353,67 @@ impl BrowserApp {
         }
     }
 
+    /// Overlap one already discoverable eager image with the initial
+    /// critical CSS/script transfers, without occupying a slot ahead of them.
+    /// Keep its response in the ordinary cancellable transport handle until
+    /// accepted layout performs normal image admission and event processing.
+    fn start_initial_plain_image(&mut self, id: TabId) {
+        if id != self.tabs.active_id() {
+            return;
+        }
+        let Some(layout) = self.layout.as_ref() else {
+            return;
+        };
+        let viewport = self.page_viewport(id, layout);
+        if viewport.width == 0 || viewport.height == 0 {
+            return;
+        }
+        let Some(page) = self.pages.get(&id) else {
+            return;
+        };
+        let Some(styles) = page.pending_style_sheets.as_ref() else {
+            return;
+        };
+        let critical = styles.plan.resources.len().saturating_add(
+            page.pending_scripts
+                .as_ref()
+                .map_or(0, |pending| pending.handle.handles.len()),
+        );
+        // A small/saturated critical batch must not be delayed by a lower
+        // priority hint. No extra worker or unbounded queue is introduced.
+        if critical >= self.network.worker_count() || page.early_image.is_some() {
+            return;
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "finite window scale"
+        )]
+        let device_pixel_ratio_milli = (self.page_scale(id).max(0.001) * 1_000.0).round() as u32;
+        let Some(resource) = early_plain_image(
+            page.page.document(),
+            &page.navigation.committed().target.history_url(),
+            ImageSelectionContext {
+                viewport_width: viewport.width,
+                viewport_height: viewport.height,
+                device_pixel_ratio_milli,
+            },
+        ) else {
+            return;
+        };
+        let request = self.cookies.decorate_request(resource.request);
+        let handle = self.submit_cached_fetch(request.clone());
+        if let Some(page) = self.pages.get_mut(&id) {
+            page.early_image = Some(EarlyImage {
+                key: resource.key,
+                request,
+                handle,
+            });
+        } else {
+            handle.cancel();
+        }
+    }
+
     pub(super) fn start_images(&mut self, id: TabId) {
         #[allow(
             clippy::cast_possible_truncation,
@@ -3361,7 +3425,15 @@ impl BrowserApp {
             let Some(page) = self.pages.get_mut(&id) else {
                 return;
             };
-            if page.pending_images.is_some() {
+            if page.pending_images.is_some()
+                || (page.committed_render.is_none()
+                    && (page.pending_style_sheets.is_some()
+                        || page.style_batch.is_some()
+                        || page.early_image.is_some()))
+            {
+                // Script compilation can finish before the initial stylesheet
+                // or accepted viewport. Do not choose picture/srcset against
+                // the zero viewport (or apply an early transport result).
                 return;
             }
             let mut plan = plan_images_with_styles_and_context(
@@ -3415,10 +3487,10 @@ impl BrowserApp {
                 );
             }
         }
+        let handle = self.submit_image_batch(id, &plan, requests);
         if plan.is_empty() {
             return;
         }
-        let handle = self.submit_cached_batch(requests);
         if let Some(page) = self.pages.get_mut(&id) {
             page.pending_images = Some(PendingImages {
                 plan,
@@ -3429,6 +3501,37 @@ impl BrowserApp {
         } else {
             handle.cancel();
         }
+    }
+
+    fn submit_image_batch(
+        &mut self,
+        id: TabId,
+        plan: &ImageFetchPlan,
+        requests: Vec<FetchRequest>,
+    ) -> CachedBatchHandle {
+        let mut early = self
+            .pages
+            .get_mut(&id)
+            .and_then(|page| page.early_image.take());
+        let handles = plan
+            .resources
+            .iter()
+            .zip(requests)
+            .map(|(resource, request)| {
+                if early.as_ref().is_some_and(|candidate| {
+                    candidate.key == resource.key
+                        && candidate.request == request
+                        && candidate.handle.epoch == self.http_cache.epoch()
+                }) {
+                    return early.take().expect("matched early image").handle;
+                }
+                self.submit_cached_fetch(request)
+            })
+            .collect::<Vec<_>>();
+        if let Some(unmatched) = early {
+            unmatched.handle.cancel();
+        }
+        CachedBatchHandle::new(handles)
     }
 
     /// Starts the HTTP(S) font transfers a frame's rule set needs.
@@ -3628,7 +3731,12 @@ impl BrowserApp {
                 // last member settles, so later polling passes keep draining.
                 let ready = pending.handle.drain_ready();
                 if !ready.is_empty() {
-                    completed_images.push((*id, ready, pending.handle.is_complete()));
+                    completed_images.push((
+                        *id,
+                        page.document_serial,
+                        ready,
+                        pending.handle.is_complete(),
+                    ));
                 }
             }
             for request in page.page.take_pending_fetch_requests() {
@@ -3662,7 +3770,14 @@ impl BrowserApp {
             let results = self.finish_cached_batch(completions);
             self.finish_classic_scripts(id, results);
         }
-        for (id, completions, complete) in completed_images {
+        for (id, document_serial, completions, complete) in completed_images {
+            if self
+                .pages
+                .get(&id)
+                .is_none_or(|page| page.document_serial != document_serial)
+            {
+                continue;
+            }
             let results = completions
                 .into_iter()
                 .map(|(index, completion)| (index, self.finish_cached_fetch(completion)))

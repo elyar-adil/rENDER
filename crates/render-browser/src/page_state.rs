@@ -140,6 +140,8 @@ pub(super) struct PageState {
     /// Image resources whose transfer or decode failed.
     pub(super) image_errors: usize,
     pub(super) pending_images: Option<PendingImages>,
+    /// One transport-only eager image, adopted by the ordinary image plan.
+    pub(super) early_image: Option<EarlyImage>,
     pub(super) styles_resolved: bool,
     pub(super) pending_style_sheets: Option<PendingStyleSheets>,
     pub(super) scripts_resolved: bool,
@@ -289,6 +291,12 @@ pub(super) struct PendingDynamicImport {
     pub(super) requests: Vec<render_net::FetchRequest>,
     pub(super) since: Instant,
     pub(super) stall_reported: bool,
+}
+
+pub(super) struct EarlyImage {
+    pub(super) key: ImageResourceKey,
+    pub(super) request: render_net::FetchRequest,
+    pub(super) handle: CachedRequestHandle,
 }
 
 pub(super) struct PendingImages {
@@ -462,6 +470,7 @@ impl PageState {
             script_runtime_errors: 0,
             image_errors: 0,
             pending_images: None,
+            early_image: None,
             styles_resolved: false,
             pending_style_sheets: None,
             scripts_resolved: false,
@@ -569,6 +578,7 @@ impl PageState {
     pub(super) fn set_source(&mut self, source: PageSource) {
         self.cancel_style_sheets();
         self.cancel_scripts();
+        self.cancel_images();
         // A document switch cancels every running CSS transition. Dispatch the
         // cancellations in the old document before replacing its runtime.
         let cancellations = self
@@ -1022,6 +1032,9 @@ impl PageState {
     }
 
     pub(super) fn cancel_images(&mut self) {
+        if let Some(early) = self.early_image.take() {
+            early.handle.cancel();
+        }
         if let Some(pending) = self.pending_images.take() {
             pending.handle.cancel();
             // A cancelled batch never reports a result, so the elements it was
@@ -1455,6 +1468,9 @@ impl PageState {
     }
 
     fn images_block_document_load(&self) -> bool {
+        if self.early_image.is_some() {
+            return true;
+        }
         let Some(pending) = self.pending_images.as_ref() else {
             return false;
         };

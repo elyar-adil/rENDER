@@ -10,9 +10,10 @@ use render_core::css::computed::ComputedStyle;
 use render_core::document::Document;
 use render_core::dom::{Dom, DomRevision, NodeId, NodeKind};
 use render_core::image::{
-    DecodedImage, ImageDiscoveryDiagnostic, ImageDiscoveryDiagnosticCode, ImageFormat, ImageLimits,
-    ImageResourceKey, ImageResources, ImageSelectionContext, ImageSource, decode_image,
-    discover_images_with_styles_and_context, image_key_is_current, sniff_image_format,
+    DecodedImage, DiscoveredImage, ImageDiscoveryDiagnostic, ImageDiscoveryDiagnosticCode,
+    ImageFormat, ImageLimits, ImageResourceKey, ImageResources, ImageSelectionContext, ImageSource,
+    decode_image, discover_images_with_context, discover_images_with_styles_and_context,
+    image_key_is_current, sniff_image_format,
 };
 use render_core::js::ElementRect;
 use render_core::paint::ImageResourceId;
@@ -163,11 +164,7 @@ pub fn plan_images_with_styles_and_context(
                 .get_for_node_url(image.key.owner, &image.key.requested_url)
                 .is_none()
         })
-        .map(|image| ImageFetch {
-            source_order: image.source_order,
-            request: FetchRequest::get(image.key.requested_url.clone()).with_accept(IMAGE_ACCEPT),
-            key: image.key,
-        })
+        .map(image_fetch)
         .collect();
     ImageFetchPlan {
         revision: discovery.revision,
@@ -175,6 +172,51 @@ pub fn plan_images_with_styles_and_context(
         resources,
         diagnostics,
     }
+}
+
+fn image_fetch(image: DiscoveredImage) -> ImageFetch {
+    ImageFetch {
+        source_order: image.source_order,
+        request: FetchRequest::get(image.key.requested_url.clone()).with_accept(IMAGE_ACCEPT),
+        key: image.key,
+    }
+}
+
+/// A single viewport-independent eager element request from the parsed DOM.
+///
+/// This is only an early transfer hint; accepted layout still performs the
+/// ordinary plan/admission/decode path. No picture/srcset/lazy/poster/CSS
+/// request can be admitted here. Discovery uses the same source resolution,
+/// limits and fetch request as the ordinary plan.
+#[must_use]
+pub fn early_plain_image(
+    document: &Document,
+    document_url: &Url,
+    context: ImageSelectionContext,
+) -> Option<ImageFetch> {
+    let dom = document.dom();
+    discover_images_with_context(dom, document_url, ImageLimits::default(), context)
+        .resources
+        .into_iter()
+        .find(|resource| {
+            let owner = resource.key.owner;
+            resource.key.source == ImageSource::Element
+                && matches!(resource.key.requested_url.scheme(), "http" | "https")
+                && dom.is_connected(owner)
+                && !is_lazy_element(dom, &resource.key)
+                && dom.attribute(owner, "srcset").ok().flatten().is_none()
+                && dom.attribute(owner, "sizes").ok().flatten().is_none()
+                && !dom
+                    .attribute(owner, "fetchpriority")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|value| value.eq_ignore_ascii_case("low"))
+                && !dom.parent(owner).is_some_and(|parent| {
+                    matches!(dom.node(parent).map(render_core::dom::Node::kind),
+                        Some(NodeKind::Element(element)) if element.local_name == "picture")
+                })
+        })
+        .map(image_fetch)
 }
 
 /// A conservative prefetch distance in CSS pixels. Lazy loading is a
@@ -802,6 +844,27 @@ mod tests {
         0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
         31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     ];
+
+    #[test]
+    fn early_plain_image_only_selects_the_ordinary_eager_http_source() {
+        use render_core::image::ImageSelectionContext;
+        let base = Url::parse("https://example.test/document").unwrap();
+        let context = ImageSelectionContext::default();
+        let excluded = "<base href='/assets/'><picture><source media='(min-width: 1px)' srcset='picture.png'><img src='fallback.png'></picture><img srcset='responsive.png 1x'><img src='size.png' sizes='100vw'><img src='lazy.png' loading='LAZY'><img src='low.png' fetchpriority='low'><video poster='poster.png'></video><img src='data:image/svg+xml,not-network'>";
+        assert!(super::early_plain_image(&Document::parse(excluded), &base, context).is_none());
+        let document = Document::parse(&format!("{excluded}<img src='hero.png'>"));
+        let hint = super::early_plain_image(&document, &base, context).unwrap();
+        assert_eq!(
+            hint.request.url.as_str(),
+            "https://example.test/assets/hero.png"
+        );
+        assert_eq!(hint.request.accept.as_deref(), Some(IMAGE_ACCEPT));
+        let normal = plan_images(&document, &base, ImageLimits::default());
+        assert!(
+            normal.resources.contains(&hint),
+            "exact normal resource and request"
+        );
+    }
 
     #[test]
     fn local_parallel_batch_loads_decodes_and_indexes_images() {

@@ -6687,6 +6687,16 @@ fn first_paint_app() -> (
     TabId,
     std::sync::mpsc::Receiver<(Instant, bool)>,
 ) {
+    first_paint_app_with_workers(2)
+}
+
+fn first_paint_app_with_workers(
+    worker_count: usize,
+) -> (
+    BrowserApp,
+    TabId,
+    std::sync::mpsc::Receiver<(Instant, bool)>,
+) {
     let fonts = Arc::new(SystemFontBackend::load().unwrap());
     let worker_fonts = Arc::clone(&fonts);
     let loader = render_browser::font_faces::DocumentFontLoader::new();
@@ -6696,7 +6706,9 @@ fn first_paint_app() -> (
         move |job: RenderJob<PageRenderPayload>, cancellation: &RenderCancellation| {
             let styled =
                 matches!(&job.payload, PageRenderPayload::Full(full) if full.style_batch.is_some());
-            tx.send((Instant::now(), styled)).unwrap();
+            // Observation only; test teardown may drop the receiver while
+            // a final render job is still unwinding.
+            let _ = tx.send((Instant::now(), styled));
             crate::render_worker::process_page_render(job, cancellation, &worker_fonts, &loader)
         },
         || {},
@@ -6705,7 +6717,7 @@ fn first_paint_app() -> (
     let network = NetworkWorker::start_with_config(
         HttpTransport::new(FetchConfig::default()),
         render_net::NetworkWorkerConfig {
-            worker_count: 2,
+            worker_count,
             ..render_net::NetworkWorkerConfig::default()
         },
     )
@@ -7452,4 +7464,174 @@ fn scaled_image_cache_releases_native_tab_and_navigation_sources() {
     settle(&mut app, first);
     assert!(!app.pages[&first].frame.contains(&0x00d9_2047));
     assert_eq!(first_image.strong_count(), 0, "navigated original retained");
+}
+
+// Native controlled network canary: a spare transfer slot exists while both
+// independent critical requests are held. No timing throughput claim.
+#[test]
+fn initial_eager_image_independent_of_critical_network() {
+    const GREEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="green"/></svg>"#;
+    let css = FirstPaintPeer::new(
+        "/sheet.css",
+        "200 OK",
+        "text/css",
+        "html,body{margin:0}img{display:block}",
+    );
+    let script = FirstPaintPeer::new(
+        "/app.js",
+        "200 OK",
+        "text/javascript",
+        "document.title='Ran';",
+    );
+    let hero = FirstPaintPeer::new("/hero.svg", "200 OK", "image/svg+xml", GREEN);
+    let (mut app, tab, started) = first_paint_app_with_workers(3);
+    install_first_paint_document(
+        &mut app,
+        tab,
+        css.url.clone(),
+        format!(
+            "<!doctype html><title>Static</title><link rel=stylesheet href='{}'><img id=hero src='{}' width=60 height=40><script src='{}'></script>",
+            css.url, hero.url, script.url
+        ),
+    );
+    css.wait_started();
+    script.wait_started();
+    assert!(started.try_recv().is_err());
+    let early = hero.arrived.recv_timeout(Duration::from_secs(1)).is_ok();
+    script.finish().1.unwrap();
+    css.finish().1.unwrap();
+    if !early {
+        drive_lazy_native_until(&mut app, tab, |_| hero.arrived.try_recv().is_ok());
+    }
+    hero.finish().1.unwrap();
+    let owner = find_id(app.pages[&tab].page.document().dom(), "hero");
+    drive_lazy_native_until(&mut app, tab, |app| {
+        app.pages[&tab].images.get_for_node(owner).is_some()
+            && app.pages[&tab].expected_render.is_none()
+            && app.pages[&tab].navigation.committed().title == "Ran"
+    });
+    assert!(app.pages[&tab].frame.contains(&0x0000_8000));
+    eprintln!("EAGER_NATIVE_CONTROL early={early}");
+    assert!(
+        early,
+        "independent eager transfer must start while critical responses are held"
+    );
+}
+
+#[test]
+fn early_image_adoption_does_not_block_responsive_or_lazy_admission() {
+    const GREEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="green"/></svg>"#;
+    let css = FirstPaintPeer::new(
+        "/sheet.css",
+        "200 OK",
+        "text/css",
+        "html,body{margin:0}img{display:block}",
+    );
+    let script = FirstPaintPeer::new(
+        "/app.js",
+        "200 OK",
+        "text/javascript",
+        "var h=0,r=0;document.getElementById('hero').addEventListener('load',function(){h++});document.getElementById('responsive').addEventListener('load',function(){r++});document.title='Ran';window.addEventListener('load',function(){document.title='Done:'+h+':'+r+':'+document.getElementById('far').complete});",
+    );
+    let hero = FirstPaintPeer::new("/hero.svg", "200 OK", "image/svg+xml", GREEN);
+    let responsive = FirstPaintPeer::new("/responsive.svg", "200 OK", "image/svg+xml", GREEN);
+    let (mut app, tab, _started) = first_paint_app_with_workers(3);
+    let base = css.url.clone();
+    app.cookies
+        .set_cookie(&base, "fixture=yes; Path=/")
+        .unwrap();
+    install_first_paint_document(
+        &mut app,
+        tab,
+        base,
+        format!(
+            "<!doctype html><title>Static</title><link rel=stylesheet href='{}'><img id=hero src='{}' width=60 height=40><img id=responsive srcset='{} 20w, {} 800w' sizes='100vw' width=60 height=40><div style='height:4000px'></div><img id=far loading=lazy src='{}' width=60 height=40><script src='{}'></script>",
+            css.url,
+            hero.url,
+            css.url.join("/wrong.svg").unwrap(),
+            responsive.url,
+            css.url.join("/far.svg").unwrap(),
+            script.url
+        ),
+    );
+    css.wait_started();
+    script.wait_started();
+    hero.wait_started();
+    assert!(responsive.arrived.try_recv().is_err());
+    script.finish().1.unwrap();
+    drive_lazy_native_until(&mut app, tab, |app| app.pages[&tab].held_scripts.is_some());
+    assert!(app.pages[&tab].committed_render.is_none());
+    assert!(app.pages[&tab].pending_images.is_none());
+    assert!(responsive.arrived.try_recv().is_err());
+    css.finish().1.unwrap();
+    // The accepted viewport discovers and admits this request despite the
+    // pre-started hero response being held. A one-batch early implementation
+    // that serializes the entire remaining image plan here would fail.
+    drive_lazy_native_until(&mut app, tab, |_| responsive.arrived.try_recv().is_ok());
+    let owner = find_id(app.pages[&tab].page.document().dom(), "responsive");
+    let hero_owner = find_id(app.pages[&tab].page.document().dom(), "hero");
+    let (responsive_request, response) = responsive.finish();
+    response.unwrap();
+    assert_eq!(responsive_request.header("Cookie"), Some("fixture=yes"));
+    drive_lazy_native_until(&mut app, tab, |app| {
+        app.pages[&tab].images.get_for_node(owner).is_some()
+    });
+    assert!(app.pages[&tab].images.get_for_node(hero_owner).is_none());
+    assert!(
+        app.pages[&tab].early_image.is_none(),
+        "normal plan adopted early handle"
+    );
+    assert_ne!(
+        app.pages[&tab].navigation.committed().title,
+        "Done:1:1:false"
+    );
+    let (hero_request, response) = hero.finish();
+    response.unwrap();
+    assert_eq!(hero_request.header("Cookie"), Some("fixture=yes"));
+    drive_lazy_native_until(&mut app, tab, |app| {
+        app.pages[&tab].navigation.committed().title == "Done:1:1:false"
+            && app.pages[&tab].expected_render.is_none()
+    });
+    let page = &app.pages[&tab];
+    assert!(page.images.get_for_node(hero_owner).is_some());
+    assert_eq!(page.image_errors, 0);
+    assert!(!page.deferred_lazy_images.is_empty());
+    assert!(page.frame.contains(&0x0000_8000));
+}
+
+#[test]
+fn early_image_transfer_is_cancelled_by_document_replacement() {
+    const GREEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><rect width="60" height="40" fill="green"/></svg>"#;
+    let css = FirstPaintPeer::new("/sheet.css", "200 OK", "text/css", "body{margin:0}");
+    let hero = FirstPaintPeer::new("/old.svg", "200 OK", "image/svg+xml", GREEN);
+    let (mut app, tab, _started) = first_paint_app_with_workers(3);
+    install_first_paint_document(
+        &mut app,
+        tab,
+        css.url.clone(),
+        format!(
+            "<!doctype html><link rel=stylesheet href='{}'><img id=old src='{}'>",
+            css.url, hero.url
+        ),
+    );
+    css.wait_started();
+    hero.wait_started();
+    let old_document = app.pages[&tab].document_serial;
+    install_first_paint_document(&mut app, tab, css.url.clone(),
+        "<!doctype html><title>Replacement</title><style>body{margin:0;background:red}</style><p id=new>New</p>".to_owned());
+    assert_ne!(app.pages[&tab].document_serial, old_document);
+    assert!(app.pages[&tab].early_image.is_none());
+    assert!(app.pages[&tab].pending_images.is_none());
+    // Cancellation may close the socket before the peer writes its response.
+    let _ = css.finish();
+    let _ = hero.finish();
+    drive_lazy_native_until(&mut app, tab, |app| {
+        app.pages[&tab].navigation.committed().title == "Replacement"
+            && app.pages[&tab].committed_render.is_some()
+            && app.pages[&tab].expected_render.is_none()
+    });
+    let page = &app.pages[&tab];
+    assert!(page.images.is_empty());
+    assert_eq!(page.image_errors, 0);
+    assert!(!page.frame.contains(&0x0000_8000));
 }
