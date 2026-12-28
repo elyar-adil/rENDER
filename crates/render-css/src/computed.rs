@@ -245,6 +245,7 @@ impl PropertyRegistry {
             ("inset-block-start", "auto"),
             ("inset-block-end", "auto"),
             ("opacity", "1"),
+            ("zoom", "1"),
             ("overflow-x", "visible"),
             ("overflow-y", "visible"),
             ("box-sizing", "content-box"),
@@ -429,6 +430,8 @@ pub struct ComputedStyle {
     /// declarations. This distinguishes them from stylesheet/inline CSS that
     /// happens to compute to the same value; it changes no property value.
     presentational_size_hints: u8,
+    // Zero is the default style's identity sentinel.
+    effective_zoom: f32,
     /// Initial values shared by every style built from one registry. An
     /// unspecified non-inherited property is not copied into `properties`; the
     /// accessors fall back to this table. That avoids hundreds of `BTreeMap`
@@ -505,6 +508,17 @@ fn accepted_presentational_size_hint(
 }
 
 impl ComputedStyle {
+    /// Product of the local zoom factors through this element. Keep the
+    /// declared values unscaled for inheritance and CSSOM serialization.
+    #[must_use]
+    pub fn effective_zoom(&self) -> f32 {
+        if self.effective_zoom == 0.0 {
+            1.0
+        } else {
+            self.effective_zoom
+        }
+    }
+
     /// The computed value of `property` on this element, or `None` when there
     /// is none to read.
     ///
@@ -2470,7 +2484,14 @@ fn compute_style_with_initials(
         })
     };
 
+    let parent_zoom = parent.map_or(1.0, ComputedStyle::effective_zoom);
+    let effective_zoom = match typed_properties.get("zoom").map(AsRef::as_ref) {
+        // Bound the accumulated product even for deeply nested magnification.
+        Some(TypedPropertyValue::Zoom(local)) => (parent_zoom * local).clamp(1e-6, 1e6),
+        _ => parent_zoom,
+    };
     ComputedStyle {
+        effective_zoom,
         properties: Arc::new(properties),
         typed_properties: Arc::new(typed_properties),
         inherited_properties,

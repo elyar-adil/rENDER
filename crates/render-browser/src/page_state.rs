@@ -91,6 +91,8 @@ type ScriptOrigin = (render_core::dom::NodeId, usize, Option<Url>);
 pub(super) struct PageState {
     pub(super) zoom: render_browser::model::PageZoom,
     pub(super) navigation: PageNavigation<CachedRequestHandle>,
+    pub(super) early: render_browser::pipeline::EarlyResources,
+    pub(super) early_epoch: Option<render_browser::cache::CacheEpoch>,
     pub(super) page: Page,
     pub(super) geometry_host: Option<render_browser::geometry::GeometryHandle>,
     /// This document's `localStorage` as of the last sync with the profile.
@@ -103,7 +105,11 @@ pub(super) struct PageState {
     /// Keys already submitted for this document. A failed stylesheet is not
     /// resubmitted on every paint; changing its URL creates a new key.
     pub(super) started_style_sheets: HashSet<ExternalStyleSheetKey>,
-    pub(super) style_batch: Option<(StylesheetFetchPlan, Vec<FetchResult>)>,
+    pub(super) style_batch: Option<(
+        StylesheetFetchPlan,
+        Vec<FetchResult>,
+        render_browser::pipeline::PreparedResources,
+    )>,
     /// Fetched webfont bodies waiting for the next full render. `Arc` keeps the
     /// render payload clone cheap; the worker drops each body from this map once
     /// it has decoded it.
@@ -246,6 +252,7 @@ pub(super) struct PageNavigation<H> {
 }
 
 pub(super) struct PendingNavigation<H> {
+    pub(super) stream: Option<Arc<render_browser::pipeline::NavigationStream>>,
     pub(super) requested_url: Url,
     pub(super) handle: H,
     /// Wall-clock anchor for stall reporting; a navigation or resource batch
@@ -315,6 +322,7 @@ impl<H> PageNavigation<H> {
 
     pub(super) fn begin(&mut self, requested_url: Url, handle: H) {
         self.pending = Some(PendingNavigation {
+            stream: None,
             requested_url,
             handle,
             since: Instant::now(),
@@ -439,6 +447,8 @@ impl PageState {
         Self {
             zoom: render_browser::model::PageZoom::default(),
             navigation: PageNavigation::new(source),
+            early: render_browser::pipeline::EarlyResources::default(),
+            early_epoch: None,
             page,
             geometry_host: None,
             storage_baseline: Vec::new(),
@@ -566,7 +576,18 @@ impl PageState {
         self.indexed_db_baseline = current;
     }
 
+    #[cfg(test)]
     pub(super) fn set_source(&mut self, source: PageSource) {
+        self.set_parsed_source(source, None);
+    }
+
+    pub(super) fn set_parsed_source(
+        &mut self,
+        source: PageSource,
+        parsed: Option<render_core::document::Document>,
+    ) {
+        self.early = render_browser::pipeline::EarlyResources::default();
+        self.early_epoch = None;
         self.cancel_style_sheets();
         self.cancel_scripts();
         // A document switch cancels every running CSS transition. Dispatch the
@@ -583,11 +604,11 @@ impl PageState {
             let _ = self.run_page_turns();
         }
         let html = page_html_with_probe(&source.html);
-        self.page = Page::with_options_and_url_unrendered(
-            &html,
-            page_options(),
-            &source.target.history_url(),
-        );
+        let document = parsed
+            .filter(|_| matches!(html, std::borrow::Cow::Borrowed(_)))
+            .unwrap_or_else(|| render_core::document::Document::parse(&html));
+        self.page =
+            Page::from_document_unrendered(document, page_options(), &source.target.history_url());
         self.script_origins.clear();
         self.script_events.clear();
         self.page
@@ -992,6 +1013,7 @@ impl PageState {
     }
 
     pub(super) fn cancel_pending(&mut self) {
+        self.early = render_browser::pipeline::EarlyResources::default();
         if let Some(pending) = self.navigation.take_pending() {
             pending.handle.cancel();
         }

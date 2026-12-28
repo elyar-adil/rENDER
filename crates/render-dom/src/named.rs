@@ -222,11 +222,7 @@ impl Dom {
         let mut position = Vec::new();
         let mut current = node;
         while let Some(parent) = self.parent(current) {
-            let index = self
-                .children(parent)
-                .and_then(|siblings| siblings.iter().position(|sibling| *sibling == current))
-                .unwrap_or(0);
-            position.push(index);
+            position.push(self.index_in_parent(current).expect("attached child"));
             current = parent;
         }
         position.reverse();

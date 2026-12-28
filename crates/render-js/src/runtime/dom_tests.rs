@@ -53,6 +53,24 @@ fn selector_snapshots_respect_scope_mutation_and_web_idl_conversion() {
 }
 
 #[test]
+fn relative_selectors_observe_sibling_moves_and_keep_old_snapshots() {
+    assert_eq!(
+        eval(
+            r"
+        var list = $('list'), two = $('two'), three = $('three');
+        var query = 'li:has(+ .item + #three)';
+        var before = list.querySelectorAll(query);
+        list.insertBefore(three, two);
+        var moved = list.querySelector(query) === null && three.nextElementSibling === two;
+        list.appendChild(three);
+        [ids(before), moved, ids(list.querySelectorAll(query))].join('|')
+    "
+        ),
+        "one|true|one"
+    );
+}
+
+#[test]
 fn document_and_html_elements_expose_event_handler_idl_attributes() {
     assert_eq!(
         eval(

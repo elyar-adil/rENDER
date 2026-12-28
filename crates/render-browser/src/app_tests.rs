@@ -2058,7 +2058,11 @@ fn attach_stylesheet_batch(app: &mut BrowserApp, tab: TabId, css: &str) {
         .iter()
         .map(|resource| Ok(stylesheet_response(resource, css)))
         .collect::<Vec<render_net::FetchResult>>();
-    page.style_batch = Some((plan, results));
+    page.style_batch = Some((
+        plan,
+        results,
+        render_browser::pipeline::PreparedResources::default(),
+    ));
     page.external_styles_generation = page.external_styles_generation.saturating_add(1);
 }
 
@@ -6482,6 +6486,10 @@ mod stale_scene_pair_tests;
 /// root range, while visible overflow still scrolls. No physical display is
 /// required for this application-level regression.
 #[test]
+#[allow(
+    clippy::float_cmp,
+    reason = "integer wheel deltas and bounds must be exact"
+)]
 fn root_wheel_does_not_scroll_unreachable_nested_overflow() {
     for scale in [1.0_f32, 1.5, 2.0] {
         for mode in ["auto", "hidden", "clip", "visible"] {
@@ -6520,6 +6528,10 @@ fn root_wheel_does_not_scroll_unreachable_nested_overflow() {
 }
 
 #[test]
+#[allow(
+    clippy::float_cmp,
+    reason = "integer wheel deltas and bounds must be exact"
+)]
 fn nested_wheel_consumes_inner_then_outer_then_root_with_real_worker() {
     let fonts = Arc::new(SystemFontBackend::load().unwrap());
     let worker_fonts = Arc::clone(&fonts);
@@ -6882,6 +6894,87 @@ fn first_paint_overlap_frame(early: bool) -> Vec<u32> {
         usize::from(!early)
     );
     page.frame.clone()
+}
+
+#[test]
+fn streaming_prepares_css_script_and_image_before_document_eof() {
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
+        31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    use std::io::Write;
+    use std::net::TcpListener;
+    let (mut app, tab, render_started) = first_paint_app();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/index", server.local_addr().unwrap())).unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let (mut doc, _) = server.accept().unwrap();
+        assert!(read_http_request(&mut doc).request_line.contains("/index"));
+        let head = "<!doctype html><title>Started</title><link rel=stylesheet href=/style><script defer src=/code></script><body><img loading=lazy src=/lazy><img src=/pic>";
+        let tail = "<p id=tail>End</p>";
+        write!(doc, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}", head.len()+tail.len()).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut seen = Vec::new();
+        let start = Instant::now();
+        while seen.len() < 3 {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "received {seen:?}"
+            );
+            let Ok((mut socket, _)) = server.accept() else {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            socket.set_nonblocking(false).unwrap();
+            let request = read_http_request(&mut socket);
+            let path = request.request_line.split_whitespace().nth(1).unwrap();
+            assert!(!seen.iter().any(|item| item == path));
+            seen.push(path.to_owned());
+            let (mime, body): (_, &[u8]) = match path {
+                "/style" => ("text/css", b"p{color:red}"),
+                "/code" => (
+                    "text/javascript",
+                    b"if(document.getElementById('tail'))document.title='Ran';",
+                ),
+                "/pic" => ("image/png", PNG),
+                _ => panic!("unexpected request {path}"),
+            };
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+            socket.write_all(body).unwrap();
+        }
+        wait.recv_timeout(Duration::from_secs(15)).unwrap();
+        doc.write_all(tail.as_bytes()).unwrap();
+        seen
+    });
+    app.start_network_navigation(tab, url);
+    let pending = app.pages[&tab].navigation.pending.as_ref().unwrap();
+    let prepared = pending.stream.as_ref().unwrap().prepared();
+    let start = Instant::now();
+    while prepared.ready_counts() != (1, 1, 1) {
+        assert!(
+            start.elapsed() < Duration::from_secs(12),
+            "ready {:?}",
+            prepared.ready_counts()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(render_started.try_recv().is_err());
+    assert_ne!(app.pages[&tab].navigation.committed().title, "Ran");
+    eprintln!(
+        "before HTML EOF: CSS parsed, JS compiled, image decoded in {:?}",
+        start.elapsed()
+    );
+    release.send(()).unwrap();
+    assert_eq!(peer.join().unwrap().len(), 3);
+    wait_first_paint(&mut app, tab, "Ran");
+    assert_eq!(
+        prepared.ready_counts(),
+        (0, 0, 0),
+        "all products must be reused"
+    );
+    assert_eq!(app.stylesheet_errors, 0);
 }
 
 #[test]

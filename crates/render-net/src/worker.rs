@@ -27,12 +27,14 @@ const MISSING_BATCH_RESULT_MESSAGE: &str = "batch worker ended without a result"
 const DEFAULT_QUEUE_CAPACITY: usize = 1024;
 
 type OperationId = u64;
+type Observer = Option<Arc<dyn crate::TransferObserver>>;
 
 enum Command {
     Fetch {
         // Boxed to keep the queued command small; the queue holds one command
         // per pending submission.
         request: Box<FetchRequest>,
+        observer: Observer,
         cancel: CancelToken,
         response: Sender<FetchResult>,
     },
@@ -80,6 +82,7 @@ struct Completion {
 
 #[derive(Debug)]
 struct TransferJob {
+    observer: Observer,
     operation_id: OperationId,
     index: Option<usize>,
     request: FetchRequest,
@@ -238,6 +241,7 @@ impl Default for NetworkWorkerConfig {
 /// Submitting work never performs network I/O on the caller's thread.
 #[derive(Clone, Debug)]
 pub struct NetworkWorker {
+    _clients: Arc<()>,
     events: SyncSender<Event>,
     /// The same transport handle the worker threads use. Keeping it here lets
     /// the UI replace the proxy without restarting the pool.
@@ -291,10 +295,13 @@ impl NetworkWorker {
         ));
         let (events, receiver) = mpsc::sync_channel(config.queue_capacity);
         let dispatcher_runtime = Arc::clone(&runtime);
+        let clients = Arc::new(());
+        let client_count = Arc::downgrade(&clients);
         thread::Builder::new()
             .name("render-net-dispatch".into())
             .spawn(move || {
                 Dispatcher {
+                    clients: client_count,
                     receiver,
                     runtime: dispatcher_runtime,
                 }
@@ -307,6 +314,8 @@ impl NetworkWorker {
             let transport = Arc::clone(&transport);
             if let Err(error) = thread::Builder::new()
                 .name(format!("render-net-worker-{index}"))
+                // Transfer observers may run the HTML or script parser.
+                .stack_size(64 * 1024 * 1024)
                 .spawn(move || {
                     TransferWorker {
                         transport,
@@ -321,7 +330,11 @@ impl NetworkWorker {
             }
         }
 
-        Ok(Self { events, transport })
+        Ok(Self {
+            events,
+            transport,
+            _clients: clients,
+        })
     }
 
     /// Replaces the proxy used by subsequent requests.
@@ -340,9 +353,20 @@ impl NetworkWorker {
     /// a genuinely full queue rejects the command promptly.
     #[must_use]
     pub fn submit(&self, request: FetchRequest) -> RequestHandle<FetchResult> {
+        self.submit_observed(request, None)
+    }
+
+    /// Queue an individual request with an optional per-transfer consumer.
+    #[must_use]
+    pub fn submit_observed(
+        &self,
+        request: FetchRequest,
+        observer: Option<Arc<dyn crate::TransferObserver>>,
+    ) -> RequestHandle<FetchResult> {
         let (response, receiver) = mpsc::channel();
         let cancel = CancelToken::default();
         self.enqueue(Command::Fetch {
+            observer,
             request: Box::new(request),
             cancel: cancel.clone(),
             response,
@@ -364,6 +388,7 @@ impl NetworkWorker {
     ) -> RequestHandle<FetchResult> {
         let (response, receiver) = mpsc::channel();
         self.enqueue(Command::Fetch {
+            observer: None,
             request: Box::new(request),
             cancel: cancel.clone(),
             response,
@@ -503,6 +528,7 @@ impl Operation {
 }
 
 struct FetchOperation {
+    observer: Observer,
     _permit: OperationPermit,
     request: FetchRequest,
     cancel: CancelToken,
@@ -621,6 +647,7 @@ impl BatchOperation {
             self.active < self.options.max_concurrency && !self.pending.is_empty();
         BatchSchedule::Job(
             Box::new(TransferJob {
+                observer: None,
                 operation_id,
                 index: Some(index),
                 request,
@@ -714,6 +741,7 @@ impl Scheduler {
         match command {
             Command::Fetch {
                 request,
+                observer,
                 cancel,
                 response,
             } => {
@@ -724,6 +752,7 @@ impl Scheduler {
                 self.operations.insert(
                     id,
                     Operation::Fetch(FetchOperation {
+                        observer,
                         _permit: permit,
                         request: *request,
                         cancel,
@@ -833,6 +862,7 @@ impl Scheduler {
                     fetch.scheduled = true;
                     let origin = Origin::from_url(&fetch.request.url);
                     let job = Box::new(TransferJob {
+                        observer: fetch.observer.take(),
                         operation_id: id,
                         index: None,
                         request: fetch.request.clone(),
@@ -908,13 +938,18 @@ impl Scheduler {
 }
 
 struct Dispatcher {
+    clients: std::sync::Weak<()>,
     receiver: Receiver<Event>,
     runtime: Arc<Runtime>,
 }
 
 impl Dispatcher {
     fn run(self) {
-        let Self { receiver, runtime } = self;
+        let Self {
+            receiver,
+            runtime,
+            clients,
+        } = self;
         let mut scheduler = Scheduler::default();
         loop {
             scheduler.cancel_cancelled();
@@ -928,6 +963,16 @@ impl Dispatcher {
             match receiver.recv_timeout(CANCELLATION_POLL_INTERVAL) {
                 Ok(Event::Command(command)) => scheduler.accept(&runtime, *command),
                 Ok(Event::Completion(completion)) => scheduler.complete(*completion),
+                // Idle transfer workers hold completion senders. They cannot
+                // disconnect until the dispatcher explicitly closes the queue.
+                Err(RecvTimeoutError::Timeout)
+                    if clients.strong_count() == 0
+                        && scheduler.operations.is_empty()
+                        && scheduler.waiting.is_empty() =>
+                {
+                    runtime.jobs.close();
+                    return;
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     scheduler.stop_all();
@@ -955,6 +1000,10 @@ impl TransferWorker {
         while let Some(job) = jobs.pop() {
             let result = if job.cancel.is_cancelled() {
                 Err(FetchError::Cancelled)
+            } else if let Some(observer) = job.observer {
+                transport
+                    .observed(observer)
+                    .fetch(&job.request, &job.cancel)
             } else {
                 transport.fetch(&job.request, &job.cancel)
             };
@@ -985,6 +1034,7 @@ mod tests {
 
     fn fetch_command(url: Url, response: mpsc::Sender<FetchResult>) -> Command {
         Command::Fetch {
+            observer: None,
             request: Box::new(FetchRequest::get(url)),
             cancel: CancelToken::default(),
             response,

@@ -180,7 +180,9 @@ fn fixed_flex_horizontal_extras(style: &ComputedStyle) -> Option<(f32, f32)> {
 
 fn plain_fixed_flex_style(style: &ComputedStyle) -> bool {
     use render_css::properties::{Float, Position};
-    crate::solver::resolve::position(Some(style)) == Position::Static
+    // The shortcut reads raw px values, so zoomed boxes need normal resolution.
+    style.effective_zoom().to_bits() == 1.0_f32.to_bits()
+        && crate::solver::resolve::position(Some(style)) == Position::Static
         && !is_rtl(Some(style))
         && style
             .get("writing-mode")

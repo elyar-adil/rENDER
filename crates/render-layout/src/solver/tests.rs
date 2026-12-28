@@ -106,6 +106,40 @@ fn intrinsic_sizing_observation_preserves_layout_and_ordered_diagnostics() {
 }
 
 #[test]
+fn zoom_scales_lengths_once_and_preserves_containing_block_percentages() {
+    let (parsed, styles, layout) = pipeline(
+        "<!doctype html><main><div id=a>hello</div><div id=b></div><div id=c></div></main>",
+        "html,body,main,div {display:block;margin:0}
+         main {zoom:50%;width:400px;margin:auto;font-size:20px;line-height:30px}
+         #a {width:calc(100% - 20px);padding-left:1em}
+         #b {zoom:2;width:50%;height:2rem}
+         #c {width:10vw;height:1em}",
+        600.0,
+    );
+    let rect = |id| fragment(&layout, find(&parsed.dom, id)).rect;
+    assert_eq!(rect("main").origin.x, 200.0);
+    assert_eq!(rect("#a").size.width, 200.0);
+    assert_eq!(rect("#b").size.width, 100.0);
+    assert_eq!(rect("#b").size.height, 32.0);
+    assert_eq!(rect("#c").size.width, 30.0);
+    assert_eq!(rect("#c").size.height, 10.0);
+    let child = &styles[&find(&parsed.dom, "#a")];
+    assert_eq!(child.typed("zoom").unwrap().to_css(), "1");
+    assert_eq!(child.effective_zoom(), 0.5);
+    let (text, rect) = layout
+        .fragments
+        .iter()
+        .find_map(|f| match &f.kind {
+            FragmentKind::Text(text) => Some((text, f.rect)),
+            FragmentKind::Box(_) => None,
+        })
+        .unwrap();
+    assert_eq!(text.font_size, 10.0);
+    assert_eq!(rect.size.height, 15.0);
+    assert_eq!(rect.origin.x, 210.0);
+}
+
+#[test]
 fn inline_text_uses_computed_font_size_and_line_height() {
     let (_, _, layout) = pipeline(
         "<!doctype html><body><p id='large'>hello</p></body>",

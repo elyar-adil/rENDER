@@ -727,15 +727,6 @@ impl Dom {
         )
     }
 
-    /// The index of `node` among its parent's children, or `None` when it has no
-    /// parent.
-    pub(crate) fn index_in_parent(&self, node: NodeId) -> Option<usize> {
-        let parent = self.parent(node)?;
-        self.children(parent)?
-            .iter()
-            .position(|candidate| *candidate == node)
-    }
-
     fn index_or_zero(&self, node: NodeId) -> usize {
         self.index_in_parent(node).unwrap_or(0)
     }

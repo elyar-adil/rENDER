@@ -378,6 +378,9 @@ impl LengthPercentage {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LengthResolutionContext {
+    /// Scale absolute and viewport units. Font metrics, container dimensions
+    /// and percentage bases are already supplied in layout coordinates.
+    pub zoom: f32,
     pub percentage_basis: Option<f32>,
     pub font_size: f32,
     pub root_font_size: f32,
@@ -405,6 +408,7 @@ pub struct LengthResolutionContext {
 impl Default for LengthResolutionContext {
     fn default() -> Self {
         Self {
+            zoom: 1.0,
             percentage_basis: None,
             font_size: 16.0,
             root_font_size: 16.0,
@@ -498,10 +502,18 @@ fn resolve_length(
     let (small_inline, small_block) = logical(small_width, small_height);
     let (large_inline, large_block) = logical(large_width, large_height);
     let (dynamic_inline, dynamic_block) = logical(dynamic_width, dynamic_height);
-    let container_width = context.container_width.unwrap_or(small_width);
-    let container_height = context.container_height.unwrap_or(small_height);
-    let container_inline = context.container_inline_size.unwrap_or(small_inline);
-    let container_block = context.container_block_size.unwrap_or(small_block);
+    let container_width = context
+        .container_width
+        .unwrap_or(small_width * context.zoom);
+    let container_height = context
+        .container_height
+        .unwrap_or(small_height * context.zoom);
+    let container_inline = context
+        .container_inline_size
+        .unwrap_or(small_inline * context.zoom);
+    let container_block = context
+        .container_block_size
+        .unwrap_or(small_block * context.zoom);
 
     let factor = match length.unit {
         LengthUnit::Px => 1.0,
@@ -557,6 +569,23 @@ fn resolve_length(
         LengthUnit::Cqb => container_block / 100.0,
         LengthUnit::Cqmin => container_inline.min(container_block) / 100.0,
         LengthUnit::Cqmax => container_inline.max(container_block) / 100.0,
+    };
+    let factor = match length.unit {
+        LengthUnit::Em
+        | LengthUnit::Ex
+        | LengthUnit::Cap
+        | LengthUnit::Ch
+        | LengthUnit::Ic
+        | LengthUnit::Rem
+        | LengthUnit::Lh
+        | LengthUnit::Rlh
+        | LengthUnit::Cqw
+        | LengthUnit::Cqh
+        | LengthUnit::Cqi
+        | LengthUnit::Cqb
+        | LengthUnit::Cqmin
+        | LengthUnit::Cqmax => factor,
+        _ => factor * context.zoom,
     };
     let resolved = length.value * factor;
     if resolved.is_finite() {
@@ -1682,6 +1711,7 @@ pub enum TypedPropertyValue {
     ObjectFit(ObjectFit),
     ObjectPosition(ObjectPosition),
     Opacity(f32),
+    Zoom(f32),
     Size(Size),
     MaxSize(MaxSize),
     Inset(AutoLengthPercentage),
@@ -1752,6 +1782,7 @@ impl TypedPropertyValue {
             Self::ObjectFit(_) => "object-fit",
             Self::ObjectPosition(_) => "object-position",
             Self::Opacity(_) => "opacity",
+            Self::Zoom(_) => "zoom",
             Self::Size(_) => "size",
             Self::MaxSize(_) => "max-size",
             Self::Inset(_) => "inset",
@@ -1821,9 +1852,10 @@ impl TypedPropertyValue {
             Self::Contain(value) => value.to_css(),
             Self::ObjectFit(value) => value.as_str().to_owned(),
             Self::ObjectPosition(value) => value.to_css(),
-            Self::Opacity(value) | Self::FlexGrow(value) | Self::FlexShrink(value) => {
-                format_number(*value)
-            }
+            Self::Opacity(value)
+            | Self::Zoom(value)
+            | Self::FlexGrow(value)
+            | Self::FlexShrink(value) => format_number(*value),
             Self::Size(value) | Self::MaxSize(MaxSize::Size(value)) => value.to_css(),
             Self::MaxSize(MaxSize::None) => "none".to_owned(),
             Self::Inset(value) | Self::Margin(value) => value.to_css(),
@@ -2143,6 +2175,7 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "object-fit",
     "object-position",
     "opacity",
+    "zoom",
     "width",
     "height",
     "min-width",
@@ -2447,6 +2480,7 @@ fn parse_property<'i>(
         "contain" => parse_containment(input).map(TypedPropertyValue::Contain),
         "object-fit" => parse_keyword(input, ObjectFit::parse).map(TypedPropertyValue::ObjectFit),
         "object-position" => parse_object_position(input).map(TypedPropertyValue::ObjectPosition),
+        "zoom" => parse_zoom(input).map(TypedPropertyValue::Zoom),
         "opacity" => parse_opacity(input).map(TypedPropertyValue::Opacity),
         "flex-direction" => {
             parse_keyword(input, FlexDirection::parse).map(TypedPropertyValue::FlexDirection)
@@ -4273,6 +4307,23 @@ fn parse_length_percentage<'i>(
     }
 }
 
+fn parse_zoom<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, f32> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Ok(1.0);
+    }
+    let parsed = parse_top_numeric(input)?;
+    let value = evaluate_scalar(&parsed.node).ok_or_else(|| input.new_custom_error(()))?;
+    if value < 0.0 && parsed.function.is_none() {
+        return Err(input.new_custom_error(()));
+    }
+    // CSS Viewport 1 treats a zero zoom as 1. Math functions are clamped
+    // to the non-negative range at computed-value time.
+    Ok(if value <= 0.0 { 1.0 } else { value })
+}
+
 fn parse_opacity<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, f32> {
     let location = input.current_source_location();
     let parsed = parse_top_numeric(input)?;
@@ -5766,6 +5817,21 @@ mod tests {
         assert_eq!(parse("opacity", "-0.5").to_css(), "0");
         assert_eq!(parse("opacity", "calc(2 * 25%)").to_css(), "0.5");
         assert_eq!(parse("opacity", "min(80%, 0% + 50%)").to_css(), "0.5");
+    }
+
+    #[test]
+    fn zoom_accepts_nonnegative_factors_and_percentages() {
+        for (css, expected) in [
+            ("normal", "1"),
+            ("0", "1"),
+            ("80%", "0.8"),
+            ("calc(3 / 2)", "1.5"),
+        ] {
+            assert_eq!(parse("zoom", css).to_css(), expected);
+        }
+        for css in ["-1", "-25%", "5px", "1 2"] {
+            assert!(parse_typed_property("zoom", css).unwrap().is_err());
+        }
     }
 
     #[test]

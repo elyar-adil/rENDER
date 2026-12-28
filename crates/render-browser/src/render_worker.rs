@@ -9,8 +9,8 @@ use render_browser::font_faces::FontFetchPlan;
 use render_browser::font_faces::SystemFontFaceInstaller;
 use render_browser::resources::StylesheetFetchPlan;
 use render_browser::resources::StylesheetResourceDiagnostic;
-use render_browser::resources::apply_stylesheet_batch;
-use render_browser::resources::apply_stylesheet_batch_rematched;
+use render_browser::resources::apply_stylesheet_batch_prepared;
+use render_browser::resources::apply_stylesheet_batch_rematched_prepared;
 use render_browser::resources::plan_external_style_sheets;
 use render_browser::worker::RenderCancellation;
 use render_browser::worker::RenderFailure;
@@ -76,7 +76,11 @@ pub(super) struct FullPageRenderPayload {
     /// independently of a tab's DOM revision (which restarts at 1 on load).
     pub(super) document_serial: u64,
     pub(super) external_style_sheets: ExternalStyleSheets,
-    pub(super) style_batch: Option<(StylesheetFetchPlan, Vec<FetchResult>)>,
+    pub(super) style_batch: Option<(
+        StylesheetFetchPlan,
+        Vec<FetchResult>,
+        render_browser::pipeline::PreparedResources,
+    )>,
     /// Fetched webfont bodies waiting to be decoded by the render worker.
     pub(super) font_resources: Arc<HashMap<Url, Arc<[u8]>>>,
     pub(super) discover_external_styles: bool,
@@ -203,7 +207,7 @@ pub(super) fn process_page_render(
             font_loader.begin_document((job.identity.tab_id, document_serial));
             let installed_fonts = font_loader.install_fetched_map(&font_resources);
             let (style_sheets, applied_style_sheets, style_events, style_diagnostics) =
-                if let Some((plan, results)) = style_batch {
+                if let Some((plan, results, prepared)) = style_batch {
                     // Page scripts mutate the DOM while a large stylesheet is
                     // in flight, so the plan's revision routinely lags the
                     // snapshot. Re-plan against the snapshot (which already
@@ -212,14 +216,14 @@ pub(super) fn process_page_render(
                     // styled, and the coordinator's next cycle covers any
                     // brand-new links.
                     let application = if plan.revision == document.dom().revision() {
-                        apply_stylesheet_batch(&document, &plan, results)
+                        apply_stylesheet_batch_prepared(&document, &plan, results, &prepared)
                     } else {
                         let fresh = plan_external_style_sheets(
                             &document,
                             &base_url,
                             DocumentRenderOptions::default().document_limits,
                         );
-                        apply_stylesheet_batch_rematched(&fresh, &plan, results)
+                        apply_stylesheet_batch_rematched_prepared(&fresh, &plan, results, &prepared)
                     };
                     // A follow-up batch contains only newly discovered links.
                     // Keep earlier sheets whose owner and URL still exist in

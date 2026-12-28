@@ -181,6 +181,22 @@ pub fn apply_stylesheet_batch(
     plan: &StylesheetFetchPlan,
     results: Vec<FetchResult>,
 ) -> StylesheetBatchApplication {
+    apply_stylesheet_batch_prepared(
+        document,
+        plan,
+        results,
+        &crate::pipeline::PreparedResources::default(),
+    )
+}
+
+/// Apply in source order, adopting any work completed during the transfer.
+#[must_use]
+pub fn apply_stylesheet_batch_prepared(
+    document: &Document,
+    plan: &StylesheetFetchPlan,
+    results: Vec<FetchResult>,
+    prepared: &crate::pipeline::PreparedResources,
+) -> StylesheetBatchApplication {
     let mut application = StylesheetBatchApplication {
         revision: plan.revision,
         style_sheets: ExternalStyleSheets::default(),
@@ -212,7 +228,7 @@ pub fn apply_stylesheet_batch(
     let result_count = results.len();
     for (resource, result) in plan.resources.iter().zip(results) {
         match result {
-            Ok(response) => apply_response(resource, response, &mut application),
+            Ok(response) => apply_response(resource, response, &mut application, prepared),
             Err(error) => {
                 application.failed.push(resource.key.clone());
                 application.diagnostics.push(resource_diagnostic(
@@ -261,16 +277,27 @@ pub fn apply_stylesheet_batch(
 /// the current slot (re-keyed to the current owner), a slot without a match
 /// stays pending for the next discovery cycle, and a result whose link
 /// disappeared is dropped.
-///
-/// # Panics
-///
-/// Never panics: the `expect` when consuming a matched result guards an
-/// element proven present by the preceding `position` search.
 #[must_use]
 pub fn apply_stylesheet_batch_rematched(
     plan: &StylesheetFetchPlan,
     fetched_for: &StylesheetFetchPlan,
     results: Vec<FetchResult>,
+) -> StylesheetBatchApplication {
+    apply_stylesheet_batch_rematched_prepared(
+        plan,
+        fetched_for,
+        results,
+        &crate::pipeline::PreparedResources::default(),
+    )
+}
+
+/// Apply in source order, adopting any work completed during the transfer.
+#[must_use]
+pub fn apply_stylesheet_batch_rematched_prepared(
+    plan: &StylesheetFetchPlan,
+    fetched_for: &StylesheetFetchPlan,
+    results: Vec<FetchResult>,
+    prepared: &crate::pipeline::PreparedResources,
 ) -> StylesheetBatchApplication {
     let mut application = StylesheetBatchApplication {
         revision: plan.revision,
@@ -302,25 +329,19 @@ pub fn apply_stylesheet_batch_rematched(
         let matched = pending.iter().position(|(url, result)| {
             result.is_some() && url.as_ref() == Some(&resource.key.requested_url)
         });
-        match matched {
-            Some(index) => {
-                let result = pending[index]
-                    .1
-                    .take()
-                    .expect("matched pending result is present");
-                match result {
-                    Ok(response) => apply_response(resource, response, &mut application),
-                    Err(error) => {
-                        application.failed.push(resource.key.clone());
-                        application.diagnostics.push(resource_diagnostic(
-                            resource,
-                            StylesheetDiagnosticSeverity::Error,
-                            StylesheetDiagnosticCode::Transport,
-                            format!("stylesheet transfer failed: {error}"),
-                        ));
-                    }
+        match matched.and_then(|index| pending[index].1.take()) {
+            Some(result) => match result {
+                Ok(response) => apply_response(resource, response, &mut application, prepared),
+                Err(error) => {
+                    application.failed.push(resource.key.clone());
+                    application.diagnostics.push(resource_diagnostic(
+                        resource,
+                        StylesheetDiagnosticSeverity::Error,
+                        StylesheetDiagnosticCode::Transport,
+                        format!("stylesheet transfer failed: {error}"),
+                    ));
                 }
-            }
+            },
             None => application.diagnostics.push(StylesheetResourceDiagnostic {
                 owner: Some(resource.key.owner),
                 source_order: Some(resource.source_order),
@@ -341,6 +362,7 @@ fn apply_response(
     resource: &StylesheetFetch,
     response: FetchResponse,
     application: &mut StylesheetBatchApplication,
+    prepared: &crate::pipeline::PreparedResources,
 ) {
     if response.requested_url != resource.key.requested_url {
         application.failed.push(resource.key.clone());
@@ -392,12 +414,10 @@ fn apply_response(
         Some(_) => {}
     }
 
-    let transport_charset = response
-        .content_type
-        .as_ref()
-        .and_then(|content_type| content_type.charset.as_deref());
-    let decoded = decode_css_bytes(&response.body, transport_charset);
-    for issue in decoded.issues {
+    let parsed = prepared
+        .take_css(&response)
+        .unwrap_or_else(|| parse_response(&response));
+    for issue in parsed.issues {
         application.diagnostics.push(resource_diagnostic(
             resource,
             StylesheetDiagnosticSeverity::Warning,
@@ -405,45 +425,62 @@ fn apply_response(
             issue.message,
         ));
     }
-
-    let mut sheet = parse_stylesheet(&decoded.text);
-    absolutize_background_urls(&mut sheet, &response.final_url);
-    for diagnostic in &sheet.diagnostics {
-        application.diagnostics.push(resource_diagnostic(
-            resource,
-            StylesheetDiagnosticSeverity::Warning,
-            StylesheetDiagnosticCode::CssSyntax,
-            format!(
-                "CSS parse diagnostic at {}:{}: {}",
-                diagnostic.line, diagnostic.column, diagnostic.message
-            ),
-        ));
-    }
-    let (font_faces, font_face_problems) = parse_font_faces(&decoded.text);
-    for problem in font_face_problems {
-        application.diagnostics.push(resource_diagnostic(
-            resource,
-            StylesheetDiagnosticSeverity::Warning,
-            StylesheetDiagnosticCode::CssSyntax,
-            format!("@font-face diagnostic at {problem}"),
-        ));
-    }
-    let parser_diagnostic_count = sheet.diagnostics.len();
+    let parser_diagnostic_count = parsed.sheet.diagnostics.len();
     let final_url = response.final_url;
     application.style_sheets.insert_parsed_with_base(
         resource.key.clone(),
-        sheet,
-        font_faces,
+        parsed.sheet,
+        parsed.faces,
         final_url.clone(),
     );
     application.loaded.push(LoadedStylesheet {
         source_order: resource.source_order,
         key: resource.key.clone(),
         final_url,
-        encoding: decoded.encoding.name().to_owned(),
+        encoding: parsed.encoding,
         byte_len: response.body.len(),
         parser_diagnostic_count,
     });
+}
+
+pub(crate) struct ParsedCss {
+    sheet: render_core::css::stylesheet::StyleSheet,
+    faces: render_core::font_face::FontFaceSheet,
+    encoding: String,
+    issues: Vec<DecodeIssue>,
+}
+
+pub(crate) fn parse_response(response: &FetchResponse) -> ParsedCss {
+    let transport_charset = response
+        .content_type
+        .as_ref()
+        .and_then(|content_type| content_type.charset.as_deref());
+    let decoded = decode_css_bytes(&response.body, transport_charset);
+    let mut issues = decoded.issues;
+    let mut sheet = parse_stylesheet(&decoded.text);
+    absolutize_background_urls(&mut sheet, &response.final_url);
+    for diagnostic in &sheet.diagnostics {
+        issues.push(DecodeIssue {
+            code: StylesheetDiagnosticCode::CssSyntax,
+            message: format!(
+                "CSS parse diagnostic at {}:{}: {}",
+                diagnostic.line, diagnostic.column, diagnostic.message
+            ),
+        });
+    }
+    let (faces, problems) = parse_font_faces(&decoded.text);
+    for problem in problems {
+        issues.push(DecodeIssue {
+            code: StylesheetDiagnosticCode::CssSyntax,
+            message: format!("@font-face diagnostic at {problem}"),
+        });
+    }
+    ParsedCss {
+        sheet,
+        faces,
+        encoding: decoded.encoding.name().to_owned(),
+        issues,
+    }
 }
 
 fn absolutize_background_urls(
@@ -482,7 +519,9 @@ fn absolutize_css_urls(value: &str, base_url: &Url) -> String {
                     .and_then(|reference| reference.strip_suffix('\''))
             })
             .unwrap_or(reference);
-        if let Ok(url) = base_url.join(reference) {
+        if !reference.trim().is_empty()
+            && let Ok(url) = base_url.join(reference)
+        {
             output.push_str("url(\"");
             output.push_str(url.as_str());
             output.push_str("\")");
@@ -1064,6 +1103,9 @@ mod tests {
     #[test]
     fn css_url_references_resolve_against_the_final_stylesheet_url() {
         let base = Url::parse("https://cdn.example/assets/css/main.css").expect("base URL");
+        for empty in ["url()", "url(\"\")", "url(' ')"] {
+            assert_eq!(absolutize_css_urls(empty, &base), empty);
+        }
         let value = "url( ../images/logo.png ) url('/icons/site.svg')";
 
         assert_eq!(

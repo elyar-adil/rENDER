@@ -1679,7 +1679,6 @@ impl<'a> Builder<'a> {
         if functions.is_empty() {
             return None;
         }
-        let font_size = style_font_size(style);
         let viewport = self.fragments.viewport;
         // The first function is the outermost mapping: M = F1 × F2 × … × Fn.
         let mut matrix = Transform2D::default();
@@ -1687,7 +1686,7 @@ impl<'a> Builder<'a> {
             matrix = matrix.then(&transform_function_matrix(
                 function,
                 border_rect,
-                font_size,
+                style,
                 viewport,
                 node,
                 self.dom,
@@ -1715,7 +1714,7 @@ impl<'a> Builder<'a> {
             + resolve_transform_length(
                 &origin.0,
                 border_rect.size.width,
-                font_size,
+                style,
                 viewport,
                 node,
                 self.dom,
@@ -1725,7 +1724,7 @@ impl<'a> Builder<'a> {
             + resolve_transform_length(
                 &origin.1,
                 border_rect.size.height,
-                font_size,
+                style,
                 viewport,
                 node,
                 self.dom,
@@ -2705,7 +2704,7 @@ impl<'a> Builder<'a> {
             resolve_transform_length(
                 value,
                 free,
-                style_font_size(style),
+                style,
                 self.fragments.viewport,
                 fragment.source,
                 self.dom,
@@ -4959,7 +4958,7 @@ fn fragment_stacking_context(
 fn transform_function_matrix(
     function: &TransformFunction,
     border_rect: PhysicalRect,
-    font_size: f32,
+    style: &ComputedStyle,
     viewport: PhysicalSize,
     node: Option<NodeId>,
     dom: Option<&Dom>,
@@ -4971,14 +4970,14 @@ fn transform_function_matrix(
             skew_x: *c,
             skew_y: *b,
             scale_y: *d,
-            translate_x: *e,
-            translate_y: *f,
+            translate_x: *e * style.effective_zoom(),
+            translate_y: *f * style.effective_zoom(),
         },
         TransformFunction::Translate(x, y) => Transform2D {
             translate_x: resolve_transform_length(
                 x,
                 border_rect.size.width,
-                font_size,
+                style,
                 viewport,
                 node,
                 dom,
@@ -4987,7 +4986,7 @@ fn transform_function_matrix(
             translate_y: resolve_transform_length(
                 y,
                 border_rect.size.height,
-                font_size,
+                style,
                 viewport,
                 node,
                 dom,
@@ -5025,7 +5024,7 @@ fn transform_function_matrix(
 fn resolve_transform_length(
     value: &LengthPercentage,
     basis: f32,
-    font_size: f32,
+    style: &ComputedStyle,
     viewport: PhysicalSize,
     node: Option<NodeId>,
     dom: Option<&Dom>,
@@ -5033,7 +5032,9 @@ fn resolve_transform_length(
 ) -> f32 {
     let mut context = LengthResolutionContext {
         percentage_basis: Some(basis),
-        font_size,
+        zoom: style.effective_zoom(),
+        font_size: style_font_size(style) * style.effective_zoom(),
+        root_font_size: 16.0 * style.effective_zoom(),
         viewport_width: viewport.width,
         viewport_height: viewport.height,
         ..LengthResolutionContext::default()

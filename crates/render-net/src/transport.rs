@@ -24,6 +24,19 @@ use crate::{DEFAULT_PER_ORIGIN_CONCURRENCY, ORIGINS_BEFORE_TOTAL_CEILING};
 
 mod content_encoding;
 
+/// Optional per-transfer delivery. A prefix is provisional until the final
+/// result is accepted. Coalesced followers may receive only the completion.
+pub trait TransferObserver: Send + Sync + fmt::Debug {
+    fn wants_body(&self) -> bool {
+        false
+    }
+    fn on_body(&self, _url: &Url, _status: u16, _headers: &[Header], _body: &[u8]) {}
+    fn on_response(&self, _response: &FetchResponse) {}
+}
+
+type Observer = Option<Arc<dyn TransferObserver>>;
+const PREVIEW_LIMIT: usize = 256 * 1024;
+
 /// Minimum average body throughput once [`FetchConfig::body_idle_timeout`]
 /// has elapsed.
 ///
@@ -51,6 +64,14 @@ const H2_MAX_INLINE_BODY: usize = 60 * 1024;
 /// Cooperative cancellation shared by a request and its caller.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
+
+impl ContentType {
+    /// Parse the first response Content-Type field as for a completed fetch.
+    #[must_use]
+    pub fn from_headers(headers: &[Header]) -> Option<Self> {
+        header_text(headers, "content-type").and_then(parse_content_type)
+    }
+}
 
 impl CancelToken {
     /// Requests cancellation. Blocking socket operations observe this at their
@@ -1343,11 +1364,12 @@ impl H2Pool {
         headers: &[(String, String)],
         body: Option<&[u8]>,
         cancel: &CancelToken,
+        observer: Option<&dyn TransferObserver>,
     ) -> Result<H2Response, H2AttemptError> {
         let mut attempt = 0;
         loop {
             let entry = self.entry_for(origin, config, cancel)?;
-            match send_h2_request(&entry, config, method, url, headers, body, cancel) {
+            match send_h2_request(&entry, config, method, url, headers, body, cancel, observer) {
                 Ok(response) => return Ok(response),
                 Err(failure) => {
                     if failure.evict {
@@ -1452,6 +1474,7 @@ fn is_h2_forbidden_header(name: &str) -> bool {
 
 #[allow(
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     reason = "send and the polling read loop share one stream id and one set of deadlines"
 )]
 fn send_h2_request(
@@ -1462,6 +1485,7 @@ fn send_h2_request(
     headers: &[(String, String)],
     body: Option<&[u8]>,
     cancel: &CancelToken,
+    observer: Option<&dyn TransferObserver>,
 ) -> Result<H2Response, H2Failure> {
     let authority = H2Origin::from_url(url).map_or_else(
         || url.host_str().unwrap_or_default().to_owned(),
@@ -1531,6 +1555,10 @@ fn send_h2_request(
     let mut body_started = Instant::now();
     let mut last_progress = Instant::now();
     let mut last_body_len = 0_usize;
+    let observer = observer.filter(|o| o.wants_body());
+    let mut prefix = Vec::new();
+    let mut fields = Vec::new();
+    let mut next_preview = 1;
 
     loop {
         if cancel.is_cancelled() {
@@ -1594,12 +1622,58 @@ fn send_h2_request(
                 }
                 Err(error) => stream_error = Some(error),
             }
+            if observer.is_some()
+                && completed.is_none()
+                && prefix.len() < PREVIEW_LIMIT
+                && let Some((headers, bytes)) = connection.response_in_progress(stream_id)
+                && bytes.len() > prefix.len()
+            {
+                if fields.is_empty() {
+                    fields = headers
+                        .iter()
+                        .map(|field| Header {
+                            name: String::from_utf8_lossy(&field.name).into_owned(),
+                            value: field.value.clone(),
+                        })
+                        .collect();
+                }
+                prefix.extend_from_slice(&bytes[prefix.len()..bytes.len().min(PREVIEW_LIMIT)]);
+            }
+            let status = connection.response_status(stream_id);
             // A timed-out read must hand the connection to a queued sender or
             // another poller. An unfair unlock followed by immediate lock
             // reacquisition can starve the second request until both peers'
             // deadlines expire (the server may await its HEADERS before
             // responding on the first stream).
             H2ConnectionGuard::unlock_fair(connection);
+            // Never decode content or run an embedder while holding the
+            // shared connection. Bound retries for a drip-fed coded stream.
+            if let (Some(observer), Some(status)) = (observer, status)
+                && prefix.len() >= next_preview
+            {
+                let coding = header_text(&fields, "content-encoding");
+                if let Some(coding) = coding {
+                    next_preview = prefix.len().saturating_mul(2);
+                    if fields
+                        .iter()
+                        .filter(|h| h.name.eq_ignore_ascii_case("content-encoding"))
+                        .count()
+                        == 1
+                    {
+                        let bytes = content_encoding::preview(
+                            &prefix,
+                            coding,
+                            PREVIEW_LIMIT.min(config.max_body_bytes),
+                        );
+                        observer.on_body(url, status, &fields, &bytes);
+                    } else {
+                        next_preview = usize::MAX;
+                    }
+                } else {
+                    next_preview = prefix.len() + 1;
+                    observer.on_body(url, status, &fields, &prefix);
+                }
+            }
         }
 
         if let Some(response) = completed {
@@ -1738,6 +1812,7 @@ pub struct HttpTransport {
     /// duplicate subresources the same way: a page that links the same
     /// stylesheet from several partials must not download it once per link.
     coalescer: Arc<RequestCoalescer>,
+    observer: Observer,
 }
 
 /// One in-flight request that later identical requests can wait on.
@@ -1967,6 +2042,7 @@ impl HttpTransport {
             })),
             h2,
             coalescer: Arc::default(),
+            observer: None,
         }
     }
 
@@ -1988,6 +2064,7 @@ impl HttpTransport {
             })),
             h2,
             coalescer: Arc::default(),
+            observer: None,
         }
     }
 
@@ -2031,6 +2108,7 @@ impl HttpTransport {
             })),
             h2,
             coalescer: Arc::default(),
+            observer: None,
         }
     }
 
@@ -2053,6 +2131,7 @@ impl HttpTransport {
             })),
             h2,
             coalescer: Arc::default(),
+            observer: None,
         }
     }
 
@@ -2069,6 +2148,15 @@ impl HttpTransport {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (state.agent.clone(), state.implicit_proxy, state.has_proxy)
+    }
+
+    /// Attach a consumer to this clone, sharing all pools with the original.
+    #[must_use]
+    pub fn observed(&self, observer: Arc<dyn TransferObserver>) -> Self {
+        Self {
+            observer: Some(observer),
+            ..self.clone()
+        }
     }
 
     /// Performs one bounded HTTP(S) request or `data:` URL decode.
@@ -2088,6 +2176,11 @@ impl HttpTransport {
         let started = Instant::now();
         let outcome = self.fetch_coalesced(request, cancel);
         self.report(request, started, &outcome);
+        if let (Some(observer), Ok(response)) = (&self.observer, &outcome)
+            && !cancel.is_cancelled()
+        {
+            observer.on_response(response);
+        }
         outcome
     }
 
@@ -2321,10 +2414,16 @@ impl HttpTransport {
             if let Some(last) = redirect_chain.last_mut() {
                 *last = final_url.clone();
             }
-            let content_type = header_text(&headers, "content-type").and_then(parse_content_type);
+            let content_type = ContentType::from_headers(&headers);
             let body = match response {
                 HopResponse::Http1(response) => {
-                    self.read_bounded_body(response.into_body().into_reader(), cancel)?
+                    self.read_bounded_body(response.into_body().into_reader(), cancel, |body| {
+                        if let Some(observer) = &self.observer
+                            && observer.wants_body()
+                        {
+                            observer.on_body(&final_url, status.as_u16(), &headers, body);
+                        }
+                    })?
                 }
                 // A HEAD or 304 can describe the coded representation without
                 // carrying it. Preserve those headers for cache revalidation.
@@ -2389,10 +2488,16 @@ impl HttpTransport {
             && let Some(origin) = H2Origin::from_url(url)
             && !self.h2.is_http1_only(&origin)
         {
-            match self
-                .h2
-                .send(&origin, &self.config, method, url, headers, body, cancel)
-            {
+            match self.h2.send(
+                &origin,
+                &self.config,
+                method,
+                url,
+                headers,
+                body,
+                cancel,
+                self.observer.as_deref(),
+            ) {
                 Ok(response) => return Ok(HopResponse::Http2(response)),
                 Err(H2AttemptError::FallbackHttp1(_reason)) => {
                     // The probe completed and the server chose HTTP/1.1 (or
@@ -2507,6 +2612,7 @@ impl HttpTransport {
         &self,
         reader: impl Read + Send + 'static,
         cancel: &CancelToken,
+        mut progress: impl FnMut(&[u8]),
     ) -> Result<Vec<u8>, FetchError> {
         let idle_timeout = self.config.effective_body_idle_timeout();
         // Apply backpressure even when a decoder can outpace the consumer.
@@ -2575,6 +2681,7 @@ impl HttpTransport {
                 break Err(FetchError::BodyLimitExceeded { limit });
             }
             body.extend_from_slice(&chunk);
+            progress(&body);
             let elapsed = started.elapsed();
             if elapsed > idle_timeout {
                 let elapsed_seconds = usize::try_from(elapsed.as_secs()).unwrap_or(usize::MAX);
@@ -3066,7 +3173,7 @@ mod tests {
                 entered,
                 release: blocked,
             };
-            let _ = finished.send(transport.read_bounded_body(reader, &token));
+            let _ = finished.send(transport.read_bounded_body(reader, &token, |_| {}));
         });
         started.recv_timeout(Duration::from_secs(5)).unwrap();
         cancel.cancel();
@@ -3872,6 +3979,66 @@ mod tests {
             .iter()
             .find(|field| field.name == name.as_bytes())
             .map(|field| field.value.as_slice())
+    }
+
+    #[test]
+    fn h2_delivers_decoded_prefix_before_final_data() {
+        #[derive(Debug)]
+        struct Prefix(std::sync::mpsc::Sender<Vec<u8>>);
+        impl super::TransferObserver for Prefix {
+            fn wants_body(&self) -> bool {
+                true
+            }
+            fn on_body(&self, _: &Url, status: u16, headers: &[super::Header], bytes: &[u8]) {
+                assert_eq!(status, 200);
+                assert_eq!(
+                    ContentType::from_headers(headers).unwrap().media_type,
+                    "text/html"
+                );
+                self.0.send(bytes.to_vec()).unwrap();
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (address, server) = spawn_tls_server(
+            test_server_config(&["h2"]),
+            vec![Box::new(move |stream, config| {
+                let mut server = TestH2Server::new(stream, &config);
+                assert_eq!(server.handshake().as_deref(), Some("h2"));
+                let (id, _) = server.read_request();
+                let fields = [
+                    HeaderField::new(":status", "200"),
+                    HeaderField::new("content-type", "text/html; charset=utf-8"),
+                    HeaderField::new("content-encoding", "gzip"),
+                ];
+                let block = server.encoder.encode(&fields);
+                server.write_frame(&Frame::headers(id, false, true, None, block));
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                encoder.write_all(b"<link href=/style>").unwrap();
+                encoder.flush().unwrap();
+                let cut = encoder.get_ref().len();
+                server.write_frame(&Frame::data(id, false, encoder.get_ref().clone()));
+                server.drain_window_updates(2);
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    b"<link href=/style>"
+                );
+                encoder.write_all(b"<p>tail").unwrap();
+                server.write_frame(&Frame::data(
+                    id,
+                    true,
+                    encoder.finish().unwrap()[cut..].to_vec(),
+                ));
+                server.drain_window_updates(1);
+            })],
+        );
+        let url = Url::parse(&format!("https://127.0.0.1:{}/", address.port())).unwrap();
+        let response = test_transport()
+            .observed(Arc::new(Prefix(tx)))
+            .fetch(&FetchRequest::get(url), &CancelToken::default())
+            .unwrap();
+        assert_eq!(response.body, b"<link href=/style><p>tail");
+        server.join().unwrap();
     }
 
     #[test]

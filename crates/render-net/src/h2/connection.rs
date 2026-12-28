@@ -511,6 +511,11 @@ impl<S: Read + Write> H2Connection<S> {
             .and_then(|stream| stream.response_status)
     }
 
+    pub(crate) fn response_in_progress(&self, id: StreamId) -> Option<(&[HeaderField], &[u8])> {
+        let stream = self.streams.get(&id)?;
+        Some((&stream.response_headers, &stream.body))
+    }
+
     /// Bytes of response body accepted so far for `stream_id`.
     #[must_use]
     pub fn response_body_len(&self, stream_id: StreamId) -> Option<usize> {

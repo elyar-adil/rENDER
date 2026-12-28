@@ -221,8 +221,86 @@ fn normalize_newlines(input: &str) -> Cow<'_, str> {
     Cow::Owned(output)
 }
 
+/// A document parser that keeps the open-element stack, insertion modes and
+/// tokenizer across deliveries. Resource callbacks see attached HTML elements
+/// only. The final document owns the same DOM and node identities.
+pub struct DocumentParser {
+    builder: Option<TreeBuilder<'static>>,
+    input: String,
+    previous_cr: bool,
+    retry_at: usize,
+}
+
+impl DocumentParser {
+    #[must_use]
+    pub fn new(scripting_enabled: bool) -> Self {
+        let mut builder = TreeBuilder::new("");
+        builder.scripting_disabled = !scripting_enabled;
+        Self {
+            builder: Some(builder),
+            input: String::new(),
+            previous_cr: false,
+            retry_at: 0,
+        }
+    }
+
+    /// Feed a decoded chunk, normalizing CRLF across chunk boundaries.
+    pub fn push(&mut self, chunk: &str, mut resource: impl FnMut(&Dom, NodeId)) {
+        if chunk.is_empty() {
+            return;
+        }
+        let chunk = if self.previous_cr {
+            chunk.strip_prefix('\n').unwrap_or(chunk)
+        } else {
+            chunk
+        };
+        self.previous_cr = chunk.ends_with('\r');
+        let start = self.input.len();
+        self.input.push_str(&normalize_newlines(chunk));
+        if self.input.len() < self.retry_at {
+            return;
+        }
+        let Some(index) = self.input[start..].rfind('>') else {
+            return;
+        };
+        let end = start + index + 1;
+        let Some(builder) = self.builder.take() else {
+            return;
+        };
+        let mut builder = builder.with_input(&self.input[..end]);
+        builder.advance(usize::MAX, false, &mut resource);
+        // Bound repeated scans of a very long, still-open token.
+        let pending = end - builder.tokenizer.offset();
+        self.retry_at = if pending > 16 * 1024 {
+            end.saturating_add(pending)
+        } else {
+            0
+        };
+        self.builder = Some(builder.with_input(""));
+    }
+
+    /// Verify that tentative decoding agreed with the final response.
+    #[must_use]
+    pub fn matches_source(&self, source: &str) -> bool {
+        self.input == normalize_newlines(source)
+    }
+
+    /// Deliver the only real EOF, including any final unterminated token.
+    #[must_use]
+    pub fn finish(mut self, mut resource: impl FnMut(&Dom, NodeId)) -> ParseOutput {
+        let mut builder = self
+            .builder
+            .take()
+            .unwrap_or_else(|| TreeBuilder::new(""))
+            .with_input(&self.input);
+        builder.advance(usize::MAX, true, &mut resource);
+        builder.into_output()
+    }
+}
+
 struct TreeBuilder<'a> {
     tokenizer: Tokenizer<'a>,
+    resource: Option<NodeId>,
     dom: Dom,
     open_elements: Vec<NodeId>,
     mode: InsertionMode,
@@ -316,6 +394,7 @@ impl<'a> TreeBuilder<'a> {
     fn new(input: &'a str) -> Self {
         Self {
             tokenizer: Tokenizer::new(input),
+            resource: None,
             dom: Dom::new(),
             open_elements: Vec::new(),
             mode: InsertionMode::Initial,
@@ -432,7 +511,18 @@ impl<'a> TreeBuilder<'a> {
         // whether the context element is itself a form or merely sits inside one.
     }
 
+    fn with_input(self, input: &str) -> TreeBuilder<'_> {
+        TreeBuilder {
+            tokenizer: self.tokenizer.with_input(input),
+            ..self
+        }
+    }
+
     fn run(&mut self, max_nodes: usize) {
+        self.advance(max_nodes, true, &mut |_, _| {});
+    }
+
+    fn advance(&mut self, max_nodes: usize, last: bool, resource: &mut impl FnMut(&Dom, NodeId)) {
         while self.dom.node_count() <= max_nodes {
             // The very first token of a fragment can already be a CDATA
             // section when its context is an SVG or MathML element.
@@ -451,7 +541,13 @@ impl<'a> TreeBuilder<'a> {
                 self.process_body_text(data);
                 continue;
             }
-            let token = self.tokenizer.next();
+            let token = if last {
+                self.tokenizer.next()
+            } else if let Some(token) = self.tokenizer.next_streaming() {
+                token
+            } else {
+                break;
+            };
             // Only the immediately following token can lose a leading LF
             // after pre, listing, or textarea, even if that token is ignored.
             if !matches!(token, Token::Character(_)) {
@@ -462,6 +558,9 @@ impl<'a> TreeBuilder<'a> {
                 if self.process(&token) == Action::Consumed {
                     break;
                 }
+            }
+            if let Some(node) = self.resource.take() {
+                resource(&self.dom, node);
             }
             if is_eof {
                 break;
@@ -3620,6 +3719,14 @@ impl<'a> TreeBuilder<'a> {
         }
         self.apply_attributes(element, tag);
         let element = self.attach_element(element, push)?;
+        if self.template_modes.is_empty()
+            && matches!(
+                tag.name.as_str(),
+                "link" | "script" | "img" | "base" | "meta"
+            )
+        {
+            self.resource = Some(element);
+        }
         self.associate_from_form_element_pointer(element);
         Some(element)
     }

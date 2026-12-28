@@ -3,7 +3,7 @@
 use super::{
     BrowserApp, FetchResult, ModulePhase, RuntimeLimits, ScriptBatchPreparation, ScriptFetchPlan,
 };
-use render_browser::scripts::prepare_script_sources;
+use render_browser::scripts::prepare_script_sources_with_resources;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 
 type Compiled = (ScriptFetchPlan, ScriptBatchPreparation);
@@ -14,6 +14,7 @@ pub(crate) struct CompileJob {
     pub phase: Option<ModulePhase>,
     pub results: Vec<FetchResult>,
     pub limits: RuntimeLimits,
+    pub prepared: render_browser::pipeline::PreparedResources,
 }
 
 impl CompileJob {
@@ -24,7 +25,13 @@ impl CompileJob {
                 .absorb_module_results(&phase.requests, self.results, &self.limits);
             phase.preparation
         } else {
-            prepare_script_sources(self.plan.revision, &self.plan, self.results, &self.limits)
+            prepare_script_sources_with_resources(
+                self.plan.revision,
+                &self.plan,
+                self.results,
+                &self.limits,
+                &self.prepared,
+            )
         };
         (self.plan, preparation)
     }

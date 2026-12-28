@@ -94,7 +94,9 @@ use render_browser::gpu_presenter::GpuPresenter;
 use render_browser::images::ImageBatchApplication;
 use render_browser::images::ImageDiagnosticSeverity;
 use render_browser::images::ImageFetchPlan;
+#[cfg(test)]
 use render_browser::images::apply_image_batch;
+use render_browser::images::apply_image_batch_prepared;
 use render_browser::images::plan_images_with_styles_and_context;
 use render_browser::model::TabIntent;
 use render_browser::model::TabModel;
@@ -102,6 +104,7 @@ use render_browser::model::{PageZoom, TabId};
 use render_browser::navigation::NavigationIntent;
 use render_browser::navigation::NavigationTarget;
 use render_browser::navigation::intent_from_address;
+use render_browser::pipeline::{EarlyResources, NavigationStream, ResourceKind};
 use render_browser::resources::StylesheetDiagnosticSeverity;
 use render_browser::resources::StylesheetFetchPlan;
 use render_browser::resources::plan_external_style_sheets;
@@ -2860,8 +2863,22 @@ impl BrowserApp {
             .for_document_navigation()
             .with_accept("text/html,text/plain;q=0.8,*/*;q=0.1");
         let request = self.cookies.decorate_request(request);
-        let handle = self.submit_cached_fetch(request);
+        let stream = NavigationStream::new(
+            url.clone(),
+            self.network.clone(),
+            self.cookies.snapshot(),
+            Some(&self.http_cache),
+            Self::runtime_limits(),
+        );
+        let handle = self.submit_cached_observed(request, Some(stream.clone()));
         self.begin_network_navigation(id, url, handle);
+        if let Some(pending) = self
+            .pages
+            .get_mut(&id)
+            .and_then(|page| page.navigation.pending.as_mut())
+        {
+            pending.stream = Some(stream);
+        }
     }
 
     /// Starts a form submission as a navigation that adds a history entry for
@@ -2961,6 +2978,14 @@ impl BrowserApp {
     }
 
     pub(super) fn submit_cached_fetch(&mut self, request: FetchRequest) -> CachedRequestHandle {
+        self.submit_cached_observed(request, None)
+    }
+
+    fn submit_cached_observed(
+        &mut self,
+        request: FetchRequest,
+        observer: Option<Arc<dyn render_net::TransferObserver>>,
+    ) -> CachedRequestHandle {
         let epoch = self.http_cache.epoch();
         let now = Instant::now();
         match self.http_cache.lookup(&request, now) {
@@ -2970,7 +2995,7 @@ impl BrowserApp {
                     .http_cache
                     .revalidation_request(&request, now)
                     .unwrap_or_else(|| request.clone());
-                self.submit_with_queue_full_backoff(submitted_request, epoch)
+                self.submit_with_queue_full_backoff(submitted_request, epoch, observer)
             }
         }
     }
@@ -2989,8 +3014,17 @@ impl BrowserApp {
         &mut self,
         request: FetchRequest,
         epoch: CacheEpoch,
+        observer: Option<Arc<dyn render_net::TransferObserver>>,
     ) -> CachedRequestHandle {
-        let handle = self.network.submit(request.clone());
+        let handle = self.network.submit_observed(request.clone(), observer);
+        Self::adopt_request(request, epoch, handle)
+    }
+
+    fn adopt_request(
+        request: FetchRequest,
+        epoch: CacheEpoch,
+        handle: render_net::RequestHandle<FetchResult>,
+    ) -> CachedRequestHandle {
         match handle.try_recv() {
             Err(TryRecvError::Empty) => CachedRequestHandle::pending(request, epoch, handle),
             Err(TryRecvError::Disconnected) => {
@@ -3002,9 +3036,51 @@ impl BrowserApp {
             Ok(result) => CachedRequestHandle {
                 request,
                 epoch,
-                state: CachedRequestState::Ready(Box::new(Some(result))),
+                state: CachedRequestState::Received(Box::new(Some(result))),
             },
         }
+    }
+
+    fn submit_document_batch(
+        &mut self,
+        id: TabId,
+        requests: Vec<FetchRequest>,
+        kind: impl Fn(usize) -> ResourceKind,
+    ) -> CachedBatchHandle {
+        let epoch = self.http_cache.epoch();
+        let mut handles = Vec::with_capacity(requests.len());
+        let mut accept = None;
+        for (index, request) in requests.into_iter().enumerate() {
+            let Some(page) = self.pages.get_mut(&id) else {
+                break;
+            };
+            if page.early_epoch.is_some_and(|old| old != epoch) {
+                page.early = EarlyResources::default();
+                page.early_epoch = None;
+            }
+            if index == 0 {
+                accept.clone_from(&request.accept);
+            }
+            let handle = if let Some(handle) = page.early.claim(&request) {
+                Self::adopt_request(request, epoch, handle)
+            } else {
+                let observer = if index < 32 && kind(index) != ResourceKind::Image {
+                    page.early
+                        .prepared
+                        .observer(kind(index), Self::runtime_limits())
+                } else {
+                    None
+                };
+                self.submit_cached_observed(request, observer)
+            };
+            handles.push(handle);
+        }
+        if let Some(accept) = accept
+            && let Some(page) = self.pages.get_mut(&id)
+        {
+            page.early.discard(&accept);
+        }
+        CachedBatchHandle::new(handles)
     }
 
     pub(super) fn submit_cached_batch(&mut self, requests: Vec<FetchRequest>) -> CachedBatchHandle {
@@ -3051,6 +3127,16 @@ impl BrowserApp {
     }
 
     pub(super) fn install_source(&mut self, id: TabId, source: PageSource, loading: bool) {
+        self.install_document(id, source, loading, None);
+    }
+
+    fn install_document(
+        &mut self,
+        id: TabId,
+        source: PageSource,
+        loading: bool,
+        stream: Option<Arc<NavigationStream>>,
+    ) {
         if id == self.tabs.active_id() {
             self.dismiss_popup();
             self.invalidate_native_input();
@@ -3069,7 +3155,10 @@ impl BrowserApp {
         if let Some(page) = self.pages.get_mut(&id) {
             page.sync_local_storage(&mut self.storage);
             page.sync_indexed_db(&mut self.storage);
-            page.set_source(source);
+            let (document, early) = stream.map(|s| s.finish()).unwrap_or_default();
+            page.set_parsed_source(source, document);
+            page.early = early;
+            page.early_epoch = Some(self.http_cache.epoch());
             page.restore_local_storage(&self.storage);
             page.restore_indexed_db(&self.storage);
             page.sync_committed_title();
@@ -3171,7 +3260,7 @@ impl BrowserApp {
                 .map(|request| self.cookies.decorate_request(request))
                 .collect::<Vec<_>>()
         };
-        let handle = self.submit_cached_batch(requests);
+        let handle = self.submit_document_batch(id, requests, |_| ResourceKind::Css);
         if let Some(page) = self.pages.get_mut(&id) {
             page.pending_style_sheets = Some(PendingStyleSheets {
                 plan,
@@ -3200,7 +3289,11 @@ impl BrowserApp {
         module_preparation: Option<ScriptBatchPreparation>,
     ) {
         let module_requests = module_preparation.as_ref().map(|_| requests.clone());
-        let handle = self.submit_cached_batch(requests);
+        let handle = if module_preparation.is_none() {
+            self.submit_document_batch(id, requests, |index| plan.resource_kind(index))
+        } else {
+            self.submit_cached_batch(requests)
+        };
         let Some(page) = self.pages.get_mut(&id) else {
             handle.cancel();
             return;
@@ -3418,7 +3511,7 @@ impl BrowserApp {
         if plan.is_empty() {
             return;
         }
-        let handle = self.submit_cached_batch(requests);
+        let handle = self.submit_document_batch(id, requests, |_| ResourceKind::Image);
         if let Some(page) = self.pages.get_mut(&id) {
             page.pending_images = Some(PendingImages {
                 plan,
@@ -3644,10 +3737,11 @@ impl BrowserApp {
                 .pages
                 .get_mut(&id)
                 .and_then(|page| page.navigation.take_pending())
-                .map(|pending| pending.requested_url);
-            if let Some(requested_url) = requested_url {
+                .map(|pending| (pending.requested_url, pending.stream));
+            if let Some((requested_url, stream)) = requested_url {
+                let stream = stream.filter(|_| completion.epoch == self.http_cache.epoch());
                 let result = self.finish_cached_fetch(completion);
-                self.finish_network_navigation(id, requested_url, result);
+                self.finish_network_navigation(id, requested_url, result, stream);
             }
         }
         for (id, completions) in completed_style_sheets {
@@ -3676,6 +3770,7 @@ impl BrowserApp {
         id: TabId,
         requested_url: Url,
         result: FetchResult,
+        stream: Option<Arc<NavigationStream>>,
     ) {
         let response = match result {
             Ok(response) => response,
@@ -3698,12 +3793,24 @@ impl BrowserApp {
             }
             let _history_result = page.history.replace(HistoryEntry::new(final_url.clone()));
         }
-        match source_from_network_response(&response) {
+        let source = if let Some(html) = stream.as_ref().and_then(|s| s.source()) {
+            Ok(PageSource {
+                html,
+                title: final_url
+                    .host_str()
+                    .unwrap_or(final_url.as_str())
+                    .to_owned(),
+                target: NavigationTarget::Url(final_url.clone()),
+            })
+        } else {
+            source_from_network_response(&response)
+        };
+        match source {
             Ok(source) => {
                 if response.status.is_success() && self.pages.contains_key(&id) {
                     self.activity.record(&final_url);
                 }
-                self.install_source(id, source, true);
+                self.install_document(id, source, true, stream);
             }
             Err(message) => self.install_source(
                 id,
@@ -3725,7 +3832,7 @@ impl BrowserApp {
                 eprintln!("browser cookie rejected: {}", issue.message);
             }
         }
-        page.style_batch = Some((pending.plan, results));
+        page.style_batch = Some((pending.plan, results, page.early.prepared.clone()));
         page.external_styles_generation = page.external_styles_generation.saturating_add(1);
 
         if id == self.tabs.active_id() {
@@ -3800,6 +3907,7 @@ impl BrowserApp {
             }
         }
         let job = compiler::CompileJob {
+            prepared: page.early.prepared.clone(),
             plan: pending.plan,
             phase: pending.module_phase,
             results,
@@ -3931,12 +4039,13 @@ impl BrowserApp {
                     // multiply one warning by the number of in-flight images.
                     diagnostics: Vec::new(),
                 };
-                let application = apply_image_batch(
+                let application = apply_image_batch_prepared(
                     page.page.document(),
                     &subset,
                     results,
                     &mut page.images,
                     ImageLimits::default(),
+                    &page.early.prepared,
                 );
                 if complete {
                     page.pending_images = None;

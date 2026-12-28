@@ -16,6 +16,7 @@ use std::sync::mpsc::TryRecvError;
 #[derive(Debug)]
 pub(super) enum CachedRequestState {
     Ready(Box<Option<FetchResult>>),
+    Received(Box<Option<FetchResult>>),
     Pending(RequestHandle<FetchResult>),
     /// The network worker rejected the submission because its command queue
     /// was full. The request is parked here and resubmitted from the event
@@ -78,13 +79,15 @@ impl CachedRequestHandle {
         match &self.state {
             CachedRequestState::Pending(handle) => handle.cancel(),
             CachedRequestState::Deferred(deferred) => deferred.cancel.cancel(),
-            CachedRequestState::Ready(_) => {}
+            CachedRequestState::Ready(_) | CachedRequestState::Received(_) => {}
         }
     }
 
     pub(super) fn try_recv(&mut self) -> Result<CachedFetchResult, TryRecvError> {
         let result = match &mut self.state {
-            CachedRequestState::Ready(value) => value.take().ok_or(TryRecvError::Disconnected)?,
+            CachedRequestState::Ready(value) | CachedRequestState::Received(value) => {
+                value.take().ok_or(TryRecvError::Disconnected)?
+            }
             // Deferred work stays pending from the receiver's point of view;
             // it only becomes receivable after `retry_deferred` resubmits it.
             CachedRequestState::Deferred(_) => return Err(TryRecvError::Empty),
@@ -133,7 +136,7 @@ impl CachedRequestHandle {
                     cancel: deferred.cancel.clone(),
                 }))
             }
-            Ok(result) => CachedRequestState::Ready(Box::new(Some(result))),
+            Ok(result) => CachedRequestState::Received(Box::new(Some(result))),
         };
         true
     }

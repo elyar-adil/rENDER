@@ -161,6 +161,13 @@ impl HttpCache {
         self.epoch
     }
 
+    pub(crate) fn known_resources(&self) -> std::collections::HashSet<(String, Option<String>)> {
+        self.entries
+            .keys()
+            .map(|key| (key.fetch_url.clone(), key.accept.clone()))
+            .collect()
+    }
+
     /// Returns the number of retained in-memory responses.
     #[must_use]
     pub fn entry_count(&self) -> usize {

@@ -509,7 +509,16 @@ impl Page {
         options: PageOptions,
         document_url: &Url,
     ) -> Self {
-        let document = Document::parse(html);
+        Self::from_document_unrendered(Document::parse(html), options, document_url)
+    }
+
+    /// Install a completed parse in a new realm, preserving its node identities.
+    #[must_use]
+    pub fn from_document_unrendered(
+        document: Document,
+        options: PageOptions,
+        document_url: &Url,
+    ) -> Self {
         let mut runtime =
             JsRuntime::with_limits_and_url(document.dom(), options.runtime_limits, document_url);
         let canvas = crate::canvas::CanvasHandle::default();

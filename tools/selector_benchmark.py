@@ -33,13 +33,16 @@ function measure(query, count) {
 const first = feed.firstElementChild;
 measure(function () { return feed.querySelector('.card') === first ? 1 : 0; }, FIRST_COUNT);
 measure(function () { return feed.querySelectorAll('li:first-child,li:last-child').length; }, REPEATS);
+measure(function () { return feed.querySelectorAll('li + li').length; }, REPEATS);
+measure(function () { return feed.querySelectorAll('li:has(+ li)').length; }, REPEATS);
 const checks = [
     feed.querySelector(':scope > li') === first,
     feed.querySelectorAll(':scope > .card').length === ROWS,
     first.matches(':scope'),
     first.closest('ul:scope') === null,
     first.closest('ul') === feed,
-    document.createElement('span').matches(':only-child')
+    document.createElement('span').matches(':only-child'),
+    feed.querySelectorAll('li:has(+ li + li)').length === ROWS - 2
 ];
 document.getElementById('result').textContent = JSON.stringify([results,checks]);
 </script>""".replace("FIRST_COUNT", str(repeats * FIRST_MULTIPLIER))
@@ -47,7 +50,7 @@ document.getElementById('result').textContent = JSON.stringify([results,checks])
     )
 
 
-def run(name, binary, root, repeats):
+def run(name, binary, root, rows, repeats):
     source = (root / "feed.html").as_uri()
     if name == "chrome":
         args = ["--headless", "--disable-background-networking", "--no-first-run",
@@ -70,12 +73,13 @@ def run(name, binary, root, repeats):
     if not match:
         raise RuntimeError(f"{name} failed to produce results")
     samples, checks = json.loads(match[1])
-    counts = [repeats * FIRST_MULTIPLIER, repeats]
-    if [hits for hits, _ in samples] != [counts[0], counts[1] * 2]:
+    counts = [repeats * FIRST_MULTIPLIER, repeats, repeats, repeats]
+    adjacent = repeats * (rows - 1)
+    if [hits for hits, _ in samples] != [counts[0], counts[1] * 2, adjacent, adjacent]:
         raise ValueError(f"{name} returned incorrect query results: {samples}")
     if any(ms <= 0 for _, ms in samples):
         raise ValueError("increase --repeats to resolve sub-timer samples")
-    if name != "baseline" and checks != [True] * 6:
+    if name != "baseline" and checks != [True] * 7:
         raise ValueError(f"{name} failed selector checks: {checks}")
     return checks, [ms * 1000 / count for (_, ms), count in zip(samples, counts)]
 
@@ -100,13 +104,12 @@ def main():
         (root / "feed.html").write_text(page(args.rows, args.repeats), encoding="utf-8")
         for index in range(args.rounds):
             for key, path in engines[::1 if index % 2 == 0 else -1]:
-                checks, pair = run(key, path, root, args.repeats)
+                checks, samples = run(key, path, root, args.rows, args.repeats)
                 results[key]["checks"] = checks
-                results[key]["samples_us"].append(pair)
+                results[key]["samples_us"].append(samples)
     for result in results.values():
-        first, edges = zip(*result["samples_us"])
-        result["median_us"] = {"first_match": statistics.median(first),
-                               "list_edges": statistics.median(edges)}
+        keys = ("first_match", "list_edges", "adjacent", "has_adjacent")
+        result["median_us"] = dict(zip(keys, map(statistics.median, zip(*result["samples_us"]))))
     print(json.dumps({"rows": args.rows, "first_repeats": args.repeats * FIRST_MULTIPLIER,
                       "edge_repeats": args.repeats, "results": results}, indent=2))
 

@@ -38,7 +38,7 @@ pub use diagnostics::{FetchEvent, FetchObserver, FetchPhase, NullObserver, Stder
 pub use transport::{
     ByteRange, CacheValidators, CancelToken, ContentType, FetchConfig, FetchError, FetchRequest,
     FetchResponse, FetchResult, Header, HttpMethod, HttpProxyConfig, HttpStatus, HttpTransport,
-    ProxyConfigError, ProxyConfigErrorKind, RedirectResponse,
+    ProxyConfigError, ProxyConfigErrorKind, RedirectResponse, TransferObserver,
 };
 pub use worker::{NetworkWorker, NetworkWorkerConfig, RequestHandle, queue_full_message};
 

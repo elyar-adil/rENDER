@@ -424,7 +424,8 @@ details > summary:first-of-type { display: list-item; }
    list cannot drift apart. Hiding them here is also what keeps a `<title>`'s
    text and a `<style>`'s CSS out of the page's text layout. The rule matches
    by local name, which is the case the SVG namespace uses. */
-svg { display: inline-block; overflow: hidden; }
+/* A zero-specificity default lets SVG presentation attributes win. */
+:where(svg) { display: inline-block; overflow: hidden; }
 clipPath, defs, desc, linearGradient, marker, mask, metadata, pattern,
 radialGradient, script, style, title { display: none; }
 "#;
@@ -744,6 +745,9 @@ fn presentational_hint_declarations(
     // An `svg` element is sized by its own geometry attributes. The resolution
     // is shared with the rasteriser so the box and the pixels agree.
     if element.namespace == Namespace::Svg && element.local_name == "svg" {
+        if let Some(display) = attribute("display") {
+            hints.push(declaration("display", display.to_owned()));
+        }
         let geometry = svg_geometry(element);
         if let Some(width) = geometry.used_width() {
             hints.push(declaration("width", format!("{width}px")));
@@ -1327,7 +1331,12 @@ impl Document {
     /// [`NOSCRIPT_HIDDEN_WHILE_SCRIPTING`].
     #[must_use]
     pub fn parse_with_scripting(html: &str, scripting_enabled: bool) -> Self {
-        let parsed = parse_document_with_scripting(html, scripting_enabled);
+        Self::from_parsed(parse_document_with_scripting(html, scripting_enabled))
+    }
+
+    /// Adopt a completed streaming parse without rebuilding its tree.
+    #[must_use]
+    pub fn from_parsed(parsed: crate::html::ParseOutput) -> Self {
         Self {
             dom: parsed.dom,
             html_errors: parsed.errors,
@@ -3741,6 +3750,20 @@ impl<'a> StyleDiscoveryState<'a> {
     }
 }
 
+/// Resolve one just-inserted link with the same media and type checks as discovery.
+#[must_use]
+pub fn streaming_stylesheet_url(node: NodeId, element: &ElementData, base: &Url) -> Option<Url> {
+    let href = attribute(element, "href")?;
+    if href.len() > DocumentLimits::default().max_external_style_url_bytes
+        || !is_stylesheet_link(element)
+        || !style_eligibility(node, element, &mut Vec::new(), &MatchContext::default())
+            .is_eligible()
+    {
+        return None;
+    }
+    resolve_style_url(Some(base), href)
+}
+
 fn is_stylesheet_link(element: &ElementData) -> bool {
     attribute(element, "rel").is_some_and(|rel| {
         rel.split_ascii_whitespace()
@@ -4121,8 +4144,13 @@ mod tests {
             ],
         );
         // Unreachable abandoned fragments must not enlarge the scrollport.
-        assert_eq!(tree.scrollable_content_size.width, 800.0);
-        assert_eq!(tree.scrollable_content_size.height, 700.0);
+        assert_eq!(
+            tree.scrollable_content_size,
+            crate::layout::PhysicalSize {
+                width: 800.0,
+                height: 700.0
+            }
+        );
         let metrics = super::element_metrics_from_layout(&tree);
         assert_eq!(metrics.len(), 1);
         let actual = &metrics[&live.as_u64()];
@@ -6541,6 +6569,25 @@ mod tests {
             "actual" => run(),
             _ => panic!("unknown benchmark mode"),
         }
+    }
+
+    #[test]
+    #[allow(clippy::float_cmp, reason = "integer geometry with no margins")]
+    fn svg_display_attribute_removes_sprite_from_flow_and_yields_to_author_css() {
+        let document = Document::parse(
+            "<!doctype html><style>body{margin:0} #visible{display:block}</style>
+             <svg id=hidden display=none><symbol id=icon></symbol></svg>
+             <svg id=visible display=none width=24 height=12></svg>",
+        );
+        let output = document.render_reference(DocumentRenderOptions::default());
+        assert_eq!(typed_css(&document, &output, "#hidden", "display"), "none");
+        let hidden = target_id(document.dom(), "#hidden");
+        let visible = target_id(document.dom(), "#visible");
+        let fragments = || output.layout.fragments.reachable_fragments();
+        assert!(!fragments().any(|f| f.source == Some(hidden)));
+        let icon = fragments().find(|f| f.source == Some(visible)).unwrap();
+        assert_eq!(icon.rect.origin.y, 0.0);
+        assert_eq!(icon.rect.size.width, 24.0);
     }
 
     #[test]

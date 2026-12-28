@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::error::Error;
 use std::fmt;
+use std::num::NonZeroUsize;
 
 mod clone;
 mod document;
@@ -427,7 +428,9 @@ impl NodeKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Node {
     id: NodeId,
-    parent: Option<NodeId>,
+    // One-based position leaves a niche for None. This link takes the same
+    // space as Option<NodeId> on 64-bit targets and also locates either sibling.
+    parent: Option<(NodeId, NonZeroUsize)>,
     children: Vec<NodeId>,
     kind: NodeKind,
     /// The node document (DOM §4.4): the document that created this node or
@@ -443,7 +446,10 @@ impl Node {
 
     #[must_use]
     pub const fn parent(&self) -> Option<NodeId> {
-        self.parent
+        match self.parent {
+            Some((id, _)) => Some(id),
+            None => None,
+        }
     }
 
     #[must_use]
@@ -666,7 +672,7 @@ impl Dom {
         for node in other.nodes {
             self.nodes.push(Node {
                 id: shift(node.id),
-                parent: node.parent.map(shift),
+                parent: node.parent.map(|(id, position)| (shift(id), position)),
                 children: node.children.into_iter().map(shift).collect(),
                 kind: shift_kind(node.kind, shift),
                 owner: shift(node.owner),
@@ -889,23 +895,33 @@ impl Dom {
         self.node(node).map(Node::children)
     }
 
+    fn index_in_parent(&self, node: NodeId) -> Option<usize> {
+        Some(self.node(node)?.parent?.1.get() - 1)
+    }
+
     #[must_use]
     pub fn next_sibling(&self, node: NodeId) -> Option<NodeId> {
-        let parent = self.parent(node)?;
-        let siblings = self.children(parent)?;
-        let index = siblings.iter().position(|candidate| *candidate == node)?;
-        siblings.get(index + 1).copied()
+        let (parent, position) = self.node(node)?.parent?;
+        self.children(parent)?.get(position.get()).copied()
     }
 
     #[must_use]
     pub fn previous_sibling(&self, node: NodeId) -> Option<NodeId> {
-        let parent = self.parent(node)?;
-        let siblings = self.children(parent)?;
-        let index = siblings.iter().position(|candidate| *candidate == node)?;
-        index
-            .checked_sub(1)
-            .and_then(|previous| siblings.get(previous))
+        let (parent, position) = self.node(node)?.parent?;
+        self.children(parent)?
+            .get(position.get().checked_sub(2)?)
             .copied()
+    }
+
+    /// A splice shifts only the suffix. Appending a child updates one link.
+    fn relink_children_from(&mut self, parent: NodeId, start: usize) {
+        let parent_index = parent.index().expect("known parent");
+        for index in start..self.nodes[parent_index].children.len() {
+            let child = self.nodes[parent_index].children[index]
+                .index()
+                .expect("known child");
+            self.nodes[child].parent = Some((parent, NonZeroUsize::new(index + 1).unwrap()));
+        }
     }
 
     /// Whether `node` is connected: its shadow-including root is the document
@@ -1283,7 +1299,14 @@ impl Dom {
             .index()
             .ok_or_else(|| DomError::not_found("insertion parent is outside arena capacity"))?;
         // DOM §4.2.3 "insert", step 4: a fragment gives up its children first.
-        if matches!(self.kind(node)?, NodeKind::DocumentFragment) {
+        if matches!(self.kind(node)?, NodeKind::DocumentFragment) && self.ranges.is_empty() {
+            // All children leave together. Avoid shifting and relinking the
+            // entire remaining fragment after every single removal.
+            self.node_mut(node)?.children.clear();
+            for child in &insertion_nodes {
+                self.node_mut(*child)?.parent = None;
+            }
+        } else if matches!(self.kind(node)?, NodeKind::DocumentFragment) {
             for insertion_node in &insertion_nodes {
                 self.detach_without_revision(*insertion_node);
             }
@@ -1309,31 +1332,16 @@ impl Dom {
             }
         }
         let insertion_index = match effective_reference {
-            Some(reference) => self
-                .node(parent)
-                .and_then(|parent_node| {
-                    parent_node
-                        .children
-                        .iter()
-                        .position(|candidate| *candidate == reference)
-                })
-                .ok_or_else(|| {
-                    DomError::not_found("reference node disappeared during insertion")
-                })?,
-            None => self
-                .node(parent)
-                .map_or(0, |parent_node| parent_node.children.len()),
+            Some(reference) => self.index_in_parent(reference).ok_or_else(|| {
+                DomError::not_found("reference node disappeared during insertion")
+            })?,
+            None => self.nodes[parent_index].children.len(),
         };
-
-        for (offset, insertion_node) in insertion_nodes.iter().copied().enumerate() {
-            let insertion_node_index = insertion_node
-                .index()
-                .ok_or_else(|| DomError::not_found("inserted node is outside arena capacity"))?;
-            self.nodes[parent_index]
-                .children
-                .insert(insertion_index + offset, insertion_node);
-            self.nodes[insertion_node_index].parent = Some(parent);
-        }
+        self.nodes[parent_index].children.splice(
+            insertion_index..insertion_index,
+            insertion_nodes.iter().copied(),
+        );
+        self.relink_children_from(parent, insertion_index);
         let mut mutations = removals
             .into_iter()
             .map(|(target, removed)| MutationKind::ChildList {
@@ -1857,21 +1865,20 @@ impl Dom {
     }
 
     fn detach_without_revision(&mut self, node: NodeId) {
-        let Some(parent) = self.parent(node) else {
+        let Some((parent, position)) = self.node(node).and_then(|n| n.parent) else {
             return;
         };
+        let index = position.get() - 1;
         // DOM §4.2.3 "remove", steps 3 to 6: live ranges leave the removed node.
-        if !self.ranges.is_empty()
-            && let Some(index) = self.index_in_parent(node)
-        {
+        if !self.ranges.is_empty() {
             self.update_ranges_for_remove(node, parent, index);
         }
-        if let Some(parent_node) = parent.index().and_then(|index| self.nodes.get_mut(index)) {
-            parent_node.children.retain(|candidate| *candidate != node);
-        }
-        if let Some(node) = node.index().and_then(|index| self.nodes.get_mut(index)) {
-            node.parent = None;
-        }
+        let removed = self.nodes[parent.index().expect("known parent")]
+            .children
+            .remove(index);
+        debug_assert_eq!(removed, node);
+        self.nodes[node.index().expect("known child")].parent = None;
+        self.relink_children_from(parent, index);
     }
 
     fn record_mutations(&mut self, mutations: impl IntoIterator<Item = MutationKind>) {
@@ -2128,6 +2135,54 @@ mod tests {
 
         assert_eq!(dom.children(parent).unwrap(), &[second, first]);
         assert_eq!(dom.parent(first), Some(parent));
+    }
+
+    #[test]
+    fn sibling_positions_follow_splices_moves_detach_and_grafts() {
+        fn verify(dom: &Dom) {
+            for (id, node) in dom.nodes() {
+                for (index, &child) in node.children().iter().enumerate() {
+                    assert_eq!(dom.parent(child), Some(id));
+                    assert_eq!(dom.index_in_parent(child), Some(index));
+                    assert_eq!(
+                        dom.previous_sibling(child),
+                        node.children()[..index].last().copied()
+                    );
+                    assert_eq!(
+                        dom.next_sibling(child),
+                        node.children().get(index + 1).copied()
+                    );
+                }
+            }
+        }
+        let mut dom = Dom::new();
+        let parent = dom.create_element("main");
+        let a = dom.create_element("span");
+        let b = dom.create_text("text");
+        let c = dom.create_comment("note");
+        let d = dom.create_element("em");
+        let fragment = dom.create_document_fragment();
+        dom.append_child(dom.document(), parent).unwrap();
+        dom.append_child(parent, a).unwrap();
+        dom.append_child(parent, d).unwrap();
+        dom.append_child(fragment, b).unwrap();
+        dom.append_child(fragment, c).unwrap();
+        dom.insert_before(parent, fragment, Some(d)).unwrap();
+        assert_eq!(dom.children(parent).unwrap(), &[a, b, c, d]);
+        verify(&dom);
+        dom.insert_before(parent, d, Some(a)).unwrap();
+        dom.insert_before(parent, a, Some(c)).unwrap();
+        dom.insert_before(parent, c, Some(c)).unwrap();
+        assert_eq!(dom.children(parent).unwrap(), &[d, b, a, c]);
+        verify(&dom);
+        dom.remove_child(parent, b).unwrap();
+        assert_eq!(dom.previous_sibling(b), None);
+        assert_eq!(dom.next_sibling(b), None);
+        dom.append_child(d, c).unwrap();
+        verify(&dom);
+        let mut owner = Dom::new();
+        owner.graft_document(dom);
+        verify(&owner);
     }
 
     #[test]

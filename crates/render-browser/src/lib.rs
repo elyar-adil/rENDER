@@ -15,6 +15,7 @@ pub mod home;
 pub mod images;
 pub mod model;
 pub mod navigation;
+pub mod pipeline;
 pub mod resources;
 pub mod scripts;
 pub mod settings;

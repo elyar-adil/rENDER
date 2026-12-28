@@ -26,7 +26,6 @@ use render_css::properties::{
 };
 use render_dom::NodeId;
 
-use super::inline::parse_font_size;
 use super::resolve::count_as_f32;
 use crate::fragment::{BoxGeometry, Fragment, FragmentId, FragmentKind};
 use crate::geometry::{EdgeSizes, PhysicalRect};
@@ -243,11 +242,7 @@ impl Solver<'_> {
             Some(TypedPropertyValue::Gap(Gap::LengthPercentage(value))) => self
                 .resolve_length(value, basis, source, "column-gap")
                 .max(0.0),
-            _ => source
-                .and_then(|node| self.styles.get(&node))
-                .and_then(|style| style.get("font-size"))
-                .and_then(|value| parse_font_size(value.css_text(), self.options.root_font_size))
-                .unwrap_or(self.options.root_font_size),
+            _ => self.inline_text_style(source).style.font_size,
         }
     }
 

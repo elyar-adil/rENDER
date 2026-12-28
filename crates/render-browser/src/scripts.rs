@@ -24,6 +24,7 @@ pub const SCRIPT_ACCEPT: &str = "*/*";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptFetch {
+    pub module: bool,
     pub owner: NodeId,
     pub source_order: usize,
     pub request: FetchRequest,
@@ -62,6 +63,15 @@ impl ScriptFetchPlan {
     #[must_use]
     pub const fn import_map(&self) -> &render_core::import_map::ImportMap {
         &self.import_map
+    }
+
+    #[must_use]
+    pub fn resource_kind(&self, index: usize) -> crate::pipeline::ResourceKind {
+        let module = self
+            .resources
+            .get(index)
+            .is_some_and(|resource| resource.module);
+        crate::pipeline::ResourceKind::Script { module }
     }
 
     #[must_use]
@@ -240,6 +250,7 @@ pub fn plan_unstarted_classic_scripts<S: BuildHasher>(
                 ScriptSource::External { resolved_url, .. } => {
                     let result_index = resources.len();
                     resources.push(ScriptFetch {
+                        module: script.module,
                         owner: script.owner,
                         source_order: script.source_order,
                         request: FetchRequest::get(resolved_url).with_accept(SCRIPT_ACCEPT),
@@ -336,6 +347,24 @@ pub fn prepare_script_sources(
     results: Vec<FetchResult>,
     limits: &RuntimeLimits,
 ) -> ScriptBatchPreparation {
+    prepare_script_sources_with_resources(
+        current_revision,
+        plan,
+        results,
+        limits,
+        &crate::pipeline::PreparedResources::default(),
+    )
+}
+
+/// Validate each response and adopt already compiled sources in document order.
+#[must_use]
+pub fn prepare_script_sources_with_resources(
+    current_revision: DomRevision,
+    plan: &ScriptFetchPlan,
+    results: Vec<FetchResult>,
+    limits: &RuntimeLimits,
+    prepared: &crate::pipeline::PreparedResources,
+) -> ScriptBatchPreparation {
     let mut graph = ModuleGraph::new();
     graph.set_import_map(plan.import_map.clone());
     let mut preparation = ScriptBatchPreparation {
@@ -390,6 +419,7 @@ pub fn prepare_script_sources(
                             response,
                             limits,
                             &mut preparation,
+                            prepared,
                         );
                     }
                     Err(error) => preparation.diagnostics.push(resource_diagnostic(
@@ -421,6 +451,7 @@ fn apply_response(
     response: FetchResponse,
     limits: &RuntimeLimits,
     preparation: &mut ScriptBatchPreparation,
+    prepared: &crate::pipeline::PreparedResources,
 ) {
     if response.requested_url != resource.request.url {
         preparation.diagnostics.push(resource_diagnostic(
@@ -451,15 +482,9 @@ fn apply_response(
     // with `X-Content-Type-Options: nosniff`. Without it Chrome/Edge execute a
     // script served as `application/json` or `text/plain` (Bing's Rewards
     // widget is served as `application/json` by its CDN).
-    let nosniff = response.headers.iter().any(|header| {
-        header.name.eq_ignore_ascii_case("x-content-type-options")
-            && String::from_utf8_lossy(&header.value)
-                .trim()
-                .eq_ignore_ascii_case("nosniff")
-    });
     match response.content_type.as_ref() {
         Some(content_type) if !is_javascript_mime(&content_type.media_type) => {
-            if nosniff {
+            if nosniff(&response) {
                 preparation.diagnostics.push(resource_diagnostic(
                     resource,
                     ScriptResourceSeverity::Error,
@@ -490,6 +515,31 @@ fn apply_response(
         Some(_) => {}
     }
 
+    if !script.rms
+        && let Some(mut compiled) = prepared.take_script(&response, script.module, limits)
+    {
+        let key = if script.module {
+            let key = module_key(&response.final_url);
+            preparation
+                .graph
+                .add(&key, response.final_url.clone(), compiled.clone());
+            Some(key)
+        } else {
+            compiled.set_source_name(response.final_url.as_str());
+            None
+        };
+        preparation.scripts.push(PreparedClassicScript {
+            owner: script.owner,
+            source_order: script.source_order,
+            scheduling: script.scheduling,
+            final_url: Some(response.final_url),
+            byte_len: response.body.len(),
+            compiled,
+            module_key: key,
+            module: None,
+        });
+        return;
+    }
     let source = String::from_utf8_lossy(&response.body);
     if matches!(source, Cow::Owned(_)) {
         preparation.diagnostics.push(resource_diagnostic(
@@ -611,7 +661,16 @@ fn compile_source(
     }
 }
 
-fn is_javascript_mime(media_type: &str) -> bool {
+pub(crate) fn nosniff(response: &FetchResponse) -> bool {
+    response.headers.iter().any(|header| {
+        header.name.eq_ignore_ascii_case("x-content-type-options")
+            && String::from_utf8_lossy(&header.value)
+                .trim()
+                .eq_ignore_ascii_case("nosniff")
+    })
+}
+
+pub(crate) fn is_javascript_mime(media_type: &str) -> bool {
     matches!(
         media_type,
         "text/javascript"

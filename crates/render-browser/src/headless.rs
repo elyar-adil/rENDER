@@ -65,16 +65,19 @@ use crate::font_faces::{
 };
 use crate::images::{
     ImageFetchPlan, ImageResourceDiagnosticCode, LazyImageViewport, admit_image_batch,
-    apply_image_batch, plan_images_with_styles_and_context,
+    apply_image_batch_prepared, plan_images_with_styles_and_context,
 };
+use crate::pipeline::{EarlyResources, NavigationStream, ResourceKind};
 use crate::resources::{
-    StylesheetFetchPlan, StylesheetResourceDiagnostic, apply_stylesheet_batch,
+    StylesheetFetchPlan, StylesheetResourceDiagnostic, apply_stylesheet_batch_prepared,
     plan_external_style_sheets,
 };
 use crate::scripts::{
     SCRIPT_ACCEPT, ScriptBatchPreparation, ScriptResourceDiagnostic, ScriptResourceSeverity,
-    plan_classic_scripts, plan_unstarted_classic_scripts, prepare_script_batch,
+    plan_classic_scripts, plan_unstarted_classic_scripts, prepare_script_sources_with_resources,
 };
+use render_core::document::Document;
+use render_net::NetworkWorker;
 
 /// Maximum outer resource/pump cycles before the runner reports a timeout.
 const MAX_SETTLE_CYCLES: usize = 4_096;
@@ -366,6 +369,8 @@ struct HeadlessSession {
     history: SessionHistory,
     traversals: VecDeque<isize>,
     transport: HttpTransport,
+    network: Option<NetworkWorker>,
+    early: EarlyResources,
     fetch_queue: PageFetchQueue,
     cookies: CookieJar,
     style_sheets: ExternalStyleSheets,
@@ -428,7 +433,13 @@ impl HeadlessSession {
         }
         let transport = build_transport(options.proxy.as_deref())?;
         let mut cookies = CookieJar::default();
-        let (html, final_url) = load_initial_document(&transport, &mut cookies, &options.url)?;
+        let mut network = None;
+        let (document, final_url, early) = load_document(
+            &transport,
+            &mut network,
+            &mut cookies,
+            &DocumentLoad::get(options.url.clone()),
+        )?;
         let mut initial = HistoryEntry::new(final_url.clone());
         initial.document = Some(0);
         let history = SessionHistory::new(initial, NavigationLimits::default())
@@ -453,7 +464,7 @@ impl HeadlessSession {
             render: render_options,
             ..PageOptions::default()
         };
-        let mut page = Page::with_options_and_url_unrendered(&html, page_options, &final_url);
+        let mut page = Page::from_document_unrendered(document, page_options, &final_url);
         // Scripts must see the same geometry the renderer uses. Without this
         // the runtime defaults to 1024x768/DPR 1, so responsive pages sniff a
         // tablet viewport and choose the wrong markup and image variants.
@@ -492,6 +503,8 @@ impl HeadlessSession {
             history,
             traversals: VecDeque::new(),
             transport,
+            network,
+            early,
             fetch_queue: PageFetchQueue::default(),
             cookies,
             style_sheets: ExternalStyleSheets::default(),
@@ -851,7 +864,10 @@ impl HeadlessSession {
             );
             return Ok(());
         }
-        let (html, final_url) = load_document(&self.transport, &mut self.cookies, load)?;
+        self.early = EarlyResources::default();
+        let (document, final_url, early) =
+            load_document(&self.transport, &mut self.network, &mut self.cookies, load)?;
+        self.early = early;
         self.navigations = self.navigations.saturating_add(1);
         let mut entry = HistoryEntry::new(final_url.clone());
         entry.document = Some(u64::try_from(self.navigations).expect("bounded navigation count"));
@@ -865,7 +881,7 @@ impl HeadlessSession {
         }
         .map_err(|error| error.to_string())?;
         self.traversals.clear();
-        self.reset_document(&html, final_url);
+        self.reset_document(document, final_url);
         self.sync_history_position();
         self.page
             .runtime_mut()
@@ -877,10 +893,10 @@ impl HeadlessSession {
     /// Replace the displayed document while keeping the transport, cookie jar,
     /// font backend and the overall audit deadline. Every per-document cache
     /// and lifecycle flag starts over; counters aggregate over the audit.
-    fn reset_document(&mut self, html: &str, final_url: Url) {
+    fn reset_document(&mut self, document: Document, final_url: Url) {
         self.fetch_queue = PageFetchQueue::default();
         let page_options = self.page_options;
-        self.page = Page::with_options_and_url_unrendered(html, page_options, &final_url);
+        self.page = Page::from_document_unrendered(document, page_options, &final_url);
         self.page.runtime_mut().install_viewport(
             self.options.viewport_width as f32,
             self.options.viewport_height as f32,
@@ -1020,7 +1036,7 @@ impl HeadlessSession {
             let requests = fresh.iter().map(|r| r.request.clone()).collect();
             let timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
             let fetch_started = Instant::now();
-            let results = self.fetch_batch(requests);
+            let results = self.fetch_resources(requests, |_| ResourceKind::Css);
             let fetch_elapsed = fetch_started.elapsed();
             let apply_started = Instant::now();
             let subset = StylesheetFetchPlan {
@@ -1028,7 +1044,12 @@ impl HeadlessSession {
                 resources: fresh,
                 diagnostics: Vec::new(),
             };
-            let application = apply_stylesheet_batch(self.page.document(), &subset, results);
+            let application = apply_stylesheet_batch_prepared(
+                self.page.document(),
+                &subset,
+                results,
+                &self.early.prepared,
+            );
             if timing {
                 eprintln!(
                     "render-headless stylesheet batch fetch={:?} apply={:?} loaded={} failed={}",
@@ -1102,18 +1123,21 @@ impl HeadlessSession {
             self.scripts_pending = false;
             return Ok(false);
         }
-        for owner in &owners {
-            self.started_scripts.insert(*owner);
-        }
+        self.started_scripts.extend(owners.iter().copied());
         let timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
         let started = Instant::now();
         let requests = plan.requests();
         let fetch_started = Instant::now();
-        let results = self.fetch_batch(requests);
+        let results = self.fetch_resources(requests, |index| plan.resource_kind(index));
         let fetch_elapsed = fetch_started.elapsed();
         let prepare_started = Instant::now();
-        let mut preparation =
-            prepare_script_batch(self.page.document(), &plan, results, &runtime_limits());
+        let mut preparation = prepare_script_sources_with_resources(
+            self.page.document().dom().revision(),
+            &plan,
+            results,
+            &runtime_limits(),
+            &self.early.prepared,
+        );
         self.fetch_module_dependencies(&mut preparation)?;
         preparation.finish_modules();
         let prepare_elapsed = prepare_started.elapsed();
@@ -1565,19 +1589,20 @@ impl HeadlessSession {
             .iter()
             .map(|resource| resource.request.clone())
             .collect();
-        let results = self.fetch_batch(requests);
+        let results = self.fetch_resources(requests, |_| ResourceKind::Image);
         let subset = ImageFetchPlan {
             revision: plan.revision,
             document_url: plan.document_url.clone(),
             resources: fresh,
             diagnostics: Vec::new(),
         };
-        let application = apply_image_batch(
+        let application = apply_image_batch_prepared(
             self.page.document(),
             &subset,
             results,
             &mut self.images,
             ImageLimits::default(),
+            &self.early.prepared,
         );
         self.images_loaded += application.loaded.len();
         for loaded in &application.loaded {
@@ -1975,6 +2000,70 @@ impl HeadlessSession {
         false
     }
 
+    fn fetch_resources(
+        &mut self,
+        requests: Vec<FetchRequest>,
+        kind: impl Fn(usize) -> ResourceKind,
+    ) -> Vec<FetchResult> {
+        let Some(network) = &self.network else {
+            return self.fetch_batch(requests);
+        };
+        let deadline = self
+            .deadline
+            .min(Instant::now() + Duration::from_secs(30))
+            .max(Instant::now() + Duration::from_millis(250));
+        let accept = requests.first().and_then(|r| r.accept.clone());
+        let mut pending = Vec::new();
+        let mut ordinary = Vec::new();
+        let mut results = vec![None; requests.len()];
+        for (index, request) in requests.into_iter().enumerate() {
+            let request = self.cookies.decorate_request(request);
+            if let Some(handle) = self.early.claim(&request) {
+                pending.push((index, handle));
+            } else if kind(index) != ResourceKind::Image && index < 32 {
+                let observer = self.early.prepared.observer(kind(index), runtime_limits());
+                pending.push((index, network.submit_observed(request, observer)));
+            } else {
+                ordinary.push((index, request));
+            }
+        }
+        if let Some(accept) = accept {
+            self.early.discard(&accept);
+        }
+        if !ordinary.is_empty() {
+            let (indices, requests): (Vec<_>, Vec<_>) = ordinary.into_iter().unzip();
+            let fetched = self.transport.fetch_batch(
+                requests,
+                &BatchOptions {
+                    timeout: deadline.saturating_duration_since(Instant::now()),
+                    ..BatchOptions::default()
+                },
+                &CancelToken::default(),
+            );
+            for (index, result) in indices.into_iter().zip(fetched) {
+                results[index] = Some(result);
+            }
+        }
+        for (index, handle) in pending {
+            results[index] = Some(
+                handle
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|_| {
+                        handle.cancel();
+                        Err(render_net::FetchError::Timeout)
+                    }),
+            );
+        }
+        let results = results
+            .into_iter()
+            .map(|r| r.unwrap_or(Err(render_net::FetchError::WorkerStopped)))
+            .collect::<Vec<_>>();
+        for response in results.iter().flatten() {
+            let _ = self.cookies.absorb_response(response);
+        }
+        results
+    }
+
     fn fetch_batch(&mut self, requests: Vec<FetchRequest>) -> Vec<FetchResult> {
         if requests.is_empty() {
             return Vec::new();
@@ -2216,19 +2305,12 @@ struct MetaRefresh {
     delay: Duration,
 }
 
-fn load_initial_document(
-    transport: &HttpTransport,
-    cookies: &mut CookieJar,
-    url: &Url,
-) -> Result<(String, Url), String> {
-    load_document(transport, cookies, &DocumentLoad::get(url.clone()))
-}
-
 fn load_document(
     transport: &HttpTransport,
+    network: &mut Option<NetworkWorker>,
     cookies: &mut CookieJar,
     load: &DocumentLoad,
-) -> Result<(String, Url), String> {
+) -> Result<(Document, Url, EarlyResources), String> {
     let url = &load.url;
     match url.scheme() {
         "http" | "https" => {
@@ -2241,7 +2323,32 @@ fn load_document(
                     .with_body(body.clone());
             }
             let request = cookies.decorate_request(request);
-            let response = transport
+            if network.is_none() {
+                *network = NetworkWorker::start_with_config(
+                    transport.clone(),
+                    render_net::NetworkWorkerConfig {
+                        worker_count: DEFAULT_PER_ORIGIN_CONCURRENCY,
+                        ..render_net::NetworkWorkerConfig::default()
+                    },
+                )
+                .ok();
+            }
+            let stream = network
+                .as_ref()
+                .filter(|_| load.method == HttpMethod::Get)
+                .map(|worker| {
+                    NavigationStream::new(
+                        url.clone(),
+                        worker.clone(),
+                        cookies.clone(),
+                        None,
+                        runtime_limits(),
+                    )
+                });
+            let observed = stream.as_ref().map(|s| transport.observed(s.clone()));
+            let response = observed
+                .as_ref()
+                .unwrap_or(transport)
                 .fetch(&request, &CancelToken::default())
                 .map_err(|error| format!("navigation to {url} failed: {error}"))?;
             let _ = cookies.absorb_response(&response);
@@ -2267,6 +2374,11 @@ fn load_document(
                     response.status.as_u16()
                 ));
             }
+            if let Some(stream) = stream
+                && let (Some(document), early) = stream.finish()
+            {
+                return Ok((document, response.final_url, early));
+            }
             let decoded = decode_html_bytes(
                 &response.body,
                 &HtmlDecodeOptions {
@@ -2286,7 +2398,11 @@ fn load_document(
             } else {
                 decoded.text
             };
-            Ok((html, response.final_url))
+            Ok((
+                Document::parse(&html),
+                response.final_url,
+                EarlyResources::default(),
+            ))
         }
         "file" => {
             let path = url
@@ -2302,7 +2418,11 @@ fn load_document(
             }
             let decoded = decode_html_bytes(&bytes, &HtmlDecodeOptions::default())
                 .map_err(|error| format!("HTML decoding failed: {error}"))?;
-            Ok((decoded.text, url.clone()))
+            Ok((
+                Document::parse(&decoded.text),
+                url.clone(),
+                EarlyResources::default(),
+            ))
         }
         scheme => Err(format!(
             "unsupported URL scheme {scheme:?}; use http, https or file"

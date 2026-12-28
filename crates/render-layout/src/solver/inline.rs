@@ -588,6 +588,10 @@ impl Solver<'_> {
             });
             return FirstLineIndent::default();
         }
+        let zoom = source
+            .style_source
+            .and_then(|id| self.styles.get(&id))
+            .map_or(1.0, ComputedStyle::effective_zoom);
         let font_size = source
             .style_source
             .and_then(|style_source| self.styles.get(&style_source))
@@ -596,13 +600,13 @@ impl Solver<'_> {
             .unwrap_or(self.options.root_font_size);
         let context = text_length_context(
             font_size,
-            Some(inline_size),
+            Some(inline_size / zoom),
             self.options.root_font_size,
             self.options.viewport,
         );
         let resolved = match resolve_length_expr(&length, &context) {
             Ok(length) => {
-                let length = length_to_f32(length);
+                let length = length_to_f32(length) * zoom;
                 if !length.is_finite() {
                     self.diagnostics.push(LayoutDiagnostic {
                         node: source.style_source,
@@ -1781,23 +1785,23 @@ impl<'a> Solver<'a> {
         // `text_spacing` below still needs the receiver mutably.
         let styles: &'a BTreeMap<NodeId, ComputedStyle> = self.styles;
         let computed = source.and_then(|source| styles.get(&source));
-        let font_size = computed
+        let zoom = computed.map_or(1.0, ComputedStyle::effective_zoom);
+        let css_font_size = computed
             .and_then(|style| style.get("font-size"))
             .and_then(|value| parse_font_size(value.css_text(), self.options.root_font_size))
-            .unwrap_or(self.options.root_font_size)
-            .clamp(1.0, 512.0);
+            .unwrap_or(self.options.root_font_size);
+        let font_size = (css_font_size * zoom).clamp(1.0, 512.0);
         let font = self.font_request(computed, source);
         let line_height = match computed.and_then(|style| style.get("line-height")) {
             Some(value) if value.css_text().trim().eq_ignore_ascii_case("normal") => {
                 self.text_measurer.normal_line_height(font_size, &font)
             }
-            Some(value) => {
-                parse_line_height(value.css_text(), font_size).unwrap_or(font_size * 1.2)
-            }
+            Some(value) => parse_line_height(value.css_text(), css_font_size)
+                .map_or(font_size * 1.2, |height| height * zoom),
             None => self.text_measurer.normal_line_height(font_size, &font),
         }
         .clamp(font_size, 1_024.0);
-        let (spacing, diagnostics) = self.text_spacing(computed, source, font_size);
+        let (spacing, diagnostics) = self.text_spacing(computed, source, css_font_size);
         (
             InlineTextStyle {
                 style: TextStyle {
@@ -1981,10 +1985,13 @@ impl<'a> Solver<'a> {
             self.options.root_font_size,
             self.options.viewport,
         );
+        let zoom = computed.map_or(1.0, ComputedStyle::effective_zoom);
         let length = |property: &str| {
             computed
                 .and_then(|style| style.get(property))
-                .map_or(0.0, |value| text_spacing_length(value.css_text(), &context))
+                .map_or(0.0, |value| {
+                    text_spacing_length(value.css_text(), &context) * zoom
+                })
         };
         let spacing = TextSpacing {
             letter_spacing: length("letter-spacing"),
@@ -2367,15 +2374,15 @@ impl<'a> Solver<'a> {
         {
             return None;
         }
-        let html_width = if is_svg {
-            None
+        let zoom = self
+            .styles
+            .get(&source)
+            .map_or(1.0, ComputedStyle::effective_zoom);
+        let [html_width, html_height] = if is_svg {
+            [None; 2]
         } else {
-            self.html_image_dimension(source, "width")
-        };
-        let html_height = if is_svg {
-            None
-        } else {
-            self.html_image_dimension(source, "height")
+            ["width", "height"]
+                .map(|name| self.html_image_dimension(source, name).map(|v| v * zoom))
         };
         // An iframe's size is its HTML dimension attributes or the 300x150
         // default; the nested document's pixels must not make layout depend on
@@ -2387,46 +2394,20 @@ impl<'a> Solver<'a> {
                 .and_then(|images| images.intrinsic_size_for_node(source))
                 .map(|(width, height)| {
                     (
-                        image_dimension_to_f32(width),
-                        image_dimension_to_f32(height),
+                        image_dimension_to_f32(width) * zoom,
+                        image_dimension_to_f32(height) * zoom,
                     )
                 })
         };
         if is_svg && intrinsic.is_none() {
             return None;
         }
-        // The raster dimensions of an inline SVG are device pixels. When an
-        // outer HTML-embedded SVG has both explicit positive integral absolute
-        // geometry attributes and both computed CSS dimensions are auto and unresolved, its
-        // natural dimensions are CSS pixels, not the DPR-scaled image size.
-        // Preserve all existing one-auto, percentage, viewBox-only, nested,
-        // and conflicting resolved CSS sizing paths in this scoped correction.
         if is_svg
             && css_width.is_none()
             && css_height.is_none()
-            && self.styles.get(&source).is_some_and(|style| {
-                ["width", "height"].iter().all(|property| {
-                    matches!(
-                        style.typed(property),
-                        Some(TypedPropertyValue::Size(Size::Auto))
-                    )
-                })
-            })
-            && self
-                .dom
-                .node(source)
-                .and_then(Node::parent)
-                .and_then(|parent| self.dom.node(parent))
-                .is_some_and(|parent| {
-                    matches!(parent.kind(), NodeKind::Element(element)
-                        if element.namespace == Namespace::Html)
-                })
-            && let (Some(width), Some(height)) = (
-                self.svg_integral_css_dimension(source, "width"),
-                self.svg_integral_css_dimension(source, "height"),
-            )
+            && let Some(size) = self.outer_svg_css_size(source, zoom)
         {
-            return Some(PhysicalSize { width, height });
+            return Some(size);
         }
         let ratio = intrinsic
             .filter(|(_, height)| *height > 0.0)
@@ -2446,7 +2427,7 @@ impl<'a> Solver<'a> {
                     .map(|(height, ratio)| height * ratio)
             })
             .or_else(|| intrinsic.map(|(width, _)| width))
-            .unwrap_or(300.0);
+            .unwrap_or(300.0 * zoom);
         let height = css_height
             .or(html_height)
             .or_else(|| {
@@ -2455,11 +2436,44 @@ impl<'a> Solver<'a> {
                     .map(|ratio| width / ratio)
             })
             .or_else(|| intrinsic.map(|(_, height)| height))
-            .unwrap_or(150.0);
+            .unwrap_or(150.0 * zoom);
         Some(PhysicalSize {
             width: width.max(0.0),
             height: height.max(0.0),
         })
+    }
+
+    // The raster dimensions of an inline SVG are device pixels. When an
+    // outer HTML-embedded SVG has both explicit positive integral absolute
+    // geometry attributes and both computed CSS dimensions are auto and unresolved, its
+    // natural dimensions are CSS pixels, not the DPR-scaled image size.
+    // Preserve all existing one-auto, percentage, viewBox-only, nested,
+    // and conflicting resolved CSS sizing paths in this scoped correction.
+    fn outer_svg_css_size(&self, source: NodeId, zoom: f32) -> Option<PhysicalSize> {
+        if self.styles.get(&source).is_some_and(|style| {
+            ["width", "height"].iter().all(|property| {
+                matches!(
+                    style.typed(property),
+                    Some(TypedPropertyValue::Size(Size::Auto))
+                )
+            })
+        }) && self
+            .dom
+            .node(source)
+            .and_then(Node::parent)
+            .and_then(|parent| self.dom.node(parent))
+            .is_some_and(|parent| {
+                matches!(parent.kind(), NodeKind::Element(element)
+                        if element.namespace == Namespace::Html)
+            })
+        {
+            Some(PhysicalSize {
+                width: self.svg_integral_css_dimension(source, "width")? * zoom,
+                height: self.svg_integral_css_dimension(source, "height")? * zoom,
+            })
+        } else {
+            None
+        }
     }
 
     fn svg_integral_css_dimension(&self, source: NodeId, name: &str) -> Option<f32> {

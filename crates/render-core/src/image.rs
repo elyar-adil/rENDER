@@ -386,7 +386,9 @@ pub fn background_url(value: &str) -> Option<&str> {
 }
 
 fn background_layer_url(layer: &str) -> Option<&str> {
-    image_token_url(first_css_token(layer.trim())?)
+    // CSS Values 4 §4.5.2 treats an empty URL as an invalid resource.
+    // Joining it to the document would download the HTML as an image.
+    image_token_url(first_css_token(layer.trim())?).filter(|url| !url.trim().is_empty())
 }
 
 fn image_token_url(token: &str) -> Option<&str> {
@@ -1859,6 +1861,10 @@ mod tests {
     #[test]
     fn background_image_layers_and_image_set_discover_the_first_url() {
         for (value, expected) in [
+            ("url()", None),
+            ("url(\"\")", None),
+            ("url('  '), url(b.png)", Some("b.png")),
+            ("image-set('' 1x, 'b.png' 2x)", Some("b.png")),
             ("url(a.png)", Some("a.png")),
             ("url('a.png')", Some("a.png")),
             ("url(a.png), url(b.png)", Some("a.png")),

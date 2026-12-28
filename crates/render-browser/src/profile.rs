@@ -62,6 +62,10 @@ impl ProfileCookies {
         }
     }
 
+    pub(super) fn snapshot(&self) -> CookieJar {
+        self.jar.clone()
+    }
+
     pub(super) fn decorate_request(&self, request: FetchRequest) -> FetchRequest {
         self.jar.decorate_request(request)
     }

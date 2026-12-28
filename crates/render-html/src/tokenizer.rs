@@ -291,6 +291,44 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    pub(super) fn with_input(self, input: &str) -> Tokenizer<'_> {
+        Tokenizer { input, ..self }
+    }
+
+    /// A network boundary is never an EOF. The caller exposes input through
+    /// its last '>', so even character references have a delimiter. A quoted
+    /// attribute, comment, script or CDATA run may still straddle that byte.
+    /// Only rewind the unfinished token, never the tree or previous tokens.
+    pub(super) fn next_streaming(&mut self) -> Option<Token> {
+        if !self.pending.is_empty() {
+            return Some(self.next());
+        }
+        if self.offset == self.input.len() {
+            return None;
+        }
+        let start = self.offset;
+        let errors = self.errors.len();
+        let model = self.content_model;
+        let tag = self.appropriate_end_tag.clone();
+        let state = self.script_state;
+        let token = self.next();
+        if self.offset < self.input.len()
+            || matches!(token, Token::StartTag(_) | Token::EndTag(_))
+            || matches!(self.pending.first(), Some(Token::EndTag(_)))
+        {
+            return Some(token);
+        }
+        self.offset = start;
+        self.errors.truncate(errors);
+        self.content_model = model;
+        self.appropriate_end_tag = tag;
+        self.script_state = state;
+        self.script_buffer.clear();
+        self.pending.clear();
+        self.emitted_eof = false;
+        None
+    }
+
     #[must_use]
     pub fn errors(&self) -> &[HtmlParseError] {
         &self.errors

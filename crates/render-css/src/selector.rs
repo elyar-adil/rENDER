@@ -1377,6 +1377,16 @@ fn walk_matches(
     context: &MatchContext,
     mut stop: impl FnMut(NodeId) -> bool,
 ) -> Option<NodeId> {
+    find_descendant(dom, root, |child| {
+        matches_selector_list(dom, child, selectors, context) && stop(child)
+    })
+}
+
+fn find_descendant(
+    dom: &Dom,
+    root: NodeId,
+    mut predicate: impl FnMut(NodeId) -> bool,
+) -> Option<NodeId> {
     // Save only pending sibling slices. A wide list needs no traversal stack.
     let mut pending = Vec::new();
     let mut children = dom.children(root)?;
@@ -1386,7 +1396,7 @@ fn walk_matches(
             continue;
         };
         children = rest;
-        if matches_selector_list(dom, child, selectors, context) && stop(child) {
+        if predicate(child) {
             return Some(child);
         }
         if let Some(nested) = dom.children(child).filter(|nodes| !nodes.is_empty()) {
@@ -2845,96 +2855,53 @@ fn matches_relative(
     relative: &RelativeSelector,
     context: &MatchContext,
 ) -> bool {
-    let mut candidates = Vec::new();
-    match relative.leading {
-        Combinator::Descendant | Combinator::Child => {
-            collect_element_descendants(dom, anchor, &mut candidates);
-        }
-        Combinator::NextSibling | Combinator::SubsequentSibling => {
-            let mut sibling = next_element_sibling(dom, anchor);
-            while let Some(candidate) = sibling {
-                candidates.push(candidate);
-                collect_element_descendants(dom, candidate, &mut candidates);
-                if relative.leading == Combinator::NextSibling {
-                    break;
-                }
-                sibling = next_element_sibling(dom, candidate);
-            }
-        }
-    }
-    candidates.into_iter().any(|candidate| {
-        matches_relative_at(
-            dom,
-            anchor,
-            candidate,
-            relative,
-            relative.selector.compounds.len() - 1,
-            context,
-        )
-    })
+    matches_relative_step(
+        dom,
+        anchor,
+        relative.leading,
+        &relative.selector,
+        0,
+        context,
+    )
 }
 
-fn matches_relative_at(
+/// Follow the relative selector from its anchor. Each combinator limits only
+/// its own step: in `:has(+ a + b)`, b is outside the first sibling's subtree.
+/// Descendant walks use the same iterative early exit as querySelector.
+fn matches_relative_step(
     dom: &Dom,
     anchor: NodeId,
-    element: NodeId,
-    relative: &RelativeSelector,
+    relation: Combinator,
+    selector: &ComplexSelector,
     index: usize,
     context: &MatchContext,
 ) -> bool {
-    let subject = index == relative.selector.compounds.len() - 1;
-    if !matches_compound(
-        dom,
-        element,
-        &relative.selector.compounds[index],
-        context,
-        subject,
-    ) {
-        return false;
-    }
-    if index == 0 {
-        return match relative.leading {
-            Combinator::Descendant => is_descendant_of(dom, element, anchor),
-            Combinator::Child => element_parent(dom, element) == Some(anchor),
-            Combinator::NextSibling => previous_element_sibling(dom, element) == Some(anchor),
-            Combinator::SubsequentSibling => {
-                let mut previous = previous_element_sibling(dom, element);
-                while let Some(candidate) = previous {
-                    if candidate == anchor {
-                        return true;
-                    }
-                    previous = previous_element_sibling(dom, candidate);
-                }
-                false
-            }
-        };
-    }
-    match relative.selector.combinators[index - 1] {
-        Combinator::Child => element_parent(dom, element).is_some_and(|parent| {
-            matches_relative_at(dom, anchor, parent, relative, index - 1, context)
-        }),
-        Combinator::Descendant => {
-            let mut parent = element_parent(dom, element);
-            while let Some(candidate) = parent {
-                if matches_relative_at(dom, anchor, candidate, relative, index - 1, context) {
-                    return true;
-                }
-                parent = element_parent(dom, candidate);
-            }
-            false
-        }
-        Combinator::NextSibling => previous_element_sibling(dom, element).is_some_and(|previous| {
-            matches_relative_at(dom, anchor, previous, relative, index - 1, context)
-        }),
+    let matches = |candidate| {
+        let next = selector.combinators.get(index);
+        matches_compound(
+            dom,
+            candidate,
+            &selector.compounds[index],
+            context,
+            next.is_none(),
+        ) && next.is_none_or(|&relation| {
+            matches_relative_step(dom, candidate, relation, selector, index + 1, context)
+        })
+    };
+    match relation {
+        Combinator::Descendant => find_descendant(dom, anchor, matches).is_some(),
+        Combinator::Child => dom
+            .children(anchor)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .any(matches),
+        Combinator::NextSibling => next_element_sibling(dom, anchor).is_some_and(matches),
         Combinator::SubsequentSibling => {
-            let mut previous = previous_element_sibling(dom, element);
-            while let Some(candidate) = previous {
-                if matches_relative_at(dom, anchor, candidate, relative, index - 1, context) {
-                    return true;
-                }
-                previous = previous_element_sibling(dom, candidate);
-            }
-            false
+            std::iter::successors(next_element_sibling(dom, anchor), |&node| {
+                next_element_sibling(dom, node)
+            })
+            .any(matches)
         }
     }
 }
@@ -3045,15 +3012,6 @@ fn next_element_sibling(dom: &Dom, node: NodeId) -> Option<NodeId> {
         sibling = dom.next_sibling(candidate);
     }
     None
-}
-
-fn collect_element_descendants(dom: &Dom, node: NodeId, result: &mut Vec<NodeId>) {
-    for child in dom.children(node).unwrap_or_default() {
-        if is_element(dom, *child) {
-            result.push(*child);
-        }
-        collect_element_descendants(dom, *child, result);
-    }
 }
 
 fn is_descendant_of(dom: &Dom, node: NodeId, ancestor: NodeId) -> bool {
@@ -3489,6 +3447,17 @@ mod tests {
         assert_eq!(query(html, "div:has(span b)"), vec!["a"]);
         assert_eq!(query(html, "div:has(+ p)"), vec!["b"]);
         assert_eq!(query(html, "div:has(~ p)"), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn relative_sibling_chains_can_leave_the_first_siblings_subtree() {
+        let html = "<!doctype html><main><i id=a></i> text <b></b><!--skip--><i id=c><em></em></i><u></u></main>";
+        assert_eq!(query(html, "i:has(+ b + i > em)"), ["a"]);
+        assert_eq!(query(html, "i:has(+ b ~ u)"), ["a"]);
+        assert_eq!(query(html, "i:has(~ i em, + u)"), ["a", "c"]);
+        assert!(query(html, "i:has(+ b + u)").is_empty());
+        assert!(query(html, "i:has(+ b em)").is_empty());
+        assert!(query(html, "main:has(> em)").is_empty());
     }
 
     #[test]

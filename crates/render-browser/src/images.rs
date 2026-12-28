@@ -358,6 +358,26 @@ pub fn apply_image_batch(
     images: &mut ImageResources,
     limits: ImageLimits,
 ) -> ImageBatchApplication {
+    apply_image_batch_prepared(
+        document,
+        plan,
+        results,
+        images,
+        limits,
+        &crate::pipeline::PreparedResources::default(),
+    )
+}
+
+/// Use the same stale-source and MIME gates for pixels decoded ahead of layout.
+#[must_use]
+pub fn apply_image_batch_prepared(
+    document: &Document,
+    plan: &ImageFetchPlan,
+    results: Vec<FetchResult>,
+    images: &mut ImageResources,
+    limits: ImageLimits,
+    prepared: &crate::pipeline::PreparedResources,
+) -> ImageBatchApplication {
     let mut application = ImageBatchApplication {
         plan_revision: plan.revision,
         applied_revision: document.dom().revision(),
@@ -376,7 +396,14 @@ pub fn apply_image_batch(
             continue;
         }
         match result {
-            Ok(response) => apply_response(resource, response, images, limits, &mut application),
+            Ok(response) => apply_response(
+                resource,
+                response,
+                images,
+                limits,
+                &mut application,
+                prepared,
+            ),
             Err(error) => application.diagnostics.push(resource_diagnostic(
                 resource,
                 ImageDiagnosticSeverity::Error,
@@ -419,6 +446,7 @@ fn apply_response(
     images: &mut ImageResources,
     limits: ImageLimits,
     application: &mut ImageBatchApplication,
+    prepared: &crate::pipeline::PreparedResources,
 ) {
     if response.requested_url != resource.key.requested_url {
         application.diagnostics.push(resource_diagnostic(
@@ -502,7 +530,10 @@ fn apply_response(
             return;
         }
     }
-    let decoded = match decode_image(&response.body, format, limits) {
+    let decoded = match prepared
+        .take_image(&response, format, limits)
+        .map_or_else(|| decode_image(&response.body, format, limits), Ok)
+    {
         Ok(decoded) => decoded,
         Err(error) => {
             // Bing and other sites probe AVIF support with a tiny, truncated

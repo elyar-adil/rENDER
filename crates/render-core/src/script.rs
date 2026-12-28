@@ -99,6 +99,20 @@ pub fn discover_scripts(
     discover_dom_scripts(document.dom(), base_url, limits)
 }
 
+/// Classify a parser-inserted external script using the normal discovery rules.
+#[must_use]
+pub fn streaming_script(
+    dom: &Dom,
+    owner: NodeId,
+    element: &ElementData,
+    base: &Url,
+) -> Option<ClassicScript> {
+    attribute(element, "src")?;
+    let mut state = DiscoveryState::new(dom.revision());
+    state.inspect_script(dom, owner, element, base, ScriptDiscoveryLimits::default());
+    state.scripts.pop()
+}
+
 fn discover_dom_scripts(
     dom: &Dom,
     base_url: &Url,

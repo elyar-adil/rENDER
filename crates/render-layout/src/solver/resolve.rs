@@ -1,6 +1,5 @@
 //! Deterministic reference layout for block and inline formatting contexts.
 
-use super::inline::parse_font_size;
 use crate::fragment::Fragment;
 use crate::fragment::FragmentId;
 use crate::fragment::FragmentKind;
@@ -27,6 +26,7 @@ use render_css::properties::DisplayOutside;
 use render_css::properties::Gap;
 use render_css::properties::LengthPercentage;
 use render_css::properties::LengthResolutionContext;
+use render_css::properties::LengthUnit;
 use render_css::properties::MaxSize;
 use render_css::properties::NumericType;
 use render_css::properties::Position;
@@ -429,14 +429,20 @@ impl Solver<'_> {
         ) {
             return 0.0;
         }
-        match style.and_then(|style| style.typed(property)) {
-            Some(TypedPropertyValue::BorderWidth(BorderWidth::Thin)) => 1.0,
-            Some(TypedPropertyValue::BorderWidth(BorderWidth::Medium)) => 3.0,
-            Some(TypedPropertyValue::BorderWidth(BorderWidth::Thick)) => 5.0,
+        let zoom = style.map_or(1.0, ComputedStyle::effective_zoom);
+        let width = match style.and_then(|style| style.typed(property)) {
+            Some(TypedPropertyValue::BorderWidth(BorderWidth::Thin)) => zoom,
+            Some(TypedPropertyValue::BorderWidth(BorderWidth::Medium)) => 3.0 * zoom,
+            Some(TypedPropertyValue::BorderWidth(BorderWidth::Thick)) => 5.0 * zoom,
             Some(TypedPropertyValue::BorderWidth(BorderWidth::Length(value))) => {
                 self.resolve_length(value, basis, node, property).max(0.0)
             }
             _ => 0.0,
+        };
+        if zoom.to_bits() != 1.0_f32.to_bits() && width > 0.0 {
+            width.floor().max(1.0)
+        } else {
+            width
         }
     }
 
@@ -721,36 +727,42 @@ impl Solver<'_> {
         node: Option<NodeId>,
         property: &str,
     ) -> f32 {
-        // CSS 2.1 §4.3.2: `em` refers to the computed font size of the
-        // element on which the property is set, not the root font. The
-        // computed-value stage stores an absolute font size, so this stays a
-        // cheap parse of the stored pixel value. `ch` and `lh` additionally
-        // need the selected face's zero advance and the element's used line
-        // height, which only the shared text-style resolution knows.
+        // These common values need neither font metrics nor an ancestor
+        // search for query containers. Percentages already use layout units.
+        let zoom = || {
+            node.and_then(|id| self.styles.get(&id))
+                .map_or(1.0, ComputedStyle::effective_zoom)
+        };
+        let simple = match value {
+            LengthPercentage::Zero => return 0.0,
+            LengthPercentage::Percentage(p) => Some(*p * basis),
+            LengthPercentage::Length(length) if length.unit == LengthUnit::Px => {
+                Some(length.value * zoom())
+            }
+            _ => None,
+        };
+        if let Some(result) = simple.filter(|v| v.is_finite()) {
+            return result;
+        }
+        let zoom = zoom();
         let text_style = node.map(|node| self.inline_text_style(Some(node)));
-        let font_size = text_style.map_or_else(
-            || {
-                node.and_then(|node| self.styles.get(&node))
-                    .and_then(|style| style.get("font-size"))
-                    .and_then(|value| {
-                        parse_font_size(value.css_text(), self.options.root_font_size)
-                    })
-                    .unwrap_or(self.options.root_font_size)
-            },
-            |style| style.style.font_size,
-        );
+        let font_size =
+            text_style.map_or(self.options.root_font_size, |style| style.style.font_size);
         let line_height = text_style.map_or(self.options.default_line_height, |style| {
             style.style.line_height
         });
-        let zero_advance =
-            text_style.map(|style| self.text_measurer.measure("0", style.style).advance);
+        let zero_advance = match value {
+            LengthPercentage::Length(length) if length.unit != LengthUnit::Ch => None,
+            _ => text_style.map(|style| self.text_measurer.measure("0", style.style).advance),
+        };
         let mut context = LengthResolutionContext {
+            zoom,
             percentage_basis: Some(basis),
             font_size,
-            root_font_size: self.options.root_font_size,
+            root_font_size: self.options.root_font_size * zoom,
             zero_advance,
             line_height,
-            root_line_height: self.options.default_line_height,
+            root_line_height: self.options.default_line_height * zoom,
             viewport_width: self.options.viewport.width,
             viewport_height: self.options.viewport.height,
             ..LengthResolutionContext::default()

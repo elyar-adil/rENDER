@@ -7,6 +7,21 @@ use flate2::{Decompress, FlushDecompress, Status, bufread::MultiGzDecoder};
 
 use super::{CancelToken, FetchError, Header};
 
+/// Decode only the available prefix. EOF may be in the middle of a coding.
+/// The full decoder remains responsible for checksums, limits and errors.
+pub(super) fn preview(input: &[u8], coding: &str, limit: usize) -> Vec<u8> {
+    let reader: Box<dyn Read + '_> = match coding.trim().to_ascii_lowercase().as_str() {
+        "br" => Box::new(Decompressor::new(input, 4096)),
+        "gzip" | "x-gzip" => Box::new(MultiGzDecoder::new(input)),
+        "deflate" => Box::new(flate2::read::ZlibDecoder::new(input)),
+        "identity" => Box::new(input),
+        _ => return Vec::new(),
+    };
+    let mut bytes = Vec::new();
+    let _ = reader.take(limit as u64).read_to_end(&mut bytes);
+    bytes
+}
+
 /// The frame layer has already bounded the wire bytes. Bound each decoded
 /// representation too, including any intermediate ones for stacked codings.
 pub(super) fn decode(
