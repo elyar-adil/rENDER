@@ -1858,6 +1858,7 @@ struct RetainedCascadeProof {
     root: NodeId,
     quirks_mode: QuirksMode,
     interaction: InteractionState,
+    class_changes_local: bool,
     sheets: Vec<(NodeId, StyleSheet)>,
 }
 
@@ -1875,6 +1876,19 @@ fn inline_delta_sheet_safe(sheet: &StyleSheet) -> bool {
                         .all(|selectors| !selectors.references_style_attribute())
                 })
         })
+}
+
+fn class_delta_sheet_safe(sheet: &StyleSheet) -> bool {
+    sheet.rules.iter().all(|rule| {
+        rule.selectors.class_change_stays_in_subtree()
+            && rule.scopes.iter().all(|scope| {
+                scope
+                    .start
+                    .iter()
+                    .chain(scope.end.iter())
+                    .all(|selectors| !selectors.references_class_attribute())
+            })
+    })
 }
 
 fn cascade_proof_bounded(sheets: &[(NodeId, StyleSheet)]) -> bool {
@@ -1949,7 +1963,7 @@ impl RetainedLayout {
         })
     }
 
-    fn inline_delta_roots(
+    fn attribute_delta_roots(
         &self,
         dom: &Dom,
         root: NodeId,
@@ -1975,7 +1989,9 @@ impl RetainedLayout {
             let crate::dom::MutationKind::Attribute { target, local_name } = record.kind else {
                 return None;
             };
-            if local_name != "style" || !self.styles.contains_key(&target) {
+            if !(local_name == "style" || (local_name == "class" && proof.class_changes_local))
+                || !self.styles.contains_key(&target)
+            {
                 return None;
             }
             roots.insert(target);
@@ -1998,7 +2014,7 @@ impl RetainedLayout {
                 .is_ok_and(|batch| {
                     batch.records.iter().all(|record| {
                         matches!(&record.kind,
-                    crate::dom::MutationKind::Attribute { local_name, .. } if local_name == "style")
+                    crate::dom::MutationKind::Attribute { local_name, .. } if matches!(local_name.as_str(), "style" | "class"))
                     })
                 })
             || !styles.iter().all(|(node, style)| {
@@ -2502,7 +2518,7 @@ fn prepare_layout(
         .flatten()
         .and_then(|previous| {
             previous
-                .inline_delta_roots(
+                .attribute_delta_roots(
                     dom,
                     root,
                     quirks_mode,
@@ -3174,6 +3190,11 @@ fn render_dom_with_retained(
         root,
         quirks_mode,
         interaction: environment.interaction.clone(),
+        class_changes_local: class_delta_sheet_safe(&ua_sheet)
+            && collected
+                .sheets
+                .iter()
+                .all(|(_, sheet)| class_delta_sheet_safe(sheet)),
         sheets: collected.sheets,
     });
     Ok(DocumentRenderOutput {

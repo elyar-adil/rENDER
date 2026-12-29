@@ -7280,6 +7280,81 @@ fn native_generated_content_dependency_forces_layout_after_style_attribute_chang
 }
 
 #[test]
+fn native_class_mutations_recompute_subtrees_for_framework_style_updates() {
+    use std::fmt::Write as _;
+    let (mut app, tab, _render_started) = first_paint_app();
+    let mut html="<!doctype html><title>Layout</title><style>body{margin:0;font:12px sans-serif}.item{height:20px;width:200px}.item.hot{background-color:#0865d0;color:white}.item.wide{width:130px}.parent{height:32px;width:200px}.parent.on > span{color:blue}</style><div class=parent id=parent><span id=child>Inherited text</span></div>".to_owned();
+    for i in 0..300 {
+        write!(html, "<div class=item id=item{i}>Ordinary row {i}</div>").unwrap();
+    }
+    install_first_paint_document(
+        &mut app,
+        tab,
+        Url::parse("file:///class-delta.html").unwrap(),
+        html,
+    );
+    wait_first_paint(&mut app, tab, "Layout");
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('parent').setAttribute('class','parent on');document.getElementById('item12').setAttribute('class','item hot');",
+    );
+    let page = &app.pages[&tab];
+    assert_eq!(page.style_reused_roots, Some(2));
+    assert!(page.layout_reused);
+    let child = find_id(page.page.document().dom(), "child");
+    let color = page.computed_styles[&child]
+        .get("color")
+        .unwrap()
+        .css_text()
+        .to_owned();
+    let pixels = page.frame.clone();
+    let styles = page.computed_styles.clone();
+    let geometry = page.geometry.clone();
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.retained_layout = None;
+    page.retained_raster = None;
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Layout");
+    let page = &app.pages[&tab];
+    assert_eq!(page.frame, pixels);
+    assert_eq!(page.computed_styles, styles);
+    assert_eq!(page.geometry, geometry);
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('item12').setAttribute('class','item wide');",
+    );
+    let page = &app.pages[&tab];
+    assert_eq!(page.style_reused_roots, Some(1));
+    assert!(!page.layout_reused);
+    let id = find_id(page.page.document().dom(), "item12");
+    assert_eq!(page.geometry[&id.as_u64()].width, 130.0);
+    eprintln!(
+        "NATIVE_CLASS_DELTA roots=2 styles_exact={} full_pixels={} inherited_child_color={color} width_change_full_layout=true",
+        styles.len(),
+        pixels.len()
+    );
+}
+
+#[test]
+fn native_class_sibling_dependency_falls_back_to_full_cascade() {
+    let (mut app, tab, _render_started) = first_paint_app();
+    install_first_paint_document(&mut app,tab,Url::parse("file:///class-sibling.html").unwrap(),"<!doctype html><title>Layout</title><style>body{margin:0}.active + #target{width:120px}#target{width:200px;height:40px;background:red}</style><div id=trigger></div><div id=target></div>".to_owned());
+    wait_first_paint(&mut app, tab, "Layout");
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('trigger').setAttribute('class','active');",
+    );
+    let page = &app.pages[&tab];
+    assert!(page.style_reused_roots.is_none());
+    assert!(!page.layout_reused);
+    let id = find_id(page.page.document().dom(), "target");
+    assert_eq!(page.geometry[&id.as_u64()].width, 120.0);
+}
+
+#[test]
 fn native_mutation_root_cascade_reuses_unaffected_styles_with_exact_pixels_and_cssom() {
     use std::fmt::Write as _;
     let (mut app, tab, _render_started) = first_paint_app();
