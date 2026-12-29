@@ -105,6 +105,8 @@ impl render_browser::editor::Clipboard for TestClipboard {
 
 fn empty_render_frame(viewport: WindowSize<u32>, pixel: u32, revision: u64) -> PageRenderFrame {
     PageRenderFrame {
+        retained_raster: None,
+        retained_raster_tiles: None,
         frame: vec![pixel],
         viewport,
         fragments: None,
@@ -1413,6 +1415,8 @@ fn script_inserted_stylesheet_is_discovered_after_initial_styles_resolve() {
     app.commit_render(CompletedRender {
         identity,
         result: Ok(PageRenderFrame {
+            retained_raster: None,
+            retained_raster_tiles: None,
             frame: Vec::new(),
             viewport: WindowSize::new(800, 600),
             fragments: None,
@@ -1479,6 +1483,8 @@ fn first_paint_waits_for_blocking_stylesheets() {
     app.commit_render(CompletedRender {
         identity,
         result: Ok(PageRenderFrame {
+            retained_raster: None,
+            retained_raster_tiles: None,
             frame: Vec::new(),
             viewport: WindowSize::new(800, 600),
             fragments: None,
@@ -1930,6 +1936,8 @@ fn gated_render_worker() -> (
                 let height = job.identity.viewport.height;
                 let height_css = height as f32;
                 Ok(PageRenderFrame {
+                    retained_raster: None,
+                    retained_raster_tiles: None,
                     frame: vec![0x00ff_ffff; (width * height) as usize],
                     viewport: WindowSize::new(width, height),
                     fragments: None,
@@ -7098,6 +7106,63 @@ fn static_stream_presents_styled_pixels_before_eof_without_committing_dom() {
         "STREAM_NATIVE_PRE_EOF first_pixels_ms={} css_gated=true composed=true canonical_pixels_exact={} final_dom_after_eof=true duplicate_css_requests=0",
         finished_preview_at.as_millis(),
         preview.len()
+    );
+}
+
+#[test]
+fn native_dynamic_direct_damage_matches_full_raster_and_rejects_stale_pixels() {
+    let (mut app, tab, _render_started) = first_paint_app();
+    install_first_paint_document(
+        &mut app, tab, Url::parse("file:///damage.html").unwrap(),
+        "<!doctype html><title>Damage</title><style>body{margin:0} div{width:40px;height:40px;background:red} #fixed{position:absolute;left:480px;top:300px;background:green}</style><div id=cell></div><div id=fixed></div>".to_owned(),
+    );
+    wait_first_paint(&mut app, tab, "Damage");
+    let first = &app.pages[&tab];
+    let first_identity = first.committed_render.unwrap();
+    let first_retained = first
+        .retained_raster
+        .clone()
+        .expect("unscrolled direct scene");
+    let first_pixels = first.frame.clone();
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script("document.getElementById('cell').style.backgroundColor='blue';document.title='Mutated';").unwrap();
+    assert!(page.run_page_turns().0);
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Mutated");
+    let page = &app.pages[&tab];
+    let dirty_tiles = page.retained_raster_tiles.expect("actual damage path");
+    assert!(dirty_tiles > 0 && dirty_tiles <= 2, "{dirty_tiles} tiles");
+    let changed = page.frame.clone();
+    let viewport = page.surface_size;
+    assert_ne!(first_pixels, changed);
+    let changed_pixels = first_pixels
+        .iter()
+        .zip(&changed)
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(changed_pixels, 40 * 40);
+    // Inject an older generation with an old retained surface. It cannot
+    // replace current pixels or the accepted damage lineage.
+    let mut stale = empty_render_frame(viewport, 0x00ff_0000, first_identity.dom_revision);
+    stale.retained_raster = Some(first_retained);
+    app.commit_render(CompletedRender {
+        identity: first_identity,
+        result: Ok(stale),
+    });
+    assert_eq!(app.pages[&tab].frame, changed);
+    app.pages.get_mut(&tab).unwrap().retained_raster = None;
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Mutated");
+    let complete = &app.pages[&tab];
+    assert!(complete.retained_raster_tiles.is_none());
+    assert_eq!(complete.frame, changed);
+    assert_eq!(complete.script_runtime_errors, 0);
+    eprintln!(
+        "NATIVE_DAMAGE_EXACT {} pixels changed={} dirty_tiles={} full_pixels={} stale_rejected=true",
+        complete.frame.len(),
+        changed_pixels,
+        dirty_tiles,
+        complete.frame.len()
     );
 }
 

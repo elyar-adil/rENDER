@@ -156,6 +156,27 @@ impl PaintScene {
         matches!(self.classification, PaintSceneClassification::TileSafe)
     }
 
+    /// At the unscrolled origin, document and viewport direct rectangles
+    /// have identical physical coordinates. Normalize their spaces for the
+    /// existing exact-damage path, but never admit a stateful command,
+    /// unsupported ink bounds, transform, clip, filter, glyph or image.
+    #[must_use]
+    pub fn unscrolled_direct_scene(&self) -> Option<Self> {
+        if self.chunks.iter().any(|chunk| {
+            !matches!(
+                chunk.classification,
+                PaintChunkClassification::TileSafe { .. }
+            )
+        }) {
+            return None;
+        }
+        let mut list = self.display_list.as_ref().clone();
+        for item in &mut list.items {
+            item.coordinate_space = PaintCoordinateSpace::Viewport;
+        }
+        Some(Self::from_display_list(list))
+    }
+
     /// Builds conservative damage from `previous` to this scene.
     ///
     /// The returned partial damage is valid only with a retained frame built
@@ -660,6 +681,50 @@ mod tests {
                 PaintFallbackReason::MixedCoordinateSpaces
             )
         );
+    }
+
+    #[test]
+    fn unscrolled_direct_normalization_preserves_order_and_rejects_state() {
+        let rect = PhysicalRect::new(1.0, 1.0, 20.0, 20.0);
+        let original = PaintScene::from_display_list(list(vec![
+            item(
+                0,
+                rect,
+                PaintCoordinateSpace::Document,
+                DisplayCommand::SolidRect {
+                    rect,
+                    color: Color::BLACK,
+                },
+            ),
+            item(
+                1,
+                rect,
+                PaintCoordinateSpace::Viewport,
+                DisplayCommand::SolidRect {
+                    rect,
+                    color: Color::WHITE,
+                },
+            ),
+        ]));
+        let normalized = original.unscrolled_direct_scene().unwrap();
+        assert!(normalized.is_tile_safe());
+        for (before, after) in original
+            .display_list()
+            .items()
+            .iter()
+            .zip(normalized.display_list().items())
+        {
+            assert_eq!(before.id, after.id);
+            assert_eq!(before.command, after.command);
+            assert_eq!(after.coordinate_space, PaintCoordinateSpace::Viewport);
+        }
+        let stateful = PaintScene::from_display_list(list(vec![item(
+            0,
+            rect,
+            PaintCoordinateSpace::Document,
+            DisplayCommand::PopClip,
+        )]));
+        assert!(stateful.unscrolled_direct_scene().is_none());
     }
 
     #[test]

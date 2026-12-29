@@ -886,6 +886,23 @@ impl CpuRasterizer {
         self.rasterize_viewport(list, background, glyphs, PhysicalPoint::default())
     }
 
+    /// Full raster with the same cooperative cancellation used by retained
+    /// requests. No scene clone is needed for an ordinary display list.
+    ///
+    /// # Errors
+    /// Returns cancellation when the host supersedes this work.
+    pub fn rasterize_viewport_cancellable(
+        &self,
+        list: &DisplayList,
+        background: Color,
+        glyphs: &dyn GlyphMaskProvider,
+        origin: PhysicalPoint,
+        images: Option<&ImageResources>,
+        control: &dyn RasterControl,
+    ) -> Result<CpuRasterOutput, RasterCancelled> {
+        Self::rasterize_list_cancellable(list, background, glyphs, origin, images, control)
+    }
+
     /// Rasterize a viewport-sized window whose origin is expressed in
     /// document coordinates. Document-space items are translated by the
     /// inverse origin and clipped to the unchanged surface; viewport-space

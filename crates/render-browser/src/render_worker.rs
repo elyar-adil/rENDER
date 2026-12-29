@@ -46,6 +46,7 @@ use render_core::paint::DisplayList;
 use render_core::paint::PaintScene;
 use render_core::paint::RasterControl;
 use render_core::paint::RasterRequest;
+use render_core::paint::RetainedFrame;
 use render_net::FetchResult;
 use render_net::Url;
 use std::collections::BTreeMap;
@@ -71,6 +72,8 @@ pub(super) enum PageRenderPayload {
 
 #[derive(Clone, Debug)]
 pub(super) struct FullPageRenderPayload {
+    pub(super) retained_raster: Option<Arc<RetainedFrame>>,
+    pub(super) retain_raster: bool,
     pub(super) document: Document,
     pub(super) base_url: Url,
     /// Per-navigation identity, used to key the webfont character cache
@@ -106,6 +109,8 @@ pub(super) struct StylesheetLoadEvent {
 
 #[derive(Debug)]
 pub(super) struct PageRenderFrame {
+    pub(super) retained_raster: Option<Arc<RetainedFrame>>,
+    pub(super) retained_raster_tiles: Option<usize>,
     pub(super) frame: Vec<u32>,
     /// Physical dimensions of `frame`, as presented.
     pub(super) viewport: WindowSize<u32>,
@@ -187,6 +192,8 @@ pub(super) fn process_page_render(
     match job.payload {
         PageRenderPayload::Full(full) => {
             let FullPageRenderPayload {
+                retained_raster,
+                retain_raster,
                 document,
                 base_url,
                 document_serial,
@@ -316,22 +323,26 @@ pub(super) fn process_page_render(
                 backend: fonts,
                 loader: font_loader,
             };
-            let output = document.render_with_nested_scroll(
-                options,
-                DocumentBackends {
-                    text_measurer: fonts,
-                    text_shaper: fonts,
-                    glyph_masks: fonts,
-                    font_face_installer: Some(&font_installer),
-                },
-                &base_url,
-                &style_sheets,
-                &images,
-                &interaction,
-                &mut transition_state,
-                &frame_documents,
-                &element_scroll_offsets,
-            );
+            let output = document
+                .render_with_nested_scroll_retained(
+                    options,
+                    DocumentBackends {
+                        text_measurer: fonts,
+                        text_shaper: fonts,
+                        glyph_masks: fonts,
+                        font_face_installer: Some(&font_installer),
+                    },
+                    &base_url,
+                    &style_sheets,
+                    &images,
+                    &interaction,
+                    &mut transition_state,
+                    &frame_documents,
+                    &element_scroll_offsets,
+                    retained_raster.as_deref(),
+                    &BrowserRasterControl { cancellation },
+                )
+                .map_err(|_| RenderFailure::Cancelled)?;
             cancellation.check()?;
             // §4.8.1: only families the computed styles name and characters the
             // document contains make the plan. The loader has the rules from the
@@ -489,8 +500,40 @@ pub(super) fn process_page_render(
                 }
             }
             let frame = surface_to_softbuffer(&output.raster.surface);
+            let retained_raster = if retain_raster
+                && output.paint_viewport_origin == PhysicalPoint::default()
+                && output
+                    .raster
+                    .surface
+                    .width()
+                    .saturating_mul(output.raster.surface.height())
+                    <= 2_000_000
+                && output.raster.diagnostics.is_empty()
+            {
+                paint_scene.unscrolled_direct_scene().map(|scene| {
+                    Arc::new(RetainedFrame::new(
+                        scene,
+                        PhysicalPoint::default(),
+                        raster_background,
+                        output.raster.surface,
+                    ))
+                })
+            } else {
+                None
+            };
+            let retained_raster_tiles = output.stage_timings.retained_raster_tiles;
+            if env::var_os("RENDER_STAGE_TIMING").is_some()
+                && let Some(tiles) = retained_raster_tiles
+            {
+                eprintln!(
+                    "NATIVE_RETAINED_DAMAGE tiles={tiles} raster_us={}",
+                    output.stage_timings.raster
+                );
+            }
             let fragments = Arc::new(output.layout.fragments);
             Ok(PageRenderFrame {
+                retained_raster,
+                retained_raster_tiles,
                 frame,
                 viewport,
                 fragments: Some(fragments),
@@ -562,6 +605,8 @@ pub(super) fn process_page_render(
             }
             let raster = output.raster;
             Ok(PageRenderFrame {
+                retained_raster: None,
+                retained_raster_tiles: None,
                 viewport: WindowSize::new(raster.surface.width(), raster.surface.height()),
                 frame: surface_to_softbuffer(&raster.surface),
                 fragments: None,
@@ -614,6 +659,8 @@ pub(super) fn process_page_render(
                 .rasterize_request(request, &BrowserRasterControl { cancellation })
                 .map_err(|_| RenderFailure::Cancelled)?;
             Ok(PageRenderFrame {
+                retained_raster: None,
+                retained_raster_tiles: None,
                 viewport: WindowSize::new(raster.surface.width(), raster.surface.height()),
                 frame: surface_to_softbuffer(&raster.surface),
                 fragments: None,
@@ -985,6 +1032,8 @@ mod tests {
             dark_mode: false,
         };
         let payload = PageRenderPayload::Full(Box::new(FullPageRenderPayload {
+            retained_raster: None,
+            retain_raster: false,
             document,
             base_url,
             document_serial: 1,

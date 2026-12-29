@@ -764,6 +764,8 @@ impl BrowserApp {
         // raster must never be reused at a different scale.
         page.compositor = None;
         page.paint_scene = None;
+        page.retained_raster = None;
+        page.retained_raster_tiles = None;
         page.paint_images = ImageResources::default();
         page.expected_compositor = None;
         page.compositor_dirty = false;
@@ -852,6 +854,15 @@ impl BrowserApp {
         viewport: WindowSize<u32>,
         prefer_retained_raster: bool,
     ) {
+        let active = self.tabs.active_id();
+        // One bounded retained surface for the active tab, never per-tab
+        // accumulation. A cross-tab switch releases older raw pixels.
+        for (other, page) in &mut self.pages {
+            if *other != active {
+                page.retained_raster = None;
+                page.retained_raster_tiles = None;
+            }
+        }
         let device_scale = self.page_scale(id);
         if let Some(page) = self.pages.get_mut(&id) {
             page.page
@@ -1032,7 +1043,29 @@ impl BrowserApp {
             if let Err(error) = render_images.overlay(&canvas_images, ImageLimits::default()) {
                 eprintln!("render-browser could not publish canvas pixels: {error}");
             }
+            // The accepted DOM lineage must still be available. Actual
+            // display-list damage is the final conservative paint boundary;
+            // the journal prevents reuse across lost or unrelated revisions.
+            let retained_raster = page
+                .retained_raster
+                .as_ref()
+                .filter(|retained| {
+                    let dom = page.page.document().dom();
+                    let prior = retained.scene().revision();
+                    id == active
+                        && page.committed_render.is_some_and(|committed| {
+                            committed.document_serial == page.document_serial
+                        })
+                        && render_core::invalidation::RenderingInvalidationPlan::from_dom(
+                            dom, prior,
+                        )
+                        .is_ok_and(|plan| plan.full_refresh_reason.is_none())
+                        && page.scroll.offset_y().to_bits() == 0.0f32.to_bits()
+                })
+                .cloned();
             PageRenderPayload::Full(Box::new(FullPageRenderPayload {
+                retained_raster,
+                retain_raster: id == active,
                 document: page.page.document().clone(),
                 base_url,
                 document_serial: page.document_serial,
@@ -1476,6 +1509,10 @@ impl BrowserApp {
                 // scene's bands. Raster-only results carry neither and keep
                 // the already accepted pair.
                 page.paint_scene = Some(paint_scene);
+                page.retained_raster = (id == self.tabs.active_id())
+                    .then_some(frame.retained_raster)
+                    .flatten();
+                page.retained_raster_tiles = frame.retained_raster_tiles;
                 page.paint_images = frame.paint_images.unwrap_or_default();
                 page.compositor = frame.compositor;
             }

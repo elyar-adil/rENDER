@@ -48,7 +48,8 @@ use crate::layout::{
 use crate::paint::{
     ClipFillRule, ClipPathResolver, ClipShape, Color, CpuRasterOutput, CpuRasterizer,
     DisplayListBuildOutput, DisplayListBuilderOptions, DisplayListDiagnostic, GlyphMaskProvider,
-    RasterDiagnostic, SystemPalette, TextShaper, build_display_list_with_nested_scroll,
+    NoRasterCancellation, PaintScene, RasterCancelled, RasterControl, RasterDiagnostic,
+    RasterRequest, RetainedFrame, SystemPalette, TextShaper, build_display_list_with_nested_scroll,
 };
 
 /// The HTML user-agent style sheet.
@@ -1681,6 +1682,47 @@ impl Document {
         )
     }
 
+    /// Asynchronous host path: reuse only the committed frame's provably
+    /// compatible direct paint, otherwise rerasterize with cancellation.
+    ///
+    /// # Errors
+    /// Returns cancellation if the host supersedes this render.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_nested_scroll_retained(
+        &self,
+        options: DocumentRenderOptions,
+        backends: DocumentBackends<'_>,
+        base_url: &Url,
+        external: &ExternalStyleSheets,
+        images: &ImageResources,
+        interaction: &InteractionState,
+        transitions: &mut TransitionState,
+        frames: &FrameDocuments,
+        element_scroll_offsets: &render_js::ElementScrollOffsets,
+        retained: Option<&RetainedFrame>,
+        control: &dyn RasterControl,
+    ) -> Result<DocumentRenderOutput, RasterCancelled> {
+        render_dom_with_retained(
+            &self.dom,
+            self.dom.document(),
+            self.quirks_mode,
+            options,
+            backends,
+            RenderEnvironment {
+                base_url: Some(base_url),
+                external,
+                images: Some(images),
+                interaction,
+                frames,
+                frame_depth: 0,
+                element_scroll_offsets,
+            },
+            transitions,
+            retained,
+            Some(control),
+        )
+    }
+
     /// Deterministic reference path suitable for conformance tests.
     #[must_use]
     pub fn render_reference(&self, options: DocumentRenderOptions) -> DocumentRenderOutput {
@@ -1752,6 +1794,8 @@ pub struct RenderStageTimings {
     pub nested_frames: u64,
     pub display: u64,
     pub raster: u64,
+    /// Number of physical tiles touched by a proven retained raster update.
+    pub retained_raster_tiles: Option<usize>,
     pub total: u64,
 }
 
@@ -2590,6 +2634,35 @@ fn render_dom(
     environment: RenderEnvironment<'_>,
     transitions: &mut TransitionState,
 ) -> DocumentRenderOutput {
+    render_dom_with_retained(
+        dom,
+        root,
+        quirks_mode,
+        options,
+        backends,
+        environment,
+        transitions,
+        None,
+        None,
+    )
+    .expect("infallible reference raster")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_dom_with_retained(
+    dom: &Dom,
+    root: NodeId,
+    quirks_mode: QuirksMode,
+    options: DocumentRenderOptions,
+    backends: DocumentBackends<'_>,
+    environment: RenderEnvironment<'_>,
+    transitions: &mut TransitionState,
+    retained: Option<&RetainedFrame>,
+    control: Option<&dyn RasterControl>,
+) -> Result<DocumentRenderOutput, RasterCancelled> {
+    if control.is_some_and(RasterControl::is_cancelled) {
+        return Err(RasterCancelled);
+    }
     let stage_timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
     let render_started = std::time::Instant::now();
     let mut options = options;
@@ -2675,13 +2748,48 @@ fn render_dom(
         x: paint_viewport_origin.x * device_scale,
         y: paint_viewport_origin.y * device_scale,
     };
-    let raster = CpuRasterizer.rasterize_viewport_with_images(
-        raster_list,
-        options.raster_background,
-        backends.glyph_masks,
-        raster_viewport_origin,
-        images,
-    );
+    if control.is_some_and(RasterControl::is_cancelled) {
+        return Err(RasterCancelled);
+    }
+    let retained_scene = retained.and_then(|previous| {
+        if raster_viewport_origin != PhysicalPoint::default()
+            || previous.viewport_origin() != PhysicalPoint::default()
+        {
+            return None;
+        }
+        PaintScene::from_display_list(raster_list.clone()).unscrolled_direct_scene()
+    });
+    let raster = if let (Some(scene), Some(previous)) = (&retained_scene, retained)
+        && previous.is_compatible_with(scene, raster_viewport_origin, options.raster_background)
+    {
+        let damage = scene.damage_from(previous.scene());
+        if let Some(tiles) = scene.tiles_for_damage(&damage, raster_viewport_origin) {
+            stages.retained_raster_tiles = Some(tiles.len());
+        }
+        CpuRasterizer.rasterize_request(
+            RasterRequest::new(scene, options.raster_background, backends.glyph_masks)
+                .with_viewport_origin(raster_viewport_origin)
+                .with_retained_damage(previous, &damage),
+            control.unwrap_or(&NoRasterCancellation),
+        )?
+    } else if let Some(control) = control {
+        CpuRasterizer.rasterize_viewport_cancellable(
+            raster_list,
+            options.raster_background,
+            backends.glyph_masks,
+            raster_viewport_origin,
+            images,
+            control,
+        )?
+    } else {
+        CpuRasterizer.rasterize_viewport_with_images(
+            raster_list,
+            options.raster_background,
+            backends.glyph_masks,
+            raster_viewport_origin,
+            images,
+        )
+    };
     stages.raster = stage_micros(stage_elapsed("raster", &mut stage_mark));
     stages.total = stage_micros(render_started.elapsed());
 
@@ -2739,7 +2847,7 @@ fn render_dom(
     } else {
         None
     };
-    DocumentRenderOutput {
+    Ok(DocumentRenderOutput {
         revision: dom.revision(),
         styles,
         formatting,
@@ -2759,7 +2867,7 @@ fn render_dom(
         },
         transition_events,
         frames,
-    }
+    })
 }
 
 /// CSSOM View values derived from the used box geometry. The viewport and
