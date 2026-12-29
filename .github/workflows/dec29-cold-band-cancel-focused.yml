@@ -1,0 +1,47 @@
+name: Focused cold compositor cancellation
+on:
+  push:
+    branches: [validation/dec29-cold-band-cancel-focused]
+jobs:
+  actual-cold-band-cancel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Install verified system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Verify exact source
+        run: |
+          git fetch --depth=1 origin be0217ada59ab1dbc667ea23fff4271b8f9ecf7a
+          git checkout --detach be0217ada59ab1dbc667ea23fff4271b8f9ecf7a
+          test "$(git rev-parse HEAD^{tree})" = "9ec9ff8ca74f11fcf837675a004b1afc8a8972d6"
+      - name: Record formatter result
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/cold-band-cancel"
+          cargo fmt --all --check 2>&1 | tee "$RUNNER_TEMP/cold-band-cancel/fmt.log"
+      - name: Actual retained cache and browser worker cancellation
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CARGO_BUILD_JOBS=2
+          E="$RUNNER_TEMP/cold-band-cancel"
+          mkdir -p "$E"
+          cargo test --locked -p render-core cancelled_cold_band_is_not_retained_and_retry_matches_complete_pixels -- --nocapture 2>&1 | tee "$E/core-exact.log"
+          cargo test --locked -p render-browser --lib actual_integer_cold_band_is_cancelled_before_cache_publish -- --nocapture 2>&1 | tee "$E/worker.log"
+          cargo test --locked -p render-browser --lib actual_fractional_cpu_raster_cancellation_does_not_publish -- --nocapture 2>&1 | tee "$E/fractional.log"
+      - name: Preserve exact focused logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cold-band-cancellation
+          path: ${{ runner.temp }}/cold-band-cancel/
+          if-no-files-found: warn
+          retention-days: 14
