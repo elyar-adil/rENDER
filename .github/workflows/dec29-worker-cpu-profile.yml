@@ -1,0 +1,34 @@
+name: Actual compositor integer CPU and scheduler profile
+on:
+  push:
+    branches: [validation/dec29-worker-cpu-profile]
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+      - name: Guard exact product source and unchanged integer thresholds
+        shell: bash
+        run: |
+          git fetch --depth=1 origin 40eb079656680aa9b062dd810cee392edeaa72e8
+          git diff --exit-code 40eb079656680aa9b062dd810cee392edeaa72e8 HEAD -- crates/render-core crates/render-css crates/render-layout crates/render-browser/src/worker.rs .github/workflows/rust.yml
+          git rev-parse HEAD > "$RUNNER_TEMP/profile-provenance.txt"
+          rustc --version >> "$RUNNER_TEMP/profile-provenance.txt"
+      - name: Actual dedicated worker and same-thread controls
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/profile"
+          cp "$RUNNER_TEMP/profile-provenance.txt" "$RUNNER_TEMP/profile/"
+          CARGO_BUILD_JOBS=2 cargo test --release --locked -p render-browser --lib compositor::fractional_tests::profile_integer_worker_cpu_and_wall -- --ignored --exact --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/profile/release.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: actual-integer-three-way-cpu-wall
+          path: ${{ runner.temp }}/profile

@@ -636,3 +636,98 @@ fn actual_fractional_cpu_raster_cancellation_does_not_publish() {
     eprintln!("FRACTIONAL_CANCEL actual_raster_control=true accepted=0 band_frames=0");
     worker.shutdown();
 }
+
+#[cfg(target_os = "linux")]
+pub(super) const PROFILE_TAB: u64 = 0x05c0_0033;
+
+#[cfg(target_os = "linux")]
+pub(super) fn thread_cpu_ns() -> u64 {
+    std::fs::read_to_string("/proc/thread-self/schedstat")
+        .expect("Linux thread scheduler CPU runtime")
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "standalone diagnostic: compare worker scheduling and cancellation on exact band work"]
+fn profile_integer_worker_cpu_and_wall() {
+    let fonts = Arc::new(SystemFontBackend::load().expect("system fonts"));
+    let worker = start_compositor_worker(Arc::clone(&fonts), || {}).unwrap();
+    let cancel = RenderCancellation::default();
+    let direct_control = WorkerRasterControl {
+        cancellation: &cancel,
+        probe_tab: PROFILE_TAB,
+    };
+    let mut generation = 0;
+    for (name, html) in pages() {
+        for dpr in DPRS {
+            let mut scene = build_scene(name, &html, dpr, &fonts);
+            let display = scene.scene.shared_display_list();
+            for cycle in 0..4 {
+                reset_bands(&mut scene);
+                let controlled_bands = CompositorCache::from_display_list(
+                    Arc::clone(&display),
+                    scene.options.raster_background,
+                )
+                .unwrap();
+                for (index, offset) in [0.0, 200.0, 600.0, 200.0, 0.0, 600.0]
+                    .into_iter()
+                    .enumerate()
+                {
+                    generation += 1;
+                    let expected = identity(&scene, PROFILE_TAB, generation, dpr, offset);
+                    let physical = PhysicalPoint {
+                        x: 0.0,
+                        y: offset * dpr,
+                    };
+                    let mut outputs = vec![];
+                    for j in 0..3 {
+                        let path = (j + index + cycle) % 3;
+                        let (surface, wall_ns, cpu_ns, stats) = if path == 2 {
+                            let frame = worker_frame(&worker, &scene, expected);
+                            (
+                                frame.surface,
+                                frame.render_time.as_nanos(),
+                                frame.profile_cpu_ns.unwrap(),
+                                scene.cache.stats(),
+                            )
+                        } else {
+                            let (bands, control): (_, &dyn RasterControl) = if path == 0 {
+                                (scene.old_bands.as_ref(), &NoRasterCancellation)
+                            } else {
+                                (&controlled_bands, &direct_control)
+                            };
+                            let cpu_start = thread_cpu_ns();
+                            let start = Instant::now();
+                            let result = bands.render(
+                                physical,
+                                fonts.as_ref(),
+                                Some(&scene.images),
+                                Some(control),
+                            );
+                            let wall = start.elapsed().as_nanos();
+                            let cpu = thread_cpu_ns().saturating_sub(cpu_start);
+                            (result.surface, wall, cpu, bands.stats())
+                        };
+                        eprintln!(
+                            "INTEGER_PROFILE fixture={name} dpr={dpr} cycle={cycle} index={index} path={path} wall_ns={wall_ns} cpu_ns={cpu_ns} bands={} frames={}",
+                            stats.bands_rasterized, stats.frames
+                        );
+                        outputs.push((surface, stats));
+                    }
+                    for result in &outputs[1..] {
+                        assert_eq!(differs(&outputs[0].0, &result.0), 0);
+                        assert_eq!(outputs[0].1.frames, result.1.frames);
+                        assert_eq!(outputs[0].1.bands_rasterized, result.1.bands_rasterized);
+                    }
+                }
+            }
+        }
+    }
+    worker.shutdown();
+    eprintln!("INTEGER_PROFILE_COMPLETE exact_three_way_frames={generation}");
+}
