@@ -8166,12 +8166,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         event_loop.set_control_flow(if deferred_ready {
             ControlFlow::Poll
         } else {
-            next_control_flow(
-                Instant::now(),
-                pending_work,
-                page_wake,
-                screenshot_deadline,
-            )
+            next_control_flow(Instant::now(), pending_work, page_wake, screenshot_deadline)
         });
     }
 }

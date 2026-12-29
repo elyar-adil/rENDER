@@ -127,7 +127,11 @@ mod tests {
         scheduler.note_background(closed);
         scheduler.finish_pass(false, true);
         assert_eq!(
-            scheduler.order(active, false, [(idle, false), (ready, true), (active, true)]),
+            scheduler.order(
+                active,
+                false,
+                [(idle, false), (ready, true), (active, true)]
+            ),
             [ready, active, idle],
         );
         assert_eq!(
