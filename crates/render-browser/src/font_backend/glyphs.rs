@@ -1,7 +1,7 @@
 //! Keep large installed fonts in sfnt form and rasterize only requested glyphs.
 //! The engine's path rasterizer handles quadratic and cubic contours together.
 
-use fontdue::{Font, LineMetrics, Metrics};
+use fontdue::{Font, FontSettings, LineMetrics, Metrics};
 use render_core::canvas::OutlinePath;
 use render_core::js::canvas::FillRule;
 use render_core::paint::polygon_coverage;
@@ -27,6 +27,19 @@ impl RasterFace {
     pub(super) fn installed(bytes: Vec<u8>, index: u32) -> Option<Arc<Self>> {
         let face = Face::parse(&bytes, index).ok()?;
         if face.number_of_glyphs() < 12_000 {
+            // Keep installed small fonts in the same fontdue rasterizer, but
+            // defer geometry until glyph paint (or a true outline metric).
+            // Large/other paths and untrusted downloaded fonts are unchanged.
+            if bytes.len() <= 2 * 1_024 * 1_024 {
+                let settings = FontSettings {
+                    collection_index: index,
+                    load_substitutions: false,
+                    ..FontSettings::default()
+                };
+                return Font::from_bytes_lazy(bytes, settings)
+                    .ok()
+                    .map(|font| Arc::new(Self::Compiled(Arc::new(font))));
+            }
             return super::font_from_bytes(&bytes, index)
                 .map(|font| Arc::new(Self::Compiled(font)));
         }
@@ -99,6 +112,25 @@ impl RasterFace {
         }
     }
 
+    pub(super) fn advance_width(&self, ch: char, size: f32) -> f32 {
+        self.advance_width_indexed(self.lookup_glyph_index(ch), size)
+    }
+
+    pub(super) fn advance_width_indexed(&self, id: u16, size: f32) -> f32 {
+        match self {
+            Self::Compiled(font) => font.advance_width_indexed(id, size),
+            Self::Indexed(font) => f32::from(font.advances[usize::from(id)]) * (size / font.units),
+        }
+    }
+
+    pub(super) fn lazy_outline_counts(&self) -> Option<(usize, usize)> {
+        match self {
+            Self::Compiled(font) => font.lazy_outline_counts(),
+            Self::Indexed(_) => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn metrics(&self, ch: char, size: f32) -> Metrics {
         self.metrics_indexed(self.lookup_glyph_index(ch), size)
     }

@@ -167,6 +167,20 @@ impl Drop for SystemFontBackend {
         if !font_stats_enabled() {
             return;
         }
+        for family in &self.installed.loaded {
+            for slot in family {
+                if let FaceSlot::Lazy(face) = slot
+                    && let Some(Some(font)) = face.font.get()
+                    && let Some((resident, mapped)) = font.lazy_outline_counts()
+                {
+                    eprintln!(
+                        "font-stats demand-outlines {} index={} resident={resident} mapped={mapped}",
+                        face.path.display(),
+                        face.collection_index
+                    );
+                }
+            }
+        }
         eprintln!(
             "font-stats measure_calls={} measure_chars={} measure_ns={} shape_calls={} shape_chars={} shape_ns={} face_for_calls={} face_for_ns={} resolve_calls={} resolve_ns={} line_height_calls={}",
             STAT_MEASURE_CALLS.load(Ordering::Relaxed),
@@ -1687,7 +1701,7 @@ fn has_glyph(loaded: &[Vec<FaceSlot>], family: usize, face: usize, character: ch
 /// not change it, which is why a synthesized bold run is not re-measured after
 /// the fact: a stroke around a glyph does not move the next one.
 fn advance_of(font: &RasterFace, character: char, font_size: f32) -> f32 {
-    font.metrics(character, font_size).advance_width
+    font.advance_width(character, font_size)
 }
 
 /// The glyph id that stands for a character no installed face covers. It is
@@ -1698,7 +1712,7 @@ const MISSING_GLYPH: u32 = 0;
 
 /// The advance of the `.notdef` box of `font`, used for a missing character.
 fn missing_advance(font: &RasterFace, font_size: f32) -> f32 {
-    font.metrics_indexed(0, font_size).advance_width
+    font.advance_width_indexed(0, font_size)
 }
 
 /// The ascent and descent of a face, falling back to the reference path's
@@ -3136,6 +3150,65 @@ mod tests {
             render(2.0).pixels(),
             "2x pixels do not depend on when the faces were decoded"
         );
+    }
+
+    /// Real platform Latin fonts defer all outlines through layout, but still
+    /// paint the exact eager glyph and load explicit document faces eagerly.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn installed_small_font_measure_and_shape_leave_outlines_until_paint() {
+        use render_core::paint::GlyphMaskProvider;
+
+        let backend = super::SystemFontBackend::load().expect("platform faces");
+        let request = FontRequest::of_family("sans-serif");
+        let (family, selected) =
+            selected_pair(&backend, &request, 'A', false).expect("platform Latin face");
+        let super::FaceSlot::Lazy(slot) = &backend.installed.loaded[family][selected] else {
+            panic!("installed face must stay lazy until demand");
+        };
+        assert!(slot.font.get().is_none());
+        let measured = advance(&backend, &request, "ABC");
+        let installed = slot.font().expect("the measure loaded font metadata");
+        let (resident, mapped) = installed
+            .lazy_outline_counts()
+            .expect("small font demand path");
+        assert_eq!(resident, 0);
+        assert!(mapped > 1_000);
+        let original =
+            super::font_from_bytes(&std::fs::read(&slot.path).unwrap(), slot.collection_index)
+                .expect("eager reference face");
+        assert!(
+            original.lazy_outline_counts().is_none(),
+            "eager API is unchanged"
+        );
+        let reference = RasterFace::Compiled(original);
+        let expected: f32 = "ABC"
+            .chars()
+            .map(|ch| reference.metrics(ch, 24.0).advance_width)
+            .sum();
+        assert!((measured - expected).abs() < 1e-3);
+        let run = backend.shape_font(
+            "ABC",
+            &request,
+            24.0,
+            PhysicalPoint { x: 0.0, y: 0.0 },
+            Color::BLACK,
+        );
+        assert_eq!(installed.lazy_outline_counts(), Some((0, mapped)));
+        for glyph in &run.glyphs {
+            let character = char::from_u32(glyph.glyph.0).unwrap();
+            let (expected_metrics, expected_bitmap) = reference.rasterize(character, 24.0);
+            let mask = backend.shared_mask(run.font, glyph.glyph, 24.0).unwrap();
+            assert_eq!(mask.coverage, expected_bitmap);
+            assert_eq!(mask.left, expected_metrics.xmin);
+        }
+        assert_eq!(installed.lazy_outline_counts(), Some((3, mapped)));
+        assert_eq!(
+            installed.x_height(24.0).to_bits(),
+            reference.x_height(24.0).to_bits()
+        );
+        assert_eq!(installed.lazy_outline_counts(), Some((4, mapped)));
+        assert_eq!(backend.eager_face_count(), 1);
     }
 
     /// `loaded_face_count` still means the table's found faces, not the decoded
