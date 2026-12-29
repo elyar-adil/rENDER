@@ -1,0 +1,56 @@
+name: Actual native idle first-wheel prewarm and urgent preemption
+on:
+  push:
+    branches: [validation/dec29-idle-prewarm-native]
+jobs:
+  actual-native-idle-prewarm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Proven native test runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth x11-utils libxtst6 xdotool imagemagick python3-xlib python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'from PIL import Image; from Xlib.ext import xtest'
+      - name: Exact accepted normal idle and actual in-flight preemption paired controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/native-idle-prewarm"
+          mkdir -p "$E"
+          cp tools/validation/native_idle_prewarm_oracle.py "$E/oracle.py"
+          cp tools/validation/native_idle_prewarm_trace.py "$E/trace.py"
+          cp tools/validation/native_idle_prewarm_pair.py "$E/pair.py"
+          git fetch --depth=1 origin feb6aff6855201fdd058b4802a18147b42b44250 74b414f8960781b61e81c43040dcee947f53da8e
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/native-idle-prewarm-target"
+          export CARGO_BUILD_JOBS=2
+          for label in new base; do
+            if [ "$label" = base ]; then ref=feb6aff6855201fdd058b4802a18147b42b44250; tree=03d0a4e4209e4521565bed081b60b54d4156d478; expected=1; else ref=74b414f8960781b61e81c43040dcee947f53da8e; tree=8c197759bb50bf1f133a647611536c31d79ce95c; expected=2; fi
+            git checkout --detach "$ref"
+            test "$(git rev-parse HEAD^{tree})" = "$tree"
+            test -z "$(git status --porcelain)"
+            python "$E/trace.py"
+            test "$(git diff --name-only | wc -l)" = "$expected"
+            git diff --binary > "$E/$label-trace.patch"
+            timeout 1800 cargo build --locked --release -p render-browser --bin render-browser
+            cp "$CARGO_TARGET_DIR/release/render-browser" "$E/$label"
+            git restore crates/render-browser/src/app.rs crates/render-browser/src/compositor.rs
+          done
+          sha256sum "$E/base" "$E/new" | tee "$E/binary.sha256"
+          /usr/bin/python3 "$E/pair.py" "$E" | tee "$E/pair.log"
+      - name: Preserve actual native first and final pixels and preemption traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-idle-prewarm-paired
+          path: |
+            ${{ runner.temp }}/native-idle-prewarm/g*/
+            ${{ runner.temp }}/native-idle-prewarm/*.json
+            ${{ runner.temp }}/native-idle-prewarm/*.patch
+            ${{ runner.temp }}/native-idle-prewarm/*.sha256
+            ${{ runner.temp }}/native-idle-prewarm/*.log
+          if-no-files-found: warn
+          retention-days: 14
