@@ -233,6 +233,7 @@ struct BandCache {
     entries: HashMap<BandKey, CachedBand>,
     order: VecDeque<BandKey>,
     bytes: usize,
+    speculative_bytes: usize,
     evictions: u64,
 }
 
@@ -240,29 +241,20 @@ impl BandCache {
     fn get(&mut self, key: BandKey) -> Option<&CachedBand> {
         let band = self.entries.get_mut(&key)?;
         band.reused = true;
-        band.speculative = false;
+        if band.speculative {
+            self.speculative_bytes -= size_of_val(band.surface.pixels());
+            band.speculative = false;
+        }
         Some(band)
     }
 
-    fn speculative_bytes(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|band| band.speculative)
-            .map(|band| size_of_val(band.surface.pixels()))
-            .sum()
-    }
-
     fn discard_speculative(&mut self) {
-        let mut removed = 0;
-        self.entries.retain(|_, band| {
-            if band.speculative {
-                removed += size_of_val(band.surface.pixels());
-                false
-            } else {
-                true
-            }
-        });
-        self.bytes -= removed;
+        if self.speculative_bytes == 0 {
+            return;
+        }
+        self.entries.retain(|_, band| !band.speculative);
+        self.bytes -= self.speculative_bytes;
+        self.speculative_bytes = 0;
         self.order.retain(|key| self.entries.contains_key(key));
     }
 
@@ -274,6 +266,11 @@ impl BandCache {
             // A large fixed layer can still be composited this frame.
             return Cow::Owned(band);
         }
+        // A speculative entry must never make visible work evict a source
+        // it already relied on. Reclaim unconsumed idle work first.
+        if !band.speculative && (self.bytes > budget - bytes || self.entries.len() >= MAX_BANDS) {
+            self.discard_speculative();
+        }
         while self.bytes > budget - bytes || self.entries.len() >= MAX_BANDS {
             let oldest = self.order.pop_front().expect("one queue slot per band");
             let entry = self.entries.get_mut(&oldest).expect("queued band");
@@ -281,12 +278,19 @@ impl BandCache {
                 self.order.push_back(oldest);
                 continue;
             }
-            self.bytes -= size_of_val(entry.surface.pixels());
+            let removed = size_of_val(entry.surface.pixels());
+            self.bytes -= removed;
+            if entry.speculative {
+                self.speculative_bytes -= removed;
+            }
             self.entries.remove(&oldest);
             self.evictions = self.evictions.saturating_add(1);
         }
         self.order.push_back(key);
         self.bytes += bytes;
+        if band.speculative {
+            self.speculative_bytes += bytes;
+        }
         Cow::Borrowed(self.entries.entry(key).or_insert(band))
     }
 }
@@ -1090,7 +1094,7 @@ impl CompositorCache {
                 let available = self
                     .band_budget
                     .saturating_sub(state.bands.bytes)
-                    .min(MAX_IDLE_BAND_BYTES.saturating_sub(state.bands.speculative_bytes()));
+                    .min(MAX_IDLE_BAND_BYTES.saturating_sub(state.bands.speculative_bytes));
                 if bytes.is_none_or(|bytes| bytes > available)
                     || state.bands.entries.len() >= MAX_BANDS
                 {
@@ -1191,6 +1195,12 @@ impl CompositorCache {
                     break;
                 };
                 if control.is_some_and(RasterControl::is_cancelled) {
+                    break;
+                }
+                // Speculation has no visible diagnostic consumer. Leave this
+                // source cold if painting found an issue, so the next actual
+                // render reports the same diagnostics it always would.
+                if output.is_none() && !raster.diagnostics.is_empty() {
                     break;
                 }
                 diagnostics.extend(raster.diagnostics);
@@ -2226,6 +2236,71 @@ mod tests {
         ));
         assert_eq!(cache.stats().evicted_bands, 0);
         assert_eq!(cache.stats().cached_bands, 1);
+    }
+
+    #[test]
+    fn visible_pressure_discards_idle_band_before_any_consumed_band() {
+        use super::{BandCache, CachedBand};
+        use crate::paint::Surface;
+
+        let mut cache = BandCache::default();
+        let budget = 2 * 8 * 8 * size_of::<Color>();
+        let source = || CachedBand::new(Surface::new(8, 8, Color::BLACK), false, true);
+        let _ = cache.insert((0, 0, 0), source(), budget);
+        let mut speculative = source();
+        speculative.speculative = true;
+        let _ = cache.insert((0, 0, 1), speculative, budget);
+        assert_eq!(cache.speculative_bytes, budget / 2);
+        let _ = cache.insert((0, 0, 2), source(), budget);
+        assert_eq!(cache.evictions, 0);
+        assert_eq!(cache.speculative_bytes, 0);
+        assert_eq!(cache.bytes, budget);
+        assert!(cache.get((0, 0, 0)).is_some());
+        assert!(cache.get((0, 0, 1)).is_none());
+        assert!(cache.get((0, 0, 2)).is_some());
+    }
+
+    #[test]
+    fn idle_does_not_hide_diagnostics_from_the_first_visible_render() {
+        use crate::paint::display_list::{FontInstanceId, GlyphId, GlyphInstance, GlyphRun};
+
+        let viewport = PhysicalSize {
+            width: 160.0,
+            height: 160.0,
+        };
+        let bounds = PhysicalRect::new(0.0, 0.0, 160.0, 32.0);
+        let display = Arc::new(list(
+            viewport,
+            vec![item(
+                0,
+                bounds,
+                DisplayCommand::GlyphRun(GlyphRun {
+                    font: FontInstanceId(1),
+                    font_size: 16.0,
+                    color: Color::BLACK,
+                    glyphs: vec![GlyphInstance {
+                        glyph: GlyphId(42),
+                        position: PhysicalPoint { x: 8.0, y: 18.0 },
+                        advance: 10.0,
+                    }],
+                }),
+            )],
+        ));
+        let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+            .expect("ordinary text root");
+        let control = crate::paint::NoRasterCancellation;
+        let origin = PhysicalPoint::default();
+        assert!(!cache.prewarm_one_document_band(origin, &NoGlyphMasks, None, &control));
+        assert_eq!(cache.stats().cached_bytes, 0);
+        let actual = cache.render(origin, &NoGlyphMasks, None, Some(&control));
+        let fresh =
+            CompositorCache::from_display_list(display, Color::WHITE).expect("ordinary text root");
+        let expected = fresh.render(origin, &NoGlyphMasks, None, None);
+        assert!(
+            !expected.diagnostics.is_empty(),
+            "missing glyph must be reported"
+        );
+        assert_eq!(actual, expected);
     }
 
     #[test]
