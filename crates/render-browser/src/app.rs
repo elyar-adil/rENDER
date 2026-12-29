@@ -156,6 +156,7 @@ use render_net::Url;
 use softbuffer::Context;
 use std::collections::HashMap;
 use std::collections::VecDeque;
+mod async_gpu_presenter;
 pub(super) mod compiler;
 mod menus;
 pub(super) mod page_turn_scheduler;
@@ -513,7 +514,19 @@ fn window_attributes_keep_platform_frame_and_interactive_controls() {
 }
 
 impl BrowserApp {
+    fn invalidate_pending_presentation(&self) {
+        if let Some(presenter) = self
+            .presenter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            presenter.invalidate_pending();
+        }
+    }
+
     fn close_window(&mut self, event_loop: &ActiveEventLoop) {
+        self.invalidate_pending_presentation();
         for page in self.pages.values_mut() {
             page.sync_local_storage(&mut self.storage);
             page.sync_indexed_db(&mut self.storage);
@@ -685,7 +698,25 @@ impl BrowserApp {
                     presenter.adapter_name(),
                     presenter.backend()
                 );
-                Box::new(presenter)
+                if env::var_os("RENDER_ASYNC_GPU_PRESENT").is_some()
+                    && async_gpu_presenter::AsyncGpuPresenter::supported(&window)
+                {
+                    match async_gpu_presenter::AsyncGpuPresenter::start(
+                        Box::new(presenter),
+                        Arc::downgrade(&window),
+                    ) {
+                        Ok(worker) => {
+                            eprintln!("render-browser asynchronous X11 GPU presentation enabled");
+                            Box::new(worker)
+                        }
+                        Err((presenter, error)) => {
+                            eprintln!("render-browser GPU presentation worker unavailable: {error}");
+                            presenter
+                        }
+                    }
+                } else {
+                    Box::new(presenter)
+                }
             }
             Err(error) => {
                 eprintln!(
@@ -2642,8 +2673,31 @@ impl BrowserApp {
             }
             presenter
                 .present_frame(&self.frame, width.get(), height.get(), &damaged)
-                .map_err(io::Error::other)?;
-            presenter.needs_present_retry()
+                .map(|()| presenter.needs_present_retry())
+        };
+        let needs_retry = match needs_retry {
+            Ok(retry) => retry,
+            Err(error)
+                if self.context.is_none()
+                    && env::var_os("RENDER_ASYNC_GPU_PRESENT").is_some()
+                    && self.window.is_some() =>
+            {
+                eprintln!("render-browser GPU presentation failed, using softbuffer: {error}");
+                let window = self.window.as_ref().expect("window checked");
+                let context = Context::new(window.clone())?;
+                let mut fallback =
+                    SoftbufferPresenter::new(&context, window.clone()).map_err(io::Error::other)?;
+                fallback
+                    .present_full(&self.frame, width.get(), height.get())
+                    .map_err(io::Error::other)?;
+                *self
+                    .presenter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(fallback));
+                self.context = Some(context);
+                false
+            }
+            Err(error) => return Err(io::Error::other(error).into()),
         };
         if needs_retry {
             // The upload may have completed without acquiring a drawable.
@@ -2673,6 +2727,7 @@ impl BrowserApp {
             || matches!(intent, TabIntent::Close(id) if id == self.tabs.active_id())
         {
             self.invalidate_native_input();
+            self.invalidate_pending_presentation();
         }
         if matches!(intent, TabIntent::Close(_)) {
             self.drag = None;
@@ -2994,6 +3049,7 @@ impl BrowserApp {
     ) {
         if id == self.tabs.active_id() {
             self.invalidate_native_input();
+            self.invalidate_pending_presentation();
         }
         if self
             .content_editor
@@ -3130,6 +3186,9 @@ impl BrowserApp {
     }
 
     fn begin_network_navigation(&mut self, id: TabId, url: Url, handle: CachedRequestHandle) {
+        if id == self.tabs.active_id() {
+            self.invalidate_pending_presentation();
+        }
         let Some(page) = self.pages.get_mut(&id) else {
             handle.cancel();
             return;
@@ -3363,6 +3422,7 @@ impl BrowserApp {
         if id == self.tabs.active_id() {
             self.dismiss_popup();
             self.invalidate_native_input();
+            self.invalidate_pending_presentation();
         }
         // A committed navigation supersedes every frame still being computed
         // for the document it replaces. `set_source` clears the expected
@@ -7874,6 +7934,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         match event {
             WindowEvent::CloseRequested => self.close_window(event_loop),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.invalidate_pending_presentation();
                 self.dismiss_popup();
                 self.address_menu = None;
                 self.address_selecting = false;

@@ -67,6 +67,10 @@ pub trait PlatformPresenter: Send {
         self.present_full(frame, width, height)
     }
 
+    /// Discard any queued native snapshot that belongs to a previous visual
+    /// generation. Synchronous presenters have no queued frame to invalidate.
+    fn invalidate_pending(&mut self) {}
+
     /// True if an otherwise successful call could not acquire a drawable
     /// (e.g. a newly shown or occluded window). Its pixels have not reached
     /// the platform; the shell must keep its damage and retry.
