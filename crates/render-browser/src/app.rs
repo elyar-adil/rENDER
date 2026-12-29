@@ -1370,7 +1370,13 @@ impl BrowserApp {
         // page state. A coalesced request that returned to the same offset
         // may still repaint; it does not invalidate these accepted pixels.
         let needs_resubmit = dirty;
+        // If a complete native redraw is already owed, its exact accepted
+        // page replaces the prediction. Presenting this page directly as
+        // well would submit two native frames for the same current pixels.
+        let pending_native_redraw = self.window.is_some()
+            && (self.frame_damage.full || !self.frame_damage.rects.is_empty());
         let can_present = active
+            && !pending_native_redraw
             && !page.has_page_selection()
             && self.popup.is_none()
             && self.address_menu.is_none();
@@ -1383,11 +1389,12 @@ impl BrowserApp {
         };
         if env::var_os("RENDER_DEBUG_FRAME").is_some() {
             eprintln!(
-                "render-browser composited scroll page={} generation={} render_time_us={} present_time_us={:?}",
+                "render-browser composited scroll page={} generation={} render_time_us={} present_time_us={:?} coalesced_native_redraw={}",
                 identity.tab_id,
                 identity.generation,
                 frame.render_time.as_micros(),
-                present_time.map(|time| time.as_micros())
+                present_time.map(|time| time.as_micros()),
+                active && pending_native_redraw
             );
         }
         if active {
@@ -7965,6 +7972,11 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 // so the compose below paints the sum of every delta that
                 // arrived since the previous redraw.
                 let _ = self.flush_pending_scroll();
+                // The retained compositor may have completed while the
+                // prediction was composed. Drain only already-published
+                // results before presenting; a cold frame never blocks the
+                // provisional native redraw.
+                self.poll_compositor_worker();
                 if let Err(error) = self.present() {
                     Self::report_and_exit(event_loop, "present the CPU surface", error.as_ref());
                 }
