@@ -177,7 +177,7 @@ use std::io;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 use std::time::Instant;
@@ -297,6 +297,12 @@ impl PresentationRetry {
 /// Window-local, memory-only. Each URL is also subject to the history byte limit.
 const CLOSED_TAB_LIMIT: usize = 16;
 
+struct IdlePrewarmCycle {
+    tab: TabId,
+    cache: Weak<render_core::paint::CompositorCache>,
+    remaining: u8,
+}
+
 #[allow(
     clippy::struct_excessive_bools,
     reason = "each flag tracks an independent input-pipeline stage: pointer, selection, focus"
@@ -314,6 +320,8 @@ pub(super) struct BrowserApp {
     /// whose worker failed to start) keeps scrolling on the retained-raster or
     /// complete-render path instead.
     pub(super) compositor_worker: Option<CompositorWorker>,
+    idle_prewarm_cycle: Option<IdlePrewarmCycle>,
+    idle_prewarm_discard: Vec<Weak<render_core::paint::CompositorCache>>,
     pub(super) network: NetworkWorker,
     pub(super) http_cache: HttpCache,
     /// One cookie jar for every tab, persisted to the profile directory.
@@ -562,6 +570,8 @@ impl BrowserApp {
             fonts,
             render_worker,
             compositor_worker,
+            idle_prewarm_cycle: None,
+            idle_prewarm_discard: Vec::new(),
             network,
             http_cache: HttpCache::default(),
             cookies: ProfileCookies::open(profile_directory()),
@@ -862,6 +872,9 @@ impl BrowserApp {
         viewport: WindowSize<u32>,
         prefer_retained_raster: bool,
     ) {
+        if let Some(worker) = &self.compositor_worker {
+            worker.cancel_idle();
+        }
         let active = self.tabs.active_id();
         // One bounded retained surface for the active tab, never per-tab
         // accumulation. A cross-tab switch releases older raw pixels.
@@ -989,6 +1002,7 @@ impl BrowserApp {
         };
         if can_composite {
             let payload = CompositorScroll {
+                prewarm_only: false,
                 compositor: Arc::clone(
                     page.compositor
                         .as_ref()
@@ -4590,6 +4604,103 @@ impl BrowserApp {
         }
     }
 
+    /// Start only bounded, non-publishing work after the current frame is
+    /// eligible to be displayed and no visible pipeline work is pending.
+    fn maintain_idle_prewarm(&mut self, pending_work: bool) {
+        let Some(worker) = &self.compositor_worker else {
+            return;
+        };
+        let active = self.tabs.active_id();
+        let cache = self
+            .pages
+            .get(&active)
+            .and_then(|page| page.compositor.as_ref())
+            .map(Arc::downgrade);
+        let changed = match (&self.idle_prewarm_cycle, &cache) {
+            (Some(cycle), Some(current)) => {
+                cycle.tab != active || !Weak::ptr_eq(&cycle.cache, current)
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        if changed {
+            worker.cancel_idle();
+            if let Some(old) = self.idle_prewarm_cycle.take()
+                && !self
+                    .idle_prewarm_discard
+                    .iter()
+                    .any(|cache| Weak::ptr_eq(cache, &old.cache))
+            {
+                self.idle_prewarm_discard.push(old.cache);
+            }
+            self.idle_prewarm_cycle = cache.map(|cache| IdlePrewarmCycle {
+                tab: active,
+                cache,
+                remaining: 3,
+            });
+        }
+        self.idle_prewarm_discard.retain(|old| {
+            old.upgrade()
+                .is_some_and(|cache| !cache.discard_speculative_bands())
+        });
+        if pending_work
+            || self.window.is_none()
+            || self.screenshot.is_some()
+            || self.frame_damage.full
+            || !self.frame_damage.rects.is_empty()
+        {
+            worker.cancel_idle();
+            return;
+        }
+        let Some(page) = self.pages.get(&active) else {
+            return;
+        };
+        let Some(compositor) = &page.compositor else {
+            return;
+        };
+        let device_scale = self.page_scale(active);
+        let Some(cycle) = self.idle_prewarm_cycle.as_mut() else {
+            return;
+        };
+        if cycle.remaining == 0 || page.frame.is_empty() {
+            return;
+        }
+        let identity = RenderIdentity {
+            tab_id: active.as_u64(),
+            generation: page.render_generation,
+            document_serial: page.document_serial,
+            dom_revision: page.dom_revision,
+            element_scroll_generation: page.page.runtime().element_scroll_generation(),
+            viewport: RenderViewport {
+                width: page.viewport.width,
+                height: page.viewport.height,
+            },
+            scroll_offset: RenderOffset {
+                x: 0.0,
+                y: page.scroll.offset_y(),
+            },
+            device_scale,
+            external_styles_generation: page.external_styles_generation,
+            animation_time_millis: u32::try_from(page.created_at.elapsed().as_millis())
+                .unwrap_or(u32::MAX),
+            dark_mode: self.theme == ChromeTheme::Dark,
+        };
+        if worker.submit_idle(RenderJob {
+            identity,
+            source_snapshot: Arc::clone(&page.navigation.committed().html),
+            payload: CompositorScroll {
+                prewarm_only: true,
+                compositor: Arc::clone(compositor),
+                exact_scene: None,
+                images: page.paint_images.clone(),
+                content_height: page.scroll.content_height(),
+                viewport_height: page.scroll.viewport_height(),
+            },
+        }) {
+            cycle.remaining -= 1;
+        }
+    }
+
     pub(super) fn schedule_page_render_for_tab(&mut self, id: TabId) {
         if id != self.tabs.active_id() {
             return;
@@ -7871,6 +7982,21 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         if self.window.as_ref().map(|window| window.id()) != Some(window_id) {
             return;
         }
+        if matches!(
+            &event,
+            WindowEvent::MouseWheel { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::Touch(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::CloseRequested
+                | WindowEvent::Focused(false)
+        ) && let Some(worker) = &self.compositor_worker {
+            worker.cancel_idle();
+        }
         match event {
             WindowEvent::CloseRequested => self.close_window(event_loop),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
@@ -8138,6 +8264,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         if self.presentation_retry.take_due(now) {
             self.request_redraw();
         }
+        self.maintain_idle_prewarm(pending_work || deferred_ready);
         let page_wake = self
             .pages
             .values()

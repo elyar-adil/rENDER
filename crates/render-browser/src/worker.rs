@@ -197,11 +197,13 @@ impl RenderCancellation {
 struct Queued<P> {
     job: RenderJob<P>,
     cancellation: RenderCancellation,
+    idle_only: bool,
 }
 
 struct QueueState<P> {
     jobs: VecDeque<Queued<P>>,
     active: HashMap<u64, Vec<RenderCancellation>>,
+    active_idle: Option<RenderCancellation>,
     stopped: bool,
 }
 
@@ -255,6 +257,7 @@ where
             queue: Mutex::new(QueueState {
                 jobs: VecDeque::with_capacity(options.queue_capacity),
                 active: HashMap::new(),
+                active_idle: None,
                 stopped: false,
             }),
             available: Condvar::new(),
@@ -304,13 +307,16 @@ where
             return Err(RenderSubmitError::WorkerStopped);
         }
 
+        if let Some(idle) = &queue.active_idle {
+            idle.cancel();
+        }
         if let Some(active) = queue.active.get(&identity.tab_id) {
             for token in active {
                 token.cancel();
             }
         }
         queue.jobs.retain(|queued| {
-            if queued.job.identity.tab_id == identity.tab_id {
+            if queued.idle_only || queued.job.identity.tab_id == identity.tab_id {
                 queued.cancellation.cancel();
                 false
             } else {
@@ -322,10 +328,56 @@ where
         {
             evicted.cancellation.cancel();
         }
-        queue.jobs.push_back(Queued { job, cancellation });
+        queue.jobs.push_back(Queued {
+            job,
+            cancellation,
+            idle_only: false,
+        });
         drop(queue);
         self.shared.available.notify_one();
         Ok(())
+    }
+
+    /// Admit one non-publishing job only when the entire worker is idle.
+    /// Every visible submission, including another tab, cancels it.
+    #[must_use]
+    pub fn submit_idle(&self, job: RenderJob<P>) -> bool {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if queue.stopped || !queue.jobs.is_empty() || !queue.active.is_empty() {
+            return false;
+        }
+        queue.jobs.push_back(Queued {
+            job,
+            cancellation: RenderCancellation::new(),
+            idle_only: true,
+        });
+        drop(queue);
+        self.shared.available.notify_one();
+        true
+    }
+
+    /// Cancel speculative work without invalidating any visible render.
+    pub fn cancel_idle(&self) {
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(idle) = &queue.active_idle {
+            idle.cancel();
+        }
+        queue.jobs.retain(|queued| {
+            if queued.idle_only {
+                queued.cancellation.cancel();
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// Whether a submitted job for `tab_id` is currently running.
@@ -494,6 +546,9 @@ where
             let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if let Some(queued) = queue.jobs.pop_front() {
+                    if queued.idle_only {
+                        queue.active_idle = Some(queued.cancellation.clone());
+                    }
                     queue
                         .active
                         .entry(queued.job.identity.tab_id)
@@ -526,8 +581,12 @@ where
                 }),
             }
         };
-        let published = !queued.cancellation.is_cancelled()
-            || matches!(result, Err(RenderFailure::Panicked { .. }));
+        let published = !queued.idle_only
+            && (!queued.cancellation.is_cancelled()
+                || matches!(result, Err(RenderFailure::Panicked { .. })));
+        // The coordinator also needs a wake after cancellation to discard
+        // now-unlocked speculative cache entries from an old tab.
+        let idle_finished = queued.idle_only;
         if published {
             let mut completed = shared
                 .completed
@@ -545,6 +604,9 @@ where
         // could be drained.
         {
             let mut queue = shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if queued.idle_only {
+                queue.active_idle = None;
+            }
             if let Some(active) = queue.active.get_mut(&identity.tab_id) {
                 active
                     .retain(|token| !Arc::ptr_eq(&token.cancelled, &queued.cancellation.cancelled));
@@ -553,7 +615,7 @@ where
                 }
             }
         }
-        if published {
+        if published || idle_finished {
             wake();
         }
     }
@@ -606,6 +668,53 @@ mod tests {
             source_snapshot: Arc::from("<html></html>"),
             payload,
         }
+    }
+
+    #[test]
+    fn idle_job_is_globally_preempted_by_visible_work_and_never_publishes() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        let worker = RenderWorker::start(
+            RenderWorkerOptions {
+                queue_capacity: 2,
+                worker_count: 1,
+            },
+            move |job: RenderJob<u32>, control| {
+                if job.payload == 1 {
+                    started_tx.send(()).expect("idle start observed");
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while !control.is_cancelled() {
+                        assert!(Instant::now() < deadline);
+                        thread::yield_now();
+                    }
+                    cancelled_tx.send(()).expect("idle cancelled");
+                    return Err(RenderFailure::Cancelled);
+                }
+                Ok(job.payload)
+            },
+            || {},
+        )
+        .expect("worker starts");
+        assert!(worker.submit_idle(job(identity(1, 1, 800, 0.0), 1)));
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!worker.submit_idle(job(identity(2, 1, 800, 0.0), 1)));
+        worker.submit(job(identity(2, 2, 800, 0.0), 7)).unwrap();
+        cancelled_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            let ready = worker.drain_latest();
+            if !ready.is_empty() {
+                break ready;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].identity.tab_id, 2);
+        assert_eq!(result[0].identity.generation, 2);
+        assert_eq!(result[0].result, Ok(7));
+        assert!(worker.drain_latest().is_empty());
+        worker.shutdown();
     }
 
     #[test]

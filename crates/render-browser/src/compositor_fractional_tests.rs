@@ -239,6 +239,7 @@ fn submit(worker: &CompositorWorker, scene: &Case, expected: RenderIdentity, exa
             identity: expected,
             source_snapshot: Arc::from("neutral fractional physical scroll"),
             payload: CompositorScroll {
+                prewarm_only: false,
                 compositor: Arc::clone(&scene.cache),
                 exact_scene: exact
                     .then(|| (Arc::clone(&scene.scene), scene.options.raster_background)),

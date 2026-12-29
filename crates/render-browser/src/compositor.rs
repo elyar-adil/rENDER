@@ -110,6 +110,7 @@ pub fn shared_presenter() -> SharedPresenter {
 /// state that already belongs to the page.
 #[derive(Clone, Debug)]
 pub struct CompositorScroll {
+    pub prewarm_only: bool,
     pub compositor: Arc<CompositorCache>,
     /// The same accepted physical paint scene and background as these bands.
     /// Only needed when a fractional physical scroll cannot replay bands exactly.
@@ -168,6 +169,7 @@ where
                 probe_tab: job.identity.tab_id,
             };
             let CompositorScroll {
+                prewarm_only,
                 compositor,
                 exact_scene,
                 images,
@@ -190,6 +192,33 @@ where
                 return Err(RenderFailure::Task(
                     "non-finite physical scroll offset".to_owned(),
                 ));
+            }
+            if prewarm_only {
+                let warmed = compositor.prewarm_one_document_band(
+                    origin,
+                    fonts.as_ref(),
+                    Some(&images),
+                    &control,
+                );
+                if std::env::var_os("RENDER_DEBUG_COMPOSITOR").is_some() {
+                    eprintln!(
+                        "render-browser idle compositor prewarm: warmed={warmed} cancelled={} elapsed_us={}",
+                        cancellation.is_cancelled(),
+                        started.elapsed().as_micros(),
+                    );
+                }
+                cancellation.check()?;
+                // The idle queue never publishes this marker or allocates a
+                // frame-sized destination just to populate a retained band.
+                return Ok(CompositorFrame {
+                    surface: Surface::new(0, 0, Color::TRANSPARENT),
+                    #[cfg(test)]
+                    diagnostics: Vec::new(),
+                    render_time: started.elapsed(),
+                    worker_thread: std::thread::current().id(),
+                    content_height,
+                    viewport_height,
+                });
             }
             let output = if origin.x.fract() != 0.0 || origin.y.fract() != 0.0 {
                 // Bands are anchored to whole physical pixels. Resampling them
@@ -460,6 +489,7 @@ mod tests {
                     identity: identity(generation, scroll_y),
                     source_snapshot: Arc::from("fixture"),
                     payload: CompositorScroll {
+                        prewarm_only: false,
                         compositor: Arc::clone(&cache),
                         exact_scene: None,
                         images: ImageResources::default(),
@@ -557,6 +587,7 @@ mod tests {
                 identity: job_identity,
                 source_snapshot: Arc::from("neutral-cancel-probe"),
                 payload: CompositorScroll {
+                    prewarm_only: false,
                     compositor: compositor(),
                     exact_scene: None,
                     images: ImageResources::default(),

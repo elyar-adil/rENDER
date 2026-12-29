@@ -198,6 +198,8 @@ type BandKey = (u8, usize, u32);
 /// Bound metadata separately for scenes with many small layers.
 const MAX_BAND_BYTES: usize = 64 * 1024 * 1024;
 const MAX_BANDS: usize = 4096;
+// Speculation never accumulates the full retained budget before a user scroll.
+const MAX_IDLE_BAND_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 struct CachedBand {
@@ -205,6 +207,7 @@ struct CachedBand {
     offset: PhysicalPoint,
     opaque: bool,
     reused: bool,
+    speculative: bool,
 }
 
 impl CachedBand {
@@ -220,6 +223,7 @@ impl CachedBand {
             offset,
             opaque,
             reused: false,
+            speculative: false,
         }
     }
 }
@@ -236,7 +240,30 @@ impl BandCache {
     fn get(&mut self, key: BandKey) -> Option<&CachedBand> {
         let band = self.entries.get_mut(&key)?;
         band.reused = true;
+        band.speculative = false;
         Some(band)
+    }
+
+    fn speculative_bytes(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|band| band.speculative)
+            .map(|band| size_of_val(band.surface.pixels()))
+            .sum()
+    }
+
+    fn discard_speculative(&mut self) {
+        let mut removed = 0;
+        self.entries.retain(|_, band| {
+            if band.speculative {
+                removed += size_of_val(band.surface.pixels());
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes -= removed;
+        self.order.retain(|key| self.entries.contains_key(key));
     }
 
     /// Called only on a miss. Give recently reused bands a second chance
@@ -716,7 +743,7 @@ impl CompositorCache {
                 LayerOp::Segment(index) => {
                     let segment = &self.segments[index];
                     last_frame_bands += self.composite_surface(
-                        &mut output,
+                        Some(&mut output),
                         &mut state,
                         segment.start,
                         segment.end,
@@ -751,7 +778,7 @@ impl CompositorCache {
                         );
                     } else {
                         last_frame_bands += self.composite_surface(
-                            &mut output,
+                            Some(&mut output),
                             &mut state,
                             layer.start,
                             layer.end,
@@ -786,6 +813,99 @@ impl CompositorCache {
         }
     }
 
+    /// Prepares at most one ordinary document band intersecting the current
+    /// viewport. This never produces or publishes a frame, and never evicts
+    /// a band that was already retained for visible rendering.
+    ///
+    /// The caller must run this only on an idle, cooperatively cancellable
+    /// worker and retry visible work with its normal render path.
+    #[must_use]
+    pub fn prewarm_one_document_band(
+        &self,
+        viewport_origin: PhysicalPoint,
+        glyphs: &dyn GlyphMaskProvider,
+        images: Option<&ImageResources>,
+        control: &dyn RasterControl,
+    ) -> bool {
+        if self.exact_alpha
+            || !viewport_origin.x.is_finite()
+            || !viewport_origin.y.is_finite()
+            || viewport_origin.x.fract() != 0.0
+            || viewport_origin.y.fract() != 0.0
+            || control.is_cancelled()
+        {
+            return false;
+        }
+        let Ok(mut state) = self.state.try_lock() else {
+            return false;
+        };
+        for op in &self.ops {
+            if control.is_cancelled() {
+                break;
+            }
+            let LayerOp::Segment(index) = *op else {
+                continue;
+            };
+            let segment = &self.segments[index];
+            if segment.space != PaintCoordinateSpace::Document {
+                continue;
+            }
+            // Nested effects are not all interruptible. Do not speculate on
+            // them until they have their own cancellable paint pipeline.
+            if self.display_list.items()[segment.start..segment.end]
+                .iter()
+                .any(|item| {
+                    control.is_cancelled()
+                        || matches!(&item.command, DisplayCommand::PushStackingContext(context)
+                            if context.filter.is_some() || context.mask.is_some()
+                                || !context.transform.is_identity())
+                })
+            {
+                continue;
+            }
+            let warmed = self.composite_surface(
+                None,
+                &mut state,
+                segment.start,
+                segment.end,
+                segment.bounds,
+                Transform2D::default(),
+                1.0,
+                segment.space,
+                None,
+                &segment.clips,
+                viewport_origin,
+                glyphs,
+                images,
+                Some(control),
+                0,
+                index,
+                &mut Vec::new(),
+            );
+            if warmed != 0 {
+                state.stats.cached_bands =
+                    u32::try_from(state.bands.entries.len()).unwrap_or(u32::MAX);
+                state.stats.cached_bytes = state.bands.bytes;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Drop bands produced only speculatively, without waiting for a raster
+    /// that currently holds the cache. The coordinator retries a busy cache
+    /// after its idle worker has settled.
+    #[must_use]
+    pub fn discard_speculative_bands(&self) -> bool {
+        let Ok(mut state) = self.state.try_lock() else {
+            return false;
+        };
+        state.bands.discard_speculative();
+        state.stats.cached_bands = u32::try_from(state.bands.entries.len()).unwrap_or(u32::MAX);
+        state.stats.cached_bytes = state.bands.bytes;
+        true
+    }
+
     #[allow(
         clippy::too_many_arguments,
         clippy::too_many_lines,
@@ -796,7 +916,7 @@ impl CompositorCache {
     )]
     fn composite_surface(
         &self,
-        output: &mut Surface,
+        mut output: Option<&mut Surface>,
         state: &mut CompositorState,
         start: usize,
         end: usize,
@@ -957,6 +1077,26 @@ impl CompositorCache {
                 continue;
             }
             let key = (kind, index, band);
+            if output.is_none() {
+                if state.bands.entries.contains_key(&key) || state.direct_bands.contains(&key) {
+                    continue;
+                }
+                let bytes = usize::try_from(ceil_to_u32(band_size.width))
+                    .ok()
+                    .and_then(|w| {
+                        w.checked_mul(usize::try_from(ceil_to_u32(band_size.height)).ok()?)
+                    })
+                    .and_then(|pixels| pixels.checked_mul(size_of::<Color>()));
+                let available = self
+                    .band_budget
+                    .saturating_sub(state.bands.bytes)
+                    .min(MAX_IDLE_BAND_BYTES.saturating_sub(state.bands.speculative_bytes()));
+                if bytes.is_none_or(|bytes| bytes > available)
+                    || state.bands.entries.len() >= MAX_BANDS
+                {
+                    continue;
+                }
+            }
             let band_origin = Transform2D {
                 translate_x: if space == PaintCoordinateSpace::Viewport {
                     scroll.x
@@ -972,6 +1112,9 @@ impl CompositorCache {
             };
             let mapped = to_viewport.then(&transform.then(&band_origin));
             if self.exact_alpha && kind == 0 && state.direct_bands.contains(&key) {
+                let Some(output) = output.as_deref_mut() else {
+                    continue;
+                };
                 if !self.paint_direct_band(
                     output,
                     start,
@@ -1073,6 +1216,9 @@ impl CompositorCache {
                         .iter()
                         .any(|pixel| pixel.alpha != 0 && pixel.alpha != u8::MAX);
                 if partial {
+                    let Some(output) = output.as_deref_mut() else {
+                        break;
+                    };
                     // A missing marker merely repeats the alpha check on a
                     // later frame. Keep that diagnostic metadata bounded too.
                     if state.direct_bands.len() < MAX_BANDS {
@@ -1100,12 +1246,18 @@ impl CompositorCache {
                 // Keep the original padding for warped sources: transparent
                 // neighbors participate in bilinear sampling at their edges.
                 let trim = space == PaintCoordinateSpace::Viewport && transform.is_identity();
-                let band = CachedBand::new(
+                let mut band = CachedBand::new(
                     raster.surface,
                     trim,
                     opacity >= 1.0 && transform.is_translation(),
                 );
+                band.speculative = output.is_none();
                 state.bands.insert(key, band, self.band_budget)
+            };
+            // Idle work stops after inserting one complete source. No output
+            // surface allocation or compositing is needed just to warm it.
+            let Some(output) = output.as_deref_mut() else {
+                break;
             };
             let band = source.as_ref();
             let source = &band.surface;
@@ -2029,6 +2181,42 @@ mod tests {
 
     fn list(viewport: PhysicalSize, items: Vec<DisplayItem>) -> DisplayList {
         DisplayList::from_items(DomRevision::default(), viewport, items)
+    }
+
+    #[test]
+    fn idle_prepares_only_one_band_without_allocating_a_frame_or_evicting() {
+        let viewport = PhysicalSize {
+            width: 160.0,
+            height: 160.0,
+        };
+        let bounds = PhysicalRect::new(0.0, 0.0, 160.0, 1100.0);
+        let display = Arc::new(list(
+            viewport,
+            vec![item(0, bounds, rect(0.0, 0.0, 160.0, 1100.0, Color::BLACK))],
+        ));
+        let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+            .expect("ordinary document root");
+        let control = crate::paint::NoRasterCancellation;
+        let origin = PhysicalPoint::default();
+        assert!(cache.prewarm_one_document_band(origin, &NoGlyphMasks, None, &control));
+        let warmed = cache.stats();
+        assert_eq!(warmed.frames, 0);
+        assert_eq!(warmed.bands_rasterized, 1);
+        assert_eq!(warmed.last_frame_bands, 0);
+        assert_eq!(warmed.cached_bands, 1);
+        assert_eq!(warmed.evicted_bands, 0);
+        assert!(!cache.prewarm_one_document_band(origin, &NoGlyphMasks, None, &control));
+        assert!(cache.discard_speculative_bands());
+        assert_eq!(cache.stats().cached_bytes, 0);
+        assert!(cache.prewarm_one_document_band(origin, &NoGlyphMasks, None, &control));
+        let actual = cache.render(origin, &NoGlyphMasks, None, Some(&control));
+        let reference = CompositorCache::from_display_list(display, Color::WHITE)
+            .expect("ordinary document root");
+        assert_eq!(actual, reference.render(origin, &NoGlyphMasks, None, None));
+        assert_eq!(cache.stats().last_frame_bands, 0);
+        assert_eq!(cache.stats().bands_rasterized, 2);
+        assert!(cache.discard_speculative_bands());
+        assert_eq!(cache.stats().cached_bands, 1, "consumed source is promoted");
     }
 
     #[test]
