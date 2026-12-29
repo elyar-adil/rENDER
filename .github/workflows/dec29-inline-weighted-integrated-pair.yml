@@ -1,0 +1,148 @@
+name: Actual native integrated inline and fair page-turn paired comparison
+on:
+  push:
+    branches: [validation/dec29-inline-weighted-integrated-pair]
+jobs:
+  actual-native-fairness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Proven native test runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth x11-utils libxtst6 xdotool imagemagick python3-xlib python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          command -v xdotool Xvfb
+          ldconfig -p | grep -F libxkbcommon-x11.so.0
+          /usr/bin/python3 -c 'from PIL import Image; from Xlib.ext import xtest'
+      - name: Exact baseline/candidate with identical trace and native six-tab paired runs
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/fair-page-evidence"
+          mkdir -p "$E"
+          cp tools/validation/multitab_native.py "$E/oracle.py"
+          cat > "$E/instrument.py" <<'PY_TRACE'
+          from pathlib import Path
+          p=Path("crates/render-browser/src/app.rs")
+          s=p.read_text()
+          old="        let mut script_candidates = Vec::new();\n"
+          new=old+"""        let trace_tabs = std::env::var_os("RENDER_TAB_PUMP_TRACE").is_some();
+                  let trace_started = trace_tabs.then(Instant::now);
+                  let mut trace_turns = 0_usize;
+                  let mut trace_pages = 0_usize;
+                  let mut trace_served = Vec::new();
+          """
+          assert s.count(old)==1
+          s=s.replace(old,new)
+          old="            match page.pump_native_aware(page.created_at.elapsed(), turn_budget, Some(deadline)) {"
+          new="""            let result = page.pump_native_aware(page.created_at.elapsed(), turn_budget, Some(deadline));
+                      if trace_tabs && let Ok(outcome) = &result && outcome.executed_turns > 0 {
+                          trace_turns += outcome.executed_turns;
+                          trace_pages += 1;
+                          trace_served.push((id.as_u64(), outcome.executed_turns));
+                      }
+                      match result {"""
+          assert s.count(old)==1
+          s=s.replace(old,new)
+          old="        // "+chr(96)+"load"+chr(96)+" waits for everything a document loads, so it is checked after\n"
+          new="""        if let Some(started) = trace_started && trace_turns > 0 {
+                      eprintln!("render-browser tab-pump-pass elapsed_us={} turns={} runnable_pages={} served={:?}", started.elapsed().as_micros(), trace_turns, trace_pages, trace_served);
+                  }
+          """ + old
+          assert s.count(old)==1
+          p.write_text(s.replace(old,new))
+          PY_TRACE
+          cat > "$E/pair.py" <<'PY_PAIR'
+          import ast,json,re,statistics,subprocess,sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          def service(log):
+              lines=log.read_text(errors="replace").splitlines()
+              first=next(i for i,l in enumerate(lines) if "FAIR_START" in l)
+              last=max(i for i,l in enumerate(lines) if "FAIR_DONE" in l)
+              passes=[]
+              for m in re.finditer(r"tab-pump-pass elapsed_us=(\d+) turns=(\d+) runnable_pages=(\d+) served=(\[[^\]]*\])","\n".join(lines[first:last+1])):
+                  elapsed,turns,pages,ids=m.groups()
+                  offered=ast.literal_eval(ids)
+                  assert sum(n for _,n in offered)==int(turns) and len(offered)==int(pages)
+                  passes.append((int(elapsed),offered))
+              assert passes,"missing per-tab actual service trace"
+              by_tab={}
+              for i,(_,offered) in enumerate(passes):
+                  for tab,turns in offered:by_tab.setdefault(tab,[]).append((i,turns))
+              assert len(by_tab)==6,by_tab
+              return {str(tab):{"executed_turns":sum(n for _,n in rows),"serviced_passes":len(rows),
+                        "max_gap_passes":max((b[0]-a[0] for a,b in zip(rows,rows[1:])),default=0),
+                        "max_gap_pump_us":max((sum(passes[j][0] for j in range(a[0]+1,b[0]+1)) for a,b in zip(rows,rows[1:])),default=0)}
+                      for tab,rows in by_tab.items()}
+          groups=[];reference=None
+          for group in range(4):
+              order=["base","new","new","base"] if group%2==0 else ["new","base","base","new"]
+              rows=[]
+              for index,label in enumerate(order):
+                  output=root/f"g{group}-{index}-{label}"
+                  p=subprocess.run(["xvfb-run","-a","-s","-screen 0 1280x900x24 -nolisten tcp",
+                      "/usr/bin/python3",str(root/"oracle.py"),str(root/label),str(output)],
+                      text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=240)
+                  (root/f"g{group}-{index}-{label}.log").write_text(p.stdout)
+                  assert p.returncode==0,p.stdout[-4000:]
+                  row=json.loads((output/"summary.json").read_text());row["label"]=label
+                  if reference is None:reference=row["all_fair_completion"]
+                  assert row["all_fair_completion"]==reference,"per-tab work/checksum diverged"
+                  row["actual_per_tab_service"]=service(output/"browser.log")
+                  print(json.dumps(row),flush=True);rows.append(row)
+              groups.append({"group":group,"quiet":all(r["quiet"] for r in rows),"rows":rows})
+          quiet=[g for g in groups if g["quiet"]]
+          summary={"quiet_groups":len(quiet),"groups":groups,"native_sessions":16,
+                   "tab_work_complete":reference,"paired":{}}
+          for key,fn in [
+              ("all_busy_input_med_ms",lambda r:r["all_busy_input_ms"]["median"]),
+              ("all_busy_input_p95_ms",lambda r:r["all_busy_input_ms"]["p95"]),
+              ("pump_p95_us",lambda r:r["actual_pass_us"]["p95"]),
+              ("completion_wall_ms",lambda r:r["completion_wall_ms"]),
+              ("idle_cpu_pct",lambda r:r["idle_cpu_pct"]),
+              ("max_service_gap_pump_us",lambda r:max(v["max_gap_pump_us"] for v in r["actual_per_tab_service"].values())),
+          ]:
+              result=[]
+              for g in quiet:
+                  b=statistics.median(fn(r) for r in g["rows"] if r["label"]=="base")
+                  n=statistics.median(fn(r) for r in g["rows"] if r["label"]=="new")
+                  result.append({"group":g["group"],"base":b,"new":n,"delta":n-b,"pct":100*(n/b-1) if b else None})
+              summary["paired"][key]={"groups":result,"median_delta":statistics.median(r["delta"] for r in result) if result else None}
+          (root/"paired-summary.json").write_text(json.dumps(summary,indent=2))
+          print(json.dumps(summary),flush=True)
+          PY_PAIR
+          BASE=8d14ea966da75467bf68123e6e294bb7c67ff952
+          NEW=10f1325d2c64fec1fad4142542df208afc083a56
+          git fetch --depth=1 origin "$BASE" "$NEW"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/fair-page-target"
+          export CARGO_BUILD_JOBS=2
+          for label in base new; do
+            if [ "$label" = base ]; then ref=$BASE; tree=5d42abd36cd23cdbba509a2515da0cdda03775c5; else ref=$NEW; tree=cadc33bd6f730b09ffc7b675647c2f6bed3c237f; fi
+            git checkout --detach "$ref"
+            test "$(git rev-parse HEAD^{tree})" = "$tree"
+            python "$E/instrument.py"
+            test "$(git diff --name-only)" = crates/render-browser/src/app.rs
+            git diff --binary > "$E/$label-trace.patch"
+            timeout 1800 cargo build --locked --release -p render-browser --bin render-browser
+            cp "$CARGO_TARGET_DIR/release/render-browser" "$E/$label"
+            git restore crates/render-browser/src/app.rs
+          done
+          sha256sum "$E/base" "$E/new"
+          test "$(sha256sum "$E/base" | cut -d' ' -f1)" != "$(sha256sum "$E/new" | cut -d' ' -f1)"
+          python "$E/pair.py" "$E" | tee "$E/pair.log"
+      - name: Preserve measured native input, per-tab progress, idle CPU and exact checksums
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-inline-weighted-integrated-paired
+          path: |
+            ${{ runner.temp }}/fair-page-evidence/g*/
+            ${{ runner.temp }}/fair-page-evidence/*.log
+            ${{ runner.temp }}/fair-page-evidence/*.json
+            ${{ runner.temp }}/fair-page-evidence/*.patch
+          if-no-files-found: warn
+          retention-days: 14
