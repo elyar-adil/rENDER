@@ -297,7 +297,7 @@ impl PresentationRetry {
 /// Window-local, memory-only. Each URL is also subject to the history byte limit.
 const CLOSED_TAB_LIMIT: usize = 16;
 
-struct IdlePrewarmCycle {
+pub(super) struct IdlePrewarmCycle {
     tab: TabId,
     cache: Weak<render_core::paint::CompositorCache>,
     remaining: u8,
@@ -320,8 +320,8 @@ pub(super) struct BrowserApp {
     /// whose worker failed to start) keeps scrolling on the retained-raster or
     /// complete-render path instead.
     pub(super) compositor_worker: Option<CompositorWorker>,
-    idle_prewarm_cycle: Option<IdlePrewarmCycle>,
-    idle_prewarm_discard: Vec<Weak<render_core::paint::CompositorCache>>,
+    pub(super) idle_prewarm_cycle: Option<IdlePrewarmCycle>,
+    pub(super) idle_prewarm_discard: Vec<Weak<render_core::paint::CompositorCache>>,
     pub(super) network: NetworkWorker,
     pub(super) http_cache: HttpCache,
     /// One cookie jar for every tab, persisted to the profile directory.

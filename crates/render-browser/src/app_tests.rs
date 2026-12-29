@@ -3089,6 +3089,8 @@ fn headless_app_with_render_worker_and_network(
         fonts,
         render_worker,
         compositor_worker: None,
+        idle_prewarm_cycle: None,
+        idle_prewarm_discard: Vec::new(),
         network,
         http_cache: render_browser::cache::HttpCache::default(),
         cookies: crate::profile::ProfileCookies::open(None),
