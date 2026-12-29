@@ -55,8 +55,8 @@ use render_core::paint::CompositorCache;
 use render_core::paint::DisplayList;
 use render_core::paint::PaintScene;
 use render_core::script::ScriptScheduling;
-use render_net::FetchResult;
 use render_net::Url;
+use render_net::{FetchResponse, FetchResult};
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -268,12 +268,26 @@ pub(super) struct PendingNavigation<H> {
     pub(super) preview_presented_image_keys: Vec<ImageResourceKey>,
     pub(super) preview_pixels: Option<(Vec<u32>, WindowSize<u32>)>,
     pub(super) stream: Option<Arc<render_browser::pipeline::NavigationStream>>,
+    pub(super) final_parse: Option<PendingFinalParse>,
     pub(super) requested_url: Url,
     pub(super) handle: H,
     /// Wall-clock anchor for stall reporting; a navigation or resource batch
     /// that stays in flight this long is surfaced on stderr once.
     pub(super) since: Instant,
     pub(super) stall_reported: bool,
+}
+
+/// The HTTP completion remains owned by this pending navigation while a
+/// bounded parser job is admitted or running. Dropping the navigation drops
+/// any parked allocation or receiver without ever installing stale results.
+pub(super) struct PendingFinalParse {
+    pub(super) epoch: render_browser::cache::CacheEpoch,
+    pub(super) state: FinalParseState,
+}
+
+pub(super) enum FinalParseState {
+    Waiting(Box<FetchResponse>),
+    Running(std::sync::mpsc::Receiver<FetchResponse>),
 }
 
 /// A resource batch in flight, with the wall-clock anchor for stall
@@ -346,6 +360,7 @@ impl<H> PageNavigation<H> {
             preview_presented_image_keys: Vec::new(),
             preview_pixels: None,
             stream: None,
+            final_parse: None,
             requested_url,
             handle,
             since: Instant::now(),

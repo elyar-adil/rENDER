@@ -720,6 +720,7 @@ struct State {
 const MAX_STREAM_PARSER_PREFIX: usize = 256 * 1024;
 const STREAM_PARSER_SLICE: usize = 16 * 1024;
 const MAX_STREAM_PARSER_JOBS: usize = 8;
+const MAX_FINAL_PARSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Each scheduled navigation has at most one queue entry and one decoder.
 /// Pending + actively parsed suffix bytes never exceed the prefix bound.
@@ -733,20 +734,31 @@ struct ParseMailbox {
     closed: bool,
 }
 
+enum ParserJob {
+    Prefix(Weak<NavigationStream>),
+    Final {
+        stream: Weak<NavigationStream>,
+        response: Box<FetchResponse>,
+        ready: std::sync::mpsc::Sender<FetchResponse>,
+    },
+}
+
 #[derive(Default)]
 struct ParserQueue {
-    jobs: VecDeque<Weak<NavigationStream>>,
+    jobs: VecDeque<ParserJob>,
     reserved: usize,
+    final_bytes: usize,
 }
 
 struct ParserPool {
     queue: Arc<(Mutex<ParserQueue>, Condvar)>,
 }
 
+static PARSER_POOL: OnceLock<Option<ParserPool>> = OnceLock::new();
+
 impl ParserPool {
     fn global() -> Option<&'static Self> {
-        static POOL: OnceLock<Option<ParserPool>> = OnceLock::new();
-        POOL.get_or_init(Self::start).as_ref()
+        PARSER_POOL.get_or_init(Self::start).as_ref()
     }
 
     fn start() -> Option<Self> {
@@ -776,9 +788,64 @@ impl ParserPool {
             return false;
         }
         queue.reserved += 1;
-        queue.jobs.push_back(stream);
+        queue.jobs.push_back(ParserJob::Prefix(stream));
         self.queue.1.notify_one();
         true
+    }
+
+    fn cancel_queued(&self, owner: &Weak<NavigationStream>) {
+        let mut queue = lock(&self.queue.0);
+        let mut jobs = 0;
+        let mut bytes = 0;
+        queue.jobs.retain(|job| {
+            let (stream, size) = match job {
+                ParserJob::Prefix(stream) => (stream, 0),
+                ParserJob::Final {
+                    stream, response, ..
+                } => (stream, response.body.len()),
+            };
+            if Weak::ptr_eq(stream, owner) {
+                jobs += 1;
+                bytes += size;
+                false
+            } else {
+                true
+            }
+        });
+        queue.reserved -= jobs;
+        queue.final_bytes -= bytes;
+    }
+
+    fn schedule_final(
+        &self,
+        stream: Weak<NavigationStream>,
+        response: FetchResponse,
+    ) -> Result<std::sync::mpsc::Receiver<FetchResponse>, Box<FetchResponse>> {
+        let mut queue = lock(&self.queue.0);
+        let bytes = response.body.len();
+        if queue.reserved >= MAX_STREAM_PARSER_JOBS
+            || queue.final_bytes.saturating_add(bytes) > MAX_FINAL_PARSE_BYTES
+        {
+            return Err(Box::new(response));
+        }
+        let (ready, receiver) = std::sync::mpsc::channel();
+        queue.reserved += 1;
+        queue.final_bytes += bytes;
+        let index = queue
+            .jobs
+            .iter()
+            .position(|job| matches!(job, ParserJob::Prefix(_)))
+            .unwrap_or(queue.jobs.len());
+        queue.jobs.insert(
+            index,
+            ParserJob::Final {
+                stream,
+                response: Box::new(response),
+                ready,
+            },
+        );
+        self.queue.1.notify_one();
+        Ok(receiver)
     }
 }
 
@@ -794,14 +861,42 @@ fn parser_worker(queue: &(Mutex<ParserQueue>, Condvar)) {
             }
             queue_guard.jobs.pop_front().expect("parser job available")
         };
-        if let Some(stream) = job.upgrade() {
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stream.drain_parser()));
-            if outcome.is_err() {
-                stream.cancel_speculation();
+        let final_bytes = match job {
+            ParserJob::Prefix(stream) => {
+                if let Some(stream) = stream.upgrade() {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        stream.drain_parser();
+                    }));
+                    if outcome.is_err() {
+                        stream.stop_speculation();
+                    }
+                }
+                0
             }
-        }
-        lock(&queue.0).reserved -= 1;
+            ParserJob::Final {
+                stream,
+                response,
+                ready,
+            } => {
+                let bytes = response.body.len();
+                if let Some(stream) = stream.upgrade() {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        stream.finalize_response(&response);
+                    }));
+                    if outcome.is_err() {
+                        stream.stop_speculation();
+                        lock(&stream.state).cancel_early();
+                    }
+                    // Always return original response ownership, even on a
+                    // parser failure; the authoritative fallback is intact.
+                    let _ = ready.send(*response);
+                }
+                bytes
+            }
+        };
+        let mut queue = lock(&queue.0);
+        queue.reserved -= 1;
+        queue.final_bytes -= final_bytes;
     }
 }
 
@@ -811,6 +906,9 @@ pub struct NavigationStream {
     mailbox: Mutex<ParseMailbox>,
     owner: Weak<Self>,
     cancelled: Arc<AtomicBool>,
+    eof_seen: AtomicBool,
+    #[cfg(test)]
+    final_parser_gate: Mutex<Option<TestParserGate>>,
     #[cfg(test)]
     parser_gate: Mutex<Option<TestParserGate>>,
 }
@@ -875,6 +973,9 @@ impl NavigationStream {
                 }),
                 owner: owner.clone(),
                 cancelled,
+                eof_seen: AtomicBool::new(false),
+                #[cfg(test)]
+                final_parser_gate: Mutex::new(None),
                 #[cfg(test)]
                 parser_gate: Mutex::new(None),
             }
@@ -892,6 +993,14 @@ impl NavigationStream {
     /// An already executing bounded chunk checks cancellation before emitting
     /// resources; dropping its early handles cancels unclaimed network work.
     pub fn cancel_speculation(&self) {
+        self.stop_speculation();
+        lock(&self.mailbox).scheduled = false;
+        if let Some(pool) = PARSER_POOL.get().and_then(Option::as_ref) {
+            pool.cancel_queued(&self.owner);
+        }
+    }
+
+    fn stop_speculation(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.close_parser_mailbox();
         if let Ok(mut state) = self.state.try_lock() {
@@ -973,6 +1082,31 @@ impl NavigationStream {
         }
     }
 
+    /// Is there a worker to take ownership of the final body? In the rare
+    /// event thread creation failed, the browser can use its canonical path.
+    #[must_use]
+    pub fn final_parser_available() -> bool {
+        ParserPool::global().is_some()
+    }
+
+    /// Move the already downloaded body into bounded parser work. Admission
+    /// failure returns the exact same allocation so the event loop can park
+    /// and retry it without a body clone or waiting for any parser thread.
+    ///
+    /// # Errors
+    /// Returns the original owned response when the queue or byte cap is full.
+    pub fn submit_final_response(
+        &self,
+        response: FetchResponse,
+    ) -> Result<std::sync::mpsc::Receiver<FetchResponse>, Box<FetchResponse>> {
+        self.eof_seen.store(true, Ordering::Release);
+        self.close_parser_mailbox();
+        let Some(pool) = ParserPool::global() else {
+            return Err(Box::new(response));
+        };
+        pool.schedule_final(self.owner.clone(), response)
+    }
+
     #[must_use]
     pub fn prepared(&self) -> PreparedResources {
         lock(&self.state).discovery.resources.prepared.clone()
@@ -988,6 +1122,9 @@ impl NavigationStream {
     /// superseded navigation discards it without committing the prefix.
     #[must_use]
     pub fn take_preview(&self) -> Option<NavigationPreview> {
+        if self.eof_seen.load(Ordering::Acquire) {
+            return None;
+        }
         let mut state = self.state.try_lock().ok()?;
         if state.preview_count >= 3
             || !state.preview_eligible
@@ -1211,6 +1348,8 @@ fn preview_decoded_content_encoding(headers: &[Header]) -> bool {
 impl State {
     fn cancel_early(&mut self) {
         self.stopped = true;
+        self.document = None;
+        self.source = None;
         self.preview_eligible = false;
         self.discovery.resources.prepared.cancel();
         self.discovery.resources = EarlyResources::default();
@@ -1358,8 +1497,21 @@ impl TransferObserver for NavigationStream {
         mailbox.end = end;
     }
 
-    fn on_response(&self, response: &FetchResponse) {
+    fn on_response(&self, _response: &FetchResponse) {
+        self.eof_seen.store(true, Ordering::Release);
         self.close_parser_mailbox();
+    }
+}
+
+impl NavigationStream {
+    fn finalize_response(&self, response: &FetchResponse) {
+        #[cfg(test)]
+        if let Some(gate) = lock(&self.final_parser_gate).take() {
+            let _ = gate.started.send(());
+            let _ = gate
+                .release
+                .recv_timeout(std::time::Duration::from_secs(10));
+        }
         let mut state = lock(&self.state);
         state.response_received = true;
         if self.cancelled.load(Ordering::Acquire) {
@@ -1407,6 +1559,10 @@ impl TransferObserver for NavigationStream {
         let Ok(decoded) = decode_html_bytes(&response.body, &options) else {
             return;
         };
+        if self.cancelled.load(Ordering::Acquire) {
+            state.cancel_early();
+            return;
+        }
         if state.parser.matches_source(&decoded.text) {
             let parser = std::mem::replace(&mut state.parser, DocumentParser::new(true));
             let output = parser.finish(|dom, node| {
@@ -1414,8 +1570,12 @@ impl TransferObserver for NavigationStream {
                     state.discovery.discover(dom, node);
                 }
             });
-            state.document = Some(Document::from_parsed(output));
-            state.source = Some(decoded.text.into());
+            if self.cancelled.load(Ordering::Acquire) {
+                state.cancel_early();
+            } else {
+                state.document = Some(Document::from_parsed(output));
+                state.source = Some(decoded.text.into());
+            }
         }
     }
 }
@@ -1463,6 +1623,29 @@ mod tests {
             None,
             RuntimeLimits::default(),
         )
+    }
+
+    fn complete_final(parser: &NavigationStream, mut response: FetchResponse) -> FetchResponse {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let pointer = response.body.as_ptr();
+        loop {
+            match parser.submit_final_response(response) {
+                Ok(ready) => {
+                    let response = ready
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                    assert_eq!(
+                        response.body.as_ptr(),
+                        pointer,
+                        "final body allocation is moved"
+                    );
+                    return response;
+                }
+                Err(parked) => response = *parked,
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     fn serve_preparation_test(
@@ -1759,6 +1942,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(10))
             .unwrap()
             .unwrap();
+        let response = complete_final(&parser, response);
         assert_eq!(response.body, [FIRST, SECOND, TAIL].concat());
         let (doc, mut early) = parser.finish();
         let doc = doc.expect("canonical parsed DOM");
@@ -1797,6 +1981,159 @@ mod tests {
     }
 
     #[test]
+    fn final_html_cpu_never_blocks_single_transport_worker_or_clones_body() {
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+        let worker = NetworkWorker::start_with_config(
+            HttpTransport::new(FetchConfig::default()),
+            NetworkWorkerConfig {
+                worker_count: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/doc", server.local_addr().unwrap())).unwrap();
+        let parser = NavigationStream::new(
+            url.clone(),
+            worker.clone(),
+            CookieJar::default(),
+            None,
+            RuntimeLimits::default(),
+        );
+        let body = format!(
+            "<!doctype html><meta charset=utf-8><title>Final</title><body>{}<p>End</p>",
+            "<p>中文</p>".repeat(3000)
+        )
+        .into_bytes();
+        let expected_len = body.len();
+        let peer = std::thread::spawn(move || {
+            for (path, mime, bytes) in [
+                ("/doc", "text/html; charset=utf-8", body.as_slice()),
+                ("/next", "text/plain", b"Independent"),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                assert_eq!(read_path(&mut socket), path);
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                socket.write_all(bytes).unwrap();
+            }
+        });
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        *lock(&parser.final_parser_gate) = Some(TestParserGate {
+            started,
+            release: wait_release,
+        });
+        let response = worker
+            .submit_observed(FetchRequest::get(url.clone()), Some(parser.clone()))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let pointer = response.body.as_ptr();
+        assert_eq!(response.body.len(), expected_len);
+        let ready = parser.submit_final_response(response).unwrap();
+        wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(parser.source().is_none());
+        let began = Instant::now();
+        let second = worker
+            .submit(FetchRequest::get(url.join("/next").unwrap()))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.body, b"Independent");
+        let independent_http_ms = began.elapsed().as_millis();
+        assert!(
+            ready.try_recv().is_err(),
+            "final HTML CPU still deliberately held"
+        );
+        release.send(()).unwrap();
+        let response = ready.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(response.body.as_ptr(), pointer);
+        assert_eq!(response.body.len(), expected_len);
+        let completed = parser.finish().0.expect("canonical final parsed DOM");
+        let serialized = serialize_html_fragment(completed.dom(), completed.dom().document());
+        assert_eq!(serialized.matches("中文").count(), 3000);
+        assert!(serialized.contains("<p>End</p>"));
+        peer.join().unwrap();
+        eprintln!(
+            "FINAL_HTML_TRANSPORT_OVERLAP bytes={expected_len} independent_http_ms={independent_http_ms} exact_body_allocation=true exact_dom=true"
+        );
+    }
+
+    #[test]
+    fn final_parser_cancellation_releases_only_matching_queued_body_and_slots() {
+        let worker = worker();
+        let response = html(b"<p>One", "text/html");
+        let other_response = html(b"<p>Two", "text/html");
+        let first = stream(&worker, &response);
+        let second = stream(&worker, &other_response);
+        let pool = ParserPool {
+            queue: Arc::new((Mutex::new(ParserQueue::default()), Condvar::new())),
+        };
+        assert!(pool.schedule(Arc::downgrade(&first)));
+        assert!(pool.schedule(Arc::downgrade(&second)));
+        let discarded = pool
+            .schedule_final(Arc::downgrade(&first), response)
+            .unwrap();
+        let retained_bytes = other_response.body.len();
+        let retained = pool
+            .schedule_final(Arc::downgrade(&second), other_response)
+            .unwrap();
+        assert_eq!(lock(&pool.queue.0).reserved, 4);
+        pool.cancel_queued(&Arc::downgrade(&first));
+        let queue = lock(&pool.queue.0);
+        assert_eq!(queue.reserved, 2);
+        assert_eq!(queue.final_bytes, retained_bytes);
+        assert_eq!(queue.jobs.len(), 2);
+        assert_eq!(
+            discarded.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        assert_eq!(
+            retained.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+    }
+
+    #[test]
+    fn final_parser_byte_cap_retries_original_response_and_cancel_never_commits() {
+        use std::time::Duration;
+        let full = ParserPool {
+            queue: Arc::new((
+                Mutex::new(ParserQueue {
+                    final_bytes: MAX_FINAL_PARSE_BYTES,
+                    ..Default::default()
+                }),
+                Condvar::new(),
+            )),
+        };
+        let response = html(
+            b"<meta charset=utf-8><p>Cancelled</p>",
+            "text/html; charset=utf-8",
+        );
+        let pointer = response.body.as_ptr();
+        let rejected = full.schedule_final(Weak::new(), response).unwrap_err();
+        assert_eq!(rejected.body.as_ptr(), pointer);
+        assert!(lock(&full.queue.0).jobs.is_empty());
+        let worker = worker();
+        let parser = stream(&worker, &rejected);
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        *lock(&parser.final_parser_gate) = Some(TestParserGate {
+            started,
+            release: wait_release,
+        });
+        let ready = parser.submit_final_response(*rejected).unwrap();
+        wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        parser.cancel_speculation();
+        release.send(()).unwrap();
+        let response = ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(response.body.as_ptr(), pointer);
+        assert!(parser.source().is_none());
+        assert!(parser.finish().0.is_none());
+    }
+
+    #[test]
     fn parser_queue_bounds_and_cancelled_navigation_never_publish_late_prefix() {
         use std::time::{Duration, Instant};
         let full = ParserPool {
@@ -1832,6 +2169,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         parser.on_response(&response);
+        let _response = complete_final(&parser, response);
         assert!(parser.source().is_none());
         assert!(parser.finish().0.is_none());
         assert!(lock(&parser.state).discovery.resources.requests.is_empty());
@@ -1889,6 +2227,7 @@ mod tests {
                 parser.on_body(&response.final_url, 200, &response.headers, &body[..end]);
             }
             parser.on_response(&response);
+            let _response = complete_final(&parser, response);
             let (doc, _) = parser.finish();
             let doc = doc.expect("streamed DOM");
             assert!(serialize_html_fragment(doc.dom(), doc.dom().document()).contains(expected));
@@ -1917,6 +2256,7 @@ mod tests {
             let parser = stream(&worker, &response);
             parser.on_body(&response.final_url, 200, &response.headers, body);
             parser.on_response(&response);
+            let _response = complete_final(&parser, response);
             let (doc, early) = parser.finish();
             assert!(doc.is_some());
             assert!(early.requests.is_empty());
@@ -1941,6 +2281,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         };
         parser.on_response(&response);
+        let _response = complete_final(&parser, response);
         assert!(parser.source().is_none());
         assert!(parser.finish().0.is_none());
         drop(parser);

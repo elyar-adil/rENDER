@@ -37,6 +37,7 @@ use crate::page_state::PendingFonts;
 use crate::page_state::PendingImages;
 use crate::page_state::PendingScripts;
 use crate::page_state::PendingStyleSheets;
+use crate::page_state::{FinalParseState, PendingFinalParse};
 use crate::platform_presenter::SoftbufferPresenter;
 use crate::profile::ProfileCookies;
 use crate::profile::ProfileProxy;
@@ -3964,6 +3965,7 @@ impl BrowserApp {
         self.poll_compiler();
         self.poll_dynamic_module_imports();
         let mut completed_documents = Vec::new();
+        let mut parsed_documents = Vec::new();
         let mut completed_style_sheets = Vec::new();
         let mut completed_fonts = Vec::new();
         let mut completed_scripts = Vec::new();
@@ -3980,12 +3982,43 @@ impl BrowserApp {
         };
         for (id, page) in &mut self.pages {
             if let Some(pending) = page.navigation.pending.as_mut() {
-                pending.handle.retry_deferred(resubmit);
-                match pending.handle.try_recv() {
-                    Ok(result) => completed_documents.push((*id, result)),
-                    Err(TryRecvError::Empty) => {}
-                    Err(TryRecvError::Disconnected) => {
-                        unreachable!("cache request handle maps disconnects")
+                if let Some(final_parse) = pending.final_parse.take() {
+                    let PendingFinalParse { epoch, state } = final_parse;
+                    match state {
+                        FinalParseState::Waiting(response) => {
+                            let stream = pending
+                                .stream
+                                .as_ref()
+                                .expect("waiting final parser belongs to stream");
+                            pending.final_parse = Some(PendingFinalParse {
+                                epoch,
+                                state: match stream.submit_final_response(*response) {
+                                    Ok(receiver) => FinalParseState::Running(receiver),
+                                    Err(response) => FinalParseState::Waiting(response),
+                                },
+                            });
+                        }
+                        FinalParseState::Running(receiver) => match receiver.try_recv() {
+                            Ok(response) => parsed_documents.push((*id, epoch, Ok(response))),
+                            Err(TryRecvError::Empty) => {
+                                pending.final_parse = Some(PendingFinalParse {
+                                    epoch,
+                                    state: FinalParseState::Running(receiver),
+                                });
+                            }
+                            Err(TryRecvError::Disconnected) => {
+                                parsed_documents.push((*id, epoch, Err(FetchError::WorkerStopped)));
+                            }
+                        },
+                    }
+                } else {
+                    pending.handle.retry_deferred(resubmit);
+                    match pending.handle.try_recv() {
+                        Ok(result) => completed_documents.push((*id, result)),
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => {
+                            unreachable!("cache request handle maps disconnects")
+                        }
                     }
                 }
             }
@@ -4042,22 +4075,50 @@ impl BrowserApp {
         }
         self.poll_pending_fetch_settlements(resubmit);
         for (id, completion) in completed_documents {
-            let requested_url = self
-                .pages
-                .get_mut(&id)
-                .and_then(|page| page.navigation.take_pending())
-                .map(|pending| {
-                    (
-                        pending.requested_url,
-                        pending.stream,
-                        pending.preview_presented_image_keys,
-                    )
+            let epoch = completion.epoch;
+            let result = self.finish_cached_fetch(completion);
+            let can_parse = epoch == self.http_cache.epoch()
+                && result.as_ref().is_ok_and(|response| {
+                    response.status.as_u16() == 200
+                        && response.redirects.is_empty()
+                        && response.body.len() <= 32 * 1024 * 1024
+                        && response
+                            .content_type
+                            .as_ref()
+                            .is_some_and(|kind| kind.media_type == "text/html")
+                })
+                && self
+                    .pages
+                    .get(&id)
+                    .and_then(|page| page.navigation.pending.as_ref())
+                    .is_some_and(|pending| {
+                        pending.stream.is_some()
+                            && result
+                                .as_ref()
+                                .is_ok_and(|response| response.final_url == pending.requested_url)
+                    })
+                && NavigationStream::final_parser_available();
+            if can_parse {
+                let response = result.expect("validated successful response");
+                let pending = self
+                    .pages
+                    .get_mut(&id)
+                    .and_then(|page| page.navigation.pending.as_mut())
+                    .expect("validated pending navigation");
+                let stream = pending.stream.as_ref().expect("validated stream");
+                pending.final_parse = Some(PendingFinalParse {
+                    epoch,
+                    state: match stream.submit_final_response(response) {
+                        Ok(receiver) => FinalParseState::Running(receiver),
+                        Err(response) => FinalParseState::Waiting(response),
+                    },
                 });
-            if let Some((requested_url, stream, preview_keys)) = requested_url {
-                let stream = stream.filter(|_| completion.epoch == self.http_cache.epoch());
-                let result = self.finish_cached_fetch(completion);
-                self.finish_network_navigation(id, requested_url, result, stream, preview_keys);
+            } else {
+                self.finish_pending_navigation(id, epoch, result, false);
             }
+        }
+        for (id, epoch, result) in parsed_documents {
+            self.finish_pending_navigation(id, epoch, result, true);
         }
         for (id, completions) in completed_style_sheets {
             let results = self.finish_cached_batch(completions);
@@ -4079,6 +4140,35 @@ impl BrowserApp {
             self.finish_image_results(id, results, complete);
         }
         self.schedule_navigation_preview();
+    }
+
+    fn finish_pending_navigation(
+        &mut self,
+        id: TabId,
+        epoch: CacheEpoch,
+        result: FetchResult,
+        use_stream: bool,
+    ) {
+        let pending = self
+            .pages
+            .get_mut(&id)
+            .and_then(|page| page.navigation.take_pending());
+        if let Some(pending) = pending {
+            let stream = pending.stream.filter(|stream| {
+                let use_stream = use_stream && epoch == self.http_cache.epoch();
+                if !use_stream {
+                    stream.cancel_speculation();
+                }
+                use_stream
+            });
+            self.finish_network_navigation(
+                id,
+                pending.requested_url,
+                result,
+                stream,
+                pending.preview_presented_image_keys,
+            );
+        }
     }
 
     pub(super) fn finish_network_navigation(
