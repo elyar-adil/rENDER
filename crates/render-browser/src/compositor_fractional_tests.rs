@@ -589,7 +589,27 @@ const CANCEL_TAB: u64 = 0x05c0_0022;
 type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
 static RASTER_GATE: Mutex<Option<Gate>> = Mutex::new(None);
 
+const COLD_CANCEL_TAB: u64 = 0x05c0_0023;
+static COLD_RASTER_GATE: Mutex<Option<(usize, Gate)>> = Mutex::new(None);
+
 pub(super) fn before_raster_cancel_check(tab: u64) {
+    if tab == COLD_CANCEL_TAB {
+        let mut gate = COLD_RASTER_GATE.lock().expect("cold raster gate");
+        if let Some((remaining, _)) = gate.as_mut()
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            return;
+        }
+        if let Some((_, (entered, release))) = gate.take() {
+            drop(gate);
+            entered.send(()).expect("cold raster cancel waiter");
+            release
+                .recv_timeout(Duration::from_secs(10))
+                .expect("cold raster cancel release");
+        }
+        return;
+    }
     if tab != CANCEL_TAB {
         return;
     }
@@ -634,5 +654,62 @@ fn actual_fractional_cpu_raster_cancellation_does_not_publish() {
     assert_eq!(accepted, 0);
     assert_eq!(scene.cache.stats().frames, 0);
     eprintln!("FRACTIONAL_CANCEL actual_raster_control=true accepted=0 band_frames=0");
+    worker.shutdown();
+}
+
+#[test]
+fn actual_integer_cold_band_is_cancelled_before_cache_publish() {
+    let fonts = Arc::new(SystemFontBackend::load().expect("system fonts"));
+    let (name, html) = &pages()[2];
+    let scene = build_scene(name, html, 2.0, &fonts);
+    let worker = start_compositor_worker(Arc::clone(&fonts), || {}).expect("actual worker");
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *COLD_RASTER_GATE.lock().expect("cold raster gate") = Some((12, (entered_tx, release_rx)));
+    submit(
+        &worker,
+        &scene,
+        identity(&scene, COLD_CANCEL_TAB, 1, 2.0, 0.0),
+        true,
+    );
+    entered_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("cold band RasterControl checks while rasterizing");
+    let start = Instant::now();
+    worker.cancel_tab(COLD_CANCEL_TAB);
+    release_tx.send(()).expect("release real integer cancellation");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while worker.is_tab_busy(COLD_CANCEL_TAB) {
+        assert!(worker.drain_latest().is_empty());
+        assert!(
+            Instant::now() < deadline,
+            "cancelled cold band did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let settle = start.elapsed();
+    assert!(worker.drain_latest().is_empty());
+    assert_eq!(scene.cache.stats().bands_rasterized, 0);
+    assert_eq!(scene.cache.stats().cached_bands, 0);
+    assert_eq!(scene.cache.stats().cached_bytes, 0);
+
+    let expected = scene.old_bands.render(
+        PhysicalPoint::default(),
+        fonts.as_ref(),
+        Some(&scene.images),
+        None,
+    );
+    let next_identity = identity(&scene, COLD_CANCEL_TAB, 2, 2.0, 0.0);
+    let frame = worker_frame(&worker, &scene, next_identity);
+    assert_eq!(frame.surface, expected.surface);
+    assert_eq!(frame.diagnostics, expected.diagnostics);
+    assert_eq!(
+        scene.cache.stats().bands_rasterized,
+        scene.old_bands.stats().bands_rasterized
+    );
+    eprintln!(
+        "INTEGER_COLD_CANCEL settle_us={} cached_partial=0 next_generation_exact=true",
+        settle.as_micros()
+    );
     worker.shutdown();
 }
