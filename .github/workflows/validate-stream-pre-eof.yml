@@ -1,0 +1,49 @@
+name: Three successive native pre-EOF frames
+on:
+  push:
+    branches: [validation/dec29-final-async-physical]
+permissions:
+  contents: read
+jobs:
+  exact-native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+      - name: Build exact source-only desktop candidate
+        run: |
+          set -euo pipefail
+          candidate=ab2e550a5b4ea87eded3909b477cba8245b45bfe
+          test "$(git rev-parse HEAD^1)" = "$candidate"
+          test "$(git rev-parse "$candidate^{tree}")" = 4bd0ba2be9e7122083a9363ee385eec9c2aef66d
+          test "$(git diff --name-only HEAD^1 HEAD | sort)" = "$(printf '%s\n' .github/workflows/validate-stream-pre-eof.yml tools/validation/stream_pre_eof_native.py | sort)"
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev xvfb xauth python3-pil python3-xlib fonts-dejavu-core fonts-liberation fonts-noto-cjk libxkbcommon-x11-0 libx11-xcb1 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers
+          git worktree add --detach "$RUNNER_TEMP/stream-source" "$candidate"
+          mkdir "$RUNNER_TEMP/stream-evidence"
+          printf 'source=%s\ntree=%s\nvalidator=%s\n' "$candidate" "$(git -C "$RUNNER_TEMP/stream-source" rev-parse HEAD^{tree})" "$GITHUB_SHA" > "$RUNNER_TEMP/stream-evidence/provenance.txt"
+          cd "$RUNNER_TEMP/stream-source"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/stream-target" cargo build --locked --release -p render-browser --bin render-browser 2>&1 | tee "$RUNNER_TEMP/stream-evidence/build.log"
+          sha256sum "$RUNNER_TEMP/stream-target/release/render-browser" >> "$RUNNER_TEMP/stream-evidence/provenance.txt"
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Actual displayed CSS, image and DOM frames before EOF and Chrome comparison
+        run: |
+          set -euo pipefail
+          args=("$RUNNER_TEMP/stream-target/release/render-browser" "$RUNNER_TEMP/stream-evidence")
+          if command -v google-chrome >/dev/null; then args+=("$(command -v google-chrome)"); fi
+          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' /usr/bin/python3 "$GITHUB_WORKSPACE/tools/validation/stream_pre_eof_native.py" "${args[@]}" | tee "$RUNNER_TEMP/stream-evidence/native.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: progressive-native-pre-eof-exact
+          path: ${{ runner.temp }}/stream-evidence
+          retention-days: 14
