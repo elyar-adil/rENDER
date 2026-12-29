@@ -185,7 +185,9 @@ mod tests {
         copy_packed_page(&mut base, (5, 4), &page, (4, 3), (3, 2)).unwrap();
         assert_eq!(
             base,
-            [99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 1, 2, 99, 99, 99, 5, 6]
+            [
+                99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 1, 2, 99, 99, 99, 5, 6
+            ]
         );
         let previous = base;
         assert!(copy_packed_page(&mut base, (5, 4), &page[..11], (4, 3), (3, 2)).is_err());

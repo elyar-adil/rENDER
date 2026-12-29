@@ -176,7 +176,12 @@ pub(crate) fn viewport_dimension(value: u32) -> f32 {
 }
 
 pub(crate) fn surface_to_softbuffer(surface: &Surface) -> Vec<u32> {
-    surface.pixels().iter().copied().map(softbuffer_color).collect()
+    surface
+        .pixels()
+        .iter()
+        .copied()
+        .map(softbuffer_color)
+        .collect()
 }
 
 /// Replace an accepted page's predictor pixels without reallocating a
