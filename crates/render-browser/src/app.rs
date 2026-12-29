@@ -8026,8 +8026,6 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         );
         let mut attempted = false;
         let mut deferred_ready = false;
-        let mut background_served = false;
-        let mut background_deferred = false;
         for id in order {
             let Some(page) = self.pages.get_mut(&id) else {
                 continue;
@@ -8036,13 +8034,11 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
             let ready = page_turn_ready(page, now);
             if attempted && now >= deadline {
                 deferred_ready |= ready;
-                background_deferred |= ready && id != active;
                 continue;
             }
             attempted = true;
-            if id != active {
-                self.page_turn_scheduler.note_background(id);
-                background_served |= ready;
+            if ready {
+                self.page_turn_scheduler.note_ready_turn(id);
             }
             let revision_before = page.dom_revision;
             let turn_budget = if id == active {
@@ -8088,8 +8084,6 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
             // the script just set.
             page.sync_js_cookies(&mut self.cookies);
         }
-        self.page_turn_scheduler
-            .finish_pass(background_served, background_deferred);
         // `load` waits for everything a document loads, so it is checked after
         // this pass has run the resource pipelines.
         let ids: Vec<TabId> = self.pages.keys().copied().collect();
