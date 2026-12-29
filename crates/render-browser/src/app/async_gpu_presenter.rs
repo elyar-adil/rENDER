@@ -62,6 +62,29 @@ struct Mailbox {
     closed: AtomicBool,
 }
 
+/// Keep the original synchronous presenter when the opt-in is unavailable
+/// or the dedicated presentation thread cannot be started.
+pub(super) fn maybe_start(
+    presenter: GpuPresenter,
+    window: &Arc<Window>,
+) -> Box<dyn PlatformPresenter> {
+    if std::env::var_os("RENDER_ASYNC_GPU_PRESENT").is_none()
+        || !AsyncGpuPresenter::supported(window)
+    {
+        return Box::new(presenter);
+    }
+    match AsyncGpuPresenter::start(Box::new(presenter), Arc::downgrade(window)) {
+        Ok(worker) => {
+            eprintln!("render-browser asynchronous X11 GPU presentation enabled");
+            Box::new(worker)
+        }
+        Err((presenter, error)) => {
+            eprintln!("render-browser GPU presentation worker unavailable: {error}");
+            presenter
+        }
+    }
+}
+
 pub(super) struct AsyncGpuPresenter {
     mailbox: Arc<Mailbox>,
 }
@@ -248,10 +271,10 @@ fn run_worker(mut presenter: GpuPresenter, mailbox: &Mailbox, window: &Weak<Wind
         };
         let size = native_window.inner_size();
         drop(native_window);
-        let stale = job.serial != mailbox.latest.load(Ordering::Acquire);
+        let superseded = job.serial != mailbox.latest.load(Ordering::Acquire);
         let resized = (job.width, job.height) != (size.width, size.height);
-        if stale || resized || mailbox.closed.load(Ordering::Acquire) {
-            if resized && !stale {
+        if superseded || resized || mailbox.closed.load(Ordering::Acquire) {
+            if resized && !superseded {
                 mailbox.retry.store(true, Ordering::Release);
                 wake_window(window);
             }
@@ -316,7 +339,7 @@ mod tests {
         let allocation = state.pending.as_ref().unwrap().pixels.as_ptr();
         assert!(state.replace(3, &[3; 8], 2, 4));
         state.recycle(active);
-        assert!(state.spare.is_empty());
+        assert_eq!(state.spare, [] as [u32; 0]);
         let newest = state.pending.take().unwrap();
         assert_eq!(newest.serial, 3);
         assert_eq!((newest.width, newest.height), (2, 4));
@@ -325,6 +348,6 @@ mod tests {
         state.recycle(newest);
         assert!(!state.replace(4, &[4; 8], 4, 2));
         assert_eq!(state.pending.as_ref().unwrap().pixels.as_ptr(), allocation);
-        assert!(state.spare.is_empty());
+        assert_eq!(state.spare, [] as [u32; 0]);
     }
 }

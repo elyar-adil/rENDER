@@ -698,27 +698,7 @@ impl BrowserApp {
                     presenter.adapter_name(),
                     presenter.backend()
                 );
-                if env::var_os("RENDER_ASYNC_GPU_PRESENT").is_some()
-                    && async_gpu_presenter::AsyncGpuPresenter::supported(&window)
-                {
-                    match async_gpu_presenter::AsyncGpuPresenter::start(
-                        Box::new(presenter),
-                        Arc::downgrade(&window),
-                    ) {
-                        Ok(worker) => {
-                            eprintln!("render-browser asynchronous X11 GPU presentation enabled");
-                            Box::new(worker)
-                        }
-                        Err((presenter, error)) => {
-                            eprintln!(
-                                "render-browser GPU presentation worker unavailable: {error}"
-                            );
-                            presenter
-                        }
-                    }
-                } else {
-                    Box::new(presenter)
-                }
+                async_gpu_presenter::maybe_start(presenter, &window)
             }
             Err(error) => {
                 eprintln!(
