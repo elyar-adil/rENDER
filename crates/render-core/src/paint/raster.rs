@@ -714,7 +714,8 @@ fn fixed_crop_extent<'a>(
             DisplayCommand::Border(border) => border.rect,
             DisplayCommand::SolidRect { .. }
             | DisplayCommand::PushClip(_)
-            | DisplayCommand::PopClip => continue,
+            | DisplayCommand::PopClip
+            | DisplayCommand::PopStackingContext => continue,
             DisplayCommand::PushStackingContext(context)
                 if context.transform.is_identity()
                     && context.opacity.to_bits() == 1.0_f32.to_bits()
@@ -723,7 +724,6 @@ fn fixed_crop_extent<'a>(
             {
                 continue;
             }
-            DisplayCommand::PopStackingContext => continue,
             DisplayCommand::GlyphRun(run) => {
                 glyph_count = glyph_count.checked_add(run.glyphs.len())?;
                 if glyph_count > MAX_GLYPHS || !run.font_size.is_finite() {
@@ -1106,7 +1106,7 @@ impl CpuRasterizer {
     /// device grid. The caller still trims the result from actual pixels, and
     /// uses the complete source when the command set cannot prove the bound.
     pub(super) fn rasterize_fixed_identity_slice(
-        &self,
+        self,
         items: &[DisplayItem],
         viewport: PhysicalSize,
         glyphs: &dyn GlyphMaskProvider,
@@ -7062,20 +7062,21 @@ mod tests {
         }
     }
 
+    struct OverhangMasks;
+    impl GlyphMaskProvider for OverhangMasks {
+        fn mask(&self, _font: FontInstanceId, glyph: GlyphId, _size: f32) -> Option<GlyphMask> {
+            (glyph.0 != 3).then(|| GlyphMask {
+                width: 7,
+                height: 9,
+                left: -3,
+                top: -2,
+                coverage: (0..63).map(|i| ((i * 53) % 256) as u8).collect(),
+            })
+        }
+    }
+
     #[test]
     fn fixed_source_crop_matches_full_ink_and_diagnostics() {
-        struct OverhangMasks;
-        impl GlyphMaskProvider for OverhangMasks {
-            fn mask(&self, _font: FontInstanceId, glyph: GlyphId, _size: f32) -> Option<GlyphMask> {
-                (glyph.0 != 3).then(|| GlyphMask {
-                    width: 7,
-                    height: 9,
-                    left: -3,
-                    top: -2,
-                    coverage: (0..63).map(|i| ((i * 53) % 256) as u8).collect(),
-                })
-            }
-        }
         let viewport = PhysicalSize {
             width: 128.0,
             height: 200.0,
