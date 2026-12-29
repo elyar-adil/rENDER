@@ -1,0 +1,10 @@
+[package]
+name = "render-demand-upstream-oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+upstream = { package = "fontdue", version = "=0.9.3" }
+candidate = { package = "fontdue", path = "../../vendor/fontdue-0.9.3", features = ["lazy-glyphs"] }
+
+[workspace]
