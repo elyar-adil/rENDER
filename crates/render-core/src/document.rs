@@ -1801,6 +1801,7 @@ pub struct RenderStageTimings {
     /// Number of physical tiles touched by a proven retained raster update.
     pub retained_raster_tiles: Option<usize>,
     pub retained_layout: bool,
+    pub retained_style_roots: Option<usize>,
     pub layout_reuse_check: u64,
     pub total: u64,
 }
@@ -1812,6 +1813,7 @@ fn stage_micros(duration: std::time::Duration) -> u64 {
 #[derive(Clone, Debug)]
 pub struct DocumentRenderOutput {
     layout_cacheable: bool,
+    cascade_proof: Option<RetainedCascadeProof>,
     pub revision: DomRevision,
     pub styles: BTreeMap<NodeId, ComputedStyle>,
     pub formatting: FormattingTree,
@@ -1844,10 +1846,55 @@ pub struct DocumentRenderOutput {
 /// render re-cascades and rebuilds the formatting tree before reuse.
 #[derive(Clone, Debug)]
 pub struct RetainedLayout {
+    cascade_proof: Option<RetainedCascadeProof>,
     options: DocumentRenderOptions,
     styles: BTreeMap<NodeId, ComputedStyle>,
     formatting: FormattingTree,
     layout: LayoutOutput,
+}
+
+#[derive(Clone, Debug)]
+struct RetainedCascadeProof {
+    root: NodeId,
+    quirks_mode: QuirksMode,
+    interaction: InteractionState,
+    sheets: Vec<(NodeId, StyleSheet)>,
+}
+
+fn inline_delta_sheet_safe(sheet: &StyleSheet) -> bool {
+    sheet.diagnostics.is_empty()
+        && sheet.keyframes.is_empty()
+        && sheet.rules.iter().all(|rule| {
+            !rule.starting_style
+                && !rule.selectors.references_style_attribute()
+                && rule.scopes.iter().all(|scope| {
+                    scope
+                        .start
+                        .iter()
+                        .chain(scope.end.iter())
+                        .all(|selectors| !selectors.references_style_attribute())
+                })
+        })
+}
+
+fn cascade_proof_bounded(sheets: &[(NodeId, StyleSheet)]) -> bool {
+    sheets
+        .iter()
+        .map(|(_, sheet)| sheet.rules.len())
+        .fold(0usize, usize::saturating_add)
+        <= 2048
+        && sheets
+            .iter()
+            .flat_map(|(_, sheet)| sheet.rules.iter())
+            .flat_map(|rule| rule.declarations.iter())
+            .map(|declaration| {
+                declaration
+                    .name
+                    .len()
+                    .saturating_add(declaration.value.len())
+            })
+            .fold(0usize, usize::saturating_add)
+            <= 256 * 1024
 }
 
 fn layout_cache_key(mut options: DocumentRenderOptions) -> DocumentRenderOptions {
@@ -1861,7 +1908,10 @@ fn layout_cache_key(mut options: DocumentRenderOptions) -> DocumentRenderOptions
 
 impl RetainedLayout {
     #[must_use]
-    pub fn capture(output: &DocumentRenderOutput, options: DocumentRenderOptions) -> Option<Self> {
+    pub fn capture(
+        output: &mut DocumentRenderOutput,
+        options: DocumentRenderOptions,
+    ) -> Option<Self> {
         if !output.layout_cacheable
             || output.styles.len() > 4096
             || output.formatting.iter().count() > 8192
@@ -1891,11 +1941,46 @@ impl RetainedLayout {
             return None;
         }
         Some(Self {
+            cascade_proof: output.cascade_proof.take(),
             options: layout_cache_key(options),
             styles: output.styles.clone(),
             formatting: output.formatting.clone(),
             layout: output.layout.clone(),
         })
+    }
+
+    fn inline_delta_roots(
+        &self,
+        dom: &Dom,
+        root: NodeId,
+        quirks_mode: QuirksMode,
+        options: DocumentRenderOptions,
+        interaction: &InteractionState,
+        sheets: &[(NodeId, StyleSheet)],
+    ) -> Option<BTreeSet<NodeId>> {
+        let proof = self.cascade_proof.as_ref()?;
+        if self.options != layout_cache_key(options)
+            || proof.root != root
+            || proof.quirks_mode != quirks_mode
+            || proof.interaction != *interaction
+            || proof.sheets != sheets
+        {
+            return None;
+        }
+        let batch = dom
+            .mutations_since(self.layout.fragments.dom_revision)
+            .ok()?;
+        let mut roots = BTreeSet::new();
+        for record in batch.records {
+            let crate::dom::MutationKind::Attribute { target, local_name } = record.kind else {
+                return None;
+            };
+            if local_name != "style" || !self.styles.contains_key(&target) {
+                return None;
+            }
+            roots.insert(target);
+        }
+        Some(roots)
     }
 
     fn reuse(
@@ -2249,6 +2334,7 @@ fn rendered_elements(
 
 struct PreparedLayout {
     layout_cacheable: bool,
+    cascade_cacheable: bool,
     ua_sheet: StyleSheet,
     collected: CollectedStyleSheets,
     styles: BTreeMap<NodeId, ComputedStyle>,
@@ -2402,15 +2488,55 @@ fn prepare_layout(
             containers: BTreeMap::new(),
         });
     }
-    let mut styles = compute_document_styles_with_hints_from_root(
-        dom,
-        root,
-        &cascade_inputs,
-        &property_registry,
-        &options.computation_limits,
-        &match_context,
-        &|node| presentational_hint_declarations(dom, node, quirks_mode),
-    );
+    let cascade_cacheable = retain_layout
+        && !uses_containers
+        && !transitions.has_active()
+        && collected.diagnostics.is_empty()
+        && collected.font_faces.iter().all(FontFaceSource::is_empty)
+        && cascade_inputs
+            .iter()
+            .all(|input| inline_delta_sheet_safe(input.sheet))
+        && cascade_proof_bounded(&collected.sheets);
+    let delta = cascade_cacheable
+        .then_some(previous_layout)
+        .flatten()
+        .and_then(|previous| {
+            previous
+                .inline_delta_roots(
+                    dom,
+                    root,
+                    quirks_mode,
+                    options,
+                    environment.interaction,
+                    &collected.sheets,
+                )
+                .map(|roots| (previous, roots))
+        });
+    let mut styles = if let Some((previous, roots)) = delta {
+        let mut styles = previous.styles.clone();
+        recompute_document_styles_with_hints_from_roots(
+            dom,
+            &cascade_inputs,
+            &property_registry,
+            &options.computation_limits,
+            &match_context,
+            &|node| presentational_hint_declarations(dom, node, quirks_mode),
+            &mut styles,
+            &roots,
+        );
+        stages.retained_style_roots = Some(roots.len());
+        styles
+    } else {
+        compute_document_styles_with_hints_from_root(
+            dom,
+            root,
+            &cascade_inputs,
+            &property_registry,
+            &options.computation_limits,
+            &match_context,
+            &|node| presentational_hint_declarations(dom, node, quirks_mode),
+        )
+    };
     stages.style_match = stage_micros(cascade_match_started.elapsed());
     if stage_timing {
         eprintln!("stage cascade-match: {:?}", cascade_match_started.elapsed());
@@ -2616,6 +2742,7 @@ fn prepare_layout(
             }
             return PreparedLayout {
                 layout_cacheable,
+                cascade_cacheable: cascade_cacheable && !transitions.has_active(),
                 ua_sheet,
                 collected,
                 styles,
@@ -2798,6 +2925,7 @@ fn prepare_layout(
     }
     PreparedLayout {
         layout_cacheable,
+        cascade_cacheable: cascade_cacheable && !transitions.has_active(),
         ua_sheet,
         collected,
         styles,
@@ -2861,6 +2989,7 @@ fn render_dom_with_retained(
     options.display_list.palette.dark = options.color_scheme == ColorScheme::Dark;
     let PreparedLayout {
         layout_cacheable,
+        cascade_cacheable,
         ua_sheet,
         collected,
         styles,
@@ -3041,8 +3170,15 @@ fn render_dom_with_retained(
     } else {
         None
     };
+    let cascade_proof = (layout_cacheable && cascade_cacheable).then(|| RetainedCascadeProof {
+        root,
+        quirks_mode,
+        interaction: environment.interaction.clone(),
+        sheets: collected.sheets,
+    });
     Ok(DocumentRenderOutput {
         layout_cacheable,
+        cascade_proof,
         revision: dom.revision(),
         styles,
         formatting,

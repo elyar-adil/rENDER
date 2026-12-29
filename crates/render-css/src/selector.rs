@@ -80,6 +80,16 @@ pub struct SelectorList {
 }
 
 impl SelectorList {
+    /// Whether matching anywhere in the selector, including functional
+    /// alternatives, can inspect the authored style attribute. Conservative
+    /// ASCII folding also covers HTML attribute-name matching.
+    #[must_use]
+    pub fn references_style_attribute(&self) -> bool {
+        self.selectors
+            .iter()
+            .any(|selector| selector.references_style_attribute())
+    }
+
     /// True only when a fixed scope and DOM revision determine the matches.
     /// Dynamic and functional pseudo-classes stay on the full matching path.
     #[must_use]
@@ -288,6 +298,18 @@ pub struct ComplexSelector {
 }
 
 impl ComplexSelector {
+    fn references_style_attribute(&self) -> bool {
+        self.compounds.iter().any(|compound| {
+            compound.simple.iter().any(|simple| match simple {
+                SimpleSelector::Attribute(attribute) => {
+                    attribute.name.eq_ignore_ascii_case("style")
+                }
+                SimpleSelector::Pseudo(pseudo) => pseudo.references_style_attribute(),
+                SimpleSelector::Class(_) | SimpleSelector::Id(_) => false,
+            })
+        })
+    }
+
     fn contains_hover(&self) -> bool {
         self.compounds.iter().any(CompoundSelector::contains_hover)
     }
@@ -731,6 +753,30 @@ enum PseudoClass {
 }
 
 impl PseudoClass {
+    fn references_style_attribute(&self) -> bool {
+        match self {
+            Self::Is(list) | Self::Where(list) | Self::Not(list) | Self::HostContext(list) => {
+                list.references_style_attribute()
+            }
+            Self::Has(relative) => relative
+                .iter()
+                .any(|item| item.selector.references_style_attribute()),
+            Self::Host(list) => list
+                .as_ref()
+                .is_some_and(|list| list.references_style_attribute()),
+            Self::NthChild(expression)
+            | Self::NthLastChild(expression)
+            | Self::NthOfType(expression)
+            | Self::NthLastOfType(expression) => expression
+                .of
+                .as_ref()
+                .is_some_and(|list| list.references_style_attribute()),
+            // All remaining supported pseudos inspect tree position, interaction,
+            // form state, link attributes or language, not a style attribute.
+            _ => false,
+        }
+    }
+
     fn contains_hover(&self) -> bool {
         fn list_contains(list: &SelectorList) -> bool {
             list.selectors().iter().any(ComplexSelector::contains_hover)
@@ -4264,5 +4310,31 @@ mod tests {
                 "{invalid} must not parse"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod inline_style_dependency_tests {
+    use super::*;
+    #[test]
+    fn finds_style_attribute_inside_relational_and_functional_selectors() {
+        for selector in [
+            "[STYLE]",
+            ".a:has(> [style])",
+            ":is(.a,:not([style]))",
+            "li:nth-child(2n of [style])",
+        ] {
+            assert!(
+                parse_selector_list(selector)
+                    .unwrap()
+                    .references_style_attribute(),
+                "{selector}"
+            );
+        }
+        assert!(
+            !parse_selector_list(".a:has(> [title]):not(.other)")
+                .unwrap()
+                .references_style_attribute()
+        );
     }
 }

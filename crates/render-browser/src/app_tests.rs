@@ -107,6 +107,7 @@ fn empty_render_frame(viewport: WindowSize<u32>, pixel: u32, revision: u64) -> P
     PageRenderFrame {
         retained_layout: None,
         layout_reused: false,
+        style_reused_roots: None,
         retained_raster: None,
         retained_raster_tiles: None,
         frame: vec![pixel],
@@ -1419,6 +1420,7 @@ fn script_inserted_stylesheet_is_discovered_after_initial_styles_resolve() {
         result: Ok(PageRenderFrame {
             retained_layout: None,
             layout_reused: false,
+            style_reused_roots: None,
             retained_raster: None,
             retained_raster_tiles: None,
             frame: Vec::new(),
@@ -1489,6 +1491,7 @@ fn first_paint_waits_for_blocking_stylesheets() {
         result: Ok(PageRenderFrame {
             retained_layout: None,
             layout_reused: false,
+            style_reused_roots: None,
             retained_raster: None,
             retained_raster_tiles: None,
             frame: Vec::new(),
@@ -1944,6 +1947,7 @@ fn gated_render_worker() -> (
                 Ok(PageRenderFrame {
                     retained_layout: None,
                     layout_reused: false,
+                    style_reused_roots: None,
                     retained_raster: None,
                     retained_raster_tiles: None,
                     frame: vec![0x00ff_ffff; (width * height) as usize],
@@ -7095,7 +7099,7 @@ fn static_stream_presents_styled_pixels_before_eof_without_committing_dom() {
         .unwrap();
     assert_eq!(preview[50 * dimensions.width as usize + 50], 0x0000_8000);
     let preview = preview.clone();
-    app.compose_frame(WindowSize::new(800, 600));
+    // The commit itself must compose the native buffer, without a test-only repaint.
     let chrome = app.layout.as_ref().unwrap().chrome_height as usize;
     assert_eq!(app.frame[(chrome + 50) * 800 + 50], 0x0000_8000);
     assert!(app.content_cursor().is_none());
@@ -7201,6 +7205,7 @@ fn native_paint_color_burst_reuses_layout_but_size_and_selector_dependencies_fal
         "document.getElementById('cell').style.backgroundColor='blue';",
     );
     assert!(!app.pages[&tab].layout_reused);
+    assert!(app.pages[&tab].style_reused_roots.is_none());
     assert_eq!(app.pages[&tab].geometry[&sibling.as_u64()].width, 100.0);
     let geometry = app.pages[&tab].geometry.clone();
     let mut count = 0;
@@ -7272,6 +7277,84 @@ fn native_generated_content_dependency_forces_layout_after_style_attribute_chang
     wait_first_paint(&mut app, tab, "Layout");
     assert_eq!(app.pages[&tab].frame, pixels);
     assert_eq!(app.pages[&tab].geometry, geometry);
+}
+
+#[test]
+fn native_mutation_root_cascade_reuses_unaffected_styles_with_exact_pixels_and_cssom() {
+    use std::fmt::Write as _;
+    let (mut app, tab, _render_started) = first_paint_app();
+    let mut html = "<!doctype html><title>Layout</title><style>body{margin:0;font:12px sans-serif}.item{height:20px;width:200px}#parent{height:32px;width:200px;color:red}</style><div id=parent><span id=child>Inherited text</span></div>".to_owned();
+    for i in 0..300 {
+        write!(html, "<div class=item id=item{i}>Ordinary row {i}</div>").unwrap();
+    }
+    install_first_paint_document(
+        &mut app,
+        tab,
+        Url::parse("file:///cascade.html").unwrap(),
+        html,
+    );
+    wait_first_paint(&mut app, tab, "Layout");
+    assert!(app.pages[&tab].retained_layout.is_some());
+    assert!(app.pages[&tab].computed_styles.len() > 300);
+    let child = find_id(app.pages[&tab].page.document().dom(), "child");
+    let first_child_color = app.pages[&tab].computed_styles[&child]
+        .get("color")
+        .unwrap()
+        .css_text()
+        .to_owned();
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('parent').style.color='blue';",
+    );
+    let page = &app.pages[&tab];
+    assert_eq!(page.style_reused_roots, Some(1));
+    assert!(page.layout_reused);
+    assert_ne!(
+        page.computed_styles[&child]
+            .get("color")
+            .unwrap()
+            .css_text(),
+        first_child_color
+    );
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('parent').style.color='green';document.getElementById('item12').style.backgroundColor='blue';",
+    );
+    let page = &app.pages[&tab];
+    assert_eq!(page.style_reused_roots, Some(2));
+    assert!(page.layout_reused);
+    let pixels = page.frame.clone();
+    let geometry = page.geometry.clone();
+    let styles = page.computed_styles.clone();
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.retained_layout = None;
+    page.retained_raster = None;
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Layout");
+    let full = &app.pages[&tab];
+    assert!(full.style_reused_roots.is_none());
+    assert!(!full.layout_reused);
+    assert_eq!(full.frame, pixels);
+    assert_eq!(full.geometry, geometry);
+    assert_eq!(full.computed_styles, styles);
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('item12').style.width='120px';",
+    );
+    let page = &app.pages[&tab];
+    assert_eq!(page.style_reused_roots, Some(1));
+    assert!(!page.layout_reused);
+    let changed = find_id(page.page.document().dom(), "item12");
+    assert_eq!(page.geometry[&changed.as_u64()].width, 120.0);
+    assert_eq!(page.script_runtime_errors, 0);
+    eprintln!(
+        "NATIVE_CASCADE_DELTA same_document_styles={} roots_first=1 roots_second=2 roots_width=1 cssom_exact=true geometry_exact=true pixels_exact={} width_fallback=true",
+        styles.len(),
+        pixels.len()
+    );
 }
 
 #[test]

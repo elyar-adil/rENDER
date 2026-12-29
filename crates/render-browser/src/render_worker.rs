@@ -113,6 +113,7 @@ pub(super) struct StylesheetLoadEvent {
 pub(super) struct PageRenderFrame {
     pub(super) retained_layout: Option<Arc<RetainedLayout>>,
     pub(super) layout_reused: bool,
+    pub(super) style_reused_roots: Option<usize>,
     pub(super) retained_raster: Option<Arc<RetainedFrame>>,
     pub(super) retained_raster_tiles: Option<usize>,
     pub(super) frame: Vec<u32>,
@@ -328,7 +329,7 @@ pub(super) fn process_page_render(
                 backend: fonts,
                 loader: font_loader,
             };
-            let output = document
+            let mut output = document
                 .render_with_nested_scroll_retained(
                     options,
                     DocumentBackends {
@@ -352,13 +353,15 @@ pub(super) fn process_page_render(
                 .map_err(|_| RenderFailure::Cancelled)?;
             cancellation.check()?;
             let layout_reused = output.stage_timings.retained_layout;
-            let retained_layout = if layout_reused {
-                previous_layout
-            } else if retain_raster {
-                RetainedLayout::capture(&output, options).map(Arc::new)
-            } else {
-                None
-            };
+            let style_reused_roots = output.stage_timings.retained_style_roots;
+            let retained_layout =
+                if layout_reused && style_reused_roots.is_none_or(|roots| roots == 0) {
+                    previous_layout
+                } else if retain_raster {
+                    RetainedLayout::capture(&mut output, options).map(Arc::new)
+                } else {
+                    None
+                };
             if env::var_os("RENDER_STAGE_TIMING").is_some() && layout_reused {
                 eprintln!(
                     "NATIVE_RETAINED_LAYOUT style_us={} formatting_us={} layout_us={} reuse_check_us={}",
@@ -366,6 +369,15 @@ pub(super) fn process_page_render(
                     output.stage_timings.formatting,
                     output.stage_timings.layout,
                     output.stage_timings.layout_reuse_check
+                );
+            }
+            if env::var_os("RENDER_STAGE_TIMING").is_some()
+                && let Some(roots) = style_reused_roots
+            {
+                eprintln!(
+                    "NATIVE_RETAINED_STYLE roots={roots} total_styles={} cascade_match_us={}",
+                    output.styles.len(),
+                    output.stage_timings.style_match
                 );
             }
             // §4.8.1: only families the computed styles name and characters the
@@ -558,6 +570,7 @@ pub(super) fn process_page_render(
             Ok(PageRenderFrame {
                 retained_layout,
                 layout_reused,
+                style_reused_roots,
                 retained_raster,
                 retained_raster_tiles,
                 frame,
@@ -633,6 +646,7 @@ pub(super) fn process_page_render(
             Ok(PageRenderFrame {
                 retained_layout: None,
                 layout_reused: false,
+                style_reused_roots: None,
                 retained_raster: None,
                 retained_raster_tiles: None,
                 viewport: WindowSize::new(raster.surface.width(), raster.surface.height()),
@@ -689,6 +703,7 @@ pub(super) fn process_page_render(
             Ok(PageRenderFrame {
                 retained_layout: None,
                 layout_reused: false,
+                style_reused_roots: None,
                 retained_raster: None,
                 retained_raster_tiles: None,
                 viewport: WindowSize::new(raster.surface.width(), raster.surface.height()),

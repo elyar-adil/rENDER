@@ -767,6 +767,7 @@ impl BrowserApp {
         page.retained_raster = None;
         page.retained_layout = None;
         page.layout_reused = false;
+        page.style_reused_roots = None;
         page.retained_raster_tiles = None;
         page.paint_images = ImageResources::default();
         page.expected_compositor = None;
@@ -864,6 +865,7 @@ impl BrowserApp {
                 page.retained_raster = None;
                 page.retained_layout = None;
                 page.layout_reused = false;
+                page.style_reused_roots = None;
                 page.retained_raster_tiles = None;
             }
         }
@@ -1209,6 +1211,14 @@ impl BrowserApp {
                 // input while the pending document's inert pixels are shown.
                 self.invalidate_native_input();
                 self.frame_damage.mark_full();
+                // Native presentation uploads the composed CPU buffer, not the
+                // pending page's raw surface. Publish the new pixels before
+                // requesting a redraw just like an accepted normal frame.
+                let size = self
+                    .window
+                    .as_ref()
+                    .map_or(self.frame_size, |window| window.inner_size());
+                self.compose_frame(size);
                 self.request_redraw();
                 if env::var_os("RENDER_DEBUG_FRAME").is_some() {
                     eprintln!("render-browser provisional pixels before document EOF");
@@ -1528,6 +1538,7 @@ impl BrowserApp {
                     .then_some(frame.retained_layout)
                     .flatten();
                 page.layout_reused = frame.layout_reused;
+                page.style_reused_roots = frame.style_reused_roots;
                 page.paint_images = frame.paint_images.unwrap_or_default();
                 page.compositor = frame.compositor;
             }
