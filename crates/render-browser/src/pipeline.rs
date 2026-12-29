@@ -1,7 +1,7 @@
 //! Navigation-local HTML tree construction and speculative resource work.
 //! Only the final, validated response can supply a document or execute code.
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
 use render_core::document::{
     Document, DocumentRenderOptions, ExternalStyleSheets, streaming_stylesheet_url,
@@ -26,6 +26,10 @@ use crate::scripts::SCRIPT_ACCEPT;
 const MAX_EARLY: usize = 12;
 const MAX_EARLY_IMAGES: usize = 3;
 const MAX_PREPARED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_PREPARATION_JOBS: usize = 8;
+// Process-wide speculative queued + running wire-body ownership, in addition
+// to the existing per-navigation prepared-product bounds.
+const MAX_PREPARATION_IN_FLIGHT_BYTES: usize = 8 * 1024 * 1024;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -47,8 +51,18 @@ struct Entry {
 
 /// Shared only by a single navigation and its apply jobs. Verify exact bytes
 /// and decoding metadata before adoption, including after DOM re-planning.
+#[derive(Default)]
+struct PreparedState {
+    entries: Vec<Entry>,
+    tickets: HashMap<Url, u64>,
+    next_ticket: u64,
+    admission_closed: bool,
+    #[cfg(test)]
+    gate: Option<Arc<TestPreparationGate>>,
+}
+
 #[derive(Clone, Default)]
-pub struct PreparedResources(Arc<Mutex<Vec<Entry>>>);
+pub struct PreparedResources(Arc<Mutex<PreparedState>>);
 
 impl std::fmt::Debug for PreparedResources {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -57,19 +71,27 @@ impl std::fmt::Debug for PreparedResources {
 }
 
 impl PreparedResources {
+    fn close_admission(&self) {
+        lock(&self.0).admission_closed = true;
+    }
+
     fn take(
         &self,
         response: &FetchResponse,
         matches: impl Fn(&Product) -> bool,
     ) -> Option<Product> {
-        let mut entries = lock(&self.0);
-        let index = entries.iter().position(|item| {
+        let mut state = lock(&self.0);
+        // The canonical consumer must never wait behind speculative work.
+        // If the product is not already ready, revoke that ticket; a queued
+        // task skips its CPU work and a running task cannot publish late.
+        state.tickets.remove(&response.final_url);
+        let index = state.entries.iter().position(|item| {
             item.url == response.final_url
                 && item.content_type == response.content_type
                 && matches(&item.product)
                 && item.bytes == response.body
         })?;
-        Some(entries.swap_remove(index).product)
+        Some(state.entries.swap_remove(index).product)
     }
 
     pub(crate) fn take_css(&self, response: &FetchResponse) -> Option<ParsedCss> {
@@ -114,7 +136,8 @@ impl PreparedResources {
 
     #[must_use]
     pub fn ready_counts(&self) -> (usize, usize, usize) {
-        let entries = lock(&self.0);
+        let state = lock(&self.0);
+        let entries = &state.entries;
         let css = entries
             .iter()
             .filter(|e| matches!(e.product, Product::Css(_)))
@@ -132,8 +155,11 @@ impl PreparedResources {
         kind: ResourceKind,
         limits: RuntimeLimits,
     ) -> Option<Arc<dyn TransferObserver>> {
-        if lock(&self.0).len() >= 32 {
-            return None;
+        {
+            let state = lock(&self.0);
+            if state.admission_closed || state.entries.len() + state.tickets.len() >= 32 {
+                return None;
+            }
         }
         Some(Arc::new(Prepare {
             prepared: self.clone(),
@@ -162,91 +188,280 @@ impl TransferObserver for Prepare {
         if !response.status.is_success() || response.body.len() > MAX_PREPARED_BYTES {
             return;
         }
-        let product = match self.kind {
-            ResourceKind::Css => {
-                if response
-                    .content_type
-                    .as_ref()
-                    .is_some_and(|t| t.media_type != "text/css")
-                {
-                    return;
-                }
-                Product::Css(Box::new(parse_response(response)))
+        // A network worker owns neither the JS compiler nor image decoder.
+        // Admission is nonblocking; saturation simply leaves the exact
+        // canonical response to the normal consumer.
+        if let Some(pool) = EARLY_PREPARATION.get_or_init(PreparationPool::start) {
+            pool.submit(&self.prepared, self.kind, self.limits, response);
+        }
+    }
+}
+
+struct PreparationJob {
+    prepared: Weak<Mutex<PreparedState>>,
+    ticket: u64,
+    kind: ResourceKind,
+    limits: RuntimeLimits,
+    response: FetchResponse,
+}
+
+#[derive(Default)]
+struct PreparationQueue {
+    jobs: VecDeque<PreparationJob>,
+    reserved_jobs: usize,
+    reserved_bytes: usize,
+}
+
+struct PreparationPool {
+    queue: Arc<(Mutex<PreparationQueue>, Condvar)>,
+}
+
+static EARLY_PREPARATION: OnceLock<Option<PreparationPool>> = OnceLock::new();
+
+impl PreparationPool {
+    fn start() -> Option<Self> {
+        let queue = Arc::new((Mutex::new(PreparationQueue::default()), Condvar::new()));
+        // Preserve a low CPU/memory footprint on small machines; never tie
+        // transport progress to resources that need potentially expensive
+        // JS compilation or native pixel decoding.
+        let workers = std::thread::available_parallelism().map_or(1, |count| count.get().min(2));
+        let mut started = 0;
+        for index in 0..workers {
+            let worker_queue = Arc::clone(&queue);
+            if std::thread::Builder::new()
+                .name(format!("navigation-prepare-{index}"))
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || preparation_worker(&worker_queue))
+                .is_ok()
+            {
+                started += 1;
             }
-            ResourceKind::Script { module } => {
-                if response
-                    .content_type
-                    .as_ref()
-                    .is_some_and(|t| !crate::scripts::is_javascript_mime(&t.media_type))
-                    && crate::scripts::nosniff(response)
-                {
-                    return;
-                }
-                let Ok(source) = std::str::from_utf8(&response.body) else {
-                    return;
-                };
-                let compiled = if module {
-                    CompiledScript::compile_module(source, &self.limits)
-                } else {
-                    CompiledScript::compile(source, &self.limits)
-                };
-                let Ok(script) = compiled else {
-                    return;
-                };
-                Product::Script(script, self.limits)
+        }
+        (started != 0).then_some(Self { queue })
+    }
+
+    fn submit(
+        &self,
+        prepared: &PreparedResources,
+        kind: ResourceKind,
+        limits: RuntimeLimits,
+        response: &FetchResponse,
+    ) {
+        let bytes = response.body.len();
+        {
+            let mut queue = lock(&self.queue.0);
+            if queue.reserved_jobs >= MAX_PREPARATION_JOBS
+                || queue.reserved_bytes.saturating_add(bytes) > MAX_PREPARATION_IN_FLIGHT_BYTES
+            {
+                return;
             }
-            ResourceKind::Image => {
-                let Some(format) = sniff_image_format(&response.body) else {
-                    return;
-                };
-                if format == ImageFormat::Svg {
-                    return;
-                }
-                // Bound decoded pixels separately from transfer bytes. Large
-                // images still use the regular decoder after admission.
-                let limits = ImageLimits {
-                    max_decoded_bytes: 4 * 1024 * 1024,
-                    ..ImageLimits::default()
-                };
-                let Ok(image) = decode_image(&response.body, format, limits) else {
-                    return;
-                };
-                Product::Image(format, Box::new(image))
+            queue.reserved_jobs += 1;
+            queue.reserved_bytes += bytes;
+        }
+        let ticket = {
+            let mut state = lock(&prepared.0);
+            if state.admission_closed
+                || state.entries.len() + state.tickets.len() >= 32
+                || state.tickets.contains_key(&response.final_url)
+                || state
+                    .entries
+                    .iter()
+                    .any(|entry| entry.url == response.final_url)
+            {
+                drop(state);
+                release_preparation(&self.queue, bytes);
+                return;
             }
+            state.next_ticket = state.next_ticket.saturating_add(1);
+            let ticket = state.next_ticket;
+            state.tickets.insert(response.final_url.clone(), ticket);
+            ticket
         };
-        let mut entries = lock(&self.prepared.0);
-        if matches!(product, Product::Image(..))
-            && entries
+        // Reserve globally before cloning the transfer body; the owned bytes
+        // move directly into the prepared product, rather than being copied
+        // again after CPU preparation.
+        let job = PreparationJob {
+            prepared: Arc::downgrade(&prepared.0),
+            ticket,
+            kind,
+            limits,
+            response: response.clone(),
+        };
+        lock(&self.queue.0).jobs.push_back(job);
+        self.queue.1.notify_one();
+    }
+}
+
+fn release_preparation(queue: &(Mutex<PreparationQueue>, Condvar), bytes: usize) {
+    let mut state = lock(&queue.0);
+    state.reserved_jobs -= 1;
+    state.reserved_bytes -= bytes;
+}
+
+fn preparation_worker(queue: &(Mutex<PreparationQueue>, Condvar)) {
+    loop {
+        let job = {
+            let mut state = lock(&queue.0);
+            while state.jobs.is_empty() {
+                state = queue
+                    .1
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            // Work-conserving priority: CSS unlocks first style/paint, but
+            // never idle a worker while independent script/image work exists.
+            let index = state
+                .jobs
                 .iter()
-                .filter(|e| matches!(e.product, Product::Image(..)))
-                .count()
-                >= MAX_EARLY_IMAGES
+                .position(|job| job.kind == ResourceKind::Css)
+                .unwrap_or(0);
+            state
+                .jobs
+                .remove(index)
+                .expect("nonempty preparation queue")
+        };
+        let bytes = job.response.body.len();
+        let url = job.response.final_url.clone();
+        let ticket = job.ticket;
+        let owner = job.prepared.clone();
+        let completed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
+        if completed.is_err()
+            && let Some(owner) = owner.upgrade()
+        {
+            let mut state = lock(&owner);
+            if state.tickets.get(&url) == Some(&ticket) {
+                state.tickets.remove(&url);
+            }
+        }
+        release_preparation(queue, bytes);
+    }
+}
+
+impl PreparationJob {
+    fn run(self) {
+        let Some(owner) = self.prepared.upgrade() else {
+            return;
+        };
+        let response = &self.response;
+        if lock(&owner).tickets.get(&response.final_url) != Some(&self.ticket) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            let gate = lock(&owner).gate.clone();
+            if let Some(gate) = gate
+                && gate.kind == self.kind
+            {
+                let _ = gate.started.send(());
+                let _ = lock(&gate.release).recv_timeout(std::time::Duration::from_secs(10));
+            }
+        }
+        if lock(&owner).tickets.get(&response.final_url) != Some(&self.ticket) {
+            return;
+        }
+        let product = prepare_product(self.kind, self.limits, response);
+        let preview_eligible = response.requested_url == response.final_url
+            && response.redirects.is_empty()
+            && response.status.as_u16() == 200
+            && response
+                .content_type
+                .as_ref()
+                .is_some_and(|c| c.media_type == "text/css")
+            && !response.headers.iter().any(|h| {
+                h.name.eq_ignore_ascii_case("set-cookie")
+                    || h.name.eq_ignore_ascii_case("content-security-policy")
+            });
+        let mut state = lock(&owner);
+        if state.tickets.get(&response.final_url) != Some(&self.ticket) {
+            return;
+        }
+        state.tickets.remove(&response.final_url);
+        let Some(product) = product else {
+            return;
+        };
+        if Arc::strong_count(&owner) == 1
+            || (matches!(product, Product::Image(..))
+                && state
+                    .entries
+                    .iter()
+                    .filter(|entry| matches!(entry.product, Product::Image(..)))
+                    .count()
+                    >= MAX_EARLY_IMAGES)
+            || state.entries.len() >= 32
+            || state
+                .entries
+                .iter()
+                .map(|entry| entry.bytes.len())
+                .sum::<usize>()
+                .saturating_add(response.body.len())
+                > MAX_PREPARED_BYTES
         {
             return;
         }
-        if entries.len() < 32
-            && entries.iter().map(|e| e.bytes.len()).sum::<usize>() + response.body.len()
-                <= MAX_PREPARED_BYTES
-        {
-            entries.push(Entry {
-                url: response.final_url.clone(),
-                content_type: response.content_type.clone(),
-                bytes: response.body.clone(),
-                preview_eligible: response.requested_url == response.final_url
-                    && response.redirects.is_empty()
-                    && response.status.as_u16() == 200
-                    && response
-                        .content_type
-                        .as_ref()
-                        .is_some_and(|c| c.media_type == "text/css")
-                    && !response.headers.iter().any(|h| {
-                        h.name.eq_ignore_ascii_case("set-cookie")
-                            || h.name.eq_ignore_ascii_case("content-security-policy")
-                    }),
-                product,
-            });
-        }
+        state.entries.push(Entry {
+            url: self.response.final_url,
+            content_type: self.response.content_type,
+            bytes: self.response.body,
+            preview_eligible,
+            product,
+        });
     }
+}
+
+#[cfg(test)]
+struct TestPreparationGate {
+    kind: ResourceKind,
+    started: std::sync::mpsc::Sender<()>,
+    release: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+fn prepare_product(
+    kind: ResourceKind,
+    limits: RuntimeLimits,
+    response: &FetchResponse,
+) -> Option<Product> {
+    Some(match kind {
+        ResourceKind::Css => {
+            if response
+                .content_type
+                .as_ref()
+                .is_some_and(|kind| kind.media_type != "text/css")
+            {
+                return None;
+            }
+            Product::Css(Box::new(parse_response(response)))
+        }
+        ResourceKind::Script { module } => {
+            if response
+                .content_type
+                .as_ref()
+                .is_some_and(|t| !crate::scripts::is_javascript_mime(&t.media_type))
+                && crate::scripts::nosniff(response)
+            {
+                return None;
+            }
+            let source = std::str::from_utf8(&response.body).ok()?;
+            let script = if module {
+                CompiledScript::compile_module(source, &limits)
+            } else {
+                CompiledScript::compile(source, &limits)
+            }
+            .ok()?;
+            Product::Script(script, limits)
+        }
+        ResourceKind::Image => {
+            let format = sniff_image_format(&response.body)?;
+            if format == ImageFormat::Svg {
+                return None;
+            }
+            let limits = ImageLimits {
+                max_decoded_bytes: 4 * 1024 * 1024,
+                ..ImageLimits::default()
+            };
+            let image = decode_image(&response.body, format, limits).ok()?;
+            Product::Image(format, Box::new(image))
+        }
+    })
 }
 
 struct Early {
@@ -467,8 +682,8 @@ impl NavigationStream {
             return None;
         }
         let prepared = state.discovery.resources.prepared.clone();
-        let entries = prepared.0.try_lock().ok()?;
-        let stamp = (state.decoded_bytes, entries.len());
+        let entry_count = prepared.0.try_lock().ok()?.entries.len();
+        let stamp = (state.decoded_bytes, entry_count);
         if state.preview_attempt == Some(stamp) {
             return None;
         }
@@ -484,6 +699,11 @@ impl NavigationStream {
             &url,
             DocumentRenderOptions::default().document_limits,
         );
+        let Ok(preparation) = prepared.0.try_lock() else {
+            state.preview_attempt = None;
+            return None;
+        };
+        let entries = &preparation.entries;
         let mut sheets = ExternalStyleSheets::default();
         for resource in plan.resources {
             let entry = entries.iter().find(|entry| {
@@ -662,6 +882,8 @@ impl TransferObserver for NavigationStream {
 
     fn on_response(&self, response: &FetchResponse) {
         let mut state = lock(&self.0);
+        // New speculative work cannot beat the canonical pipeline after EOF.
+        state.discovery.resources.prepared.close_admission();
         state.preview_eligible = false;
         if state.stopped
             || response.status.as_u16() != 200
@@ -753,6 +975,199 @@ mod tests {
             None,
             RuntimeLimits::default(),
         )
+    }
+
+    fn serve_preparation_test(
+        server: std::net::TcpListener,
+        script: Vec<u8>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        use std::io::{BufRead, Write};
+        std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut reader = std::io::BufReader::new(&mut socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" || line.is_empty() {
+                        break;
+                    }
+                }
+                let png: &[u8] = &[
+                    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0,
+                    0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156,
+                    99, 248, 207, 192, 240, 31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73,
+                    69, 78, 68, 174, 66, 96, 130,
+                ];
+                let (mime, body): (_, &[u8]) = match path.as_str() {
+                    "/code" => ("text/javascript", &script),
+                    "/style" => ("text/css", b"body{color:green}"),
+                    "/image" => ("image/png", png),
+                    _ => panic!("unexpected {path}"),
+                };
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+                socket.write_all(body).unwrap();
+                requests.push(path);
+            }
+            requests
+        })
+    }
+
+    #[test]
+    fn preparation_cpu_work_does_not_occupy_the_single_http_worker() {
+        use std::time::{Duration, Instant};
+        let network = NetworkWorker::start_with_config(
+            HttpTransport::new(FetchConfig::default()),
+            NetworkWorkerConfig {
+                worker_count: 1,
+                ..NetworkWorkerConfig::default()
+            },
+        )
+        .unwrap();
+        let script = ("let count=0;
+"
+        .to_owned()
+            + &"count+=1;
+"
+            .repeat(20_000))
+            .into_bytes();
+        let script_bytes = script.len();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = Url::parse(&format!("http://{}/", server.local_addr().unwrap())).unwrap();
+        let peer = serve_preparation_test(server, script);
+        let prepared = PreparedResources::default();
+        let limits = RuntimeLimits::default();
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        lock(&prepared.0).gate = Some(Arc::new(TestPreparationGate {
+            kind: ResourceKind::Script { module: false },
+            started,
+            release: Mutex::new(wait_release),
+        }));
+        let began = Instant::now();
+        let code = network.submit_observed(
+            FetchRequest::get(base.join("code").unwrap()),
+            prepared.observer(ResourceKind::Script { module: false }, limits),
+        );
+        wait_started.recv_timeout(Duration::from_secs(10)).unwrap();
+        // The CPU preparation is deliberately held. Even with exactly one
+        // transport worker, this response and two independent transfers must
+        // all complete without waiting for the script preparation gate.
+        let code = code.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let css = network.submit_observed(
+            FetchRequest::get(base.join("style").unwrap()),
+            prepared.observer(ResourceKind::Css, limits),
+        );
+        let image = network.submit_observed(
+            FetchRequest::get(base.join("image").unwrap()),
+            prepared.observer(ResourceKind::Image, limits),
+        );
+        let css = css.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let image = image.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let transferred = began.elapsed();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // The executor has two workers when the host has two logical CPUs:
+        // useful CSS/image CPU products can be ready while the script is held.
+        if std::thread::available_parallelism().is_ok_and(|count| count.get() >= 2) {
+            while prepared.ready_counts() != (1, 0, 1) {
+                assert!(
+                    Instant::now() < deadline,
+                    "products {:?}",
+                    prepared.ready_counts()
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(prepared.ready_counts().1, 0);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while prepared.ready_counts() != (1, 1, 1) {
+            assert!(
+                Instant::now() < deadline,
+                "products {:?}",
+                prepared.ready_counts()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(prepared.take_css(&css).is_some());
+        assert!(
+            prepared
+                .take_image(&image, ImageFormat::Png, ImageLimits::default())
+                .is_some()
+        );
+        assert!(prepared.take_script(&code, false, &limits).is_some());
+        assert_eq!(prepared.ready_counts(), (0, 0, 0));
+        assert_eq!(peer.join().unwrap(), ["/code", "/style", "/image"]);
+        eprintln!(
+            "PREPARATION_TRANSPORT_OVERLAP transport_workers=1 script_bytes={script_bytes} all_transfers_before_cpu_release_ms={} exact_products=3 duplicate_requests=0",
+            transferred.as_millis()
+        );
+    }
+
+    #[test]
+    fn saturated_preparation_executor_never_reserves_unbounded_bytes_or_tickets() {
+        let prepared = PreparedResources::default();
+        let response = html(b"body{color:green}", "text/css");
+        // A controlled saturated queue (no executor thread is needed here).
+        let pool = PreparationPool {
+            queue: Arc::new((
+                Mutex::new(PreparationQueue {
+                    reserved_jobs: MAX_PREPARATION_JOBS,
+                    reserved_bytes: MAX_PREPARATION_IN_FLIGHT_BYTES,
+                    ..PreparationQueue::default()
+                }),
+                Condvar::new(),
+            )),
+        };
+        pool.submit(
+            &prepared,
+            ResourceKind::Css,
+            RuntimeLimits::default(),
+            &response,
+        );
+        assert!(lock(&prepared.0).tickets.is_empty());
+        let queue = lock(&pool.queue.0);
+        assert_eq!(queue.reserved_jobs, MAX_PREPARATION_JOBS);
+        assert_eq!(queue.reserved_bytes, MAX_PREPARATION_IN_FLIGHT_BYTES);
+        assert!(queue.jobs.is_empty());
+    }
+
+    #[test]
+    fn canonical_claim_revokes_a_speculative_preparation_ticket() {
+        use std::time::Duration;
+        let prepared = PreparedResources::default();
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        lock(&prepared.0).gate = Some(Arc::new(TestPreparationGate {
+            kind: ResourceKind::Css,
+            started,
+            release: Mutex::new(wait_release),
+        }));
+        let response = html(b"body{background:red}", "text/css");
+        let observer = prepared
+            .observer(ResourceKind::Css, RuntimeLimits::default())
+            .unwrap();
+        observer.on_response(&response);
+        wait_started.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            prepared.take_css(&response).is_none(),
+            "canonical path does not block on speculative task"
+        );
+        assert!(lock(&prepared.0).tickets.is_empty());
+        prepared.close_admission();
+        release.send(()).unwrap();
+        // A new same-URL observer after EOF cannot reopen admission.
+        assert!(
+            prepared
+                .observer(ResourceKind::Css, RuntimeLimits::default())
+                .is_none()
+        );
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(prepared.ready_counts(), (0, 0, 0));
     }
 
     #[test]
