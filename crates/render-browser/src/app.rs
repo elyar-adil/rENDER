@@ -1357,7 +1357,9 @@ impl BrowserApp {
             }
         };
         page.surface_size = WindowSize::new(frame.surface.width(), frame.surface.height());
+        let scroll_pack_start = Instant::now();
         page.frame = surface_to_softbuffer(&frame.surface);
+        let scroll_pack_us = scroll_pack_start.elapsed().as_micros();
         page.page.runtime_mut().install_viewport(
             page.viewport.width as f32,
             page.viewport.height as f32,
@@ -1388,6 +1390,13 @@ impl BrowserApp {
                 identity.generation,
                 frame.render_time.as_micros(),
                 present_time.map(|time| time.as_micros())
+            );
+            eprintln!(
+                "NATIVE_SCROLL_STAGE generation={} pixels={} pack_us={} offset={}",
+                identity.generation,
+                page.frame.len(),
+                scroll_pack_us,
+                identity.scroll_offset.y
             );
         }
         if active {
@@ -2640,9 +2649,16 @@ impl BrowserApp {
             if let Some(window) = &self.window {
                 window.pre_present_notify();
             }
+            let native_frame_started = Instant::now();
             presenter
                 .present_frame(&self.frame, width.get(), height.get(), &damaged)
                 .map_err(io::Error::other)?;
+            if env::var_os("RENDER_DEBUG_FRAME").is_some() {
+                eprintln!(
+                    "NATIVE_UI_FRAME_PRESENT rects={} total_us={}",
+                    damaged.len(), native_frame_started.elapsed().as_micros()
+                );
+            }
             presenter.needs_present_retry()
         };
         if needs_retry {
@@ -7107,7 +7123,9 @@ impl BrowserApp {
             // shows the old scroll position until that render completes, which
             // is what made wheel scrolling on a scene without a retained
             // compositor feel frozen. Grid-aligned to physical pixels.
+            let predictive_shift_start = Instant::now();
             let shifted = self.shift_page_surface_for_scroll(id, applied);
+            let predictive_shift_us = predictive_shift_start.elapsed().as_micros();
             let viewport = self
                 .layout
                 .as_ref()
@@ -7142,7 +7160,14 @@ impl BrowserApp {
             {
                 self.start_images(id);
             }
+            let predictive_compose_start = Instant::now();
             self.repaint_chrome();
+            if env::var_os("RENDER_DEBUG_FRAME").is_some() {
+                eprintln!(
+                    "NATIVE_SCROLL_PREDICT shifted={} delta={} shift_us={} compose_us={}",
+                    shifted, applied, predictive_shift_us, predictive_compose_start.elapsed().as_micros()
+                );
+            }
         }
         changed
     }

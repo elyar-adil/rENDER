@@ -329,6 +329,7 @@ impl GpuPresenter {
                 data.len(),
             );
         }
+        let upload_started = Instant::now();
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &self.texture,
@@ -354,11 +355,16 @@ impl GpuPresenter {
                 depth_or_array_layers: 1,
             },
         );
+        if std::env::var_os("RENDER_DEBUG_FRAME").is_some() {
+            eprintln!("NATIVE_GPU_UPLOAD width={} height={} write_us={}", width, height, upload_started.elapsed().as_micros());
+        }
         Ok(())
     }
 
     /// Draws the uploaded texture and hands the swapchain image to the window.
     fn present_texture(&mut self) -> Result<(), String> {
+        let present_started = Instant::now();
+        let acquire_started = Instant::now();
         let Some(frame) = self.acquire_frame()? else {
             // A minimized/initially occluded window may not hand out a
             // drawable. Keep the pending state so a static first frame is
@@ -373,6 +379,8 @@ impl GpuPresenter {
             }
             return Ok(());
         };
+        let acquire_us = acquire_started.elapsed().as_micros();
+        let encode_started = Instant::now();
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -402,11 +410,25 @@ impl GpuPresenter {
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        self.queue.submit(Some(encoder.finish()));
+        let command = encoder.finish();
+        let encode_us = encode_started.elapsed().as_micros();
+        let submit_started = Instant::now();
+        self.queue.submit(Some(command));
+        let submit_us = submit_started.elapsed().as_micros();
+        let queue_present_started = Instant::now();
         self.queue.present(frame);
+        let queue_present_us = queue_present_started.elapsed().as_micros();
+        let wait_started = Instant::now();
         self.device
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(|error| format!("wait for the GPU frame: {error}"))?;
+        let wait_us = wait_started.elapsed().as_micros();
+        if std::env::var_os("RENDER_DEBUG_FRAME").is_some() {
+            eprintln!(
+                "NATIVE_GPU_STAGE acquire_us={} encode_us={} submit_us={} queue_present_us={} wait_us={} total_us={}",
+                acquire_us, encode_us, submit_us, queue_present_us, wait_us, present_started.elapsed().as_micros()
+            );
+        }
         self.presented_frames = self.presented_frames.saturating_add(1);
         self.present_pending = false;
         if self.trace_presentations {
@@ -781,6 +803,7 @@ impl PlatformPresenter for GpuPresenter {
             return Err("no full window frame has been presented yet".to_owned());
         }
         let row_bytes = rgba_row_bytes(self.width)?;
+        let pack_started = Instant::now();
         let (copy_width, copy_height) = write_page_rgba(
             &mut self.rgba,
             row_bytes,
@@ -790,6 +813,13 @@ impl PlatformPresenter for GpuPresenter {
             origin_x,
             origin_y,
         )?;
+        if std::env::var_os("RENDER_DEBUG_FRAME").is_some() {
+            eprintln!(
+                "NATIVE_SCROLL_GPU_PACK pixels={} pack_us={}",
+                u64::from(copy_width) * u64::from(copy_height),
+                pack_started.elapsed().as_micros()
+            );
+        }
         // `base` is only the source for a later full-window upload; the scroll
         // path updates the upload buffer directly so the unchanged chrome is
         // neither converted nor transferred again.
