@@ -151,8 +151,7 @@ pub(super) struct PageState {
     pub(super) pending_style_sheets: Option<PendingStyleSheets>,
     pub(super) scripts_resolved: bool,
     pub(super) pending_scripts: Option<PendingScripts>,
-    pub(super) compiling_scripts:
-        Option<std::sync::mpsc::Receiver<(ScriptFetchPlan, ScriptBatchPreparation)>>,
+    pub(super) compiling_scripts: Option<crate::app::compiler::PendingCompilation>,
     /// The document's import map, kept after the initial script plan so later
     /// dynamic imports resolve the same bare specifiers.
     pub(super) module_import_map: ImportMap,

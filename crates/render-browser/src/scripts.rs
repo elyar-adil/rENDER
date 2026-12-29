@@ -87,6 +87,19 @@ impl ScriptFetchPlan {
         self.scripts.is_empty()
     }
 
+    /// Source bytes already owned by this immutable plan. The native
+    /// coordinator uses them when deciding whether compilation can fit in a
+    /// small UI turn, even when no network responses are involved.
+    #[must_use]
+    pub fn inline_source_bytes(&self) -> usize {
+        self.scripts.iter().fold(0_usize, |bytes, script| {
+            bytes.saturating_add(match &script.source {
+                PlannedSource::Inline(source) => source.len(),
+                PlannedSource::External { .. } => 0,
+            })
+        })
+    }
+
     pub fn owners(&self) -> impl Iterator<Item = NodeId> + '_ {
         self.scripts.iter().map(|script| script.owner)
     }
