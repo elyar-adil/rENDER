@@ -1,0 +1,169 @@
+name: Exact fixed source crop paired browser raster
+on:
+  push:
+    branches: [validation/dec29-fixed-source-crop-pair]
+jobs:
+  exact-worker-pair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install exact test fonts and native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk jq time
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Build and compare exact baseline and candidate actual compositor worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/fixed-crop-evidence"
+          mkdir -p "$E"
+          cat > "$E/probe.rs" <<'RS'
+          
+          #[test]
+          #[ignore = "standalone paired fixed-source browser raster diagnostic"]
+          fn profile_fixed_source_allocation_pair() {
+              use std::hash::Hasher as _;
+              let fonts = Arc::new(SystemFontBackend::load().expect("system fonts"));
+              let worker = start_compositor_worker(Arc::clone(&fonts), || {}).expect("actual worker");
+              let mut generation = 0;
+              for (name, html) in pages() {
+                  for dpr in DPRS {
+                      let mut scene = build_scene(name, &html, dpr, &fonts);
+                      for cycle in 0..2 {
+                          reset_bands(&mut scene);
+                          for (index, offset) in [0.0, 200.0, 600.0, 200.0, 0.0, 600.0]
+                              .into_iter().enumerate() {
+                              generation += 1;
+                              let expected = identity(&scene, 0x05c00049, generation, dpr, offset);
+                              let before = scene.cache.stats();
+                              let frame = worker_frame(&worker, &scene, expected);
+                              let after = scene.cache.stats();
+                              let full = CpuRasterizer.rasterize_request(
+                                  RasterRequest::new(&scene.scene, scene.options.raster_background, fonts.as_ref())
+                                      .with_images(&scene.images)
+                                      .with_viewport_origin(PhysicalPoint { x: 0.0, y: offset * dpr }),
+                                  &NoRasterCancellation,
+                              ).expect("independent complete raster");
+                              assert_eq!(differs(&frame.surface, &full.surface), 0, "complete raw RGBA");
+                              assert_eq!(frame.diagnostics, full.diagnostics);
+                              let mut hash = std::collections::hash_map::DefaultHasher::new();
+                              for pixel in frame.surface.pixels() {
+                                  hash.write(&[pixel.red, pixel.green, pixel.blue, pixel.alpha]);
+                              }
+                              eprintln!(
+                                  "FIXED_SOURCE_SAMPLE fixture={name} dpr={dpr} cycle={cycle} index={index} ns={} bands={} bytes={} hash={:016x}",
+                                  frame.render_time.as_nanos(), after.bands_rasterized - before.bands_rasterized,
+                                  after.cached_bytes, hash.finish(),
+                              );
+                          }
+                      }
+                  }
+              }
+              worker.shutdown();
+              assert_eq!(generation, 144);
+          }
+          RS
+          cat > "$E/pair.py" <<'PY'
+          import json, os, re, statistics, subprocess, sys, time
+          from pathlib import Path
+          
+          root = Path(sys.argv[1])
+          sample = re.compile(r"FIXED_SOURCE_SAMPLE fixture=(\S+) dpr=(\S+) cycle=(\d+) index=(\d+) ns=(\d+) bands=(\d+) bytes=(\d+) hash=([0-9a-f]+)")
+          def ticks():
+              return list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+          def run(label, name):
+              old = ticks()
+              load_before = os.getloadavg()[0]
+              proc = subprocess.run(["/usr/bin/time","-f","FIXED_SOURCE_RSS_KIB %M",str(root/label), "compositor::fractional_tests::profile_fixed_source_allocation_pair",
+                  "--exact","--ignored","--nocapture","--test-threads=1"], text=True, stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=120)
+              new = ticks()
+              load_after = os.getloadavg()[0]
+              (root/(name+".log")).write_text(proc.stdout)
+              assert proc.returncode == 0, proc.stdout[-6000:]
+              rows = {}
+              for m in sample.finditer(proc.stdout):
+                  fixture,dpr,cycle,index,ns,bands,byte_count,hash_ = m.groups()
+                  key = (fixture,float(dpr),int(cycle),int(index))
+                  assert key not in rows
+                  rows[key] = (int(ns),int(bands),int(byte_count),hash_)
+              assert len(rows)==144, len(rows)
+              steal = 100*(new[7]-old[7])/max(1,sum(new)-sum(old))
+              rss_match = re.search(r"FIXED_SOURCE_RSS_KIB (\d+)",proc.stdout)
+              assert rss_match
+              return rows,steal,max(load_before,load_after),int(rss_match.group(1))
+          
+          groups=[]
+          reference=None
+          for group in range(4):
+              order=["base","new","new","base"] if group%2==0 else ["new","base","base","new"]
+              records=[]
+              for i,label in enumerate(order):
+                  rows,steal,load,rss=run(label,f"g{group}-{i}-{label}")
+                  checks={k:v[1:] for k,v in rows.items()}
+                  if reference is None: reference=checks
+                  assert checks==reference, "cross-source frame fingerprint/cache work mismatch"
+                  records.append((label,rows,steal,load,rss))
+              cpus=len(os.sched_getaffinity(0))
+              quiet=all(r[2]<=5.0 and r[3]<=1.2*cpus for r in records)
+              summary={"group":group,"quiet":quiet,"steal_pct":[r[2] for r in records],
+                       "load":[r[3] for r in records],"cpus":cpus,"fixtures":{},
+                       "rss_kib":{label:statistics.median([r[4] for r in records if r[0]==label]) for label in ("base","new")}}
+              for fixture in ("fixed_sticky","nested_static","gradient_image"):
+                  for cold in (True,False):
+                      k=f"{fixture}/{'cold' if cold else 'warm'}"
+                      keys=[key for key,val in reference.items() if key[0]==fixture and (val[0]>0)==cold]
+                      if not keys: continue
+                      values={}
+                      for label in ("base","new"):
+                          v=[rows[key][0] for l,rows,_,_,_ in records if l==label for key in keys]
+                          values[label]={"median_ns":statistics.median(v),"p95_ns":sorted(v)[int(len(v)*.95)-1],
+                                         "sum_ns":sum(v),"samples":len(v)}
+                      values["sum_delta_pct"]=100*(values["new"]["sum_ns"]/values["base"]["sum_ns"]-1)
+                      summary["fixtures"][k]=values
+              print(json.dumps(summary),flush=True)
+              groups.append(summary)
+          summ={"exact_frames":4*4*144,"quiet_groups":sum(g["quiet"] for g in groups),"groups":groups}
+          for scope in groups[0]["fixtures"]:
+              vals=[g["fixtures"][scope]["sum_delta_pct"] for g in groups if g["quiet"]]
+              summ.setdefault("quiet_median_wall_delta_pct",{})[scope]=statistics.median(vals) if vals else None
+          (root/"summary.json").write_text(json.dumps(summ,indent=2))
+          print(json.dumps(summ),flush=True)
+          PY
+          BASE=74445d02490b78c60affe21bc558e3eecbe493ae
+          NEW=ec3f351b8aa1b2cfe1f99c95cea358256260c6cc
+          git fetch --depth=1 origin "$BASE" "$NEW"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/fixed-crop-target"
+          export CARGO_BUILD_JOBS=2
+          for label in base new; do
+            if [ "$label" = base ]; then ref=$BASE; tree=c3ae96d3499cf09b88d513801418e9e3891e50cb; else ref=$NEW; tree=fbc2342a24d42fb02c20ec2e302561e11f433c12; fi
+            git checkout --detach "$ref"
+            test "$(git rev-parse HEAD^{tree})" = "$tree"
+            cat "$E/probe.rs" >> crates/render-browser/src/compositor_fractional_tests.rs
+            timeout 1800 cargo test --locked --release -p render-browser --lib --no-run --message-format=json > "$E/$label-build.log"
+            binary="$(jq -r 'select(.reason=="compiler-artifact" and .profile.test and .target.name=="render_browser" and .executable!=null) | .executable' "$E/$label-build.log" | tail -1)"
+            test -x "$binary"
+            cp "$binary" "$E/$label"
+            git restore crates/render-browser/src/compositor_fractional_tests.rs
+          done
+          python "$E/pair.py" "$E"
+          RENDER_RASTER_PROFILE=1 timeout 120 "$E/new" compositor::fractional_tests::profile_fixed_source_allocation_pair --exact --ignored --nocapture --test-threads=1 > "$E/crop-trace.log" 2>&1
+          python - "$E/crop-trace.log" <<'PY'
+          import json,re,sys
+          from pathlib import Path
+          data=[tuple(map(int,m)) for m in re.findall(r"fixed_source full_px=(\d+) cropped_px=(\d+)",Path(sys.argv[1]).read_text())]
+          assert data, "actual browser fixtures did not activate bounded fixed source"
+          print(json.dumps({"actual_fixed_sources":len(data),"full_pixels":sum(x for x,y in data),"cropped_pixels":sum(y for x,y in data),"examples":sorted(set(data))}))
+          PY
+      - name: Preserve raw paired exact frames, allocation trace and timings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exact-fixed-source-browser-worker-pair
+          path: |
+            ${{ runner.temp }}/fixed-crop-evidence/*.log
+            ${{ runner.temp }}/fixed-crop-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 14
