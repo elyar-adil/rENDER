@@ -1165,6 +1165,14 @@ impl BrowserApp {
                 // input while the pending document's inert pixels are shown.
                 self.invalidate_native_input();
                 self.frame_damage.mark_full();
+                // Native presentation uploads the composed CPU buffer, not the
+                // pending page's raw surface. Publish the new pixels before
+                // requesting a redraw just like an accepted normal frame.
+                let size = self
+                    .window
+                    .as_ref()
+                    .map_or(self.frame_size, |window| window.inner_size());
+                self.compose_frame(size);
                 self.request_redraw();
                 if env::var_os("RENDER_DEBUG_FRAME").is_some() {
                     eprintln!("render-browser provisional pixels before document EOF");

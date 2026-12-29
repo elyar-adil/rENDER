@@ -7079,7 +7079,7 @@ fn static_stream_presents_styled_pixels_before_eof_without_committing_dom() {
         .unwrap();
     assert_eq!(preview[50 * dimensions.width as usize + 50], 0x0000_8000);
     let preview = preview.clone();
-    app.compose_frame(WindowSize::new(800, 600));
+    // The commit itself must compose the native buffer, without a test-only repaint.
     let chrome = app.layout.as_ref().unwrap().chrome_height as usize;
     assert_eq!(app.frame[(chrome + 50) * 800 + 50], 0x0000_8000);
     assert!(app.content_cursor().is_none());
