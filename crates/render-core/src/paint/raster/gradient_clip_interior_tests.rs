@@ -366,3 +366,82 @@ fn gradient_interior_rejects_every_unsupported_or_unsafe_clip() {
         "GRADIENT_INTERIOR_REJECT_PASS exact unsupported shapes, nonfinite/invalid geometry, huge cells and exclusive far edge"
     );
 }
+
+#[test]
+fn opaque_two_stop_rows_match_frozen_gradient_pixels_and_cancellation() {
+    let clip_a = ClipRegion::rect(PhysicalRect::new(2.3, 3.75, 76.5, 36.25));
+    let clip_b = combine_clip(
+        Some(&clip_a),
+        &ClipRegion::rect(PhysicalRect::new(5.5, 4.25, 69.75, 35.0)),
+    )
+    .unwrap();
+    let mut clip_c = clip_a;
+    clip_c.shapes[0] = ClipShape::RoundedRect {
+        rect: clip_a.rect,
+        radii: CornerRadii {
+            top_left: 4.0,
+            top_right: 7.0,
+            bottom_left: 3.0,
+            bottom_right: 2.0,
+        },
+    };
+    let clips = [None, Some(&clip_a), Some(&clip_b), Some(&clip_c)];
+    let mut count = 0;
+    for (start, end) in [
+        (point(-4.5, 0.0), point(85.0, 0.0)),
+        (point(85.0, 1.5), point(-0.0, 1.5)),
+        (point(0.0, -3.0), point(-0.0, 51.0)),
+        (point(1.5, 2.5), point(80.0, 32.0)),
+        (point(4.25, 3.0), point(4.25, 3.0)),
+        (point(f32::MIN, f32::MAX), point(f32::MAX, f32::MIN)),
+    ] {
+        let mut gradient = gradient(start, end, false);
+        gradient.stops.truncate(2);
+        gradient.stops[0].color = Color::rgb(23, 191, 30);
+        gradient.stops[1].color = Color::rgb(245, 13, 199);
+        for (a, b) in [
+            (0.0, 1.0),
+            (0.25, 0.81),
+            (0.5, 0.5),
+            (-0.5, 1.5),
+            (0.7, 0.3),
+        ] {
+            gradient.stops[0].offset = a;
+            gradient.stops[1].offset = b;
+            for offset in [point(0.0, 0.0), point(0.25, -0.75)] {
+                for clip in clips {
+                    for limit in [0, 1, 17, 80] {
+                        let mut old = patterned();
+                        let mut new = old.clone();
+                        let old_cancel = CancelAfter::new(limit);
+                        let new_cancel = CancelAfter::new(limit);
+                        assert_eq!(
+                            reference_linear_gradient(
+                                &mut old,
+                                &gradient,
+                                offset,
+                                clip,
+                                Some(&old_cancel)
+                            ),
+                            paint_linear_gradient(
+                                &mut new,
+                                &gradient,
+                                offset,
+                                clip,
+                                Some(&new_cancel)
+                            ),
+                        );
+                        assert_eq!(new, old);
+                        assert_eq!(
+                            old_cancel.calls.load(Ordering::Relaxed),
+                            new_cancel.calls.load(Ordering::Relaxed)
+                        );
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(count, 960);
+    eprintln!("OPAQUE_TWO_STOP_GRADIENT_EXACT {count} frozen surfaces and cancellation counts");
+}

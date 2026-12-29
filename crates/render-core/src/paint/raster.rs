@@ -3979,6 +3979,95 @@ impl GradientClipInterior {
     }
 }
 
+/// Common CSS background: two opaque color stops with no repeating period.
+/// Rect-only clip coverage is binary, so paint the exact covered interval
+/// directly into each destination row. All projection/interpolation operation
+/// orders match the general gradient; no reciprocal approximation or LUT.
+fn paint_opaque_two_stop_linear(
+    surface: &mut Surface,
+    gradient: &LinearGradient,
+    (left, right, top, bottom): (u32, u32, u32, u32),
+    (start, direction_x, direction_y, length_squared): (PhysicalPoint, f32, f32, f32),
+    clip: Option<&ClipRegion>,
+    rect_clip: Option<RectCellClip>,
+    control: Option<&dyn RasterControl>,
+) -> Option<bool> {
+    let [first, last] = gradient.stops.as_slice() else {
+        return None;
+    };
+    if gradient.repeating
+        || first.color.alpha != u8::MAX
+        || last.color.alpha != u8::MAX
+        || !first.offset.is_finite()
+        || !last.offset.is_finite()
+        || (clip.is_some() && rect_clip.is_none())
+        || surface.width > 1 << 23
+        || surface.height > 1 << 23
+    {
+        return None;
+    }
+    let (left, right, clip_top, clip_bottom) =
+        rect_clip.map_or((left, right, top, bottom), |bounds| {
+            (
+                left.max(ceil_to_u32(bounds.left)),
+                right.min(ceil_to_u32(bounds.right)),
+                top.max(ceil_to_u32(bounds.top)),
+                bottom.min(ceil_to_u32(bounds.bottom)),
+            )
+        });
+    let span = (last.offset - first.offset).max(f32::EPSILON);
+    for y in top..bottom {
+        // Retain one cancellation observation for every original row, even
+        // when its clip interval is empty or does not intersect that row.
+        if control.is_some_and(RasterControl::is_cancelled) {
+            return Some(false);
+        }
+        if y < clip_top || y >= clip_bottom || left >= right {
+            continue;
+        }
+        let row_term = (u32_to_f32(y) + 0.5 - start.y) * direction_y;
+        let Some(row_start) = surface.index(left, y) else {
+            continue;
+        };
+        let row_len = usize::try_from(right - left).unwrap_or(0);
+        let Some(row) = surface
+            .pixels
+            .get_mut(row_start..row_start.saturating_add(row_len))
+        else {
+            continue;
+        };
+        for (target, x) in row.iter_mut().zip(left..right) {
+            let point_x = u32_to_f32(x) + 0.5 - start.x;
+            let progress = ((point_x * direction_x + row_term) / length_squared).clamp(0.0, 1.0);
+            let color = if progress <= first.offset {
+                first.color
+            } else if progress <= last.offset {
+                interpolate_color(
+                    first.color,
+                    last.color,
+                    ((progress - first.offset) / span).clamp(0.0, 1.0),
+                )
+            } else {
+                last.color
+            };
+            // An opaque source at full clip coverage is exactly the blend
+            // shortcut. Preserve the general blend if malformed float input
+            // ever produces a nonopaque interpolated alpha.
+            *target = if color.alpha == u8::MAX {
+                color
+            } else {
+                blend(*target, color, 1.0)
+            };
+        }
+    }
+    if raster_profile_enabled() {
+        eprintln!(
+            "render-raster gradient-interior eligible=false proven_cells=0 opaque_two_stop=true"
+        );
+    }
+    Some(true)
+}
+
 fn paint_linear_gradient(
     surface: &mut Surface,
     gradient: &LinearGradient,
@@ -4003,6 +4092,17 @@ fn paint_linear_gradient(
     let right = ceil_to_u32(visible.right().min(u32_to_f32(surface.width)));
     let bottom = ceil_to_u32(visible.bottom().min(u32_to_f32(surface.height)));
     let rect_clip = clip.and_then(RectCellClip::of);
+    if let Some(result) = paint_opaque_two_stop_linear(
+        surface,
+        gradient,
+        (left, right, top, bottom),
+        (start, direction_x, direction_y, length_squared),
+        clip,
+        rect_clip,
+        control,
+    ) {
+        return result;
+    }
     if let Some(interior) = GradientClipInterior::new(clip, rect_clip) {
         return interior.paint(
             surface,
@@ -4371,13 +4471,44 @@ fn paint_glyph(
     let Some(base_y) = rounded_i32(position.y).checked_sub(mask.top) else {
         return true;
     };
-    let rows = visible_mask_axis(base_y, mask.height, surface.height);
-    let columns = visible_mask_axis(base_x, mask.width, surface.width);
+    let mut rows = visible_mask_axis(base_y, mask.height, surface.height);
+    let mut columns = visible_mask_axis(base_x, mask.width, surface.width);
     if rows.is_empty() || columns.is_empty() || color.alpha == 0 {
         return !control.is_some_and(RasterControl::is_cancelled);
     }
-    let mask_width = usize::try_from(mask.width).unwrap_or(usize::MAX / 2);
     let rect_clip = clip.and_then(RectCellClip::of);
+    // RectCellClip measures the integer cell containing the centre sample,
+    // rather than fractional edge coverage. Crop an entire mask row/column
+    // range to the exact half-open cell interval once, not each ink pixel.
+    // At >=2^23 f32 centre samples can round to adjacent cells; keep the
+    // general coverage path in that case.
+    let clip = if surface.width <= 1 << 23 && surface.height <= 1 << 23 {
+        if let Some(bounds) = rect_clip {
+            let crop = |range: &mut std::ops::Range<usize>,
+                        base: i32,
+                        size: u32,
+                        lower: f32,
+                        upper: f32| {
+                let index = |edge: f32| {
+                    let cell = i64::from(ceil_to_u32(edge));
+                    usize::try_from((cell - i64::from(base)).clamp(0, i64::from(size))).unwrap_or(0)
+                };
+                range.start = range.start.max(index(lower));
+                range.end = range.end.min(index(upper));
+            };
+            crop(&mut columns, base_x, mask.width, bounds.left, bounds.right);
+            crop(&mut rows, base_y, mask.height, bounds.top, bounds.bottom);
+            None
+        } else {
+            clip
+        }
+    } else {
+        clip
+    };
+    if rows.is_empty() || columns.is_empty() {
+        return !control.is_some_and(RasterControl::is_cancelled);
+    }
+    let mask_width = usize::try_from(mask.width).unwrap_or(usize::MAX / 2);
     for y in rows {
         if control.is_some_and(RasterControl::is_cancelled) {
             return false;
@@ -7146,6 +7277,76 @@ mod tests {
         ));
         assert!(super::visible_mask_axis(i32::MIN, 4, 10).is_empty());
         assert!(super::visible_mask_axis(i32::MAX, 4, 10).is_empty());
+    }
+
+    #[test]
+    fn glyph_rect_range_matches_integer_cell_coverage() {
+        let mask = GlyphMask {
+            width: 7,
+            height: 5,
+            left: -2,
+            top: 3,
+            coverage: (0..31).map(|i| u8::try_from(i * 8).unwrap()).collect(),
+        };
+        let background = Color::rgba(11, 27, 91, 203);
+        let color = Color::rgba(210, 30, 45, 117);
+        for x in -3_i16..=8 {
+            for y in -3_i16..=8 {
+                let position = PhysicalPoint {
+                    x: f32::from(x) + 0.25,
+                    y: f32::from(y) - 0.25,
+                };
+                let mut uncut = Surface::new(8, 7, background);
+                assert!(super::paint_glyph(
+                    &mut uncut, &mask, position, color, None, None
+                ));
+                for edge in [-2.5, -0.1, 0.0, 0.25, 1.5, 5.0, 7.9, 9.0] {
+                    for height in [0.0, 0.25, 1.5, 5.25] {
+                        let rect = PhysicalRect::new(edge, edge - 0.375, 4.75, height);
+                        let nested = PhysicalRect::new(0.375, 0.75, 5.125, 4.75);
+                        let mut clip = super::ClipRegion::rect(rect);
+                        clip.shape_count = 2;
+                        clip.shapes[1] = super::ClipShape::Rect(nested);
+                        let mut actual = Surface::new(8, 7, background);
+                        assert!(super::paint_glyph(
+                            &mut actual,
+                            &mask,
+                            position,
+                            color,
+                            Some(&clip),
+                            None
+                        ));
+                        let bounds = super::RectCellClip::of(&clip).unwrap();
+                        for row in 0..7 {
+                            for col in 0..8 {
+                                let expected = if bounds.coverage(col, row) > 0.0 {
+                                    uncut.pixel(col, row)
+                                } else {
+                                    Some(background)
+                                };
+                                assert_eq!(
+                                    actual.pixel(col, row),
+                                    expected,
+                                    "glyph {x},{y}, edge {edge}, height {height}, cell {col},{row}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut actual = Surface::new(8, 7, background);
+        assert!(!super::paint_glyph(
+            &mut actual,
+            &mask,
+            PhysicalPoint { x: 4.0, y: 4.0 },
+            color,
+            Some(&super::ClipRegion::rect(PhysicalRect::new(
+                50.0, 50.0, 5.0, 5.0
+            ))),
+            Some(&Cancelled)
+        ));
+        assert!(actual.pixels.iter().all(|pixel| *pixel == background));
     }
 
     #[test]
