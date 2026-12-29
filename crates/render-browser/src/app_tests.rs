@@ -7246,10 +7246,13 @@ fn native_generated_content_dependency_forces_layout_after_style_attribute_chang
     let (mut app, tab, _render_started) = first_paint_app();
     install_first_paint_document(
         &mut app, tab, Url::parse("file:///generated.html").unwrap(),
-        "<!doctype html><title>Layout</title><style>#cell::before{content:attr(style)}</style><div id=cell style='background-color:red'></div>".to_owned(),
+        "<!doctype html><title>Layout</title><style>#cell{width:100px;height:40px}#cell::before{content:attr(style)}</style><div id=cell style='background-color:red'>Visible</div>".to_owned(),
     );
     wait_first_paint(&mut app, tab, "Layout");
-    assert!(app.pages[&tab].retained_layout.is_some());
+    assert!(
+        app.pages[&tab].retained_layout.is_none(),
+        "authored generated content requires a conservative full layout path"
+    );
     let before = app.pages[&tab].frame.clone();
     native_layout_script(
         &mut app,

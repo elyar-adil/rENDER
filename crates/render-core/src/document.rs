@@ -2559,13 +2559,26 @@ fn prepare_layout(
     let layout_cacheable = retain_layout
         && !uses_containers
         && collected.diagnostics.is_empty()
+        // Generated content and attr() can consume authored attribute text
+        // even when the computed token value itself has not changed. Keep the
+        // initial cache path independent of that dependency (including
+        // currently unsupported forms that future CSS support may implement).
+        && collected.sheets.iter().all(|(_, sheet)| sheet.rules.iter().all(|rule|
+            rule.declarations.iter().all(|declaration|
+                !declaration.name.eq_ignore_ascii_case("content")
+                    && !declaration.value.to_ascii_lowercase().contains("attr")
+                    && !declaration.value.contains('\\'))))
         && collected.font_faces.iter().all(FontFaceSource::is_empty)
         && environment.images.is_none_or(ImageResources::is_empty)
         && environment.frames.is_empty()
         && dom.node_count() <= 8192
-        && dom.nodes().all(|(_, node)| match node.kind() {
+        && dom.nodes().all(|(id, node)| match node.kind() {
             NodeKind::Element(element) => {
                 element.namespace == Namespace::Html
+                    && dom.attribute(id, "style").ok().flatten().is_none_or(|style| {
+                        let style = style.to_ascii_lowercase();
+                        !style.contains("attr") && !style.contains("content") && !style.contains('\\')
+                    })
                     && !matches!(
                         element.local_name.as_str(),
                         "img"
