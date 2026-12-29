@@ -1,0 +1,277 @@
+name: Actual native large inline compiler responsiveness pair
+on:
+  push:
+    branches: [validation/dec29-native-inline-compiler-pair]
+jobs:
+  actual-native-inline-pair:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Native test fonts and X11
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth python3-xlib python3-pil libxtst6 libx11-6
+          pkg-config --atleast-version=1.3.0 dav1d
+      - name: Build exact baseline (trace only) and inline compiler candidate
+        id: build_pair
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/inline-evidence"
+          mkdir -p "$E"
+          cat > "$E/oracle.py" <<'PY'
+          """Actual native X11 chrome while an authored large inline script compiles."""
+          import contextlib, hashlib, json, os, pathlib, re, statistics, subprocess, sys, tempfile, threading, time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from PIL import Image, ImageChops
+          from Xlib import X, XK, display as XDisplay
+          from Xlib.ext import xtest
+          
+          base, new, output = map(pathlib.Path, sys.argv[1:4])
+          output.mkdir(parents=True, exist_ok=True)
+          HEAD=b'<!doctype html><html><head><meta charset=utf-8><title>Held</title><link rel=stylesheet href=/style></head><body>'
+          SHEET=b'body{margin:0}#written.complete{position:absolute;left:0;top:0;width:100px;height:100px;background:#13a749;color:black}'
+          SOURCE="function neverCalled(){let q=0;"+"q=q+1234567;"*100000+"return q;}window.initOrder='A';document.write('<span id=written>A</span>');"
+          TAIL=(f"<script>{SOURCE}</script><script>var n=document.getElementById('written');document.title=window.initOrder+(n?'B':'missing');if(n)n.className='complete';</script></body></html>").encode()
+          GREEN=(19,167,73); ROI=(140,48,520,42)
+          def wait_window(d,p):
+              end=time.monotonic()+20
+              while time.monotonic()<end:
+                  assert p.poll() is None
+                  candidates=[]
+                  for w in d.screen().root.query_tree().children:
+                      with contextlib.suppress(Exception):
+                          g=w.get_geometry()
+                          if w.get_attributes().map_state==X.IsViewable and g.width>=600 and g.height>=400:
+                              candidates.append((g.width*g.height,w))
+                  if candidates:return max(candidates,key=lambda v:v[0])[1]
+                  time.sleep(.02)
+              raise RuntimeError("no native window")
+          def capture(w,roi=None):
+              if roi is None:
+                  g=w.get_geometry();roi=(0,0,g.width,g.height)
+              x,y,width,height=roi
+              reply=w.get_image(x,y,width,height,X.ZPixmap,0xffffffff)
+              assert reply is not None and len(reply.data)==width*height*4
+              return Image.frombytes("RGB",(width,height),reply.data,"raw","BGRX")
+          def changed(a,b):
+              return sum(1 for p in ImageChops.difference(a,b).getdata() if any(p))
+          def inject(d,w):
+              w.set_input_focus(X.RevertToParent,X.CurrentTime)
+              def key(name,down):
+                  k=d.keysym_to_keycode(XK.string_to_keysym(name));assert k,name
+                  xtest.fake_input(d,X.KeyPress if down else X.KeyRelease,k)
+              key("Control_L",True);key("l",True);key("l",False);key("Control_L",False)
+              for c in "inlineprobe":
+                  key(c,True);key(c,False)
+              d.sync()
+          def marker(im):
+              run=0
+              for y in range(min(im.height,500)):
+                  run=run+1 if im.getpixel((90,y))==GREEN else 0
+                  if run>=90:return y-run+1
+              return None
+          def trace(log):
+              return log.read_text(errors="replace")
+          def wait_trace(log,pattern,p,deadline):
+              while time.monotonic()<deadline:
+                  assert p.poll() is None,trace(log)[-4000:]
+                  if re.search(pattern,trace(log)):return time.monotonic()
+                  time.sleep(.002)
+              raise RuntimeError(f"missing trace {pattern}: {trace(log)[-4000:]}")
+          def ticks():
+              return list(map(int,pathlib.Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+          def run(label, binary, dest):
+              dest.mkdir()
+              allow_tail=threading.Event(); css_requested=threading.Event(); allow_css=threading.Event(); requests=[]
+              class Handler(BaseHTTPRequestHandler):
+                  protocol_version="HTTP/1.1"
+                  def do_GET(self):
+                      requests.append(self.path)
+                      if self.path=="/index":
+                          self.send_response(200);self.send_header("Content-Type","text/html; charset=utf-8")
+                          self.send_header("Content-Length",str(len(HEAD)+len(TAIL)));self.end_headers()
+                          self.wfile.write(HEAD);self.wfile.flush()
+                          assert allow_tail.wait(40)
+                          self.wfile.write(TAIL);self.wfile.flush()
+                      elif self.path=="/style":
+                          css_requested.set();assert allow_css.wait(40)
+                          self.send_response(200);self.send_header("Content-Type","text/css")
+                          self.send_header("Content-Length",str(len(SHEET)));self.end_headers()
+                          self.wfile.write(SHEET);self.wfile.flush()
+                      else:self.send_error(404)
+                  def log_message(self,*args):pass
+              server=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+              threading.Thread(target=server.serve_forever,daemon=True).start()
+              d=XDisplay.Display();log=dest/"browser.log"
+              scope="ui" if label=="base" else "worker"
+              cpu0=ticks();load0=os.getloadavg()[0]
+              with tempfile.TemporaryDirectory() as profile,log.open("wb") as file:
+                  env=dict(os.environ,HOME=profile,XDG_DATA_HOME=profile+"/data",XDG_CACHE_HOME=profile+"/cache",XDG_CONFIG_HOME=profile+"/config",RENDER_SCRIPT_COMPILE_TRACE="1")
+                  p=subprocess.Popen([str(binary),f"http://127.0.0.1:{server.server_port}/index"],env=env,stdout=file,stderr=file)
+                  try:
+                      w=wait_window(d,p)
+                      assert css_requested.wait(15),"stylesheet not independently requested before tail"
+                      allow_tail.set()
+                      begin=wait_trace(log,rf"compile-start {scope}",p,time.monotonic()+30)
+                      before=capture(w,ROI);before.save(dest/"before-input.png")
+                      assert not allow_css.is_set()
+                      input_at=time.monotonic();inject(d,w)
+                      samples=[];end_seen=None;deadline=time.monotonic()+30
+                      while time.monotonic()<deadline:
+                          assert p.poll() is None
+                          if end_seen is None and re.search(rf"compile-end {scope} elapsed_us=",trace(log)):
+                              end_seen=time.monotonic()
+                          frame=capture(w,ROI);stamp=time.monotonic()
+                          samples.append((stamp,frame,end_seen is None))
+                          if end_seen is not None and stamp-end_seen>.35:break
+                          time.sleep(.01)
+                      assert end_seen is not None,"compile failed to conclude"
+                      final_roi=samples[-1][1];final_roi.save(dest/"address-after-input.png")
+                      before_delta=changed(before,final_roi)
+                      assert before_delta>200,("address pixels did not update",before_delta)
+                      # The caret can blink; the user-visible typed text is the stable
+                      # target, allowing a thin caret/small focus repaint difference.
+                      matches=[(t,still_compiling) for t,im,still_compiling in samples
+                               if changed(im,final_roi)<=100]
+                      assert matches,"typed address pixels never became visible"
+                      visible,while_compiling=matches[0]
+                      held=capture(w);held.save(dest/"held-css.png")
+                      assert marker(held) is None,"script effects painted before CSS release"
+                      assert "AB" not in (w.get_wm_name() or ""),"script ran before CSS release"
+                      allow_css.set();deadline=time.monotonic()+20
+                      while time.monotonic()<deadline:
+                          assert p.poll() is None,trace(log)[-4000:]
+                          last=capture(w);y=marker(last)
+                          if y is not None and (w.get_wm_name() or "").startswith("AB"):break
+                          time.sleep(.02)
+                      else:raise RuntimeError("ordered inline/document.write pixel/title never settled: "+trace(log)[-4000:])
+                      last.save(dest/"final.png")
+                      assert requests.count("/index")==1 and requests.count("/style")==1,requests
+                      elapsed=int(re.search(rf"compile-end {scope} elapsed_us=(\d+)",trace(log)).group(1))
+                      cpu1=ticks();steal=100*(cpu1[7]-cpu0[7])/max(1,sum(cpu1)-sum(cpu0))
+                      row=dict(label=label,source_bytes=len(SOURCE.encode()),compile_us=elapsed,
+                               input_to_visible_ms=(visible-input_at)*1000,visible_before_compile_end=while_compiling,
+                               compile_start_observed_ms=(input_at-begin)*1000,compile_end_observed_ms=(end_seen-input_at)*1000,
+                               exact_ordered_title=w.get_wm_name(),css_fenced=True,document_write=True,
+                               green_crop_sha256=hashlib.sha256(last.crop((0,y,100,y+100)).tobytes()).hexdigest(),
+                               before_delta=before_delta,steal_pct=steal,load=max(load0,os.getloadavg()[0]),
+                               quiet=steal<=1.0 and max(load0,os.getloadavg()[0])<=1.2*len(os.sched_getaffinity(0)))
+                      print(json.dumps(row),flush=True);return row
+                  finally:
+                      allow_tail.set();allow_css.set();p.terminate()
+                      try:p.wait(timeout=5)
+                      except subprocess.TimeoutExpired:p.kill();p.wait()
+                      d.close();server.shutdown();server.server_close()
+          
+          groups=[];reference=None
+          for group in range(4):
+              order=["base","new","new","base"] if group%2==0 else ["new","base","base","new"]
+              rows=[]
+              for index,label in enumerate(order):
+                  row=run(label,base if label=="base" else new,output/f"g{group}-{index}-{label}")
+                  if reference is None:reference=row["green_crop_sha256"]
+                  assert row["green_crop_sha256"]==reference,"same final authored document RGBA differs"
+                  rows.append(row)
+              groups.append({"group":group,"quiet":all(r["quiet"] for r in rows),"rows":rows})
+          quiet=[g for g in groups if g["quiet"]]
+          summary={"quiet_groups":len(quiet),"groups":groups,
+              "native_windows":sum(len(g["rows"]) for g in groups),
+              "visible_while_compiling":{l:sum(r["visible_before_compile_end"] for g in quiet for r in g["rows"] if r["label"]==l) for l in ("base","new")},
+              "paired_input_delta_ms":[statistics.median(r["input_to_visible_ms"] for r in g["rows"] if r["label"]=="new")-statistics.median(r["input_to_visible_ms"] for r in g["rows"] if r["label"]=="base") for g in quiet]}
+          (output/"summary.json").write_text(json.dumps(summary,indent=2))
+          print(json.dumps(summary),flush=True)
+          PY
+          BASE=057011c983a5af1094a9e21bee78c6c9db2d007e
+          NEW=7c81588e75fd784db713ab9d190cbb547d8e8987
+          git fetch --depth=1 origin "$BASE" "$NEW"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/inline-target"
+          export CARGO_BUILD_JOBS=2
+          for label in base new; do
+            if [ "$label" = base ]; then ref=$BASE; tree=6ed9be40577215384caf56712ca6609ada31384e; else ref=$NEW; tree=58fe0fcb0352ce8d32cb09d0bf6a03198e83c74f; fi
+            git checkout --detach "$ref"
+            test "$(git rev-parse HEAD^{tree})" = "$tree"
+            if [ "$label" = base ]; then
+              python - <<'PY_TRACE'
+          from pathlib import Path
+          p=Path("crates/render-browser/src/app.rs")
+          s=p.read_text()
+          old='''                let mut preparation = prepare_script_batch(
+                              page.page.document(),
+                              &plan,
+                              Vec::new(),
+                              &Self::runtime_limits(),
+                          );'''
+          new='''                let trace_started = Instant::now();
+                          if std::env::var_os("RENDER_SCRIPT_COMPILE_TRACE").is_some() {
+                              eprintln!("render-browser compile-start ui");
+                          }
+          ''' + old + '''
+                          if std::env::var_os("RENDER_SCRIPT_COMPILE_TRACE").is_some() {
+                              eprintln!("render-browser compile-end ui elapsed_us={}", trace_started.elapsed().as_micros());
+                          }'''
+          assert s.count(old)==1
+          p.write_text(s.replace(old,new,1))
+          PY_TRACE
+            fi
+            timeout 1800 cargo build --locked --release -p render-browser --bin render-browser
+            cp "$CARGO_TARGET_DIR/release/render-browser" "$E/$label"
+            if [ "$label" = base ]; then git restore crates/render-browser/src/app.rs; fi
+          done
+          sha256sum "$E/base" "$E/new"
+          test "$(sha256sum "$E/base" | cut -d' ' -f1)" != "$(sha256sum "$E/new" | cut -d' ' -f1)"
+      - name: Physical authored large inline native input and held CSS pair
+        if: ${{ !cancelled() && steps.build_pair.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/inline-evidence"
+          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' /usr/bin/python3 "$E/oracle.py" "$E/base" "$E/new" "$E/native-pair"
+      - name: Actual native inline React and Vue interactions with existing locked fixtures
+        if: ${{ !cancelled() && steps.build_pair.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/inline-evidence"
+          test "$(git rev-parse HEAD)" = 7c81588e75fd784db713ab9d190cbb547d8e8987
+          sh tests/framework-core-router/build.sh
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("tests/framework-core-router/serve.py")
+          s=p.read_text()
+          old="body=f'<!doctype html>"
+          new="bundle=(P/'assets'/f'{framework}-{kind}.js').read_text();assert not re.search(r'</script',bundle,re.I);body=f'<!doctype html>"
+          external='<script type="module" src="/assets/{framework}-{kind}.js"></script>'
+          inline='<script type="module">{bundle}</script>'
+          assert s.count(old)==1 and s.count(external)==1
+          p.write_text(s.replace(old,new,1).replace(external,inline,1))
+          for f in (Path("tests/framework-core-router/web/assets")/"react-core.js",Path("tests/framework-core-router/web/assets")/"vue-core.js"):
+              print("locked bundled inline framework",f.name,f.stat().st_size,flush=True)
+          PY
+          for label in base new; do
+            RENDER_SCRIPT_COMPILE_TRACE=1 xvfb-run -a -s '-screen 0 1280x1024x24 -nolisten tcp' /usr/bin/python3 tests/framework-core-router/native_gate.py --browser "$E/$label" --kind core --out "$E/framework-$label" > "$E/framework-$label.log" 2>&1 || { rc=$?; echo "$label framework gate returned $rc"; tail -60 "$E/framework-$label.log"; }
+          done
+          python - "$E" <<'PY'
+          import json,sys
+          from pathlib import Path
+          for l in ("base","new"):
+              data=json.load(open(Path(sys.argv[1])/f"framework-{l}"/"summary.json"))
+              print(l,json.dumps(data),flush=True)
+              assert {r["framework"] for r in data["reports"]}=={"react","vue"}
+              for r in data["reports"]:
+                  assert not r["failures"] and not r["errors"],r
+                  assert [s["step"] for s in r["steps"]]==["initial","increment-1","increment-2","reorder","input","fetch","scroll","back-top"]
+          PY
+      - name: Preserve native pixel captures and actual interaction logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-inline-compiler-pair-and-frameworks
+          path: |
+            ${{ runner.temp }}/inline-evidence/native-pair/
+            ${{ runner.temp }}/inline-evidence/framework-*/
+            ${{ runner.temp }}/inline-evidence/framework-*.log
+          if-no-files-found: warn
+          retention-days: 14
