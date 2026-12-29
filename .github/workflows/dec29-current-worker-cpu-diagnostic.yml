@@ -1,0 +1,90 @@
+name: Diagnose exact current worker CPU and wall on debug actual compositor
+on:
+  push:
+    branches: [validation/dec29-current-worker-cpu-diagnostic]
+jobs:
+  exact-debug-three-way:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Actual fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk jq util-linux
+          pkg-config --atleast-version=1.3.0 dav1d
+          command -v taskset
+      - name: Current source debug three-way CPU and wall, default and same-core diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/worker-debug-evidence"
+          mkdir -p "$E"
+          cat > "$E/profile.py" <<'PY'
+          import json,os,re,statistics,subprocess,sys
+          from pathlib import Path
+          binary=Path(sys.argv[1]); out=Path(sys.argv[2]);out.mkdir(exist_ok=True)
+          pat=re.compile(r"INTEGER_PROFILE fixture=(\S+) dpr=(\S+) cycle=(\d+) index=(\d+) path=(\d+) wall_ns=(\d+) cpu_ns=(\d+) bands=(\d+) frames=(\d+)")
+          def ticks():return list(map(int,Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+          all_runs={}
+          for label,prefix in [("default",[]),("same_core",["taskset","-c",str(min(os.sched_getaffinity(0)))])]:
+              before=ticks();load0=os.getloadavg()[0]
+              proc=subprocess.run(prefix+[str(binary),"compositor::fractional_tests::profile_integer_worker_cpu_and_wall","--exact","--ignored","--nocapture","--test-threads=1"],
+                  text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=1200)
+              after=ticks();(out/f"{label}.log").write_text(proc.stdout)
+              assert proc.returncode==0,proc.stdout[-4000:]
+              rows={}
+              for m in pat.finditer(proc.stdout):
+                  fixture,dpr,cy,idx,path,wall,cpu,bands,frames=m.groups()
+                  key=(fixture,float(dpr),int(cy),int(idx));path=int(path)
+                  assert path not in rows.setdefault(key,{}),m.group(0)
+                  rows[key][path]=(int(wall),int(cpu),int(bands),int(frames))
+              assert len(rows)==288 and all(set(p)=={0,1,2} for p in rows.values()),len(rows)
+              for key,p in rows.items(): assert p[0][2:]==p[1][2:]==p[2][2:]
+              steal=100*(after[7]-before[7])/max(1,sum(after)-sum(before))
+              load=max(load0,os.getloadavg()[0]);summary={"states":len(rows),"raw_exact_frames":len(rows)*3,"steal_pct":steal,"load":load,"quiet":steal<=5.0 and load<=1.2*len(os.sched_getaffinity(0)),"scopes":{}}
+              for fixture in ["fixed_sticky","nested_static","gradient_image"]:
+                  for cold in (True,False):
+                      keys=[]
+                      for key,p in rows.items():
+                          if key[0]!=fixture:continue
+                          prev=rows.get((key[0],key[1],key[2],key[3]-1),{}).get(0)
+                          delta=p[0][2]-(prev[2] if prev else 0)
+                          if (delta>0)==cold:keys.append(key)
+                      if not keys:continue
+                      # Discard sub-ms scheduler-clock samples for CPU ratios only;
+                      # retain every exact wall-time sample.
+                      cpu_keys=[k for k in keys if all(rows[k][p][1]>=1_000_000 for p in (0,1,2))]
+                      values={}
+                      for path in (0,1,2):
+                          w=[rows[k][path][0] for k in keys]
+                          c=[rows[k][path][1] for k in cpu_keys]
+                          values[str(path)]={"n":len(w),"wall_sum_ns":sum(w),"wall_med_ns":statistics.median(w),
+                              "wall_p95_ns":sorted(w)[min(len(w)-1,int(.95*len(w)))],
+                              "cpu_n":len(c),"cpu_sum_ns":sum(c),
+                              "wall_for_cpu_keys_ns":sum(rows[k][path][0] for k in cpu_keys)}
+                      for path in (1,2):
+                          d=values[str(path)];b=values["0"]
+                          d["wall_delta_pct"]=100*(d["wall_sum_ns"]/b["wall_sum_ns"]-1)
+                          d["cpu_delta_pct"]=100*(d["cpu_sum_ns"]/b["cpu_sum_ns"]-1) if b["cpu_sum_ns"] else None
+                      summary["scopes"][fixture+("/cold" if cold else "/warm")]=values
+              all_runs[label]=summary;print(label,json.dumps(summary),flush=True)
+          (out/"summary.json").write_text(json.dumps(all_runs,indent=2))
+          PY
+          export CARGO_BUILD_JOBS=2
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/worker-debug-target"
+          timeout 1800 cargo test --locked -p render-browser --lib --no-run --message-format=json > "$E/build.log"
+          binary="$(jq -r 'select(.reason=="compiler-artifact" and .profile.test and .target.name=="render_browser" and .executable!=null) | .executable' "$E/build.log" | tail -1)"
+          test -x "$binary"
+          python "$E/profile.py" "$binary" "$E"
+      - name: Preserve exact frame control and raw wall/CPU diagnostic
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exact-current-debug-worker-cpu-diagnostic
+          path: |
+            ${{ runner.temp }}/worker-debug-evidence/*.log
+            ${{ runner.temp }}/worker-debug-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 14

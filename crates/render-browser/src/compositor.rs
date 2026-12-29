@@ -127,6 +127,8 @@ pub struct CompositorFrame {
     diagnostics: Vec<render_core::paint::RasterDiagnostic>,
     /// Time spent inside the compositor worker for this frame.
     pub render_time: Duration,
+    #[cfg(all(test, target_os = "linux"))]
+    profile_cpu_ns: Option<u64>,
     /// Thread that executed the frame. Used by the independent-thread test and
     /// useful in frame logs.
     pub worker_thread: std::thread::ThreadId,
@@ -161,6 +163,9 @@ where
             worker_count: 1,
         },
         move |job: RenderJob<CompositorScroll>, cancellation: &RenderCancellation| {
+            #[cfg(all(test, target_os = "linux"))]
+            let profile_cpu_start = (job.identity.tab_id == fractional_tests::PROFILE_TAB)
+                .then(fractional_tests::thread_cpu_ns);
             let started = Instant::now();
             let control = WorkerRasterControl {
                 cancellation,
@@ -219,11 +224,16 @@ where
             #[cfg(test)]
             tests::scroll_accepted_after_check(job.identity.tab_id);
             let render_time = started.elapsed();
+            #[cfg(all(test, target_os = "linux"))]
+            let profile_cpu_ns = profile_cpu_start
+                .map(|start| fractional_tests::thread_cpu_ns().saturating_sub(start));
             Ok(CompositorFrame {
                 surface: output.surface,
                 #[cfg(test)]
                 diagnostics: output.diagnostics,
                 render_time,
+                #[cfg(all(test, target_os = "linux"))]
+                profile_cpu_ns,
                 worker_thread: std::thread::current().id(),
                 content_height,
                 viewport_height,
