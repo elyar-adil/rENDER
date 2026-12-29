@@ -1,0 +1,64 @@
+name: Windows exact worker timing paired affinity diagnostic
+on:
+  push:
+    branches: [validation/dec29-windows-scroll-worker-diagnostic]
+jobs:
+  exact-windows-worker:
+    runs-on: windows-latest
+    timeout-minutes: 80
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact Windows AVIF dependency
+        shell: pwsh
+        run: |
+          vcpkg install dav1d:x64-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prefix = Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/x64-windows"
+          if (!(Test-Path (Join-Path $prefix "lib/dav1d.lib"))) { throw "missing dav1d.lib" }
+          "SYSTEM_DEPS_DAV1D_NO_PKG_CONFIG=1" >> $env:GITHUB_ENV
+          "SYSTEM_DEPS_DAV1D_LIB=dav1d" >> $env:GITHUB_ENV
+          "SYSTEM_DEPS_DAV1D_SEARCH_NATIVE=$(Join-Path $prefix 'lib')" >> $env:GITHUB_ENV
+          "SYSTEM_DEPS_DAV1D_INCLUDE=$(Join-Path $prefix 'include')" >> $env:GITHUB_ENV
+          (Join-Path $prefix "bin") >> $env:GITHUB_PATH
+      - name: Unmodified debug test binaries and ABBA default vs diagnostic same-core placement
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $E = Join-Path $env:RUNNER_TEMP "windows-worker-evidence"
+          New-Item -ItemType Directory -Force $E | Out-Null
+          Copy-Item tools/validation/windows_worker_affinity_pair.py (Join-Path $E "pair.py")
+          Copy-Item tools/validation/windows_worker_source_identity.py (Join-Path $E "proof.py")
+          $base = "10f1325d2c64fec1fad4142542df208afc083a56"
+          $new = "6f9dc227061950b9f5e23c87420dbbb7fbba678b"
+          git fetch --depth=1 origin $base $new
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python (Join-Path $E "proof.py") $base $new | Tee-Object -FilePath (Join-Path $E "source-proof.json")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP "windows-worker-target"
+          $env:CARGO_BUILD_JOBS = '2'
+          foreach ($label in @('base','new')) {
+            if ($label -eq 'base') { $ref=$base; $tree="cadc33bd6f730b09ffc7b675647c2f6bed3c237f" } else { $ref=$new; $tree="df38f4e869749a8ae3200614c755796661c7e882" }
+            git checkout --detach $ref
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ((git rev-parse 'HEAD^{tree}') -ne $tree) { throw "source tree mismatch" }
+            $output = cargo test --locked -p render-browser --lib --no-run --message-format=json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $output | Set-Content (Join-Path $E "$label-build.json")
+            $exe = @($output | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable -and $_.target.name -eq 'render_browser' -and $_.target.kind -contains 'lib' } | ForEach-Object { $_.executable })
+            if ($exe.Count -ne 1) { throw "unexpected library test executables: $exe" }
+            Copy-Item $exe[0] (Join-Path $E "$label.exe")
+          }
+          Get-FileHash (Join-Path $E "base.exe"),(Join-Path $E "new.exe") | Format-List
+          python (Join-Path $E "pair.py") $E
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Preserve exact raw controls, CPU timing, affinity and source comparison
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-worker-paired-affinity-diagnostic
+          path: |
+            ${{ runner.temp }}/windows-worker-evidence/*.log
+            ${{ runner.temp }}/windows-worker-evidence/*.json
+          if-no-files-found: warn
+          retention-days: 14
