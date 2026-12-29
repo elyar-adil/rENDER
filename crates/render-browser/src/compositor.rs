@@ -89,6 +89,25 @@ pub trait PlatformPresenter: Send {
         origin_x: u32,
         origin_y: u32,
     ) -> Result<Duration, String>;
+
+    /// Presents an accepted surface with its already packed opaque RGB pixels.
+    ///
+    /// CPU presenters that use this format may consume the shell's predictor
+    /// buffer directly. Other formats, including GPU upload, keep the original
+    /// surface path.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform's present failure text.
+    fn present_page_with_packed(
+        &mut self,
+        page: &Surface,
+        _packed: &[u32],
+        origin_x: u32,
+        origin_y: u32,
+    ) -> Result<Duration, String> {
+        self.present_page(page, origin_x, origin_y)
+    }
 }
 
 /// The platform presenter slot owned by the browser shell.
@@ -252,6 +271,24 @@ pub fn present_page(
     (!sink.needs_present_retry()).then_some(elapsed)
 }
 
+/// Presents a current accepted page using its existing predictor pixel buffer.
+///
+/// As with the original surface path, an absent drawable is not reported as visible.
+#[must_use]
+pub fn present_page_with_packed(
+    presenter: &SharedPresenter,
+    page: &Surface,
+    packed: &[u32],
+    origin: (u32, u32),
+) -> Option<Duration> {
+    let mut presenter = presenter.lock().unwrap_or_else(PoisonError::into_inner);
+    let sink = presenter.as_mut()?;
+    let elapsed = sink
+        .present_page_with_packed(page, packed, origin.0, origin.1)
+        .ok()?;
+    (!sink.needs_present_retry()).then_some(elapsed)
+}
+
 struct WorkerRasterControl<'a> {
     cancellation: &'a RenderCancellation,
     #[cfg(test)]
@@ -317,6 +354,10 @@ mod tests {
         *presenter.lock().expect("presenter") = Some(Box::new(SkippingSink));
         let page = Surface::new(2, 2, Color::rgb(1, 2, 3));
         assert_eq!(super::present_page(&presenter, &page, (0, 0)), None);
+        assert_eq!(
+            super::present_page_with_packed(&presenter, &page, &[0x0001_0203; 4], (0, 0)),
+            None
+        );
     }
 
     #[derive(Default)]

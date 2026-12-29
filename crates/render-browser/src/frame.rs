@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use render_core::js::ElementRect;
 #[cfg(test)]
 use render_core::layout::FragmentTree;
-use render_core::paint::Surface;
+use render_core::paint::{Color, Surface};
 use softbuffer::Rect as SoftBufferRect;
 use winit::dpi::PhysicalSize;
 
@@ -176,13 +176,41 @@ pub(crate) fn viewport_dimension(value: u32) -> f32 {
 }
 
 pub(crate) fn surface_to_softbuffer(surface: &Surface) -> Vec<u32> {
-    surface
-        .pixels()
-        .iter()
-        .map(|color| {
-            (u32::from(color.red) << 16) | (u32::from(color.green) << 8) | u32::from(color.blue)
-        })
-        .collect()
+    surface.pixels().iter().copied().map(softbuffer_color).collect()
+}
+
+/// Replace an accepted page's predictor pixels without reallocating a
+/// same-sized backing buffer on every compositor completion.
+pub(crate) fn surface_to_softbuffer_into(surface: &Surface, frame: &mut Vec<u32>) {
+    frame.clear();
+    frame.extend(surface.pixels().iter().map(softbuffer_color));
+}
+
+fn softbuffer_color(color: Color) -> u32 {
+    (u32::from(color.red) << 16) | (u32::from(color.green) << 8) | u32::from(color.blue)
+}
+
+#[cfg(test)]
+mod packing_tests {
+    use super::*;
+
+    #[test]
+    fn accepted_scroll_reuses_packed_storage_and_overwrites_every_pixel() {
+        let first = Surface::new(8, 8, Color::rgb(12, 34, 56));
+        let mut pixels = surface_to_softbuffer(&first);
+        let allocation = pixels.as_ptr();
+        let next = Surface::new(8, 8, Color::rgb(78, 90, 123));
+        surface_to_softbuffer_into(&next, &mut pixels);
+        assert_eq!(pixels.as_ptr(), allocation);
+        assert_eq!(pixels, surface_to_softbuffer(&next));
+        let resized = Surface::new(4, 4, Color::rgb(9, 8, 7));
+        surface_to_softbuffer_into(&resized, &mut pixels);
+        assert_eq!(pixels.as_ptr(), allocation);
+        assert_eq!(pixels, surface_to_softbuffer(&resized));
+        let larger = Surface::new(16, 16, Color::rgb(1, 2, 3));
+        surface_to_softbuffer_into(&larger, &mut pixels);
+        assert_eq!(pixels, surface_to_softbuffer(&larger));
+    }
 }
 
 #[cfg(test)]

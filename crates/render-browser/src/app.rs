@@ -23,7 +23,7 @@ use crate::fetch_handles::CachedRequestState;
 use crate::frame::FrameDamage;
 use crate::frame::FrameRect;
 use crate::frame::blit_page;
-use crate::frame::surface_to_softbuffer;
+use crate::frame::surface_to_softbuffer_into;
 use crate::interaction_state::FocusSource;
 use crate::page_source::PageSource;
 use crate::page_source::error_source;
@@ -82,7 +82,7 @@ use render_browser::compositor::CompositorScroll;
 use render_browser::compositor::CompositorWorker;
 use render_browser::compositor::PlatformPresenter;
 use render_browser::compositor::SharedPresenter;
-use render_browser::compositor::present_page;
+use render_browser::compositor::present_page_with_packed;
 use render_browser::cors;
 use render_browser::editor::AddressCommand;
 use render_browser::editor::AddressEditor;
@@ -1357,7 +1357,7 @@ impl BrowserApp {
             }
         };
         page.surface_size = WindowSize::new(frame.surface.width(), frame.surface.height());
-        page.frame = surface_to_softbuffer(&frame.surface);
+        surface_to_softbuffer_into(&frame.surface, &mut page.frame);
         page.page.runtime_mut().install_viewport(
             page.viewport.width as f32,
             page.viewport.height as f32,
@@ -1376,7 +1376,12 @@ impl BrowserApp {
             && self.address_menu.is_none();
         let present_time = if can_present {
             self.layout.as_ref().and_then(|layout| {
-                present_page(&self.presenter, &frame.surface, (0, layout.chrome_height))
+                present_page_with_packed(
+                    &self.presenter,
+                    &frame.surface,
+                    &page.frame,
+                    (0, layout.chrome_height),
+                )
             })
         } else {
             None

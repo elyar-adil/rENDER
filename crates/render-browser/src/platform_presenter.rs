@@ -49,6 +49,25 @@ impl SoftbufferPresenter {
             .map_err(|error| error.to_string())
     }
 
+    fn write_packed_page(
+        &mut self,
+        page: &Surface,
+        packed: &[u32],
+        origin: (u32, u32),
+    ) -> Result<(), String> {
+        if self.width == 0 || self.height == 0 || self.base.is_empty() {
+            return Err("no full window frame has been presented yet".to_owned());
+        }
+        copy_packed_page(
+            &mut self.base,
+            (self.width, self.height),
+            packed,
+            (page.width(), page.height()),
+            origin,
+        )?;
+        self.write_base()
+    }
+
     fn write_base(&mut self) -> Result<(), String> {
         let mut buffer = self
             .surface
@@ -107,22 +126,71 @@ impl PlatformPresenter for SoftbufferPresenter {
         origin_y: u32,
     ) -> Result<Duration, String> {
         let started = Instant::now();
-        if self.width == 0 || self.height == 0 || self.base.is_empty() {
-            return Err("no full window frame has been presented yet".to_owned());
-        }
-        let page_pixels = surface_to_softbuffer(page);
-        let page_width = page.width() as usize;
-        let copy_width = page_width.min((self.width.saturating_sub(origin_x)) as usize);
-        let copy_height =
-            (page.height() as usize).min((self.height.saturating_sub(origin_y)) as usize);
-        for row in 0..copy_height {
-            let source_start = row * page_width;
-            let destination_start =
-                (origin_y as usize + row) * self.width as usize + origin_x as usize;
-            self.base[destination_start..destination_start + copy_width]
-                .copy_from_slice(&page_pixels[source_start..source_start + copy_width]);
-        }
-        self.write_base()?;
+        let packed = surface_to_softbuffer(page);
+        self.write_packed_page(page, &packed, (origin_x, origin_y))?;
         Ok(started.elapsed())
+    }
+
+    fn present_page_with_packed(
+        &mut self,
+        page: &Surface,
+        packed: &[u32],
+        origin_x: u32,
+        origin_y: u32,
+    ) -> Result<Duration, String> {
+        let started = Instant::now();
+        self.write_packed_page(page, packed, (origin_x, origin_y))?;
+        Ok(started.elapsed())
+    }
+}
+
+/// Copies the clipped page rectangle, preserving every untouched chrome pixel.
+fn copy_packed_page(
+    base: &mut [u32],
+    window: (u32, u32),
+    packed: &[u32],
+    page: (u32, u32),
+    origin: (u32, u32),
+) -> Result<(), String> {
+    let (width, height) = (window.0 as usize, window.1 as usize);
+    let (page_width, page_height) = (page.0 as usize, page.1 as usize);
+    let (origin_x, origin_y) = (origin.0 as usize, origin.1 as usize);
+    if width.checked_mul(height) != Some(base.len())
+        || page_width.checked_mul(page_height) != Some(packed.len())
+    {
+        return Err("packed page and frame sizes differ".to_owned());
+    }
+    let copy_width = page_width.min(width.saturating_sub(origin_x));
+    let copy_height = page_height.min(height.saturating_sub(origin_y));
+    if copy_width == 0 || copy_height == 0 {
+        return Ok(());
+    }
+    for row in 0..copy_height {
+        let source_start = row * page_width;
+        let destination_start = (origin_y + row) * width + origin_x;
+        base[destination_start..destination_start + copy_width]
+            .copy_from_slice(&packed[source_start..source_start + copy_width]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_packed_page;
+
+    #[test]
+    fn packed_page_clips_rows_and_keeps_chrome() {
+        let mut base = [99; 20];
+        let page = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        copy_packed_page(&mut base, (5, 4), &page, (4, 3), (3, 2)).unwrap();
+        assert_eq!(
+            base,
+            [99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 1, 2, 99, 99, 99, 5, 6]
+        );
+        let previous = base;
+        assert!(copy_packed_page(&mut base, (5, 4), &page[..11], (4, 3), (3, 2)).is_err());
+        assert_eq!(base, previous);
+        copy_packed_page(&mut base, (5, 4), &page, (4, 3), (6, 2)).unwrap();
+        assert_eq!(base, previous);
     }
 }
