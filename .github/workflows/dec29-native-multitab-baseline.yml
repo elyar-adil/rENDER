@@ -1,0 +1,96 @@
+name: Measure native multi-tab script scheduling baseline
+on:
+  push:
+    branches: [validation/dec29-native-multitab-baseline]
+jobs:
+  actual-native-multitab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Native test runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth x11-utils libxtst6 xdotool imagemagick python3-xlib python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          command -v xdotool Xvfb
+          ldconfig -p | grep -F libxkbcommon-x11.so.0
+          /usr/bin/python3 -c 'from PIL import Image; from Xlib.ext import xtest'
+      - name: Build exact main with trace only and measure six real busy tabs
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/multitab-evidence"
+          mkdir -p "$E"
+          cp tools/validation/multitab_native.py "$E/oracle.py"
+          BASE=e90ae74ef10a869c76f2d35c5ec30538c37d364a
+          git fetch --depth=1 origin "$BASE"
+          git checkout --detach "$BASE"
+          test "$(git rev-parse HEAD^{tree})" = 200c549b83d84b7127c11be053377e7fb48f3254
+          python - <<'PY'
+          from pathlib import Path
+          p=Path("crates/render-browser/src/app.rs")
+          s=p.read_text()
+          old="        for (id, page) in &mut self.pages {\n            let revision_before = page.dom_revision;"
+          new="""        let trace_tabs = std::env::var_os("RENDER_TAB_PUMP_TRACE").is_some();
+                  let trace_started = trace_tabs.then(Instant::now);
+                  let mut trace_turns = 0_usize;
+                  let mut trace_pages = 0_usize;
+                  for (id, page) in &mut self.pages {
+                      let revision_before = page.dom_revision;"""
+          assert s.count(old)==1
+          s=s.replace(old,new)
+          old="            match page.pump_native_aware(page.created_at.elapsed(), turn_budget, Some(deadline)) {"
+          new="""            let result = page.pump_native_aware(page.created_at.elapsed(), turn_budget, Some(deadline));
+                      if trace_tabs && let Ok(outcome) = &result {
+                          trace_turns += outcome.executed_turns;
+                          trace_pages += usize::from(outcome.executed_turns > 0);
+                      }
+                      match result {"""
+          assert s.count(old)==1
+          s=s.replace(old,new)
+          old="        // `load` waits for everything a document loads, so it is checked after\n"
+          new="""        if let Some(started) = trace_started && trace_turns > 0 {
+                      eprintln!("render-browser tab-pump-pass elapsed_us={} turns={} runnable_pages={}", started.elapsed().as_micros(), trace_turns, trace_pages);
+                  }
+          """ + old
+          assert s.count(old)==1
+          p.write_text(s.replace(old,new))
+          PY
+          test "$(git diff --name-only)" = crates/render-browser/src/app.rs
+          git diff --binary > "$E/trace.patch"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/multitab-target"
+          export CARGO_BUILD_JOBS=2
+          timeout 1800 cargo build --locked --release -p render-browser --bin render-browser
+          cp "$CARGO_TARGET_DIR/release/render-browser" "$E/base"
+          sha256sum "$E/base"
+          for i in 0 1 2; do
+            xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' /usr/bin/python3 "$E/oracle.py" "$E/base" "$E/native-$i" | tee "$E/native-$i.log"
+          done
+          python - "$E" <<'PY'
+          import json,sys,statistics
+          from pathlib import Path
+          p=Path(sys.argv[1])
+          rows=[json.loads((p/f"native-{i}/summary.json").read_text()) for i in range(3)]
+          q=[r for r in rows if r["quiet"]]
+          summary={"scope":"exact e90 baseline with trace only on six native X11 tabs","quiet_runs":len(q),"runs":rows}
+          if q:
+              summary["median_quiet_all_busy_input_ms"]=statistics.median(r["all_busy_input_ms"]["median"] for r in q)
+              summary["median_quiet_pass_p95_us"]=statistics.median(r["actual_pass_us"]["p95"] for r in q)
+              summary["median_quiet_idle_cpu_pct"]=statistics.median(r["idle_cpu_pct"] for r in q)
+          (p/"baseline-summary.json").write_text(json.dumps(summary,indent=2))
+          print(json.dumps(summary),flush=True)
+          PY
+      - name: Preserve actual native input, page-cycle, fairness and idle CPU evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exact-native-multitab-baseline
+          path: |
+            ${{ runner.temp }}/multitab-evidence/native-*/
+            ${{ runner.temp }}/multitab-evidence/*.log
+            ${{ runner.temp }}/multitab-evidence/*.json
+            ${{ runner.temp }}/multitab-evidence/trace.patch
+          if-no-files-found: warn
+          retention-days: 14
