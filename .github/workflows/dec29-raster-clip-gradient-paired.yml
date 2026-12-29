@@ -1,0 +1,54 @@
+name: Paired ordinary-page raster and retained scrolling
+on:
+  push:
+    branches: [validation/dec29-raster-clip-gradient-paired]
+permissions:
+  contents: read
+jobs:
+  paired:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+      - name: Build exact isolated baseline and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline=40eb079656680aa9b062dd810cee392edeaa72e8
+          candidate=86e2dc7c6f5af5219d1a4b3b5bb48df1a83f2065
+          test "$(git rev-parse HEAD^1)" = "$candidate"
+          test "$(git rev-parse "$baseline^{tree}")" = 238f8da5d11c8654a96539e50748e3c4ee454176
+          test "$(git rev-parse "$candidate^{tree}")" = 8abcd0c3a22c68ca661a5ae14e7c934cc8422d86
+          test "$(git diff --name-only HEAD^1 HEAD | sort)" = "$(printf '%s\n' .github/workflows/dec29-raster-clip-gradient-paired.yml tools/validation/raster_clip_gradient_pair.py | sort)"
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev python3-pil time fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          mkdir -p "$RUNNER_TEMP/raster-pair-evidence"
+          git worktree add --detach "$RUNNER_TEMP/raster-base" "$baseline"
+          git worktree add --detach "$RUNNER_TEMP/raster-new" "$candidate"
+          printf 'baseline=%s\ncandidate=%s\nvalidator=%s\n' "$baseline" "$candidate" "$GITHUB_SHA" > "$RUNNER_TEMP/raster-pair-evidence/provenance.txt"
+          for variant in base new; do
+            cd "$RUNNER_TEMP/raster-$variant"
+            test -z "$(git status --porcelain --untracked-files=all)"
+            CARGO_TARGET_DIR="$RUNNER_TEMP/raster-$variant-target" cargo build --release --locked -p render-browser --bin render-headless 2>&1 | tee "$RUNNER_TEMP/raster-pair-evidence/$variant-build.log"
+            sha256sum "$RUNNER_TEMP/raster-$variant-target/release/render-headless" >> "$RUNNER_TEMP/raster-pair-evidence/provenance.txt"
+            test -z "$(git status --porcelain --untracked-files=all)"
+          done
+      - name: Fresh actual browser ABBA and BAAB scroll and exact output
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 "$GITHUB_WORKSPACE/tools/validation/raster_clip_gradient_pair.py" "$RUNNER_TEMP/raster-base-target/release/render-headless" "$RUNNER_TEMP/raster-new-target/release/render-headless" "$RUNNER_TEMP/raster-pair-evidence" | tee "$RUNNER_TEMP/raster-pair-evidence/paired.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: exact-ordinary-page-raster-pair
+          path: ${{ runner.temp }}/raster-pair-evidence
+          retention-days: 14
