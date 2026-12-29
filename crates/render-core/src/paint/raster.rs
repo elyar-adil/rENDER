@@ -698,18 +698,15 @@ fn fixed_crop_extent<'a>(
     fixed_crop_extent_with_control(items, viewport, glyphs, None)
 }
 
-fn fixed_crop_extent_with_control<'a>(
+fn fixed_crop_geometry(
     items: &[DisplayItem],
-    viewport: PhysicalSize,
-    glyphs: &'a dyn GlyphMaskProvider,
+    max_width: u32,
+    max_height: u32,
     control: Option<&dyn RasterControl>,
-) -> Option<(PhysicalSize, FixedGlyphSnapshot<'a>)> {
+) -> Option<(u32, u32)> {
     const MAX_GLYPHS: usize = 256;
-    const MAX_MASK_BYTES: usize = 512 * 1024;
     let mut width = 1_u32;
     let mut height = 1_u32;
-    let max_width = ceil_to_u32(viewport.width);
-    let max_height = ceil_to_u32(viewport.height);
     let mut glyph_count = 0_usize;
     // Reject all commands that can expand/move ink outside simple geometry
     // (shadows, filters, moving transforms, sticky scopes, etc.) before
@@ -752,6 +749,19 @@ fn fixed_crop_extent_with_control<'a>(
         width = width.max(ceil_to_u32(rect.right()).min(max_width));
         height = height.max(ceil_to_u32(rect.bottom()).min(max_height));
     }
+    Some((width, height))
+}
+
+fn fixed_crop_extent_with_control<'a>(
+    items: &[DisplayItem],
+    viewport: PhysicalSize,
+    glyphs: &'a dyn GlyphMaskProvider,
+    control: Option<&dyn RasterControl>,
+) -> Option<(PhysicalSize, FixedGlyphSnapshot<'a>)> {
+    const MAX_MASK_BYTES: usize = 512 * 1024;
+    let max_width = ceil_to_u32(viewport.width);
+    let max_height = ceil_to_u32(viewport.height);
+    let (mut width, mut height) = fixed_crop_geometry(items, max_width, max_height, control)?;
     let full_pixels = u64::from(max_width) * u64::from(max_height);
     // A near-full-screen overlay is not worth a preflight.
     let useful = |w, h| u64::from(w) * u64::from(h) <= full_pixels / 2;
@@ -1221,7 +1231,7 @@ impl CpuRasterizer {
         reason = "the controlled slice carries the same source and clip inputs plus cancellation"
     )]
     pub(super) fn rasterize_item_slice_controlled(
-        &self,
+        self,
         items: &[DisplayItem],
         viewport: PhysicalSize,
         background: Color,
