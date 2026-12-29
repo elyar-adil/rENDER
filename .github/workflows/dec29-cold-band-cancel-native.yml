@@ -1,0 +1,70 @@
+name: Actual native cold band cancellation and recovery
+on:
+  push:
+    branches: [validation/dec29-cold-band-cancel-native]
+jobs:
+  actual-native-cold-cancel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Proven native test runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth x11-utils libxtst6 xdotool imagemagick python3-xlib python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'from PIL import Image; from Xlib.ext import xtest'
+      - name: Exact focused cache, blur and worker controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/native-cold-cancel"
+          mkdir -p "$E"
+          cp tools/validation/native_cold_cancel_oracle.py "$E/oracle.py"
+          cp tools/validation/native_cold_cancel_trace.py "$E/trace.py"
+          cp tools/validation/native_cold_cancel_pair.py "$E/pair.py"
+          git fetch --depth=1 origin 10f1325d2c64fec1fad4142542df208afc083a56 4549cbd622dc86ef1fea77b780a02449416c82f0
+          git checkout --detach 4549cbd622dc86ef1fea77b780a02449416c82f0
+          test "$(git rev-parse HEAD^{tree})" = "538953917e4cbae8b52f92386836e470580b8c13"
+          export CARGO_BUILD_JOBS=2
+          cargo fmt --all --check 2>&1 | tee "$E/fmt.log"
+          cargo test --locked -p render-core --lib cancelled_cold_band_is_not_retained_and_retry_matches_complete_pixels -- --nocapture 2>&1 | tee "$E/core.log"
+          cargo test --locked -p render-core --lib box_blur_interrupts_between_rows_and_columns_without_changing_complete_output -- --nocapture 2>&1 | tee "$E/blur.log"
+          cargo test --locked -p render-browser --lib actual_integer_cold_band_is_cancelled_before_cache_publish -- --nocapture 2>&1 | tee "$E/worker.log"
+          cargo test --locked -p render-browser --lib actual_fractional_cpu_raster_cancellation_does_not_publish -- --nocapture 2>&1 | tee "$E/fractional.log"
+      - name: Actual first-wheel cold raster cancellation via native tab close and resize
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/native-cold-cancel"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/native-cold-cancel-target"
+          export CARGO_BUILD_JOBS=2
+          for label in new base; do
+            if [ "$label" = base ]; then ref=10f1325d2c64fec1fad4142542df208afc083a56; tree=cadc33bd6f730b09ffc7b675647c2f6bed3c237f; else ref=4549cbd622dc86ef1fea77b780a02449416c82f0; tree=538953917e4cbae8b52f92386836e470580b8c13; fi
+            git checkout --detach "$ref"
+            test "$(git rev-parse HEAD^{tree})" = "$tree"
+            python "$E/trace.py"
+            test "$(git diff --name-only | wc -l)" = 2
+            git diff --binary > "$E/$label-trace.patch"
+            timeout 1800 cargo build --locked --release -p render-browser --bin render-browser
+            cp "$CARGO_TARGET_DIR/release/render-browser" "$E/$label"
+            git restore crates/render-browser/src/compositor.rs crates/render-browser/src/worker.rs
+          done
+          sha256sum "$E/base" "$E/new" | tee "$E/binary.sha256"
+          /usr/bin/python3 "$E/pair.py" "$E" | tee "$E/pair.log"
+      - name: Preserve exact native screenshots and cancellation traces
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-cold-band-cancel-paired
+          path: |
+            ${{ runner.temp }}/native-cold-cancel/g*/
+            ${{ runner.temp }}/native-cold-cancel/*.json
+            ${{ runner.temp }}/native-cold-cancel/*.patch
+            ${{ runner.temp }}/native-cold-cancel/*.sha256
+            ${{ runner.temp }}/native-cold-cancel/*.log
+          if-no-files-found: warn
+          retention-days: 14
