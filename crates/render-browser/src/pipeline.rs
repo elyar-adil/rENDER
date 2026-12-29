@@ -6,10 +6,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use render_core::document::{
     Document, DocumentRenderOptions, ExternalStyleSheets, streaming_stylesheet_url,
 };
-use render_core::dom::{Dom, NodeId, NodeKind};
+use render_core::dom::{Dom, DomRevision, NodeId, NodeKind};
 use render_core::html::{DocumentParser, HtmlDecodeOptions, HtmlEncodingSource, decode_html_bytes};
 use render_core::image::{
-    DecodedImage, ImageFormat, ImageLimits, decode_image, sniff_image_format,
+    DecodedImage, ImageFormat, ImageLimits, ImageResourceKey, ImageResources, ImageSource,
+    decode_image, sniff_image_format,
 };
 use render_core::js::{CompiledScript, RuntimeLimits};
 use render_core::script::{ScriptSource, streaming_script};
@@ -19,7 +20,7 @@ use render_net::{
 };
 
 use crate::cache::HttpCache;
-use crate::images::IMAGE_ACCEPT;
+use crate::images::{IMAGE_ACCEPT, ImageFetchPlan, plan_images};
 use crate::resources::{CSS_ACCEPT, ParsedCss, parse_response, plan_external_style_sheets};
 use crate::scripts::SCRIPT_ACCEPT;
 
@@ -37,7 +38,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 enum Product {
     Css(Box<ParsedCss>),
-    Image(ImageFormat, Box<DecodedImage>),
+    Image(ImageFormat, Arc<DecodedImage>),
     Script(CompiledScript, RuntimeLimits),
 }
 
@@ -114,7 +115,7 @@ impl PreparedResources {
             response,
             |p| matches!(p, Product::Image(f, _) if *f == format),
         )? {
-            Product::Image(_, image) => Some(*image),
+            Product::Image(_, image) => Some(Arc::unwrap_or_clone(image)),
             _ => None,
         }
     }
@@ -363,10 +364,6 @@ impl PreparationJob {
         let preview_eligible = response.requested_url == response.final_url
             && response.redirects.is_empty()
             && response.status.as_u16() == 200
-            && response
-                .content_type
-                .as_ref()
-                .is_some_and(|c| c.media_type == "text/css")
             && !response.headers.iter().any(|h| {
                 h.name.eq_ignore_ascii_case("set-cookie")
                     || h.name.eq_ignore_ascii_case("content-security-policy")
@@ -459,7 +456,7 @@ fn prepare_product(
                 ..ImageLimits::default()
             };
             let image = decode_image(&response.body, format, limits).ok()?;
-            Product::Image(format, Box::new(image))
+            Product::Image(format, Arc::new(image))
         }
     })
 }
@@ -611,7 +608,8 @@ struct State {
     source: Option<Arc<str>>,
     preview_eligible: bool,
     preview_attempt: Option<(usize, usize)>,
-    preview_taken: bool,
+    preview_count: u8,
+    preview_last: Option<(DomRevision, Vec<ImageResourceKey>)>,
 }
 
 /// Owns a private partial DOM. Never publishes partial data to the live page.
@@ -652,7 +650,8 @@ impl NavigationStream {
             source: None,
             preview_eligible: false,
             preview_attempt: None,
-            preview_taken: false,
+            preview_count: 0,
+            preview_last: None,
         })))
     }
 
@@ -672,7 +671,7 @@ impl NavigationStream {
     #[must_use]
     pub fn take_preview(&self) -> Option<NavigationPreview> {
         let mut state = self.0.try_lock().ok()?;
-        if state.preview_taken
+        if state.preview_count >= 3
             || !state.preview_eligible
             || state.stopped
             || state.discovery.blocked
@@ -699,6 +698,12 @@ impl NavigationStream {
             &url,
             DocumentRenderOptions::default().document_limits,
         );
+        let image_limits = ImageLimits {
+            max_total_decoded_bytes: 8 * 1024 * 1024,
+            max_resources: MAX_EARLY_IMAGES,
+            ..ImageLimits::default()
+        };
+        let image_plan = plan_images(&document, &url, image_limits);
         let Ok(preparation) = prepared.0.try_lock() else {
             state.preview_attempt = None;
             return None;
@@ -708,6 +713,10 @@ impl NavigationStream {
         for resource in plan.resources {
             let entry = entries.iter().find(|entry| {
                 entry.preview_eligible
+                    && entry
+                        .content_type
+                        .as_ref()
+                        .is_some_and(|c| c.media_type == "text/css")
                     && entry.url == resource.key.requested_url
                     && entry.bytes.len() <= 128 * 1024
                     && std::str::from_utf8(&entry.bytes)
@@ -718,11 +727,18 @@ impl NavigationStream {
             };
             css.copy_preview_into(resource.key, &mut sheets)?;
         }
-        state.preview_taken = true;
+        let (images, image_keys) = preview_images(image_plan, entries, &url, image_limits);
+        let signature = (document.dom().revision(), image_keys);
+        if state.preview_last.as_ref() == Some(&signature) {
+            return None;
+        }
+        state.preview_last = Some(signature);
+        state.preview_count += 1;
         Some(NavigationPreview {
             document,
             url,
             sheets,
+            images,
         })
     }
 
@@ -744,6 +760,52 @@ pub struct NavigationPreview {
     pub document: Document,
     pub url: Url,
     pub sheets: ExternalStyleSheets,
+    pub images: ImageResources,
+}
+
+fn preview_images(
+    image_plan: ImageFetchPlan,
+    entries: &[Entry],
+    url: &Url,
+    image_limits: ImageLimits,
+) -> (ImageResources, Vec<ImageResourceKey>) {
+    let mut images = ImageResources::default();
+    let mut image_keys = Vec::new();
+    for resource in image_plan.resources {
+        if resource.key.source != ImageSource::Element
+            || resource.key.requested_url.origin() != url.origin()
+        {
+            continue;
+        }
+        let Some(entry) = entries
+            .iter()
+            .find(|entry| entry.preview_eligible && entry.url == resource.key.requested_url)
+        else {
+            continue;
+        };
+        let Product::Image(format, image) = &entry.product else {
+            continue;
+        };
+        if !matches!(format, ImageFormat::Png | ImageFormat::Jpeg)
+            || !entry.content_type.as_ref().is_some_and(|t| {
+                t.media_type
+                    == if *format == ImageFormat::Png {
+                        "image/png"
+                    } else {
+                        "image/jpeg"
+                    }
+            })
+        {
+            continue;
+        }
+        if images
+            .insert_shared(resource.key.clone(), Arc::clone(image), image_limits)
+            .is_ok()
+        {
+            image_keys.push(resource.key);
+        }
+    }
+    (images, image_keys)
 }
 
 fn static_visible_prefix(dom: &Dom) -> bool {
@@ -753,8 +815,19 @@ fn static_visible_prefix(dom: &Dom) -> bool {
         match dom.node(node).map(render_core::dom::Node::kind) {
             Some(NodeKind::Element(element)) => {
                 match element.local_name.as_str() {
-                    "script" | "base" | "meta" | "iframe" | "object" | "embed" | "video"
-                    | "audio" | "canvas" | "template" | "noscript" => return false,
+                    "script"
+                        if dom.attribute(node, "src").ok().flatten().is_some()
+                            && dom.attribute(node, "defer").ok().flatten().is_some()
+                            && dom.attribute(node, "async").ok().flatten().is_none()
+                            && dom.attribute(node, "type").ok().flatten().is_none() => {}
+                    "meta" if dom.attribute(node, "http-equiv").ok().flatten().is_none() => {}
+                    "img"
+                        if dom.attribute(node, "srcset").ok().flatten().is_none()
+                            && dom.attribute(node, "loading").ok().flatten() != Some("lazy") => {}
+                    "img" | "picture" | "script" | "base" | "meta" | "iframe" | "object"
+                    | "embed" | "video" | "audio" | "canvas" | "template" | "noscript" => {
+                        return false;
+                    }
                     "body" => in_body = true,
                     _ => {}
                 }
@@ -1168,6 +1241,31 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(prepared.ready_counts(), (0, 0, 0));
+    }
+
+    #[test]
+    fn streamed_preview_admission_fences_parser_blocking_scripts_and_unsafe_metadata() {
+        for (head, expected) in [
+            (
+                "<meta charset=utf-8><script defer src=/code></script>",
+                true,
+            ),
+            ("<script src=/code></script>", false),
+            ("<script defer async src=/code></script>", false),
+            ("<script defer>document.write('x')</script>", false),
+            (
+                "<meta http-equiv=refresh content='0;url=/elsewhere'>",
+                false,
+            ),
+            (
+                "<meta http-equiv=Content-Security-Policy content=none>",
+                false,
+            ),
+        ] {
+            let html = format!("<!doctype html>{head}<body><p>Text</p>");
+            let parsed = render_core::html::parse_document(&html);
+            assert_eq!(static_visible_prefix(&parsed.dom), expected, "{head}");
+        }
     }
 
     #[test]

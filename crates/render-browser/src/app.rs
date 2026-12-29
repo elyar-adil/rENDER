@@ -1125,15 +1125,17 @@ impl BrowserApp {
             || self.render_worker.is_tab_busy(id.as_u64())
             || viewport.width == 0
             || viewport.height == 0
-            || viewport.width.saturating_mul(viewport.height) > 4_000_000
+            || f64::from(viewport.width) * f64::from(viewport.height) * f64::from(scale).powi(2)
+                > 4_000_000.0
         {
             return;
         }
         let Some(pending) = &mut page.navigation.pending else {
             return;
         };
-        if pending.preview_identity.is_some() || pending.since.elapsed() < Duration::from_millis(80)
-        {
+        // The worker is idle. Any obsolete in-flight identity no longer owns a job.
+        pending.preview_identity = None;
+        if pending.since.elapsed() < Duration::from_millis(80) {
             return;
         }
         let Some(preview) = pending
@@ -1173,7 +1175,7 @@ impl BrowserApp {
         }
     }
 
-    fn active_preview_visible(&self) -> bool {
+    pub(super) fn active_preview_visible(&self) -> bool {
         let id = self.tabs.active_id();
         let Some(layout) = &self.layout else {
             return false;
@@ -1184,7 +1186,7 @@ impl BrowserApp {
             .and_then(|page| page.navigation.pending.as_ref())
             .is_some_and(|pending| {
                 pending.preview_pixels.is_some()
-                    && pending.preview_identity.is_some_and(|identity| {
+                    && pending.preview_presented_identity.is_some_and(|identity| {
                         identity.viewport.width == viewport.width
                             && identity.viewport.height == viewport.height
                             && (identity.device_scale - self.page_scale(id)).abs() <= f32::EPSILON
@@ -1203,8 +1205,13 @@ impl BrowserApp {
             .get_mut(&id)
             .and_then(|p| p.navigation.pending.as_mut())
             && pending.preview_identity == Some(completed.identity)
-            && let Ok(frame) = completed.result
         {
+            pending.preview_identity = None;
+            let Ok(frame) = completed.result else {
+                self.resubmit_dirty_render(id);
+                return;
+            };
+            pending.preview_presented_identity = Some(completed.identity);
             pending.preview_pixels = Some((frame.frame, frame.viewport));
             if self.active_preview_visible() {
                 // No prior Home hit regions, scrollbar or editor may acquire

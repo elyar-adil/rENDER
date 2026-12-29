@@ -1120,6 +1120,18 @@ impl ImageResources {
         self.insert_entry(key, Arc::new(image), None, limits)
     }
 
+    /// Retain an already decoded immutable image without copying its pixels.
+    /// # Errors
+    /// Returns a store-limit error without changing the existing resource.
+    pub fn insert_shared(
+        &mut self,
+        key: ImageResourceKey,
+        image: Arc<DecodedImage>,
+        limits: ImageLimits,
+    ) -> Result<ImageResourceId, ImageStoreError> {
+        self.insert_entry(key, image, None, limits)
+    }
+
     /// Copy every entry of `other` into this store, allocating fresh resource
     /// IDs. The embedder uses this to combine the network image store with
     /// the live canvas and video-frame store before handing a document

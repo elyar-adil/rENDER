@@ -7358,6 +7358,222 @@ fn native_mutation_root_cascade_reuses_unaffected_styles_with_exact_pixels_and_c
 }
 
 #[test]
+fn streamed_preview_generation_never_repaints_superseding_navigation() {
+    use std::io::Write;
+    let (mut app, tab, _render_started) = first_paint_app();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/old", server.local_addr().unwrap())).unwrap();
+    let (release, gate) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let (mut doc, _) = server.accept().unwrap();
+        assert!(read_http_request(&mut doc).request_line.contains("/old"));
+        let head = "<!doctype html><title>Old</title><body><p style='width:100px;height:100px;background:red'>Old content</p>";
+        let tail = "<p>Late old tail</p>";
+        write!(doc,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}",head.len()+tail.len()).unwrap();
+        gate.recv_timeout(Duration::from_secs(20)).unwrap();
+        let _ = doc.write_all(tail.as_bytes());
+    });
+    app.start_network_navigation(tab, url);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let stale = loop {
+        app.poll_network();
+        if let Some(frame) = app.render_worker.drain_latest().into_iter().next() {
+            break frame;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert_eq!(
+        stale.identity.document_serial,
+        crate::page_state::PROVISIONAL_DOCUMENT_SERIAL
+    );
+    assert!(stale.result.is_ok());
+    let new = FirstPaintPeer::new(
+        "/new",
+        "200 OK",
+        "text/html; charset=utf-8",
+        "<!doctype html><title>Replacement</title><body><p>New content</p>",
+    );
+    app.start_network_navigation(tab, new.url.clone());
+    app.commit_render(stale);
+    assert!(!app.active_preview_visible());
+    assert!(
+        app.pages[&tab]
+            .navigation
+            .pending
+            .as_ref()
+            .unwrap()
+            .preview_pixels
+            .is_none()
+    );
+    release.send(()).unwrap();
+    peer.join().unwrap();
+    new.wait_started();
+    assert!(new.finish().1.is_ok());
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while app.pages[&tab].navigation.pending.is_some() {
+        app.poll_network();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Headless harness has no window to trigger the normal relayout callback.
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Replacement");
+    assert!(app.pages[&tab].navigation.pending.is_none());
+    assert!(!app.active_preview_visible());
+    eprintln!(
+        "STREAM_SUPERSEDE_STALE_PIXELS_REJECTED exact_completed_old_frame=true replacement_committed=true"
+    );
+}
+
+fn progressive_stream_peer(
+    server: std::net::TcpListener,
+    image_gate: std::sync::mpsc::Receiver<()>,
+    dom_gate: std::sync::mpsc::Receiver<()>,
+    tail_gate: std::sync::mpsc::Receiver<()>,
+) -> std::thread::JoinHandle<()> {
+    use std::io::Write;
+    const PNG: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
+        31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    std::thread::spawn(move || {
+        let (mut doc, _) = server.accept().unwrap();
+        assert!(read_http_request(&mut doc).request_line.contains("/index"));
+        let head = "<!doctype html><meta charset=utf-8><title>Stream</title><link rel=stylesheet href=/style><script defer src=/code></script><body><p id=hero>Visible</p><img id=pic src=/pic width=80 height=80>";
+        let middle = "<p id=added>New content</p>";
+        let tail = "<!-- real EOF -->";
+        write!(doc,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}",head.len()+middle.len()+tail.len()).unwrap();
+        let mut image = None;
+        let sheet = "body{margin:0} #hero,#added{position:absolute;margin:0;color:white;width:100px;height:100px;top:0} #hero{left:0;background:#008000} #pic{position:absolute;left:120px;top:0;width:80px;height:80px} #added{left:220px;background:#0000ff}";
+        for _ in 0..3 {
+            let (mut socket, _) = server.accept().unwrap();
+            let request = read_http_request(&mut socket);
+            if request.request_line.contains("/style") {
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sheet}",sheet.len()).unwrap();
+            } else if request.request_line.contains("/code") {
+                let code = "document.title=document.getElementById('added')?'Finished':'WRONG';";
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{code}",code.len()).unwrap();
+            } else {
+                assert!(request.request_line.contains("/pic"));
+                assert!(image.replace(socket).is_none());
+            }
+        }
+        image_gate.recv_timeout(Duration::from_secs(20)).unwrap();
+        let mut image = image.unwrap();
+        write!(image,"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",PNG.len()).unwrap();
+        image.write_all(PNG).unwrap();
+        drop(image);
+        dom_gate.recv_timeout(Duration::from_secs(20)).unwrap();
+        doc.write_all(middle.as_bytes()).unwrap();
+        tail_gate.recv_timeout(Duration::from_secs(20)).unwrap();
+        doc.write_all(tail.as_bytes()).unwrap();
+        server.set_nonblocking(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            if let Ok((mut socket, _)) = server.accept() {
+                socket.set_nonblocking(false).unwrap();
+                panic!(
+                    "duplicate request {:?}",
+                    read_http_request(&mut socket).request_line
+                );
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    })
+}
+
+#[test]
+fn progressive_stream_presents_css_then_image_then_dom_before_eof() {
+    use std::net::TcpListener;
+    let (mut app, tab, _render_started) = first_paint_app();
+    app.network = NetworkWorker::start_with_config(
+        HttpTransport::new(FetchConfig::default()),
+        render_net::NetworkWorkerConfig {
+            worker_count: 4,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/index", server.local_addr().unwrap())).unwrap();
+    let (release_image, image_gate) = std::sync::mpsc::channel();
+    let (release_dom, dom_gate) = std::sync::mpsc::channel();
+    let (release_tail, tail_gate) = std::sync::mpsc::channel();
+    let peer = progressive_stream_peer(server, image_gate, dom_gate, tail_gate);
+    let started = Instant::now();
+    app.start_network_navigation(tab, url);
+    let wait_frame = |app: &mut BrowserApp, prior: Option<RenderIdentity>| {
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            app.poll_network();
+            app.poll_render_worker();
+            let pending = app.pages[&tab].navigation.pending.as_ref().unwrap();
+            if pending.preview_presented_identity != prior
+                && let Some(identity) = pending.preview_presented_identity
+            {
+                assert!(app.active_preview_visible());
+                assert!(app.pages[&tab].geometry.is_empty());
+                assert_ne!(app.pages[&tab].navigation.committed().title, "Finished");
+                assert_ne!(app.pages[&tab].navigation.committed().title, "WRONG");
+                let (pixels, dimensions) = pending.preview_pixels.as_ref().unwrap();
+                let samples = [50, 160, 270].map(|x| pixels[50 * dimensions.width as usize + x]);
+                let chrome = app.layout.as_ref().unwrap().chrome_height as usize;
+                assert_eq!(
+                    samples,
+                    [50, 160, 270].map(|x| app.frame[(chrome + 50) * 800 + x])
+                );
+                break (identity, samples, started.elapsed());
+            }
+            if prior.is_some() {
+                assert!(
+                    app.active_preview_visible(),
+                    "accepted frame must survive next job"
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "successive provisional frame did not arrive"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let (first, a, t1) = wait_frame(&mut app, None);
+    assert_eq!(a[0], 0x0000_8000);
+    assert_ne!(a[1], 0x00ff_0000);
+    release_image.send(()).unwrap();
+    let (second, b, t2) = wait_frame(&mut app, Some(first));
+    assert_eq!(b[0], a[0]);
+    assert_eq!(b[1], 0x00ff_0000);
+    assert_eq!(b[2], a[2]);
+    release_dom.send(()).unwrap();
+    let (_, c, t3) = wait_frame(&mut app, Some(second));
+    assert_eq!(c, [0x0000_8000, 0x00ff_0000, 0x0000_00ff]);
+    let final_preview = app.pages[&tab]
+        .navigation
+        .pending
+        .as_ref()
+        .unwrap()
+        .preview_pixels
+        .as_ref()
+        .unwrap()
+        .0
+        .clone();
+    release_tail.send(()).unwrap();
+    wait_first_paint(&mut app, tab, "Finished");
+    assert_eq!(app.pages[&tab].frame, final_preview);
+    peer.join().unwrap();
+    eprintln!(
+        "PROGRESSIVE_STREAM_NATIVE css_ms={} image_ms={} dom_ms={} canonical_pixels_exact={} duplicate_requests=0 deferred_script_after_eof=true",
+        t1.as_millis(),
+        t2.as_millis(),
+        t3.as_millis(),
+        final_preview.len()
+    );
+}
+
+#[test]
 fn initial_css_and_script_requests_overlap_before_first_native_render() {
     let fallback = first_paint_overlap_frame(false);
     let early = first_paint_overlap_frame(true);

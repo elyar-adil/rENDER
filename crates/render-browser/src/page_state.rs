@@ -262,6 +262,7 @@ pub(super) const PROVISIONAL_DOCUMENT_SERIAL: u64 = 0;
 
 pub(super) struct PendingNavigation<H> {
     pub(super) preview_identity: Option<RenderIdentity>,
+    pub(super) preview_presented_identity: Option<RenderIdentity>,
     pub(super) preview_pixels: Option<(Vec<u32>, WindowSize<u32>)>,
     pub(super) stream: Option<Arc<render_browser::pipeline::NavigationStream>>,
     pub(super) requested_url: Url,
@@ -334,6 +335,7 @@ impl<H> PageNavigation<H> {
     pub(super) fn begin(&mut self, requested_url: Url, handle: H) {
         self.pending = Some(PendingNavigation {
             preview_identity: None,
+            preview_presented_identity: None,
             preview_pixels: None,
             stream: None,
             requested_url,

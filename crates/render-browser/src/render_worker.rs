@@ -617,17 +617,20 @@ pub(super) fn process_page_render(
                 width: viewport_dimension(job.identity.viewport.width),
                 height: viewport_dimension(job.identity.viewport.height),
             };
-            let output = preview.document.render_with_external_style_sheets(
-                options,
-                DocumentBackends {
-                    text_measurer: fonts,
-                    text_shaper: fonts,
-                    glyph_masks: fonts,
-                    font_face_installer: None,
-                },
-                &preview.url,
-                &preview.sheets,
-            );
+            let output = preview
+                .document
+                .render_with_external_style_sheets_and_images(
+                    options,
+                    DocumentBackends {
+                        text_measurer: fonts,
+                        text_shaper: fonts,
+                        glyph_masks: fonts,
+                        font_face_installer: None,
+                    },
+                    &preview.url,
+                    &preview.sheets,
+                    &preview.images,
+                );
             cancellation.check()?;
             if env::var_os("RENDER_STAGE_TIMING").is_some() {
                 let stages = &output.stage_timings;
