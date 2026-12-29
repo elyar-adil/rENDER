@@ -1357,7 +1357,9 @@ impl BrowserApp {
             }
         };
         page.surface_size = WindowSize::new(frame.surface.width(), frame.surface.height());
+        let scroll_pack_start = Instant::now();
         page.frame = surface_to_softbuffer(&frame.surface);
+        let scroll_pack_us = scroll_pack_start.elapsed().as_micros();
         page.page.runtime_mut().install_viewport(
             page.viewport.width as f32,
             page.viewport.height as f32,
@@ -1388,6 +1390,13 @@ impl BrowserApp {
                 identity.generation,
                 frame.render_time.as_micros(),
                 present_time.map(|time| time.as_micros())
+            );
+            eprintln!(
+                "NATIVE_SCROLL_STAGE generation={} pixels={} pack_us={} offset={}",
+                identity.generation,
+                page.frame.len(),
+                scroll_pack_us,
+                identity.scroll_offset.y
             );
         }
         if active {

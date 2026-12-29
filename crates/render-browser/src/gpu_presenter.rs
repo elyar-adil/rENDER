@@ -781,6 +781,7 @@ impl PlatformPresenter for GpuPresenter {
             return Err("no full window frame has been presented yet".to_owned());
         }
         let row_bytes = rgba_row_bytes(self.width)?;
+        let pack_started = Instant::now();
         let (copy_width, copy_height) = write_page_rgba(
             &mut self.rgba,
             row_bytes,
@@ -790,6 +791,13 @@ impl PlatformPresenter for GpuPresenter {
             origin_x,
             origin_y,
         )?;
+        if std::env::var_os("RENDER_DEBUG_FRAME").is_some() {
+            eprintln!(
+                "NATIVE_SCROLL_GPU_PACK pixels={} pack_us={}",
+                u64::from(copy_width) * u64::from(copy_height),
+                pack_started.elapsed().as_micros()
+            );
+        }
         // `base` is only the source for a later full-window upload; the scroll
         // path updates the upload buffer directly so the unchanged chrome is
         // neither converted nor transferred again.

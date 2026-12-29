@@ -1,0 +1,52 @@
+name: Native wheel scroll stage and pack cost baseline
+on:
+  push:
+    branches: [validation/dec29-native-scroll-pack-baseline]
+jobs:
+  actual-native-scroll:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Proven native test runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth x11-utils libxtst6 xdotool imagemagick python3-xlib python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'from PIL import Image; from Xlib.ext import xtest'
+      - name: Trace-only current main, actual wheel input and accepted native pixels
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/native-scroll-evidence"
+          mkdir -p "$E"
+          test "$(git rev-parse HEAD^)" = 10f1325d2c64fec1fad4142542df208afc083a56 || git fetch --depth=2 origin HEAD
+          test "$(git rev-parse HEAD^)" = 10f1325d2c64fec1fad4142542df208afc083a56
+          test "$(git rev-parse HEAD^^{tree})" = cadc33bd6f730b09ffc7b675647c2f6bed3c237f
+          git diff HEAD^ HEAD -- crates/render-browser/src/app.rs crates/render-browser/src/platform_presenter.rs crates/render-browser/src/gpu_presenter.rs > "$E/trace.patch"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/native-scroll-target"
+          export CARGO_BUILD_JOBS=2
+          timeout 1800 cargo build --locked --release -p render-browser --bin render-browser
+          sha256sum "$CARGO_TARGET_DIR/release/render-browser" | tee "$E/binary.sha256"
+          i=0
+          for mode in default softbuffer softbuffer default; do
+            timeout 150 xvfb-run -a -s '-screen 0 1600x1000x24 -nolisten tcp' /usr/bin/python3 tools/validation/native_scroll_pack.py "$CARGO_TARGET_DIR/release/render-browser" "$E/session-$i-$mode" "$mode"
+            i=$((i+1))
+          done
+          /usr/bin/python3 - "$E" <<'PY'
+          import json,statistics,sys
+          from pathlib import Path
+          root=Path(sys.argv[1])
+          rows=[json.loads(p.read_text()) for p in sorted(root.glob("session-*/summary.json"))]
+          assert len(rows)==4
+          print(json.dumps([{"mode":r["mode"],"quiet":r["quiet"],"window":r["window"],"events":len(r["events"]),"pack":r["pack_us"],"softbuffer_pack":r["softbuffer_pack_us"],"gpu_pack":r["gpu_pack_us"],"duplicate_softbuffer_bytes":r["duplicate_softbuffer_bytes"],"hwm_kib":r["process_hwm_kib"],"present":r["present_us"],"first":r["input_first_ms"],"correct":r["input_correct_ms"]} for r in rows],indent=2))
+          PY
+      - name: Preserve native screenshots, raw stage traces and measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-scroll-stage-baseline
+          path: ${{ runner.temp }}/native-scroll-evidence/
+          if-no-files-found: warn
+          retention-days: 14

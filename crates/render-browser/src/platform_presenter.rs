@@ -110,7 +110,15 @@ impl PlatformPresenter for SoftbufferPresenter {
         if self.width == 0 || self.height == 0 || self.base.is_empty() {
             return Err("no full window frame has been presented yet".to_owned());
         }
+        let pack_started = Instant::now();
         let page_pixels = surface_to_softbuffer(page);
+        if std::env::var_os("RENDER_DEBUG_FRAME").is_some() {
+            eprintln!(
+                "NATIVE_SCROLL_SOFTBUFFER_PACK pixels={} pack_us={}",
+                page_pixels.len(),
+                pack_started.elapsed().as_micros()
+            );
+        }
         let page_width = page.width() as usize;
         let copy_width = page_width.min((self.width.saturating_sub(origin_x)) as usize);
         let copy_height =
