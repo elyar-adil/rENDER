@@ -1350,6 +1350,69 @@ fn actual_large_script_compilation_wakes_after_publication() {
 }
 
 #[test]
+fn held_large_inline_compiler_does_not_block_address_input_or_script_order() {
+    let html = format!(
+        "<title>Held</title><script>/*{}*/ window.initOrder='A'; document.write('<span id=written>A</span>');</script><script>document.title=window.initOrder+(document.getElementById('written')?'B':'missing');</script>",
+        "x".repeat(75_000)
+    );
+    for cancel in [false, true] {
+        let (mut app, tab) = headless_app_with(&html);
+        let (entered, did_enter) = std::sync::mpsc::channel();
+        let (release, do_release) = std::sync::mpsc::channel();
+        let (event, events) = std::sync::mpsc::channel();
+        let wake = render_net::CompletionWake::new(move || {
+            let _ = event.send(());
+        });
+        app.compiler =
+            crate::app::compiler::ScriptCompiler::with_test_gate(wake.clone(), entered, do_release);
+        app.pages.get_mut(&tab).unwrap().styles_resolved = false;
+        app.start_classic_scripts(tab);
+        did_enter.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(app.pages[&tab].compiling_scripts.is_some());
+        assert!(app.has_pending_network());
+        // Real browser shortcut/IME handlers remain available while the
+        // actual compiler is held, with no synthetic timing threshold.
+        app.modifiers = browser_primary();
+        app.handle_keyboard(&pressed_character("l"));
+        app.modifiers = ModifiersState::empty();
+        app.handle_address_ime_commit("inline-probe");
+        assert_eq!(app.editor.text(), "inline-probe");
+        assert_eq!(app.pages[&tab].navigation.committed().title, "Held");
+        app.start_classic_scripts(tab);
+        assert!(!app.pages[&tab].scripts_resolved);
+        if cancel {
+            app.pages.get_mut(&tab).unwrap().cancel_scripts();
+        }
+        release.send(()).unwrap();
+        events.recv_timeout(Duration::from_secs(10)).unwrap();
+        wake.begin_drain();
+        app.poll_compiler();
+        assert!(app.pages[&tab].compiling_scripts.is_none());
+        assert_eq!(app.pages[&tab].navigation.committed().title, "Held");
+        if cancel {
+            assert!(app.pages[&tab].held_scripts.is_none());
+        } else {
+            let page = app.pages.get_mut(&tab).unwrap();
+            assert!(
+                page.held_scripts.is_some(),
+                "CSS still blocks script effects"
+            );
+            page.styles_resolved = true;
+            app.start_classic_scripts(tab);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.pages[&tab].navigation.committed().title != "AB" {
+                assert!(
+                    Instant::now() < deadline,
+                    "ordered inline scripts did not settle"
+                );
+                let _ = app.pages.get_mut(&tab).unwrap().run_page_turns();
+                app.start_classic_scripts(tab);
+            }
+        }
+    }
+}
+
+#[test]
 fn script_fetches_run_before_stylesheets_and_execution_waits_for_them() {
     let html = "<!doctype html><html><head><title>Static</title>\
                    <link rel=\"stylesheet\" href=\"sheet.css\">\

@@ -113,7 +113,6 @@ use render_browser::scripts::SCRIPT_ACCEPT;
 use render_browser::scripts::ScriptBatchPreparation;
 use render_browser::scripts::ScriptFetchPlan;
 use render_browser::scripts::plan_unstarted_classic_scripts;
-use render_browser::scripts::prepare_script_batch;
 use render_browser::settings::CacheClearUiState;
 use render_browser::settings::HTTP_PROXY_INPUT_ID;
 use render_browser::settings::ProxyFeedbackKind;
@@ -3675,12 +3674,12 @@ impl BrowserApp {
                 break;
             }
             if plan.resources.is_empty() {
-                let mut preparation = prepare_script_batch(
-                    page.page.document(),
-                    &plan,
-                    Vec::new(),
-                    &Self::runtime_limits(),
-                );
+                let Some((plan, mut preparation)) =
+                    self.compiler
+                        .prepare_inline(page, plan, Self::runtime_limits())
+                else {
+                    break;
+                };
                 let module_requests =
                     PageState::module_round_requests(&mut preparation, &self.cookies);
                 if !module_requests.is_empty() {
@@ -4322,8 +4321,8 @@ impl BrowserApp {
             limits: Self::runtime_limits(),
         };
         let job = match self.compiler.submit(job) {
-            Ok(receiver) => {
-                page.compiling_scripts = Some(receiver);
+            Ok(pending) => {
+                page.compiling_scripts = Some(pending);
                 return;
             }
             Err(job) => job,
