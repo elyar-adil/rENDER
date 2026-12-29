@@ -654,6 +654,151 @@ impl GlyphMaskProvider for NoGlyphMasks {
     }
 }
 
+/// A small fixed header often occupies only a strip of an otherwise
+/// viewport-sized retained source. Before allocating the source, prove an
+/// upper bound on every pixel the supported display commands can touch.
+/// Keep the original (0, 0) device grid, including negative/fractional
+/// positions; cropping only the transparent right/bottom cannot rebase paint
+/// calculations. Unsupported geometry uses the original full-size path.
+struct FixedGlyphSnapshot<'a> {
+    provider: &'a dyn GlyphMaskProvider,
+    masks: HashMap<(FontInstanceId, GlyphId, u32), Option<Arc<GlyphMask>>>,
+}
+
+impl GlyphMaskProvider for FixedGlyphSnapshot<'_> {
+    fn mask(&self, font: FontInstanceId, glyph: GlyphId, font_size: f32) -> Option<GlyphMask> {
+        self.shared_mask(font, glyph, font_size)
+            .map(|mask| mask.as_ref().clone())
+    }
+
+    fn shared_mask(
+        &self,
+        font: FontInstanceId,
+        glyph: GlyphId,
+        font_size: f32,
+    ) -> Option<Arc<GlyphMask>> {
+        self.masks
+            .get(&(font, glyph, font_size.to_bits()))
+            .map_or_else(
+                || self.provider.shared_mask(font, glyph, font_size),
+                Clone::clone,
+            )
+    }
+}
+
+/// The bounds use actual glyph masks (not the CSS line box or nominal
+/// advance), including ink overhang and negative bearings. The cache holds
+/// bounded Arc references only for this raster, and is discarded immediately.
+fn fixed_crop_extent<'a>(
+    items: &[DisplayItem],
+    viewport: PhysicalSize,
+    glyphs: &'a dyn GlyphMaskProvider,
+) -> Option<(PhysicalSize, FixedGlyphSnapshot<'a>)> {
+    const MAX_GLYPHS: usize = 256;
+    const MAX_MASK_BYTES: usize = 512 * 1024;
+    let mut width = 1_u32;
+    let mut height = 1_u32;
+    let max_width = ceil_to_u32(viewport.width);
+    let max_height = ceil_to_u32(viewport.height);
+    let mut glyph_count = 0_usize;
+    // Reject all commands that can expand/move ink outside simple geometry
+    // (shadows, filters, moving transforms, sticky scopes, etc.) before
+    // looking up a mask. Clips only remove coverage, and a nested identity
+    // context at full opacity is an offset-only frame in RasterState.
+    for item in items {
+        if item.coordinate_space != PaintCoordinateSpace::Viewport {
+            return None;
+        }
+        let rect = match &item.command {
+            DisplayCommand::SolidRect { rect, color } if color.alpha != 0 => *rect,
+            DisplayCommand::Border(border) => border.rect,
+            DisplayCommand::SolidRect { .. }
+            | DisplayCommand::PushClip(_)
+            | DisplayCommand::PopClip => continue,
+            DisplayCommand::PushStackingContext(context)
+                if context.transform.is_identity()
+                    && context.opacity.to_bits() == 1.0_f32.to_bits()
+                    && context.filter.is_none()
+                    && context.mask.is_none() =>
+            {
+                continue;
+            }
+            DisplayCommand::PopStackingContext => continue,
+            DisplayCommand::GlyphRun(run) => {
+                glyph_count = glyph_count.checked_add(run.glyphs.len())?;
+                if glyph_count > MAX_GLYPHS || !run.font_size.is_finite() {
+                    return None;
+                }
+                continue;
+            }
+            _ => return None,
+        };
+        if !rect.right().is_finite() || !rect.bottom().is_finite() {
+            return None;
+        }
+        width = width.max(ceil_to_u32(rect.right()).min(max_width));
+        height = height.max(ceil_to_u32(rect.bottom()).min(max_height));
+    }
+    let full_pixels = u64::from(max_width) * u64::from(max_height);
+    // A near-full-screen overlay is not worth a preflight.
+    let useful = |w, h| u64::from(w) * u64::from(h) <= full_pixels / 2;
+    if !useful(width, height) {
+        return None;
+    }
+    let mut masks = HashMap::new();
+    let mut mask_bytes = 0_usize;
+    for item in items {
+        let DisplayCommand::GlyphRun(run) = &item.command else {
+            continue;
+        };
+        for glyph in &run.glyphs {
+            if !glyph.position.x.is_finite() || !glyph.position.y.is_finite() {
+                return None;
+            }
+            let key = (run.font, glyph.glyph, run.font_size.to_bits());
+            let mask = match masks.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let mask = glyphs.shared_mask(run.font, glyph.glyph, run.font_size);
+                    if let Some(mask) = &mask {
+                        mask_bytes = mask_bytes.checked_add(mask.coverage.len())?;
+                        if mask_bytes > MAX_MASK_BYTES {
+                            return None;
+                        }
+                    }
+                    entry.insert(mask)
+                }
+            };
+            let Some(mask) = mask else { continue };
+            // These are exactly the device-pixel base coordinates used by
+            // paint_glyph. An overflowing base does not paint there.
+            if let Some((x, y)) = rounded_i32(glyph.position.x)
+                .checked_add(mask.left)
+                .zip(rounded_i32(glyph.position.y).checked_sub(mask.top))
+            {
+                let right = (i64::from(x) + i64::from(mask.width)).clamp(0, i64::from(max_width));
+                let bottom =
+                    (i64::from(y) + i64::from(mask.height)).clamp(0, i64::from(max_height));
+                width = width.max(u32::try_from(right).ok()?);
+                height = height.max(u32::try_from(bottom).ok()?);
+            }
+        }
+    }
+    if !useful(width, height) {
+        return None;
+    }
+    Some((
+        PhysicalSize {
+            width: u32_to_f32(width),
+            height: u32_to_f32(height),
+        },
+        FixedGlyphSnapshot {
+            provider: glyphs,
+            masks,
+        },
+    ))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RasterDiagnosticCode {
     UnsupportedCommand,
@@ -955,6 +1100,45 @@ impl CpuRasterizer {
             images,
             &[],
         )
+    }
+
+    /// Rasterizes an identity viewport source onto a conservatively bounded
+    /// device grid. The caller still trims the result from actual pixels, and
+    /// uses the complete source when the command set cannot prove the bound.
+    pub(super) fn rasterize_fixed_identity_slice(
+        &self,
+        items: &[DisplayItem],
+        viewport: PhysicalSize,
+        glyphs: &dyn GlyphMaskProvider,
+        images: Option<&ImageResources>,
+    ) -> CpuRasterOutput {
+        if let Some((extent, masks)) = fixed_crop_extent(items, viewport, glyphs) {
+            if raster_profile_enabled() {
+                eprintln!(
+                    "render-raster fixed_source full_px={} cropped_px={}",
+                    u64::from(ceil_to_u32(viewport.width))
+                        * u64::from(ceil_to_u32(viewport.height)),
+                    u64::from(ceil_to_u32(extent.width)) * u64::from(ceil_to_u32(extent.height)),
+                );
+            }
+            self.rasterize_item_slice(
+                items,
+                extent,
+                Color::TRANSPARENT,
+                &masks,
+                PhysicalPoint::default(),
+                images,
+            )
+        } else {
+            self.rasterize_item_slice(
+                items,
+                viewport,
+                Color::TRANSPARENT,
+                glyphs,
+                PhysicalPoint::default(),
+                images,
+            )
+        }
     }
 
     /// Rasterizes a display-list slice whose owning clip commands were opened
@@ -6875,6 +7059,159 @@ mod tests {
                 coordinate_space: PaintCoordinateSpace::Document,
                 command: DisplayCommand::SolidRect { rect, color },
             }],
+        }
+    }
+
+    #[test]
+    fn fixed_source_crop_matches_full_ink_and_diagnostics() {
+        struct OverhangMasks;
+        impl GlyphMaskProvider for OverhangMasks {
+            fn mask(&self, _font: FontInstanceId, glyph: GlyphId, _size: f32) -> Option<GlyphMask> {
+                (glyph.0 != 3).then(|| GlyphMask {
+                    width: 7,
+                    height: 9,
+                    left: -3,
+                    top: -2,
+                    coverage: (0..63).map(|i| ((i * 53) % 256) as u8).collect(),
+                })
+            }
+        }
+        let viewport = PhysicalSize {
+            width: 128.0,
+            height: 200.0,
+        };
+        for alpha in [0, 123, 255] {
+            for offset in [-2.5, 0.0, 0.25, 0.75] {
+                let rect = PhysicalRect::new(-3.0 + offset, 4.0, 105.0, 20.25);
+                let mut list = command_items(
+                    viewport,
+                    rect,
+                    vec![
+                        (
+                            0,
+                            DisplayCommand::PushClip(ClipShape::Rect(PhysicalRect::new(
+                                0.25, 1.0, 118.5, 42.5,
+                            ))),
+                        ),
+                        (
+                            0,
+                            DisplayCommand::PushStackingContext(StackingContext {
+                                transform: Transform2D::default(),
+                                opacity: 1.0,
+                                blend_mode: super::super::display_list::BlendMode::Normal,
+                                isolated: false,
+                                reason: super::super::display_list::CompositingReason::Transform,
+                                filter: None,
+                                mask: None,
+                            }),
+                        ),
+                        (
+                            1,
+                            DisplayCommand::SolidRect {
+                                rect,
+                                color: Color::rgba(40, 70, 90, alpha),
+                            },
+                        ),
+                        (
+                            2,
+                            DisplayCommand::GlyphRun(GlyphRun {
+                                font: FontInstanceId(1),
+                                font_size: 14.0,
+                                color: Color::rgba(120, 40, 70, 197),
+                                glyphs: [
+                                    (1, offset, 28.25),
+                                    (1, 106.5 + offset, 29.75),
+                                    (2, 73.25, 39.25),
+                                    (3, 74.0, 31.0),
+                                ]
+                                .into_iter()
+                                .map(|(id, x, y)| super::super::display_list::GlyphInstance {
+                                    glyph: GlyphId(id),
+                                    position: PhysicalPoint { x, y },
+                                    advance: 1.0,
+                                })
+                                .collect(),
+                            }),
+                        ),
+                        (3, DisplayCommand::PopStackingContext),
+                        (4, DisplayCommand::PopClip),
+                    ],
+                );
+                for item in &mut list.items {
+                    item.coordinate_space = PaintCoordinateSpace::Viewport;
+                }
+                let mut full = CpuRasterizer.rasterize_item_slice(
+                    &list.items,
+                    viewport,
+                    Color::TRANSPARENT,
+                    &OverhangMasks,
+                    PhysicalPoint::default(),
+                    None,
+                );
+                let mut crop = CpuRasterizer.rasterize_fixed_identity_slice(
+                    &list.items,
+                    viewport,
+                    &OverhangMasks,
+                    None,
+                );
+                assert!(crop.surface.height() <= 50);
+                assert!(
+                    crop.surface.height() > 39,
+                    "ink extends beyond CSS line box"
+                );
+                assert_eq!(
+                    full.surface.trim_transparent_edges(),
+                    crop.surface.trim_transparent_edges()
+                );
+                assert_eq!(full, crop);
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_source_crop_falls_back_for_moving_or_unbounded_ink() {
+        let viewport = PhysicalSize {
+            width: 128.0,
+            height: 200.0,
+        };
+        let rect = PhysicalRect::new(1.0, 3.0, 90.0, 10.0);
+        for command in [
+            DisplayCommand::BoxShadow(BoxShadowPaint {
+                rect,
+                offset: PhysicalPoint { x: 1.0, y: 60.0 },
+                blur_radius: 9.0,
+                spread_radius: 8.0,
+                color: Color::BLACK,
+                inset: false,
+                radii: CornerRadii::default(),
+            }),
+            DisplayCommand::PushTransform(Transform2D {
+                translate_y: 80.0,
+                ..Transform2D::default()
+            }),
+            DisplayCommand::SolidRect {
+                rect: PhysicalRect::new(0.0, 0.0, viewport.width, viewport.height),
+                color: Color::BLACK,
+            },
+        ] {
+            let mut list = command_items(viewport, rect, vec![(0, command)]);
+            list.items[0].coordinate_space = PaintCoordinateSpace::Viewport;
+            assert!(super::fixed_crop_extent(&list.items, viewport, &NoGlyphMasks).is_none());
+            let crop = CpuRasterizer.rasterize_fixed_identity_slice(
+                &list.items,
+                viewport,
+                &NoGlyphMasks,
+                None,
+            );
+            let full = CpuRasterizer.rasterize_item_slice(
+                &list.items,
+                viewport,
+                Color::TRANSPARENT,
+                &NoGlyphMasks,
+                PhysicalPoint::default(),
+                None,
+            );
+            assert_eq!(full, crop);
         }
     }
 

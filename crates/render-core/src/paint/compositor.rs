@@ -1014,6 +1014,13 @@ impl CompositorCache {
                         images,
                         &inherited,
                     )
+                } else if space == PaintCoordinateSpace::Viewport && transform.is_identity() {
+                    CpuRasterizer.rasterize_fixed_identity_slice(
+                        &self.display_list.items()[start..end],
+                        band_size,
+                        glyphs,
+                        images,
+                    )
                 } else {
                     CpuRasterizer.rasterize_item_slice(
                         &self.display_list.items()[start..end],
