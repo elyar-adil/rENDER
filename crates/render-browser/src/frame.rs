@@ -183,7 +183,7 @@ pub(crate) fn surface_to_softbuffer(surface: &Surface) -> Vec<u32> {
 /// same-sized backing buffer on every compositor completion.
 pub(crate) fn surface_to_softbuffer_into(surface: &Surface, frame: &mut Vec<u32>) {
     frame.clear();
-    frame.extend(surface.pixels().iter().map(softbuffer_color));
+    frame.extend(surface.pixels().iter().copied().map(softbuffer_color));
 }
 
 fn softbuffer_color(color: Color) -> u32 {
