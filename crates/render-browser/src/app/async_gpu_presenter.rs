@@ -256,11 +256,7 @@ impl AsyncGpuPresenter {
         Ok(())
     }
 
-    fn enqueue_page(
-        &self,
-        page: Surface,
-        origin: (u32, u32),
-    ) -> Result<Duration, String> {
+    fn enqueue_page(&self, page: Surface, origin: (u32, u32)) -> Result<Duration, String> {
         let started = Instant::now();
         let mut state = self
             .mailbox

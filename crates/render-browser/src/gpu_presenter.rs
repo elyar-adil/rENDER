@@ -262,12 +262,7 @@ impl GpuPresenter {
         }
     }
 
-    fn prepare_full_frame(
-        &mut self,
-        frame: &[u32],
-        width: u32,
-        height: u32,
-    ) -> Result<(), String> {
+    fn prepare_full_frame(&mut self, frame: &[u32], width: u32, height: u32) -> Result<(), String> {
         let expected = frame_pixels(width, height)?;
         if frame.len() != expected {
             return Err(format!(
