@@ -1,0 +1,59 @@
+name: Actual native async GPU complete snapshot paired comparison
+on:
+  push:
+    branches: [validation/dec29-native-async-gpu-pair]
+jobs:
+  actual-native-async-gpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Proven native test runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth x11-utils libxtst6 xdotool imagemagick python3-xlib python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'from PIL import Image; from Xlib.ext import xtest'
+      - name: Exact synchronous baseline and opt-in async worker with identical native stage trace
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/async-gpu-native-pair"
+          mkdir -p "$E"
+          cp tools/validation/async_gpu_native_oracle.py "$E/oracle.py"
+          cp tools/validation/async_gpu_native_trace.py "$E/trace.py"
+          cp tools/validation/async_gpu_native_pair.py "$E/pair.py"
+          cp tools/validation/gpu_presenter_stage_trace.rs "$E/gpu-trace.rs"
+          BASE=10f1325d2c64fec1fad4142542df208afc083a56
+          NEW=d57f8318202623d5a5a24512e842689033cee526
+          git fetch --depth=1 origin "$BASE" "$NEW"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/async-gpu-native-target"
+          export CARGO_BUILD_JOBS=2
+          for label in base new; do
+            if [ "$label" = base ]; then ref=$BASE; tree=cadc33bd6f730b09ffc7b675647c2f6bed3c237f; else ref=$NEW; tree=909cd2a629e187963597ca81a9aa7c5acc3a6fe5; fi
+            git checkout --detach "$ref"
+            test "$(git rev-parse HEAD^{tree})" = "$tree"
+            python "$E/trace.py"
+            cp "$E/gpu-trace.rs" crates/render-browser/src/gpu_presenter.rs
+            test "$(git diff --name-only | wc -l)" = 2
+            git diff --binary > "$E/$label-trace.patch"
+            timeout 1800 cargo build --locked --release -p render-browser --bin render-browser
+            cp "$CARGO_TARGET_DIR/release/render-browser" "$E/$label"
+            git restore crates/render-browser/src/app.rs crates/render-browser/src/gpu_presenter.rs
+          done
+          sha256sum "$E/base" "$E/new" | tee "$E/binary.sha256"
+          /usr/bin/python3 "$E/pair.py" "$E" | tee "$E/pair.log"
+      - name: Preserve actual CSS scroll pixels, simultaneous chrome input, native navigation resize close and GPU stage counters
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-async-gpu-snapshot-paired
+          path: |
+            ${{ runner.temp }}/async-gpu-native-pair/g*/
+            ${{ runner.temp }}/async-gpu-native-pair/*.json
+            ${{ runner.temp }}/async-gpu-native-pair/*.patch
+            ${{ runner.temp }}/async-gpu-native-pair/*.log
+            ${{ runner.temp }}/async-gpu-native-pair/*.sha256
+          if-no-files-found: warn
+          retention-days: 14
