@@ -7122,6 +7122,36 @@ fn static_stream_presents_styled_pixels_before_eof_without_committing_dom() {
 }
 
 #[test]
+fn native_distant_mutations_raster_only_two_sparse_tiles() {
+    let (mut app, tab, _render_started) = first_paint_app();
+    install_first_paint_document(&mut app,tab,Url::parse("file:///sparse.html").unwrap(),
+        "<!doctype html><title>Sparse</title><style>body{margin:0;background:#eee} div{position:absolute;width:40px;height:40px;background:red} #first{left:8px;top:8px} #last{left:680px;top:400px;background:green} #middle{left:320px;top:190px;width:200px;height:100px;background:#123456}</style><div id=first></div><div id=middle></div><div id=last></div>".to_owned());
+    wait_first_paint(&mut app, tab, "Sparse");
+    let before = app.pages[&tab].frame.clone();
+    let page = app.pages.get_mut(&tab).unwrap();
+    assert!(page.retained_raster.is_some());
+    page.page.queue_script("document.getElementById('first').style.backgroundColor='blue';document.getElementById('last').style.backgroundColor='orange';document.title='Changed';").unwrap();
+    assert!(page.run_page_turns().0);
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Changed");
+    let page = &app.pages[&tab];
+    assert_eq!(page.retained_raster_tiles, Some(2));
+    let partial = page.frame.clone();
+    let changed = before.iter().zip(&partial).filter(|(a, b)| a != b).count();
+    assert_eq!(changed, 3200);
+    let width = page.surface_size.width as usize;
+    assert_eq!(partial[200 * width + 350], before[200 * width + 350]);
+    app.pages.get_mut(&tab).unwrap().retained_raster = None;
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Changed");
+    assert_eq!(app.pages[&tab].frame, partial);
+    eprintln!(
+        "NATIVE_SPARSE_DAMAGE dirty_tiles=2 old_union_tiles=24 changed_pixels={changed} complete_pixels={} middle_untouched=true",
+        partial.len()
+    );
+}
+
+#[test]
 fn native_dynamic_direct_damage_matches_full_raster_and_rejects_stale_pixels() {
     let (mut app, tab, _render_started) = first_paint_app();
     install_first_paint_document(

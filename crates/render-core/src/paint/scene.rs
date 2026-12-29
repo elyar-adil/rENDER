@@ -5,13 +5,16 @@
 //! [`DisplayList`] values while raster backends gain a stable, immutable unit
 //! for scheduling, damage calculation, and retained-frame reuse.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::dom::DomRevision;
 use crate::layout::{PhysicalPoint, PhysicalRect, PhysicalSize};
 
 use super::color::Color;
-use super::display_list::{DisplayCommand, DisplayItem, DisplayList, PaintCoordinateSpace};
+use super::display_list::{
+    DisplayCommand, DisplayItem, DisplayList, PaintCoordinateSpace, TextDecorationStyle,
+};
 use super::raster::Surface;
 
 /// The physical edge length of a paint tile.
@@ -20,6 +23,7 @@ use super::raster::Surface;
 /// Keeping the value here makes it possible to revise layout independently of
 /// work scheduling and invalidation.
 pub const DEFAULT_PAINT_TILE_SIZE: u32 = 128;
+const MAX_RETAINED_TILES: usize = 4096;
 
 /// A viewport-relative rectangular tile that can be scheduled independently
 /// when its scene classification permits it.
@@ -217,12 +221,17 @@ impl PaintScene {
         }
 
         let coordinate_space = self.tile_coordinate_space()?;
-        let rect = damage.viewport_bounds(self.viewport(), viewport_origin, coordinate_space)?;
-        Some(tiles_covering(
-            rect,
-            self.viewport(),
-            DEFAULT_PAINT_TILE_SIZE,
-        ))
+        let viewport = pixel_viewport(self.viewport());
+        let mut unique = BTreeMap::new();
+        for rect in damage.viewport_rects(viewport, viewport_origin, coordinate_space) {
+            for tile in tiles_covering(rect, viewport, DEFAULT_PAINT_TILE_SIZE)? {
+                unique.insert((tile.row, tile.column), tile);
+                if unique.len() > MAX_RETAINED_TILES {
+                    return None;
+                }
+            }
+        }
+        Some(unique.into_values().collect())
     }
 
     #[must_use]
@@ -313,14 +322,12 @@ impl PaintDamage {
             && Arc::ptr_eq(&self.to_list, &current.display_list)
     }
 
-    pub(crate) fn viewport_bounds(
+    pub(crate) fn viewport_rects(
         &self,
         viewport: PhysicalSize,
         viewport_origin: PhysicalPoint,
         coordinate_space: PaintCoordinateSpace,
-    ) -> Option<PhysicalRect> {
-        let bounds = self.rects.iter().copied().fold(None, union_rect);
-        let bounds = bounds?;
+    ) -> impl Iterator<Item = PhysicalRect> + '_ {
         let offset = match coordinate_space {
             PaintCoordinateSpace::Document => PhysicalPoint {
                 x: -finite_non_negative(viewport_origin.x),
@@ -328,13 +335,15 @@ impl PaintDamage {
             },
             PaintCoordinateSpace::Viewport => PhysicalPoint::default(),
         };
-        let translated = PhysicalRect::new(
-            bounds.origin.x + offset.x,
-            bounds.origin.y + offset.y,
-            bounds.size.width,
-            bounds.size.height,
-        );
-        intersect_rect(translated, viewport_rect(viewport))
+        self.rects.iter().filter_map(move |bounds| {
+            let translated = PhysicalRect::new(
+                bounds.origin.x + offset.x,
+                bounds.origin.y + offset.y,
+                bounds.size.width,
+                bounds.size.height,
+            );
+            intersect_rect(translated, viewport_rect(viewport))
+        })
     }
 }
 
@@ -403,7 +412,19 @@ fn classify_item(item: &DisplayItem) -> PaintChunkClassification {
                 coordinate_space: item.coordinate_space,
             }
         }
-        DisplayCommand::TextDecoration(decoration) if item.bounds == decoration.rect => {
+        // Double and wavy decorations have ink outside their nominal stroke
+        // rectangle, so their damage must remain a full-raster fallback.
+        DisplayCommand::TextDecoration(decoration)
+            if item.bounds == decoration.rect
+                && decoration.thickness.is_finite()
+                && decoration.thickness <= decoration.rect.size.height
+                && matches!(
+                    decoration.style,
+                    TextDecorationStyle::Solid
+                        | TextDecorationStyle::Dotted
+                        | TextDecorationStyle::Dashed
+                ) =>
+        {
             PaintChunkClassification::TileSafe {
                 coordinate_space: item.coordinate_space,
             }
@@ -481,11 +502,15 @@ fn merge_rects(mut rects: Vec<PhysicalRect>) -> Vec<PhysicalRect> {
     clippy::cast_precision_loss,
     reason = "physical paint coordinates are represented as f32 throughout the layout API"
 )]
-fn tiles_covering(rect: PhysicalRect, viewport: PhysicalSize, tile_size: u32) -> Vec<PaintTile> {
+fn tiles_covering(
+    rect: PhysicalRect,
+    viewport: PhysicalSize,
+    tile_size: u32,
+) -> Option<Vec<PaintTile>> {
     let tile_size = tile_size.max(1);
     let viewport = viewport_rect(viewport);
     let Some(rect) = intersect_rect(rect, viewport) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
 
     let tile_size_f32 = tile_size as f32;
@@ -493,7 +518,12 @@ fn tiles_covering(rect: PhysicalRect, viewport: PhysicalSize, tile_size: u32) ->
     let first_row = floor_to_u32(rect.origin.y / tile_size_f32);
     let last_column = ceil_to_u32(rect.right() / tile_size_f32);
     let last_row = ceil_to_u32(rect.bottom() / tile_size_f32);
-    let mut tiles = Vec::new();
+    let count = u64::from(last_row.saturating_sub(first_row))
+        * u64::from(last_column.saturating_sub(first_column));
+    if count > MAX_RETAINED_TILES as u64 {
+        return None;
+    }
+    let mut tiles = Vec::with_capacity(usize::try_from(count).ok()?);
     for row in first_row..last_row {
         for column in first_column..last_column {
             let bounds = PhysicalRect::new(
@@ -511,7 +541,18 @@ fn tiles_covering(rect: PhysicalRect, viewport: PhysicalSize, tile_size: u32) ->
             }
         }
     }
-    tiles
+    Some(tiles)
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "match physical raster surface's rounded dimensions"
+)]
+fn pixel_viewport(viewport: PhysicalSize) -> PhysicalSize {
+    PhysicalSize {
+        width: ceil_to_u32(viewport.width) as f32,
+        height: ceil_to_u32(viewport.height) as f32,
+    }
 }
 
 fn viewport_rect(viewport: PhysicalSize) -> PhysicalRect {
@@ -725,6 +766,32 @@ mod tests {
             DisplayCommand::PopClip,
         )]));
         assert!(stateful.unscrolled_direct_scene().is_none());
+    }
+
+    #[test]
+    fn decorations_with_ink_outside_nominal_rectangle_require_full_repaint() {
+        let rect = PhysicalRect::new(127.0, 127.0, 40.0, 2.0);
+        for (style, safe) in [
+            (super::TextDecorationStyle::Solid, true),
+            (super::TextDecorationStyle::Dotted, true),
+            (super::TextDecorationStyle::Dashed, true),
+            (super::TextDecorationStyle::Double, false),
+            (super::TextDecorationStyle::Wavy, false),
+        ] {
+            let scene = PaintScene::from_display_list(list(vec![item(
+                0,
+                rect,
+                PaintCoordinateSpace::Document,
+                DisplayCommand::TextDecoration(crate::paint::TextDecoration {
+                    rect,
+                    color: Color::BLACK,
+                    line: crate::paint::TextDecorationLine::Underline,
+                    style,
+                    thickness: 2.0,
+                }),
+            )]));
+            assert_eq!(scene.is_tile_safe(), safe, "{style:?}");
+        }
     }
 
     #[test]
