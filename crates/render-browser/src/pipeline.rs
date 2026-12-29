@@ -16,8 +16,8 @@ use render_core::image::{
 use render_core::js::{CompiledScript, RuntimeLimits};
 use render_core::script::{ScriptSource, streaming_script};
 use render_net::{
-    ContentType, CookieJar, FetchRequest, FetchResponse, FetchResult, Header, NetworkWorker,
-    RequestHandle, TransferObserver, Url,
+    CompletionWake, ContentType, CookieJar, FetchRequest, FetchResponse, FetchResult, Header,
+    NetworkWorker, RequestHandle, TransferObserver, Url,
 };
 
 use crate::cache::HttpCache;
@@ -75,6 +75,7 @@ struct PreparedState {
     tickets: HashMap<Url, u64>,
     next_ticket: u64,
     admission_closed: bool,
+    wake: CompletionWake,
     #[cfg(test)]
     gate: Option<Arc<TestPreparationGate>>,
 }
@@ -89,6 +90,13 @@ impl std::fmt::Debug for PreparedResources {
 }
 
 impl PreparedResources {
+    fn with_wake(wake: CompletionWake) -> Self {
+        Self(Arc::new(Mutex::new(PreparedState {
+            wake,
+            ..PreparedState::default()
+        })))
+    }
+
     fn close_admission(&self) {
         lock(&self.0).admission_closed = true;
     }
@@ -448,6 +456,11 @@ impl PreparationJob {
             preview_eligible,
             product,
         });
+        let wake = state.wake.clone();
+        drop(state);
+        // The entry is visible before the event loop can drain it. Do not
+        // post while holding a lock the consumer may need.
+        wake.notify();
     }
 }
 
@@ -748,6 +761,10 @@ struct ParserQueue {
     jobs: VecDeque<ParserJob>,
     reserved: usize,
     final_bytes: usize,
+    // Only wake for a released parser slot when a final response actually
+    // encountered backpressure; ordinary tiny prefix arrivals need no edge
+    // unless a token-complete paintable body has changed.
+    waiting_wake: Option<CompletionWake>,
 }
 
 struct ParserPool {
@@ -814,6 +831,15 @@ impl ParserPool {
         });
         queue.reserved -= jobs;
         queue.final_bytes -= bytes;
+        let waiting = if jobs == 0 {
+            None
+        } else {
+            queue.waiting_wake.take()
+        };
+        drop(queue);
+        if let Some(wake) = waiting {
+            wake.notify();
+        }
     }
 
     fn schedule_final(
@@ -826,6 +852,9 @@ impl ParserPool {
         if queue.reserved >= MAX_STREAM_PARSER_JOBS
             || queue.final_bytes.saturating_add(bytes) > MAX_FINAL_PARSE_BYTES
         {
+            if let Some(stream) = stream.upgrade() {
+                queue.waiting_wake = Some(stream.wake.clone());
+            }
             return Err(Box::new(response));
         }
         let (ready, receiver) = std::sync::mpsc::channel();
@@ -861,6 +890,7 @@ fn parser_worker(queue: &(Mutex<ParserQueue>, Condvar)) {
             }
             queue_guard.jobs.pop_front().expect("parser job available")
         };
+        let mut wake = None;
         let final_bytes = match job {
             ParserJob::Prefix(stream) => {
                 if let Some(stream) = stream.upgrade() {
@@ -890,6 +920,7 @@ fn parser_worker(queue: &(Mutex<ParserQueue>, Condvar)) {
                     // Always return original response ownership, even on a
                     // parser failure; the authoritative fallback is intact.
                     let _ = ready.send(*response);
+                    wake = Some(stream.wake.clone());
                 }
                 bytes
             }
@@ -897,6 +928,17 @@ fn parser_worker(queue: &(Mutex<ParserQueue>, Condvar)) {
         let mut queue = lock(&queue.0);
         queue.reserved -= 1;
         queue.final_bytes -= final_bytes;
+        let waiting = queue.waiting_wake.take();
+        drop(queue);
+        // Final result and capacity are now both observable. A parked final
+        // response can retry without waiting for the timer; without an actual
+        // waiter, a non-paintable prefix must not cause periodic UI activity.
+        if let Some(wake) = wake {
+            wake.notify();
+        }
+        if let Some(wake) = waiting {
+            wake.notify();
+        }
     }
 }
 
@@ -905,6 +947,7 @@ pub struct NavigationStream {
     state: Mutex<State>,
     mailbox: Mutex<ParseMailbox>,
     owner: Weak<Self>,
+    wake: CompletionWake,
     cancelled: Arc<AtomicBool>,
     eof_seen: AtomicBool,
     #[cfg(test)]
@@ -934,6 +977,7 @@ impl NavigationStream {
         cache: Option<&HttpCache>,
         limits: RuntimeLimits,
     ) -> Arc<Self> {
+        let wake = network.completion_wake();
         Arc::new_cyclic(|owner| {
             let cancelled = Arc::new(AtomicBool::new(false));
             Self {
@@ -944,7 +988,11 @@ impl NavigationStream {
                         base: base.clone(),
                         limits,
                         known: cache.map(HttpCache::known_resources).unwrap_or_default(),
-                        resources: EarlyResources::default(),
+                        resources: EarlyResources {
+                            requests: Vec::new(),
+                            completed: Vec::new(),
+                            prepared: PreparedResources::with_wake(wake.clone()),
+                        },
                         images: 0,
                         blocked: false,
                     },
@@ -972,6 +1020,7 @@ impl NavigationStream {
                     closed: false,
                 }),
                 owner: owner.clone(),
+                wake,
                 cancelled,
                 eof_seen: AtomicBool::new(false),
                 #[cfg(test)]
@@ -1038,8 +1087,9 @@ impl NavigationStream {
                     .release
                     .recv_timeout(std::time::Duration::from_secs(10));
             }
-            let (consumed, stopped) = {
+            let (consumed, stopped, preview_progress) = {
                 let mut state = lock(&self.state);
+                let previous_decoded = state.decoded_bytes;
                 if self.cancelled.load(Ordering::Acquire) {
                     state.cancel_early();
                 } else if !state.response_received {
@@ -1048,8 +1098,23 @@ impl NavigationStream {
                 if self.cancelled.load(Ordering::Acquire) {
                     state.cancel_early();
                 }
-                (state.consumed, state.stopped || state.response_received)
+                (
+                    state.consumed,
+                    state.stopped || state.response_received,
+                    state.preview_eligible
+                        && state.preview_count < 3
+                        && !state.discovery.blocked
+                        && state.decoded_bytes <= 128 * 1024
+                        && state.decoded_bytes > previous_decoded
+                        && state.parser.has_complete_body_prefix(1024),
+                )
             };
+            if preview_progress && !stopped {
+                // A complete eligible prefix may now have ready CSS and
+                // images. Never wait for the remainder of the network body
+                // or the host's frame timer to let it request a paint.
+                self.wake.notify();
+            }
             let mut mailbox = lock(&self.mailbox);
             if mailbox.closed || stopped {
                 mailbox.closed = true;
@@ -1984,6 +2049,159 @@ mod tests {
     }
 
     #[test]
+    fn held_document_prefix_posts_ready_edge_before_http_eof() {
+        use std::io::Write as _;
+        use std::time::Duration;
+        const PARTIAL: &[u8] = b"<!doctype html><meta charset=utf-8><body><p";
+        const SECOND: &[u8] = b">Visible</p>";
+        const TAIL: &[u8] = b"<p>Tail</p>";
+        let (event, events) = std::sync::mpsc::channel();
+        let wake = CompletionWake::new(move || {
+            let _ = event.send(());
+        });
+        let network = NetworkWorker::start_with_config_and_wake(
+            HttpTransport::with_http_proxy(FetchConfig::default(), None),
+            NetworkWorkerConfig {
+                worker_count: 1,
+                ..Default::default()
+            },
+            wake.clone(),
+        )
+        .unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/doc", server.local_addr().unwrap())).unwrap();
+        let parser = NavigationStream::new(
+            url.clone(),
+            network.clone(),
+            CookieJar::default(),
+            None,
+            RuntimeLimits::default(),
+        );
+        let (release_second, held_second) = std::sync::mpsc::channel();
+        let (release_tail, held_tail) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (mut doc, _) = server.accept().unwrap();
+            assert_eq!(read_path(&mut doc), "/doc");
+            write!(doc,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",PARTIAL.len()+SECOND.len()+TAIL.len()).unwrap();
+            doc.write_all(PARTIAL).unwrap();
+            held_second.recv_timeout(Duration::from_secs(10)).unwrap();
+            doc.write_all(SECOND).unwrap();
+            held_tail.recv_timeout(Duration::from_secs(10)).unwrap();
+            doc.write_all(TAIL).unwrap();
+        });
+        let handle = network.submit_observed(FetchRequest::get(url), Some(parser.clone()));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while lock(&parser.state).consumed < PARTIAL.len() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        release_second.send(()).unwrap();
+        // The HTTP result cannot complete while the tail is held: this event
+        // must have come from real parser progress, not the transport result.
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        wake.begin_drain();
+        let preview = parser
+            .take_preview()
+            .expect("parser edge follows visible token-complete prefix");
+        let serialized =
+            serialize_html_fragment(preview.document.dom(), preview.document.dom().document());
+        assert!(serialized.contains("Visible"));
+        assert!(!serialized.contains("Tail"));
+        assert!(handle.try_recv().is_err());
+        release_tail.send(()).unwrap();
+        let response = handle
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let response = complete_final(&parser, response);
+        assert_eq!(response.body, [PARTIAL, SECOND, TAIL].concat());
+        let document = parser.finish().0.expect("canonical document");
+        let serialized = serialize_html_fragment(document.dom(), document.dom().document());
+        assert!(serialized.contains("Visible") && serialized.contains("Tail"));
+        peer.join().unwrap();
+        eprintln!("PIPELINE_READY_PREFIX actual_http_tail_held=true exact_ready_before_event=true");
+    }
+
+    #[test]
+    fn held_final_parser_wakes_after_canonical_response_is_ready() {
+        use std::time::Duration;
+        let (event, events) = std::sync::mpsc::channel();
+        let wake = CompletionWake::new(move || {
+            let _ = event.send(());
+        });
+        let network = NetworkWorker::start_with_config_and_wake(
+            HttpTransport::with_http_proxy(FetchConfig::default(), None),
+            NetworkWorkerConfig {
+                worker_count: 1,
+                ..Default::default()
+            },
+            wake.clone(),
+        )
+        .unwrap();
+        let response = html(
+            b"<meta charset=utf-8><p>Canonical</p>",
+            "text/html; charset=utf-8",
+        );
+        let pointer = response.body.as_ptr();
+        let parser = stream(&network, &response);
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release_cpu, wait_release) = std::sync::mpsc::channel();
+        *lock(&parser.final_parser_gate) = Some(TestParserGate {
+            started,
+            release: wait_release,
+        });
+        let ready = parser.submit_final_response(response).unwrap();
+        wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(ready.try_recv().is_err());
+        assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        release_cpu.send(()).unwrap();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        wake.begin_drain();
+        let response = ready
+            .try_recv()
+            .expect("EOF parser event follows ready response");
+        assert_eq!(response.body.as_ptr(), pointer);
+        let document = parser.finish().0.expect("canonical document");
+        assert!(
+            serialize_html_fragment(document.dom(), document.dom().document())
+                .contains("Canonical")
+        );
+        eprintln!("PIPELINE_READY_EOF exact_ready_before_event=true");
+    }
+
+    #[test]
+    fn held_css_preparation_wakes_only_after_exact_product_is_available() {
+        use std::time::Duration;
+        let (event, events) = std::sync::mpsc::channel();
+        let wake = CompletionWake::new(move || {
+            let _ = event.send(());
+        });
+        let prepared = PreparedResources::with_wake(wake.clone());
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        lock(&prepared.0).gate = Some(Arc::new(TestPreparationGate {
+            kind: ResourceKind::Css,
+            started,
+            release: Mutex::new(wait_release),
+        }));
+        let response = html(b"body{color:blue}", "text/css");
+        prepared
+            .observer(ResourceKind::Css, RuntimeLimits::default())
+            .unwrap()
+            .on_response(&response);
+        wait_started.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+        assert_eq!(prepared.ready_counts(), (0, 0, 0));
+        release.send(()).unwrap();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        wake.begin_drain();
+        assert_eq!(prepared.ready_counts(), (1, 0, 0));
+        assert!(prepared.take_css(&response).is_some());
+        eprintln!("PIPELINE_READY_CSS exact_product_before_event=true");
+    }
+
+    #[test]
     fn final_html_cpu_never_blocks_single_transport_worker_or_clones_body() {
         use std::io::Write as _;
         use std::time::{Duration, Instant};
@@ -2083,7 +2301,16 @@ mod tests {
             .schedule_final(Arc::downgrade(&second), other_response)
             .unwrap();
         assert_eq!(lock(&pool.queue.0).reserved, 4);
+        let (event, events) = std::sync::mpsc::channel();
+        let wake = CompletionWake::new(move || {
+            let _ = event.send(());
+        });
+        lock(&pool.queue.0).waiting_wake = Some(wake.clone());
         pool.cancel_queued(&Arc::downgrade(&first));
+        assert_eq!(events.try_recv(), Ok(()));
+        wake.begin_drain();
+        pool.cancel_queued(&Arc::downgrade(&first));
+        assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
         let queue = lock(&pool.queue.0);
         assert_eq!(queue.reserved, 2);
         assert_eq!(queue.final_bytes, retained_bytes);

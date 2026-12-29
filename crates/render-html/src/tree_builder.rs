@@ -279,10 +279,7 @@ impl DocumentParser {
         self.builder = Some(builder.with_input(""));
     }
 
-    /// Clone a bounded, token-complete body prefix without delivering EOF.
-    /// The live parser retains all insertion-mode and tokenizer state.
-    #[must_use]
-    pub fn complete_body_prefix(&self, max_nodes: usize) -> Option<ParseOutput> {
+    fn complete_body_builder(&self, max_nodes: usize) -> Option<&TreeBuilder<'static>> {
         let builder = self.builder.as_ref()?;
         if builder.tokenizer.offset() != self.input.len()
             || builder.mode != InsertionMode::InBody
@@ -292,6 +289,21 @@ impl DocumentParser {
         {
             return None;
         }
+        Some(builder)
+    }
+
+    /// Check whether the parser can expose a bounded token-complete body
+    /// prefix, without cloning any DOM nodes or delivering EOF.
+    #[must_use]
+    pub fn has_complete_body_prefix(&self, max_nodes: usize) -> bool {
+        self.complete_body_builder(max_nodes).is_some()
+    }
+
+    /// Clone a bounded, token-complete body prefix without delivering EOF.
+    /// The live parser retains all insertion-mode and tokenizer state.
+    #[must_use]
+    pub fn complete_body_prefix(&self, max_nodes: usize) -> Option<ParseOutput> {
+        let builder = self.complete_body_builder(max_nodes)?;
         Some(ParseOutput {
             dom: builder.dom.clone(),
             errors: Vec::new(),

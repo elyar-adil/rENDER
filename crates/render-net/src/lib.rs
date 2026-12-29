@@ -40,6 +40,8 @@ pub use transport::{
     FetchResponse, FetchResult, Header, HttpMethod, HttpProxyConfig, HttpStatus, HttpTransport,
     ProxyConfigError, ProxyConfigErrorKind, RedirectResponse, TransferObserver,
 };
-pub use worker::{NetworkWorker, NetworkWorkerConfig, RequestHandle, queue_full_message};
+pub use worker::{
+    CompletionWake, NetworkWorker, NetworkWorkerConfig, RequestHandle, queue_full_message,
+};
 
 pub use url::Url;

@@ -550,6 +550,7 @@ impl BrowserApp {
                 None
             }
         };
+        let completion_wake = network.completion_wake();
         let mut app = Self {
             activity: render_browser::home::HomeActivity::default(),
             popup: None,
@@ -564,7 +565,7 @@ impl BrowserApp {
             cookies: ProfileCookies::open(profile_directory()),
             storage: ProfileStorage::open(profile_directory()),
             pending_fetches: Vec::new(),
-            compiler: compiler::ScriptCompiler::default(),
+            compiler: compiler::ScriptCompiler::with_wake(completion_wake),
             screenshot: None,
             stylesheet_errors: 0,
             stylesheet_warnings: 0,
@@ -7974,6 +7975,18 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         match event {
             UserEvent::RenderReady => self.poll_render_worker(),
             UserEvent::CompositorReady => self.poll_compositor_worker(),
+            UserEvent::PipelineWake(posted) => {
+                if let Some(posted) = posted {
+                    eprintln!(
+                        "render-browser pipeline-ready delivery_us={}",
+                        posted.elapsed().as_micros()
+                    );
+                }
+                // Clear BEFORE checking queues: an HTTP/CPU producer racing
+                // this drain can post a fresh event for its published result.
+                self.network.completion_wake().begin_drain();
+                self.poll_network();
+            }
         }
     }
 

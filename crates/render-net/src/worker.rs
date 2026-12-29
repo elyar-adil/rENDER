@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -237,12 +237,61 @@ impl Default for NetworkWorkerConfig {
     }
 }
 
+/// A coalesced edge notification for a consumer that drains multiple
+/// asynchronous result queues on one event loop. The caller must publish its
+/// result before notifying, and clear the edge **before** draining queues;
+/// a result arriving during the drain then queues another wake, never loses
+/// a notification. The callback must be nonblocking and not run consumer work.
+#[derive(Clone, Default)]
+pub struct CompletionWake(Option<Arc<CompletionWakeInner>>);
+
+struct CompletionWakeInner {
+    pending: AtomicBool,
+    callback: Box<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for CompletionWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompletionWake").finish_non_exhaustive()
+    }
+}
+
+impl CompletionWake {
+    /// Construct a wake shared by independent transport and CPU producers.
+    #[must_use]
+    pub fn new(callback: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(CompletionWakeInner {
+            pending: AtomicBool::new(false),
+            callback: Box::new(callback),
+        })))
+    }
+
+    /// Notify after result publication, with at most one outstanding edge.
+    /// Default-constructed wakes are inert for callers with no event loop.
+    pub fn notify(&self) {
+        if let Some(inner) = &self.0
+            && !inner.pending.swap(true, Ordering::AcqRel)
+        {
+            (inner.callback)();
+        }
+    }
+
+    /// A consumer handling the posted event calls this BEFORE inspecting
+    /// queues, not after. Producers racing the drain can post a fresh edge.
+    pub fn begin_drain(&self) {
+        if let Some(inner) = &self.0 {
+            inner.pending.store(false, Ordering::Release);
+        }
+    }
+}
+
 /// Background transport dispatcher backed by a bounded shared worker pool.
 /// Submitting work never performs network I/O on the caller's thread.
 #[derive(Clone, Debug)]
 pub struct NetworkWorker {
     _clients: Arc<()>,
     events: SyncSender<Event>,
+    wake: CompletionWake,
     /// The same transport handle the worker threads use. Keeping it here lets
     /// the UI replace the proxy without restarting the pool.
     transport: Arc<HttpTransport>,
@@ -268,6 +317,20 @@ impl NetworkWorker {
     pub fn start_with_config(
         transport: HttpTransport,
         config: NetworkWorkerConfig,
+    ) -> io::Result<Self> {
+        Self::start_with_config_and_wake(transport, config, CompletionWake::default())
+    }
+
+    /// Starts a bounded pool whose result deliveries wake an optional
+    /// consumer event loop. The callback runs after result publication.
+    ///
+    /// # Errors
+    /// Returns an invalid-input error for zero limits, or an operating-system
+    /// thread creation error when a worker cannot be started.
+    pub fn start_with_config_and_wake(
+        transport: HttpTransport,
+        config: NetworkWorkerConfig,
+        wake: CompletionWake,
     ) -> io::Result<Self> {
         if config.worker_count == 0 {
             return Err(io::Error::new(
@@ -297,6 +360,7 @@ impl NetworkWorker {
         let dispatcher_runtime = Arc::clone(&runtime);
         let clients = Arc::new(());
         let client_count = Arc::downgrade(&clients);
+        let dispatcher_wake = wake.clone();
         thread::Builder::new()
             .name("render-net-dispatch".into())
             .spawn(move || {
@@ -304,6 +368,7 @@ impl NetworkWorker {
                     clients: client_count,
                     receiver,
                     runtime: dispatcher_runtime,
+                    wake: dispatcher_wake,
                 }
                 .run();
             })?;
@@ -333,8 +398,15 @@ impl NetworkWorker {
         Ok(Self {
             events,
             transport,
+            wake,
             _clients: clients,
         })
+    }
+
+    /// Clone the same result edge for independent parser/preparation workers.
+    #[must_use]
+    pub fn completion_wake(&self) -> CompletionWake {
+        self.wake.clone()
     }
 
     /// Replaces the proxy used by subsequent requests.
@@ -699,6 +771,7 @@ struct Scheduler {
     operations: HashMap<OperationId, Operation>,
     ready: VecDeque<OperationId>,
     waiting: VecDeque<Command>,
+    completion_ready: bool,
 }
 
 impl Scheduler {
@@ -709,6 +782,7 @@ impl Scheduler {
     fn accept(&mut self, runtime: &Arc<Runtime>, command: Command) {
         if self.waiting.len() >= runtime.queue_capacity {
             command.reject(FetchError::Transport(QUEUE_FULL_MESSAGE.into()));
+            self.completion_ready = true;
             return;
         }
         if self.waiting.is_empty()
@@ -747,6 +821,7 @@ impl Scheduler {
             } => {
                 if cancel.is_cancelled() {
                     let _ignored = response.send(Err(FetchError::Cancelled));
+                    self.completion_ready = true;
                     return;
                 }
                 self.operations.insert(
@@ -774,10 +849,12 @@ impl Scheduler {
                         .map(|_| Err(FetchError::Cancelled))
                         .collect();
                     let _ignored = response.send(results);
+                    self.completion_ready = true;
                     return;
                 }
                 if requests.is_empty() {
                     let _ignored = response.send(Vec::new());
+                    self.completion_ready = true;
                     return;
                 }
                 self.operations.insert(
@@ -800,6 +877,7 @@ impl Scheduler {
         for id in cancelled {
             if let Some(operation) = self.operations.remove(&id) {
                 operation.cancel();
+                self.completion_ready = true;
             }
         }
         self.ready.retain(|id| self.operations.contains_key(id));
@@ -807,6 +885,7 @@ impl Scheduler {
         for command in self.waiting.drain(..) {
             if command.is_cancelled() {
                 command.reject(FetchError::Cancelled);
+                self.completion_ready = true;
             } else {
                 waiting.push_back(command);
             }
@@ -838,6 +917,7 @@ impl Scheduler {
         for id in &expired {
             if let Some(Operation::Batch(batch)) = self.operations.remove(id) {
                 batch.finish();
+                self.completion_ready = true;
             }
         }
         self.ready.retain(|id| self.operations.contains_key(id));
@@ -888,6 +968,7 @@ impl Scheduler {
                             continue;
                         };
                         batch.finish();
+                        self.completion_ready = true;
                     }
                 },
             }
@@ -906,6 +987,7 @@ impl Scheduler {
                     return;
                 };
                 let _ignored = operation.response.send(completion.result);
+                self.completion_ready = true;
             }
             Operation::Batch(batch) => {
                 let Some(index) = completion.index else {
@@ -919,6 +1001,7 @@ impl Scheduler {
                         return;
                     };
                     batch.finish();
+                    self.completion_ready = true;
                 } else if !batch.pending.is_empty() {
                     self.ready.push_back(completion.operation_id);
                 }
@@ -926,7 +1009,14 @@ impl Scheduler {
         }
     }
 
+    fn notify_ready(&mut self, wake: &CompletionWake) {
+        if std::mem::take(&mut self.completion_ready) {
+            wake.notify();
+        }
+    }
+
     fn stop_all(&mut self) {
+        self.completion_ready |= !self.operations.is_empty() || !self.waiting.is_empty();
         for (_, operation) in self.operations.drain() {
             operation.stop();
         }
@@ -941,6 +1031,7 @@ struct Dispatcher {
     clients: std::sync::Weak<()>,
     receiver: Receiver<Event>,
     runtime: Arc<Runtime>,
+    wake: CompletionWake,
 }
 
 impl Dispatcher {
@@ -949,6 +1040,7 @@ impl Dispatcher {
             receiver,
             runtime,
             clients,
+            wake,
         } = self;
         let mut scheduler = Scheduler::default();
         loop {
@@ -958,8 +1050,10 @@ impl Dispatcher {
             if !scheduler.schedule(&runtime.jobs) {
                 scheduler.stop_all();
                 runtime.jobs.close();
+                scheduler.notify_ready(&wake);
                 return;
             }
+            scheduler.notify_ready(&wake);
             match receiver.recv_timeout(CANCELLATION_POLL_INTERVAL) {
                 Ok(Event::Command(command)) => scheduler.accept(&runtime, *command),
                 Ok(Event::Completion(completion)) => scheduler.complete(*completion),
@@ -977,6 +1071,7 @@ impl Dispatcher {
                 Err(RecvTimeoutError::Disconnected) => {
                     scheduler.stop_all();
                     runtime.jobs.close();
+                    scheduler.notify_ready(&wake);
                     return;
                 }
             }
@@ -1042,6 +1137,100 @@ mod tests {
     }
 
     #[test]
+    fn result_edges_coalesce_concurrent_bursts_and_rearm_before_draining() {
+        let (event, events) = mpsc::channel();
+        let wake = super::CompletionWake::new(move || {
+            let _ = event.send(());
+        });
+        let (result, results) = mpsc::channel();
+        std::thread::scope(|scope| {
+            for worker in 0..8 {
+                let wake = wake.clone();
+                let result = result.clone();
+                scope.spawn(move || {
+                    for index in 0..128 {
+                        result.send((worker, index)).unwrap();
+                        wake.notify();
+                    }
+                });
+            }
+        });
+        assert_eq!(events.try_recv(), Ok(()));
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+        wake.begin_drain();
+        // A producer publishing during the drain must get another edge.
+        result.send((8, 0)).unwrap();
+        wake.notify();
+        let mut completed: Vec<_> = results.try_iter().collect();
+        completed.sort_unstable();
+        assert_eq!(completed.len(), 1025);
+        assert_eq!(completed.last(), Some(&(8, 0)));
+        assert_eq!(events.try_recv(), Ok(()));
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+        wake.begin_drain();
+        assert_eq!(results.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn actual_held_http_wakes_only_after_the_result_has_been_published() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+        let (event, events) = mpsc::channel();
+        let wake = super::CompletionWake::new(move || {
+            let _ = event.send(());
+        });
+        let worker = super::NetworkWorker::start_with_config_and_wake(
+            crate::HttpTransport::with_http_proxy(crate::FetchConfig::default(), None),
+            super::NetworkWorkerConfig {
+                worker_count: 1,
+                ..Default::default()
+            },
+            wake.clone(),
+        )
+        .unwrap();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/doc", server.local_addr().unwrap())).unwrap();
+        let (started, held) = mpsc::channel();
+        let (release, waiting) = mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = server.accept().unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            drop(reader);
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nfirst",
+                )
+                .unwrap();
+            socket.flush().unwrap();
+            started.send(()).unwrap();
+            waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+            socket.write_all(b"tail").unwrap();
+        });
+        let handle = worker.submit(FetchRequest::get(url));
+        held.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert!(handle.try_recv().is_err());
+        release.send(()).unwrap();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        wake.begin_drain();
+        let response = handle
+            .try_recv()
+            .expect("wake is after result publication")
+            .unwrap();
+        assert_eq!(response.body, b"firsttail");
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
+        peer.join().unwrap();
+    }
+
+    #[test]
     fn scheduler_parks_operations_until_permits_free_and_rejects_only_a_full_queue() {
         let runtime = Arc::new(Runtime::new(1, 1));
         let mut scheduler = Scheduler::default();
@@ -1066,6 +1255,15 @@ mod tests {
             Err(FetchError::Transport(QUEUE_FULL_MESSAGE.into()))
         );
         assert_eq!(runtime.operations.load(Ordering::Acquire), 1);
+        let (event, events) = mpsc::channel();
+        let wake = super::CompletionWake::new(move || {
+            let _ = event.send(());
+        });
+        scheduler.notify_ready(&wake);
+        assert_eq!(events.try_recv(), Ok(()));
+        wake.begin_drain();
+        scheduler.notify_ready(&wake);
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Empty));
 
         scheduler.operations.clear();
         scheduler.promote_waiting(&runtime);

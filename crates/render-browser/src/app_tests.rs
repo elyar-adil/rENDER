@@ -1323,6 +1323,33 @@ fn large_script_compiles_off_thread_and_is_discarded_on_navigation() {
 }
 
 #[test]
+fn actual_large_script_compilation_wakes_after_publication() {
+    let (mut app, tab) = headless_app_with("<title>Old</title><script src='bundle.js'></script>");
+    let (event, events) = std::sync::mpsc::channel();
+    let wake = render_net::CompletionWake::new(move || {
+        let _ = event.send(());
+    });
+    app.compiler = crate::app::compiler::ScriptCompiler::with_wake(wake.clone());
+    app.pages.get_mut(&tab).unwrap().styles_resolved = true;
+    app.start_classic_scripts(tab);
+    let pending = app.pages[&tab].pending_scripts.as_ref().unwrap();
+    let body = format!("/*{}*/ document.title = 'Awakened';", "x".repeat(75_000));
+    let response = script_response(&pending.plan, &body);
+    app.finish_classic_scripts(tab, vec![Ok(response)]);
+    assert!(app.pages[&tab].compiling_scripts.is_some());
+    events.recv_timeout(Duration::from_secs(10)).unwrap();
+    wake.begin_drain();
+    assert_eq!(app.pages[&tab].navigation.committed().title, "Old");
+    // This single drain must see the already-published compiled batch. There
+    // is no sleep, polling loop or test-only direct script execution.
+    app.poll_compiler();
+    assert!(app.pages[&tab].compiling_scripts.is_none());
+    assert_eq!(app.pages[&tab].navigation.committed().title, "Awakened");
+    assert_eq!(events.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty));
+    eprintln!("PIPELINE_READY_CANONICAL_SCRIPT exact_compiled_batch_before_event=true");
+}
+
+#[test]
 fn script_fetches_run_before_stylesheets_and_execution_waits_for_them() {
     let html = "<!doctype html><html><head><title>Static</title>\
                    <link rel=\"stylesheet\" href=\"sheet.css\">\

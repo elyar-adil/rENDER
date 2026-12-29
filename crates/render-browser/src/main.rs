@@ -30,6 +30,7 @@ use render_net::FetchConfig;
 use render_net::HttpProxyConfig;
 use render_net::HttpTransport;
 use render_net::NetworkWorker;
+use render_net::{CompletionWake, NetworkWorkerConfig};
 use std::sync::Arc;
 use winit::event_loop::ControlFlow;
 use winit::event_loop::EventLoop;
@@ -48,6 +49,7 @@ const BACKGROUND_PAGE_TURN_BUDGET: usize = 2;
 enum UserEvent {
     RenderReady,
     CompositorReady,
+    PipelineWake(Option<std::time::Instant>),
 }
 
 fn main() {
@@ -127,7 +129,17 @@ fn browser_main() -> Result<(), String> {
             }
         }
     };
-    let network = NetworkWorker::start(transport).map_err(|error| error.to_string())?;
+    let wake = CompletionWake::new({
+        let proxy = event_loop.create_proxy();
+        let trace = std::env::var_os("RENDER_PIPELINE_WAKE_TRACE").is_some();
+        move || {
+            let posted = trace.then(std::time::Instant::now);
+            let _event_loop_closed = proxy.send_event(UserEvent::PipelineWake(posted));
+        }
+    });
+    let network =
+        NetworkWorker::start_with_config_and_wake(transport, NetworkWorkerConfig::default(), wake)
+            .map_err(|error| error.to_string())?;
     let render_worker = start_render_worker(Arc::clone(&fonts), event_loop.create_proxy())
         .map_err(|error| error.to_string())?;
     let presenter = shared_presenter();

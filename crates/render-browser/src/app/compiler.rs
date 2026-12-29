@@ -4,6 +4,7 @@ use super::{
     BrowserApp, FetchResult, ModulePhase, RuntimeLimits, ScriptBatchPreparation, ScriptFetchPlan,
 };
 use render_browser::scripts::prepare_script_sources_with_resources;
+use render_net::CompletionWake;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
 
 type Compiled = (ScriptFetchPlan, ScriptBatchPreparation);
@@ -38,17 +39,23 @@ impl CompileJob {
 }
 
 #[derive(Default)]
-pub(crate) struct ScriptCompiler(Option<SyncSender<Request>>);
+pub(crate) struct ScriptCompiler(Option<SyncSender<Request>>, CompletionWake);
 
 impl ScriptCompiler {
-    fn start() -> Option<SyncSender<Request>> {
+    pub(crate) fn with_wake(wake: CompletionWake) -> Self {
+        Self(None, wake)
+    }
+
+    fn start(wake: CompletionWake) -> Option<SyncSender<Request>> {
         let (sender, jobs) = mpsc::sync_channel::<Request>(2);
         std::thread::Builder::new()
             .name("script-compiler".to_owned())
             .stack_size(64 * 1024 * 1024)
             .spawn(move || {
                 for (job, reply) in jobs {
-                    let _ = reply.send(job.run());
+                    if reply.send(job.run()).is_ok() {
+                        wake.notify();
+                    }
                 }
             })
             .ok()?;
@@ -72,7 +79,7 @@ impl ScriptCompiler {
             return Err(job);
         }
         if self.0.is_none() {
-            self.0 = Self::start();
+            self.0 = Self::start(self.1.clone());
         }
         let Some(sender) = &self.0 else {
             return Err(job);
