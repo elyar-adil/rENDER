@@ -82,7 +82,7 @@ use render_browser::compositor::CompositorScroll;
 use render_browser::compositor::CompositorWorker;
 use render_browser::compositor::PlatformPresenter;
 use render_browser::compositor::SharedPresenter;
-use render_browser::compositor::present_page;
+use render_browser::compositor::present_owned_page;
 use render_browser::cors;
 use render_browser::editor::AddressCommand;
 use render_browser::editor::AddressEditor;
@@ -1389,7 +1389,7 @@ impl BrowserApp {
             && self.address_menu.is_none();
         let present_time = if can_present {
             self.layout.as_ref().and_then(|layout| {
-                present_page(&self.presenter, &frame.surface, (0, layout.chrome_height))
+                present_owned_page(&self.presenter, frame.surface, (0, layout.chrome_height))
             })
         } else {
             None
@@ -1405,9 +1405,9 @@ impl BrowserApp {
         }
         if active {
             if present_time.is_some() {
-                // The accepted page was presented without touching chrome.
-                // Refresh the CPU window lazily as before, avoiding a second
-                // full-window pass for pixels already shown by the platform.
+                // The accepted page was presented or accepted by the native
+                // presenter without touching chrome. Refresh the CPU window
+                // lazily, avoiding a second full-window composition.
                 self.cpu_frame_stale = true;
             } else {
                 if let Some(size) = self.window.as_ref().map(|window| window.inner_size()) {

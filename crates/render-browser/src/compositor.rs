@@ -93,6 +93,21 @@ pub trait PlatformPresenter: Send {
         origin_x: u32,
         origin_y: u32,
     ) -> Result<Duration, String>;
+
+    /// Accepts ownership of an already accepted page raster. Synchronous
+    /// presenters may use the existing borrowed surface implementation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform's present or admission failure text.
+    fn present_page_owned(
+        &mut self,
+        page: Surface,
+        origin_x: u32,
+        origin_y: u32,
+    ) -> Result<Duration, String> {
+        self.present_page(&page, origin_x, origin_y)
+    }
 }
 
 /// The platform presenter slot owned by the browser shell.
@@ -256,6 +271,23 @@ pub fn present_page(
     (!sink.needs_present_retry()).then_some(elapsed)
 }
 
+/// Transfers an accepted page raster to a presenter without cloning it.
+///
+/// A synchronous sink consumes it during the call; a bounded asynchronous
+/// sink can instead accept ownership. A refused update uses the shell's
+/// complete-window redraw path.
+#[must_use]
+pub fn present_owned_page(
+    presenter: &SharedPresenter,
+    page: Surface,
+    origin: (u32, u32),
+) -> Option<Duration> {
+    let mut presenter = presenter.lock().unwrap_or_else(PoisonError::into_inner);
+    let sink = presenter.as_mut()?;
+    let elapsed = sink.present_page_owned(page, origin.0, origin.1).ok()?;
+    (!sink.needs_present_retry()).then_some(elapsed)
+}
+
 struct WorkerRasterControl<'a> {
     cancellation: &'a RenderCancellation,
     #[cfg(test)]
@@ -321,6 +353,7 @@ mod tests {
         *presenter.lock().expect("presenter") = Some(Box::new(SkippingSink));
         let page = Surface::new(2, 2, Color::rgb(1, 2, 3));
         assert_eq!(super::present_page(&presenter, &page, (0, 0)), None);
+        assert_eq!(super::present_owned_page(&presenter, page, (0, 0)), None);
     }
 
     #[derive(Default)]

@@ -262,13 +262,52 @@ impl GpuPresenter {
         }
     }
 
-    fn upload_and_present(&mut self) -> Result<(), String> {
-        let width = self.width;
-        let height = self.height;
-        if width == 0 || height == 0 || self.base.len() != frame_pixels(width, height)? {
-            return Err("GPU base frame and surface sizes differ".to_owned());
+    fn prepare_full_frame(
+        &mut self,
+        frame: &[u32],
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let expected = frame_pixels(width, height)?;
+        if frame.len() != expected {
+            return Err(format!(
+                "the window frame has {} pixels but {width}x{height} needs {expected}",
+                frame.len()
+            ));
         }
-        fill_rgba(&self.base, width, height, &mut self.rgba)?;
+        self.resize(width, height)?;
+        self.base.clear();
+        self.base.extend_from_slice(frame);
+        self.width = width;
+        self.height = height;
+        fill_rgba(&self.base, width, height, &mut self.rgba)
+    }
+
+    /// Presents one complete chrome/frame base, replacing its page rectangle
+    /// with the latest owned page raster before the single native submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns a frame size, upload, or platform presentation failure.
+    pub fn present_full_with_page(
+        &mut self,
+        frame: &[u32],
+        width: u32,
+        height: u32,
+        page: &Surface,
+        origin: (u32, u32),
+    ) -> Result<(), String> {
+        self.prepare_full_frame(frame, width, height)?;
+        let row_bytes = rgba_row_bytes(width)?;
+        write_page_rgba(
+            &mut self.rgba,
+            row_bytes,
+            width,
+            height,
+            page,
+            origin.0,
+            origin.1,
+        )?;
         self.upload_rgba_region(0, 0, width, height)
     }
 
@@ -284,8 +323,11 @@ impl GpuPresenter {
         width: u32,
         height: u32,
     ) -> Result<(), String> {
+        let Some(frame) = self.acquire_drawable()? else {
+            return Ok(());
+        };
         self.upload_region(origin_x, origin_y, width, height)?;
-        self.present_texture()
+        self.present_texture(frame)
     }
 
     /// Converts and uploads one rectangle, without presenting.
@@ -357,8 +399,9 @@ impl GpuPresenter {
         Ok(())
     }
 
-    /// Draws the uploaded texture and hands the swapchain image to the window.
-    fn present_texture(&mut self) -> Result<(), String> {
+    /// Acquire before staging writes, so retries for an unavailable drawable
+    /// cannot accumulate unsent GPU upload allocations.
+    fn acquire_drawable(&mut self) -> Result<Option<wgpu::SurfaceTexture>, String> {
         let Some(frame) = self.acquire_frame()? else {
             // A minimized/initially occluded window may not hand out a
             // drawable. Keep the pending state so a static first frame is
@@ -371,8 +414,13 @@ impl GpuPresenter {
                     self.skipped_frames, self.presented_frames
                 );
             }
-            return Ok(());
+            return Ok(None);
         };
+        Ok(Some(frame))
+    }
+
+    /// Draws the uploaded texture and hands the swapchain image to the window.
+    fn present_texture(&mut self, frame: wgpu::SurfaceTexture) -> Result<(), String> {
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -699,6 +747,9 @@ impl PlatformPresenter for GpuPresenter {
         {
             return self.present_full(frame, width, height);
         }
+        let Some(drawable) = self.acquire_drawable()? else {
+            return Ok(());
+        };
         for &(x, y, region_width, region_height) in damage {
             let right = x.saturating_add(region_width).min(width);
             let bottom = y.saturating_add(region_height).min(height);
@@ -751,23 +802,12 @@ impl PlatformPresenter for GpuPresenter {
             }
             self.upload_region(x, y, region_width, region_height)?;
         }
-        self.present_texture()
+        self.present_texture(drawable)
     }
 
     fn present_full(&mut self, frame: &[u32], width: u32, height: u32) -> Result<(), String> {
-        let expected = frame_pixels(width, height)?;
-        if frame.len() != expected {
-            return Err(format!(
-                "the window frame has {} pixels but {width}x{height} needs {expected}",
-                frame.len()
-            ));
-        }
-        self.resize(width, height)?;
-        self.base.clear();
-        self.base.extend_from_slice(frame);
-        self.width = width;
-        self.height = height;
-        self.upload_and_present()
+        self.prepare_full_frame(frame, width, height)?;
+        self.upload_rgba_region(0, 0, width, height)
     }
 
     fn present_page(
