@@ -773,8 +773,10 @@ impl CompositorCache {
                 }
             }
         }
-        state.stats.frames = state.stats.frames.saturating_add(1);
-        state.stats.last_frame_bands = last_frame_bands;
+        if !control.is_some_and(RasterControl::is_cancelled) {
+            state.stats.frames = state.stats.frames.saturating_add(1);
+            state.stats.last_frame_bands = last_frame_bands;
+        }
         state.stats.cached_bands = u32::try_from(state.bands.entries.len()).unwrap_or(u32::MAX);
         state.stats.cached_bytes = state.bands.bytes;
         state.stats.evicted_bands = state.bands.evictions;
@@ -1021,9 +1023,8 @@ impl CompositorCache {
                     )
                 } else if space == PaintCoordinateSpace::Viewport && transform.is_identity() {
                     if control.is_none() {
-                        Ok(CpuRasterizer.rasterize_fixed_identity_slice(
-                            items, band_size, glyphs, images,
-                        ))
+                        Ok(CpuRasterizer
+                            .rasterize_fixed_identity_slice(items, band_size, glyphs, images))
                     } else {
                         CpuRasterizer.rasterize_fixed_identity_slice_controlled(
                             items, band_size, glyphs, images, control,
@@ -2065,6 +2066,7 @@ mod tests {
         );
         assert!(cancellation.0.load(Ordering::Relaxed) > 12);
         let interrupted = cache.stats();
+        assert_eq!(interrupted.frames, 0);
         assert_eq!(interrupted.bands_rasterized, 0);
         assert_eq!(interrupted.cached_bands, 0);
         assert_eq!(interrupted.cached_bytes, 0);
@@ -2074,7 +2076,10 @@ mod tests {
             .expect("ordinary document root is compositable");
         let expected = fresh.render(PhysicalPoint::default(), &NoGlyphMasks, None, None);
         assert_eq!(retried, expected);
-        assert_eq!(cache.stats().bands_rasterized, fresh.stats().bands_rasterized);
+        assert_eq!(
+            cache.stats().bands_rasterized,
+            fresh.stats().bands_rasterized
+        );
         assert_eq!(cache.stats().cached_bytes, fresh.stats().cached_bytes);
         assert!(cache.stats().cached_bands > 0);
     }

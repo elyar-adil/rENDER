@@ -2017,10 +2017,17 @@ impl<'a> RasterState<'a> {
             .filter(|shadow| shadow.run == item.id.fragment_hint)
         {
             self.paint_text_shadow(item, shadow, run, glyphs, offset);
+            if self.was_cancelled() {
+                return;
+            }
         }
         let clip = self.current_clip();
         let control = self.control;
         for glyph in &run.glyphs {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                self.cancelled = true;
+                return;
+            }
             let Some(mask) = glyphs.shared_mask(run.font, glyph.glyph, run.font_size) else {
                 self.diagnostics.push(RasterDiagnostic {
                     item: item.id,
@@ -2170,6 +2177,10 @@ impl<'a> RasterState<'a> {
         }
         let mut layer = Surface::new(width, height, Color::TRANSPARENT);
         for glyph in &run.glyphs {
+            if self.is_cancelled() {
+                self.cancelled = true;
+                return;
+            }
             let Some(mask) = glyphs.shared_mask(run.font, glyph.glyph, run.font_size) else {
                 self.diagnostics.push(RasterDiagnostic {
                     item: item.id,
@@ -2195,13 +2206,17 @@ impl<'a> RasterState<'a> {
                 return;
             }
         }
-        blur_alpha(&mut layer, shadow.blur_radius);
+        if !blur_alpha(&mut layer, shadow.blur_radius, self.control) {
+            self.cancelled = true;
+            return;
+        }
         let left = floor_to_u32(visible.origin.x);
         let top = floor_to_u32(visible.origin.y);
         let right = ceil_to_u32(visible.right()).min(self.width);
         let bottom = ceil_to_u32(visible.bottom()).min(self.height);
         for y in top..bottom {
             if self.is_cancelled() {
+                self.cancelled = true;
                 return;
             }
             let clip = self.current_clip();
@@ -3844,7 +3859,9 @@ fn paint_box_shadow(
             mask[row + x] = clamped_rounded_u8(coverage * 255.0);
         }
     }
-    blur_alpha_channel(&mut mask, mask_width, mask_height, radius, true);
+    if !blur_alpha_channel(&mut mask, mask_width, mask_height, radius, true, control) {
+        return false;
+    }
 
     let mask_height_i64 = i64::try_from(mask_height).unwrap_or(i64::MAX);
     let mask_width_i64 = i64::try_from(mask_width).unwrap_or(i64::MAX);
@@ -4599,29 +4616,36 @@ fn blur_radius_in_pixels(radius: f32) -> i32 {
 /// matches a single box of `sqrt(3) * sigma`; three passes make the kernel
 /// close enough to Gaussian for a shadow while staying separable, so the cost
 /// stays linear in the area.
-fn blur_alpha(surface: &mut Surface, blur_radius: f32) {
+fn blur_alpha(
+    surface: &mut Surface,
+    blur_radius: f32,
+    control: Option<&dyn RasterControl>,
+) -> bool {
     if !blur_radius.is_finite() || blur_radius <= 0.0 {
-        return;
+        return !control.is_some_and(RasterControl::is_cancelled);
     }
     let sigma = blur_radius / 2.0;
     let box_width = (3.0_f32).sqrt() * sigma;
     if box_width < 1.0 {
-        return;
+        return !control.is_some_and(RasterControl::is_cancelled);
     }
     let radius = blur_radius_in_pixels(box_width / 2.0);
     let Ok(radius) = usize::try_from(radius) else {
-        return;
+        return !control.is_some_and(RasterControl::is_cancelled);
     };
     if radius < 1 {
-        return;
+        return !control.is_some_and(RasterControl::is_cancelled);
     }
     let width = usize::try_from(surface.width()).unwrap_or(0);
     let height = usize::try_from(surface.height()).unwrap_or(0);
     let mut alpha: Vec<u8> = surface.pixels.iter().map(|pixel| pixel.alpha).collect();
-    blur_alpha_channel(&mut alpha, width, height, radius, false);
+    if !blur_alpha_channel(&mut alpha, width, height, radius, false, control) {
+        return false;
+    }
     for (pixel, value) in surface.pixels.iter_mut().zip(alpha) {
         pixel.alpha = value;
     }
+    !control.is_some_and(RasterControl::is_cancelled)
 }
 
 /// Three separable box-blur passes over a single-channel coverage buffer.
@@ -4636,9 +4660,10 @@ fn blur_alpha_channel(
     height: usize,
     radius: usize,
     zero_padding: bool,
-) {
+    control: Option<&dyn RasterControl>,
+) -> bool {
     if radius == 0 || width == 0 || height == 0 || alpha.len() < width.saturating_mul(height) {
-        return;
+        return !control.is_some_and(RasterControl::is_cancelled);
     }
     let window = radius.saturating_mul(2).saturating_add(1);
     // A fixed full-window denominator can be applied with a reciprocal, which
@@ -4652,6 +4677,9 @@ fn blur_alpha_channel(
     let mut line = vec![0_u8; alpha.len()];
     for _ in 0..3 {
         for y in 0..height {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
             let base = y * width;
             blur_alpha_row(
                 &alpha[base..base + width],
@@ -4661,6 +4689,9 @@ fn blur_alpha_channel(
             );
         }
         for x in 0..width {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
             let first_high = radius.min(height - 1);
             let mut sum = 0_u64;
             for y in 0..=first_high {
@@ -4683,6 +4714,7 @@ fn blur_alpha_channel(
             }
         }
     }
+    !control.is_some_and(RasterControl::is_cancelled)
 }
 
 /// One horizontally separable box-blur pass over one row.
@@ -6722,6 +6754,51 @@ mod tests {
         RasterCancelled, Surface, paint_box_shadow, paint_box_shadow_analytic,
         sample_image_bilinear,
     };
+
+    #[test]
+    fn box_blur_interrupts_between_rows_and_columns_without_changing_complete_output() {
+        struct StopAfter(AtomicUsize);
+        impl RasterControl for StopAfter {
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed) >= 70
+            }
+        }
+        let original: Vec<u8> = (0..64 * 64)
+            .map(|index| u8::try_from(index % 211).expect("test alpha"))
+            .collect();
+        for zero_padding in [false, true] {
+            let mut expected = original.clone();
+            assert!(super::blur_alpha_channel(
+                &mut expected,
+                64,
+                64,
+                9,
+                zero_padding,
+                None,
+            ));
+            let mut interrupted = original.clone();
+            let control = StopAfter(AtomicUsize::new(0));
+            assert!(!super::blur_alpha_channel(
+                &mut interrupted,
+                64,
+                64,
+                9,
+                zero_padding,
+                Some(&control),
+            ));
+            assert_eq!(control.0.load(Ordering::Relaxed), 71);
+            let mut retried = original.clone();
+            assert!(super::blur_alpha_channel(
+                &mut retried,
+                64,
+                64,
+                9,
+                zero_padding,
+                Some(&NoRasterCancellation),
+            ));
+            assert_eq!(retried, expected);
+        }
+    }
 
     fn assert_surface_bytes_eq(actual: &Surface, expected: &Surface, context: &str) {
         assert_eq!(

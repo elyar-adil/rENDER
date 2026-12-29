@@ -677,7 +677,9 @@ fn actual_integer_cold_band_is_cancelled_before_cache_publish() {
         .expect("cold band RasterControl checks while rasterizing");
     let start = Instant::now();
     worker.cancel_tab(COLD_CANCEL_TAB);
-    release_tx.send(()).expect("release real integer cancellation");
+    release_tx
+        .send(())
+        .expect("release real integer cancellation");
     let deadline = Instant::now() + Duration::from_secs(10);
     while worker.is_tab_busy(COLD_CANCEL_TAB) {
         assert!(worker.drain_latest().is_empty());
@@ -689,6 +691,7 @@ fn actual_integer_cold_band_is_cancelled_before_cache_publish() {
     }
     let settle = start.elapsed();
     assert!(worker.drain_latest().is_empty());
+    assert_eq!(scene.cache.stats().frames, 0);
     assert_eq!(scene.cache.stats().bands_rasterized, 0);
     assert_eq!(scene.cache.stats().cached_bands, 0);
     assert_eq!(scene.cache.stats().cached_bytes, 0);
