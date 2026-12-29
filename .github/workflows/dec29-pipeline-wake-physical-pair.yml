@@ -1,0 +1,56 @@
+name: Actual coalesced pipeline wake native latency pair
+on:
+  push:
+    branches: [validation/dec29-pipeline-wake-physical-pair]
+permissions:
+  contents: read
+jobs:
+  exact-native-pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+      - name: Build verified exact desktop baseline and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline=58cd64a2ccf6e917b7b0eed3ff1218cf06238254
+          candidate=057011c983a5af1094a9e21bee78c6c9db2d007e
+          test "$(git rev-parse HEAD^1)" = "$candidate"
+          test "$(git rev-parse "$baseline^{tree}")" = 1c6ebecebb4067748a3e1f8c889ec66c7a78eab2
+          test "$(git rev-parse "$candidate^{tree}")" = 6ed9be40577215384caf56712ca6609ada31384e
+          test "$(git diff --name-only HEAD^1 HEAD | sort)" = "$(printf '%s\n' .github/workflows/dec29-pipeline-wake-physical-pair.yml tools/validation/pipeline_wake_pair.py tools/validation/stream_pre_eof_native.py | sort)"
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev xvfb xauth python3-pil python3-xlib fonts-dejavu-core fonts-liberation fonts-noto-cjk libxkbcommon-x11-0 libx11-xcb1 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers
+          mkdir -p "$RUNNER_TEMP/wake-evidence" "$RUNNER_TEMP/wake-binaries"
+          git worktree add --detach "$RUNNER_TEMP/wake-source" "$baseline"
+          printf 'baseline=%s\nbaseline_tree=%s\ncandidate=%s\ncandidate_tree=%s\nvalidator=%s\n' "$baseline" 1c6ebecebb4067748a3e1f8c889ec66c7a78eab2 "$candidate" 6ed9be40577215384caf56712ca6609ada31384e "$GITHUB_SHA" > "$RUNNER_TEMP/wake-evidence/provenance.txt"
+          cd "$RUNNER_TEMP/wake-source"
+          for variant in base new; do
+            if [ "$variant" = new ]; then git checkout --detach "$candidate"; fi
+            test -z "$(git status --porcelain --untracked-files=all)"
+            CARGO_TARGET_DIR="$RUNNER_TEMP/wake-target" cargo build --locked --release -p render-browser --bin render-browser 2>&1 | tee "$RUNNER_TEMP/wake-evidence/$variant-build.log"
+            cp "$RUNNER_TEMP/wake-target/release/render-browser" "$RUNNER_TEMP/wake-binaries/$variant"
+            sha256sum "$RUNNER_TEMP/wake-binaries/$variant" >> "$RUNNER_TEMP/wake-evidence/provenance.txt"
+            test -z "$(git status --porcelain --untracked-files=all)"
+          done
+      - name: ABBA BAAB same held HTTP real native pixels and completion delivery
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 "$GITHUB_WORKSPACE/tools/validation/pipeline_wake_pair.py" "$RUNNER_TEMP/wake-binaries/base" "$RUNNER_TEMP/wake-binaries/new" "$GITHUB_WORKSPACE/tools/validation/stream_pre_eof_native.py" "$RUNNER_TEMP/wake-evidence" | tee "$RUNNER_TEMP/wake-evidence/paired.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pipeline-completion-wake-physical-pair
+          path: ${{ runner.temp }}/wake-evidence
+          retention-days: 14
