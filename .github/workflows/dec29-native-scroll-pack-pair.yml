@@ -1,0 +1,57 @@
+name: Exact native wheel packed predictor paired comparison
+on:
+  push:
+    branches: [validation/dec29-native-scroll-pack-pair]
+jobs:
+  actual-native-scroll:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Proven native test runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth x11-utils libxtst6 xdotool imagemagick python3-xlib python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'from PIL import Image; from Xlib.ext import xtest'
+      - name: Exact baseline and source with identical native stage measurement
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/native-scroll-pair"
+          mkdir -p "$E"
+          cp tools/validation/native_scroll_pack.py "$E/oracle.py"
+          cp tools/validation/native_scroll_pack_trace.py "$E/trace.py"
+          cp tools/validation/native_scroll_pack_pair.py "$E/pair.py"
+          BASE=10f1325d2c64fec1fad4142542df208afc083a56
+          NEW=e1526b04522708855ad62c7eb467197a4309c48a
+          git fetch --depth=1 origin "$BASE" "$NEW"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/native-scroll-pair-target"
+          export CARGO_BUILD_JOBS=2
+          for label in base new; do
+            if [ "$label" = base ]; then ref=$BASE; tree=cadc33bd6f730b09ffc7b675647c2f6bed3c237f; else ref=$NEW; tree=8099c7c2d49915ff0927d20749c64ae24de3784a; fi
+            git checkout --detach "$ref"
+            test "$(git rev-parse HEAD^{tree})" = "$tree"
+            python "$E/trace.py" "$label"
+            test "$(git diff --name-only | wc -l)" = 3
+            git diff --binary > "$E/$label-trace.patch"
+            timeout 1800 cargo build --locked --release -p render-browser --bin render-browser
+            cp "$CARGO_TARGET_DIR/release/render-browser" "$E/$label"
+            git restore crates/render-browser/src/app.rs crates/render-browser/src/platform_presenter.rs crates/render-browser/src/gpu_presenter.rs
+          done
+          sha256sum "$E/base" "$E/new" | tee "$E/binary.sha256"
+          /usr/bin/python3 "$E/pair.py" "$E" | tee "$E/pair.log"
+      - name: Preserve native screenshots, exact pixels, stage costs and peak process memory
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-scroll-predictor-paired
+          path: |
+            ${{ runner.temp }}/native-scroll-pair/g*/
+            ${{ runner.temp }}/native-scroll-pair/*.json
+            ${{ runner.temp }}/native-scroll-pair/*.patch
+            ${{ runner.temp }}/native-scroll-pair/*.log
+            ${{ runner.temp }}/native-scroll-pair/*.sha256
+          if-no-files-found: warn
+          retention-days: 14
