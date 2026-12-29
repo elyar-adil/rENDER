@@ -709,6 +709,9 @@ impl CompositorCache {
         let mut last_frame_bands = 0_u32;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for op in &self.ops {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                break;
+            }
             match *op {
                 LayerOp::Segment(index) => {
                     let segment = &self.segments[index];
@@ -1000,37 +1003,52 @@ impl CompositorCache {
                     && !clips.is_empty()
                     && sticky.is_none()
                     && deferred_clip_shapes.is_none();
+                let items = &self.display_list.items()[start..end];
                 let raster = if bake_clips {
                     let inherited = clips
                         .iter()
                         .map(|clip| (clip.shape, clip.space))
                         .collect::<Vec<_>>();
-                    CpuRasterizer.rasterize_item_slice_with_clips(
-                        &self.display_list.items()[start..end],
+                    CpuRasterizer.rasterize_item_slice_controlled(
+                        items,
                         band_size,
                         Color::TRANSPARENT,
                         glyphs,
                         raster_origin,
                         images,
                         &inherited,
+                        control,
                     )
                 } else if space == PaintCoordinateSpace::Viewport && transform.is_identity() {
-                    CpuRasterizer.rasterize_fixed_identity_slice(
-                        &self.display_list.items()[start..end],
-                        band_size,
-                        glyphs,
-                        images,
-                    )
+                    if control.is_none() {
+                        Ok(CpuRasterizer.rasterize_fixed_identity_slice(
+                            items, band_size, glyphs, images,
+                        ))
+                    } else {
+                        CpuRasterizer.rasterize_fixed_identity_slice_controlled(
+                            items, band_size, glyphs, images, control,
+                        )
+                    }
                 } else {
-                    CpuRasterizer.rasterize_item_slice(
-                        &self.display_list.items()[start..end],
+                    CpuRasterizer.rasterize_item_slice_controlled(
+                        items,
                         band_size,
                         Color::TRANSPARENT,
                         glyphs,
                         raster_origin,
                         images,
+                        &[],
+                        control,
                     )
                 };
+                let Ok(raster) = raster else {
+                    // Never insert an interrupted source, even if part of the
+                    // band was painted. The caller rejects the canceled frame.
+                    break;
+                };
+                if control.is_some_and(RasterControl::is_cancelled) {
+                    break;
+                }
                 diagnostics.extend(raster.diagnostics);
                 state.stats.bands_rasterized = state.stats.bands_rasterized.saturating_add(1);
                 rasterized = rasterized.saturating_add(1);
@@ -2010,6 +2028,55 @@ mod tests {
 
     fn list(viewport: PhysicalSize, items: Vec<DisplayItem>) -> DisplayList {
         DisplayList::from_items(DomRevision::default(), viewport, items)
+    }
+
+    #[test]
+    fn cancelled_cold_band_is_not_retained_and_retry_matches_complete_pixels() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancelAfter(AtomicUsize);
+        impl super::RasterControl for CancelAfter {
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed) >= 12
+            }
+        }
+
+        let viewport = PhysicalSize {
+            width: 160.0,
+            height: 160.0,
+        };
+        let items = (0..96)
+            .map(|index| {
+                let x = (index % 12) as f32 * 12.0;
+                let y = (index / 12) as f32 * 18.0;
+                let bounds = PhysicalRect::new(x, y, 10.0, 16.0);
+                item(index, bounds, rect(x, y, 10.0, 16.0, Color::BLACK))
+            })
+            .collect();
+        let display = Arc::new(list(viewport, items));
+        let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+            .expect("ordinary document root is compositable");
+        let cancellation = CancelAfter(AtomicUsize::new(0));
+        let _ = cache.render(
+            PhysicalPoint::default(),
+            &NoGlyphMasks,
+            None,
+            Some(&cancellation),
+        );
+        assert!(cancellation.0.load(Ordering::Relaxed) > 12);
+        let interrupted = cache.stats();
+        assert_eq!(interrupted.bands_rasterized, 0);
+        assert_eq!(interrupted.cached_bands, 0);
+        assert_eq!(interrupted.cached_bytes, 0);
+
+        let retried = cache.render(PhysicalPoint::default(), &NoGlyphMasks, None, None);
+        let fresh = CompositorCache::from_display_list(display, Color::WHITE)
+            .expect("ordinary document root is compositable");
+        let expected = fresh.render(PhysicalPoint::default(), &NoGlyphMasks, None, None);
+        assert_eq!(retried, expected);
+        assert_eq!(cache.stats().bands_rasterized, fresh.stats().bands_rasterized);
+        assert_eq!(cache.stats().cached_bytes, fresh.stats().cached_bytes);
+        assert!(cache.stats().cached_bands > 0);
     }
 
     fn linear_alpha_mask(rect: PhysicalRect) -> MaskLayer {

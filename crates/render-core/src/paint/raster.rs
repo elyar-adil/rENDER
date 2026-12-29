@@ -689,10 +689,20 @@ impl GlyphMaskProvider for FixedGlyphSnapshot<'_> {
 /// The bounds use actual glyph masks (not the CSS line box or nominal
 /// advance), including ink overhang and negative bearings. The cache holds
 /// bounded Arc references only for this raster, and is discarded immediately.
+#[cfg(test)]
 fn fixed_crop_extent<'a>(
     items: &[DisplayItem],
     viewport: PhysicalSize,
     glyphs: &'a dyn GlyphMaskProvider,
+) -> Option<(PhysicalSize, FixedGlyphSnapshot<'a>)> {
+    fixed_crop_extent_with_control(items, viewport, glyphs, None)
+}
+
+fn fixed_crop_extent_with_control<'a>(
+    items: &[DisplayItem],
+    viewport: PhysicalSize,
+    glyphs: &'a dyn GlyphMaskProvider,
+    control: Option<&dyn RasterControl>,
 ) -> Option<(PhysicalSize, FixedGlyphSnapshot<'a>)> {
     const MAX_GLYPHS: usize = 256;
     const MAX_MASK_BYTES: usize = 512 * 1024;
@@ -706,6 +716,9 @@ fn fixed_crop_extent<'a>(
     // looking up a mask. Clips only remove coverage, and a nested identity
     // context at full opacity is an offset-only frame in RasterState.
     for item in items {
+        if control.is_some_and(RasterControl::is_cancelled) {
+            return None;
+        }
         if item.coordinate_space != PaintCoordinateSpace::Viewport {
             return None;
         }
@@ -748,10 +761,16 @@ fn fixed_crop_extent<'a>(
     let mut masks = HashMap::new();
     let mut mask_bytes = 0_usize;
     for item in items {
+        if control.is_some_and(RasterControl::is_cancelled) {
+            return None;
+        }
         let DisplayCommand::GlyphRun(run) = &item.command else {
             continue;
         };
         for glyph in &run.glyphs {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return None;
+            }
             if !glyph.position.x.is_finite() || !glyph.position.y.is_finite() {
                 return None;
             }
@@ -1112,7 +1131,24 @@ impl CpuRasterizer {
         glyphs: &dyn GlyphMaskProvider,
         images: Option<&ImageResources>,
     ) -> CpuRasterOutput {
-        if let Some((extent, masks)) = fixed_crop_extent(items, viewport, glyphs) {
+        self.rasterize_fixed_identity_slice_controlled(items, viewport, glyphs, images, None)
+            .expect("an uncontrolled raster cannot be cancelled")
+    }
+
+    pub(super) fn rasterize_fixed_identity_slice_controlled(
+        self,
+        items: &[DisplayItem],
+        viewport: PhysicalSize,
+        glyphs: &dyn GlyphMaskProvider,
+        images: Option<&ImageResources>,
+        control: Option<&dyn RasterControl>,
+    ) -> Result<CpuRasterOutput, RasterCancelled> {
+        if control.is_some_and(RasterControl::is_cancelled) {
+            return Err(RasterCancelled);
+        }
+        if let Some((extent, masks)) =
+            fixed_crop_extent_with_control(items, viewport, glyphs, control)
+        {
             if raster_profile_enabled() {
                 eprintln!(
                     "render-raster fixed_source full_px={} cropped_px={}",
@@ -1121,22 +1157,26 @@ impl CpuRasterizer {
                     u64::from(ceil_to_u32(extent.width)) * u64::from(ceil_to_u32(extent.height)),
                 );
             }
-            self.rasterize_item_slice(
+            self.rasterize_item_slice_controlled(
                 items,
                 extent,
                 Color::TRANSPARENT,
                 &masks,
                 PhysicalPoint::default(),
                 images,
+                &[],
+                control,
             )
         } else {
-            self.rasterize_item_slice(
+            self.rasterize_item_slice_controlled(
                 items,
                 viewport,
                 Color::TRANSPARENT,
                 glyphs,
                 PhysicalPoint::default(),
                 images,
+                &[],
+                control,
             )
         }
     }
@@ -1172,6 +1212,63 @@ impl CpuRasterizer {
             state.process_item(item, glyphs, images);
         }
         state.finish()
+    }
+
+    /// Cooperatively rasterizes the entire slice or returns cancellation.
+    /// A caller may cache only the complete successful output.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the controlled slice carries the same source and clip inputs plus cancellation"
+    )]
+    pub(super) fn rasterize_item_slice_controlled(
+        &self,
+        items: &[DisplayItem],
+        viewport: PhysicalSize,
+        background: Color,
+        glyphs: &dyn GlyphMaskProvider,
+        viewport_origin: PhysicalPoint,
+        images: Option<&ImageResources>,
+        inherited_clips: &[(ClipShape, PaintCoordinateSpace)],
+        control: Option<&dyn RasterControl>,
+    ) -> Result<CpuRasterOutput, RasterCancelled> {
+        let Some(control) = control else {
+            return Ok(self.rasterize_item_slice_with_clips(
+                items,
+                viewport,
+                background,
+                glyphs,
+                viewport_origin,
+                images,
+                inherited_clips,
+            ));
+        };
+        if control.is_cancelled() {
+            return Err(RasterCancelled);
+        }
+        let width = ceil_to_u32(viewport.width);
+        let height = ceil_to_u32(viewport.height);
+        let mut state = RasterState::new_with_control(
+            width,
+            height,
+            background,
+            viewport_origin,
+            images,
+            Some(control),
+        );
+        for (shape, space) in inherited_clips {
+            if control.is_cancelled() {
+                return Err(RasterCancelled);
+            }
+            let offset = state.item_offset(*space);
+            state.push_clip(*shape, offset);
+        }
+        for item in items {
+            state.process_item(item, glyphs, images);
+            if state.was_cancelled() {
+                return Err(RasterCancelled);
+            }
+        }
+        state.finish_cancellable()
     }
 
     /// Rasterizes a display-list slice directly over an existing destination.
@@ -1221,6 +1318,9 @@ impl CpuRasterizer {
         }
         for item in items {
             state.process_item(item, glyphs, images);
+            if state.was_cancelled() {
+                break;
+            }
         }
         let output = state.output();
         *destination = output.surface;
