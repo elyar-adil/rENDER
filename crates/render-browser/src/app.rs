@@ -91,13 +91,13 @@ use render_browser::font_backend::SystemFontBackend;
 use render_browser::font_faces::FontFetchPlan;
 use render_browser::font_faces::apply_font_batch;
 use render_browser::gpu_presenter::GpuPresenter;
-use render_browser::images::ImageBatchApplication;
 use render_browser::images::ImageDiagnosticSeverity;
 use render_browser::images::ImageFetchPlan;
 #[cfg(test)]
 use render_browser::images::apply_image_batch;
 use render_browser::images::apply_image_batch_prepared;
 use render_browser::images::plan_images_with_styles_and_context;
+use render_browser::images::{IMAGE_ACCEPT, ImageBatchApplication};
 use render_browser::model::TabIntent;
 use render_browser::model::TabModel;
 use render_browser::model::{PageZoom, TabId};
@@ -129,6 +129,7 @@ use render_core::image::ImageLimits;
 use render_core::image::ImageResources;
 use render_core::image::ImageSelectionContext;
 use render_core::image::ImageSource;
+use render_core::image::{ImageResourceKey, image_key_is_current};
 use render_core::interaction::FocusNavigationDirection;
 use render_core::interaction::hit_test::PointerDownMode;
 use render_core::navigation::HistoryEntry;
@@ -1135,6 +1136,7 @@ impl BrowserApp {
         };
         // The worker is idle. Any obsolete in-flight identity no longer owns a job.
         pending.preview_identity = None;
+        pending.preview_inflight_image_keys.clear();
         if pending.since.elapsed() < Duration::from_millis(80) {
             return;
         }
@@ -1162,6 +1164,7 @@ impl BrowserApp {
             animation_time_millis: 0,
             dark_mode: self.theme == ChromeTheme::Dark,
         };
+        let image_keys = preview.image_keys.clone();
         if self
             .render_worker
             .submit(RenderJob {
@@ -1172,6 +1175,7 @@ impl BrowserApp {
             .is_ok()
         {
             pending.preview_identity = Some(identity);
+            pending.preview_inflight_image_keys = image_keys;
         }
     }
 
@@ -1212,6 +1216,8 @@ impl BrowserApp {
                 return;
             };
             pending.preview_presented_identity = Some(completed.identity);
+            pending.preview_presented_image_keys =
+                std::mem::take(&mut pending.preview_inflight_image_keys);
             pending.preview_pixels = Some((frame.frame, frame.viewport));
             if self.active_preview_visible() {
                 // No prior Home hit regions, scrollbar or editor may acquire
@@ -3267,7 +3273,13 @@ impl BrowserApp {
             if index == 0 {
                 accept.clone_from(&request.accept);
             }
-            let handle = if let Some(handle) = page.early.claim(&request) {
+            let handle = if let Some(result) = page.early.claim_completed(&request) {
+                CachedRequestHandle {
+                    request,
+                    epoch,
+                    state: CachedRequestState::Received(Box::new(Some(result))),
+                }
+            } else if let Some(handle) = page.early.claim(&request) {
                 Self::adopt_request(request, epoch, handle)
             } else {
                 let observer = if index < 32 && kind(index) != ResourceKind::Image {
@@ -3333,7 +3345,7 @@ impl BrowserApp {
     }
 
     pub(super) fn install_source(&mut self, id: TabId, source: PageSource, loading: bool) {
-        self.install_document(id, source, loading, None);
+        self.install_document(id, source, loading, None, Vec::new());
     }
 
     fn install_document(
@@ -3342,6 +3354,7 @@ impl BrowserApp {
         source: PageSource,
         loading: bool,
         stream: Option<Arc<NavigationStream>>,
+        preview_keys: Vec<ImageResourceKey>,
     ) {
         if id == self.tabs.active_id() {
             self.dismiss_popup();
@@ -3358,10 +3371,12 @@ impl BrowserApp {
         let fallback_title = source.title.clone();
         let mut title = fallback_title;
         let mut address = source.target.display_address();
+        let mut verified_stream = false;
         if let Some(page) = self.pages.get_mut(&id) {
             page.sync_local_storage(&mut self.storage);
             page.sync_indexed_db(&mut self.storage);
             let (document, early) = stream.map(|s| s.finish()).unwrap_or_default();
+            verified_stream = document.is_some();
             page.set_parsed_source(source, document);
             page.early = early;
             page.early_epoch = Some(self.http_cache.epoch());
@@ -3370,6 +3385,9 @@ impl BrowserApp {
             page.sync_committed_title();
             title.clone_from(&page.navigation.committed().title);
             address = page.navigation.committed().target.display_address();
+        }
+        if verified_stream {
+            self.adopt_presented_stream_images(id, preview_keys);
         }
         self.tabs.update(id, title, address);
         self.tabs.set_loading(id, loading);
@@ -3401,6 +3419,73 @@ impl BrowserApp {
             self.repaint_chrome();
         }
         self.request_redraw();
+    }
+
+    /// A displayed prefix already proved these pixels came from settled,
+    /// same-origin image transfers. Revalidate each key against the exact
+    /// committed DOM and its decorated request, assign fresh canonical image
+    /// IDs, and retain the immutable bitmaps before the first canonical frame.
+    fn adopt_presented_stream_images(&mut self, id: TabId, keys: Vec<ImageResourceKey>) {
+        let mut adopted = Vec::new();
+        for key in keys {
+            let request = self.cookies.decorate_request(
+                FetchRequest::get(key.requested_url.clone()).with_accept(IMAGE_ACCEPT),
+            );
+            let Some(page) = self.pages.get_mut(&id) else {
+                return;
+            };
+            let base = page.navigation.committed().target.history_url();
+            let dom = page.page.document().dom();
+            if key.source != ImageSource::Element
+                || key.requested_url.origin() != base.origin()
+                || dom.attribute(key.owner, "srcset").ok().flatten().is_some()
+                || dom.attribute(key.owner, "loading").ok().flatten().is_some_and(|v| v.eq_ignore_ascii_case("lazy"))
+                || dom.parent(key.owner).and_then(|parent| dom.node(parent)).is_some_and(|node| matches!(node.kind(), render_core::dom::NodeKind::Element(element) if element.local_name == "picture"))
+                || !image_key_is_current(dom, &base, &key)
+            { continue; }
+            let Some(response) = page.early.completed_response(&request) else {
+                continue;
+            };
+            let Some(image) = page.early.prepared.preview_image_exact(response) else {
+                continue;
+            };
+            let (width, height) = image.intrinsic_size();
+            if page
+                .images
+                .insert_shared(key.clone(), Arc::clone(&image), ImageLimits::default())
+                .is_err()
+            {
+                continue;
+            }
+            page.page
+                .document_mut()
+                .dom_mut()
+                .set_image_state(key.owner, ImageLoadState::Loaded { width, height });
+            page.page.install_canvas_image_shared(key.owner, image);
+            page.initial_image_loads.push(key);
+            if !adopted.contains(&request) {
+                adopted.push(request);
+            }
+        }
+        // Canonical cache ownership consumes the same settled transport once.
+        for request in adopted {
+            let Some(page) = self.pages.get_mut(&id) else {
+                return;
+            };
+            let Some(result) = page.early.claim_completed(&request) else {
+                continue;
+            };
+            if let Ok(response) = &result {
+                page.early.prepared.discard_preview_image(response);
+            }
+            let epoch = self.http_cache.epoch();
+            let _ = self.finish_cached_fetch(CachedFetchResult {
+                request,
+                epoch,
+                from_cache: false,
+                result,
+            });
+        }
     }
 
     /// Propagate the document's `<title>` (including script-driven updates) to
@@ -3450,6 +3535,9 @@ impl BrowserApp {
             page.cancel_style_sheets();
             page.styles_resolved = true;
             self.tabs.set_loading(id, false);
+            if !page.initial_image_loads.is_empty() {
+                self.start_images(id);
+            }
             self.start_classic_scripts(id);
             self.repaint_chrome();
             return;
@@ -3662,6 +3750,21 @@ impl BrowserApp {
             };
             if page.pending_images.is_some() {
                 return;
+            }
+            if page.committed_render.is_some() && page.styles_resolved {
+                let base = page.navigation.committed().target.history_url();
+                for key in std::mem::take(&mut page.initial_image_loads) {
+                    if image_key_is_current(page.page.document().dom(), &base, &key)
+                        && page
+                            .images
+                            .get_for_node_url(key.owner, &key.requested_url)
+                            .is_some()
+                    {
+                        let _ = page
+                            .page
+                            .queue_dom_event(PageDomEvent::new(key.owner, "load"));
+                    }
+                }
             }
             let mut plan = plan_images_with_styles_and_context(
                 page.page.document(),
@@ -3943,11 +4046,17 @@ impl BrowserApp {
                 .pages
                 .get_mut(&id)
                 .and_then(|page| page.navigation.take_pending())
-                .map(|pending| (pending.requested_url, pending.stream));
-            if let Some((requested_url, stream)) = requested_url {
+                .map(|pending| {
+                    (
+                        pending.requested_url,
+                        pending.stream,
+                        pending.preview_presented_image_keys,
+                    )
+                });
+            if let Some((requested_url, stream, preview_keys)) = requested_url {
                 let stream = stream.filter(|_| completion.epoch == self.http_cache.epoch());
                 let result = self.finish_cached_fetch(completion);
-                self.finish_network_navigation(id, requested_url, result, stream);
+                self.finish_network_navigation(id, requested_url, result, stream, preview_keys);
             }
         }
         for (id, completions) in completed_style_sheets {
@@ -3978,6 +4087,7 @@ impl BrowserApp {
         requested_url: Url,
         result: FetchResult,
         stream: Option<Arc<NavigationStream>>,
+        preview_keys: Vec<ImageResourceKey>,
     ) {
         let response = match result {
             Ok(response) => response,
@@ -4017,7 +4127,7 @@ impl BrowserApp {
                 if response.status.is_success() && self.pages.contains_key(&id) {
                     self.activity.record(&final_url);
                 }
-                self.install_document(id, source, true, stream);
+                self.install_document(id, source, true, stream, preview_keys);
             }
             Err(message) => self.install_source(
                 id,

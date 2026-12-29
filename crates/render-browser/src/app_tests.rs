@@ -7485,6 +7485,136 @@ fn progressive_stream_peer(
 }
 
 #[test]
+fn canonical_stream_image_handoff_rejects_final_base_retarget() {
+    use std::io::Write;
+    const RED: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
+        31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    const BLUE: &[u8] = &[
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6,
+        0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 96, 96, 248, 255, 31,
+        0, 3, 2, 1, 255, 230, 119, 11, 174, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    let (mut app, tab, _render_started) = first_paint_app();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/index", server.local_addr().unwrap())).unwrap();
+    let old_url = url.join("/pic").unwrap();
+    let new_url = url.join("/new/pic").unwrap();
+    let (release, gate) = std::sync::mpsc::channel();
+    let peer = std::thread::spawn(move || {
+        let (mut doc, _) = server.accept().unwrap();
+        assert!(read_http_request(&mut doc).request_line.contains("/index"));
+        let head = "<!doctype html><title>Stale</title><style>body{margin:0} #hero{margin:0;width:100px;height:100px;background:#008000} #pic{position:absolute;left:120px;top:0;width:80px;height:80px}</style><body><p id=hero>Old</p><img id=pic src=pic width=80 height=80>";
+        let tail = "<base href=/new/><script>document.title='Finished';</script>";
+        write!(doc,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}",head.len()+tail.len()).unwrap();
+        let image_response = |server: &std::net::TcpListener, path: &str, body: &[u8]| {
+            let (mut socket, _) = server.accept().unwrap();
+            assert_eq!(
+                read_http_request(&mut socket)
+                    .request_line
+                    .split_whitespace()
+                    .nth(1),
+                Some(path)
+            );
+            write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+            socket.write_all(body).unwrap();
+        };
+        image_response(&server, "/pic", RED);
+        gate.recv_timeout(Duration::from_secs(20)).unwrap();
+        doc.write_all(tail.as_bytes()).unwrap();
+        drop(doc);
+        image_response(&server, "/new/pic", BLUE);
+    });
+    app.start_network_navigation(tab, url);
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        app.poll_network();
+        app.poll_render_worker();
+        let pending = app.pages[&tab].navigation.pending.as_ref().unwrap();
+        if let Some((pixels, viewport)) = &pending.preview_pixels
+            && pixels[50 * viewport.width as usize + 160] == 0x00ff_0000
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "old preview image missing");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    release.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while app.pages[&tab].navigation.pending.is_some() {
+        app.poll_network();
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let owner = find_id(app.pages[&tab].page.document().dom(), "pic");
+    assert!(
+        app.pages[&tab]
+            .images
+            .get_for_node_url(owner, &old_url)
+            .is_none(),
+        "stale preview must not become a canonical image"
+    );
+    app.schedule_page_render_for_tab(tab);
+    loop {
+        app.poll_network();
+        app.poll_render_worker();
+        app.recover_unresolved_render_requests();
+        app.start_images(tab);
+        let page = &app.pages[&tab];
+        if page.committed_render.is_some()
+            && page.images.get_for_node_url(owner, &new_url).is_some()
+            && page.frame[50 * page.surface_size.width as usize + 160] == 0x0000_00ff
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "retargeted image never displayed"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        app.pages[&tab]
+            .images
+            .get_for_node_url(owner, &old_url)
+            .is_none()
+    );
+    peer.join().unwrap();
+    eprintln!(
+        "CANONICAL_IMAGE_HANDOFF_STALE_BASE old_red_rejected=true new_blue_rendered=true actual_new_request=true"
+    );
+}
+
+fn assert_first_canonical_preview_image(app: &mut BrowserApp, tab: TabId, final_preview: &[u32]) {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        app.poll_network();
+        app.poll_render_worker();
+        let page = &app.pages[&tab];
+        if page.committed_render.is_some() {
+            // A settled later frame is insufficient: the very first canonical
+            // accepted frame must not lose an already displayed image.
+            assert_eq!(
+                page.frame, final_preview,
+                "image vanished on initial canonical handoff"
+            );
+            let owner = find_id(page.page.document().dom(), "pic");
+            let image = page
+                .images
+                .get_for_node(owner)
+                .expect("canonical resource is installed");
+            assert_eq!(image.image.intrinsic_size(), (1, 1));
+            assert!(page.paint_images.get_for_node(owner).is_some());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
 fn progressive_stream_presents_css_then_image_then_dom_before_eof() {
     use std::net::TcpListener;
     let (mut app, tab, _render_started) = first_paint_app();
@@ -7561,11 +7691,12 @@ fn progressive_stream_presents_css_then_image_then_dom_before_eof() {
         .0
         .clone();
     release_tail.send(()).unwrap();
+    assert_first_canonical_preview_image(&mut app, tab, &final_preview);
     wait_first_paint(&mut app, tab, "Finished");
     assert_eq!(app.pages[&tab].frame, final_preview);
     peer.join().unwrap();
     eprintln!(
-        "PROGRESSIVE_STREAM_NATIVE css_ms={} image_ms={} dom_ms={} canonical_pixels_exact={} duplicate_requests=0 deferred_script_after_eof=true",
+        "PROGRESSIVE_STREAM_NATIVE css_ms={} image_ms={} dom_ms={} canonical_pixels_exact={} duplicate_requests=0 deferred_script_after_eof=true first_canonical_image_exact=true",
         t1.as_millis(),
         t2.as_millis(),
         t3.as_millis(),

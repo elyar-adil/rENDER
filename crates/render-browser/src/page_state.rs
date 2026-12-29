@@ -119,6 +119,7 @@ pub(super) struct PageState {
     pub(super) attempted_fonts: HashSet<Url>,
     pub(super) pending_fonts: Option<PendingFonts>,
     pub(super) images: ImageResources,
+    pub(super) initial_image_loads: Vec<ImageResourceKey>,
     /// Failed image loads are retried when their source changes, but not on
     /// every paint of the same broken URL.
     pub(super) attempted_images: HashSet<ImageResourceKey>,
@@ -263,6 +264,8 @@ pub(super) const PROVISIONAL_DOCUMENT_SERIAL: u64 = 0;
 pub(super) struct PendingNavigation<H> {
     pub(super) preview_identity: Option<RenderIdentity>,
     pub(super) preview_presented_identity: Option<RenderIdentity>,
+    pub(super) preview_inflight_image_keys: Vec<ImageResourceKey>,
+    pub(super) preview_presented_image_keys: Vec<ImageResourceKey>,
     pub(super) preview_pixels: Option<(Vec<u32>, WindowSize<u32>)>,
     pub(super) stream: Option<Arc<render_browser::pipeline::NavigationStream>>,
     pub(super) requested_url: Url,
@@ -336,6 +339,8 @@ impl<H> PageNavigation<H> {
         self.pending = Some(PendingNavigation {
             preview_identity: None,
             preview_presented_identity: None,
+            preview_inflight_image_keys: Vec::new(),
+            preview_presented_image_keys: Vec::new(),
             preview_pixels: None,
             stream: None,
             requested_url,
@@ -475,6 +480,7 @@ impl PageState {
             attempted_fonts: HashSet::new(),
             pending_fonts: None,
             images: ImageResources::default(),
+            initial_image_loads: Vec::new(),
             attempted_images: HashSet::new(),
             deferred_lazy_images: Vec::new(),
             deferred_lazy_layout: None,
@@ -650,6 +656,7 @@ impl PageState {
         self.attempted_fonts.clear();
         self.cancel_fonts();
         self.images = ImageResources::default();
+        self.initial_image_loads.clear();
         self.attempted_images.clear();
         self.deferred_lazy_images.clear();
         self.deferred_lazy_layout = None;

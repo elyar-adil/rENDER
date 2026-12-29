@@ -50,6 +50,22 @@ struct Entry {
     product: Product,
 }
 
+impl Entry {
+    fn matches_preview_response(&self, response: &FetchResponse) -> bool {
+        self.preview_eligible
+            && self.url == response.requested_url
+            && self.url == response.final_url
+            && self.content_type == response.content_type
+            && self.bytes == response.body
+            && response.status.as_u16() == 200
+            && response.redirects.is_empty()
+            && !response.headers.iter().any(|h| {
+                h.name.eq_ignore_ascii_case("set-cookie")
+                    || h.name.eq_ignore_ascii_case("content-security-policy")
+            })
+    }
+}
+
 /// Shared only by a single navigation and its apply jobs. Verify exact bytes
 /// and decoding metadata before adoption, including after DOM re-planning.
 #[derive(Default)]
@@ -100,6 +116,28 @@ impl PreparedResources {
             Product::Css(css) => Some(*css),
             _ => None,
         }
+    }
+
+    /// Revalidate the actual settled transport response before handing its
+    /// exact shared PNG/JPEG to the newly committed document.
+    #[must_use]
+    pub fn preview_image_exact(&self, response: &FetchResponse) -> Option<Arc<DecodedImage>> {
+        let state = lock(&self.0);
+        state.entries.iter().find_map(|entry| match &entry.product {
+            Product::Image(ImageFormat::Png | ImageFormat::Jpeg, image)
+                if entry.matches_preview_response(response) =>
+            {
+                Some(Arc::clone(image))
+            }
+            _ => None,
+        })
+    }
+
+    pub fn discard_preview_image(&self, response: &FetchResponse) {
+        lock(&self.0).entries.retain(|entry| {
+            !matches!(entry.product, Product::Image(..))
+                || !entry.matches_preview_response(response)
+        });
     }
 
     pub(crate) fn take_image(
@@ -470,6 +508,7 @@ struct Early {
 #[derive(Default)]
 pub struct EarlyResources {
     requests: Vec<Early>,
+    completed: Vec<(FetchRequest, FetchResult)>,
     pub prepared: PreparedResources,
 }
 
@@ -487,7 +526,63 @@ impl EarlyResources {
         Some(self.requests.swap_remove(index).handle)
     }
 
+    // A preview may show a prepared image only after the actual request's
+    // response has settled and matches the product byte-for-byte. Keep that
+    // result available for the authoritative document instead of fetching it
+    // again or briefly dropping the image at the EOF handoff.
+    fn confirm_preview_response(&mut self, entry: &Entry) -> Option<bool> {
+        let matches_request = |request: &FetchRequest| {
+            request.url == entry.url && request.accept.as_deref() == Some(IMAGE_ACCEPT)
+        };
+        if let Some((_, result)) = self
+            .completed
+            .iter()
+            .find(|(request, _)| matches_request(request))
+        {
+            return Some(
+                result
+                    .as_ref()
+                    .is_ok_and(|response| entry.matches_preview_response(response)),
+            );
+        }
+        let Some(index) = self
+            .requests
+            .iter()
+            .position(|resource| matches_request(&resource.request))
+        else {
+            return Some(false);
+        };
+        let result = match self.requests[index].handle.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => return Some(false),
+        };
+        let request = self.requests.swap_remove(index).request;
+        let matches = result
+            .as_ref()
+            .is_ok_and(|response| entry.matches_preview_response(response));
+        self.completed.push((request, result));
+        Some(matches)
+    }
+
+    #[must_use]
+    pub fn completed_response(&self, request: &FetchRequest) -> Option<&FetchResponse> {
+        self.completed
+            .iter()
+            .find(|(key, _)| key == request)?
+            .1
+            .as_ref()
+            .ok()
+    }
+
+    pub fn claim_completed(&mut self, request: &FetchRequest) -> Option<FetchResult> {
+        let index = self.completed.iter().position(|(key, _)| key == request)?;
+        Some(self.completed.swap_remove(index).1)
+    }
+
     pub fn discard(&mut self, accept: &str) {
+        self.completed
+            .retain(|(request, _)| request.accept.as_deref() != Some(accept));
         self.requests.retain(|e| {
             if e.request.accept.as_deref() == Some(accept) {
                 e.handle.cancel();
@@ -727,8 +822,17 @@ impl NavigationStream {
             };
             css.copy_preview_into(resource.key, &mut sheets)?;
         }
-        let (images, image_keys) = preview_images(image_plan, entries, &url, image_limits);
-        let signature = (document.dom().revision(), image_keys);
+        let (images, image_keys, waiting) = preview_images(
+            image_plan,
+            entries,
+            &url,
+            image_limits,
+            &mut state.discovery.resources,
+        );
+        if waiting {
+            state.preview_attempt = None;
+        }
+        let signature = (document.dom().revision(), image_keys.clone());
         if state.preview_last.as_ref() == Some(&signature) {
             return None;
         }
@@ -739,6 +843,7 @@ impl NavigationStream {
             url,
             sheets,
             images,
+            image_keys,
         })
     }
 
@@ -761,6 +866,7 @@ pub struct NavigationPreview {
     pub url: Url,
     pub sheets: ExternalStyleSheets,
     pub images: ImageResources,
+    pub image_keys: Vec<ImageResourceKey>,
 }
 
 fn preview_images(
@@ -768,9 +874,11 @@ fn preview_images(
     entries: &[Entry],
     url: &Url,
     image_limits: ImageLimits,
-) -> (ImageResources, Vec<ImageResourceKey>) {
+    early: &mut EarlyResources,
+) -> (ImageResources, Vec<ImageResourceKey>, bool) {
     let mut images = ImageResources::default();
     let mut image_keys = Vec::new();
+    let mut waiting = false;
     for resource in image_plan.resources {
         if resource.key.source != ImageSource::Element
             || resource.key.requested_url.origin() != url.origin()
@@ -798,6 +906,14 @@ fn preview_images(
         {
             continue;
         }
+        match early.confirm_preview_response(entry) {
+            Some(true) => {}
+            Some(false) => continue,
+            None => {
+                waiting = true;
+                continue;
+            }
+        }
         if images
             .insert_shared(resource.key.clone(), Arc::clone(image), image_limits)
             .is_ok()
@@ -805,7 +921,7 @@ fn preview_images(
             image_keys.push(resource.key);
         }
     }
-    (images, image_keys)
+    (images, image_keys, waiting)
 }
 
 fn static_visible_prefix(dom: &Dom) -> bool {
