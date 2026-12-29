@@ -2194,7 +2194,7 @@ mod tests {
             viewport,
             vec![item(0, bounds, rect(0.0, 0.0, 160.0, 1100.0, Color::BLACK))],
         ));
-        let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+        let mut cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
             .expect("ordinary document root");
         let control = crate::paint::NoRasterCancellation;
         let origin = PhysicalPoint::default();
@@ -2217,6 +2217,15 @@ mod tests {
         assert_eq!(cache.stats().bands_rasterized, 2);
         assert!(cache.discard_speculative_bands());
         assert_eq!(cache.stats().cached_bands, 1, "consumed source is promoted");
+        cache.band_budget = cache.stats().cached_bytes;
+        assert!(!cache.prewarm_one_document_band(
+            PhysicalPoint { x: 0.0, y: 600.0 },
+            &NoGlyphMasks,
+            None,
+            &control,
+        ));
+        assert_eq!(cache.stats().evicted_bands, 0);
+        assert_eq!(cache.stats().cached_bands, 1);
     }
 
     #[test]

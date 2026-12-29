@@ -350,6 +350,15 @@ where
         if queue.stopped || !queue.jobs.is_empty() || !queue.active.is_empty() {
             return false;
         }
+        // A ready visible completion still belongs to the UI, even though
+        // its worker has finished. Never start speculation in that window.
+        let Ok(completed) = self.shared.completed.try_lock() else {
+            return false;
+        };
+        if !completed.is_empty() {
+            return false;
+        }
+        drop(completed);
         queue.jobs.push_back(Queued {
             job,
             cancellation: RenderCancellation::new(),
@@ -862,6 +871,7 @@ mod tests {
         // the event loop can poll it; the completed frame must still be
         // delivered when the tab is next drained.
         assert!(worker.is_tab_busy(1));
+        assert!(!worker.submit_idle(job(identity(9, 1, 800, 0.0), 9)));
         worker.submit(job(identity(1, 2, 800, 0.0), 2)).unwrap();
         let completed = worker.drain_latest();
         assert_eq!(completed.len(), 1);

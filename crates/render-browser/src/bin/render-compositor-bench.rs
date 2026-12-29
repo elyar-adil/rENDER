@@ -237,6 +237,7 @@ fn main() {
                 identity: expected,
                 source_snapshot: Arc::from("benchmark"),
                 payload: CompositorScroll {
+                    prewarm_only: false,
                     compositor: Arc::clone(&compositor),
                     exact_scene: None,
                     images: ImageResources::default(),

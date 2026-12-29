@@ -177,8 +177,8 @@ use std::io;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::{Arc, Weak};
 use std::sync::mpsc::TryRecvError;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -7994,7 +7994,8 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                 | WindowEvent::ScaleFactorChanged { .. }
                 | WindowEvent::CloseRequested
                 | WindowEvent::Focused(false)
-        ) && let Some(worker) = &self.compositor_worker {
+        ) && let Some(worker) = &self.compositor_worker
+        {
             worker.cancel_idle();
         }
         match event {
