@@ -174,6 +174,15 @@ pub struct FormattingTree {
 }
 
 impl FormattingTree {
+    /// Compare actual formatting structure, generated content and text,
+    /// without treating the DOM revision marker itself as a layout change.
+    #[must_use]
+    pub fn same_structure(&self, previous: &Self) -> bool {
+        self.root == previous.root
+            && self.nodes == previous.nodes
+            && self.diagnostics == previous.diagnostics
+    }
+
     #[must_use]
     pub const fn root(&self) -> FormattingNodeId {
         self.root

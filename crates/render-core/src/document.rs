@@ -1700,6 +1700,8 @@ impl Document {
         frames: &FrameDocuments,
         element_scroll_offsets: &render_js::ElementScrollOffsets,
         retained: Option<&RetainedFrame>,
+        previous_layout: Option<&RetainedLayout>,
+        retain_layout: bool,
         control: &dyn RasterControl,
     ) -> Result<DocumentRenderOutput, RasterCancelled> {
         render_dom_with_retained(
@@ -1719,6 +1721,8 @@ impl Document {
             },
             transitions,
             retained,
+            previous_layout,
+            retain_layout,
             Some(control),
         )
     }
@@ -1796,6 +1800,8 @@ pub struct RenderStageTimings {
     pub raster: u64,
     /// Number of physical tiles touched by a proven retained raster update.
     pub retained_raster_tiles: Option<usize>,
+    pub retained_layout: bool,
+    pub layout_reuse_check: u64,
     pub total: u64,
 }
 
@@ -1805,6 +1811,7 @@ fn stage_micros(duration: std::time::Duration) -> u64 {
 
 #[derive(Clone, Debug)]
 pub struct DocumentRenderOutput {
+    layout_cacheable: bool,
     pub revision: DomRevision,
     pub styles: BTreeMap<NodeId, ComputedStyle>,
     pub formatting: FormattingTree,
@@ -1830,6 +1837,97 @@ pub struct DocumentRenderOutput {
     /// formatting tree, layout, display list and raster; the parent list paints
     /// its viewport as one surface image in the iframe's content box.
     pub frames: Vec<NestedFrameRender>,
+}
+
+/// Bounded accepted style/layout snapshot for the native host. The caller
+/// must supply only a same-document committed snapshot. Every subsequent
+/// render re-cascades and rebuilds the formatting tree before reuse.
+#[derive(Clone, Debug)]
+pub struct RetainedLayout {
+    options: DocumentRenderOptions,
+    styles: BTreeMap<NodeId, ComputedStyle>,
+    formatting: FormattingTree,
+    layout: LayoutOutput,
+}
+
+fn layout_cache_key(mut options: DocumentRenderOptions) -> DocumentRenderOptions {
+    // These inputs change paint sampling, not the layout contract; all
+    // computed animated values are nevertheless compared after the cascade.
+    options.animation_time = 0.0;
+    options.display_list.palette.dark = options.color_scheme == ColorScheme::Dark;
+    options.scroll_offset = PhysicalPoint::default();
+    options
+}
+
+impl RetainedLayout {
+    #[must_use]
+    pub fn capture(output: &DocumentRenderOutput, options: DocumentRenderOptions) -> Option<Self> {
+        if !output.layout_cacheable
+            || output.styles.len() > 4096
+            || output.formatting.iter().count() > 8192
+            || output.layout.fragments.iter().count() > 8192
+            || output
+                .formatting
+                .iter()
+                .filter_map(|node| match &node.kind {
+                    crate::layout::FormattingNodeKind::Text(text) => Some(text.len()),
+                    _ => None,
+                })
+                .fold(0usize, usize::saturating_add)
+                > 256 * 1024
+            || output
+                .layout
+                .fragments
+                .iter()
+                .filter_map(|fragment| match &fragment.kind {
+                    FragmentKind::Text(text) => Some(text.text.len()),
+                    FragmentKind::Box(_) => None,
+                })
+                .fold(0usize, usize::saturating_add)
+                > 256 * 1024
+            || !output.formatting.diagnostics().is_empty()
+            || !output.layout.diagnostics.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            options: layout_cache_key(options),
+            styles: output.styles.clone(),
+            formatting: output.formatting.clone(),
+            layout: output.layout.clone(),
+        })
+    }
+
+    fn reuse(
+        &self,
+        dom: &Dom,
+        options: DocumentRenderOptions,
+        styles: &BTreeMap<NodeId, ComputedStyle>,
+        formatting: &FormattingTree,
+    ) -> Option<LayoutOutput> {
+        if self.options != layout_cache_key(options)
+            || styles.len() != self.styles.len()
+            || !formatting.same_structure(&self.formatting)
+            || !dom
+                .mutations_since(self.layout.fragments.dom_revision)
+                .is_ok_and(|batch| {
+                    batch.records.iter().all(|record| {
+                        matches!(&record.kind,
+                    crate::dom::MutationKind::Attribute { local_name, .. } if local_name == "style")
+                    })
+                })
+            || !styles.iter().all(|(node, style)| {
+                self.styles
+                    .get(node)
+                    .is_some_and(|previous| style.equivalent_except_paint_colors(previous))
+            })
+        {
+            return None;
+        }
+        let mut layout = self.layout.clone();
+        layout.fragments.dom_revision = dom.revision();
+        Some(layout)
+    }
 }
 
 /// One nested browsing context's rendered viewport inside an iframe box.
@@ -2150,6 +2248,7 @@ fn rendered_elements(
 }
 
 struct PreparedLayout {
+    layout_cacheable: bool,
     ua_sheet: StyleSheet,
     collected: CollectedStyleSheets,
     styles: BTreeMap<NodeId, ComputedStyle>,
@@ -2166,6 +2265,10 @@ struct PreparedLayout {
 /// Run exactly the style and layout phases used by full painting. In particular,
 /// container-query feedback, animated used values and intrinsic image dimensions
 /// are not approximated by a second CSSOM-specific solver.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "optional bounded retained-layout proof belongs to the same style/layout phase"
+)]
 fn prepare_layout(
     dom: &Dom,
     root: NodeId,
@@ -2174,6 +2277,8 @@ fn prepare_layout(
     backends: DocumentBackends<'_>,
     environment: RenderEnvironment<'_>,
     transitions: &mut TransitionState,
+    previous_layout: Option<&RetainedLayout>,
+    retain_layout: bool,
 ) -> PreparedLayout {
     let stage_timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
     let mut stages = RenderStageTimings::default();
@@ -2451,6 +2556,69 @@ fn prepare_layout(
         eprintln!("stage animations: {:?}", animations_started.elapsed());
     }
     stages.style = stage_micros(stage_elapsed("cascade", &mut stage_mark));
+    let layout_cacheable = retain_layout
+        && !uses_containers
+        && collected.diagnostics.is_empty()
+        && collected.font_faces.iter().all(FontFaceSource::is_empty)
+        && environment.images.is_none_or(ImageResources::is_empty)
+        && environment.frames.is_empty()
+        && dom.node_count() <= 8192
+        && dom.nodes().all(|(_, node)| match node.kind() {
+            NodeKind::Element(element) => {
+                element.namespace == Namespace::Html
+                    && !matches!(
+                        element.local_name.as_str(),
+                        "img"
+                            | "picture"
+                            | "video"
+                            | "audio"
+                            | "canvas"
+                            | "iframe"
+                            | "object"
+                            | "embed"
+                            | "input"
+                            | "textarea"
+                            | "select"
+                            | "button"
+                    )
+            }
+            NodeKind::ShadowRoot(_) => false,
+            _ => true,
+        });
+    let mut prebuilt_formatting = None;
+    if layout_cacheable && let Some(previous) = previous_layout {
+        let formatting =
+            build_formatting_tree_from_root(dom, root, &styles, &options.formatting_limits);
+        stages.formatting = stage_micros(stage_elapsed("formatting", &mut stage_mark));
+        let started = std::time::Instant::now();
+        let cached = previous.reuse(dom, options, &styles, &formatting);
+        stages.layout_reuse_check = stage_micros(started.elapsed());
+        if let Some(layout) = cached {
+            stages.retained_layout = true;
+            if stage_timing {
+                eprintln!(
+                    "stage layout-reuse: {} equivalent fragments",
+                    layout.fragments.iter().count()
+                );
+            }
+            return PreparedLayout {
+                layout_cacheable,
+                ua_sheet,
+                collected,
+                styles,
+                formatting,
+                layout,
+                inline_images: None,
+                inline_svg_diagnostics: Vec::new(),
+                match_context,
+                hover_dependencies,
+                transition_events,
+                stages,
+            };
+        }
+        prebuilt_formatting = Some(formatting);
+        stage_mark = std::time::Instant::now();
+    }
     // An inline `svg` is rasterised from its own markup, so it needs no fetch
     // and is discovered here, after the cascade has given every `svg` element
     // its `color` for `currentColor`. The rasters are layered over the
@@ -2469,9 +2637,14 @@ fn prepare_layout(
         fixed_size_diagnostics.as_mut(),
     );
     let discovery_time = stage_elapsed("inline-svg-discovery", &mut stage_mark);
-    let formatting =
-        build_formatting_tree_from_root(dom, root, &styles, &options.formatting_limits);
-    stages.formatting = stage_micros(stage_elapsed("formatting", &mut stage_mark));
+    let formatting = if let Some(formatting) = prebuilt_formatting {
+        formatting
+    } else {
+        let formatting =
+            build_formatting_tree_from_root(dom, root, &styles, &options.formatting_limits);
+        stages.formatting = stage_micros(stage_elapsed("formatting", &mut stage_mark));
+        formatting
+    };
     let layout_options = root_layout_options(root, dom, &styles, options.layout);
     let legacy_path = |discovery: Option<InlineSvgDiscovery>| {
         let svg_started = std::time::Instant::now();
@@ -2611,6 +2784,7 @@ fn prepare_layout(
         dump_fragment_tree(dom, &styles, &layout.fragments);
     }
     PreparedLayout {
+        layout_cacheable,
         ua_sheet,
         collected,
         styles,
@@ -2644,6 +2818,8 @@ fn render_dom(
         transitions,
         None,
         None,
+        false,
+        None,
     )
     .expect("infallible reference raster")
 }
@@ -2658,6 +2834,8 @@ fn render_dom_with_retained(
     environment: RenderEnvironment<'_>,
     transitions: &mut TransitionState,
     retained: Option<&RetainedFrame>,
+    previous_layout: Option<&RetainedLayout>,
+    retain_layout: bool,
     control: Option<&dyn RasterControl>,
 ) -> Result<DocumentRenderOutput, RasterCancelled> {
     if control.is_some_and(RasterControl::is_cancelled) {
@@ -2669,6 +2847,7 @@ fn render_dom_with_retained(
     // Each element resolves its own supported schemes against this preference.
     options.display_list.palette.dark = options.color_scheme == ColorScheme::Dark;
     let PreparedLayout {
+        layout_cacheable,
         ua_sheet,
         collected,
         styles,
@@ -2688,6 +2867,8 @@ fn render_dom_with_retained(
         backends,
         environment,
         transitions,
+        previous_layout,
+        retain_layout,
     );
     let images = inline_images.as_ref().or(environment.images);
     let mut stage_mark = std::time::Instant::now();
@@ -2848,6 +3029,7 @@ fn render_dom_with_retained(
         None
     };
     Ok(DocumentRenderOutput {
+        layout_cacheable,
         revision: dom.revision(),
         styles,
         formatting,
@@ -2988,6 +3170,8 @@ pub fn layout_document_geometry(
             element_scroll_offsets: &render_js::ElementScrollOffsets::new(),
         },
         transitions,
+        None,
+        false,
     );
     let projection = viewport_geometry_projection(
         dom,

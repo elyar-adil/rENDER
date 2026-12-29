@@ -30,6 +30,7 @@ use render_core::document::DocumentRenderOptions;
 use render_core::document::DocumentRenderOutput;
 use render_core::document::ExternalStyleSheets;
 use render_core::document::FrameDocuments;
+use render_core::document::RetainedLayout;
 use render_core::dom::Dom;
 use render_core::dom::NodeId;
 use render_core::image::ImageResources;
@@ -72,6 +73,7 @@ pub(super) enum PageRenderPayload {
 
 #[derive(Clone, Debug)]
 pub(super) struct FullPageRenderPayload {
+    pub(super) previous_layout: Option<Arc<RetainedLayout>>,
     pub(super) retained_raster: Option<Arc<RetainedFrame>>,
     pub(super) retain_raster: bool,
     pub(super) document: Document,
@@ -109,6 +111,8 @@ pub(super) struct StylesheetLoadEvent {
 
 #[derive(Debug)]
 pub(super) struct PageRenderFrame {
+    pub(super) retained_layout: Option<Arc<RetainedLayout>>,
+    pub(super) layout_reused: bool,
     pub(super) retained_raster: Option<Arc<RetainedFrame>>,
     pub(super) retained_raster_tiles: Option<usize>,
     pub(super) frame: Vec<u32>,
@@ -192,6 +196,7 @@ pub(super) fn process_page_render(
     match job.payload {
         PageRenderPayload::Full(full) => {
             let FullPageRenderPayload {
+                previous_layout,
                 retained_raster,
                 retain_raster,
                 document,
@@ -340,10 +345,29 @@ pub(super) fn process_page_render(
                     &frame_documents,
                     &element_scroll_offsets,
                     retained_raster.as_deref(),
+                    previous_layout.as_deref(),
+                    retain_raster,
                     &BrowserRasterControl { cancellation },
                 )
                 .map_err(|_| RenderFailure::Cancelled)?;
             cancellation.check()?;
+            let layout_reused = output.stage_timings.retained_layout;
+            let retained_layout = if layout_reused {
+                previous_layout
+            } else if retain_raster {
+                RetainedLayout::capture(&output, options).map(Arc::new)
+            } else {
+                None
+            };
+            if env::var_os("RENDER_STAGE_TIMING").is_some() && layout_reused {
+                eprintln!(
+                    "NATIVE_RETAINED_LAYOUT style_us={} formatting_us={} layout_us={} reuse_check_us={}",
+                    output.stage_timings.style,
+                    output.stage_timings.formatting,
+                    output.stage_timings.layout,
+                    output.stage_timings.layout_reuse_check
+                );
+            }
             // §4.8.1: only families the computed styles name and characters the
             // document contains make the plan. The loader has the rules from the
             // install hook that just ran, so this is the current stylesheet set.
@@ -532,6 +556,8 @@ pub(super) fn process_page_render(
             }
             let fragments = Arc::new(output.layout.fragments);
             Ok(PageRenderFrame {
+                retained_layout,
+                layout_reused,
                 retained_raster,
                 retained_raster_tiles,
                 frame,
@@ -605,6 +631,8 @@ pub(super) fn process_page_render(
             }
             let raster = output.raster;
             Ok(PageRenderFrame {
+                retained_layout: None,
+                layout_reused: false,
                 retained_raster: None,
                 retained_raster_tiles: None,
                 viewport: WindowSize::new(raster.surface.width(), raster.surface.height()),
@@ -659,6 +687,8 @@ pub(super) fn process_page_render(
                 .rasterize_request(request, &BrowserRasterControl { cancellation })
                 .map_err(|_| RenderFailure::Cancelled)?;
             Ok(PageRenderFrame {
+                retained_layout: None,
+                layout_reused: false,
                 retained_raster: None,
                 retained_raster_tiles: None,
                 viewport: WindowSize::new(raster.surface.width(), raster.surface.height()),
@@ -1009,7 +1039,6 @@ mod tests {
     fn a_two_x_full_frame_lays_out_in_css_pixels_and_rasters_at_device_size() {
         let fonts = SystemFontBackend::load().expect("system fonts load");
         let loader = DocumentFontLoader::new();
-        let base_url = Url::parse("https://example.test/viewport.html").expect("base URL");
         let document = Document::parse(
             "<!doctype html><style>html, body { margin: 0 }\
              @media (min-width: 2000px) { body { background: rgb(255, 0, 0) } }\
@@ -1032,10 +1061,11 @@ mod tests {
             dark_mode: false,
         };
         let payload = PageRenderPayload::Full(Box::new(FullPageRenderPayload {
+            previous_layout: None,
             retained_raster: None,
             retain_raster: false,
             document,
-            base_url,
+            base_url: Url::parse("https://example.test/viewport.html").expect("base URL"),
             document_serial: 1,
             external_style_sheets: ExternalStyleSheets::default(),
             style_batch: None,

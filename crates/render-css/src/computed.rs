@@ -508,6 +508,42 @@ fn accepted_presentational_size_hint(
 }
 
 impl ComputedStyle {
+    /// A deliberately narrow paint-only equivalence. New style values still
+    /// reach CSSOM and painting; the layout host may reuse geometry only after
+    /// separately proving DOM structure, resource and viewport equivalence.
+    #[must_use]
+    pub fn equivalent_except_paint_colors(&self, previous: &Self) -> bool {
+        fn paint_only(name: &str) -> bool {
+            matches!(name, "color" | "background-color")
+        }
+        fn same_except_colors<T: PartialEq>(
+            left: &BTreeMap<String, T>,
+            right: &BTreeMap<String, T>,
+        ) -> bool {
+            left.iter()
+                .filter(|(name, _)| !paint_only(name))
+                .eq(right.iter().filter(|(name, _)| !paint_only(name)))
+        }
+        self.effective_zoom.to_bits() == previous.effective_zoom.to_bits()
+            && self.presentational_size_hints == previous.presentational_size_hints
+            && self.initial == previous.initial
+            && self.custom_properties == previous.custom_properties
+            && self.invalid_custom_properties == previous.invalid_custom_properties
+            && self.diagnostics == previous.diagnostics
+            && self
+                .specified
+                .iter()
+                .filter(|name| !paint_only(name))
+                .eq(previous.specified.iter().filter(|name| !paint_only(name)))
+            && same_except_colors(&self.properties, &previous.properties)
+            && same_except_colors(&self.typed_properties, &previous.typed_properties)
+            && same_except_colors(&self.inherited_properties, &previous.inherited_properties)
+            && same_except_colors(
+                &self.inherited_typed_properties,
+                &previous.inherited_typed_properties,
+            )
+    }
+
     /// Product of the local zoom factors through this element. Keep the
     /// declared values unscaled for inheritance and CSSOM serialization.
     #[must_use]

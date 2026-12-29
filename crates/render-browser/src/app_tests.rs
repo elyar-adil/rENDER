@@ -105,6 +105,8 @@ impl render_browser::editor::Clipboard for TestClipboard {
 
 fn empty_render_frame(viewport: WindowSize<u32>, pixel: u32, revision: u64) -> PageRenderFrame {
     PageRenderFrame {
+        retained_layout: None,
+        layout_reused: false,
         retained_raster: None,
         retained_raster_tiles: None,
         frame: vec![pixel],
@@ -1415,6 +1417,8 @@ fn script_inserted_stylesheet_is_discovered_after_initial_styles_resolve() {
     app.commit_render(CompletedRender {
         identity,
         result: Ok(PageRenderFrame {
+            retained_layout: None,
+            layout_reused: false,
             retained_raster: None,
             retained_raster_tiles: None,
             frame: Vec::new(),
@@ -1483,6 +1487,8 @@ fn first_paint_waits_for_blocking_stylesheets() {
     app.commit_render(CompletedRender {
         identity,
         result: Ok(PageRenderFrame {
+            retained_layout: None,
+            layout_reused: false,
             retained_raster: None,
             retained_raster_tiles: None,
             frame: Vec::new(),
@@ -1936,6 +1942,8 @@ fn gated_render_worker() -> (
                 let height = job.identity.viewport.height;
                 let height_css = height as f32;
                 Ok(PageRenderFrame {
+                    retained_layout: None,
+                    layout_reused: false,
                     retained_raster: None,
                     retained_raster_tiles: None,
                     frame: vec![0x00ff_ffff; (width * height) as usize],
@@ -7164,6 +7172,103 @@ fn native_dynamic_direct_damage_matches_full_raster_and_rejects_stale_pixels() {
         dirty_tiles,
         complete.frame.len()
     );
+}
+
+fn native_layout_script(app: &mut BrowserApp, tab: TabId, script: &str) {
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.page.queue_script(script).unwrap();
+    assert!(page.run_page_turns().0);
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(app, tab, "Layout");
+}
+
+#[test]
+fn native_paint_color_burst_reuses_layout_but_size_and_selector_dependencies_fallback() {
+    let (mut app, tab, _render_started) = first_paint_app();
+    install_first_paint_document(
+        &mut app, tab, Url::parse("file:///layout.html").unwrap(),
+        "<!doctype html><title>Layout</title><style>body{margin:0}#cell,#sibling{width:80px;height:40px;background:red}#cell[style]+#sibling{width:100px}</style><div id=cell>Visible text</div><div id=sibling>Sibling</div>".to_owned(),
+    );
+    wait_first_paint(&mut app, tab, "Layout");
+    assert!(app.pages[&tab].retained_layout.is_some());
+    let sibling = find_id(app.pages[&tab].page.document().dom(), "sibling");
+    let cell = find_id(app.pages[&tab].page.document().dom(), "cell");
+    assert_eq!(app.pages[&tab].geometry[&sibling.as_u64()].width, 80.0);
+    // A paint-property mutation also changes selector matching and geometry.
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('cell').style.backgroundColor='blue';",
+    );
+    assert!(!app.pages[&tab].layout_reused);
+    assert_eq!(app.pages[&tab].geometry[&sibling.as_u64()].width, 100.0);
+    let geometry = app.pages[&tab].geometry.clone();
+    let mut count = 0;
+    for color in [
+        "#0010ff", "#123456", "#217a35", "#654321", "#701abc", "#aca012", "#abbacd", "#07edce",
+    ] {
+        let script = format!("document.getElementById('cell').style.backgroundColor='{color}';");
+        native_layout_script(&mut app, tab, &script);
+        let page = &app.pages[&tab];
+        assert!(
+            page.layout_reused,
+            "paint-only update {color} unnecessarily laid out"
+        );
+        assert_eq!(page.geometry, geometry);
+        count += 1;
+    }
+    let pixels = app.pages[&tab].frame.clone();
+    app.pages.get_mut(&tab).unwrap().retained_layout = None;
+    app.pages.get_mut(&tab).unwrap().retained_raster = None;
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Layout");
+    let page = &app.pages[&tab];
+    assert!(!page.layout_reused);
+    assert_eq!(page.frame, pixels);
+    assert_eq!(page.geometry, geometry);
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('cell').style.width='120px';",
+    );
+    let page = &app.pages[&tab];
+    assert!(!page.layout_reused);
+    assert_eq!(page.geometry[&cell.as_u64()].width, 120.0);
+    assert_eq!(page.script_runtime_errors, 0);
+    eprintln!(
+        "NATIVE_LAYOUT_BURST no_layout_updates={count} ordinary_text_pixels_exact={} selector_dependency_fallback=true width_fallback=true current_geometry_exact=true",
+        pixels.len()
+    );
+}
+
+#[test]
+fn native_generated_content_dependency_forces_layout_after_style_attribute_change() {
+    let (mut app, tab, _render_started) = first_paint_app();
+    install_first_paint_document(
+        &mut app, tab, Url::parse("file:///generated.html").unwrap(),
+        "<!doctype html><title>Layout</title><style>#cell::before{content:attr(style)}</style><div id=cell style='background-color:red'></div>".to_owned(),
+    );
+    wait_first_paint(&mut app, tab, "Layout");
+    assert!(app.pages[&tab].retained_layout.is_some());
+    let before = app.pages[&tab].frame.clone();
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('cell').style.backgroundColor='blue';",
+    );
+    let page = &app.pages[&tab];
+    assert!(
+        !page.layout_reused,
+        "generated text depends on the style attribute"
+    );
+    assert_ne!(page.frame, before);
+    let pixels = page.frame.clone();
+    let geometry = page.geometry.clone();
+    app.pages.get_mut(&tab).unwrap().retained_layout = None;
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Layout");
+    assert_eq!(app.pages[&tab].frame, pixels);
+    assert_eq!(app.pages[&tab].geometry, geometry);
 }
 
 #[test]

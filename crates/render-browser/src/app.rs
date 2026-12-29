@@ -765,6 +765,8 @@ impl BrowserApp {
         page.compositor = None;
         page.paint_scene = None;
         page.retained_raster = None;
+        page.retained_layout = None;
+        page.layout_reused = false;
         page.retained_raster_tiles = None;
         page.paint_images = ImageResources::default();
         page.expected_compositor = None;
@@ -860,6 +862,8 @@ impl BrowserApp {
         for (other, page) in &mut self.pages {
             if *other != active {
                 page.retained_raster = None;
+                page.retained_layout = None;
+                page.layout_reused = false;
                 page.retained_raster_tiles = None;
             }
         }
@@ -1063,7 +1067,14 @@ impl BrowserApp {
                         && page.scroll.offset_y().to_bits() == 0.0f32.to_bits()
                 })
                 .cloned();
+            let previous_layout = (id == active
+                && page
+                    .committed_render
+                    .is_some_and(|previous| previous.document_serial == page.document_serial))
+            .then(|| page.retained_layout.clone())
+            .flatten();
             PageRenderPayload::Full(Box::new(FullPageRenderPayload {
+                previous_layout,
                 retained_raster,
                 retain_raster: id == active,
                 document: page.page.document().clone(),
@@ -1513,6 +1524,10 @@ impl BrowserApp {
                     .then_some(frame.retained_raster)
                     .flatten();
                 page.retained_raster_tiles = frame.retained_raster_tiles;
+                page.retained_layout = (id == self.tabs.active_id())
+                    .then_some(frame.retained_layout)
+                    .flatten();
+                page.layout_reused = frame.layout_reused;
                 page.paint_images = frame.paint_images.unwrap_or_default();
                 page.compositor = frame.compositor;
             }
