@@ -31,10 +31,7 @@ impl State {
     fn replace(&mut self, serial: u64, frame: &[u32], width: u32, height: u32) -> bool {
         let previous = self.pending.take();
         let coalesced = previous.is_some();
-        let mut pixels = previous.map_or_else(
-            || std::mem::take(&mut self.spare),
-            |job| job.pixels,
-        );
+        let mut pixels = previous.map_or_else(|| std::mem::take(&mut self.spare), |job| job.pixels);
         pixels.clear();
         pixels.extend_from_slice(frame);
         self.pending = Some(Snapshot {
@@ -105,7 +102,10 @@ impl AsyncGpuPresenter {
                     run_worker(*presenter, &worker_mailbox, &window);
                 }));
                 if result.is_err() {
-                    record_failure(&worker_mailbox, "GPU presentation worker panicked".to_owned());
+                    record_failure(
+                        &worker_mailbox,
+                        "GPU presentation worker panicked".to_owned(),
+                    );
                     wake_window(&window);
                 }
             });

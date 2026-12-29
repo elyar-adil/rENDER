@@ -710,7 +710,9 @@ impl BrowserApp {
                             Box::new(worker)
                         }
                         Err((presenter, error)) => {
-                            eprintln!("render-browser GPU presentation worker unavailable: {error}");
+                            eprintln!(
+                                "render-browser GPU presentation worker unavailable: {error}"
+                            );
                             presenter
                         }
                     }
