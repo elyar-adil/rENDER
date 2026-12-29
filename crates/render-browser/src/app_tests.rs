@@ -1900,11 +1900,13 @@ fn gated_render_worker() -> (
             move |job: RenderJob<PageRenderPayload>, cancellation: &RenderCancellation| {
                 let carried_style_batch = match &job.payload {
                     PageRenderPayload::Full(full) => full.style_batch.is_some(),
-                    PageRenderPayload::RetainedRaster { .. } => false,
+                    PageRenderPayload::RetainedRaster { .. }
+                    | PageRenderPayload::Provisional(_) => false,
                 };
                 let interaction = match &job.payload {
                     PageRenderPayload::Full(full) => Some(full.interaction.clone()),
-                    PageRenderPayload::RetainedRaster { .. } => None,
+                    PageRenderPayload::RetainedRaster { .. }
+                    | PageRenderPayload::Provisional(_) => None,
                 };
                 // Only the first job is gated: the resubmission under test must
                 // be free to run so the test can observe the outcome.
@@ -6975,6 +6977,128 @@ fn streaming_prepares_css_script_and_image_before_document_eof() {
         "all products must be reused"
     );
     assert_eq!(app.stylesheet_errors, 0);
+}
+
+fn static_stream_peer(
+    server: std::net::TcpListener,
+    css_ready: std::sync::mpsc::Sender<()>,
+    css_gate: std::sync::mpsc::Receiver<()>,
+    tail_gate: std::sync::mpsc::Receiver<()>,
+) -> std::thread::JoinHandle<()> {
+    use std::io::Write;
+    std::thread::spawn(move || {
+        let (mut doc, _) = server.accept().unwrap();
+        assert!(read_http_request(&mut doc).request_line.contains("/index"));
+        let head = "<!doctype html><title>Stream</title><link rel=stylesheet href=/style><body><p id=hero>Visible</p>";
+        let tail = "<script>if(document.getElementById('hero'))document.title='Finished';document.close();</script>";
+        write!(doc, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}", head.len()+tail.len()).unwrap();
+        let (mut css, _) = server.accept().unwrap();
+        assert!(read_http_request(&mut css).request_line.contains("/style"));
+        css_ready.send(()).unwrap();
+        css_gate.recv_timeout(Duration::from_secs(20)).unwrap();
+        let sheet =
+            "body{margin:0} #hero{margin:0;width:100px;height:100px;background:#008000;color:#fff}";
+        write!(css, "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sheet}", sheet.len()).unwrap();
+        drop(css);
+        tail_gate.recv_timeout(Duration::from_secs(20)).unwrap();
+        doc.write_all(tail.as_bytes()).unwrap();
+        // Keep the listener available: any unintended duplicate CSS request
+        // can be detected rather than looking like a transient network failure.
+        server.set_nonblocking(true).unwrap();
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            if let Ok((mut socket, _)) = server.accept() {
+                socket.set_nonblocking(false).unwrap();
+                panic!(
+                    "unexpected duplicate request: {:?}",
+                    read_http_request(&mut socket).request_line
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })
+}
+
+#[test]
+fn static_stream_presents_styled_pixels_before_eof_without_committing_dom() {
+    use std::net::TcpListener;
+    let (mut app, tab, render_started) = first_paint_app();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = Url::parse(&format!("http://{}/index", server.local_addr().unwrap())).unwrap();
+    let (css_ready, wait_css) = std::sync::mpsc::channel();
+    let (release_css, css_gate) = std::sync::mpsc::channel();
+    let (release_tail, tail_gate) = std::sync::mpsc::channel();
+    let peer = static_stream_peer(server, css_ready, css_gate, tail_gate);
+    let started = Instant::now();
+    app.start_network_navigation(tab, url);
+    wait_css.recv_timeout(Duration::from_secs(10)).unwrap();
+    let guard = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < guard {
+        app.poll_network();
+        app.poll_render_worker();
+        assert!(
+            render_started.try_recv().is_err(),
+            "must wait for blocking CSS"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    release_css.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        app.poll_network();
+        app.poll_render_worker();
+        if app.pages[&tab]
+            .navigation
+            .pending
+            .as_ref()
+            .unwrap()
+            .preview_pixels
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no styled native pixels before EOF"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let finished_preview_at = started.elapsed();
+    let page = &app.pages[&tab];
+    let (_, _) = render_started.try_recv().unwrap();
+    assert!(page.committed_render.is_none());
+    assert_ne!(page.navigation.committed().title, "Finished");
+    assert!(page.geometry.is_empty());
+    let (preview, dimensions) = page
+        .navigation
+        .pending
+        .as_ref()
+        .unwrap()
+        .preview_pixels
+        .as_ref()
+        .unwrap();
+    assert_eq!(preview[50 * dimensions.width as usize + 50], 0x0000_8000);
+    let preview = preview.clone();
+    app.compose_frame(WindowSize::new(800, 600));
+    let chrome = app.layout.as_ref().unwrap().chrome_height as usize;
+    assert_eq!(app.frame[(chrome + 50) * 800 + 50], 0x0000_8000);
+    assert!(app.content_cursor().is_none());
+    release_tail.send(()).unwrap();
+    wait_first_paint(&mut app, tab, "Finished");
+    let page = &app.pages[&tab];
+    assert!(page.navigation.pending.is_none());
+    assert_eq!(
+        page.frame, preview,
+        "canonical frame must match the stable prefix pixels"
+    );
+    assert_eq!(page.script_runtime_errors, 0);
+    assert_eq!(app.stylesheet_errors, 0);
+    peer.join().unwrap();
+    eprintln!(
+        "STREAM_NATIVE_PRE_EOF first_pixels_ms={} css_gated=true composed=true canonical_pixels_exact={} final_dom_after_eof=true duplicate_css_requests=0",
+        finished_preview_at.as_millis(),
+        preview.len()
+    );
 }
 
 #[test]

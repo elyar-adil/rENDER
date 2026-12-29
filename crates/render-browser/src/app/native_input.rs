@@ -129,6 +129,9 @@ impl NativeInput {
 
 impl BrowserApp {
     pub(super) fn native_origin(&self) -> Option<Origin> {
+        if self.active_preview_visible() {
+            return None;
+        }
         let tab = self.tabs.active_id();
         Some(Origin {
             tab,

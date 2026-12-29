@@ -251,7 +251,13 @@ pub(super) struct PageNavigation<H> {
     pub(super) pending: Option<PendingNavigation<H>>,
 }
 
+/// Serial zero is never assigned to an installed document. A preview job
+/// with this serial can only enter its pending navigation's pixel slot.
+pub(super) const PROVISIONAL_DOCUMENT_SERIAL: u64 = 0;
+
 pub(super) struct PendingNavigation<H> {
+    pub(super) preview_identity: Option<RenderIdentity>,
+    pub(super) preview_pixels: Option<(Vec<u32>, WindowSize<u32>)>,
     pub(super) stream: Option<Arc<render_browser::pipeline::NavigationStream>>,
     pub(super) requested_url: Url,
     pub(super) handle: H,
@@ -322,6 +328,8 @@ impl<H> PageNavigation<H> {
 
     pub(super) fn begin(&mut self, requested_url: Url, handle: H) {
         self.pending = Some(PendingNavigation {
+            preview_identity: None,
+            preview_pixels: None,
             stream: None,
             requested_url,
             handle,

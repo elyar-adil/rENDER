@@ -450,6 +450,23 @@ pub(crate) struct ParsedCss {
     issues: Vec<DecodeIssue>,
 }
 
+impl ParsedCss {
+    /// Preview only fully prepared, bounded, font-independent sheets. The
+    /// canonical resource consumer still owns the original parsed product.
+    pub(crate) fn copy_preview_into(
+        &self,
+        key: ExternalStyleSheetKey,
+        output: &mut ExternalStyleSheets,
+    ) -> Option<()> {
+        if !self.faces.rules().is_empty() || self.sheet.rules.len() > 512 {
+            return None;
+        }
+        let base = key.requested_url.clone();
+        output.insert_parsed_with_base(key, self.sheet.clone(), self.faces.clone(), base);
+        Some(())
+    }
+}
+
 pub(crate) fn parse_response(response: &FetchResponse) -> ParsedCss {
     let transport_charset = response
         .content_type

@@ -1062,6 +1062,118 @@ impl BrowserApp {
         }
     }
 
+    fn schedule_navigation_preview(&mut self) {
+        let id = self.tabs.active_id();
+        let Some(layout) = &self.layout else {
+            return;
+        };
+        let viewport = self.page_viewport(id, layout);
+        let scale = self.page_scale(id);
+        let Some(page) = self.pages.get_mut(&id) else {
+            return;
+        };
+        // Initially admit only a new/blank tab or browser-owned Home, never
+        // cover a previously committed interactive web document.
+        if (!page.navigation.committed().html.is_empty()
+            && !matches!(page.navigation.committed().target, NavigationTarget::Home))
+            || self.render_worker.is_tab_busy(id.as_u64())
+            || viewport.width == 0
+            || viewport.height == 0
+            || viewport.width.saturating_mul(viewport.height) > 4_000_000
+        {
+            return;
+        }
+        let Some(pending) = &mut page.navigation.pending else {
+            return;
+        };
+        if pending.preview_identity.is_some() || pending.since.elapsed() < Duration::from_millis(80)
+        {
+            return;
+        }
+        let Some(preview) = pending
+            .stream
+            .as_ref()
+            .and_then(|stream| stream.take_preview())
+        else {
+            return;
+        };
+        page.render_generation = page.render_generation.saturating_add(1);
+        let identity = RenderIdentity {
+            tab_id: id.as_u64(),
+            generation: page.render_generation,
+            document_serial: crate::page_state::PROVISIONAL_DOCUMENT_SERIAL,
+            dom_revision: 0,
+            element_scroll_generation: 0,
+            viewport: RenderViewport {
+                width: viewport.width,
+                height: viewport.height,
+            },
+            scroll_offset: RenderOffset::default(),
+            device_scale: scale,
+            external_styles_generation: 0,
+            animation_time_millis: 0,
+            dark_mode: self.theme == ChromeTheme::Dark,
+        };
+        if self
+            .render_worker
+            .submit(RenderJob {
+                identity,
+                source_snapshot: Arc::from(""),
+                payload: PageRenderPayload::Provisional(Box::new(preview)),
+            })
+            .is_ok()
+        {
+            pending.preview_identity = Some(identity);
+        }
+    }
+
+    fn active_preview_visible(&self) -> bool {
+        let id = self.tabs.active_id();
+        let Some(layout) = &self.layout else {
+            return false;
+        };
+        let viewport = self.page_viewport(id, layout);
+        self.pages
+            .get(&id)
+            .and_then(|page| page.navigation.pending.as_ref())
+            .is_some_and(|pending| {
+                pending.preview_pixels.is_some()
+                    && pending.preview_identity.is_some_and(|identity| {
+                        identity.viewport.width == viewport.width
+                            && identity.viewport.height == viewport.height
+                            && (identity.device_scale - self.page_scale(id)).abs() <= f32::EPSILON
+                            && identity.dark_mode == (self.theme == ChromeTheme::Dark)
+                    })
+            })
+    }
+
+    fn commit_navigation_preview(
+        &mut self,
+        id: TabId,
+        completed: CompletedRender<PageRenderFrame>,
+    ) {
+        if let Some(pending) = self
+            .pages
+            .get_mut(&id)
+            .and_then(|p| p.navigation.pending.as_mut())
+            && pending.preview_identity == Some(completed.identity)
+            && let Ok(frame) = completed.result
+        {
+            pending.preview_pixels = Some((frame.frame, frame.viewport));
+            if self.active_preview_visible() {
+                // No prior Home hit regions, scrollbar or editor may acquire
+                // input while the pending document's inert pixels are shown.
+                self.invalidate_native_input();
+                self.frame_damage.mark_full();
+                self.request_redraw();
+                if env::var_os("RENDER_DEBUG_FRAME").is_some() {
+                    eprintln!("render-browser provisional pixels before document EOF");
+                }
+            }
+        }
+        self.resubmit_dirty_render(id);
+    }
+
     pub(super) fn poll_render_worker(&mut self) {
         for completed in self.render_worker.drain_latest() {
             self.commit_render(completed);
@@ -1239,6 +1351,10 @@ impl BrowserApp {
         let Some(id) = id else {
             return;
         };
+        if completed.identity.document_serial == crate::page_state::PROVISIONAL_DOCUMENT_SERIAL {
+            self.commit_navigation_preview(id, completed);
+            return;
+        }
         let frame = match completed.result {
             Ok(frame) => frame,
             Err(error) => {
@@ -1580,14 +1696,7 @@ impl BrowserApp {
         self.schedule_page_render(id, viewport, false);
     }
 
-    pub(super) fn compose_frame(&mut self, size: WindowSize<u32>) {
-        // Reconcile page selection offsets with any DOM mutation that landed
-        // since the gesture. This runs before the page raster is blitted so a
-        // cleared or clamped selection never paints a stale range.
-        self.repair_active_page_selection();
-        if self.frame_size != size {
-            self.frame_damage.mark_full();
-        }
+    fn sync_history_controls(&mut self) {
         // The forward button shows only while the active page has a forward
         // entry, so the chrome state is synced from history on every compose.
         let (back_available, forward_available) = self
@@ -1599,6 +1708,18 @@ impl BrowserApp {
         if let Some(layout) = self.layout.as_mut() {
             layout.set_history_available(back_available, forward_available);
         }
+    }
+
+    pub(super) fn compose_frame(&mut self, size: WindowSize<u32>) {
+        // Reconcile page selection offsets with any DOM mutation that landed
+        // since the gesture. This runs before the page raster is blitted so a
+        // cleared or clamped selection never paints a stale range.
+        self.repair_active_page_selection();
+        if self.frame_size != size {
+            self.frame_damage.mark_full();
+        }
+        self.sync_history_controls();
+        let preview_visible = self.active_preview_visible();
         let Some(layout) = &self.layout else {
             return;
         };
@@ -1610,13 +1731,19 @@ impl BrowserApp {
             0x00ff_ffff
         });
         if let Some(page) = self.pages.get(&self.tabs.active_id()) {
-            blit_page(
-                &mut self.frame,
-                size,
-                &page.frame,
-                page.surface_size,
-                layout.chrome_height,
-            );
+            let preview = preview_visible
+                .then(|| {
+                    page.navigation
+                        .pending
+                        .as_ref()
+                        .and_then(|p| p.preview_pixels.as_ref())
+                })
+                .flatten();
+            let (pixels, surface) = preview
+                .map_or((&page.frame, page.surface_size), |(pixels, size)| {
+                    (pixels, *size)
+                });
+            blit_page(&mut self.frame, size, pixels, surface, layout.chrome_height);
         }
         let content_caret = self.content_caret_geometry(layout.chrome_height);
         let content_selection = self.content_selection_geometry(layout.chrome_height);
@@ -1702,6 +1829,9 @@ impl BrowserApp {
     /// control is non-empty. Empty controls use their computed padding and
     /// border as a stable fallback until the first glyph is available.
     pub(super) fn content_caret_geometry(&self, chrome_height: u32) -> Option<ContentCaret> {
+        if self.active_preview_visible() {
+            return None;
+        }
         let content = self.content_editor.as_ref()?;
         if !content.editor.is_focused() || content.editor.selection().is_some() {
             return None;
@@ -1788,6 +1918,9 @@ impl BrowserApp {
         &self,
         chrome_height: u32,
     ) -> Option<ContentSelection> {
+        if self.active_preview_visible() {
+            return None;
+        }
         let content = self.content_editor.as_ref()?;
         let (start, end) = content.editor.selection()?;
         let page = self.pages.get(&content.tab)?;
@@ -1876,6 +2009,9 @@ impl BrowserApp {
     /// `SelectionRect::viewport_rect`, so scrolling moves the highlight with
     /// the retained page raster without touching the selection boundaries.
     pub(super) fn page_selection_geometry(&self, chrome_height: u32) -> Vec<ContentSelection> {
+        if self.active_preview_visible() {
+            return Vec::new();
+        }
         let Some(layout) = &self.layout else {
             return Vec::new();
         };
@@ -3763,6 +3899,7 @@ impl BrowserApp {
                 .collect();
             self.finish_image_results(id, results, complete);
         }
+        self.schedule_navigation_preview();
     }
 
     pub(super) fn finish_network_navigation(
@@ -4895,6 +5032,9 @@ impl BrowserApp {
     }
 
     fn handle_content_press_for_hit(&mut self, hit_node: Option<render_core::dom::NodeId>) {
+        if self.active_preview_visible() {
+            return;
+        }
         self.primary_press_on_content = true;
         self.content_selecting = false;
         self.editor.set_focused(false);
@@ -5570,6 +5710,9 @@ impl BrowserApp {
     /// display list and element geometry is CSS. Converting once here keeps
     /// hit testing independent of the device ratio.
     pub(super) fn content_cursor(&self) -> Option<Point> {
+        if self.active_preview_visible() {
+            return None;
+        }
         let layout = self.layout.as_ref()?;
         let scale = self.page_scale(self.tabs.active_id());
         Some(Point {
@@ -5856,7 +5999,8 @@ impl BrowserApp {
     /// Do not send web events to native chrome, its popup menu, or a
     /// chrome-originated drag which happens to cross the content area.
     fn content_pointer_eligible(&self) -> bool {
-        self.hot == HitTarget::Content
+        !self.active_preview_visible()
+            && self.hot == HitTarget::Content
             && !self.scrollbar_hot
             && !self
                 .active_scrollbar_geometry()
@@ -6548,6 +6692,9 @@ impl BrowserApp {
 
     /// Scrollbar geometry for the active tab's current frame, if any.
     fn active_scrollbar_geometry(&self) -> Option<ScrollbarGeometry> {
+        if self.active_preview_visible() {
+            return None;
+        }
         let layout = self.layout.as_ref()?;
         let page = self.pages.get(&self.tabs.active_id())?;
         scrollbar_geometry(
@@ -6586,6 +6733,9 @@ impl BrowserApp {
     }
 
     pub(super) fn handle_mouse_wheel(&mut self, delta: MouseScrollDelta) {
+        if self.active_preview_visible() {
+            return;
+        }
         if self.popup.is_some() || self.address_menu.is_some() {
             return;
         }
@@ -7064,6 +7214,9 @@ impl BrowserApp {
         reason = "keyboard editing keeps each native control operation explicit"
     )]
     pub(super) fn handle_content_keyboard(&mut self, key: &RawKeyInput) -> bool {
+        if self.active_preview_visible() {
+            return true;
+        }
         if key.state != ElementState::Pressed {
             return true;
         }
@@ -7279,6 +7432,9 @@ impl BrowserApp {
     /// resulting `input` event. The Enter keydown that confirmed the
     /// composition is latched so it cannot immediately submit the form.
     pub(super) fn handle_content_ime_commit(&mut self, value: &str) {
+        if self.active_preview_visible() {
+            return;
+        }
         let Some(content) = self.content_editor.as_mut() else {
             return;
         };

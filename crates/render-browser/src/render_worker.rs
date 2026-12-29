@@ -59,6 +59,7 @@ use winit::event_loop::EventLoopProxy;
 #[derive(Clone, Debug)]
 pub(super) enum PageRenderPayload {
     Full(Box<FullPageRenderPayload>),
+    Provisional(Box<render_browser::pipeline::NavigationPreview>),
     RetainedRaster {
         scene: Arc<PaintScene>,
         images: ImageResources,
@@ -516,6 +517,77 @@ pub(super) fn process_page_render(
                 document_revision: output.revision.as_u64(),
                 transition_state: Some(transition_state),
                 transition_events: output.transition_events,
+            })
+        }
+        PageRenderPayload::Provisional(preview) => {
+            // Do not touch the live document font loader, compositor,
+            // geometry, or CSSOM. Only pixels can cross this boundary.
+            let mut options = DocumentRenderOptions {
+                device_scale: job.identity.device_scale,
+                color_scheme: if job.identity.dark_mode {
+                    render_core::css::selector::ColorScheme::Dark
+                } else {
+                    render_core::css::selector::ColorScheme::Light
+                },
+                ..DocumentRenderOptions::default()
+            };
+            options.layout.viewport = PhysicalSize {
+                width: viewport_dimension(job.identity.viewport.width),
+                height: viewport_dimension(job.identity.viewport.height),
+            };
+            let output = preview.document.render_with_external_style_sheets(
+                options,
+                DocumentBackends {
+                    text_measurer: fonts,
+                    text_shaper: fonts,
+                    glyph_masks: fonts,
+                    font_face_installer: None,
+                },
+                &preview.url,
+                &preview.sheets,
+            );
+            cancellation.check()?;
+            if env::var_os("RENDER_STAGE_TIMING").is_some() {
+                let stages = &output.stage_timings;
+                eprintln!(
+                    "STREAM_PROVISIONAL_STAGE_US css={} style={} formatting={} layout={} display={} raster={} total={}",
+                    stages.collect_sheets,
+                    stages.style,
+                    stages.formatting,
+                    stages.layout,
+                    stages.display,
+                    stages.raster,
+                    stages.total,
+                );
+            }
+            let raster = output.raster;
+            Ok(PageRenderFrame {
+                viewport: WindowSize::new(raster.surface.width(), raster.surface.height()),
+                frame: surface_to_softbuffer(&raster.surface),
+                fragments: None,
+                display_list: None,
+                paint_scene: None,
+                paint_images: None,
+                compositor: None,
+                raster_background: options.raster_background,
+                content_height: 0.0,
+                viewport_height: 0.0,
+                applied_style_sheets: None,
+                style_plan: None,
+                style_diagnostics: Vec::new(),
+                style_events: Vec::new(),
+                font_plan: None,
+                installed_fonts: Vec::new(),
+                computed_styles: None,
+                hover_dependencies: None,
+                geometry: None,
+                nested_hit_clips: None,
+                geometry_metrics: None,
+                geometry_projection: None,
+                geometry_fonts: None,
+                document_revision: 0,
+                transition_state: None,
+                transition_events: Vec::new(),
             })
         }
         PageRenderPayload::RetainedRaster {

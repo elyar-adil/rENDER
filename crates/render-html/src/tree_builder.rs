@@ -279,6 +279,26 @@ impl DocumentParser {
         self.builder = Some(builder.with_input(""));
     }
 
+    /// Clone a bounded, token-complete body prefix without delivering EOF.
+    /// The live parser retains all insertion-mode and tokenizer state.
+    #[must_use]
+    pub fn complete_body_prefix(&self, max_nodes: usize) -> Option<ParseOutput> {
+        let builder = self.builder.as_ref()?;
+        if builder.tokenizer.offset() != self.input.len()
+            || builder.mode != InsertionMode::InBody
+            || builder.body_element.is_none()
+            || !builder.pending_table_characters.is_empty()
+            || builder.dom.node_count() > max_nodes
+        {
+            return None;
+        }
+        Some(ParseOutput {
+            dom: builder.dom.clone(),
+            errors: Vec::new(),
+            quirks_mode: builder.quirks_mode,
+        })
+    }
+
     /// Verify that tentative decoding agreed with the final response.
     #[must_use]
     pub fn matches_source(&self, source: &str) -> bool {
@@ -9041,5 +9061,23 @@ table@html
         ] {
             assert_eq!(body_outline(markup), "p@html\n  table@html", "{markup}");
         }
+    }
+}
+
+#[cfg(test)]
+mod prefix_snapshot_tests {
+    use super::*;
+    #[test]
+    fn complete_body_snapshot_never_delivers_incomplete_token_or_eof() {
+        let mut parser = DocumentParser::new(true);
+        parser.push("<!doctype html><body><p>One</p><div title='not", |_, _| {});
+        assert!(parser.complete_body_prefix(100).is_none());
+        parser.push(" finished'>Two</div>", |_, _| {});
+        let snapshot = parser.complete_body_prefix(100).unwrap();
+        assert!(snapshot.dom.node_count() > 4);
+        assert!(parser.complete_body_prefix(2).is_none());
+        parser.push("<p>Three</p></body>", |_, _| {});
+        let finished = parser.finish(|_, _| {});
+        assert!(finished.dom.node_count() > snapshot.dom.node_count());
     }
 }

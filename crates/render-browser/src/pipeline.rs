@@ -3,7 +3,9 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use render_core::document::{Document, streaming_stylesheet_url};
+use render_core::document::{
+    Document, DocumentRenderOptions, ExternalStyleSheets, streaming_stylesheet_url,
+};
 use render_core::dom::{Dom, NodeId, NodeKind};
 use render_core::html::{DocumentParser, HtmlDecodeOptions, HtmlEncodingSource, decode_html_bytes};
 use render_core::image::{
@@ -18,7 +20,7 @@ use render_net::{
 
 use crate::cache::HttpCache;
 use crate::images::IMAGE_ACCEPT;
-use crate::resources::{CSS_ACCEPT, ParsedCss, parse_response};
+use crate::resources::{CSS_ACCEPT, ParsedCss, parse_response, plan_external_style_sheets};
 use crate::scripts::SCRIPT_ACCEPT;
 
 const MAX_EARLY: usize = 12;
@@ -39,6 +41,7 @@ struct Entry {
     url: Url,
     content_type: Option<ContentType>,
     bytes: Vec<u8>,
+    preview_eligible: bool,
     product: Product,
 }
 
@@ -229,6 +232,17 @@ impl TransferObserver for Prepare {
                 url: response.final_url.clone(),
                 content_type: response.content_type.clone(),
                 bytes: response.body.clone(),
+                preview_eligible: response.requested_url == response.final_url
+                    && response.redirects.is_empty()
+                    && response.status.as_u16() == 200
+                    && response
+                        .content_type
+                        .as_ref()
+                        .is_some_and(|c| c.media_type == "text/css")
+                    && !response.headers.iter().any(|h| {
+                        h.name.eq_ignore_ascii_case("set-cookie")
+                            || h.name.eq_ignore_ascii_case("content-security-policy")
+                    }),
                 product,
             });
         }
@@ -380,6 +394,9 @@ struct State {
     stopped: bool,
     document: Option<Document>,
     source: Option<Arc<str>>,
+    preview_eligible: bool,
+    preview_attempt: Option<(usize, usize)>,
+    preview_taken: bool,
 }
 
 /// Owns a private partial DOM. Never publishes partial data to the live page.
@@ -418,6 +435,9 @@ impl NavigationStream {
             stopped: false,
             document: None,
             source: None,
+            preview_eligible: false,
+            preview_attempt: None,
+            preview_taken: false,
         })))
     }
 
@@ -431,6 +451,61 @@ impl NavigationStream {
         lock(&self.0).source.clone()
     }
 
+    /// A deliberately inert image of a safe, small streamed prefix. No
+    /// scripts, network effects or live DOM/CSSOM are exposed. A failed or
+    /// superseded navigation discards it without committing the prefix.
+    #[must_use]
+    pub fn take_preview(&self) -> Option<NavigationPreview> {
+        let mut state = self.0.try_lock().ok()?;
+        if state.preview_taken
+            || !state.preview_eligible
+            || state.stopped
+            || state.discovery.blocked
+            || state.document.is_some()
+            || state.decoded_bytes > 128 * 1024
+        {
+            return None;
+        }
+        let prepared = state.discovery.resources.prepared.clone();
+        let entries = prepared.0.try_lock().ok()?;
+        let stamp = (state.decoded_bytes, entries.len());
+        if state.preview_attempt == Some(stamp) {
+            return None;
+        }
+        state.preview_attempt = Some(stamp);
+        let parsed = state.parser.complete_body_prefix(1024)?;
+        if !static_visible_prefix(&parsed.dom) {
+            return None;
+        }
+        let document = Document::from_parsed(parsed);
+        let url = state.discovery.base.clone();
+        let plan = plan_external_style_sheets(
+            &document,
+            &url,
+            DocumentRenderOptions::default().document_limits,
+        );
+        let mut sheets = ExternalStyleSheets::default();
+        for resource in plan.resources {
+            let entry = entries.iter().find(|entry| {
+                entry.preview_eligible
+                    && entry.url == resource.key.requested_url
+                    && entry.bytes.len() <= 128 * 1024
+                    && std::str::from_utf8(&entry.bytes)
+                        .is_ok_and(|text| !text.to_ascii_lowercase().contains("@import"))
+            })?;
+            let Product::Css(css) = &entry.product else {
+                return None;
+            };
+            css.copy_preview_into(resource.key, &mut sheets)?;
+        }
+        state.preview_taken = true;
+        Some(NavigationPreview {
+            document,
+            url,
+            sheets,
+        })
+    }
+
     pub fn finish(&self) -> (Option<Document>, EarlyResources) {
         let mut state = lock(&self.0);
         if let Some(document) = state.document.take() {
@@ -442,6 +517,50 @@ impl NavigationStream {
             (None, EarlyResources::default())
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct NavigationPreview {
+    pub document: Document,
+    pub url: Url,
+    pub sheets: ExternalStyleSheets,
+}
+
+fn static_visible_prefix(dom: &Dom) -> bool {
+    let mut pending = vec![(dom.document(), false)];
+    let mut visible = false;
+    while let Some((node, mut in_body)) = pending.pop() {
+        match dom.node(node).map(render_core::dom::Node::kind) {
+            Some(NodeKind::Element(element)) => {
+                match element.local_name.as_str() {
+                    "script" | "base" | "meta" | "iframe" | "object" | "embed" | "video"
+                    | "audio" | "canvas" | "template" | "noscript" => return false,
+                    "body" => in_body = true,
+                    _ => {}
+                }
+                if element.local_name == "style" {
+                    // Inline font faces/imports require a separate loading
+                    // gate. Do not present an unstyled or fallback-font frame.
+                    if dom.children(node).unwrap_or_default().iter().any(|child| {
+                        matches!(dom.node(*child).map(render_core::dom::Node::kind),
+                            Some(NodeKind::Text(text)) if text.to_ascii_lowercase().contains("@font-face")
+                                || text.to_ascii_lowercase().contains("@import"))
+                    }) {
+                        return false;
+                    }
+                }
+            }
+            Some(NodeKind::Text(text)) if in_body && !text.trim().is_empty() => visible = true,
+            _ => {}
+        }
+        pending.extend(
+            dom.children(node)
+                .unwrap_or_default()
+                .iter()
+                .map(|&child| (child, in_body)),
+        );
+    }
+    visible
 }
 
 impl State {
@@ -486,6 +605,13 @@ impl State {
         if !last && body.len() < 3 {
             return;
         }
+        self.preview_eligible = !last
+            && content.charset.as_deref().is_some_and(|label| {
+                encoding_rs::Encoding::for_label(label.as_bytes()) == Some(encoding_rs::UTF_8)
+            })
+            && !headers
+                .iter()
+                .any(|h| h.name.eq_ignore_ascii_case("content-encoding"));
         let options = HtmlDecodeOptions {
             transport_encoding_label: content.charset,
             ..HtmlDecodeOptions::default()
@@ -536,6 +662,7 @@ impl TransferObserver for NavigationStream {
 
     fn on_response(&self, response: &FetchResponse) {
         let mut state = lock(&self.0);
+        state.preview_eligible = false;
         if state.stopped
             || response.status.as_u16() != 200
             || !response.redirects.is_empty()
