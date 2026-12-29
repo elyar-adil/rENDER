@@ -7122,6 +7122,36 @@ fn static_stream_presents_styled_pixels_before_eof_without_committing_dom() {
 }
 
 #[test]
+fn native_distant_mutations_raster_only_two_sparse_tiles() {
+    let (mut app, tab, _render_started) = first_paint_app();
+    install_first_paint_document(&mut app,tab,Url::parse("file:///sparse.html").unwrap(),
+        "<!doctype html><title>Sparse</title><style>body{margin:0;background:#eee} div{position:absolute;width:40px;height:40px;background:red} #first{left:8px;top:8px} #last{left:680px;top:400px;background:green} #middle{left:320px;top:190px;width:200px;height:100px;background:#123456}</style><div id=first></div><div id=middle></div><div id=last></div>".to_owned());
+    wait_first_paint(&mut app, tab, "Sparse");
+    let before = app.pages[&tab].frame.clone();
+    let page = app.pages.get_mut(&tab).unwrap();
+    assert!(page.retained_raster.is_some());
+    page.page.queue_script("document.getElementById('first').style.backgroundColor='blue';document.getElementById('last').style.backgroundColor='orange';document.title='Changed';").unwrap();
+    assert!(page.run_page_turns().0);
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Changed");
+    let page = &app.pages[&tab];
+    assert_eq!(page.retained_raster_tiles, Some(2));
+    let partial = page.frame.clone();
+    let changed = before.iter().zip(&partial).filter(|(a, b)| a != b).count();
+    assert_eq!(changed, 3200);
+    let width = page.surface_size.width as usize;
+    assert_eq!(partial[200 * width + 350], before[200 * width + 350]);
+    app.pages.get_mut(&tab).unwrap().retained_raster = None;
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Changed");
+    assert_eq!(app.pages[&tab].frame, partial);
+    eprintln!(
+        "NATIVE_SPARSE_DAMAGE dirty_tiles=2 old_union_tiles=24 changed_pixels={changed} complete_pixels={} middle_untouched=true",
+        partial.len()
+    );
+}
+
+#[test]
 fn native_dynamic_direct_damage_matches_full_raster_and_rejects_stale_pixels() {
     let (mut app, tab, _render_started) = first_paint_app();
     install_first_paint_document(
@@ -7280,6 +7310,81 @@ fn native_generated_content_dependency_forces_layout_after_style_attribute_chang
 }
 
 #[test]
+fn native_class_mutations_recompute_subtrees_for_framework_style_updates() {
+    use std::fmt::Write as _;
+    let (mut app, tab, _render_started) = first_paint_app();
+    let mut html="<!doctype html><title>Layout</title><style>body{margin:0;font:12px sans-serif}.item{height:20px;width:200px}.item.hot{background-color:#0865d0;color:white}.item.wide{width:130px}.parent{height:32px;width:200px}.parent.on > span{color:blue}</style><div class=parent id=parent><span id=child>Inherited text</span></div>".to_owned();
+    for i in 0..300 {
+        write!(html, "<div class=item id=item{i}>Ordinary row {i}</div>").unwrap();
+    }
+    install_first_paint_document(
+        &mut app,
+        tab,
+        Url::parse("file:///class-delta.html").unwrap(),
+        html,
+    );
+    wait_first_paint(&mut app, tab, "Layout");
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('parent').setAttribute('class','parent on');document.getElementById('item12').setAttribute('class','item hot');",
+    );
+    let page = &app.pages[&tab];
+    assert_eq!(page.style_reused_roots, Some(2));
+    assert!(page.layout_reused);
+    let child = find_id(page.page.document().dom(), "child");
+    let color = page.computed_styles[&child]
+        .get("color")
+        .unwrap()
+        .css_text()
+        .to_owned();
+    let pixels = page.frame.clone();
+    let styles = page.computed_styles.clone();
+    let geometry = page.geometry.clone();
+    let page = app.pages.get_mut(&tab).unwrap();
+    page.retained_layout = None;
+    page.retained_raster = None;
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Layout");
+    let page = &app.pages[&tab];
+    assert_eq!(page.frame, pixels);
+    assert_eq!(page.computed_styles, styles);
+    assert_eq!(page.geometry, geometry);
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('item12').setAttribute('class','item wide');",
+    );
+    let page = &app.pages[&tab];
+    assert_eq!(page.style_reused_roots, Some(1));
+    assert!(!page.layout_reused);
+    let id = find_id(page.page.document().dom(), "item12");
+    assert_eq!(page.geometry[&id.as_u64()].width, 130.0);
+    eprintln!(
+        "NATIVE_CLASS_DELTA roots=2 styles_exact={} full_pixels={} inherited_child_color={color} width_change_full_layout=true",
+        styles.len(),
+        pixels.len()
+    );
+}
+
+#[test]
+fn native_class_sibling_dependency_falls_back_to_full_cascade() {
+    let (mut app, tab, _render_started) = first_paint_app();
+    install_first_paint_document(&mut app,tab,Url::parse("file:///class-sibling.html").unwrap(),"<!doctype html><title>Layout</title><style>body{margin:0}.active + #target{width:120px}#target{width:200px;height:40px;background:red}</style><div id=trigger></div><div id=target></div>".to_owned());
+    wait_first_paint(&mut app, tab, "Layout");
+    native_layout_script(
+        &mut app,
+        tab,
+        "document.getElementById('trigger').setAttribute('class','active');",
+    );
+    let page = &app.pages[&tab];
+    assert!(page.style_reused_roots.is_none());
+    assert!(!page.layout_reused);
+    let id = find_id(page.page.document().dom(), "target");
+    assert_eq!(page.geometry[&id.as_u64()].width, 120.0);
+}
+
+#[test]
 fn native_mutation_root_cascade_reuses_unaffected_styles_with_exact_pixels_and_cssom() {
     use std::fmt::Write as _;
     let (mut app, tab, _render_started) = first_paint_app();
@@ -7355,6 +7460,140 @@ fn native_mutation_root_cascade_reuses_unaffected_styles_with_exact_pixels_and_c
         styles.len(),
         pixels.len()
     );
+}
+
+fn compressed_stream_peer(
+    server: std::net::TcpListener,
+    coding: &'static str,
+    head: &'static [u8],
+    tail: &'static [u8],
+    corrupt: bool,
+    gate: std::sync::mpsc::Receiver<()>,
+) -> std::thread::JoinHandle<()> {
+    use std::io::Write;
+    std::thread::spawn(move || {
+        let (mut doc, _) = server.accept().unwrap();
+        assert!(
+            read_http_request(&mut doc)
+                .request_line
+                .contains("/compressed")
+        );
+        let mut tail = tail.to_vec();
+        if corrupt && coding == "gzip" {
+            let i = tail.len() - 8;
+            tail[i] ^= 1;
+        }
+        if corrupt && coding == "br" {
+            tail.pop();
+        }
+        write!(doc,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",head.len()+tail.len()).unwrap();
+        doc.write_all(head).unwrap();
+        gate.recv_timeout(Duration::from_secs(20)).unwrap();
+        doc.write_all(&tail).unwrap();
+    })
+}
+
+#[test]
+fn compressed_stream_previews_decoded_pixels_before_eof_and_validates_final_coding() {
+    // Original fixture, split on an encoder FLUSH boundary. The second piece
+    // contains the script and the true gzip/Brotli stream end.
+    const GZIP_HEAD: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 44, 200, 65, 14, 194, 32, 16, 0, 192, 175, 96, 125, 64,
+        215, 155, 1, 202, 197, 63, 120, 47, 176, 129, 141, 208, 37, 176, 166, 242, 123, 15, 122,
+        156, 177, 151, 200, 65, 102, 67, 149, 165, 22, 103, 133, 164, 160, 123, 112, 109, 29, 199,
+        192, 104, 215, 223, 88, 207, 113, 58, 219, 20, 197, 45, 99, 103, 53, 100, 22, 220, 150,
+        186, 247, 68, 135, 6, 115, 82, 148, 172, 111, 0, 237, 99, 50, 82, 202, 242, 135, 223, 195,
+        43, 117, 126, 31, 81, 95, 1, 238, 0, 96, 2, 23, 238, 250, 204, 36, 184, 184, 39, 13, 242,
+        5, 237, 218, 220, 23, 0, 0, 255, 255,
+    ];
+    const GZIP_TAIL: &[u8] = &[
+        179, 41, 78, 46, 202, 44, 40, 177, 203, 76, 211, 0, 186, 170, 52, 55, 53, 175, 68, 47, 61,
+        181, 196, 53, 39, 21, 196, 116, 170, 244, 76, 209, 80, 2, 89, 174, 164, 169, 9, 151, 7, 59,
+        207, 86, 201, 45, 51, 47, 179, 56, 35, 53, 69, 201, 218, 70, 31, 106, 138, 141, 62, 216,
+        205, 0, 95, 50, 110, 174, 226, 0, 0, 0,
+    ];
+    const BR_HEAD: &[u8] = &[
+        11, 70, 0, 0, 156, 7, 182, 173, 228, 252, 114, 100, 203, 159, 177, 37, 124, 44, 97, 112,
+        210, 26, 228, 165, 12, 78, 243, 244, 12, 189, 105, 50, 180, 54, 57, 110, 112, 192, 94, 5,
+        182, 46, 58, 255, 52, 40, 239, 54, 118, 134, 58, 130, 144, 78, 232, 6, 44, 103, 119, 91, 3,
+        89, 217, 235, 137, 25, 237, 135, 95, 193, 135, 182, 39, 17, 243, 5, 81, 8, 17, 20, 150,
+        144, 186, 155, 8, 86, 55, 0,
+    ];
+    const BR_TAIL: &[u8] = &[
+        65, 5, 128, 196, 72, 233, 234, 172, 212, 40, 41, 47, 105, 74, 196, 12, 28, 114, 192, 222,
+        214, 37, 129, 72, 35, 8, 54, 224, 136, 178, 167, 35, 24, 1, 215, 241, 175, 128, 82, 226,
+        61, 92, 149, 88, 47, 169, 27,
+    ];
+    for (coding, head, tail, corrupt) in [
+        ("gzip", GZIP_HEAD, GZIP_TAIL, false),
+        ("br", BR_HEAD, BR_TAIL, false),
+        ("gzip", GZIP_HEAD, GZIP_TAIL, true),
+        ("br", BR_HEAD, BR_TAIL, true),
+    ] {
+        let (mut app, tab, _render_started) = first_paint_app();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/compressed",
+            server.local_addr().unwrap()
+        ))
+        .unwrap();
+        let (release, gate) = std::sync::mpsc::channel();
+        let peer = compressed_stream_peer(server, coding, head, tail, corrupt, gate);
+        let started = Instant::now();
+        app.start_network_navigation(tab, url);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            app.poll_network();
+            app.poll_render_worker();
+            if app.active_preview_visible() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no decoded {coding} first frame before EOF"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let first = started.elapsed();
+        let (preview, viewport) = app.pages[&tab]
+            .navigation
+            .pending
+            .as_ref()
+            .unwrap()
+            .preview_pixels
+            .as_ref()
+            .unwrap();
+        assert_eq!(preview[50 * viewport.width as usize + 50], 0x0000_8000);
+        let preview = preview.clone();
+        let chrome = app.layout.as_ref().unwrap().chrome_height as usize;
+        assert_eq!(app.frame[(chrome + 50) * 800 + 50], 0x0000_8000);
+        assert!(app.pages[&tab].geometry.is_empty());
+        release.send(()).unwrap();
+        peer.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while app.pages[&tab].navigation.pending.is_some() {
+            app.poll_network();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.active_preview_visible());
+        app.schedule_page_render_for_tab(tab);
+        wait_first_paint(
+            &mut app,
+            tab,
+            if corrupt { "Load error" } else { "Finished" },
+        );
+        if corrupt {
+            assert_ne!(app.pages[&tab].frame, preview);
+        } else {
+            assert_eq!(app.pages[&tab].frame, preview);
+        }
+        eprintln!(
+            "COMPRESSED_STREAM_PRE_EOF coding={coding} malformed={corrupt} first_ms={} final_validated=true pixels={}",
+            first.as_millis(),
+            preview.len()
+        );
+    }
 }
 
 #[test]

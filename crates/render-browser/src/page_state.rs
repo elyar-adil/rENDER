@@ -336,6 +336,9 @@ impl<H> PageNavigation<H> {
     }
 
     pub(super) fn begin(&mut self, requested_url: Url, handle: H) {
+        if let Some(stream) = self.pending.as_ref().and_then(|p| p.stream.as_ref()) {
+            stream.cancel_speculation();
+        }
         self.pending = Some(PendingNavigation {
             preview_identity: None,
             preview_presented_identity: None,
@@ -351,6 +354,9 @@ impl<H> PageNavigation<H> {
     }
 
     pub(super) fn commit(&mut self, source: PageSource) {
+        if let Some(stream) = self.pending.as_ref().and_then(|p| p.stream.as_ref()) {
+            stream.cancel_speculation();
+        }
         self.committed = source;
         self.pending = None;
     }
@@ -1047,6 +1053,9 @@ impl PageState {
     pub(super) fn cancel_pending(&mut self) {
         self.early = render_browser::pipeline::EarlyResources::default();
         if let Some(pending) = self.navigation.take_pending() {
+            if let Some(stream) = pending.stream {
+                stream.cancel_speculation();
+            }
             pending.handle.cancel();
         }
         self.cancel_style_sheets();

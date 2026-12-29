@@ -90,6 +90,25 @@ impl SelectorList {
             .any(|selector| selector.references_style_attribute())
     }
 
+    /// Whether a selector matches authored class tokens or the class attribute,
+    /// including nested selector lists.
+    #[must_use]
+    pub fn references_class_attribute(&self) -> bool {
+        self.selectors
+            .iter()
+            .any(ComplexSelector::references_class_attribute)
+    }
+
+    /// Prove a class attribute mutation cannot affect any selector subject
+    /// outside the mutated element's subtree. Sibling/relational dependencies
+    /// and sibling index filters remain on the complete cascade path.
+    #[must_use]
+    pub fn class_change_stays_in_subtree(&self) -> bool {
+        self.selectors
+            .iter()
+            .all(ComplexSelector::class_change_stays_in_subtree)
+    }
+
     /// True only when a fixed scope and DOM revision determine the matches.
     /// Dynamic and functional pseudo-classes stay on the full matching path.
     #[must_use]
@@ -308,6 +327,33 @@ impl ComplexSelector {
                 SimpleSelector::Class(_) | SimpleSelector::Id(_) => false,
             })
         })
+    }
+
+    fn references_class_attribute(&self) -> bool {
+        self.compounds.iter().any(|compound| {
+            compound.simple.iter().any(|simple| match simple {
+                SimpleSelector::Class(_) => true,
+                SimpleSelector::Attribute(attribute) => {
+                    attribute.name.eq_ignore_ascii_case("class")
+                }
+                SimpleSelector::Pseudo(pseudo) => pseudo.references_class_attribute(),
+                SimpleSelector::Id(_) => false,
+            })
+        })
+    }
+
+    fn class_change_stays_in_subtree(&self) -> bool {
+        !self.references_class_attribute()
+            || (self
+                .combinators
+                .iter()
+                .all(|combinator| matches!(combinator, Combinator::Descendant | Combinator::Child))
+                && self.compounds.iter().all(|compound| {
+                    compound.simple.iter().all(|simple| match simple {
+                        SimpleSelector::Pseudo(pseudo) => pseudo.class_change_stays_in_subtree(),
+                        _ => true,
+                    })
+                }))
     }
 
     fn contains_hover(&self) -> bool {
@@ -774,6 +820,44 @@ impl PseudoClass {
             // All remaining supported pseudos inspect tree position, interaction,
             // form state, link attributes or language, not a style attribute.
             _ => false,
+        }
+    }
+
+    fn references_class_attribute(&self) -> bool {
+        match self {
+            Self::Is(list) | Self::Where(list) | Self::Not(list) | Self::HostContext(list) => {
+                list.references_class_attribute()
+            }
+            Self::Has(relative) => relative
+                .iter()
+                .any(|item| item.selector.references_class_attribute()),
+            Self::Host(list) => list
+                .as_ref()
+                .is_some_and(SelectorList::references_class_attribute),
+            Self::NthChild(expression)
+            | Self::NthLastChild(expression)
+            | Self::NthOfType(expression)
+            | Self::NthLastOfType(expression) => expression
+                .of
+                .as_ref()
+                .is_some_and(SelectorList::references_class_attribute),
+            _ => false,
+        }
+    }
+
+    fn class_change_stays_in_subtree(&self) -> bool {
+        match self {
+            Self::Is(list) | Self::Where(list) | Self::Not(list) => {
+                list.class_change_stays_in_subtree()
+            }
+            Self::Has(_)
+            | Self::Host(_)
+            | Self::HostContext(_)
+            | Self::NthChild(_)
+            | Self::NthLastChild(_)
+            | Self::NthOfType(_)
+            | Self::NthLastOfType(_) => !self.references_class_attribute(),
+            _ => true,
         }
     }
 
@@ -4316,6 +4400,42 @@ mod tests {
 #[cfg(test)]
 mod inline_style_dependency_tests {
     use super::*;
+    #[test]
+    fn class_mutation_proof_rejects_cross_subtree_selector_dependencies() {
+        for selector in [
+            ".active",
+            ".active > .child",
+            ":is(.active, [class~=selected]) span",
+            ".row:not(.hidden)",
+            ".row:nth-child(2n)",
+            ".active span:has(em)",
+            "div + span",
+            "div:has(span)",
+        ] {
+            assert!(
+                parse_selector_list(selector)
+                    .unwrap()
+                    .class_change_stays_in_subtree(),
+                "{selector}"
+            );
+        }
+        for selector in [
+            ".active + span",
+            "[class~=active] ~ div",
+            "div:has(.active)",
+            ":is(.active + span)",
+            "div:nth-child(2 of .active)",
+            "div:not(:has([class]))",
+        ] {
+            assert!(
+                !parse_selector_list(selector)
+                    .unwrap()
+                    .class_change_stays_in_subtree(),
+                "{selector}"
+            );
+        }
+    }
+
     #[test]
     fn finds_style_attribute_inside_relational_and_functional_selectors() {
         for selector in [

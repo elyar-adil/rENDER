@@ -22,7 +22,7 @@ use super::display_list::{
     MaskLayer, PaintCoordinateSpace, RadialGradient, StackingContext, TextDecoration,
     TextDecorationStyle, TextShadowPaint, Transform2D,
 };
-use super::scene::{PaintDamage, PaintScene, RetainedFrame};
+use super::scene::{PaintDamage, PaintScene, PaintTile, RetainedFrame};
 use super::sticky::sticky_displacement;
 
 /// A scaled copy of one decoded image at one destination size.
@@ -1101,44 +1101,81 @@ impl CpuRasterizer {
         damage: &PaintDamage,
         control: &dyn RasterControl,
     ) -> Result<CpuRasterOutput, RasterCancelled> {
-        let Some(damage_bounds) = damage.viewport_bounds(
-            request.scene.viewport(),
-            request.viewport_origin,
-            request
-                .scene
-                .tile_coordinate_space()
-                .expect("tile-safe scene"),
-        ) else {
+        let Some(tiles) = request
+            .scene
+            .tiles_for_damage(damage, request.viewport_origin)
+        else {
+            return Self::rasterize_list_cancellable(
+                request.scene.display_list(),
+                request.background,
+                request.glyphs,
+                request.viewport_origin,
+                request.images,
+                control,
+            );
+        };
+        if tiles.is_empty() {
             return Ok(CpuRasterOutput {
                 surface: retained.surface().clone(),
                 diagnostics: Vec::new(),
             });
-        };
-
-        let mut surface = retained.surface().clone();
-        if !clear_rect(
-            &mut surface,
-            damage_bounds,
-            request.background,
-            Some(control),
-        ) {
-            return Err(RasterCancelled);
         }
+        // Merge only adjacent tiles. Unlike a single damage bounding box, no
+        // distant clean region becomes part of the repaint. Integer clips
+        // also replay fractional edge pixels with the full original coverage.
+        let regions = if tiles.len() == 1 {
+            let viewport = PhysicalSize {
+                width: retained.surface().width() as f32,
+                height: retained.surface().height() as f32,
+            };
+            let bounds = damage
+                .viewport_rects(
+                    viewport,
+                    request.viewport_origin,
+                    request
+                        .scene
+                        .tile_coordinate_space()
+                        .expect("tile-safe scene"),
+                )
+                .reduce(union_rect)
+                .expect("nonempty tile has damage");
+            let left = bounds.origin.x.floor();
+            let top = bounds.origin.y.floor();
+            vec![PhysicalRect::new(
+                left,
+                top,
+                bounds.right().ceil() - left,
+                bounds.bottom().ceil() - top,
+            )]
+        } else {
+            contiguous_damage_regions(&tiles)
+        };
         let mut state = RasterState::from_surface(
-            surface,
+            retained.surface().clone(),
             request.viewport_origin,
-            damage_bounds,
+            regions[0],
             request.images,
             Some(control),
         );
-        for item in request.scene.display_list().items() {
-            if control.is_cancelled() || state.was_cancelled() {
+        for region in regions {
+            if !clear_rect(
+                state.current_surface(),
+                region,
+                request.background,
+                Some(control),
+            ) {
                 return Err(RasterCancelled);
             }
-            state.process_item(item, request.glyphs, request.images);
-        }
-        if control.is_cancelled() || state.was_cancelled() {
-            return Err(RasterCancelled);
+            state.clips[0] = ClipRegion::rect(region);
+            for item in request.scene.display_list().items() {
+                if control.is_cancelled() || state.was_cancelled() {
+                    return Err(RasterCancelled);
+                }
+                let bounds = translate_rect(item.bounds, state.item_offset(item.coordinate_space));
+                if intersection(Some(bounds), region).is_some() {
+                    state.process_item(item, request.glyphs, request.images);
+                }
+            }
         }
         state.finish_cancellable()
     }
@@ -2336,6 +2373,39 @@ impl<'a> RasterState<'a> {
             diagnostics: self.diagnostics,
         }
     }
+}
+
+/// Tiles arrive in row-major order, unique. Join horizontal neighbors and
+/// equal spans in consecutive rows into disjoint integer raster regions.
+fn contiguous_damage_regions(tiles: &[PaintTile]) -> Vec<PhysicalRect> {
+    let mut regions: Vec<PhysicalRect> = Vec::new();
+    let mut spans: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut i = 0;
+    while i < tiles.len() {
+        let first = tiles[i];
+        let mut last = first;
+        i += 1;
+        while i < tiles.len() && tiles[i].row == first.row && tiles[i].column == last.column + 1 {
+            last = tiles[i];
+            i += 1;
+        }
+        let key = (first.column, last.column);
+        let bounds = PhysicalRect::new(
+            first.bounds.origin.x,
+            first.bounds.origin.y,
+            last.bounds.right() - first.bounds.origin.x,
+            first.bounds.size.height,
+        );
+        if let Some(&index) = spans.get(&key)
+            && regions[index].bottom().to_bits() == bounds.origin.y.to_bits()
+        {
+            regions[index].size.height += bounds.size.height;
+        } else {
+            spans.insert(key, regions.len());
+            regions.push(bounds);
+        }
+    }
+    regions
 }
 
 fn translate_rect(rect: PhysicalRect, offset: PhysicalPoint) -> PhysicalRect {
@@ -8075,6 +8145,111 @@ mod tests {
         let complete = rasterizer.rasterize(current.display_list(), Color::WHITE, &NoGlyphMasks);
 
         assert_eq!(partial, complete);
+    }
+
+    #[test]
+    fn sparse_damage_matches_full_raster_on_fractional_translucent_edges() {
+        let first = PhysicalRect::new(7.25, 8.5, 39.5, 40.25);
+        let distant = PhysicalRect::new(680.25, 371.5, 39.5, 40.25);
+        let middle = PhysicalRect::new(100.5, 20.25, 599.1, 400.5);
+        let make = |color| {
+            let mut list = item_list(800.5, vec![]);
+            for (ordinal, rect, col) in [
+                (
+                    0,
+                    middle,
+                    Color {
+                        red: 31,
+                        green: 53,
+                        blue: 83,
+                        alpha: 130,
+                    },
+                ),
+                (1, first, color),
+                (2, distant, color),
+            ] {
+                let mut item =
+                    command_item(ordinal, DisplayCommand::SolidRect { rect, color: col });
+                item.bounds = rect;
+                list.items.push(item);
+            }
+            PaintScene::from_display_list(list)
+        };
+        let old = make(Color {
+            red: 255,
+            green: 0,
+            blue: 0,
+            alpha: 140,
+        });
+        let new = make(Color {
+            red: 0,
+            green: 0,
+            blue: 255,
+            alpha: 170,
+        });
+        let rasterizer = CpuRasterizer;
+        let origin = PhysicalPoint::default();
+        let retained = RetainedFrame::new(
+            old.clone(),
+            origin,
+            Color::WHITE,
+            rasterizer
+                .rasterize(old.display_list(), Color::WHITE, &NoGlyphMasks)
+                .surface,
+        );
+        let damage = new.damage_from(&old);
+        let tiles = new.tiles_for_damage(&damage, origin).unwrap();
+        assert_eq!(
+            tiles
+                .iter()
+                .map(|tile| (tile.row, tile.column))
+                .collect::<Vec<_>>(),
+            [(0, 0), (2, 5), (3, 5)]
+        );
+        let partial = rasterizer
+            .rasterize_request(
+                RasterRequest::new(&new, Color::WHITE, &NoGlyphMasks)
+                    .with_retained_damage(&retained, &damage),
+                &NoRasterCancellation,
+            )
+            .unwrap();
+        let full = rasterizer.rasterize(new.display_list(), Color::WHITE, &NoGlyphMasks);
+        assert_eq!(partial, full);
+    }
+
+    #[test]
+    fn single_damage_uses_integer_edges_without_fractional_double_blending() {
+        let rect = PhysicalRect::new(7.25, 8.5, 39.5, 40.25);
+        let make = |color| {
+            let mut item = command_item(0, DisplayCommand::SolidRect { rect, color });
+            item.bounds = rect;
+            PaintScene::from_display_list(item_list(256.5, vec![item]))
+        };
+        let old = make(Color::rgba(255, 0, 0, 140));
+        let new = make(Color::rgba(0, 0, 255, 170));
+        let rasterizer = CpuRasterizer;
+        let origin = PhysicalPoint::default();
+        let retained = RetainedFrame::new(
+            old.clone(),
+            origin,
+            Color::WHITE,
+            rasterizer
+                .rasterize(old.display_list(), Color::WHITE, &NoGlyphMasks)
+                .surface,
+        );
+        let damage = new.damage_from(&old);
+        assert_eq!(new.tiles_for_damage(&damage, origin).unwrap().len(), 1);
+        let partial = rasterizer
+            .rasterize_request(
+                RasterRequest::new(&new, Color::WHITE, &NoGlyphMasks)
+                    .with_retained_damage(&retained, &damage),
+                &NoRasterCancellation,
+            )
+            .unwrap();
+        assert_eq!(
+            partial,
+            rasterizer.rasterize(new.display_list(), Color::WHITE, &NoGlyphMasks)
+        );
     }
 
     #[test]

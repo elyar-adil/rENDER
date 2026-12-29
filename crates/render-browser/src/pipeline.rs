@@ -1,6 +1,7 @@
 //! Navigation-local HTML tree construction and speculative resource work.
 //! Only the final, validated response can supply a document or execute code.
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
 use render_core::document::{
@@ -90,6 +91,13 @@ impl std::fmt::Debug for PreparedResources {
 impl PreparedResources {
     fn close_admission(&self) {
         lock(&self.0).admission_closed = true;
+    }
+
+    fn cancel(&self) {
+        let mut state = lock(&self.0);
+        state.admission_closed = true;
+        state.tickets.clear();
+        state.entries.clear();
     }
 
     fn take(
@@ -694,6 +702,8 @@ impl Discovery {
 
 struct State {
     discovery: Discovery,
+    cancelled: Arc<AtomicBool>,
+    response_received: bool,
     parser: DocumentParser,
     consumed: usize,
     decoder: Option<encoding_rs::Decoder>,
@@ -707,8 +717,109 @@ struct State {
     preview_last: Option<(DomRevision, Vec<ImageResourceKey>)>,
 }
 
+const MAX_STREAM_PARSER_PREFIX: usize = 256 * 1024;
+const STREAM_PARSER_SLICE: usize = 16 * 1024;
+const MAX_STREAM_PARSER_JOBS: usize = 8;
+
+/// Each scheduled navigation has at most one queue entry and one decoder.
+/// Pending + actively parsed suffix bytes never exceed the prefix bound.
+struct ParseMailbox {
+    base: Url,
+    headers: Option<Vec<Header>>,
+    pending: Vec<u8>,
+    start: usize,
+    end: usize,
+    scheduled: bool,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct ParserQueue {
+    jobs: VecDeque<Weak<NavigationStream>>,
+    reserved: usize,
+}
+
+struct ParserPool {
+    queue: Arc<(Mutex<ParserQueue>, Condvar)>,
+}
+
+impl ParserPool {
+    fn global() -> Option<&'static Self> {
+        static POOL: OnceLock<Option<ParserPool>> = OnceLock::new();
+        POOL.get_or_init(Self::start).as_ref()
+    }
+
+    fn start() -> Option<Self> {
+        let queue = Arc::new((Mutex::new(ParserQueue::default()), Condvar::new()));
+        let count = std::thread::available_parallelism().map_or(1, |n| n.get().min(2));
+        let mut started = 0;
+        for index in 0..count {
+            let queue = Arc::clone(&queue);
+            if std::thread::Builder::new()
+                .name(format!("render-html-parser-{index}"))
+                // Match the existing transport parser stack for deeply
+                // nested real-world HTML. Reservation is virtual; there are
+                // at most two parser workers.
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || parser_worker(&queue))
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
+        (started != 0).then_some(Self { queue })
+    }
+
+    fn schedule(&self, stream: Weak<NavigationStream>) -> bool {
+        let mut queue = lock(&self.queue.0);
+        if queue.reserved >= MAX_STREAM_PARSER_JOBS {
+            return false;
+        }
+        queue.reserved += 1;
+        queue.jobs.push_back(stream);
+        self.queue.1.notify_one();
+        true
+    }
+}
+
+fn parser_worker(queue: &(Mutex<ParserQueue>, Condvar)) {
+    loop {
+        let job = {
+            let mut queue_guard = lock(&queue.0);
+            while queue_guard.jobs.is_empty() {
+                queue_guard = queue
+                    .1
+                    .wait(queue_guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            queue_guard.jobs.pop_front().expect("parser job available")
+        };
+        if let Some(stream) = job.upgrade() {
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stream.drain_parser()));
+            if outcome.is_err() {
+                stream.cancel_speculation();
+            }
+        }
+        lock(&queue.0).reserved -= 1;
+    }
+}
+
 /// Owns a private partial DOM. Never publishes partial data to the live page.
-pub struct NavigationStream(Mutex<State>);
+pub struct NavigationStream {
+    state: Mutex<State>,
+    mailbox: Mutex<ParseMailbox>,
+    owner: Weak<Self>,
+    cancelled: Arc<AtomicBool>,
+    #[cfg(test)]
+    parser_gate: Mutex<Option<TestParserGate>>,
+}
+
+#[cfg(test)]
+struct TestParserGate {
+    started: std::sync::mpsc::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
 
 impl std::fmt::Debug for NavigationStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -725,39 +836,151 @@ impl NavigationStream {
         cache: Option<&HttpCache>,
         limits: RuntimeLimits,
     ) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(State {
-            discovery: Discovery {
-                network,
-                cookies,
-                base,
-                limits,
-                known: cache.map(HttpCache::known_resources).unwrap_or_default(),
-                resources: EarlyResources::default(),
-                images: 0,
-                blocked: false,
-            },
-            parser: DocumentParser::new(true),
-            consumed: 0,
-            decoder: None,
-            decoded_bytes: 0,
-            stopped: false,
-            document: None,
-            source: None,
-            preview_eligible: false,
-            preview_attempt: None,
-            preview_count: 0,
-            preview_last: None,
-        })))
+        Arc::new_cyclic(|owner| {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            Self {
+                state: Mutex::new(State {
+                    discovery: Discovery {
+                        network,
+                        cookies,
+                        base: base.clone(),
+                        limits,
+                        known: cache.map(HttpCache::known_resources).unwrap_or_default(),
+                        resources: EarlyResources::default(),
+                        images: 0,
+                        blocked: false,
+                    },
+                    cancelled: Arc::clone(&cancelled),
+                    response_received: false,
+                    parser: DocumentParser::new(true),
+                    consumed: 0,
+                    decoder: None,
+                    decoded_bytes: 0,
+                    stopped: false,
+                    document: None,
+                    source: None,
+                    preview_eligible: false,
+                    preview_attempt: None,
+                    preview_count: 0,
+                    preview_last: None,
+                }),
+                mailbox: Mutex::new(ParseMailbox {
+                    base,
+                    headers: None,
+                    pending: Vec::new(),
+                    start: 0,
+                    end: 0,
+                    scheduled: false,
+                    closed: false,
+                }),
+                owner: owner.clone(),
+                cancelled,
+                #[cfg(test)]
+                parser_gate: Mutex::new(None),
+            }
+        })
+    }
+
+    fn close_parser_mailbox(&self) {
+        let mut mailbox = lock(&self.mailbox);
+        mailbox.closed = true;
+        mailbox.pending = Vec::new();
+        mailbox.headers = None;
+    }
+
+    /// Superseded navigations stop discovery without waiting for the parser.
+    /// An already executing bounded chunk checks cancellation before emitting
+    /// resources; dropping its early handles cancels unclaimed network work.
+    pub fn cancel_speculation(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.close_parser_mailbox();
+        if let Ok(mut state) = self.state.try_lock() {
+            state.cancel_early();
+        }
+    }
+
+    fn drain_parser(&self) {
+        loop {
+            let (base, headers, start, bytes) = {
+                let mut mailbox = lock(&self.mailbox);
+                if mailbox.closed || mailbox.pending.is_empty() {
+                    mailbox.scheduled = false;
+                    return;
+                }
+                let start = mailbox.start;
+                let bytes = if mailbox.pending.len() > STREAM_PARSER_SLICE {
+                    let remaining = mailbox.pending.split_off(STREAM_PARSER_SLICE);
+                    std::mem::replace(&mut mailbox.pending, remaining)
+                } else {
+                    std::mem::take(&mut mailbox.pending)
+                };
+                mailbox.start += bytes.len();
+                (
+                    mailbox.base.clone(),
+                    mailbox.headers.clone().unwrap_or_default(),
+                    start,
+                    bytes,
+                )
+            };
+            #[cfg(test)]
+            if let Some(gate) = lock(&self.parser_gate).take() {
+                let _ = gate.started.send(());
+                let _ = gate
+                    .release
+                    .recv_timeout(std::time::Duration::from_secs(10));
+            }
+            let (consumed, stopped) = {
+                let mut state = lock(&self.state);
+                if self.cancelled.load(Ordering::Acquire) {
+                    state.cancel_early();
+                } else if !state.response_received {
+                    state.consume_prefix(&base, &headers, start, &bytes);
+                }
+                if self.cancelled.load(Ordering::Acquire) {
+                    state.cancel_early();
+                }
+                (state.consumed, state.stopped || state.response_received)
+            };
+            let mut mailbox = lock(&self.mailbox);
+            if mailbox.closed || stopped {
+                mailbox.closed = true;
+                mailbox.pending = Vec::new();
+                mailbox.headers = None;
+                mailbox.scheduled = false;
+                return;
+            }
+            // Sniffing may need more bytes before a decoder exists. Do not
+            // spin on an unchanged prefix; a later observer callback already
+            // carries the cumulative bytes and can fill this gap again.
+            let parsed_end = start + bytes.len();
+            if consumed < parsed_end {
+                if consumed < start || mailbox.pending.is_empty() {
+                    mailbox.pending.clear();
+                    mailbox.start = consumed;
+                    mailbox.end = consumed;
+                    mailbox.scheduled = false;
+                    return;
+                }
+                let mut unconsumed = bytes[consumed.saturating_sub(start)..].to_vec();
+                unconsumed.append(&mut mailbox.pending);
+                mailbox.pending = unconsumed;
+                mailbox.start = consumed;
+            }
+            if mailbox.pending.is_empty() {
+                mailbox.scheduled = false;
+                return;
+            }
+        }
     }
 
     #[must_use]
     pub fn prepared(&self) -> PreparedResources {
-        lock(&self.0).discovery.resources.prepared.clone()
+        lock(&self.state).discovery.resources.prepared.clone()
     }
 
     #[must_use]
     pub fn source(&self) -> Option<Arc<str>> {
-        lock(&self.0).source.clone()
+        lock(&self.state).source.clone()
     }
 
     /// A deliberately inert image of a safe, small streamed prefix. No
@@ -765,7 +988,7 @@ impl NavigationStream {
     /// superseded navigation discards it without committing the prefix.
     #[must_use]
     pub fn take_preview(&self) -> Option<NavigationPreview> {
-        let mut state = self.0.try_lock().ok()?;
+        let mut state = self.state.try_lock().ok()?;
         if state.preview_count >= 3
             || !state.preview_eligible
             || state.stopped
@@ -848,7 +1071,7 @@ impl NavigationStream {
     }
 
     pub fn finish(&self) -> (Option<Document>, EarlyResources) {
-        let mut state = lock(&self.0);
+        let mut state = lock(&self.state);
         if let Some(document) = state.document.take() {
             (
                 Some(document),
@@ -972,7 +1195,46 @@ fn static_visible_prefix(dom: &Dom) -> bool {
     visible
 }
 
+/// Both HTTP/1's decoded reader and HTTP/2's decoded prefix support these
+/// exact single wire codings. Do not treat an unsupported, stacked or repeated
+/// declaration as decoded bytes, even when the prefix looks like HTML.
+fn preview_decoded_content_encoding(headers: &[Header]) -> bool {
+    let mut encodings = headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("content-encoding"));
+    encodings
+        .next()
+        .is_none_or(|h| matches!(h.value.as_slice(), b"gzip" | b"br" | b"identity"))
+        && encodings.next().is_none()
+}
+
 impl State {
+    fn cancel_early(&mut self) {
+        self.stopped = true;
+        self.preview_eligible = false;
+        self.discovery.resources.prepared.cancel();
+        self.discovery.resources = EarlyResources::default();
+    }
+
+    fn consume_prefix(&mut self, url: &Url, headers: &[Header], start: usize, bytes: &[u8]) {
+        if self.stopped
+            || self.response_received
+            || start > self.consumed
+            || start + bytes.len() <= self.consumed
+        {
+            return;
+        }
+        if self.decoder.is_none() {
+            if start != 0 {
+                return;
+            }
+            self.begin(url, headers, bytes, false);
+        }
+        if self.decoder.is_some() && !self.stopped {
+            self.feed(&bytes[self.consumed - start..], false);
+        }
+    }
+
     fn feed(&mut self, bytes: &[u8], last: bool) {
         let Some(decoder) = &mut self.decoder else {
             return;
@@ -980,6 +1242,10 @@ impl State {
         let mut offset = 0;
         let mut buffer = [0; 16 * 1024];
         loop {
+            if self.cancelled.load(Ordering::Acquire) {
+                self.stopped = true;
+                return;
+            }
             let (result, read, written, _) =
                 decoder.decode_to_utf8(&bytes[offset..], &mut buffer, last);
             offset += read;
@@ -989,8 +1255,11 @@ impl State {
                 return;
             }
             let text = std::str::from_utf8(&buffer[..written]).expect("decoder emits UTF-8");
-            self.parser
-                .push(text, |dom, node| self.discovery.discover(dom, node));
+            self.parser.push(text, |dom, node| {
+                if !self.cancelled.load(Ordering::Acquire) {
+                    self.discovery.discover(dom, node);
+                }
+            });
             if result == encoding_rs::CoderResult::InputEmpty {
                 break;
             }
@@ -1018,9 +1287,7 @@ impl State {
             && content.charset.as_deref().is_some_and(|label| {
                 encoding_rs::Encoding::for_label(label.as_bytes()) == Some(encoding_rs::UTF_8)
             })
-            && !headers
-                .iter()
-                .any(|h| h.name.eq_ignore_ascii_case("content-encoding"));
+            && preview_decoded_content_encoding(headers);
         let options = HtmlDecodeOptions {
             transport_encoding_label: content.charset,
             ..HtmlDecodeOptions::default()
@@ -1042,6 +1309,9 @@ impl State {
         if !last && probe.len() < 1024 && decision.source == HtmlEncodingSource::Fallback {
             return;
         }
+        // A BOM can override the explicit charset. The provisional parser
+        // must use the same UTF-8 encoding its admission proof assumes.
+        self.preview_eligible &= decision.encoding == encoding_rs::UTF_8;
         if decision.source == HtmlEncodingSource::Bom {
             self.consumed = encoding_rs::Encoding::for_bom(probe).map_or(0, |(_, len)| len);
         }
@@ -1055,22 +1325,47 @@ impl TransferObserver for NavigationStream {
     }
 
     fn on_body(&self, url: &Url, status: u16, headers: &[Header], body: &[u8]) {
-        let mut state = lock(&self.0);
-        if state.stopped || status != 200 || body.len() <= state.consumed {
+        if status != 200 || self.cancelled.load(Ordering::Acquire) {
             return;
         }
-        if state.decoder.is_none() {
-            state.begin(url, headers, body, false);
-        }
-        if state.decoder.is_none() || state.stopped {
+        let Some(pool) = ParserPool::global() else {
+            return;
+        };
+        let mut mailbox = lock(&self.mailbox);
+        let end = body.len().min(MAX_STREAM_PARSER_PREFIX);
+        if mailbox.closed || *url != mailbox.base || end <= mailbox.end {
             return;
         }
-        let offset = state.consumed;
-        state.feed(&body[offset..], false);
+        if mailbox.headers.is_none() {
+            if ContentType::from_headers(headers)
+                .is_none_or(|content| content.media_type != "text/html")
+            {
+                mailbox.closed = true;
+                return;
+            }
+            mailbox.headers = Some(headers.to_vec());
+        }
+        if !mailbox.scheduled {
+            if !pool.schedule(self.owner.clone()) {
+                return;
+            }
+            mailbox.scheduled = true;
+        }
+        // Transport gives cumulative decoded bytes; append only the unseen
+        // suffix and return without waiting for HTML token/tree work.
+        let start = mailbox.end;
+        mailbox.pending.extend_from_slice(&body[start..end]);
+        mailbox.end = end;
     }
 
     fn on_response(&self, response: &FetchResponse) {
-        let mut state = lock(&self.0);
+        self.close_parser_mailbox();
+        let mut state = lock(&self.state);
+        state.response_received = true;
+        if self.cancelled.load(Ordering::Acquire) {
+            state.cancel_early();
+            return;
+        }
         // New speculative work cannot beat the canonical pipeline after EOF.
         state.discovery.resources.prepared.close_admission();
         state.preview_eligible = false;
@@ -1114,7 +1409,11 @@ impl TransferObserver for NavigationStream {
         };
         if state.parser.matches_source(&decoded.text) {
             let parser = std::mem::replace(&mut state.parser, DocumentParser::new(true));
-            let output = parser.finish(|dom, node| state.discovery.discover(dom, node));
+            let output = parser.finish(|dom, node| {
+                if !self.cancelled.load(Ordering::Acquire) {
+                    state.discovery.discover(dom, node);
+                }
+            });
             state.document = Some(Document::from_parsed(output));
             state.source = Some(decoded.text.into());
         }
@@ -1360,6 +1659,189 @@ mod tests {
     }
 
     #[test]
+    fn preview_content_encoding_only_allows_known_single_decoders() {
+        let header = |value: &str| Header {
+            name: "content-encoding".to_owned(),
+            value: value.as_bytes().to_vec(),
+        };
+        assert!(preview_decoded_content_encoding(&[]));
+        for known in ["gzip", "br", "identity"] {
+            assert!(preview_decoded_content_encoding(&[header(known)]));
+        }
+        for unknown in ["deflate", "x-gzip", "gzip, br", "GZIP", "compress"] {
+            assert!(!preview_decoded_content_encoding(&[header(unknown)]));
+        }
+        assert!(!preview_decoded_content_encoding(&[
+            header("gzip"),
+            header("br")
+        ]));
+    }
+
+    #[test]
+    fn parser_executor_keeps_single_transport_worker_reading_while_html_cpu_is_held() {
+        use std::io::Write as _;
+        use std::time::{Duration, Instant};
+        const FIRST: &[u8] = b"<!doctype html><title>Async</title><link rel=stylesheet href=/sty";
+        const SECOND: &[u8] = b"le><body><p>Visible</p>";
+        const TAIL: &[u8] = b"<p>End</p>";
+        let worker = NetworkWorker::start_with_config(
+            HttpTransport::new(FetchConfig::default()),
+            NetworkWorkerConfig {
+                worker_count: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/doc", server.local_addr().unwrap())).unwrap();
+        let parser = NavigationStream::new(
+            url.clone(),
+            worker.clone(),
+            CookieJar::default(),
+            None,
+            RuntimeLimits::default(),
+        );
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release_parser, parser_gate) = std::sync::mpsc::channel();
+        *lock(&parser.parser_gate) = Some(TestParserGate {
+            started,
+            release: parser_gate,
+        });
+        let (send_second, second_gate) = std::sync::mpsc::channel();
+        let (send_tail, tail_gate) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let (mut doc, _) = server.accept().unwrap();
+            assert_eq!(read_path(&mut doc), "/doc");
+            write!(doc,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",FIRST.len()+SECOND.len()+TAIL.len()).unwrap();
+            doc.write_all(FIRST).unwrap();
+            second_gate.recv_timeout(Duration::from_secs(15)).unwrap();
+            doc.write_all(SECOND).unwrap();
+            tail_gate.recv_timeout(Duration::from_secs(15)).unwrap();
+            doc.write_all(TAIL).unwrap();
+            drop(doc);
+            let (mut css, _) = server.accept().unwrap();
+            assert_eq!(read_path(&mut css), "/style");
+            let body = b"p{color:blue}";
+            write!(css,"HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).unwrap();
+            css.write_all(body).unwrap();
+        });
+        let started_at = Instant::now();
+        let response = worker.submit_observed(FetchRequest::get(url), Some(parser.clone()));
+        wait_started.recv_timeout(Duration::from_secs(10)).unwrap();
+        send_second.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&parser.mailbox).end < FIRST.len() + SECOND.len() {
+            assert!(
+                Instant::now() < deadline,
+                "single transport worker blocked on HTML parser"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(lock(&parser.state).consumed, 0, "parser remains held");
+        assert!(
+            lock(&parser.state).discovery.resources.requests.is_empty(),
+            "incomplete stylesheet URL must not be discovered"
+        );
+        let received_at = started_at.elapsed();
+        release_parser.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&parser.state).discovery.resources.requests.is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "stylesheet not discovered across token split"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(lock(&parser.state).consumed, FIRST.len() + SECOND.len());
+        assert_eq!(lock(&parser.state).discovery.resources.requests.len(), 1);
+        send_tail.send(()).unwrap();
+        let response = response
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.body, [FIRST, SECOND, TAIL].concat());
+        let (doc, mut early) = parser.finish();
+        let doc = doc.expect("canonical parsed DOM");
+        let serialized = serialize_html_fragment(doc.dom(), doc.dom().document());
+        assert!(serialized.contains("Visible") && serialized.contains("End"));
+        assert_eq!(early.requests.len(), 1);
+        let request = early.requests[0].request.clone();
+        let css = early
+            .claim(&request)
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(css.body, b"p{color:blue}");
+        peer.join().unwrap();
+        eprintln!(
+            "HTML_PARSER_TRANSPORT_OVERLAP workers=1 second_chunk_before_cpu_release_ms={} split_token_discovered_before_eof=true exact_source=true duplicate_requests=0",
+            received_at.as_millis()
+        );
+    }
+
+    fn read_path(socket: &mut std::net::TcpStream) -> String {
+        use std::io::{BufRead, BufReader};
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let path = line.split_whitespace().nth(1).unwrap().to_owned();
+        loop {
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        path
+    }
+
+    #[test]
+    fn parser_queue_bounds_and_cancelled_navigation_never_publish_late_prefix() {
+        use std::time::{Duration, Instant};
+        let full = ParserPool {
+            queue: Arc::new((
+                Mutex::new(ParserQueue {
+                    reserved: MAX_STREAM_PARSER_JOBS,
+                    ..Default::default()
+                }),
+                Condvar::new(),
+            )),
+        };
+        assert!(!full.schedule(Weak::new()));
+        assert!(lock(&full.queue.0).jobs.is_empty());
+        let worker = worker();
+        let response = html(b"<p>replacement", "text/html; charset=utf-8");
+        let parser = stream(&worker, &response);
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        *lock(&parser.parser_gate) = Some(TestParserGate {
+            started,
+            release: gate,
+        });
+        let mut body = b"<img src=/never>".to_vec();
+        body.resize(MAX_STREAM_PARSER_PREFIX + 4096, b' ');
+        parser.on_body(&response.final_url, 200, &response.headers, &body);
+        wait_started.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(lock(&parser.mailbox).end, MAX_STREAM_PARSER_PREFIX);
+        parser.cancel_speculation();
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while lock(&parser.mailbox).scheduled {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        parser.on_response(&response);
+        assert!(parser.source().is_none());
+        assert!(parser.finish().0.is_none());
+        assert!(lock(&parser.state).discovery.resources.requests.is_empty());
+        assert_eq!(lock(&parser.mailbox).pending, [] as [u8; 0]);
+        eprintln!(
+            "HTML_PARSER_CANCEL exact_cap={MAX_STREAM_PARSER_PREFIX} stale_resources=0 stale_document=false"
+        );
+    }
+
+    #[test]
     fn streamed_preview_admission_fences_parser_blocking_scripts_and_unsafe_metadata() {
         for (head, expected) in [
             (
@@ -1447,9 +1929,17 @@ mod tests {
         let response = html(b"<p>replacement", "text/html; charset=utf-8");
         let parser = stream(&worker, &response);
         parser.on_body(&response.final_url, 200, &response.headers, b"<img src=/x>");
-        let cancel = lock(&parser.0).discovery.resources.requests[0]
-            .handle
-            .cancellation_token();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let cancel = loop {
+            if let Some(request) = lock(&parser.state).discovery.resources.requests.first() {
+                break request.handle.cancellation_token();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "prefix did not discover image"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
         parser.on_response(&response);
         assert!(parser.source().is_none());
         assert!(parser.finish().0.is_none());
