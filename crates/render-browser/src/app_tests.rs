@@ -3085,6 +3085,7 @@ fn headless_app_with_render_worker_and_network(
         tabs,
         closed_tabs: std::collections::VecDeque::new(),
         pages: HashMap::new(),
+        page_turn_scheduler: crate::app::page_turn_scheduler::PageTurnScheduler::default(),
         fonts,
         render_worker,
         compositor_worker: None,

@@ -158,6 +158,7 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 pub(super) mod compiler;
 mod menus;
+pub(super) mod page_turn_scheduler;
 
 #[derive(Clone, Copy)]
 enum ZoomAction {
@@ -306,6 +307,7 @@ pub(super) struct BrowserApp {
     pub(super) tabs: TabModel,
     pub(super) closed_tabs: VecDeque<(usize, NavigationTarget)>,
     pub(super) pages: HashMap<TabId, PageState>,
+    pub(super) page_turn_scheduler: page_turn_scheduler::PageTurnScheduler,
     pub(super) fonts: Arc<SystemFontBackend>,
     pub(super) render_worker: PageRenderWorker,
     /// Dedicated scroll compositor. `None` (a headless test, or a platform
@@ -556,6 +558,7 @@ impl BrowserApp {
             tabs,
             closed_tabs: VecDeque::new(),
             pages: HashMap::from([(active, PageState::new(initial))]),
+            page_turn_scheduler: page_turn_scheduler::PageTurnScheduler::default(),
             fonts,
             render_worker,
             compositor_worker,
@@ -8008,14 +8011,40 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         let mut rendered_active = false;
         let mut title_candidates = Vec::new();
         let mut script_candidates = Vec::new();
-        for (id, page) in &mut self.pages {
+        // Give the entire page-pump pass one wall-clock slice, rather than
+        // granting every open tab another full slice before native input can
+        // run. JavaScript callbacks themselves still run to completion.
+        let started = Instant::now();
+        let deadline = started + crate::page_state::PAGE_TURN_TIME_BUDGET;
+        let order = self.page_turn_scheduler.order(
+            active,
+            self.native_input.pending(),
+            self.pages
+                .iter()
+                .map(|(&id, page)| (id, page_turn_ready(page, started))),
+        );
+        let mut attempted = false;
+        let mut deferred_ready = false;
+        for id in order {
+            let Some(page) = self.pages.get_mut(&id) else {
+                continue;
+            };
+            let now = Instant::now();
+            let ready = page_turn_ready(page, now);
+            if attempted && now >= deadline {
+                deferred_ready |= ready;
+                continue;
+            }
+            attempted = true;
+            if ready {
+                self.page_turn_scheduler.note_ready_turn(id);
+            }
             let revision_before = page.dom_revision;
-            let turn_budget = if *id == active {
+            let turn_budget = if id == active {
                 ACTIVE_PAGE_TURN_BUDGET
             } else {
                 BACKGROUND_PAGE_TURN_BUDGET
             };
-            let deadline = Instant::now() + crate::page_state::PAGE_TURN_TIME_BUDGET;
             match page.pump_native_aware(page.created_at.elapsed(), turn_budget, Some(deadline)) {
                 Ok(_) if page.page.has_suspended_checkpoint() => continue,
                 Ok(_) => {
@@ -8034,12 +8063,12 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
                         || focus_changed
                         || canvas_changed
                     {
-                        rendered_active |= *id == active;
-                        title_candidates.push(*id);
+                        rendered_active |= id == active;
+                        title_candidates.push(id);
                         page.scripts_resolved = false;
-                        script_candidates.push(*id);
+                        script_candidates.push(id);
                     } else if scroll_changed {
-                        rendered_active |= *id == active;
+                        rendered_active |= id == active;
                     }
                 }
                 Err(error) => eprintln!("render-browser page pump failed: {error}"),
@@ -8123,13 +8152,24 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         } else {
             None
         };
-        event_loop.set_control_flow(next_control_flow(
-            Instant::now(),
-            pending_work,
-            page_wake,
-            screenshot_deadline,
-        ));
+        // A ready page skipped only because the global slice expired can
+        // continue immediately on the next event-loop pass. Poll still
+        // delivers queued native events between passes. Idle/future timers
+        // and pending network work keep the ordinary sleep policy.
+        event_loop.set_control_flow(if deferred_ready {
+            ControlFlow::Poll
+        } else {
+            next_control_flow(Instant::now(), pending_work, page_wake, screenshot_deadline)
+        });
     }
+}
+
+/// Whether a page has runnable work or a due timer/media wake. Sleeping
+/// pages are not a reason to spin the native event loop.
+fn page_turn_ready(page: &PageState, now: Instant) -> bool {
+    page.page.has_suspended_checkpoint()
+        || page.has_pending_script_work()
+        || page.next_wake_instant().is_some_and(|wake| wake <= now)
 }
 
 /// Chooses how long the event loop may sleep after a pass of application work.
