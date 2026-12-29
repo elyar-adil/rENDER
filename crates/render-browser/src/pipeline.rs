@@ -1504,7 +1504,10 @@ impl TransferObserver for NavigationStream {
 }
 
 impl NavigationStream {
-    fn finalize_response(&self, response: &FetchResponse) {
+    /// Finish authoritative decoding and parsing after transport has returned.
+    /// The desktop owns this work via its bounded parser executor; a
+    /// synchronous headless caller may complete it on its own thread.
+    pub(crate) fn finalize_response(&self, response: &FetchResponse) {
         #[cfg(test)]
         if let Some(gate) = lock(&self.final_parser_gate).take() {
             let _ = gate.started.send(());

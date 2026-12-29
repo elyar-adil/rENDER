@@ -2374,10 +2374,17 @@ fn load_document(
                     response.status.as_u16()
                 ));
             }
-            if let Some(stream) = stream
-                && let (Some(document), early) = stream.finish()
-            {
-                return Ok((document, response.final_url, early));
+            if let Some(stream) = stream {
+                // EOF observation only seals the speculative parser now.
+                // Our synchronous navigation caller already owns the final
+                // response, outside the transport, so complete canonical
+                // parsing before claiming its DOM and early resource handles.
+                // Otherwise successfully fetched eager resources are dropped
+                // and the fallback document would fetch them a second time.
+                stream.finalize_response(&response);
+                if let (Some(document), early) = stream.finish() {
+                    return Ok((document, response.final_url, early));
+                }
             }
             let decoded = decode_html_bytes(
                 &response.body,
