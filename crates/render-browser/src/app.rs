@@ -3674,21 +3674,12 @@ impl BrowserApp {
                 break;
             }
             if plan.resources.is_empty() {
-                let job = compiler::CompileJob {
-                    plan,
-                    phase: None,
-                    results: Vec::new(),
-                    limits: Self::runtime_limits(),
-                    prepared: page.early.prepared.clone(),
+                let Some((plan, mut preparation)) =
+                    self.compiler
+                        .prepare_inline(page, plan, Self::runtime_limits())
+                else {
+                    break;
                 };
-                let job = match self.compiler.submit(job) {
-                    Ok(pending) => {
-                        page.compiling_scripts = Some(pending);
-                        break;
-                    }
-                    Err(small) => small,
-                };
-                let (plan, mut preparation) = job.run();
                 let module_requests =
                     PageState::module_round_requests(&mut preparation, &self.cookies);
                 if !module_requests.is_empty() {

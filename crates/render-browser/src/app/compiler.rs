@@ -3,6 +3,7 @@
 use super::{
     BrowserApp, FetchResult, ModulePhase, RuntimeLimits, ScriptBatchPreparation, ScriptFetchPlan,
 };
+use crate::page_state::PageState;
 use render_browser::scripts::prepare_script_sources_with_resources;
 use render_net::CompletionWake;
 use std::sync::Arc;
@@ -153,7 +154,9 @@ impl ScriptCompiler {
                         let _ = started.send(());
                         let _ = release.recv_timeout(Duration::from_secs(10));
                     }
-                    if !cancelled.load(Ordering::Acquire) {
+                    if cancelled.load(Ordering::Acquire) {
+                        drop(charge);
+                    } else {
                         let trace = std::env::var_os("RENDER_SCRIPT_COMPILE_TRACE").is_some();
                         let began = trace.then(Instant::now);
                         if trace {
@@ -170,8 +173,6 @@ impl ScriptCompiler {
                         if !cancelled.load(Ordering::Acquire) {
                             let _ = reply.send(result);
                         }
-                    } else {
-                        drop(charge);
                     }
                     // Publish the result (if current) and release byte
                     // capacity before posting the coalesced completion edge.
@@ -194,6 +195,30 @@ impl ScriptCompiler {
             return Err(job);
         }
         Ok(self.admit(job))
+    }
+
+    /// Inline-only batches need no network stage, but still obey exactly
+    /// the same bounded compiler admission as fetched sources.
+    pub(super) fn prepare_inline(
+        &mut self,
+        page: &mut PageState,
+        plan: ScriptFetchPlan,
+        limits: RuntimeLimits,
+    ) -> Option<Compiled> {
+        let job = CompileJob {
+            plan,
+            phase: None,
+            results: Vec::new(),
+            limits,
+            prepared: page.early.prepared.clone(),
+        };
+        match self.submit(job) {
+            Ok(pending) => {
+                page.compiling_scripts = Some(pending);
+                None
+            }
+            Err(small) => Some(small.run()),
+        }
     }
 
     fn admit(&mut self, job: Box<CompileJob>) -> PendingCompilation {

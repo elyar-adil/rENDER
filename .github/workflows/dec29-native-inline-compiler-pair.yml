@@ -4,7 +4,7 @@ on:
     branches: [validation/dec29-native-inline-compiler-pair]
 jobs:
   actual-native-inline-pair:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
@@ -12,8 +12,11 @@ jobs:
       - name: Native test fonts and X11
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth python3-xlib python3-pil libxtst6 libx11-6
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth x11-utils libxtst6 imagemagick python3-xlib python3-pil
           pkg-config --atleast-version=1.3.0 dav1d
+          command -v xwininfo import Xvfb
+          ldconfig -p | grep -F libxkbcommon-x11.so.0
+          /usr/bin/python3 -c 'from PIL import Image; from Xlib.ext import xtest'
       - name: Build exact baseline (trace only) and inline compiler candidate
         id: build_pair
         shell: bash
@@ -39,7 +42,7 @@ jobs:
           def wait_window(d,p):
               end=time.monotonic()+20
               while time.monotonic()<end:
-                  assert p.poll() is None
+                  assert p.poll() is None, f'baseline or candidate exited before a viewable X11 window: {p.returncode}'
                   candidates=[]
                   for w in d.screen().root.query_tree().children:
                       with contextlib.suppress(Exception):
@@ -185,12 +188,12 @@ jobs:
           print(json.dumps(summary),flush=True)
           PY
           BASE=057011c983a5af1094a9e21bee78c6c9db2d007e
-          NEW=7c81588e75fd784db713ab9d190cbb547d8e8987
+          NEW=a43dcce4dd8d933a1a82fc59eefa732ae74bddf7
           git fetch --depth=1 origin "$BASE" "$NEW"
           export CARGO_TARGET_DIR="$RUNNER_TEMP/inline-target"
           export CARGO_BUILD_JOBS=2
           for label in base new; do
-            if [ "$label" = base ]; then ref=$BASE; tree=6ed9be40577215384caf56712ca6609ada31384e; else ref=$NEW; tree=58fe0fcb0352ce8d32cb09d0bf6a03198e83c74f; fi
+            if [ "$label" = base ]; then ref=$BASE; tree=6ed9be40577215384caf56712ca6609ada31384e; else ref=$NEW; tree=f4cd6b39279d4cb604c9852c7ce703309efd5ed8; fi
             git checkout --detach "$ref"
             test "$(git rev-parse HEAD^{tree})" = "$tree"
             if [ "$label" = base ]; then
@@ -235,7 +238,7 @@ jobs:
         run: |
           set -euo pipefail
           E="$RUNNER_TEMP/inline-evidence"
-          test "$(git rev-parse HEAD)" = 7c81588e75fd784db713ab9d190cbb547d8e8987
+          test "$(git rev-parse HEAD)" = a43dcce4dd8d933a1a82fc59eefa732ae74bddf7
           sh tests/framework-core-router/build.sh
           python - <<'PY'
           from pathlib import Path
