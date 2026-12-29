@@ -4604,6 +4604,25 @@ impl BrowserApp {
         }
     }
 
+    fn cancel_idle_for_native_event(&self, event: &WindowEvent) {
+        if matches!(
+            event,
+            WindowEvent::MouseWheel { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::CursorMoved { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::Touch(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::CloseRequested
+                | WindowEvent::Focused(false)
+        ) && let Some(worker) = &self.compositor_worker
+        {
+            worker.cancel_idle();
+        }
+    }
+
     /// Start only bounded, non-publishing work after the current frame is
     /// eligible to be displayed and no visible pipeline work is pending.
     fn maintain_idle_prewarm(&mut self, pending_work: bool) {
@@ -7982,22 +8001,7 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         if self.window.as_ref().map(|window| window.id()) != Some(window_id) {
             return;
         }
-        if matches!(
-            &event,
-            WindowEvent::MouseWheel { .. }
-                | WindowEvent::MouseInput { .. }
-                | WindowEvent::CursorMoved { .. }
-                | WindowEvent::KeyboardInput { .. }
-                | WindowEvent::Ime(_)
-                | WindowEvent::Touch(_)
-                | WindowEvent::Resized(_)
-                | WindowEvent::ScaleFactorChanged { .. }
-                | WindowEvent::CloseRequested
-                | WindowEvent::Focused(false)
-        ) && let Some(worker) = &self.compositor_worker
-        {
-            worker.cancel_idle();
-        }
+        self.cancel_idle_for_native_event(&event);
         match event {
             WindowEvent::CloseRequested => self.close_window(event_loop),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
