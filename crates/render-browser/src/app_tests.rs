@@ -7357,6 +7357,140 @@ fn native_mutation_root_cascade_reuses_unaffected_styles_with_exact_pixels_and_c
     );
 }
 
+fn compressed_stream_peer(
+    server: std::net::TcpListener,
+    coding: &'static str,
+    head: &'static [u8],
+    tail: &'static [u8],
+    corrupt: bool,
+    gate: std::sync::mpsc::Receiver<()>,
+) -> std::thread::JoinHandle<()> {
+    use std::io::Write;
+    std::thread::spawn(move || {
+        let (mut doc, _) = server.accept().unwrap();
+        assert!(
+            read_http_request(&mut doc)
+                .request_line
+                .contains("/compressed")
+        );
+        let mut tail = tail.to_vec();
+        if corrupt && coding == "gzip" {
+            let i = tail.len() - 8;
+            tail[i] ^= 1;
+        }
+        if corrupt && coding == "br" {
+            tail.pop();
+        }
+        write!(doc,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",head.len()+tail.len()).unwrap();
+        doc.write_all(head).unwrap();
+        gate.recv_timeout(Duration::from_secs(20)).unwrap();
+        doc.write_all(&tail).unwrap();
+    })
+}
+
+#[test]
+fn compressed_stream_previews_decoded_pixels_before_eof_and_validates_final_coding() {
+    // Original fixture, split on an encoder FLUSH boundary. The second piece
+    // contains the script and the true gzip/Brotli stream end.
+    const GZIP_HEAD: &[u8] = &[
+        31, 139, 8, 0, 0, 0, 0, 0, 0, 3, 44, 200, 65, 14, 194, 32, 16, 0, 192, 175, 96, 125, 64,
+        215, 155, 1, 202, 197, 63, 120, 47, 176, 129, 141, 208, 37, 176, 166, 242, 123, 15, 122,
+        156, 177, 151, 200, 65, 102, 67, 149, 165, 22, 103, 133, 164, 160, 123, 112, 109, 29, 199,
+        192, 104, 215, 223, 88, 207, 113, 58, 219, 20, 197, 45, 99, 103, 53, 100, 22, 220, 150,
+        186, 247, 68, 135, 6, 115, 82, 148, 172, 111, 0, 237, 99, 50, 82, 202, 242, 135, 223, 195,
+        43, 117, 126, 31, 81, 95, 1, 238, 0, 96, 2, 23, 238, 250, 204, 36, 184, 184, 39, 13, 242,
+        5, 237, 218, 220, 23, 0, 0, 255, 255,
+    ];
+    const GZIP_TAIL: &[u8] = &[
+        179, 41, 78, 46, 202, 44, 40, 177, 203, 76, 211, 0, 186, 170, 52, 55, 53, 175, 68, 47, 61,
+        181, 196, 53, 39, 21, 196, 116, 170, 244, 76, 209, 80, 2, 89, 174, 164, 169, 9, 151, 7, 59,
+        207, 86, 201, 45, 51, 47, 179, 56, 35, 53, 69, 201, 218, 70, 31, 106, 138, 141, 62, 216,
+        205, 0, 95, 50, 110, 174, 226, 0, 0, 0,
+    ];
+    const BR_HEAD: &[u8] = &[
+        11, 70, 0, 0, 156, 7, 182, 173, 228, 252, 114, 100, 203, 159, 177, 37, 124, 44, 97, 112,
+        210, 26, 228, 165, 12, 78, 243, 244, 12, 189, 105, 50, 180, 54, 57, 110, 112, 192, 94, 5,
+        182, 46, 58, 255, 52, 40, 239, 54, 118, 134, 58, 130, 144, 78, 232, 6, 44, 103, 119, 91, 3,
+        89, 217, 235, 137, 25, 237, 135, 95, 193, 135, 182, 39, 17, 243, 5, 81, 8, 17, 20, 150,
+        144, 186, 155, 8, 86, 55, 0,
+    ];
+    const BR_TAIL: &[u8] = &[
+        65, 5, 128, 196, 72, 233, 234, 172, 212, 40, 41, 47, 105, 74, 196, 12, 28, 114, 192, 222,
+        214, 37, 129, 72, 35, 8, 54, 224, 136, 178, 167, 35, 24, 1, 215, 241, 175, 128, 82, 226,
+        61, 92, 149, 88, 47, 169, 27,
+    ];
+    for (coding, head, tail, corrupt) in [
+        ("gzip", GZIP_HEAD, GZIP_TAIL, false),
+        ("br", BR_HEAD, BR_TAIL, false),
+        ("gzip", GZIP_HEAD, GZIP_TAIL, true),
+        ("br", BR_HEAD, BR_TAIL, true),
+    ] {
+        let (mut app, tab, _render_started) = first_paint_app();
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!(
+            "http://{}/compressed",
+            server.local_addr().unwrap()
+        ))
+        .unwrap();
+        let (release, gate) = std::sync::mpsc::channel();
+        let peer = compressed_stream_peer(server, coding, head, tail, corrupt, gate);
+        let started = Instant::now();
+        app.start_network_navigation(tab, url);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            app.poll_network();
+            app.poll_render_worker();
+            if app.active_preview_visible() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no decoded {coding} first frame before EOF"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let first = started.elapsed();
+        let (preview, viewport) = app.pages[&tab]
+            .navigation
+            .pending
+            .as_ref()
+            .unwrap()
+            .preview_pixels
+            .as_ref()
+            .unwrap();
+        assert_eq!(preview[50 * viewport.width as usize + 50], 0x0000_8000);
+        let preview = preview.clone();
+        let chrome = app.layout.as_ref().unwrap().chrome_height as usize;
+        assert_eq!(app.frame[(chrome + 50) * 800 + 50], 0x0000_8000);
+        assert!(app.pages[&tab].geometry.is_empty());
+        release.send(()).unwrap();
+        peer.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while app.pages[&tab].navigation.pending.is_some() {
+            app.poll_network();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.active_preview_visible());
+        app.schedule_page_render_for_tab(tab);
+        wait_first_paint(
+            &mut app,
+            tab,
+            if corrupt { "Load error" } else { "Finished" },
+        );
+        if corrupt {
+            assert_ne!(app.pages[&tab].frame, preview);
+        } else {
+            assert_eq!(app.pages[&tab].frame, preview);
+        }
+        eprintln!(
+            "COMPRESSED_STREAM_PRE_EOF coding={coding} malformed={corrupt} first_ms={} final_validated=true pixels={}",
+            first.as_millis(),
+            preview.len()
+        );
+    }
+}
+
 #[test]
 fn streamed_preview_generation_never_repaints_superseding_navigation() {
     use std::io::Write;

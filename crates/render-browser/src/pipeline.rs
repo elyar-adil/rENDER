@@ -856,6 +856,19 @@ fn static_visible_prefix(dom: &Dom) -> bool {
     visible
 }
 
+/// Both HTTP/1's decoded reader and HTTP/2's decoded prefix support these
+/// exact single wire codings. Do not treat an unsupported, stacked or repeated
+/// declaration as decoded bytes, even when the prefix looks like HTML.
+fn preview_decoded_content_encoding(headers: &[Header]) -> bool {
+    let mut encodings = headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("content-encoding"));
+    encodings
+        .next()
+        .is_none_or(|h| matches!(h.value.as_slice(), b"gzip" | b"br" | b"identity"))
+        && encodings.next().is_none()
+}
+
 impl State {
     fn feed(&mut self, bytes: &[u8], last: bool) {
         let Some(decoder) = &mut self.decoder else {
@@ -902,9 +915,7 @@ impl State {
             && content.charset.as_deref().is_some_and(|label| {
                 encoding_rs::Encoding::for_label(label.as_bytes()) == Some(encoding_rs::UTF_8)
             })
-            && !headers
-                .iter()
-                .any(|h| h.name.eq_ignore_ascii_case("content-encoding"));
+            && preview_decoded_content_encoding(headers);
         let options = HtmlDecodeOptions {
             transport_encoding_label: content.charset,
             ..HtmlDecodeOptions::default()
@@ -926,6 +937,9 @@ impl State {
         if !last && probe.len() < 1024 && decision.source == HtmlEncodingSource::Fallback {
             return;
         }
+        // A BOM can override the explicit charset. The provisional parser
+        // must use the same UTF-8 encoding its admission proof assumes.
+        self.preview_eligible &= decision.encoding == encoding_rs::UTF_8;
         if decision.source == HtmlEncodingSource::Bom {
             self.consumed = encoding_rs::Encoding::for_bom(probe).map_or(0, |(_, len)| len);
         }
@@ -1241,6 +1255,25 @@ mod tests {
         );
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(prepared.ready_counts(), (0, 0, 0));
+    }
+
+    #[test]
+    fn preview_content_encoding_only_allows_known_single_decoders() {
+        let header = |value: &str| Header {
+            name: "content-encoding".to_owned(),
+            value: value.as_bytes().to_vec(),
+        };
+        assert!(preview_decoded_content_encoding(&[]));
+        for known in ["gzip", "br", "identity"] {
+            assert!(preview_decoded_content_encoding(&[header(known)]));
+        }
+        for unknown in ["deflate", "x-gzip", "gzip, br", "GZIP", "compress"] {
+            assert!(!preview_decoded_content_encoding(&[header(unknown)]));
+        }
+        assert!(!preview_decoded_content_encoding(&[
+            header("gzip"),
+            header("br")
+        ]));
     }
 
     #[test]
