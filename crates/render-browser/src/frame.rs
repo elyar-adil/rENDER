@@ -196,6 +196,16 @@ fn softbuffer_color(color: Color) -> u32 {
 }
 
 #[cfg(test)]
+pub(crate) fn geometry_from_layout(
+    fragments: &FragmentTree,
+) -> std::collections::BTreeMap<u64, ElementRect> {
+    render_core::document::element_metrics_from_layout(fragments)
+        .into_iter()
+        .map(|(node, metrics)| (node, metrics.border))
+        .collect()
+}
+
+#[cfg(test)]
 mod packing_tests {
     use super::*;
 
@@ -216,14 +226,4 @@ mod packing_tests {
         surface_to_softbuffer_into(&larger, &mut pixels);
         assert_eq!(pixels, surface_to_softbuffer(&larger));
     }
-}
-
-#[cfg(test)]
-pub(crate) fn geometry_from_layout(
-    fragments: &FragmentTree,
-) -> std::collections::BTreeMap<u64, ElementRect> {
-    render_core::document::element_metrics_from_layout(fragments)
-        .into_iter()
-        .map(|(node, metrics)| (node, metrics.border))
-        .collect()
 }
