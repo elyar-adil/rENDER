@@ -1,0 +1,57 @@
+name: Native async owned page and complete base paired comparison
+on:
+  push:
+    branches: [validation/dec29-native-async-owned-page-pair]
+jobs:
+  actual-native-owned-page:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Proven native test runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth x11-utils libxtst6 xdotool imagemagick python3-xlib python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'from PIL import Image; from Xlib.ext import xtest'
+      - name: Exact source release builds and same native CSS scroll input oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/async-owned-page-pair"
+          mkdir -p "$E"
+          cp tools/validation/async_owned_page_oracle.py "$E/oracle.py"
+          cp tools/validation/async_owned_page_trace.py "$E/trace.py"
+          cp tools/validation/async_owned_page_pair.py "$E/pair.py"
+          BASE=10f1325d2c64fec1fad4142542df208afc083a56
+          NEW=17280680ad100449ae13ed696a2b364e3ba050cb
+          git fetch --depth=1 origin "$BASE" "$NEW"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/async-owned-page-target"
+          export CARGO_BUILD_JOBS=2
+          for label in new base; do
+            if [ "$label" = base ]; then ref=$BASE; tree=cadc33bd6f730b09ffc7b675647c2f6bed3c237f; else ref=$NEW; tree=acf630e1a5f074cab41e484e84ec42dddb2e27d2; fi
+            git checkout --detach "$ref"
+            test "$(git rev-parse HEAD^{tree})" = "$tree"
+            python "$E/trace.py"
+            test "$(git diff --name-only)" = crates/render-browser/src/app.rs
+            git diff --binary > "$E/$label-trace.patch"
+            timeout 1800 cargo build --locked --release -p render-browser --bin render-browser
+            cp "$CARGO_TARGET_DIR/release/render-browser" "$E/$label"
+            git restore crates/render-browser/src/app.rs
+          done
+          sha256sum "$E/base" "$E/new" | tee "$E/binary.sha256"
+          /usr/bin/python3 "$E/pair.py" "$E" | tee "$E/pair.log"
+      - name: Preserve exact native CSS pixels input and actual GPU submissions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-async-owned-page-paired
+          path: |
+            ${{ runner.temp }}/async-owned-page-pair/g*/
+            ${{ runner.temp }}/async-owned-page-pair/*.json
+            ${{ runner.temp }}/async-owned-page-pair/*.patch
+            ${{ runner.temp }}/async-owned-page-pair/*.log
+            ${{ runner.temp }}/async-owned-page-pair/*.sha256
+          if-no-files-found: warn
+          retention-days: 14
