@@ -1,0 +1,57 @@
+name: Native ready exact scroll coalescing paired comparison
+on:
+  push:
+    branches: [validation/dec29-native-scroll-coalescing-pair]
+jobs:
+  actual-native-scroll-coalescing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Proven native test runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk xvfb xauth x11-utils libxtst6 xdotool imagemagick python3-xlib python3-pil
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'from PIL import Image; from Xlib.ext import xtest'
+      - name: Exact baseline and ready-only coalescing candidate with identical native trace
+        shell: bash
+        run: |
+          set -euo pipefail
+          E="$RUNNER_TEMP/native-scroll-coalescing-pair"
+          mkdir -p "$E"
+          cp tools/validation/native_scroll_coalesce_oracle.py "$E/oracle.py"
+          cp tools/validation/native_scroll_coalesce_trace.py "$E/trace.py"
+          cp tools/validation/native_scroll_coalesce_pair.py "$E/pair.py"
+          BASE=10f1325d2c64fec1fad4142542df208afc083a56
+          NEW=5da6f32c00e109b9c212505df6737ccc954b84a4
+          git fetch --depth=1 origin "$BASE" "$NEW"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/native-scroll-coalescing-target"
+          export CARGO_BUILD_JOBS=2
+          for label in new base; do
+            if [ "$label" = base ]; then ref=$BASE; tree=cadc33bd6f730b09ffc7b675647c2f6bed3c237f; else ref=$NEW; tree=21537ab6750ce451d8ab26e90be90e9856cceb6a; fi
+            git checkout --detach "$ref"
+            test "$(git rev-parse HEAD^{tree})" = "$tree"
+            python "$E/trace.py"
+            test "$(git diff --name-only)" = crates/render-browser/src/app.rs
+            git diff --binary > "$E/$label-trace.patch"
+            timeout 1800 cargo build --locked --release -p render-browser --bin render-browser
+            cp "$CARGO_TARGET_DIR/release/render-browser" "$E/$label"
+            git restore crates/render-browser/src/app.rs
+          done
+          sha256sum "$E/base" "$E/new" | tee "$E/binary.sha256"
+          /usr/bin/python3 "$E/pair.py" "$E" | tee "$E/pair.log"
+      - name: Preserve actual native cold prediction and warm exact frames, scrollbar and input
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-ready-scroll-coalescing-paired
+          path: |
+            ${{ runner.temp }}/native-scroll-coalescing-pair/g*/
+            ${{ runner.temp }}/native-scroll-coalescing-pair/*.json
+            ${{ runner.temp }}/native-scroll-coalescing-pair/*.patch
+            ${{ runner.temp }}/native-scroll-coalescing-pair/*.log
+            ${{ runner.temp }}/native-scroll-coalescing-pair/*.sha256
+          if-no-files-found: warn
+          retention-days: 14
