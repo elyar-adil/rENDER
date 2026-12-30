@@ -1678,6 +1678,32 @@ impl TransformList {
     }
 }
 
+/// Individual 2D `translate` (CSS Transforms Level 2). Keep explicit zero
+/// distinct from `none`: even an identity translation establishes a
+/// stacking context and a containing block.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub enum IndividualTranslate {
+    #[default]
+    None,
+    Offset(LengthPercentage, LengthPercentage),
+}
+
+impl IndividualTranslate {
+    #[must_use]
+    pub fn to_css(&self) -> String {
+        match self {
+            Self::None => "none".to_owned(),
+            Self::Offset(x, y)
+                if matches!(y, LengthPercentage::Zero)
+                    || matches!(y, LengthPercentage::Length(length) if length.value == 0.0) =>
+            {
+                x.to_css()
+            }
+            Self::Offset(x, y) => format!("{} {}", x.to_css(), y.to_css()),
+        }
+    }
+}
+
 /// Computed `transform-origin` as an x/y pair. A third z length is accepted
 /// by the grammar but ignored by the 2D pipeline.
 #[derive(Clone, Debug, PartialEq)]
@@ -1768,6 +1794,7 @@ pub enum TypedPropertyValue {
     GridAutoTracks(GridAutoTracks),
     AspectRatio(AspectRatio),
     Transform(TransformList),
+    Translate(IndividualTranslate),
     TransformOrigin(TransformOrigin),
 }
 
@@ -1839,6 +1866,7 @@ impl TypedPropertyValue {
             Self::GridAutoTracks(_) => "grid-auto-tracks",
             Self::AspectRatio(_) => "aspect-ratio",
             Self::Transform(_) => "transform",
+            Self::Translate(_) => "translate",
             Self::TransformOrigin(_) => "transform-origin",
         }
     }
@@ -1909,6 +1937,7 @@ impl TypedPropertyValue {
             Self::GridAutoTracks(value) => value.to_css(),
             Self::AspectRatio(value) => value.to_css(),
             Self::Transform(value) => value.to_css(),
+            Self::Translate(value) => value.to_css(),
             Self::TransformOrigin(value) => value.to_css(),
         }
     }
@@ -2284,6 +2313,7 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "grid-row-end",
     "aspect-ratio",
     "transform",
+    "translate",
     "transform-origin",
 ];
 
@@ -2536,6 +2566,7 @@ fn parse_property<'i>(
         }
         "aspect-ratio" => parse_aspect_ratio(input).map(TypedPropertyValue::AspectRatio),
         "transform" => parse_transform_list(input).map(TypedPropertyValue::Transform),
+        "translate" => parse_individual_translate(input).map(TypedPropertyValue::Translate),
         "transform-origin" => {
             parse_transform_origin(input).map(TypedPropertyValue::TransformOrigin)
         }
@@ -4344,6 +4375,26 @@ fn parse_opacity<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, f32> {
     Ok(value.clamp(0.0, 1.0))
 }
 
+fn parse_individual_translate<'i>(
+    input: &mut Parser<'i, '_>,
+) -> CssResult<'i, IndividualTranslate> {
+    if input
+        .try_parse(|input| input.expect_ident_matching("none"))
+        .is_ok()
+    {
+        return Ok(IndividualTranslate::None);
+    }
+    let x = parse_length_percentage(input, false)?;
+    let y = if input.is_exhausted() {
+        LengthPercentage::Zero
+    } else {
+        parse_length_percentage(input, false)?
+    };
+    // The caller parses the entire declaration. A third (z) coordinate is
+    // deliberately unsupported rather than silently projected into 2D.
+    Ok(IndividualTranslate::Offset(x, y))
+}
+
 fn parse_transform_list<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, TransformList> {
     if input
         .try_parse(|input| input.expect_ident_matching("none"))
@@ -5477,9 +5528,9 @@ mod tests {
     #![allow(clippy::float_cmp)]
 
     use super::{
-        AspectRatio, Containment, CssColor, Display, DisplayInside, DisplayOutside, Length,
-        LengthPercentage, LengthUnit, MaxSize, PropertyParseError, Size, TextAlign,
-        TransformFunction, TransformList, TransformOrigin, TypedPropertyValue,
+        AspectRatio, Containment, CssColor, Display, DisplayInside, DisplayOutside,
+        IndividualTranslate, Length, LengthPercentage, LengthUnit, MaxSize, PropertyParseError,
+        Size, TextAlign, TransformFunction, TransformList, TransformOrigin, TypedPropertyValue,
         parse_typed_property,
     };
 
@@ -5580,6 +5631,41 @@ mod tests {
                     .expect("supported property")
                     .is_err(),
                 "{invalid} must not parse as a color"
+            );
+        }
+    }
+
+    #[test]
+    fn individual_translate_accepts_two_dimensional_lengths_and_percentages() {
+        for (value, expected) in [
+            ("none", "none"),
+            ("12px", "12px"),
+            ("0 -50%", "0px -50%"),
+            ("3px 0", "3px"),
+            ("-25% 3em", "-25% 3em"),
+        ] {
+            assert_eq!(parse("translate", value).to_css(), expected);
+        }
+        assert!(matches!(
+            parse("translate", "calc(10px + 5%) calc(-25% + 2px)"),
+            TypedPropertyValue::Translate(IndividualTranslate::Offset(
+                LengthPercentage::Calculation(_),
+                LengthPercentage::Calculation(_)
+            ))
+        ));
+        for invalid in [
+            "",
+            "none 0px",
+            "10px, 20px",
+            "1",
+            "1px 2px 3px",
+            "1px 2px 0px",
+            "translate(1px)",
+            "10deg 0",
+        ] {
+            assert!(
+                parse_typed_property("translate", invalid).unwrap().is_err(),
+                "{invalid}"
             );
         }
     }

@@ -435,6 +435,14 @@ impl JsRuntime {
         style: Option<&ComputedStyle>,
         property: &str,
     ) -> Option<String> {
+        // Individual translate has property-specific computed serialization:
+        // unitless zero becomes 0px, and a zero second length is omitted.
+        // Preserve the typed percentage rather than substituting a used value.
+        if property == "translate"
+            && let Some(value) = style.and_then(|style| style.typed(property))
+        {
+            return Some(value.to_css());
+        }
         if let Some(value) = style.and_then(|style| style.get(property)) {
             let text = value.css_text().trim();
             if !text.is_empty() {

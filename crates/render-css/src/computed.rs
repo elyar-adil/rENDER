@@ -277,6 +277,7 @@ impl PropertyRegistry {
             ("grid-row-end", "auto"),
             ("aspect-ratio", "auto"),
             ("transform", "none"),
+            ("translate", "none"),
             ("transform-origin", "50% 50%"),
             // The two that do *not* inherit, so they belong with the ordinary
             // properties. `table-layout` is CSS 2.1 §17.5.2.1; `vertical-align`
@@ -1315,7 +1316,14 @@ impl CustomResolver<'_> {
                 .and_then(|registered| registered.definition(name))
                 .is_some_and(|registration| !registration.inherits);
             if non_inheriting {
-                let resolved = self.registered_fallbacks.get(name).cloned().flatten();
+                // An absent declaration uses the registered initial value,
+                // including universal syntax. The invalid-value fallback is
+                // intentionally separate: a universal syntax cycle remains
+                // guaranteed-invalid even when it has an initial value.
+                let resolved = self
+                    .registered
+                    .and_then(|registered| registered.initial(name))
+                    .map(|value| value.tokens.clone());
                 self.memo.insert(name.to_owned(), resolved.clone());
                 return resolved;
             }
@@ -2297,7 +2305,10 @@ fn compute_style_with_initials(
     // A registered universal property with no initial value has no source at
     // all until it is declared; it is the guaranteed-invalid value.
     for (name, registration) in &registered.definitions {
-        if !registration.inherits && !sources.contains_key(name) {
+        if !registration.inherits
+            && !sources.contains_key(name)
+            && registered.initial(name).is_none()
+        {
             resolution_invalid.insert(name.clone());
         }
     }
@@ -3667,6 +3678,36 @@ mod tests {
                 .map(super::ComputedValue::css_text),
             Some("transparent")
         );
+    }
+
+    #[test]
+    fn universal_noninheriting_registration_supplies_initial_value_to_var() {
+        let output = parse_document(
+            "<!doctype html><div id='parent'><span id='child'></span><span id='invalid'></span></div>",
+        );
+        let sheet = parse_stylesheet(
+            r#"@property --x { syntax: "*"; inherits: false; initial-value: 0; }
+             @property --y { syntax: "*"; inherits: false; initial-value: 0; }
+             #parent { --x: 90px }
+             #child { --y: -50%; translate: var(--x) var(--y); margin-left: var(--x) }
+             #invalid { --x: var(--x); margin-left: var(--x, 12px) }"#,
+        );
+        let registry = PropertyRegistry::standard_baseline();
+        let styles = compute_document_styles(
+            &output.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &registry,
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let child = &styles[&target_id(&output.dom, "#child")];
+        assert_eq!(child.typed("translate").unwrap().to_css(), "0px -50%");
+        assert_eq!(child.get("margin-left").unwrap().css_text(), "0");
+        let invalid = &styles[&target_id(&output.dom, "#invalid")];
+        assert_eq!(invalid.get("margin-left").unwrap().css_text(), "12px");
     }
 
     #[test]

@@ -6,9 +6,9 @@ use crate::css::computed::{ComputedStyle, ComputedValue};
 use crate::css::container::ContainerContext;
 use crate::css::length::{LengthContext, resolve_length_expr};
 use crate::css::properties::{
-    BorderStyle, CssColor, Display, LengthPercentage, LengthResolutionContext, ObjectFit, Overflow,
-    Position, Size, TransformFunction, TransformList, TransformOrigin, TypedPropertyValue,
-    Visibility, parse_typed_property,
+    BorderStyle, CssColor, Display, IndividualTranslate, LengthPercentage, LengthResolutionContext,
+    ObjectFit, Overflow, Position, Size, TransformFunction, TransformList, TransformOrigin,
+    TypedPropertyValue, Visibility, parse_typed_property,
 };
 use crate::dom::{Dom, DomRevision, Namespace, NodeId, NodeKind};
 use crate::image::svg::parse_css_path_contours;
@@ -1670,82 +1670,14 @@ impl<'a> Builder<'a> {
         border_rect: PhysicalRect,
         node: Option<NodeId>,
     ) -> Option<Transform2D> {
-        let style = style?;
-        let Some(TypedPropertyValue::Transform(TransformList(functions))) =
-            style.typed("transform")
-        else {
-            return None;
-        };
-        if functions.is_empty() {
-            return None;
-        }
-        let viewport = self.fragments.viewport;
-        // The first function is the outermost mapping: M = F1 × F2 × … × Fn.
-        let mut matrix = Transform2D::default();
-        for function in functions {
-            matrix = matrix.then(&transform_function_matrix(
-                function,
-                border_rect,
-                style,
-                viewport,
-                node,
-                self.dom,
-                self.containers,
-            ));
-        }
-        // transform-origin re-bases the list around a fixed point:
-        // T(origin) × M × T(−origin). It defaults to 50% 50% of the box, and
-        // the pivot is in the same absolute paint space as the commands the
-        // transform wraps: the border box's document origin plus the origin
-        // resolved inside that box. Using the box-local origin alone makes a
-        // `scaleY(-1)` on a box that is not at y=0 move the box instead of
-        // mirroring it in place.
-        let origin = style
-            .typed("transform-origin")
-            .and_then(|value| match value {
-                TypedPropertyValue::TransformOrigin(origin) => Some(origin.clone()),
-                _ => None,
-            })
-            .unwrap_or(TransformOrigin(
-                LengthPercentage::Percentage(0.5),
-                LengthPercentage::Percentage(0.5),
-            ));
-        let origin_x = border_rect.origin.x
-            + resolve_transform_length(
-                &origin.0,
-                border_rect.size.width,
-                style,
-                viewport,
-                node,
-                self.dom,
-                self.containers,
-            );
-        let origin_y = border_rect.origin.y
-            + resolve_transform_length(
-                &origin.1,
-                border_rect.size.height,
-                style,
-                viewport,
-                node,
-                self.dom,
-                self.containers,
-            );
-        let to_origin = Transform2D {
-            translate_x: origin_x,
-            translate_y: origin_y,
-            ..Transform2D::default()
-        };
-        let from_origin = Transform2D {
-            translate_x: -origin_x,
-            translate_y: -origin_y,
-            ..Transform2D::default()
-        };
-        matrix = to_origin.then(&matrix).then(&from_origin);
-        if matrix.is_identity() {
-            None
-        } else {
-            Some(matrix)
-        }
+        used_fragment_transform(
+            style?,
+            border_rect,
+            self.fragments.viewport,
+            node,
+            self.dom,
+            self.containers,
+        )
     }
 
     /// The palette for an element's used color scheme.
@@ -4903,7 +4835,13 @@ fn establishes_fixed_containing_block(style: Option<&ComputedStyle>) -> bool {
             let text = text.trim();
             !text.is_empty() && !text.eq_ignore_ascii_case("none")
         });
-    transform || filter
+    let translate = matches!(
+        style.and_then(|style| style.typed("translate")),
+        Some(TypedPropertyValue::Translate(IndividualTranslate::Offset(
+            ..
+        )))
+    );
+    transform || translate || filter
 }
 
 /// The paint-side stacking-context requirement of `contain: layout|paint`
@@ -4968,6 +4906,122 @@ fn fragment_stacking_context(
         filter,
         mask,
     })
+}
+
+/// Used individual translation and transform list in CSS Transforms 2 order:
+/// translate, then the transform list. (Individual rotate/scale are not yet
+/// supported.) The list pivots around transform-origin, while a pure
+/// translation is independent of that pivot. An explicit zero individual
+/// translation still creates a stacking context.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn used_fragment_transform(
+    style: &ComputedStyle,
+    border_rect: PhysicalRect,
+    viewport: PhysicalSize,
+    node: Option<NodeId>,
+    dom: Option<&Dom>,
+    containers: Option<&ContainerContext>,
+) -> Option<Transform2D> {
+    let individual = match style.typed("translate") {
+        Some(TypedPropertyValue::Translate(IndividualTranslate::Offset(x, y))) => {
+            Some(Transform2D {
+                translate_x: resolve_transform_length(
+                    x,
+                    border_rect.size.width,
+                    style,
+                    viewport,
+                    node,
+                    dom,
+                    containers,
+                ),
+                translate_y: resolve_transform_length(
+                    y,
+                    border_rect.size.height,
+                    style,
+                    viewport,
+                    node,
+                    dom,
+                    containers,
+                ),
+                ..Transform2D::default()
+            })
+        }
+        _ => None,
+    };
+    let functions = match style.typed("transform") {
+        Some(TypedPropertyValue::Transform(TransformList(functions))) => functions.as_slice(),
+        _ => &[],
+    };
+    if functions.is_empty() {
+        return individual;
+    }
+    // The first function is the outermost mapping: M = F1 × F2 × … × Fn.
+    let mut matrix = Transform2D::default();
+    for function in functions {
+        matrix = matrix.then(&transform_function_matrix(
+            function,
+            border_rect,
+            style,
+            viewport,
+            node,
+            dom,
+            containers,
+        ));
+    }
+    // transform-origin re-bases the list around a fixed point:
+    // T(origin) × M × T(−origin). It defaults to 50% 50% of the box, and
+    // the pivot is in the same absolute paint space as the commands the
+    // transform wraps: the border box's document origin plus the origin
+    // resolved inside that box. Using the box-local origin alone makes a
+    // `scaleY(-1)` on a box that is not at y=0 move the box instead of
+    // mirroring it in place.
+    let origin = style
+        .typed("transform-origin")
+        .and_then(|value| match value {
+            TypedPropertyValue::TransformOrigin(origin) => Some(origin.clone()),
+            _ => None,
+        })
+        .unwrap_or(TransformOrigin(
+            LengthPercentage::Percentage(0.5),
+            LengthPercentage::Percentage(0.5),
+        ));
+    let origin_x = border_rect.origin.x
+        + resolve_transform_length(
+            &origin.0,
+            border_rect.size.width,
+            style,
+            viewport,
+            node,
+            dom,
+            containers,
+        );
+    let origin_y = border_rect.origin.y
+        + resolve_transform_length(
+            &origin.1,
+            border_rect.size.height,
+            style,
+            viewport,
+            node,
+            dom,
+            containers,
+        );
+    let to_origin = Transform2D {
+        translate_x: origin_x,
+        translate_y: origin_y,
+        ..Transform2D::default()
+    };
+    let from_origin = Transform2D {
+        translate_x: -origin_x,
+        translate_y: -origin_y,
+        ..Transform2D::default()
+    };
+    matrix = to_origin.then(&matrix).then(&from_origin);
+    let matrix = individual.map_or(matrix, |translation| translation.then(&matrix));
+    if matrix.is_identity() && individual.is_none() {
+        None
+    } else {
+        Some(matrix)
+    }
 }
 
 /// Converts one transform list function into its 2D affine matrix.

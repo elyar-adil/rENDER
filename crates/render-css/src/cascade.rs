@@ -3456,6 +3456,24 @@ fn expand_border_part_shorthand(name: &str, value: &str) -> Vec<(String, String)
 /// in any order, a mandatory size (with optional `/line-height`), and a
 /// mandatory font family.
 fn expand_font_shorthand(value: &str) -> Option<Vec<(String, String)>> {
+    // CSS Cascade §3.2: a CSS-wide keyword in a shorthand sets every
+    // expanded longhand. Leaving `font: inherit` as an unknown shorthand
+    // retained UA heading defaults instead of inheriting the author font.
+    if css_wide_keyword(value).is_some() {
+        return Some(
+            [
+                "font-style",
+                "font-variant",
+                "font-weight",
+                "font-size",
+                "line-height",
+                "font-family",
+            ]
+            .into_iter()
+            .map(|property| (property.to_owned(), value.to_owned()))
+            .collect(),
+        );
+    }
     const STYLE_KEYWORDS: [&str; 3] = ["italic", "oblique", "normal"];
     const VARIANT_KEYWORDS: [&str; 2] = ["normal", "small-caps"];
     const WEIGHT_KEYWORDS: [&str; 4] = ["normal", "bold", "bolder", "lighter"];
@@ -5914,6 +5932,26 @@ mod tests {
                 .map(|value| value.value.as_str()),
             Some("transparent")
         );
+    }
+
+    #[test]
+    fn font_shorthand_css_wide_keywords_expand_all_supported_longhands() {
+        let expected = [
+            "font-style",
+            "font-variant",
+            "font-weight",
+            "font-size",
+            "line-height",
+            "font-family",
+        ];
+        for keyword in ["inherit", "initial", "unset", "revert", "revert-layer"] {
+            let declarations = super::expand_shorthand("font", keyword);
+            assert_eq!(declarations.len(), expected.len());
+            for (name, value) in declarations {
+                assert!(expected.contains(&name.as_str()), "{name}");
+                assert_eq!(value, keyword);
+            }
+        }
     }
 
     #[test]
