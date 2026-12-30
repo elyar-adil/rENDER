@@ -2956,6 +2956,40 @@ fn a_shrink_to_fit_flex_row_sums_its_items() {
 }
 
 #[test]
+fn nested_block_flex_controls_include_outer_intrinsic_width() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=outer><div id=right><div id=row><div id=wrap><div id=control><div id=label></div></div></div></div></div></div></body>",
+        "html,body,div{display:block;margin:0} #outer{display:flex;justify-content:end;width:300px} \
+         #right,#row{display:flex;min-width:0;flex-shrink:0} #wrap{min-width:0} \
+         #control{display:flex;min-width:0;max-width:100%;box-sizing:border-box;padding:0 14px;height:36px} \
+         #label{width:46px;height:18px;flex-shrink:0}",
+        400.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#right").size.width, 74.0);
+    assert_eq!(rect("#control").size.width, 74.0);
+    assert_eq!(rect("#label").size.width, 46.0);
+    assert_eq!(rect("#label").origin.x, 240.0);
+}
+
+#[test]
+fn stacked_normal_flow_blocks_use_widest_outer_intrinsic_contribution() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=outer><div id=wrap><div id=a></div><div id=b></div></div></div></body>",
+        "html,body,div{display:block;margin:0} #outer{display:flex;width:300px} #wrap{flex-shrink:0} \
+         #a{width:20px;padding:0 5px;height:10px} #b{width:40px;padding:0 10px;height:10px}",
+        400.0,
+    );
+    assert_eq!(
+        fragment(&layout, find(&output.dom, "#wrap"))
+            .rect
+            .size
+            .width,
+        60.0
+    );
+}
+
+#[test]
 fn a_percentage_width_flex_item_caps_its_content_based_minimum() {
     // A carousel track is `width:100%` inside a flex column and holds eleven
     // `width:100%` slides whose images are wider than the column. The automatic

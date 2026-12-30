@@ -2213,6 +2213,14 @@ impl Solver<'_> {
                 .formatting
                 .get(child)
                 .is_some_and(|node| matches!(node.kind, FormattingNodeKind::AtomicInline { .. }));
+            let child_is_block = self
+                .formatting
+                .get(child)
+                .is_some_and(|node| matches!(node.kind, FormattingNodeKind::BlockContainer { .. }));
+            let child_is_flow_block = horizontal
+                && !is_flex
+                && child_is_block
+                && self.float_side(child) == render_css::properties::Float::None;
             // An atomic inline in an inline sequence contributes its *margin
             // box*, not just its content width. The recursive walk below only
             // adds outer extras for flex items, so a row of inline-blocks with
@@ -2265,6 +2273,18 @@ impl Solver<'_> {
                     .and_then(|source| self.styles.get(&source))
                     .cloned();
                 child_size + self.flex_outer_extras(child_style.as_ref(), true, basis, child_source)
+            } else if child_is_flow_block {
+                // A normal-flow block's outer max/min-content contribution
+                // includes its padding, border and margins. Its measured
+                // content width alone collapses nested display:flex controls
+                // whose padding then consumes the available inner width.
+                let child_node = self.formatting.get(child);
+                let child_source = child_node.and_then(|node| node.source);
+                let child_style = child_node
+                    .and_then(|node| node.style_source)
+                    .and_then(|source| self.styles.get(&source))
+                    .cloned();
+                child_size + self.flex_outer_extras(child_style.as_ref(), true, basis, child_source)
             } else if !horizontal {
                 // A block container's intrinsic height is the sum of its
                 // children's *outer* heights. A padded title line inside a
@@ -2297,7 +2317,15 @@ impl Solver<'_> {
                 child_size
             };
             broadest = broadest.max(child_size);
-            line += child_size;
+            if child_is_flow_block {
+                // In normal block flow a block starts its own line. Do not
+                // sum the widths of stacked descendants as if they were
+                // contiguous inline text.
+                widest = widest.max(line).max(child_size);
+                line = 0.0;
+            } else {
+                line += child_size;
+            }
             total += child_size;
         }
         // A row flex container's intrinsic *height* is its tallest item, not
