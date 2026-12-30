@@ -1805,14 +1805,29 @@ impl JsRuntime {
         if error.kind() == JsErrorKind::ResourceLimit {
             return;
         }
-        // An exception in a worker's realm belongs to that worker: it fires
-        // `error` at the page-side `Worker` object and is not the page's own
-        // uncaught exception. The `report` resets the execution budget, so a
-        // worker error cannot leave the page with a spent budget either.
-        self.steps_remaining = self.limits.max_execution_steps;
-        self.calls_active = 0;
-        self.dom_nodes_created = 0;
-        self.environment.clear();
+        // Reporting may be reentrant: a synthetic click or dispatchEvent
+        // invokes a throwing listener while its caller is still executing.
+        // The caller's lexical chain, recursion depth and resource budget
+        // belong to that same turn; clearing/resetting them makes subsequent
+        // caller-local reads fail and lets nested errors evade its limits.
+        // A genuinely top-level failed task retains a fresh reporting budget.
+        if self.calls_active == 0 && self.call_stack.is_empty() && self.environment.is_empty() {
+            self.steps_remaining = self.limits.max_execution_steps;
+            self.dom_nodes_created = 0;
+        }
+        // The thrown value is otherwise held only by the Rust error while
+        // the reporting event allocates and may collect the heap.
+        let roots = self.transient_roots.len();
+        if let Some(JsValue::Object(object)) = error.thrown_value() {
+            self.transient_roots.push(*object);
+        }
+        self.report_uncaught_error_inner(dom, error);
+        self.transient_roots.truncate(roots);
+    }
+
+    fn report_uncaught_error_inner(&mut self, dom: &mut Dom, error: &JsError) {
+        // A worker exception belongs to the page-side Worker object, not
+        // the owning page's own uncaught exception.
         if self.report_worker_uncaught_error(dom, error) {
             return;
         }

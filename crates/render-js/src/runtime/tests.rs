@@ -10518,3 +10518,30 @@ fn indexed_collection_clones_derived_sets_and_getters_remain_observable() {
         JsValue::Boolean(true)
     );
 }
+
+#[test]
+fn synthetic_event_listener_exception_preserves_the_callers_lexical_scope_and_error() {
+    assert_eq!(
+        evaluate_script(
+            r"
+        var errors = 0, later = 0, payload = { reason: 'listener' };
+        var button = document.createElement('button'); document.body.appendChild(button);
+        window.addEventListener('error', function(e) {
+           if (e.error === payload) errors++;
+           e.preventDefault();
+        });
+        button.addEventListener('click', function() { throw payload; });
+        button.addEventListener('click', function() { later++; });
+        function outer() {
+            let local = 41;
+            button.click();
+            return ++local;
+        }
+        var first = outer() === 42;
+        var second = outer() === 42;
+        first && second && errors === 2 && later === 2
+    "
+        ),
+        JsValue::Boolean(true)
+    );
+}
