@@ -21,6 +21,7 @@ use crate::JsSymbol;
 use crate::JsValue;
 use crate::ObjectId;
 use crate::runtime::JsRuntime;
+use crate::runtime::builtins::object::PropertyName;
 use crate::runtime::convert::same_value_zero;
 use crate::value::IteratorHelperKind;
 use crate::value::NativeFunction;
@@ -134,6 +135,8 @@ pub(in crate::runtime) fn reads_receiver_unchanged(function: NativeFunction) -> 
             | N::IteratorHelperReturn
             | N::IteratorWrapNext
             | N::IteratorWrapReturn
+            | N::IteratorConstructorSet
+            | N::IteratorTagSet
     )
 }
 
@@ -161,6 +164,16 @@ impl JsRuntime {
             N::IteratorFrom => self.iterator_from(dom, argument(arguments, 0)),
             N::IteratorConcat => self.iterator_concat(dom, arguments),
             N::IteratorPrototypeIterator => Ok(JsValue::Object(receiver)),
+            N::IteratorConstructorGet => Ok(JsValue::Object(self.realm.iterator_constructor_id())),
+            N::IteratorTagGet => Ok(JsValue::String("Iterator".into())),
+            N::IteratorConstructorSet | N::IteratorTagSet => {
+                let key = if function == N::IteratorConstructorSet {
+                    PropertyName::String("constructor".into())
+                } else {
+                    PropertyName::Symbol(JsSymbol::well_known("@@toStringTag"))
+                };
+                self.iterator_prototype_setter(dom, receiver, &key, argument(arguments, 0).clone())
+            }
             N::IteratorHostNext(kind) => self.collection_iterator_next(receiver, kind),
             // `%IteratorPrototype%[@@dispose]`: `return` runs when the iterator has
             // one (GetMethod, then Call), and the result is undefined.
@@ -191,6 +204,30 @@ impl JsRuntime {
             _ => return None,
         };
         Some(result)
+    }
+
+    /// `SetterThatIgnoresPrototypeProperties` on the Iterator intrinsic of the
+    /// current (callee) realm.
+    fn iterator_prototype_setter(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        key: &PropertyName,
+        value: JsValue,
+    ) -> Result<JsValue, JsError> {
+        if receiver == self.realm.iterator_prototype_id() {
+            return Err(JsError::type_error(
+                "cannot assign to Iterator.prototype accessor",
+            ));
+        }
+        if self.own_descriptor(dom, receiver, key)?.is_none() {
+            self.create_data_field_or_throw(dom, receiver, key, value)?;
+        } else if !self.set_property_checked(dom, receiver, key, value)? {
+            return Err(JsError::type_error(
+                "cannot assign to read-only Iterator property",
+            ));
+        }
+        Ok(JsValue::Undefined)
     }
 
     // ----- Iterator Records and closing -------------------------------------

@@ -49,6 +49,33 @@ fn iterator_prototype_chain_and_native_next_are_brand_specific() {
 }
 
 #[test]
+fn iterator_intrinsic_accessors_preserve_raw_receivers_and_own_writes() {
+    assert_eq!(
+        ok(r"
+            var intrinsic=Iterator, root=intrinsic.prototype;
+            var c=Object.getOwnPropertyDescriptor(root,'constructor');
+            var t=Object.getOwnPropertyDescriptor(root,Symbol.toStringTag);
+            var iter=root[Symbol.iterator], marker=Symbol();
+            var results=[c.get.call(undefined)===intrinsic,t.get.call(null),
+                iter.call(marker)===marker,iter.call(null)===null,iter.call(undefined)===undefined,
+                c.enumerable,c.configurable,t.enumerable,t.configurable];
+            for (var receiver of [undefined,null,true,root]) {
+                try {c.set.call(receiver,1);results.push('bad')} catch(e){results.push(e.name)}
+            }
+            var child=Object.create(root);Object.freeze(root);
+            child.constructor=7;child[Symbol.toStringTag]='custom';
+            results.push(child.constructor,child[Symbol.toStringTag]);
+            c.set.call(child,8);t.set.call(child,'changed');
+            results.push(child.constructor,child[Symbol.toStringTag]);
+            globalThis.Iterator=42;
+            results.push(c.get.call(null)===intrinsic,root.constructor===intrinsic);
+            results.join('|')
+        "),
+        "true|Iterator|true|true|true|false|true|false|true|TypeError|TypeError|TypeError|TypeError|7|custom|8|changed|true|true"
+    );
+}
+
+#[test]
 fn ordinary_and_array_member_reads_preserve_inherited_accessors_and_mutation() {
     assert_eq!(
         ok(r#"

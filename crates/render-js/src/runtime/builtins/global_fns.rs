@@ -809,6 +809,10 @@ impl JsRuntime {
             NativeFunction::IteratorConstructor
             | NativeFunction::IteratorFrom
             | NativeFunction::IteratorPrototypeIterator
+            | NativeFunction::IteratorConstructorGet
+            | NativeFunction::IteratorConstructorSet
+            | NativeFunction::IteratorTagGet
+            | NativeFunction::IteratorTagSet
             | NativeFunction::IteratorPrototypeDispose
             | NativeFunction::IteratorHelperNext
             | NativeFunction::IteratorHelperReturn

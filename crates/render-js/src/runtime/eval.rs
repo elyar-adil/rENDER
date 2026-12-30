@@ -8545,6 +8545,9 @@ impl JsRuntime {
                     self.transient_roots.truncate(pinned);
                     result
                 }
+                Some(ObjectHost::NativeFunction(NativeFunction::IteratorPrototypeIterator)) => {
+                    Ok(receiver.clone())
+                }
                 Some(ObjectHost::NativeFunction(function)) => match &receiver {
                     JsValue::Object(object) => self.call_native(dom, function, *object, arguments),
                     primitive @ (JsValue::String(_)

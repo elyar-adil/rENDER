@@ -1614,6 +1614,10 @@ pub(crate) enum NativeFunction {
     IteratorConstructor,
     IteratorFrom,
     IteratorPrototypeIterator,
+    IteratorConstructorGet,
+    IteratorConstructorSet,
+    IteratorTagGet,
+    IteratorTagSet,
     /// `%IteratorPrototype%[@@dispose]` (explicit resource management): calls the
     /// iterator's `return` method, if it has one.
     IteratorPrototypeDispose,
@@ -3686,6 +3690,7 @@ pub struct RealmRecord {
     dom_prototypes: BTreeMap<&'static str, ObjectId>,
     /// `%IteratorPrototype%` carrying the iterator-helper methods.
     iterator_prototype: ObjectId,
+    iterator_constructor: ObjectId,
     array_iterator_prototype: ObjectId,
     source_iterator_prototypes: [ObjectId; 4],
     /// `%RegExpStringIteratorPrototype%`: the `next` of `matchAll`'s iterator.
@@ -4236,8 +4241,12 @@ impl Realm {
         );
         let (array_prototype, array_prototype_values) =
             Self::install_array(objects, global, object_prototype, function_prototype);
-        let (iterator_prototype, iterator_helper_prototype, iterator_wrap_prototype) =
-            Self::install_iterator(objects, global, object_prototype, function_prototype);
+        let (
+            iterator_prototype,
+            iterator_helper_prototype,
+            iterator_wrap_prototype,
+            iterator_constructor,
+        ) = Self::install_iterator(objects, global, object_prototype, function_prototype);
         let array_iterator_prototype = Self::install_concrete_iterator(
             objects,
             iterator_prototype,
@@ -4413,6 +4422,7 @@ impl Realm {
             element_prototype,
             dom_prototypes,
             iterator_prototype,
+            iterator_constructor,
             array_iterator_prototype,
             source_iterator_prototypes,
             regexp_string_iterator_prototype,
@@ -8290,7 +8300,7 @@ impl Realm {
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
-    ) -> (ObjectId, ObjectId, ObjectId) {
+    ) -> (ObjectId, ObjectId, ObjectId, ObjectId) {
         let prototype = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(object_prototype),
@@ -8483,7 +8493,57 @@ impl Realm {
                 configurable: true,
             },
         );
-        (prototype, helper_prototype, wrap_prototype)
+        // The Iterator prototype has two special accessors. Their setters permit
+        // an own property on descendants but reject writes to this prototype.
+        for (key, get_native, set_native, get_name, set_name) in [
+            (
+                None,
+                NativeFunction::IteratorConstructorGet,
+                NativeFunction::IteratorConstructorSet,
+                "get constructor",
+                "set constructor",
+            ),
+            (
+                Some(JsSymbol::well_known("@@toStringTag")),
+                NativeFunction::IteratorTagGet,
+                NativeFunction::IteratorTagSet,
+                "get [Symbol.toStringTag]",
+                "set [Symbol.toStringTag]",
+            ),
+        ] {
+            let getter = ObjectId(objects.len());
+            objects.push(JsObject {
+                prototype: Some(function_prototype),
+                host: ObjectHost::NativeFunction(get_native),
+                properties: Self::function_metadata(get_name, 0.0),
+                ..JsObject::default()
+            });
+            let setter = ObjectId(objects.len());
+            objects.push(JsObject {
+                prototype: Some(function_prototype),
+                host: ObjectHost::NativeFunction(set_native),
+                properties: Self::function_metadata(set_name, 1.0),
+                ..JsObject::default()
+            });
+            let descriptor = PropertyDescriptor {
+                value: JsValue::Undefined,
+                writable: false,
+                getter: Some(getter),
+                setter: Some(setter),
+                enumerable: false,
+                configurable: true,
+            };
+            if let Some(symbol) = key {
+                objects[prototype.0]
+                    .symbols
+                    .insert(symbol.id(), (symbol, descriptor));
+            } else {
+                objects[prototype.0]
+                    .properties
+                    .insert("constructor", descriptor);
+            }
+        }
+        (prototype, helper_prototype, wrap_prototype, constructor)
     }
 
     /// Attach spec-visible `name`/`length` own properties to built-in
@@ -13258,6 +13318,7 @@ impl RealmRecord {
         // The iterator prototypes are only reachable through helper objects,
         // which may all be garbage at collection time; keep them rooted.
         roots.push(self.iterator_prototype);
+        roots.push(self.iterator_constructor);
         roots.push(self.array_iterator_prototype);
         roots.extend(self.source_iterator_prototypes);
         roots.push(self.generator_prototype);
@@ -15181,6 +15242,10 @@ impl Realm {
     }
 
     /// `%Iterator.prototype%`, the intrinsic that `Iterator.from` tests against.
+    pub(crate) fn iterator_constructor_id(&self) -> ObjectId {
+        self.iterator_constructor
+    }
+
     pub(crate) fn iterator_prototype_id(&self) -> ObjectId {
         self.iterator_prototype
     }
