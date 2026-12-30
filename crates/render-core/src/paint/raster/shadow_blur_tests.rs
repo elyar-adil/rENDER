@@ -1,5 +1,31 @@
 use super::*;
 
+fn dense_shadow_reference(
+    shape: &PreparedRoundedShape,
+    origin: (i64, i64),
+    dimensions: (usize, usize),
+    radius: usize,
+    inset: bool,
+    control: Option<&dyn RasterControl>,
+) -> Option<Vec<u8>> {
+    build_box_shadow_mask(
+        shape,
+        origin,
+        dimensions,
+        radius,
+        inset,
+        ShadowRowPlan::default(),
+        control,
+    )
+    .map(|mask| mask.pixels)
+}
+
+fn expanded_shadow(mask: &BoxShadowCoverageMask, height: usize) -> Vec<u8> {
+    (0..height)
+        .flat_map(|row| mask.row(row).unwrap().iter().copied())
+        .collect()
+}
+
 fn frozen_vertical(
     line: &[u8],
     alpha: &mut [u8],
@@ -88,9 +114,9 @@ fn shadow_cache_key_preserves_exact_fractional_grid_translation() {
             let key = BoxShadowMaskKey::new(&shape, origin, dimensions, radius, inset);
             assert!(key.translated);
             let reference =
-                build_box_shadow_mask(&shape, origin, dimensions, radius, inset, None).unwrap();
+                dense_shadow_reference(&shape, origin, dimensions, radius, inset, None).unwrap();
             let cached = make_box_shadow_mask(&shape, key, origin, None).unwrap();
-            assert_eq!(cached.as_slice(), reference.as_slice());
+            assert_eq!(expanded_shadow(&cached, dimensions.1), reference);
             for (dx, dy) in [(26, 64), (-640, 300), (32_768, -32_768), (65_500, 65_000)] {
                 let moved = PreparedRoundedShape::new(
                     translate_rect(
@@ -106,7 +132,7 @@ fn shadow_cache_key_preserves_exact_fractional_grid_translation() {
                 let moved_key =
                     BoxShadowMaskKey::new(&moved, moved_origin, dimensions, radius, inset);
                 if moved_key.translated {
-                    let expected = build_box_shadow_mask(
+                    let expected = dense_shadow_reference(
                         &moved,
                         moved_origin,
                         dimensions,
@@ -177,7 +203,14 @@ fn shadow_cache_is_bounded_and_never_caches_cancelled_masks() {
     let mut cache = BoxShadowMaskCache::default();
     for i in 0..80 {
         let key = BoxShadowMaskKey { radius: i, ..key };
-        cache.insert(key, Arc::new(vec![0_u8; 256 * 1024]));
+        cache.insert(
+            key,
+            Arc::new(BoxShadowCoverageMask {
+                pixels: vec![0_u8; 256 * 1024],
+                width: 1,
+                rows: ShadowRowPlan::default(),
+            }),
+        );
     }
     assert_eq!(cache.bytes, BOX_SHADOW_CACHE_BYTES);
     assert_eq!(cache.entries.len(), 32);
@@ -190,7 +223,11 @@ fn shadow_cache_is_bounded_and_never_caches_cancelled_masks() {
     let oversized = BoxShadowMaskKey { radius: 99, ..key };
     cache.insert(
         oversized,
-        Arc::new(vec![0_u8; BOX_SHADOW_CACHE_MASK_BYTES + 1]),
+        Arc::new(BoxShadowCoverageMask {
+            pixels: vec![0_u8; BOX_SHADOW_CACHE_MASK_BYTES + 1],
+            width: 1,
+            rows: ShadowRowPlan::default(),
+        }),
     );
     assert!(!cache.entries.contains_key(&oversized));
     assert_eq!(cache.bytes, BOX_SHADOW_CACHE_BYTES);
@@ -229,7 +266,7 @@ fn grid_translation_masks_match_at_many_positions_and_phases() {
         let key = BoxShadowMaskKey::new(&shape, origin, dimensions, radius, inset);
         assert!(key.translated);
         let expected =
-            build_box_shadow_mask(&shape, origin, dimensions, radius, inset, None).unwrap();
+            dense_shadow_reference(&shape, origin, dimensions, radius, inset, None).unwrap();
         for (dx, dy) in [(-59_000_i64, 1000_i64), (123, -456), (42_000, -30_000)] {
             let moved = PreparedRoundedShape::new(
                 translate_rect(
@@ -245,7 +282,7 @@ fn grid_translation_masks_match_at_many_positions_and_phases() {
             let moved_key = BoxShadowMaskKey::new(&moved, moved_origin, dimensions, radius, inset);
             assert_eq!(moved_key, key);
             assert_eq!(
-                build_box_shadow_mask(&moved, moved_origin, dimensions, radius, inset, None)
+                dense_shadow_reference(&moved, moved_origin, dimensions, radius, inset, None)
                     .unwrap(),
                 expected
             );
@@ -278,7 +315,83 @@ fn shadow_mask_cancellation_never_publishes_interrupted_blur() {
     let cache = BOX_SHADOW_MASK_CACHE.get().unwrap();
     assert!(!cache.lock().unwrap().entries.contains_key(&key));
     let expected =
-        build_box_shadow_mask(&shape, origin, key.dimensions, key.radius, key.inset, None).unwrap();
+        dense_shadow_reference(&shape, origin, key.dimensions, key.radius, key.inset, None)
+            .unwrap();
     let retried = make_box_shadow_mask(&shape, key, origin, None).unwrap();
-    assert_eq!(retried.as_slice(), expected.as_slice());
+    assert_eq!(expanded_shadow(&retried, key.dimensions.1), expected);
+}
+
+#[test]
+fn compact_tall_shadow_cache_stays_exact_across_integer_scroll() {
+    let rect = PhysicalRect::new(13.25, -48.5, 592.0, 3000.0);
+    let radii = CornerRadii {
+        top_left: 13.25,
+        top_right: 15.5,
+        bottom_left: 22.0,
+        bottom_right: 9.25,
+    };
+    let shape = PreparedRoundedShape::new(rect, radii);
+    // This ordinary high-DPR scroll mask used to exceed the per-mask cache cap.
+    let dimensions = (672, 1840);
+    let origin = (-27, -96);
+    let radius = 16;
+    assert!(dimensions.0 * dimensions.1 > BOX_SHADOW_CACHE_MASK_BYTES);
+    for inset in [false, true] {
+        let expected =
+            dense_shadow_reference(&shape, origin, dimensions, radius, inset, None).unwrap();
+        let key = BoxShadowMaskKey::new(&shape, origin, dimensions, radius, inset);
+        let cached = make_box_shadow_mask(&shape, key, origin, None).unwrap();
+        assert!(cached.len() < BOX_SHADOW_CACHE_MASK_BYTES);
+        assert_eq!(expanded_shadow(&cached, dimensions.1), expected);
+        let moved = PreparedRoundedShape::new(
+            translate_rect(rect, PhysicalPoint { x: 0.0, y: -480.0 }),
+            radii,
+        );
+        let moved_origin = (origin.0, origin.1 - 480);
+        let moved_key = BoxShadowMaskKey::new(&moved, moved_origin, dimensions, radius, inset);
+        assert_eq!(moved_key, key);
+        let reused = make_box_shadow_mask(&moved, moved_key, moved_origin, None).unwrap();
+        assert!(Arc::ptr_eq(&cached, &reused));
+        assert_eq!(
+            expanded_shadow(&reused, dimensions.1),
+            dense_shadow_reference(&moved, moved_origin, dimensions, radius, inset, None).unwrap()
+        );
+    }
+}
+
+#[test]
+fn full_shadow_row_matches_original_opacity_and_blend() {
+    for color in [
+        Color::rgba(0, 0, 0, 70),
+        Color::rgba(19, 90, 201, 255),
+        Color::rgba(200, 40, 82, 3),
+        Color::rgba(101, 201, 90, 0),
+    ] {
+        let table = std::array::from_fn(|a| {
+            FullCoverageAlpha::new(color.with_opacity(f32::from(u8::try_from(a).unwrap()) / 255.0))
+        });
+        let source = (0..4096).map(|i| (i % 256) as u8).collect::<Vec<_>>();
+        let mut actual = (0..4096)
+            .map(|i| {
+                Color::rgba(
+                    (i * 41 % 256) as u8,
+                    (i * 7 % 256) as u8,
+                    (i * 123 % 256) as u8,
+                    if i % 3 == 0 {
+                        255
+                    } else {
+                        (i * 29 % 256) as u8
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut expected = actual.clone();
+        for (pixel, &sample) in expected.iter_mut().zip(&source) {
+            if sample != 0 {
+                *pixel = blend(*pixel, color.with_opacity(f32::from(sample) / 255.0), 1.0);
+            }
+        }
+        paint_full_shadow_row(&mut actual, &source, &table);
+        assert_eq!(actual, expected);
+    }
 }
