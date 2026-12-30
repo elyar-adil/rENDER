@@ -3828,6 +3828,204 @@ fn box_shadow_coverage(
 /// the bounded analytic path.
 const MAX_BOX_SHADOW_MASK_PIXELS: usize = 16 * 1024 * 1024;
 
+// Keep the reusable coverage masks small and bounded independently of the
+// transient blur scratch memory. No decoded images or page state are retained.
+const BOX_SHADOW_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const BOX_SHADOW_CACHE_ENTRIES: usize = 64;
+const BOX_SHADOW_CACHE_MASK_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct BoxShadowMaskKey {
+    geometry: [u32; 8],
+    mask_origin: (i64, i64),
+    dimensions: (usize, usize),
+    radius: usize,
+    inset: bool,
+    translated: bool,
+}
+
+impl BoxShadowMaskKey {
+    fn new(
+        shape: &PreparedRoundedShape,
+        origin: (i64, i64),
+        dimensions: (usize, usize),
+        radius: usize,
+        inset: bool,
+    ) -> Self {
+        const LIMIT: i64 = 65_536;
+        let rect = shape.rect;
+        let radii = shape.radii;
+        let values = [
+            rect.origin.x,
+            rect.origin.y,
+            rect.size.width,
+            rect.size.height,
+            radii.top_left,
+            radii.top_right,
+            radii.bottom_right,
+            radii.bottom_left,
+            rect.right(),
+            rect.bottom(),
+        ];
+        // Only normalize translation when the original floating-point
+        // computations stay exact on the 1/64 device-pixel grid. CSS layout
+        // commonly uses this grid; 4x4 coverage points also lie on it.
+        // With all inputs, edges, and mask samples inside +/-65536px,
+        // their sums/differences fit exactly in the f32 mantissa. The same
+        // corner-distance operands therefore reach hypot, regardless of
+        // integral translation. Other geometry keeps its absolute key.
+        let (left, top) = origin;
+        let translated = (-LIMIT..=LIMIT).contains(&left)
+            && (-LIMIT..=LIMIT).contains(&top)
+            && i64::try_from(dimensions.0)
+                .ok()
+                .and_then(|n| left.checked_add(n))
+                .is_some_and(|right| (-LIMIT..=LIMIT).contains(&right))
+            && i64::try_from(dimensions.1)
+                .ok()
+                .and_then(|n| top.checked_add(n))
+                .is_some_and(|bottom| (-LIMIT..=LIMIT).contains(&bottom))
+            && values.iter().all(|value| {
+                value.is_finite() && value.abs() <= 65_536.0 && (value * 64.0).fract() == 0.0
+            });
+        let (x, y, mask_origin) = if translated {
+            (
+                rect.origin.x - i64_to_f32(left),
+                rect.origin.y - i64_to_f32(top),
+                (0, 0),
+            )
+        } else {
+            (rect.origin.x, rect.origin.y, origin)
+        };
+        Self {
+            geometry: [
+                x.to_bits(),
+                y.to_bits(),
+                rect.size.width.to_bits(),
+                rect.size.height.to_bits(),
+                radii.top_left.to_bits(),
+                radii.top_right.to_bits(),
+                radii.bottom_right.to_bits(),
+                radii.bottom_left.to_bits(),
+            ],
+            mask_origin,
+            dimensions,
+            radius,
+            inset,
+            translated,
+        }
+    }
+}
+
+#[derive(Default)]
+struct BoxShadowMaskCache {
+    entries: HashMap<BoxShadowMaskKey, Arc<Vec<u8>>>,
+    order: VecDeque<BoxShadowMaskKey>,
+    bytes: usize,
+}
+
+impl BoxShadowMaskCache {
+    fn insert(&mut self, key: BoxShadowMaskKey, mask: Arc<Vec<u8>>) -> Arc<Vec<u8>> {
+        // Concurrent raster jobs may have completed an identical mask while
+        // this job was building it outside the mutex.
+        if let Some(existing) = self.entries.get(&key) {
+            return Arc::clone(existing);
+        }
+        if mask.len() > BOX_SHADOW_CACHE_MASK_BYTES {
+            return mask;
+        }
+        while self.entries.len() >= BOX_SHADOW_CACHE_ENTRIES
+            || self.bytes.saturating_add(mask.len()) > BOX_SHADOW_CACHE_BYTES
+        {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&old) {
+                self.bytes = self.bytes.saturating_sub(evicted.len());
+            }
+        }
+        self.bytes = self.bytes.saturating_add(mask.len());
+        self.order.push_back(key);
+        self.entries.insert(key, Arc::clone(&mask));
+        mask
+    }
+}
+
+static BOX_SHADOW_MASK_CACHE: OnceLock<Mutex<BoxShadowMaskCache>> = OnceLock::new();
+
+fn make_box_shadow_mask(
+    shape: &PreparedRoundedShape,
+    key: BoxShadowMaskKey,
+    origin: (i64, i64),
+    control: Option<&dyn RasterControl>,
+) -> Option<Arc<Vec<u8>>> {
+    if control.is_some_and(RasterControl::is_cancelled) {
+        return None;
+    }
+    let (width, height) = key.dimensions;
+    let area = width.checked_mul(height)?;
+    let cache = (area <= BOX_SHADOW_CACHE_MASK_BYTES)
+        .then(|| BOX_SHADOW_MASK_CACHE.get_or_init(|| Mutex::new(BoxShadowMaskCache::default())));
+    if let Some(cache) = cache
+        && let Some(mask) = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entries
+            .get(&key)
+            .cloned()
+    {
+        return Some(mask);
+    }
+    let mask = build_box_shadow_mask(
+        shape,
+        origin,
+        key.dimensions,
+        key.radius,
+        key.inset,
+        control,
+    )?;
+    let mask = Arc::new(mask);
+    if control.is_some_and(RasterControl::is_cancelled) {
+        return None;
+    }
+    Some(if let Some(cache) = cache {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, mask)
+    } else {
+        mask
+    })
+}
+
+fn build_box_shadow_mask(
+    shape: &PreparedRoundedShape,
+    (left, top): (i64, i64),
+    (width, height): (usize, usize),
+    radius: usize,
+    inset: bool,
+    control: Option<&dyn RasterControl>,
+) -> Option<Vec<u8>> {
+    let mut mask = vec![0_u8; width.checked_mul(height)?];
+    for y in 0..height {
+        if control.is_some_and(RasterControl::is_cancelled) {
+            return None;
+        }
+        let world_y = top + i64::try_from(y).unwrap_or(i64::MAX);
+        let row = y * width;
+        for x in 0..width {
+            let world_x = left + i64::try_from(x).unwrap_or(i64::MAX);
+            let coverage = shape.coverage(world_x, world_y);
+            let coverage = if inset { 1.0 - coverage } else { coverage };
+            mask[row + x] = clamped_rounded_u8(coverage * 255.0);
+        }
+    }
+    if !blur_alpha_channel(&mut mask, width, height, radius, true, control) {
+        return None;
+    }
+    Some(mask)
+}
+
 /// Radius of each of the three box-blur passes used to approximate the
 /// `box-shadow` Gaussian.
 ///
@@ -3936,27 +4134,12 @@ fn paint_box_shadow(
         return paint_box_shadow_analytic(surface, shadow, offset, clip, control);
     }
 
-    let mut mask = vec![0_u8; area];
-    for y in 0..mask_height {
-        if control.is_some_and(RasterControl::is_cancelled) {
-            return false;
-        }
-        let world_y = mask_top + i64::try_from(y).unwrap_or(i64::MAX);
-        let row = y * mask_width;
-        for x in 0..mask_width {
-            let world_x = mask_left + i64::try_from(x).unwrap_or(i64::MAX);
-            let coverage = shadow_shape.coverage(world_x, world_y);
-            let coverage = if shadow.inset {
-                1.0 - coverage
-            } else {
-                coverage
-            };
-            mask[row + x] = clamped_rounded_u8(coverage * 255.0);
-        }
-    }
-    if !blur_alpha_channel(&mut mask, mask_width, mask_height, radius, true, control) {
+    let mask_origin = (mask_left, mask_top);
+    let dimensions = (mask_width, mask_height);
+    let key = BoxShadowMaskKey::new(&shadow_shape, mask_origin, dimensions, radius, shadow.inset);
+    let Some(mask) = make_box_shadow_mask(&shadow_shape, key, mask_origin, control) else {
         return false;
-    }
+    };
 
     let mask_height_i64 = i64::try_from(mask_height).unwrap_or(i64::MAX);
     let mask_width_i64 = i64::try_from(mask_width).unwrap_or(i64::MAX);
@@ -4783,33 +4966,72 @@ fn blur_alpha_channel(
                 reciprocal,
             );
         }
-        for x in 0..width {
+        if !blur_alpha_columns(&line, alpha, width, height, radius, reciprocal, control) {
+            return false;
+        }
+    }
+    !control.is_some_and(RasterControl::is_cancelled)
+}
+
+/// The vertical box pass uses a bounded block of rolling column sums. The
+/// old column-at-a-time loop repeatedly crossed a full row stride, defeating
+/// cache lines on ordinary wide shadows. Walk short contiguous row slices
+/// while preserving each column's integer sum and exact rounding.
+fn blur_alpha_columns(
+    source: &[u8],
+    target: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+    reciprocal: Option<u64>,
+    control: Option<&dyn RasterControl>,
+) -> bool {
+    const COLUMNS: usize = 512;
+    let mut workspace = [0_u64; COLUMNS];
+    let first_high = radius.min(height - 1);
+    for left in (0..width).step_by(COLUMNS) {
+        let count = (width - left).min(COLUMNS);
+        let sums = &mut workspace[..count];
+        sums.fill(0);
+        for row in 0..=first_high {
             if control.is_some_and(RasterControl::is_cancelled) {
                 return false;
             }
-            let first_high = radius.min(height - 1);
-            let mut sum = 0_u64;
-            for y in 0..=first_high {
-                sum += u64::from(line[y * width + x]);
+            let base = row * width + left;
+            for (sum, &alpha) in sums.iter_mut().zip(&source[base..base + count]) {
+                *sum += u64::from(alpha);
             }
-            for y in 0..height {
-                let low = y.saturating_sub(radius);
-                let high = y.saturating_add(radius).min(height - 1);
-                alpha[y * width + x] = average_channel(sum, high - low + 1, reciprocal);
-                let next_y = y + 1;
-                if next_y < height {
-                    let next_high = next_y.saturating_add(radius).min(height - 1);
-                    if next_high > high {
-                        sum += u64::from(line[next_high * width + x]);
-                    }
-                    if low < next_y.saturating_sub(radius) {
-                        sum -= u64::from(line[low * width + x]);
-                    }
+        }
+        for y in 0..height {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
+            let low = y.saturating_sub(radius);
+            let high = y.saturating_add(radius).min(height - 1);
+            let base = y * width + left;
+            let denominator = high - low + 1;
+            for (slot, &sum) in target[base..base + count].iter_mut().zip(sums.iter()) {
+                *slot = average_channel(sum, denominator, reciprocal);
+            }
+            if y + 1 == height {
+                break;
+            }
+            let next_high = (y + 1).saturating_add(radius).min(height - 1);
+            if next_high > high {
+                let row = next_high * width + left;
+                for (sum, &alpha) in sums.iter_mut().zip(&source[row..row + count]) {
+                    *sum += u64::from(alpha);
+                }
+            }
+            if low < (y + 1).saturating_sub(radius) {
+                let row = low * width + left;
+                for (sum, &alpha) in sums.iter_mut().zip(&source[row..row + count]) {
+                    *sum -= u64::from(alpha);
                 }
             }
         }
     }
-    !control.is_some_and(RasterControl::is_cancelled)
+    true
 }
 
 /// One horizontally separable box-blur pass over one row.
@@ -6891,6 +7113,8 @@ mod opaque_row_tests;
 mod prepared_clip_bench;
 #[cfg(test)]
 mod prepared_clip_tests;
+#[cfg(test)]
+mod shadow_blur_tests;
 
 #[cfg(test)]
 mod tests {
