@@ -1018,6 +1018,148 @@ fn scrolling_shifts_the_retained_surface_and_fills_the_exposed_strip() {
     assert_eq!(frame, [background; 12]);
 }
 
+/// Exercise actual worker acceptance, native wheel routing and the provisional
+/// framebuffer before a newer completion is polled. Then verify that the
+/// exact latest-scrolled frame is committed, not the superseded one.
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "full worker/interim/final verification across both device scales"
+)]
+fn provisional_scroll_does_not_drag_fixed_or_sticky_navigation_pixels() {
+    use render_core::layout::PhysicalSize;
+
+    for (position, keep_scene, anchored) in [
+        ("fixed", true, true),
+        ("sticky", true, true),
+        ("relative", true, false),
+        ("relative", false, true),
+    ] {
+        for (device_scale, physical_scale) in [(1.0_f32, 1_u32), (2.0, 2)] {
+            let html = format!(
+                "<!doctype html><style>html{{margin:0}}body{{margin:0;background:#fff}}header{{position:{position};top:0;left:0;width:100%;height:20px;background:#e12132;z-index:2}}main{{height:500px;background:linear-gradient(#2364ab,#5bba82)}}</style><header></header><main></main>"
+            );
+            let fonts = Arc::new(SystemFontBackend::load().expect("fonts"));
+            let worker_fonts = Arc::clone(&fonts);
+            let loader = render_browser::font_faces::DocumentFontLoader::new();
+            let worker = crate::render_worker::PageRenderWorker::start(
+                RenderWorkerOptions::default(),
+                move |job, cancellation| {
+                    crate::render_worker::process_page_render(
+                        job,
+                        cancellation,
+                        &worker_fonts,
+                        &loader,
+                    )
+                },
+                || {},
+            )
+            .expect("worker");
+            let (mut app, tab) = headless_app_with_render_worker(&html, worker, fonts);
+            let viewport = WindowSize::new(80, 60);
+            let surface_size = WindowSize::new(
+                viewport.width * physical_scale,
+                viewport.height * physical_scale,
+            );
+            app.layout = Some(ChromeLayout::new(800, 600, device_scale, app.tabs.tabs()));
+            let chrome_height = app.layout.as_ref().expect("layout").chrome_height;
+            app.frame_size =
+                WindowSize::new(surface_size.width, surface_size.height + chrome_height);
+            app.cursor = Point {
+                x: 20.0,
+                y: f32::from(u16::try_from(chrome_height).expect("chrome height is small")) + 20.0,
+            };
+            let wait = |app: &mut BrowserApp, scroll: f32| {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    app.poll_render_worker();
+                    app.recover_unresolved_render_requests();
+                    let page = &app.pages[&tab];
+                    if page.committed_render.is_some_and(|identity| {
+                        identity.scroll_offset.y.to_bits() == scroll.to_bits()
+                    }) && page.expected_render.is_none()
+                        && !page.render_dirty
+                    {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "exact worker frame did not commit"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            };
+            app.schedule_page_render(tab, viewport, false);
+            wait(&mut app, 0.0);
+            let (original, background) = {
+                let page = app.pages.get_mut(&tab).expect("accepted page");
+                assert_eq!(page.surface_size, surface_size);
+                let scene = page.paint_scene.as_ref().expect("accepted scene");
+                assert_eq!(
+                    !scene.permits_provisional_bitmap_scroll(),
+                    position != "relative"
+                );
+                let bg = scene
+                    .provisional_bitmap_scroll_background(page.raster_background)
+                    .unwrap_or(page.raster_background);
+                if !keep_scene {
+                    page.paint_scene = None;
+                }
+                (
+                    page.frame.clone(),
+                    (u32::from(bg.red) << 16) | (u32::from(bg.green) << 8) | u32::from(bg.blue),
+                )
+            };
+            let mut shifted = original.clone();
+            // Supersede the first request without polling any worker results.
+            for expected_scroll in [16.0_f32, 32.0] {
+                app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+                    0.0,
+                    -16.0 * f64::from(device_scale),
+                )));
+                assert!(app.flush_pending_scroll());
+                let page = &app.pages[&tab];
+                assert_eq!(page.scroll.offset_y().to_bits(), expected_scroll.to_bits());
+                if anchored {
+                    assert_eq!(
+                        page.frame, original,
+                        "fixed/sticky/unknown must remain stationary"
+                    );
+                } else {
+                    shift_frame_rows(
+                        &mut shifted,
+                        usize::try_from(surface_size.width).expect("small surface"),
+                        usize::try_from(surface_size.height).expect("small surface"),
+                        i64::from(16 * physical_scale),
+                        background,
+                    );
+                    assert_eq!(page.frame, shifted, "document-only immediate feedback");
+                }
+            }
+            wait(&mut app, 32.0);
+            let document = Document::parse(&html);
+            let options = DocumentRenderOptions {
+                device_scale,
+                layout: render_core::layout::LayoutOptions {
+                    viewport: PhysicalSize {
+                        width: 80.0,
+                        height: 60.0,
+                    },
+                    ..Default::default()
+                },
+                scroll_offset: PhysicalPoint { x: 0.0, y: 32.0 },
+                ..Default::default()
+            };
+            let exact = document.render_reference(options);
+            assert_eq!(
+                app.pages[&tab].frame,
+                surface_to_softbuffer(&exact.raster.surface),
+                "latest worker frame must match a complete independent raster for {position} at DPR {device_scale}"
+            );
+        }
+    }
+}
+
 #[test]
 fn committed_navigation_resets_only_that_tabs_scroll_state() {
     let mut first = PageState::new(home_source());

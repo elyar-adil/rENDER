@@ -105,6 +105,8 @@ pub struct PaintScene {
     display_list: Arc<DisplayList>,
     chunks: Arc<[PaintChunk]>,
     classification: PaintSceneClassification,
+    has_scroll_anchored_content: bool,
+    provisional_canvas_fill: Option<Color>,
 }
 
 impl PaintScene {
@@ -115,15 +117,48 @@ impl PaintScene {
 
     #[must_use]
     pub fn from_shared_display_list(display_list: Arc<DisplayList>) -> Self {
+        let mut has_scroll_anchored_content = false;
+        let mut canvas_prefix = true;
+        let mut provisional_canvas_fill = None;
+        let viewport_rect = PhysicalRect::new(
+            0.0,
+            0.0,
+            display_list.viewport.width,
+            display_list.viewport.height,
+        );
         let chunks = display_list
             .items()
             .iter()
             .enumerate()
-            .map(|(index, item)| PaintChunk {
-                item_start: index,
-                item_end: index + 1,
-                bounds: item.bounds,
-                classification: classify_item(item),
+            .map(|(index, item)| {
+                // An opaque, uniform canvas at the start of the paint
+                // sequence is invariant under translation. Keep its color
+                // for the exposed strip. Any viewport ink after document
+                // or state commands must remain anchored.
+                let uniform_canvas = canvas_prefix
+                    && item.coordinate_space == PaintCoordinateSpace::Viewport
+                    && item.bounds == viewport_rect
+                    && matches!(&item.command, DisplayCommand::SolidRect { rect, color }
+                        if *rect == viewport_rect && color.alpha == 255);
+                if uniform_canvas {
+                    if let DisplayCommand::SolidRect { color, .. } = &item.command {
+                        provisional_canvas_fill = Some(*color);
+                    }
+                } else {
+                    canvas_prefix = false;
+                    has_scroll_anchored_content |= item.coordinate_space
+                        == PaintCoordinateSpace::Viewport
+                        || matches!(
+                            &item.command,
+                            DisplayCommand::PushSticky(_) | DisplayCommand::PopSticky
+                        );
+                }
+                PaintChunk {
+                    item_start: index,
+                    item_end: index + 1,
+                    bounds: item.bounds,
+                    classification: classify_item(item),
+                }
             })
             .collect::<Vec<_>>();
 
@@ -132,6 +167,8 @@ impl PaintScene {
             display_list,
             chunks: chunks.into(),
             classification,
+            has_scroll_anchored_content,
+            provisional_canvas_fill,
         }
     }
 
@@ -158,6 +195,27 @@ impl PaintScene {
     #[must_use]
     pub const fn is_tile_safe(&self) -> bool {
         matches!(self.classification, PaintSceneClassification::TileSafe)
+    }
+
+    /// Whether a provisional vertical translation of the flattened page
+    /// bitmap is safe with respect to scroll-anchored content.
+    ///
+    /// Fixed/viewport-space ink and sticky positioning do not necessarily
+    /// move with the document. The accepted bitmap has already composited
+    /// that ink over the background, so moving it (or copying a rectangle
+    /// back into place) can expose a duplicate or an incorrect background.
+    /// Keep the last correct frame until the exact next frame instead.
+    #[must_use]
+    pub const fn permits_provisional_bitmap_scroll(&self) -> bool {
+        !self.has_scroll_anchored_content
+    }
+
+    /// Use the uniform opaque canvas, when proven, for the exposed strip of
+    /// a document-only provisional bitmap scroll.
+    #[must_use]
+    pub fn provisional_bitmap_scroll_background(&self, fallback: Color) -> Option<Color> {
+        self.permits_provisional_bitmap_scroll()
+            .then(|| self.provisional_canvas_fill.unwrap_or(fallback))
     }
 
     /// At the unscrolled origin, document and viewport direct rectangles
@@ -674,6 +732,87 @@ mod tests {
                 height: 256.0,
             },
             items,
+        }
+    }
+
+    #[test]
+    fn provisional_bitmap_scroll_allows_only_uniform_canvas_prefix() {
+        let viewport = PhysicalRect::new(0.0, 0.0, 256.0, 256.0);
+        let body = PhysicalRect::new(0.0, 2.0, 20.0, 20.0);
+        let canvas = item(
+            0,
+            viewport,
+            PaintCoordinateSpace::Viewport,
+            DisplayCommand::SolidRect {
+                rect: viewport,
+                color: Color::rgb(9, 15, 22),
+            },
+        );
+        let document = item(
+            1,
+            body,
+            PaintCoordinateSpace::Document,
+            DisplayCommand::SolidRect {
+                rect: body,
+                color: Color::BLACK,
+            },
+        );
+        let safe = PaintScene::from_display_list(list(vec![canvas.clone(), document.clone()]));
+        assert_eq!(
+            safe.provisional_bitmap_scroll_background(Color::WHITE),
+            Some(Color::rgb(9, 15, 22))
+        );
+        let unsafe_overlay =
+            PaintScene::from_display_list(list(vec![document.clone(), canvas.clone()]));
+        assert_eq!(
+            unsafe_overlay.provisional_bitmap_scroll_background(Color::WHITE),
+            None
+        );
+        let mut partial = canvas.clone();
+        partial.bounds = body;
+        partial.command = DisplayCommand::SolidRect {
+            rect: body,
+            color: Color::BLACK,
+        };
+        let unsafe_partial = PaintScene::from_display_list(list(vec![partial, document.clone()]));
+        assert!(!unsafe_partial.permits_provisional_bitmap_scroll());
+        let mut translucent = canvas;
+        translucent.command = DisplayCommand::SolidRect {
+            rect: viewport,
+            color: Color::rgba(9, 15, 22, 128),
+        };
+        let unsafe_alpha = PaintScene::from_display_list(list(vec![translucent, document]));
+        assert!(!unsafe_alpha.permits_provisional_bitmap_scroll());
+    }
+
+    #[test]
+    fn provisional_bitmap_scroll_authored_fixed_sticky_and_uniform_canvas() {
+        use crate::document::{Document, DocumentRenderOptions};
+        for position in ["fixed", "sticky", "relative"] {
+            for device_scale in [1.0, 2.0] {
+                let html = format!(
+                    "<!doctype html><style>html{{margin:0}}body{{margin:0;background:#fff}}header{{position:{position};top:0;left:0;width:100%;height:20px;background:#e12132;z-index:2}}main{{height:500px;background:linear-gradient(#2364ab,#5bba82)}}</style><header></header><main></main>"
+                );
+                let document = Document::parse(&html);
+                let options = DocumentRenderOptions {
+                    device_scale,
+                    layout: crate::layout::LayoutOptions {
+                        viewport: PhysicalSize {
+                            width: 80.0,
+                            height: 60.0,
+                        },
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let output = document.render_reference(options);
+                let scene = PaintScene::from_display_list(output.display.list);
+                assert_eq!(
+                    scene.permits_provisional_bitmap_scroll(),
+                    position == "relative",
+                    "authored {position} at device scale {device_scale}"
+                );
+            }
         }
     }
 

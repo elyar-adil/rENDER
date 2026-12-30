@@ -7262,12 +7262,11 @@ impl BrowserApp {
                     .page
                     .queue_dom_event(PageDomEvent::new(document, "scroll"));
             }
-            // Move the retained page surface by the same amount immediately.
-            // The correct frame is computed on a worker and replaces this
-            // approximation when it lands, but without the shift the window
-            // shows the old scroll position until that render completes, which
-            // is what made wheel scrolling on a scene without a retained
-            // compositor feel frozen. Grid-aligned to physical pixels.
+            // Provisional document-only feedback is grid-aligned to physical
+            // pixels. An accepted frame containing fixed/sticky ink cannot
+            // be shifted as one bitmap: keep it intact until the exact
+            // worker result instead of dragging the navigation/header along
+            // with document pixels or leaving a ghost in the exposed strip.
             let shifted = self.shift_page_surface_for_scroll(id, applied);
             let viewport = self
                 .layout
@@ -7328,14 +7327,23 @@ impl BrowserApp {
         let Some(page) = self.pages.get_mut(&id) else {
             return false;
         };
+        // Use the accepted scene that owns these pixels, not pending layout
+        // state. Unknown/preview frames cannot prove a document-only shift.
+        let Some(background_color) = page
+            .paint_scene
+            .as_ref()
+            .and_then(|scene| scene.provisional_bitmap_scroll_background(page.raster_background))
+        else {
+            return false;
+        };
         let width = page.surface_size.width as usize;
         let height = page.surface_size.height as usize;
         if width == 0 || height == 0 || page.frame.len() != width.saturating_mul(height) {
             return false;
         }
-        let background = (u32::from(page.raster_background.red) << 16)
-            | (u32::from(page.raster_background.green) << 8)
-            | u32::from(page.raster_background.blue);
+        let background = (u32::from(background_color.red) << 16)
+            | (u32::from(background_color.green) << 8)
+            | u32::from(background_color.blue);
         shift_frame_rows(&mut page.frame, width, height, rows as i64, background);
         true
     }
