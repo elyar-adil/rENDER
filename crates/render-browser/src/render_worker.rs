@@ -44,6 +44,7 @@ use render_core::paint::CompositorCache;
 use render_core::paint::CpuRasterizer;
 use render_core::paint::DisplayCommand;
 use render_core::paint::DisplayList;
+use render_core::paint::GlyphMaskProvider;
 use render_core::paint::PaintScene;
 use render_core::paint::RasterControl;
 use render_core::paint::RasterRequest;
@@ -344,6 +345,7 @@ pub(super) fn process_page_render(
                 backend: fonts,
                 loader: font_loader,
             };
+            let mask_epoch_before = fonts.retained_mask_epoch();
             let mut output = document
                 .render_with_nested_scroll_retained(
                     options,
@@ -551,22 +553,33 @@ pub(super) fn process_page_render(
                 }
             }
             let frame = surface_to_softbuffer(&output.raster.surface);
+            let retained_origin = PhysicalPoint {
+                x: output.paint_viewport_origin.x * device_scale,
+                y: output.paint_viewport_origin.y * device_scale,
+            };
             let retained_raster = if retain_raster
-                && output.paint_viewport_origin == PhysicalPoint::default()
                 && can_retain_surface(
                     output.raster.surface.width(),
                     output.raster.surface.height(),
                 )
                 && output.raster.diagnostics.is_empty()
             {
-                paint_scene.unscrolled_direct_scene().map(|scene| {
-                    Arc::new(RetainedFrame::new(
-                        scene,
-                        PhysicalPoint::default(),
-                        raster_background,
-                        output.raster.surface,
-                    ))
-                })
+                paint_scene
+                    .direct_damage_scene_with_glyphs(
+                        retained_origin,
+                        fonts
+                            .retained_mask_epoch()
+                            .filter(|epoch| Some(*epoch) == mask_epoch_before),
+                    )
+                    .and_then(|scene| {
+                        RetainedFrame::from_complete_raster(
+                            scene,
+                            retained_origin,
+                            raster_background,
+                            output.raster,
+                        )
+                        .map(Arc::new)
+                    })
             } else {
                 None
             };

@@ -3105,12 +3105,13 @@ fn render_dom_with_retained(
         return Err(RasterCancelled);
     }
     let retained_scene = retained.and_then(|previous| {
-        if raster_viewport_origin != PhysicalPoint::default()
-            || previous.viewport_origin() != PhysicalPoint::default()
-        {
+        if previous.viewport_origin() != raster_viewport_origin {
             return None;
         }
-        PaintScene::from_display_list(raster_list.clone()).unscrolled_direct_scene()
+        PaintScene::from_display_list(raster_list.clone()).direct_damage_scene_with_glyphs(
+            raster_viewport_origin,
+            backends.glyph_masks.retained_mask_epoch(),
+        )
     });
     let raster = if let (Some(scene), Some(previous)) = (&retained_scene, retained)
         && previous.is_compatible_with(scene, raster_viewport_origin, options.raster_background)

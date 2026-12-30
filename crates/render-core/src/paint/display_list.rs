@@ -3962,7 +3962,7 @@ fn parse_shadow_length(value: &str) -> Option<f32> {
         .filter(|value| value.is_finite())
 }
 
-fn shadow_bounds(shadow: &BoxShadowPaint) -> PhysicalRect {
+pub(super) fn shadow_bounds(shadow: &BoxShadowPaint) -> PhysicalRect {
     if shadow.inset {
         return shadow.rect;
     }

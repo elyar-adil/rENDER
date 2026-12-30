@@ -13,9 +13,10 @@ use crate::layout::{PhysicalPoint, PhysicalRect, PhysicalSize};
 
 use super::color::Color;
 use super::display_list::{
-    DisplayCommand, DisplayItem, DisplayList, PaintCoordinateSpace, TextDecorationStyle,
+    BoxShadowPaint, ClipShape, DisplayCommand, DisplayItem, DisplayList, PaintCoordinateSpace,
+    TextDecorationStyle,
 };
-use super::raster::Surface;
+use super::raster::{CpuRasterOutput, Surface};
 
 /// The physical edge length of a paint tile.
 ///
@@ -107,6 +108,10 @@ pub struct PaintScene {
     classification: PaintSceneClassification,
     has_scroll_anchored_content: bool,
     provisional_canvas_fill: Option<Color>,
+    // A damage-only scene may replay unmodified clip and text commands.
+    // These commands do not provide trusted independent dirty bounds.
+    stable_replay: bool,
+    glyph_epoch: Option<(u64, u64)>,
 }
 
 impl PaintScene {
@@ -169,6 +174,8 @@ impl PaintScene {
             classification,
             has_scroll_anchored_content,
             provisional_canvas_fill,
+            stable_replay: false,
+            glyph_epoch: None,
         }
     }
 
@@ -220,8 +227,9 @@ impl PaintScene {
 
     /// At the unscrolled origin, document and viewport direct rectangles
     /// have identical physical coordinates. Normalize their spaces for the
-    /// existing exact-damage path, but never admit a stateful command,
-    /// unsupported ink bounds, transform, clip, filter, glyph or image.
+    /// existing exact-damage path, including bounded box shadows, but never
+    /// admit stateful commands, unsupported ink bounds, transforms, clips,
+    /// filters, glyphs or images.
     #[must_use]
     pub fn unscrolled_direct_scene(&self) -> Option<Self> {
         if self.chunks.iter().any(|chunk| {
@@ -239,6 +247,129 @@ impl PaintScene {
         Some(Self::from_display_list(list))
     }
 
+    /// A direct scene can be retained at a fixed physical scroll origin.
+    /// At zero, both coordinate spaces coincide and use the existing exact
+    /// normalization. Otherwise keep the original coordinate space and only
+    /// admit an already tile-safe homogeneous scene.
+    #[must_use]
+    pub fn direct_damage_scene(&self, origin: PhysicalPoint) -> Option<Self> {
+        self.direct_damage_scene_with_glyphs(origin, None)
+    }
+
+    /// Extend direct damage to unchanged, balanced rect/rounded clip stacks
+    /// and unchanged glyph runs. A provider epoch binds the latter to the
+    /// same immutable raster masks; absent proof, glyph scenes stay full.
+    /// A changed/reordered/inserted stable command always falls back.
+    #[must_use]
+    pub fn direct_damage_scene_with_glyphs(
+        &self,
+        origin: PhysicalPoint,
+        glyph_epoch: Option<(u64, u64)>,
+    ) -> Option<Self> {
+        if !origin.x.is_finite() || !origin.y.is_finite() || origin.x < 0.0 || origin.y < 0.0 {
+            return None;
+        }
+        let mut list = self.display_list.as_ref().clone();
+        let has_shadow = list
+            .items
+            .iter()
+            .any(|item| matches!(item.command, DisplayCommand::BoxShadow(_)));
+        if has_shadow && (origin.x > 32768.0 || origin.y > 32768.0) {
+            return None;
+        }
+        let has_glyphs = list
+            .items
+            .iter()
+            .any(|item| matches!(item.command, DisplayCommand::GlyphRun(_)));
+        if has_glyphs && glyph_epoch.is_none() {
+            return None;
+        }
+        let viewport = PhysicalRect::new(0.0, 0.0, self.viewport().width, self.viewport().height);
+        let mut depth = 0_usize;
+        let mut stable_replay = has_glyphs;
+        let target_space = if origin == PhysicalPoint::default()
+            || list
+                .items
+                .iter()
+                .all(|item| item.coordinate_space == PaintCoordinateSpace::Viewport)
+        {
+            PaintCoordinateSpace::Viewport
+        } else {
+            PaintCoordinateSpace::Document
+        };
+        for item in &mut list.items {
+            if let DisplayCommand::BoxShadow(shadow) = &item.command {
+                if !covers_pixel_bounds(item.bounds, super::display_list::shadow_bounds(shadow)) {
+                    return None;
+                }
+                item.bounds = union_rect(Some(item.bounds), safe_shadow_bounds(shadow)?)?;
+            }
+            match &item.command {
+                DisplayCommand::PushClip(shape) => {
+                    if !bounded_stable_clip(*shape) || depth >= 15 {
+                        return None;
+                    }
+                    depth += 1;
+                    stable_replay = true;
+                }
+                DisplayCommand::PopClip => {
+                    depth = depth.checked_sub(1)?;
+                    stable_replay = true;
+                }
+                DisplayCommand::GlyphRun(_) => {}
+                _ if matches!(
+                    classify_item(item),
+                    PaintChunkClassification::TileSafe { .. }
+                ) => {}
+                _ => return None,
+            }
+            if origin == PhysicalPoint::default() {
+                item.coordinate_space = target_space;
+            } else if item.coordinate_space != target_space {
+                // Only a full viewport canvas is safely rebasable at an
+                // unchanged nonzero origin. Arbitrary fixed ink/clip isn't.
+                let DisplayCommand::SolidRect { rect, .. } = &mut item.command else {
+                    return None;
+                };
+                if depth != 0 || *rect != viewport || item.bounds != viewport {
+                    return None;
+                }
+                rect.origin = origin;
+                item.bounds.origin = origin;
+                item.coordinate_space = target_space;
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let mut scene = Self::from_display_list(list);
+        if stable_replay {
+            // The ordinary classifier remains conservative. Only this
+            // validated damage-only scene may replay stable state and ink.
+            let mut chunks = scene.chunks.to_vec();
+            for (item, chunk) in scene.display_list.items().iter().zip(&mut chunks) {
+                if stable_damage_command(&item.command) {
+                    chunk.classification = PaintChunkClassification::TileSafe {
+                        coordinate_space: item.coordinate_space,
+                    };
+                }
+            }
+            scene.classification = classify_scene(&chunks);
+            scene.chunks = chunks.into();
+            scene.stable_replay = true;
+            scene.glyph_epoch = if has_glyphs { glyph_epoch } else { None };
+        }
+        scene.is_tile_safe().then_some(scene)
+    }
+
+    pub(crate) fn needs_stable_replay(&self) -> bool {
+        self.stable_replay
+    }
+
+    pub(crate) fn glyph_epoch(&self) -> Option<(u64, u64)> {
+        self.glyph_epoch
+    }
+
     /// Builds conservative damage from `previous` to this scene.
     ///
     /// The returned partial damage is valid only with a retained frame built
@@ -246,6 +377,36 @@ impl PaintScene {
     /// commands always request a complete raster.
     #[must_use]
     pub fn damage_from(&self, previous: &Self) -> PaintDamage {
+        if self.stable_replay || previous.stable_replay {
+            let current_items = self.display_list.items();
+            let old_items = previous.display_list.items();
+            // Stable state/ink can only be reused when every position and
+            // stable command is identical. Changed bounded paint commands
+            // may keep their position and report their usual dirty bounds.
+            if self.stable_replay != previous.stable_replay
+                || self.glyph_epoch != previous.glyph_epoch
+                || self.viewport() != previous.viewport()
+                || current_items.len() != old_items.len()
+                || current_items.iter().zip(old_items).any(|(new, old)| {
+                    new.id != old.id
+                        || new.coordinate_space != old.coordinate_space
+                        || ((stable_damage_command(&new.command)
+                            || stable_damage_command(&old.command))
+                            && new != old)
+                })
+            {
+                return PaintDamage::full(previous, self);
+            }
+            // Comparing the ordered validated list avoids the map-based
+            // diff overlooking duplicate IDs in externally supplied lists.
+            let rects = current_items
+                .iter()
+                .zip(old_items)
+                .filter(|(new, old)| new != old)
+                .flat_map(|(new, old)| [new.bounds, old.bounds])
+                .collect();
+            return PaintDamage::partial(previous, self, rects);
+        }
         let diff = self.display_list.diff(previous.display_list());
         if diff.full_repaint
             || !self.is_tile_safe()
@@ -412,6 +573,7 @@ pub struct RetainedFrame {
     viewport_origin: PhysicalPoint,
     background: Color,
     surface: Surface,
+    diagnostic_free: bool,
 }
 
 impl RetainedFrame {
@@ -427,7 +589,33 @@ impl RetainedFrame {
             viewport_origin,
             background,
             surface,
+            diagnostic_free: false,
         }
+    }
+
+    /// Capture a completed raster only when it reported no diagnostics.
+    /// This proof is required to skip unchanged clipped text outside damage.
+    #[must_use]
+    pub fn from_complete_raster(
+        scene: PaintScene,
+        viewport_origin: PhysicalPoint,
+        background: Color,
+        raster: CpuRasterOutput,
+    ) -> Option<Self> {
+        if !raster.diagnostics.is_empty() {
+            return None;
+        }
+        Some(Self {
+            scene,
+            viewport_origin,
+            background,
+            surface: raster.surface,
+            diagnostic_free: true,
+        })
+    }
+
+    pub(crate) fn diagnostic_free(&self) -> bool {
+        self.diagnostic_free
     }
 
     #[must_use]
@@ -463,9 +651,124 @@ impl RetainedFrame {
     }
 }
 
+// Compare pixel envelopes rather than rounded float equality: display-list
+// scaling and recomputing an outset may round the same CSS edge differently,
+// but an admitted command must still fit every pixel in its damage bounds.
+fn covers_pixel_bounds(outer: PhysicalRect, inner: PhysicalRect) -> bool {
+    [
+        outer.origin.x,
+        outer.origin.y,
+        outer.right(),
+        outer.bottom(),
+        inner.origin.x,
+        inner.origin.y,
+        inner.right(),
+        inner.bottom(),
+    ]
+    .into_iter()
+    .all(f32::is_finite)
+        && outer.size.width >= 0.0
+        && outer.size.height >= 0.0
+        && inner.size.width >= 0.0
+        && inner.size.height >= 0.0
+        && outer.origin.x.floor() <= inner.origin.x.floor()
+        && outer.origin.y.floor() <= inner.origin.y.floor()
+        && outer.right().ceil() >= inner.right().ceil()
+        && outer.bottom().ceil() >= inner.bottom().ceil()
+}
+
+// A large mask can select the rasterizer's analytic fallback in a full
+// frame but select the convolved mask in a small tile. Restrict direct
+// retained replay to shadows whose worst-case mask fits comfortably below
+// the 16M-pixel limit, even after adding inset convolution support.
+fn safe_shadow_bounds(shadow: &BoxShadowPaint) -> Option<PhysicalRect> {
+    let rect = shadow.rect;
+    if ![
+        rect.origin.x,
+        rect.origin.y,
+        rect.right(),
+        rect.bottom(),
+        shadow.blur_radius,
+        shadow.spread_radius,
+        shadow.offset.x,
+        shadow.offset.y,
+        shadow.radii.top_left,
+        shadow.radii.top_right,
+        shadow.radii.bottom_right,
+        shadow.radii.bottom_left,
+    ]
+    .into_iter()
+    .all(|value| value.is_finite() && value.abs() <= 32768.0)
+        || rect.size.width <= 0.0
+        || rect.size.height <= 0.0
+        || shadow.spread_radius * 2.0 < -rect.size.width.min(rect.size.height)
+    {
+        return None;
+    }
+    let bounds = super::display_list::shadow_bounds(shadow);
+    let support = f64::from(shadow.blur_radius.max(0.0)) * 3.0 + 8.0;
+    let width = f64::from(bounds.size.width) + support;
+    let height = f64::from(bounds.size.height) + support;
+    if width * height > 8_000_000.0 {
+        return None;
+    }
+    Some(PhysicalRect::new(
+        bounds.origin.x - 4.0,
+        bounds.origin.y - 4.0,
+        bounds.size.width + 8.0,
+        bounds.size.height + 8.0,
+    ))
+}
+
+fn stable_damage_command(command: &DisplayCommand) -> bool {
+    matches!(
+        command,
+        DisplayCommand::PushClip(_) | DisplayCommand::PopClip | DisplayCommand::GlyphRun(_)
+    )
+}
+
+fn bounded_stable_clip(shape: ClipShape) -> bool {
+    let rect = match shape {
+        ClipShape::Rect(rect) => rect,
+        ClipShape::RoundedRect { rect, radii } => {
+            if ![
+                radii.top_left,
+                radii.top_right,
+                radii.bottom_left,
+                radii.bottom_right,
+            ]
+            .into_iter()
+            .all(|r| (0.0..=32768.0).contains(&r))
+            {
+                return false;
+            }
+            rect
+        }
+        _ => return false,
+    };
+    [rect.origin.x, rect.origin.y, rect.right(), rect.bottom()]
+        .into_iter()
+        .all(|v| v.is_finite() && v.abs() <= 32768.0)
+        && rect.size.width >= 0.0
+        && rect.size.height >= 0.0
+}
+
 fn classify_item(item: &DisplayItem) -> PaintChunkClassification {
     match &item.command {
         DisplayCommand::SolidRect { rect, .. } if item.bounds == *rect => {
+            PaintChunkClassification::TileSafe {
+                coordinate_space: item.coordinate_space,
+            }
+        }
+        // A CSS box shadow's finite paint bounds already include its offset,
+        // spread and blur outset. The rasterizer expands a clipped mask by
+        // the full convolution support, so replay into a damage tile retains
+        // exactly the same shadow edges as a complete frame. Do not admit
+        // arbitrary externally supplied bounds that omit any covered pixel.
+        DisplayCommand::BoxShadow(shadow)
+            if safe_shadow_bounds(shadow)
+                .is_some_and(|required| covers_pixel_bounds(item.bounds, required)) =>
+        {
             PaintChunkClassification::TileSafe {
                 coordinate_space: item.coordinate_space,
             }
@@ -695,7 +998,7 @@ fn floor_to_u32(value: f32) -> u32 {
 #[cfg(test)]
 mod tests {
     use crate::dom::Dom;
-    use crate::layout::{FragmentId, PhysicalRect, PhysicalSize};
+    use crate::layout::{FragmentId, PhysicalPoint, PhysicalRect, PhysicalSize};
     use crate::paint::{
         Color, DisplayCommand, DisplayItem, DisplayItemId, DisplayList, PaintCoordinateSpace,
         PaintPhase,
@@ -832,6 +1135,67 @@ mod tests {
     }
 
     #[test]
+    fn shadow_damage_is_admitted_only_with_its_full_pixel_bounds() {
+        let shadow = super::super::display_list::BoxShadowPaint {
+            rect: PhysicalRect::new(19.25, 30.5, 70.125, 50.5),
+            offset: PhysicalPoint { x: 4.5, y: 6.75 },
+            blur_radius: 11.0,
+            spread_radius: 3.0,
+            color: Color::rgba(0, 0, 0, 100),
+            inset: false,
+            radii: super::super::display_list::CornerRadii::default(),
+        };
+        let bounds = super::super::display_list::shadow_bounds(&shadow);
+        let safe = PaintScene::from_display_list(list(vec![item(
+            0,
+            bounds,
+            PaintCoordinateSpace::Document,
+            DisplayCommand::BoxShadow(shadow),
+        )]));
+        assert!(!safe.is_tile_safe());
+        assert!(
+            safe.direct_damage_scene(PhysicalPoint::default())
+                .unwrap()
+                .is_tile_safe()
+        );
+        assert!(
+            safe.direct_damage_scene(PhysicalPoint { x: 0.0, y: 31.25 })
+                .unwrap()
+                .is_tile_safe()
+        );
+        let huge = super::super::display_list::BoxShadowPaint {
+            rect: PhysicalRect::new(0.0, 0.0, 8000.0, 8000.0),
+            ..shadow
+        };
+        let oversized = PaintScene::from_display_list(list(vec![item(
+            0,
+            super::super::display_list::shadow_bounds(&huge),
+            PaintCoordinateSpace::Document,
+            DisplayCommand::BoxShadow(huge),
+        )]));
+        assert!(
+            oversized
+                .direct_damage_scene(PhysicalPoint::default())
+                .is_none()
+        );
+        let truncated = PaintScene::from_display_list(list(vec![item(
+            0,
+            shadow.rect,
+            PaintCoordinateSpace::Document,
+            DisplayCommand::BoxShadow(shadow),
+        )]));
+        assert!(
+            truncated
+                .direct_damage_scene(PhysicalPoint::default())
+                .is_none()
+        );
+        assert_eq!(
+            truncated.classification(),
+            PaintSceneClassification::FullRepaintRequired(PaintFallbackReason::UnsupportedCommand)
+        );
+    }
+
+    #[test]
     fn mixed_coordinate_spaces_force_the_conservative_path() {
         let rect = PhysicalRect::new(0.0, 0.0, 20.0, 20.0);
         let scene = PaintScene::from_display_list(list(vec![
@@ -864,6 +1228,41 @@ mod tests {
     }
 
     #[test]
+    fn fixed_canvas_background_can_join_document_damage_at_same_origin() {
+        let canvas = PhysicalRect::new(0.0, 0.0, 256.0, 256.0);
+        let body = PhysicalRect::new(10.0, 100.0, 50.0, 30.0);
+        let scene = PaintScene::from_display_list(list(vec![
+            item(
+                0,
+                canvas,
+                PaintCoordinateSpace::Viewport,
+                DisplayCommand::SolidRect {
+                    rect: canvas,
+                    color: Color::WHITE,
+                },
+            ),
+            item(
+                1,
+                body,
+                PaintCoordinateSpace::Document,
+                DisplayCommand::SolidRect {
+                    rect: body,
+                    color: Color::BLACK,
+                },
+            ),
+        ]));
+        let origin = PhysicalPoint { x: 0.0, y: 99.375 };
+        let direct = scene.direct_damage_scene(origin).unwrap();
+        assert!(direct.is_tile_safe());
+        assert_eq!(direct.display_list().items()[0].bounds.origin, origin);
+        assert_eq!(direct.display_list().items()[1].bounds, body);
+        assert_eq!(
+            direct.tile_coordinate_space(),
+            Some(PaintCoordinateSpace::Document)
+        );
+    }
+
+    #[test]
     fn unscrolled_direct_normalization_preserves_order_and_rejects_state() {
         let rect = PhysicalRect::new(1.0, 1.0, 20.0, 20.0);
         let original = PaintScene::from_display_list(list(vec![
@@ -888,6 +1287,11 @@ mod tests {
         ]));
         let normalized = original.unscrolled_direct_scene().unwrap();
         assert!(normalized.is_tile_safe());
+        assert!(
+            original
+                .direct_damage_scene(crate::layout::PhysicalPoint { x: 0.0, y: 1.25 })
+                .is_none()
+        );
         for (before, after) in original
             .display_list()
             .items()

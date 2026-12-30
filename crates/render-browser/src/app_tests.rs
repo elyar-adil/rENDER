@@ -7536,6 +7536,191 @@ fn native_retina_damage_keeps_two_sparse_tiles_and_exact_full_pixels() {
 }
 
 #[test]
+fn native_retina_changing_shadow_repaints_only_damage_and_matches_full() {
+    let (mut app, tab, _render_started) = first_paint_app();
+    let layout = ChromeLayout::new(2360, 1560, 2.0, app.tabs.tabs());
+    app.frame_size = WindowSize::new(2360, 1380 + layout.chrome_height);
+    app.layout = Some(ChromeLayout::new(
+        app.frame_size.width,
+        app.frame_size.height,
+        2.0,
+        app.tabs.tabs(),
+    ));
+    install_first_paint_document(
+        &mut app, tab, Url::parse("file:///retina-dynamic-shadow.html").unwrap(),
+        "<!doctype html><title>Shadow</title><style>body{margin:0;background:#eee;min-height:1400px}#target{position:absolute;left:72px;top:170px;width:40px;height:32px;background:#6c3;box-shadow: 1px 2px 5px 1px rgba(0,0,0,.4)}#other{position:absolute;left:800px;top:500px;width:200px;height:100px;background:#456}</style><div id=target></div><div id=other></div>".to_owned(),
+    );
+    wait_first_paint(&mut app, tab, "Shadow");
+    assert_eq!(app.pages[&tab].surface_size, WindowSize::new(2360, 1380));
+    assert!(
+        app.pages[&tab].retained_raster.is_some(),
+        "bounded shadow scene is retainable"
+    );
+    // A scroll change may invalidate the previous retained frame. The next
+    // accepted full frame seeds damage for this unchanged nonzero origin.
+    assert!(app.pages.get_mut(&tab).unwrap().scroll.scroll_by(100.25));
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Shadow");
+    assert_eq!(
+        app.pages[&tab]
+            .retained_raster
+            .as_ref()
+            .unwrap()
+            .viewport_origin()
+            .y,
+        200.5
+    );
+    for (index, css) in [
+        "0 8px 11px 2px rgba(0,0,0,.65)",
+        "-3px 2px 20px 0 rgba(0,40,80,.45)",
+        "inset 2px 4px 9px 1px rgba(0,0,0,.2)",
+        "1.25px -3.5px 6.5px -1.25px rgba(80,0,0,.7)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = app.pages[&tab].frame.clone();
+        let title = format!("Shadow {index}");
+        let script = format!(
+            "document.getElementById('target').style.setProperty('box-shadow','{css}');document.title='{title}';"
+        );
+        let page = app.pages.get_mut(&tab).unwrap();
+        page.page.queue_script(&script).unwrap();
+        assert!(page.run_page_turns().0);
+        let partial_start = Instant::now();
+        app.schedule_page_render_for_tab(tab);
+        wait_first_paint(&mut app, tab, &title);
+        let partial_elapsed = partial_start.elapsed();
+        let page = &app.pages[&tab];
+        let tiles = page
+            .retained_raster_tiles
+            .expect("animated shadow used retained damage");
+        assert!(
+            (1..=9).contains(&tiles),
+            "shadow update touched {tiles} tiles"
+        );
+        let partial = page.frame.clone();
+        assert_ne!(before, partial);
+        assert_eq!(partial[900 * 2360 + 1800], before[900 * 2360 + 1800]);
+        // Force the same state through a canonical whole-frame render.
+        app.pages.get_mut(&tab).unwrap().retained_raster = None;
+        let full_start = Instant::now();
+        app.schedule_page_render_for_tab(tab);
+        wait_first_paint(&mut app, tab, &title);
+        let full_elapsed = full_start.elapsed();
+        assert_eq!(
+            app.pages[&tab].frame, partial,
+            "shadow frame {index} pixel parity"
+        );
+        assert!(app.pages[&tab].retained_raster_tiles.is_none());
+        eprintln!(
+            "NATIVE_SHADOW_DAMAGE frame={index} tiles={tiles} partial_us={} complete_us={} exact_pixels={}",
+            partial_elapsed.as_micros(),
+            full_elapsed.as_micros(),
+            partial.len()
+        );
+    }
+}
+
+#[test]
+fn native_retina_text_feed_shadow_damage_matches_complete_frame() {
+    use std::fmt::Write as _;
+
+    // The same real BrowserApp path is exercised in both fresh-process
+    // timing arms; the normal test additionally compares every raw pixel.
+    let arm = std::env::var("RENDER_DAMAGE_FEED_ARM").unwrap_or_default();
+    let (mut app, tab, _render_started) = first_paint_app();
+    let layout = ChromeLayout::new(2360, 1560, 2.0, app.tabs.tabs());
+    app.frame_size = WindowSize::new(2360, 1380 + layout.chrome_height);
+    app.layout = Some(ChromeLayout::new(
+        app.frame_size.width,
+        app.frame_size.height,
+        2.0,
+        app.tabs.tabs(),
+    ));
+    let mut html = "<!doctype html><meta charset=utf-8><title>Feed</title><style>body{margin:0;background:#e9edf3;min-height:1400px}.card{position:absolute;width:260px;height:122px;background:#fff;border-radius:12px;overflow:hidden;font:16px sans-serif;color:#29384d;box-shadow:1px 3px 12px rgba(0,0,0,.16)}.card h2{margin:9px 14px;font-size:18px}.card p{margin:7px 14px;line-height:23px}</style>".to_owned();
+    for n in 0..32 {
+        let x = 18 + (n % 4) * 292;
+        let y = 18 + (n / 4) * 156;
+        write!(html, "<article class=card id=card{n} style='left:{x}px;top:{y}px'><h2>News item {n}</h2><p>真实网页卡片 · repeated text<br>Overflow and shadow coverage</p></article>").unwrap();
+    }
+    install_first_paint_document(
+        &mut app,
+        tab,
+        Url::parse("file:///retina-text-feed.html").unwrap(),
+        html,
+    );
+    wait_first_paint(&mut app, tab, "Feed");
+    // The first document font publication can conservatively reject capture.
+    app.schedule_page_render_for_tab(tab);
+    wait_first_paint(&mut app, tab, "Feed");
+    assert_eq!(app.pages[&tab].surface_size, WindowSize::new(2360, 1380));
+    assert!(
+        app.pages[&tab].retained_raster.is_some(),
+        "stable clipped text and bounded shadows should be retainable; scene={:?}",
+        app.pages[&tab].paint_scene.as_ref().map(|s| s
+            .display_list()
+            .items()
+            .iter()
+            .map(|i| std::mem::discriminant(&i.command))
+            .collect::<std::collections::HashSet<_>>())
+    );
+    for (n, css) in [
+        "0 4px 8px 1px rgba(0,20,40,.24)",
+        "2px 7px 16px -1px rgba(20,40,80,.35)",
+        "-1px 4px 19px 1px rgba(0,0,0,.45)",
+        "inset 1px 2px 9px rgba(0,40,60,.2)",
+        "2.25px 4.75px 7.5px 0 rgba(60,20,0,.4)",
+        "0 2px 5px 2px rgba(0,0,0,.2)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = app.pages[&tab].frame.clone();
+        let title = format!("Feed {n}");
+        let page = app.pages.get_mut(&tab).unwrap();
+        page.page.queue_script(format!("document.getElementById('card5').style.setProperty('box-shadow','{css}');document.title='{title}';")).unwrap();
+        assert!(page.run_page_turns().0);
+        if arm == "full" {
+            page.retained_raster = None;
+        }
+        let started = Instant::now();
+        app.schedule_page_render_for_tab(tab);
+        wait_first_paint(&mut app, tab, &title);
+        let elapsed = started.elapsed();
+        let page = &app.pages[&tab];
+        if arm == "full" {
+            assert!(page.retained_raster_tiles.is_none());
+        } else {
+            let tiles = page
+                .retained_raster_tiles
+                .expect("stable clipped feed damage");
+            assert!((1..=45).contains(&tiles), "feed touched {tiles} tiles");
+        }
+        let partial = page.frame.clone();
+        assert_ne!(before, partial);
+        assert_eq!(before[900 * 2360 + 1800], partial[900 * 2360 + 1800]);
+        let hash = partial
+            .iter()
+            .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &pixel| {
+                (hash ^ u64::from(pixel)).wrapping_mul(0x100_0000_01b3)
+            });
+        eprintln!(
+            "NATIVE_TEXT_FEED_DAMAGE arm={arm} frame={n} tiles={:?} elapsed_us={} pixels={} hash={hash:016x}",
+            page.retained_raster_tiles,
+            elapsed.as_micros(),
+            partial.len()
+        );
+        if arm.is_empty() {
+            app.pages.get_mut(&tab).unwrap().retained_raster = None;
+            app.schedule_page_render_for_tab(tab);
+            wait_first_paint(&mut app, tab, &title);
+            assert_eq!(app.pages[&tab].frame, partial, "feed frame {n} raw pixels");
+        }
+    }
+}
+
+#[test]
 fn native_dynamic_direct_damage_matches_full_raster_and_rejects_stale_pixels() {
     let (mut app, tab, _render_started) = first_paint_app();
     install_first_paint_document(
