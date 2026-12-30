@@ -430,3 +430,296 @@ fn inline_svg_fe_tile_repeats_inside_the_document_raster() {
     assert_eq!(surface.pixel(10, 6), Some(Color::rgb(255, 0, 0)));
     assert_eq!(surface.pixel(5, 6), Some(Color::rgb(255, 255, 255)));
 }
+
+fn render_image_fixture(
+    document: &Document,
+    options: DocumentRenderOptions,
+    images: &ImageResources,
+) -> render_core::document::DocumentRenderOutput {
+    document.render_with_images(
+        options,
+        DocumentBackends {
+            text_measurer: &SimpleTextMeasurer,
+            text_shaper: &ReferenceTextShaper,
+            glyph_masks: &NoGlyphMasks,
+            font_face_installer: None,
+        },
+        images,
+    )
+}
+
+#[test]
+fn multiple_background_urls_paint_independent_bottom_corners() {
+    let mut document = Document::parse(
+        "<!doctype html><style>
+         html,body{margin:0;background:white}
+         #box{width:400px;height:200px;background-color:white;
+             background-image:url(left.png), url(right.png);
+             background-size:14%;
+             background-position:0 100%, 100% 100%;
+             background-repeat:no-repeat, no-repeat}
+         </style><div id=box></div>",
+    );
+    let options = DocumentRenderOptions::default();
+    let initial = document.render_reference(options);
+    let box_node = target_id(&document, "box");
+    let style = &initial.styles[&box_node];
+    assert_eq!(
+        style.get("background-position").unwrap().css_text(),
+        "0 100%, 100% 100%"
+    );
+    assert_eq!(
+        style.get("background-repeat").unwrap().css_text(),
+        "no-repeat, no-repeat"
+    );
+    let discovery = discover_images_with_styles(
+        document.dom(),
+        &initial.styles,
+        &Url::parse("https://example.test/page.html").unwrap(),
+        ImageLimits::default(),
+    );
+    assert_eq!(discovery.resources.len(), 2);
+    let mut images = ImageResources::default();
+    let red = Color::rgb(255, 0, 0);
+    let blue = Color::rgb(0, 0, 255);
+    for resource in discovery.resources {
+        let color = if resource.key.requested_url.as_str().ends_with("left.png") {
+            red
+        } else {
+            blue
+        };
+        let image = DecodedImage::from_pixels(10, 10, vec![color; 100]).unwrap();
+        images
+            .insert(resource.key, image, ImageLimits::default())
+            .unwrap();
+    }
+    let output = render_image_fixture(&document, options, &images);
+    let surface = &output.raster.surface;
+    assert_eq!(surface.pixel(0, 144), Some(red));
+    assert_eq!(surface.pixel(55, 199), Some(red));
+    assert_eq!(surface.pixel(344, 144), Some(blue));
+    assert_eq!(surface.pixel(399, 199), Some(blue));
+    for (x, y) in [(0, 143), (56, 144), (343, 199), (200, 100), (10, 10)] {
+        assert_eq!(
+            surface.pixel(x, y),
+            Some(Color::rgb(255, 255, 255)),
+            "{x},{y}"
+        );
+    }
+
+    document
+        .dom_mut()
+        .set_attribute(box_node, "style", "width:200px;height:100px")
+        .unwrap();
+    let resized = render_image_fixture(&document, options, &images);
+    let surface = &resized.raster.surface;
+    for (x, y, color) in [
+        (0, 72, red),
+        (27, 99, red),
+        (172, 72, blue),
+        (199, 99, blue),
+        (28, 99, Color::rgb(255, 255, 255)),
+        (171, 99, Color::rgb(255, 255, 255)),
+        (0, 71, Color::rgb(255, 255, 255)),
+    ] {
+        assert_eq!(surface.pixel(x, y), Some(color), "{x},{y}");
+    }
+}
+
+#[test]
+fn background_layer_order_and_list_cycles_survive_dynamic_reordering() {
+    // Index 1 is an intentionally empty layer. The two-entry size/position
+    // lists must still cycle using the original index 2 for the third layer.
+    let mut document = Document::parse(
+        "<!doctype html><style>
+         html,body{margin:0;background:white}
+         #box{width:80px;height:60px;background-color:white;
+             background-image:url(red.png), none, url(blue.png), url(./red.png);
+             background-size:20px 20px, 10px 10px;
+             background-position:left top, right bottom;
+             background-repeat:no-repeat}
+         </style><div id=box></div>",
+    );
+    let options = DocumentRenderOptions::default();
+    let initial = document.render_reference(options);
+    let box_node = target_id(&document, "box");
+    let base = Url::parse("https://example.test/page.html").unwrap();
+    let discovery = discover_images_with_styles(
+        document.dom(),
+        &initial.styles,
+        &base,
+        ImageLimits::default(),
+    );
+    assert_eq!(
+        discovery.resources.len(),
+        2,
+        "same resolved URL should share a resource"
+    );
+    let mut images = ImageResources::default();
+    let red = Color::rgb(255, 0, 0);
+    let blue = Color::rgb(0, 0, 255);
+    let white = Color::rgb(255, 255, 255);
+    for resource in discovery.resources {
+        let color = if resource.key.requested_url.as_str().ends_with("red.png") {
+            red
+        } else {
+            blue
+        };
+        images
+            .insert(
+                resource.key,
+                DecodedImage::from_pixels(4, 4, vec![color; 16]).unwrap(),
+                ImageLimits::default(),
+            )
+            .unwrap();
+    }
+    let first = render_image_fixture(&document, options, &images);
+    // The frontmost red layer overlaps blue; the duplicated red at index 3
+    // uses the smaller second size and bottom-right position.
+    assert_eq!(first.raster.surface.pixel(10, 10), Some(red));
+    assert_eq!(first.raster.surface.pixel(20, 10), Some(white));
+    assert_eq!(first.raster.surface.pixel(75, 55), Some(red));
+    assert_eq!(first.raster.surface.pixel(69, 55), Some(white));
+
+    document
+        .dom_mut()
+        .set_attribute(
+            box_node,
+            "style",
+            "background-image:url(blue.png), url(red.png); background-position:left top, left top",
+        )
+        .unwrap();
+    let reordered = render_image_fixture(&document, options, &images);
+    assert_eq!(reordered.raster.surface.pixel(2, 2), Some(blue));
+    assert_eq!(
+        reordered.raster.surface.pixel(75, 55),
+        Some(white),
+        "removed layer must not remain visible"
+    );
+
+    document.dom_mut().set_attribute(box_node,"style","background-image:url(blue.png), url(green.png); background-position:left top, right bottom").unwrap();
+    let pending = render_image_fixture(&document, options, &images);
+    assert_eq!(
+        pending.raster.surface.pixel(75, 55),
+        Some(white),
+        "unloaded replacement must not show stale red"
+    );
+    let new_resources = discover_images_with_styles(
+        document.dom(),
+        &pending.styles,
+        &base,
+        ImageLimits::default(),
+    );
+    let added = new_resources
+        .resources
+        .into_iter()
+        .find(|image| image.key.requested_url.as_str().ends_with("green.png"))
+        .unwrap();
+    let green = Color::rgb(0, 255, 0);
+    images
+        .insert(
+            added.key,
+            DecodedImage::from_pixels(4, 4, vec![green; 16]).unwrap(),
+            ImageLimits::default(),
+        )
+        .unwrap();
+    let settled = render_image_fixture(&document, options, &images);
+    assert_eq!(settled.raster.surface.pixel(75, 55), Some(green));
+    assert_eq!(settled.raster.surface.pixel(2, 2), Some(blue));
+
+    document
+        .dom_mut()
+        .set_attribute(box_node, "style", "background-image:none")
+        .unwrap();
+    let removed = render_image_fixture(&document, options, &images);
+    assert_eq!(removed.raster.surface.pixel(2, 2), Some(white));
+    assert_eq!(removed.raster.surface.pixel(75, 55), Some(white));
+}
+
+#[test]
+fn mixed_gradient_and_bitmap_layers_paint_in_css_order() {
+    let document = Document::parse(
+        "<!doctype html><style>
+         html,body{margin:0}
+         #box{width:40px;height:40px;
+             background-image:url(red.png),linear-gradient(blue,blue);
+             background-size:10px 10px, auto;
+             background-position:center, 0 0;
+             background-repeat:no-repeat}
+         </style><div id=box></div>",
+    );
+    let options = DocumentRenderOptions::default();
+    let initial = document.render_reference(options);
+    let discovery = discover_images_with_styles(
+        document.dom(),
+        &initial.styles,
+        &Url::parse("https://example.test/page.html").unwrap(),
+        ImageLimits::default(),
+    );
+    assert_eq!(discovery.resources.len(), 1);
+    let red = Color::rgb(255, 0, 0);
+    let blue = Color::rgb(0, 0, 255);
+    let mut images = ImageResources::default();
+    images
+        .insert(
+            discovery.resources[0].key.clone(),
+            DecodedImage::from_pixels(4, 4, vec![red; 16]).unwrap(),
+            ImageLimits::default(),
+        )
+        .unwrap();
+    let output = render_image_fixture(&document, options, &images);
+    assert_eq!(output.raster.surface.pixel(20, 20), Some(red));
+    assert_eq!(output.raster.surface.pixel(2, 2), Some(blue));
+}
+
+#[test]
+fn background_repeat_axes_are_independent_for_each_layer() {
+    let document = Document::parse(
+        "<!doctype html><style>
+         html,body{margin:0;background:white}
+         #box{width:40px;height:40px;
+             background-image:url(red.png),url(blue.png);
+             background-repeat:repeat no-repeat, repeat-y;
+             background-size:10px 10px;
+             background-position:left top, right top}
+         </style><div id=box></div>",
+    );
+    let options = DocumentRenderOptions::default();
+    let initial = document.render_reference(options);
+    let discovery = discover_images_with_styles(
+        document.dom(),
+        &initial.styles,
+        &Url::parse("https://example.test/page.html").unwrap(),
+        ImageLimits::default(),
+    );
+    let red = Color::rgb(255, 0, 0);
+    let blue = Color::rgb(0, 0, 255);
+    let white = Color::rgb(255, 255, 255);
+    let mut images = ImageResources::default();
+    for resource in discovery.resources {
+        let color = if resource.key.requested_url.as_str().ends_with("red.png") {
+            red
+        } else {
+            blue
+        };
+        images
+            .insert(
+                resource.key,
+                DecodedImage::from_pixels(4, 4, vec![color; 16]).unwrap(),
+                ImageLimits::default(),
+            )
+            .unwrap();
+    }
+    let output = render_image_fixture(&document, options, &images);
+    for (x, y, color) in [
+        (0, 0, red),
+        (20, 9, red),
+        (39, 9, red),
+        (39, 10, blue),
+        (30, 39, blue),
+        (29, 39, white),
+        (0, 10, white),
+    ] {
+        assert_eq!(output.raster.surface.pixel(x, y), Some(color), "{x},{y}");
+    }
+}

@@ -2443,12 +2443,12 @@ fn parse_property<'i>(
             parse_background_image(input).map(TypedPropertyValue::BackgroundImage)
         }
         "background-repeat" => {
-            parse_raw_single_layer(input).map(TypedPropertyValue::BackgroundRepeat)
+            parse_raw_layer_list(input).map(TypedPropertyValue::BackgroundRepeat)
         }
         "background-position" => {
-            parse_raw_single_layer(input).map(TypedPropertyValue::BackgroundPosition)
+            parse_raw_layer_list(input).map(TypedPropertyValue::BackgroundPosition)
         }
-        "background-size" => parse_raw_single_layer(input).map(TypedPropertyValue::BackgroundSize),
+        "background-size" => parse_raw_layer_list(input).map(TypedPropertyValue::BackgroundSize),
         "color"
         | "background-color"
         | "border-top-color"
@@ -3724,15 +3724,19 @@ fn parse_single_background_image<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i
     }
 }
 
-fn parse_raw_single_layer<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, String> {
+/// Read a comma-separated background longhand without splitting commas nested
+/// inside CSS functions. The painter resolves one layer at a time. Empty
+/// leading, trailing or interior layers invalidate the entire declaration.
+fn parse_raw_layer_list<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, String> {
     let start = input.position();
-    while input.next_including_whitespace_and_comments().is_ok() {}
-    let value = input.slice_from(start).trim();
-    if value.is_empty() || value.contains(',') {
-        Err(input.new_custom_error(()))
-    } else {
-        Ok(value.to_ascii_lowercase())
-    }
+    input.parse_comma_separated(|layer| {
+        if layer.is_exhausted() {
+            return Err(layer.new_custom_error(()));
+        }
+        while layer.next_including_whitespace_and_comments().is_ok() {}
+        Ok(())
+    })?;
+    Ok(input.slice_from(start).trim().to_ascii_lowercase())
 }
 
 fn parse_rgb_color<'i>(
@@ -5607,6 +5611,37 @@ mod tests {
                     .is_err(),
                 "{invalid} must not parse"
             );
+        }
+    }
+
+    #[test]
+    fn accepts_comma_separated_background_longhands_without_empty_layers() {
+        for (property, value, expected) in [
+            (
+                "background-repeat",
+                "no-repeat, repeat-x",
+                TypedPropertyValue::BackgroundRepeat("no-repeat, repeat-x".to_owned()),
+            ),
+            (
+                "background-position",
+                "0 100%, 100% 100%",
+                TypedPropertyValue::BackgroundPosition("0 100%, 100% 100%".to_owned()),
+            ),
+            (
+                "background-size",
+                "min(10px, 20px), 30%",
+                TypedPropertyValue::BackgroundSize("min(10px, 20px), 30%".to_owned()),
+            ),
+        ] {
+            assert_eq!(parse(property, value), expected);
+            for invalid in ["", ",auto", "auto,", "auto,,auto", "auto, /**/ ,auto"] {
+                assert!(
+                    parse_typed_property(property, invalid)
+                        .expect("supported longhand")
+                        .is_err(),
+                    "{property}: {invalid}"
+                );
+            }
         }
     }
 

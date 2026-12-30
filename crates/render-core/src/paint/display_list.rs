@@ -11,8 +11,8 @@ use crate::css::properties::{
     Visibility, parse_typed_property,
 };
 use crate::dom::{Dom, DomRevision, Namespace, NodeId, NodeKind};
-use crate::image::ImageResources;
 use crate::image::svg::parse_css_path_contours;
+use crate::image::{ImageResources, background_layers};
 use crate::layout::{
     EdgeSizes, FontRequest, FormattingNodeId, FormattingTree, Fragment, FragmentId, FragmentKind,
     FragmentTree, PhysicalPoint, PhysicalRect, PhysicalSize, StickyConstraint, TextSpacing,
@@ -1964,46 +1964,62 @@ impl<'a> Builder<'a> {
         {
             return;
         }
-        let gradient_layers = split_gradient_arguments(snapshot)
-            .iter()
-            .enumerate()
-            .filter_map(|(index, layer)| {
-                let area = if index == 0 {
-                    positioning_area
-                } else {
-                    painting_area
-                };
-                parse_background_gradient(
-                    layer,
-                    area,
-                    self.palette_for(Some(style)),
-                    current_color,
-                    style_font_size(style),
-                    self.fragments.viewport,
-                )
-                .map(|gradient| (index, gradient))
-            })
-            .collect::<Vec<_>>();
-        if !gradient_layers.is_empty() {
-            // Each layer is clipped to its own background-clip area. With
-            // rounded corners those areas are rounded too, so a padding-box
-            // layer cannot square off the border ring revealed by a
-            // transparent border.
-            let border_radii = corner_radii(Some(style), painting_area);
-            let padding_radii = inset_corner_radii(
-                border_radii,
-                geometry.border.top,
-                geometry.border.right,
-                geometry.border.bottom,
-                geometry.border.left,
-            );
-            let border_clip = background_clip_shape(painting_area, border_radii);
-            let padding_clip = background_clip_shape(positioning_area, padding_radii);
-            for (index, gradient) in gradient_layers.into_iter().rev() {
+        // CSS Backgrounds 3 §3.1: the first specified layer is closest to
+        // the viewer. Paint back-to-front, keeping the original index even
+        // for a none, unsupported image or pending URL. Other background
+        // longhands cycle their lists to match the image-layer count.
+        if snapshot.eq_ignore_ascii_case("none") {
+            return;
+        }
+        let sizes = background_layers(
+            style
+                .get("background-size")
+                .map_or("auto", ComputedValue::css_text),
+        );
+        let positions = background_layers(
+            style
+                .get("background-position")
+                .map_or("0% 0%", ComputedValue::css_text),
+        );
+        let repeats = background_layers(
+            style
+                .get("background-repeat")
+                .map_or("repeat", ComputedValue::css_text),
+        );
+        let positions_x = style
+            .get("background-position-x")
+            .map(|value| background_layers(value.css_text()));
+        let positions_y = style
+            .get("background-position-y")
+            .map(|value| background_layers(value.css_text()));
+        for (index, layer) in background_layers(snapshot).into_iter().enumerate().rev() {
+            // Preserve the established gradient geometry and clip treatment,
+            // but interleave gradients with bitmap layers in CSS order.
+            let area = if index == 0 {
+                positioning_area
+            } else {
+                painting_area
+            };
+            if let Some(gradient) = parse_background_gradient(
+                layer,
+                area,
+                self.palette_for(Some(style)),
+                current_color,
+                style_font_size(style),
+                self.fragments.viewport,
+            ) {
+                let border_radii = corner_radii(Some(style), painting_area);
                 let clip = if index == 0 {
-                    padding_clip
+                    let padding_radii = inset_corner_radii(
+                        border_radii,
+                        geometry.border.top,
+                        geometry.border.right,
+                        geometry.border.bottom,
+                        geometry.border.left,
+                    );
+                    background_clip_shape(positioning_area, padding_radii)
                 } else {
-                    border_clip
+                    background_clip_shape(painting_area, border_radii)
                 };
                 let bounds = gradient.rect();
                 self.push(
@@ -2027,101 +2043,106 @@ impl<'a> Builder<'a> {
                     coordinate_space,
                     DisplayCommand::PopClip,
                 );
+                continue;
             }
-            return;
+            let Some(loaded) = fragment.source.and_then(|node| {
+                self.images
+                    .and_then(|images| images.get_css_background(node, layer))
+            }) else {
+                continue;
+            };
+            let (width, height) = loaded.image.intrinsic_size();
+            self.paint_background_bitmap_layer(
+                fragment,
+                positioning_area,
+                painting_area,
+                coordinate_space,
+                loaded.id,
+                width,
+                height,
+                sizes[index % sizes.len()],
+                positions[index % positions.len()],
+                positions_x
+                    .as_ref()
+                    .map(|values| values[index % values.len()]),
+                positions_y
+                    .as_ref()
+                    .map(|values| values[index % values.len()]),
+                repeats[index % repeats.len()],
+                style_font_size(style),
+            );
         }
-        let Some(loaded) = fragment.source.and_then(|node| {
-            self.images
-                .and_then(|images| images.get_css_background(node, snapshot))
-        }) else {
-            return;
-        };
-        let (width, height) = loaded.image.intrinsic_size();
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn paint_background_bitmap_layer(
+        &mut self,
+        fragment: &Fragment,
+        positioning_area: PhysicalRect,
+        painting_area: PhysicalRect,
+        coordinate_space: PaintCoordinateSpace,
+        resource: ImageResourceId,
+        width: u32,
+        height: u32,
+        size: &str,
+        position: &str,
+        position_x: Option<&str>,
+        position_y: Option<&str>,
+        repeat: &str,
+        font_size: f32,
+    ) {
         if width == 0 || height == 0 {
             return;
         }
-        let size = style
-            .typed("background-size")
-            .and_then(|value| match value {
-                TypedPropertyValue::BackgroundSize(value) => Some(value.as_str()),
-                _ => None,
-            })
-            .unwrap_or("auto");
-        let position = style
-            .typed("background-position")
-            .and_then(|value| match value {
-                TypedPropertyValue::BackgroundPosition(value) => Some(value.as_str()),
-                _ => None,
-            })
-            .unwrap_or("0% 0%");
-        let position_x = style
-            .get("background-position-x")
-            .map(ComputedValue::css_text)
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let position_y = style
-            .get("background-position-y")
-            .map(ComputedValue::css_text)
-            .map(str::trim)
-            .filter(|value| !value.is_empty());
-        let repeat = style
-            .typed("background-repeat")
-            .and_then(|value| match value {
-                TypedPropertyValue::BackgroundRepeat(value) => Some(value.as_str()),
-                _ => None,
-            })
-            .unwrap_or("repeat");
         let intrinsic_width = image_dimension_to_f32(width);
         let intrinsic_height = image_dimension_to_f32(height);
-        let font_size = style_font_size(style);
-        let (paint_width, paint_height, source) =
-            if first_background_layer(size).eq_ignore_ascii_case("cover") {
-                let scale = (positioning_area.size.width / intrinsic_width)
-                    .max(positioning_area.size.height / intrinsic_height);
-                let source_width = positioning_area.size.width / scale;
-                let source_height = positioning_area.size.height / scale;
-                let (fraction_x, fraction_y) = background_position(
-                    position,
-                    position_x,
-                    position_y,
-                    positioning_area.size,
-                    PhysicalSize {
-                        width: source_width,
-                        height: source_height,
-                    },
-                    font_size,
-                    self.fragments.viewport,
-                );
-                let source_x = (intrinsic_width - source_width) * fraction_x;
-                let source_y = (intrinsic_height - source_height) * fraction_y;
-                (
-                    positioning_area.size.width,
-                    positioning_area.size.height,
-                    PhysicalRect::new(source_x, source_y, source_width, source_height),
-                )
-            } else if first_background_layer(size).eq_ignore_ascii_case("contain") {
-                let scale = (positioning_area.size.width / intrinsic_width)
-                    .min(positioning_area.size.height / intrinsic_height);
-                (
-                    intrinsic_width * scale,
-                    intrinsic_height * scale,
-                    PhysicalRect::new(0.0, 0.0, intrinsic_width, intrinsic_height),
-                )
-            } else {
-                let (paint_width, paint_height) = explicit_background_size(
-                    size,
-                    intrinsic_width,
-                    intrinsic_height,
-                    positioning_area.size,
-                    font_size,
-                    self.fragments.viewport,
-                );
-                (
-                    paint_width,
-                    paint_height,
-                    PhysicalRect::new(0.0, 0.0, intrinsic_width, intrinsic_height),
-                )
-            };
+        let (paint_width, paint_height, source) = if size.eq_ignore_ascii_case("cover") {
+            let scale = (positioning_area.size.width / intrinsic_width)
+                .max(positioning_area.size.height / intrinsic_height);
+            let source_width = positioning_area.size.width / scale;
+            let source_height = positioning_area.size.height / scale;
+            let (fraction_x, fraction_y) = background_position(
+                position,
+                position_x,
+                position_y,
+                positioning_area.size,
+                PhysicalSize {
+                    width: source_width,
+                    height: source_height,
+                },
+                font_size,
+                self.fragments.viewport,
+            );
+            let source_x = (intrinsic_width - source_width) * fraction_x;
+            let source_y = (intrinsic_height - source_height) * fraction_y;
+            (
+                positioning_area.size.width,
+                positioning_area.size.height,
+                PhysicalRect::new(source_x, source_y, source_width, source_height),
+            )
+        } else if size.eq_ignore_ascii_case("contain") {
+            let scale = (positioning_area.size.width / intrinsic_width)
+                .min(positioning_area.size.height / intrinsic_height);
+            (
+                intrinsic_width * scale,
+                intrinsic_height * scale,
+                PhysicalRect::new(0.0, 0.0, intrinsic_width, intrinsic_height),
+            )
+        } else {
+            let (paint_width, paint_height) = explicit_background_size(
+                size,
+                intrinsic_width,
+                intrinsic_height,
+                positioning_area.size,
+                font_size,
+                self.fragments.viewport,
+            );
+            (
+                paint_width,
+                paint_height,
+                PhysicalRect::new(0.0, 0.0, intrinsic_width, intrinsic_height),
+            )
+        };
         if paint_width <= 0.0 || paint_height <= 0.0 {
             return;
         }
@@ -2146,8 +2167,7 @@ impl<'a> Builder<'a> {
             coordinate_space,
             DisplayCommand::PushClip(ClipShape::Rect(painting_area)),
         );
-        let repeat_x = matches!(repeat, "repeat" | "repeat-x");
-        let repeat_y = matches!(repeat, "repeat" | "repeat-y");
+        let (repeat_x, repeat_y) = background_repeat_axes(repeat);
         let start_x = if repeat_x {
             origin_x - ((origin_x - painting_area.origin.x) / paint_width).ceil() * paint_width
         } else {
@@ -2180,7 +2200,7 @@ impl<'a> Builder<'a> {
                     destination,
                     coordinate_space,
                     DisplayCommand::Image(ImagePaint {
-                        resource: loaded.id,
+                        resource,
                         destination,
                         source,
                         interpolate: true,
@@ -4683,12 +4703,15 @@ fn image_dimension_to_f32(value: u32) -> f32 {
     value as f32
 }
 
-fn first_background_layer(value: &str) -> &str {
-    split_gradient_arguments(value)
-        .first()
-        .copied()
-        .unwrap_or("")
-        .trim()
+fn background_repeat_axes(value: &str) -> (bool, bool) {
+    let mut tokens = value.split_ascii_whitespace();
+    match (tokens.next(), tokens.next()) {
+        (Some("repeat-x"), None) => (true, false),
+        (Some("repeat-y"), None) => (false, true),
+        (Some(x), Some(y)) => (x == "repeat", y == "repeat"),
+        (Some("repeat"), None) => (true, true),
+        _ => (false, false),
+    }
 }
 
 /// Resolve `<bg-size>` (CSS Backgrounds 3 §3.9) to the size the bitmap is
@@ -4702,7 +4725,7 @@ fn explicit_background_size(
     font_size: f32,
     viewport: PhysicalSize,
 ) -> (f32, f32) {
-    let tokens = clip_components(first_background_layer(value));
+    let tokens = clip_components(value);
     let width = tokens
         .first()
         .and_then(|token| background_size_component(token, area.width, font_size, viewport));
@@ -4753,7 +4776,7 @@ fn background_position(
     font_size: f32,
     viewport: PhysicalSize,
 ) -> (f32, f32) {
-    let tokens = clip_components(first_background_layer(value));
+    let tokens = clip_components(value);
     let free_x = area.width - image.width;
     let free_y = area.height - image.height;
     let (mut x, mut y) = match tokens.as_slice() {

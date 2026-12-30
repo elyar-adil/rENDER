@@ -159,9 +159,16 @@ pub fn plan_images_with_styles_and_context(
         .resources
         .into_iter()
         .filter(|image| {
-            loaded
-                .get_for_node_url(image.key.owner, &image.key.requested_url)
-                .is_none()
+            let existing = loaded.get_for_node_url(image.key.owner, &image.key.requested_url);
+            if image.key.source == ImageSource::CssBackground
+                && existing.is_some_and(|loaded| loaded.key.source == ImageSource::CssBackground)
+            {
+                // A resource already decoded at this URL may have been
+                // referenced by a different CSS layer spelling earlier.
+                !loaded.has_css_background_layers(&image.key)
+            } else {
+                existing.is_none()
+            }
         })
         .map(|image| ImageFetch {
             source_order: image.source_order,
@@ -833,6 +840,68 @@ mod tests {
         0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 240,
         31, 0, 5, 0, 1, 255, 137, 153, 61, 29, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     ];
+
+    #[test]
+    fn background_planner_reuses_loaded_layers_and_refreshes_new_aliases() {
+        use render_core::document::DocumentRenderOptions;
+        use render_core::image::DecodedImage;
+        use render_core::paint::Color;
+
+        let mut document = Document::parse(
+            "<!doctype html><div id=box style='background-image:url(a.png),url(b.png)'></div>",
+        );
+        let url = Url::parse("https://example.test/page.html").unwrap();
+        let limits = ImageLimits::default();
+        let mut loaded = ImageResources::default();
+        let build_plan = |document: &Document, loaded: &ImageResources| {
+            let initial = document.render_reference(DocumentRenderOptions::default());
+            super::plan_images_with_styles(document, &initial.styles, &url, loaded, limits)
+        };
+        let plan = build_plan(&document, &loaded);
+        assert_eq!(plan.resources.len(), 2);
+        let owner = plan.resources[0].key.owner;
+        for resource in plan.resources {
+            let decoded = DecodedImage::from_pixels(1, 1, vec![Color::BLACK]).unwrap();
+            loaded.insert(resource.key, decoded, limits).unwrap();
+        }
+        assert!(build_plan(&document, &loaded).is_empty());
+
+        // Reordering distinct layers does not invalidate either bitmap.
+        document
+            .dom_mut()
+            .set_attribute(owner, "style", "background-image:url(b.png),url(a.png)")
+            .unwrap();
+        assert!(build_plan(&document, &loaded).is_empty());
+
+        // A new layer spelling resolves to the same URL, but the old
+        // resource's snapshot does not yet cover it.
+        document
+            .dom_mut()
+            .set_attribute(owner, "style", "background-image:url(a.png),url(./a.png)")
+            .unwrap();
+        let new_plan = build_plan(&document, &loaded);
+        assert_eq!(new_plan.resources.len(), 1);
+        assert_eq!(
+            new_plan.resources[0].key.requested_url.as_str(),
+            "https://example.test/a.png"
+        );
+        assert_eq!(
+            new_plan.resources[0].key.source_snapshot,
+            "url(a.png), url(./a.png)"
+        );
+        let decoded = DecodedImage::from_pixels(1, 1, vec![Color::BLACK]).unwrap();
+        loaded
+            .insert(new_plan.resources[0].key.clone(), decoded, limits)
+            .unwrap();
+        assert!(build_plan(&document, &loaded).is_empty());
+
+        // Deleting or reordering aliases uses the same stored bitmap.
+        document
+            .dom_mut()
+            .set_attribute(owner, "style", "background-image:url(./a.png)")
+            .unwrap();
+        assert!(build_plan(&document, &loaded).is_empty());
+    }
 
     #[test]
     fn local_parallel_batch_loads_decodes_and_indexes_images() {

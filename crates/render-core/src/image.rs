@@ -299,34 +299,47 @@ pub fn discover_images_with_styles_and_context(
         else {
             continue;
         };
-        let Some(reference) = background_url(value) else {
-            continue;
-        };
-        let Ok(requested_url) = discovery.effective_base_url.join(reference) else {
-            continue;
-        };
-        if !matches!(requested_url.scheme(), "http" | "https" | "data")
-            || requested_url.as_str().len() > limits.max_url_bytes
-        {
-            continue;
+        // The background list is front-to-back, including non-URL layers.
+        // Discover each URL layer in source order. Identical resolved URLs
+        // share one loaded bitmap, even if different layer spellings refer
+        // to it; those spellings remain in the resource's snapshot.
+        let mut discovered = BTreeMap::<Url, usize>::new();
+        for layer in background_layers(value) {
+            let Some(reference) = background_layer_url(layer) else {
+                continue;
+            };
+            let Ok(requested_url) = discovery.effective_base_url.join(reference) else {
+                continue;
+            };
+            if !matches!(requested_url.scheme(), "http" | "https" | "data")
+                || requested_url.as_str().len() > limits.max_url_bytes
+            {
+                continue;
+            }
+            if let Some(&index) = discovered.get(&requested_url) {
+                let snapshot = &mut discovery.resources[index].key.source_snapshot;
+                if !background_snapshot_contains(snapshot, layer) {
+                    snapshot.push_str(", ");
+                    snapshot.push_str(layer);
+                }
+                continue;
+            }
+            if discovery.resources.len() >= limits.max_resources {
+                break;
+            }
+            let source_order = discovery.resources.len();
+            discovered.insert(requested_url.clone(), source_order);
+            discovery.resources.push(DiscoveredImage {
+                source_order,
+                key: ImageResourceKey {
+                    owner: node,
+                    requested_url,
+                    source_snapshot: layer.to_owned(),
+                    source: ImageSource::CssBackground,
+                    selection_context: context,
+                },
+            });
         }
-        if discovery.resources.iter().any(|resource| {
-            resource.key.owner == node
-                && resource.key.requested_url == requested_url
-                && resource.key.source == ImageSource::CssBackground
-        }) {
-            continue;
-        }
-        discovery.resources.push(DiscoveredImage {
-            source_order: discovery.resources.len(),
-            key: ImageResourceKey {
-                owner: node,
-                requested_url,
-                source_snapshot: value.clone(),
-                source: ImageSource::CssBackground,
-                selection_context: context,
-            },
-        });
     }
     for &node in &elements {
         if discovery.resources.len() >= limits.max_resources {
@@ -374,15 +387,28 @@ pub fn discover_images_with_styles_and_context(
 /// The first fetchable URL in a `background-image` or `mask-image` value.
 ///
 /// CSS Backgrounds 3 §3.2 makes the value a comma-separated layer list, and
-/// `image-set()` nests another candidate list inside one layer. Only the first
-/// referenced image is returned because paint currently selects one bitmap per
-/// element; callers still need discovery to understand the surrounding syntax
-/// rather than rejecting the whole declaration.
+/// `image-set()` nests another candidate list inside one layer. Callers that
+/// intentionally support one URL (such as mask-image) use this helper; CSS
+/// background discovery walks every layer separately.
 #[must_use]
 pub fn background_url(value: &str) -> Option<&str> {
     split_top_level(value, ',')
         .into_iter()
         .find_map(background_layer_url)
+}
+
+/// Split only top-level commas, preserving URLs, image-set candidates and
+/// nested gradient/length functions. Discovery and painting share the same
+/// layer boundaries.
+pub(crate) fn background_layers(value: &str) -> Vec<&str> {
+    split_top_level(value, ',')
+        .into_iter()
+        .map(str::trim)
+        .collect()
+}
+
+fn background_snapshot_contains(snapshot: &str, layer: &str) -> bool {
+    snapshot == layer || (snapshot.contains(',') && background_layers(snapshot).contains(&layer))
 }
 
 fn background_layer_url(layer: &str) -> Option<&str> {
@@ -461,7 +487,28 @@ fn split_top_level(value: &str, separator: char) -> Vec<&str> {
     let mut start = 0;
     let mut depth = 0_i32;
     let mut quote = None;
-    for (index, character) in value.char_indices() {
+    let mut escaped = false;
+    let mut chars = value.char_indices().peekable();
+    while let Some((index, character)) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if character == '\\' {
+            escaped = true;
+            continue;
+        }
+        // Commas or parentheses in CSS comments do not delimit layers.
+        if quote.is_none() && character == '/' && chars.peek().is_some_and(|(_, c)| *c == '*') {
+            chars.next();
+            while let Some((_, c)) = chars.next() {
+                if c == '*' && chars.peek().is_some_and(|(_, next)| *next == '/') {
+                    chars.next();
+                    break;
+                }
+            }
+            continue;
+        }
         match (quote, character) {
             (Some(expected), character) if character == expected => quote = None,
             (None, '\'' | '"') => quote = Some(character),
@@ -1066,12 +1113,29 @@ impl ImageResources {
     }
 
     #[must_use]
-    pub fn get_css_background(&self, node: NodeId, snapshot: &str) -> Option<&LoadedImage> {
+    pub fn get_css_background(&self, node: NodeId, layer: &str) -> Option<&LoadedImage> {
         self.entries_for_node(node)
             .map(|(_, loaded)| loaded)
             .find(|loaded| {
                 loaded.key.source == ImageSource::CssBackground
-                    && loaded.key.source_snapshot == snapshot
+                    && background_snapshot_contains(&loaded.key.source_snapshot, layer)
+            })
+    }
+
+    /// Whether the loaded URL covers every discovered spelling of these
+    /// background layers. A changed layer alias must refresh its snapshot
+    /// even when HTTP caching can reuse the encoded resource.
+    #[must_use]
+    pub fn has_css_background_layers(&self, key: &ImageResourceKey) -> bool {
+        self.get_for_node_url(key.owner, &key.requested_url)
+            .is_some_and(|loaded| {
+                loaded.key.source == ImageSource::CssBackground
+                    && (loaded.key.source_snapshot == key.source_snapshot
+                        || background_layers(&key.source_snapshot)
+                            .into_iter()
+                            .all(|layer| {
+                                background_snapshot_contains(&loaded.key.source_snapshot, layer)
+                            }))
             })
     }
 
@@ -1902,10 +1966,70 @@ mod tests {
             &Url::parse("https://example.test/page.html").unwrap(),
             ImageLimits::default(),
         );
-        assert_eq!(discovery.resources.len(), 1);
+        assert_eq!(discovery.resources.len(), 2);
         assert_eq!(
             discovery.resources[0].key.requested_url.as_str(),
             "https://example.test/a.png"
+        );
+        assert_eq!(
+            discovery.resources[1].key.requested_url.as_str(),
+            "https://example.test/b.png"
+        );
+    }
+
+    #[test]
+    fn background_duplicate_layers_share_a_resource_and_keep_their_aliases() {
+        let document = crate::document::Document::parse(
+            "<!doctype html><div id=box style='background-image:url(a.png), none, url(./a.png), url(a.png)'></div>",
+        );
+        let initial = document.render_reference(crate::document::DocumentRenderOptions::default());
+        let discovery = super::discover_images_with_styles(
+            document.dom(),
+            &initial.styles,
+            &Url::parse("https://example.test/page.html").unwrap(),
+            ImageLimits::default(),
+        );
+        assert_eq!(discovery.resources.len(), 1);
+        let key = discovery.resources[0].key.clone();
+        assert_eq!(key.source_snapshot, "url(a.png), url(./a.png)");
+        let mut images = ImageResources::default();
+        let image = DecodedImage::from_pixels(1, 1, vec![Color::BLACK]).unwrap();
+        let id = images
+            .insert(key.clone(), image, ImageLimits::default())
+            .unwrap();
+        for layer in ["url(a.png)", "url(./a.png)"] {
+            assert_eq!(images.get_css_background(key.owner, layer).unwrap().id, id);
+        }
+        assert!(images.get_css_background(key.owner, "url(b.png)").is_none());
+        assert!(images.has_css_background_layers(&key));
+        let mut changed = key.clone();
+        changed.source_snapshot = "url(./a.png), url(a.png)".to_owned();
+        assert!(images.has_css_background_layers(&changed));
+        changed.source_snapshot = "url(a.png)".to_owned();
+        assert!(images.has_css_background_layers(&changed));
+        changed.source_snapshot = "url(a.png), url(/a.png)".to_owned();
+        assert!(!images.has_css_background_layers(&changed));
+    }
+
+    #[test]
+    fn background_discovery_respects_resource_limit_with_duplicate_aliases() {
+        let document = crate::document::Document::parse(
+            "<!doctype html><div id=box style='background-image:url(a.png), url(./a.png), url(b.png)'></div>",
+        );
+        let initial = document.render_reference(crate::document::DocumentRenderOptions::default());
+        let discovery = super::discover_images_with_styles(
+            document.dom(),
+            &initial.styles,
+            &Url::parse("https://example.test/page.html").unwrap(),
+            ImageLimits {
+                max_resources: 1,
+                ..ImageLimits::default()
+            },
+        );
+        assert_eq!(discovery.resources.len(), 1);
+        assert_eq!(
+            discovery.resources[0].key.source_snapshot,
+            "url(a.png), url(./a.png)"
         );
     }
 
