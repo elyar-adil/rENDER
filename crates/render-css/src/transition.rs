@@ -708,6 +708,7 @@ fn is_common_transition_property(name: &str) -> bool {
         "opacity"
             | "color"
             | "background-color"
+            | "box-shadow"
             | "background-position"
             | "background-size"
             | "border-top-color"
@@ -788,6 +789,39 @@ mod tests {
             style.set_animated_property(name, value);
         }
         style
+    }
+
+    #[test]
+    fn transition_all_samples_shadow_from_none_and_finishes() {
+        let node = NodeId::from_u64(1);
+        let style = |shadow: &str| {
+            style_with(&[
+                ("box-shadow", shadow),
+                ("transition-property", "all"),
+                ("transition-duration", "1s"),
+                ("transition-timing-function", "linear"),
+            ])
+        };
+        let mut styles = BTreeMap::from([(node, style("none"))]);
+        let mut state = TransitionState::default();
+        assert!(sample_transitions(&mut styles, &mut state, 0.0).is_empty());
+        styles.insert(node, style("0 8px 12px 2px red"));
+        let started = sample_transitions(&mut styles, &mut state, 0.0);
+        assert_eq!(
+            started.iter().map(|event| event.kind).collect::<Vec<_>>(),
+            [TransitionEventKind::Run, TransitionEventKind::Start]
+        );
+        styles.insert(node, style("0 8px 12px 2px red"));
+        sample_transitions(&mut styles, &mut state, 0.5);
+        assert_eq!(
+            styles[&node].get("box-shadow").map(|v| v.css_text()),
+            Some("0px 4px 6px 1px rgba(255, 0, 0, 0.5)")
+        );
+        styles.insert(node, style("0 8px 12px 2px red"));
+        let end = sample_transitions(&mut styles, &mut state, 1.0);
+        assert_eq!(end.len(), 1);
+        assert_eq!(end[0].property, "box-shadow");
+        assert!(!state.has_active());
     }
 
     #[test]

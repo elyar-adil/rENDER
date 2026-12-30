@@ -2500,8 +2500,23 @@ mod tests {
 
     #[test]
     fn changed_source_is_discarded_and_dropping_the_navigation_cancels_unclaimed_work() {
-        let worker = worker();
-        let response = html(b"<p>replacement", "text/html; charset=utf-8");
+        // Keep the discovered transfer genuinely pending until navigation
+        // cancellation. A closed port can finish before the parser observes
+        // the replacement, so it does not test unclaimed *work* reliably.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let worker = NetworkWorker::start_with_config(
+            HttpTransport::with_http_proxy(FetchConfig::default(), None),
+            NetworkWorkerConfig {
+                worker_count: 2,
+                ..NetworkWorkerConfig::default()
+            },
+        )
+        .unwrap();
+        let mut response = html(b"<p>replacement", "text/html; charset=utf-8");
+        let url = Url::parse(&format!("http://{}/doc", listener.local_addr().unwrap())).unwrap();
+        response.requested_url = url.clone();
+        response.final_url = url.clone();
+        response.redirect_chain = vec![url];
         let parser = stream(&worker, &response);
         parser.on_body(&response.final_url, 200, &response.headers, b"<img src=/x>");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -2521,5 +2536,6 @@ mod tests {
         assert!(parser.finish().0.is_none());
         drop(parser);
         assert!(cancel.is_cancelled());
+        drop(listener);
     }
 }

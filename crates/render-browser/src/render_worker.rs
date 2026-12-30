@@ -44,6 +44,7 @@ use render_core::paint::CompositorCache;
 use render_core::paint::CpuRasterizer;
 use render_core::paint::DisplayCommand;
 use render_core::paint::DisplayList;
+use render_core::paint::GlyphMaskProvider;
 use render_core::paint::PaintScene;
 use render_core::paint::RasterControl;
 use render_core::paint::RasterRequest;
@@ -344,6 +345,7 @@ pub(super) fn process_page_render(
                 backend: fonts,
                 loader: font_loader,
             };
+            let mask_epoch_before = fonts.retained_mask_epoch();
             let mut output = document
                 .render_with_nested_scroll_retained(
                     options,
@@ -551,22 +553,33 @@ pub(super) fn process_page_render(
                 }
             }
             let frame = surface_to_softbuffer(&output.raster.surface);
+            let retained_origin = PhysicalPoint {
+                x: output.paint_viewport_origin.x * device_scale,
+                y: output.paint_viewport_origin.y * device_scale,
+            };
             let retained_raster = if retain_raster
-                && output.paint_viewport_origin == PhysicalPoint::default()
                 && can_retain_surface(
                     output.raster.surface.width(),
                     output.raster.surface.height(),
                 )
                 && output.raster.diagnostics.is_empty()
             {
-                paint_scene.unscrolled_direct_scene().map(|scene| {
-                    Arc::new(RetainedFrame::new(
-                        scene,
-                        PhysicalPoint::default(),
-                        raster_background,
-                        output.raster.surface,
-                    ))
-                })
+                paint_scene
+                    .direct_damage_scene_with_glyphs(
+                        retained_origin,
+                        fonts
+                            .retained_mask_epoch()
+                            .filter(|epoch| Some(*epoch) == mask_epoch_before),
+                    )
+                    .and_then(|scene| {
+                        RetainedFrame::from_complete_raster(
+                            scene,
+                            retained_origin,
+                            raster_background,
+                            output.raster,
+                        )
+                        .map(Arc::new)
+                    })
             } else {
                 None
             };
@@ -1169,6 +1182,110 @@ mod tests {
             frame.frame.iter().any(|pixel| *pixel != 0x00ff_ffff),
             "the physical surface contains the painted text"
         );
+    }
+    /// Drive the real native worker at deterministic animation sample times,
+    /// comparing each retained frame against a fresh complete raster.  The
+    /// CSS animation itself (not a sequence of scripted style mutations)
+    /// changes the blur, spread, offset, hue, and alpha.
+    #[test]
+    fn native_shadow_keyframes_reuse_layout_and_match_full_raster() {
+        let fonts = SystemFontBackend::load().expect("system fonts");
+        let loader = DocumentFontLoader::new();
+        let document = Document::parse(
+            r"<!doctype html><style>
+            html,body{margin:0;background:white}
+            .card{position:absolute;width:100px;height:50px;background:#eee;border-radius:8px;overflow:hidden}
+            #moving{left:30px;top:40px;animation:shadow 1s linear both}
+            #static{left:440px;top:270px;box-shadow:2px 4px 8px rgba(0,0,0,.2)}
+            @keyframes shadow {
+              from{box-shadow:1px 2px 4px 0px rgba(10,20,30,.15)}
+              to{box-shadow:6px 8px 16px 3px rgba(30,40,60,.5)}
+            }
+            </style><div class=card id=moving>Moving</div><div class=card id=static>Static</div>",
+        );
+        let base_identity = RenderIdentity {
+            tab_id: 1,
+            generation: 1,
+            document_serial: 1,
+            dom_revision: 1,
+            element_scroll_generation: 0,
+            viewport: RenderViewport {
+                width: 640,
+                height: 400,
+            },
+            scroll_offset: RenderOffset { x: 0.0, y: 0.0 },
+            device_scale: 2.0,
+            external_styles_generation: 0,
+            animation_time_millis: 0,
+            dark_mode: false,
+        };
+        let make_payload = || FullPageRenderPayload {
+            previous_layout: None,
+            retained_raster: None,
+            retain_raster: true,
+            document: document.clone(),
+            base_url: Url::parse("https://example.test/shadow-animation.html").unwrap(),
+            document_serial: 1,
+            external_style_sheets: ExternalStyleSheets::default(),
+            style_batch: None,
+            font_resources: Arc::new(HashMap::new()),
+            discover_external_styles: false,
+            images: ImageResources::default(),
+            interaction: InteractionState::default(),
+            transition_state: TransitionState::default(),
+            frame_documents: BTreeMap::default(),
+            element_scroll_offsets: BTreeMap::default(),
+        };
+        let render = |identity, payload| {
+            process_page_render(
+                RenderJob {
+                    identity,
+                    source_snapshot: Arc::from("shadow-animation"),
+                    payload: PageRenderPayload::Full(Box::new(payload)),
+                },
+                &RenderCancellation::default(),
+                &fonts,
+                &loader,
+            )
+            .expect("frame")
+        };
+        // Warm the font publication and capture a stable initial retained scene.
+        let first = render(base_identity, make_payload());
+        let mut warm = make_payload();
+        warm.previous_layout = first.retained_layout.clone();
+        let mut previous = render(base_identity, warm);
+        assert!(
+            previous.retained_raster.is_some(),
+            "initial shadow scene retained"
+        );
+        for (i, time) in [250, 500, 750, 1000].into_iter().enumerate() {
+            let identity = RenderIdentity {
+                animation_time_millis: time,
+                generation: u64::try_from(i).unwrap() + 2,
+                ..base_identity
+            };
+            let mut full_payload = make_payload();
+            full_payload.retain_raster = false;
+            let full = render(identity, full_payload);
+            let mut retained_payload = make_payload();
+            retained_payload.previous_layout = previous.retained_layout.clone();
+            retained_payload.retained_raster = previous.retained_raster.clone();
+            let partial = render(identity, retained_payload);
+            assert_ne!(partial.frame, previous.frame, "animation actually advanced");
+            assert_eq!(
+                partial.frame, full.frame,
+                "exact native CSS sample at {time}ms"
+            );
+            assert_eq!(partial.geometry, full.geometry, "sample geometry");
+            assert!(partial.layout_reused, "shadow animation must not relayout");
+            assert!(
+                partial
+                    .retained_raster_tiles
+                    .is_some_and(|tiles| tiles > 0 && tiles < 100),
+                "only changed shadow tiles should render at {time}ms"
+            );
+            previous = partial;
+        }
     }
 }
 

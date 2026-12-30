@@ -1080,7 +1080,9 @@ impl BrowserApp {
                             dom, prior,
                         )
                         .is_ok_and(|plan| plan.full_refresh_reason.is_none())
-                        && page.scroll.offset_y().to_bits() == 0.0f32.to_bits()
+                        && retained.viewport_origin().x.to_bits() == 0.0_f32.to_bits()
+                        && retained.viewport_origin().y.to_bits()
+                            == (page.scroll.offset_y() * device_scale).to_bits()
                 })
                 .cloned();
             let previous_layout = (id == active

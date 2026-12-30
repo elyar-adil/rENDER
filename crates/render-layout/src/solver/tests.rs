@@ -2769,6 +2769,40 @@ fn an_absolute_after_pseudo_element_lays_out_against_its_host() {
 }
 
 #[test]
+fn absolute_generated_before_does_not_push_button_content_down() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=toolbar><a id=sign><span id=label>Sign in</span></a><a id=apps><svg id=icon width=24 height=24></svg></a></div></body>",
+        "html,body,div { display:block; margin:0 } \
+         #toolbar { width:200px; height:48px; } \
+         a { position:relative; display:inline-block; box-sizing:border-box; float:right; } \
+         #sign { min-width:85px; min-height:40px; padding:10px 12px; } \
+         #label { display:block; height:18px; line-height:18px; } \
+         #apps { width:40px; height:40px; padding:8px; } \
+         a::before { content:''; position:absolute; inset:0; width:100%; height:100%; opacity:0; }",
+        300.0,
+    );
+    let sign = fragment(&layout, find(&output.dom, "#sign"));
+    let label = fragment(&layout, find(&output.dom, "#label"));
+    let apps = fragment(&layout, find(&output.dom, "#apps"));
+    let icon = fragment(&layout, find(&output.dom, "#icon"));
+    assert_eq!(
+        sign.rect.size.height, 40.0,
+        "absolute pseudo must not increase button height"
+    );
+    assert_eq!(
+        label.rect.origin.y - sign.rect.origin.y,
+        10.0,
+        "absolute pseudo must not reserve space above text"
+    );
+    assert_eq!(apps.rect.size.height, 40.0);
+    assert_eq!(
+        icon.rect.origin.y - apps.rect.origin.y,
+        8.0,
+        "absolute pseudo must not reserve space above the replaced element"
+    );
+}
+
+#[test]
 fn an_absolute_box_with_no_insets_shrinks_to_fit_at_its_static_position() {
     // CSS 2.1 §10.3.7: left, width and right all auto means the static position
     // plus shrink-to-fit. Stretching to the containing block made Bing's

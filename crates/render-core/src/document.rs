@@ -2034,7 +2034,7 @@ impl RetainedLayout {
             || !styles.iter().all(|(node, style)| {
                 self.styles
                     .get(node)
-                    .is_some_and(|previous| style.equivalent_except_paint_colors(previous))
+                    .is_some_and(|previous| style.equivalent_except_paint_properties(previous))
             })
         {
             return None;
@@ -3105,12 +3105,13 @@ fn render_dom_with_retained(
         return Err(RasterCancelled);
     }
     let retained_scene = retained.and_then(|previous| {
-        if raster_viewport_origin != PhysicalPoint::default()
-            || previous.viewport_origin() != PhysicalPoint::default()
-        {
+        if previous.viewport_origin() != raster_viewport_origin {
             return None;
         }
-        PaintScene::from_display_list(raster_list.clone()).unscrolled_direct_scene()
+        PaintScene::from_display_list(raster_list.clone()).direct_damage_scene_with_glyphs(
+            raster_viewport_origin,
+            backends.glyph_masks.retained_mask_epoch(),
+        )
     });
     let raster = if let (Some(scene), Some(previous)) = (&retained_scene, retained)
         && previous.is_compatible_with(scene, raster_viewport_origin, options.raster_background)
@@ -7564,6 +7565,43 @@ mod tests {
             at(1.0).raster.surface.pixel(10, 10),
             Some(Color::rgb(255, 0, 0))
         );
+    }
+
+    #[test]
+    fn css_shadow_animation_matches_static_intermediate_pixels() {
+        let animated = Document::parse(
+            r"<!doctype html><style>
+            html,body{margin:0;background:white}
+            #box{position:absolute;left:24px;top:24px;width:50px;height:30px;
+                background:#ddd;border-radius:8px;animation:shadow 1s linear forwards}
+            @keyframes shadow{from{box-shadow:none}to{box-shadow:0 8px 12px 4px red}}
+            </style><div id=box></div>",
+        );
+        for (time, shadow) in [
+            (0.0, "none"),
+            (0.25, "0 2px 3px 1px rgba(255,0,0,.25)"),
+            (0.5, "0 4px 6px 2px rgba(255,0,0,.5)"),
+            (0.75, "0 6px 9px 3px rgba(255,0,0,.75)"),
+            (1.0, "0 8px 12px 4px red"),
+        ] {
+            let reference = Document::parse(&format!(
+                r"<!doctype html><style>
+                html,body{{margin:0;background:white}}
+                #box{{position:absolute;left:24px;top:24px;width:50px;height:30px;
+                    background:#ddd;border-radius:8px;box-shadow:{shadow}}}
+                </style><div id=box></div>"
+            ));
+            let actual = animated.render_reference(DocumentRenderOptions {
+                animation_time: time,
+                ..DocumentRenderOptions::default()
+            });
+            let expected = reference.render_reference(DocumentRenderOptions::default());
+            assert_eq!(
+                actual.raster.surface.pixels(),
+                expected.raster.surface.pixels(),
+                "shadow animation at {time}s must paint the exact static intermediate"
+            );
+        }
     }
 
     /// CSS Conditional 5 §5.4: a `@keyframes` rule written inside a container

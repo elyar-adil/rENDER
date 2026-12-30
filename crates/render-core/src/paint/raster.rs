@@ -679,6 +679,13 @@ pub struct GlyphMask {
 pub trait GlyphMaskProvider: Sync {
     fn mask(&self, font: FontInstanceId, glyph: GlyphId, font_size: f32) -> Option<GlyphMask>;
 
+    /// Identity and revision of immutable mask data for retained damage.
+    /// Providers that cannot guarantee identical masks for an unchanged
+    /// (font, glyph, size) key must leave this unset.
+    fn retained_mask_epoch(&self) -> Option<(u64, u64)> {
+        None
+    }
+
     /// Returns a shareable glyph mask for raster hot paths.
     ///
     /// Providers that do not maintain their own shared cache retain the
@@ -1410,7 +1417,16 @@ impl CpuRasterizer {
         if let (Some(retained), Some(damage)) = (request.retained, request.damage)
             && Self::can_apply_damage(&request, retained, damage)
         {
-            return Self::rasterize_damage(&request, retained, damage, control);
+            let result = Self::rasterize_damage(&request, retained, damage, control)?;
+            if request
+                .scene
+                .glyph_epoch()
+                .is_none_or(|epoch| request.glyphs.retained_mask_epoch() == Some(epoch))
+            {
+                return Ok(result);
+            }
+            // Don't publish a partial glyph frame if a concurrent font
+            // table publication invalidated its retained proof.
         }
 
         Self::rasterize_list_cancellable(
@@ -1431,6 +1447,11 @@ impl CpuRasterizer {
         request.scene.is_tile_safe()
             && !damage.is_full_repaint()
             && retained.scene().is_tile_safe()
+            && (!request.scene.needs_stable_replay() || retained.diagnostic_free())
+            && request
+                .scene
+                .glyph_epoch()
+                .is_none_or(|epoch| request.glyphs.retained_mask_epoch() == Some(epoch))
             && damage.matches_transition(retained.scene(), request.scene)
             && retained.is_compatible_with(
                 request.scene,
@@ -1467,7 +1488,7 @@ impl CpuRasterizer {
         // Merge only adjacent tiles. Unlike a single damage bounding box, no
         // distant clean region becomes part of the repaint. Integer clips
         // also replay fractional edge pixels with the full original coverage.
-        let regions = if tiles.len() == 1 {
+        let regions = if tiles.len() == 1 || damage.rects().len() == 1 {
             let viewport = PhysicalSize {
                 width: retained.surface().width() as f32,
                 height: retained.surface().height() as f32,
@@ -1510,18 +1531,71 @@ impl CpuRasterizer {
             ) {
                 return Err(RasterCancelled);
             }
-            state.clips[0] = ClipRegion::rect(region);
-            for item in request.scene.display_list().items() {
-                if control.is_cancelled() || state.was_cancelled() {
-                    return Err(RasterCancelled);
-                }
-                let bounds = translate_rect(item.bounds, state.item_offset(item.coordinate_space));
-                if intersection(Some(bounds), region).is_some() {
-                    state.process_item(item, request.glyphs, request.images);
-                }
-            }
+            Self::replay_damage_region(&mut state, request, region, control)?;
         }
         state.finish_cancellable()
+    }
+
+    /// Replays one damage region in original paint order. Only the
+    /// diagnostic-free stable scene proof permits skipping clipped subtrees.
+    fn replay_damage_region(
+        state: &mut RasterState<'_>,
+        request: &RasterRequest<'_>,
+        region: PhysicalRect,
+        control: &dyn RasterControl,
+    ) -> Result<(), RasterCancelled> {
+        state.clips[0] = ClipRegion::rect(region);
+        state.damage_clip = request.scene.needs_stable_replay().then_some(region);
+        let mut skipped_clip_depth = 0_usize;
+        for item in request.scene.display_list().items() {
+            if control.is_cancelled() || state.was_cancelled() {
+                return Err(RasterCancelled);
+            }
+            if skipped_clip_depth != 0 {
+                match item.command {
+                    DisplayCommand::PushClip(_) => skipped_clip_depth += 1,
+                    DisplayCommand::PopClip => skipped_clip_depth -= 1,
+                    _ => {}
+                }
+                continue;
+            }
+            // Stable replay was admitted only for balanced, unchanged
+            // finite clips, bounded direct paint, and immutable glyphs
+            // from a previously diagnostic-free raster. A disjoint clip
+            // subtree cannot contribute ink or a new missing-mask error.
+            // Skip its entire sequence without introducing a new clip.
+            if request.scene.needs_stable_replay()
+                && let DisplayCommand::PushClip(shape) = item.command
+                && let Some(clip) = state.current_clip()
+                && intersection(
+                    Some(clip.rect),
+                    translate_rect(
+                        clip_shape_bounds(shape),
+                        state.item_offset(item.coordinate_space),
+                    ),
+                )
+                .is_none()
+            {
+                skipped_clip_depth = 1;
+                continue;
+            }
+            let bounds = translate_rect(item.bounds, state.item_offset(item.coordinate_space));
+            // Clip commands maintain the real ordered stack even if
+            // their rectangle misses this region. Glyph masks may
+            // overhang the nominal run bounds, so replay them under the
+            // damage clip rather than culling by advance/line geometry.
+            let stable = request.scene.needs_stable_replay()
+                && matches!(
+                    item.command,
+                    DisplayCommand::PushClip(_)
+                        | DisplayCommand::PopClip
+                        | DisplayCommand::GlyphRun(_)
+                );
+            if stable || intersection(Some(bounds), region).is_some() {
+                state.process_item(item, request.glyphs, request.images);
+            }
+        }
+        Ok(())
     }
 
     fn rasterize_list(
@@ -1679,6 +1753,8 @@ struct RasterState<'a> {
     control: Option<&'a dyn RasterControl>,
     cancelled: bool,
     pop_profile: Option<PopProfile>,
+    /// Exact integer damage rectangle, only on retained stable replay.
+    damage_clip: Option<PhysicalRect>,
 }
 
 impl<'a> RasterState<'a> {
@@ -1725,6 +1801,7 @@ impl<'a> RasterState<'a> {
             control,
             cancelled: false,
             pop_profile: raster_profile_enabled().then(PopProfile::default),
+            damage_clip: None,
         }
     }
 
@@ -1757,6 +1834,7 @@ impl<'a> RasterState<'a> {
             control,
             cancelled: false,
             pop_profile: raster_profile_enabled().then(PopProfile::default),
+            damage_clip: None,
         }
     }
 
@@ -2110,10 +2188,17 @@ impl<'a> RasterState<'a> {
                 });
                 continue;
             };
+            let position = translate_point(glyph.position, offset);
+            if self
+                .damage_clip
+                .is_some_and(|region| !glyph_may_touch_damage(&mask, position, region))
+            {
+                continue;
+            }
             if !paint_glyph(
                 self.current_surface(),
                 mask.as_ref(),
-                translate_point(glyph.position, offset),
+                position,
                 run.color,
                 clip.as_ref(),
                 control,
@@ -5308,6 +5393,24 @@ fn visible_mask_axis(origin: i32, size: u32, limit: u32) -> std::ops::Range<usiz
     let end = start + i64::from(limit);
     let index = |n: i64| usize::try_from(n.clamp(0, i64::from(size))).unwrap_or(0);
     index(start)..index(end)
+}
+
+// Damage tiles are integer device cells; actual glyph ink can extend
+// beyond the line rect. Resolve the precise mask bearing before skipping
+// any drawing, preserving missing-mask diagnostics in the caller.
+fn glyph_may_touch_damage(mask: &GlyphMask, position: PhysicalPoint, region: PhysicalRect) -> bool {
+    let Some(x) = rounded_i32(position.x).checked_add(mask.left) else {
+        return false;
+    };
+    let Some(y) = rounded_i32(position.y).checked_sub(mask.top) else {
+        return false;
+    };
+    let left = f64::from(x);
+    let top = f64::from(y);
+    left + f64::from(mask.width) > f64::from(region.origin.x)
+        && top + f64::from(mask.height) > f64::from(region.origin.y)
+        && left < f64::from(region.right())
+        && top < f64::from(region.bottom())
 }
 
 fn paint_glyph(
@@ -9497,6 +9600,122 @@ mod tests {
         let complete = rasterizer.rasterize(current.display_list(), Color::WHITE, &NoGlyphMasks);
 
         assert_eq!(partial, complete);
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one independent retained/full oracle covers clip, overhang and epoch invalidation"
+    )]
+    fn retained_stable_clip_and_glyph_damage_matches_full_and_rejects_epoch_change() {
+        struct StableMasks(u64, u8);
+        impl GlyphMaskProvider for StableMasks {
+            fn retained_mask_epoch(&self) -> Option<(u64, u64)> {
+                Some((71, self.0))
+            }
+            fn mask(&self, _: FontInstanceId, _: GlyphId, _: f32) -> Option<GlyphMask> {
+                Some(GlyphMask {
+                    width: 16,
+                    height: 12,
+                    left: -7,
+                    top: 9,
+                    coverage: vec![self.1; 16 * 12],
+                })
+            }
+        }
+        let clip = PhysicalRect::new(5.25, 5.75, 70.5, 50.25);
+        let rect = PhysicalRect::new(9.5, 8.25, 15.0, 16.0);
+        let build = |color, epoch, clip_rect| {
+            let mut list = item_list(
+                120.0,
+                vec![
+                    command_item(
+                        0,
+                        DisplayCommand::PushClip(ClipShape::RoundedRect {
+                            rect: clip_rect,
+                            radii: CornerRadii {
+                                top_left: 8.5,
+                                top_right: 5.0,
+                                bottom_left: 10.0,
+                                bottom_right: 6.0,
+                            },
+                        }),
+                    ),
+                    command_item(1, DisplayCommand::SolidRect { rect, color }),
+                    command_item(
+                        2,
+                        DisplayCommand::GlyphRun(GlyphRun {
+                            font: FontInstanceId(1),
+                            font_size: 15.0,
+                            color: Color::BLACK,
+                            glyphs: vec![
+                                GlyphInstance {
+                                    glyph: GlyphId(5),
+                                    position: PhysicalPoint { x: 20.0, y: 18.0 },
+                                    advance: 2.0,
+                                },
+                                GlyphInstance {
+                                    glyph: GlyphId(6),
+                                    position: PhysicalPoint { x: 58.0, y: 31.0 },
+                                    advance: 2.0,
+                                },
+                            ],
+                        }),
+                    ),
+                    command_item(3, DisplayCommand::PopClip),
+                ],
+            );
+            list.items[1].bounds = rect;
+            // Deliberately put the run's logical bounds outside the dirty
+            // region: its negative bearing still reaches the changed box.
+            list.items[2].bounds = PhysicalRect::new(25.0, 16.0, 1.0, 1.0);
+            PaintScene::from_display_list(list)
+                .direct_damage_scene_with_glyphs(PhysicalPoint::default(), epoch)
+        };
+        let old = build(Color::WHITE, Some((71, 1)), clip).unwrap();
+        let new = build(Color::rgb(20, 110, 190), Some((71, 1)), clip).unwrap();
+        assert!(build(Color::WHITE, None, clip).is_none());
+        assert!(
+            build(Color::WHITE, Some((71, 2)), clip)
+                .unwrap()
+                .damage_from(&old)
+                .is_full_repaint()
+        );
+        let changed_clip = PhysicalRect::new(7.0, 8.0, 60.0, 60.0);
+        assert!(
+            build(Color::WHITE, Some((71, 1)), changed_clip)
+                .unwrap()
+                .damage_from(&old)
+                .is_full_repaint()
+        );
+        let raster = CpuRasterizer;
+        let masks = StableMasks(1, 127);
+        let retained = RetainedFrame::from_complete_raster(
+            old.clone(),
+            PhysicalPoint::default(),
+            Color::WHITE,
+            raster.rasterize(old.display_list(), Color::WHITE, &masks),
+        )
+        .unwrap();
+        let damage = new.damage_from(&old);
+        assert!(!damage.is_full_repaint());
+        assert_eq!(
+            new.tiles_for_damage(&damage, PhysicalPoint::default())
+                .unwrap()
+                .len(),
+            1
+        );
+        for provider in [&masks, &StableMasks(2, 250)] {
+            let partial = raster
+                .rasterize_request(
+                    RasterRequest::new(&new, Color::WHITE, provider)
+                        .with_retained_damage(&retained, &damage),
+                    &NoRasterCancellation,
+                )
+                .unwrap();
+            let full = raster.rasterize(new.display_list(), Color::WHITE, provider);
+            assert_eq!(partial, full);
+        }
     }
 
     #[test]

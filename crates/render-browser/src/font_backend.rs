@@ -1122,7 +1122,10 @@ struct FontState {
     generation: u64,
 }
 
+static NEXT_RETAINED_FONT_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct SystemFontBackend {
+    retained_backend_id: u64,
     /// The installed faces. Immutable after `load`, so it needs no lock and the
     /// `local()` lookup it serves is available while a table is being rebuilt.
     installed: Arc<InstalledFaces>,
@@ -1201,6 +1204,7 @@ impl SystemFontBackend {
                 loaded,
                 generation: 1,
             }),
+            retained_backend_id: NEXT_RETAINED_FONT_BACKEND_ID.fetch_add(1, Ordering::Relaxed),
             published_generation: AtomicU64::new(1),
             instances: RwLock::new(HashMap::new()),
             glyph_cache: Mutex::new(HashMap::new()),
@@ -1224,6 +1228,7 @@ impl SystemFontBackend {
                 loaded,
                 generation: 1,
             }),
+            retained_backend_id: NEXT_RETAINED_FONT_BACKEND_ID.fetch_add(1, Ordering::Relaxed),
             published_generation: AtomicU64::new(1),
             instances: RwLock::new(HashMap::new()),
             glyph_cache: Mutex::new(HashMap::new()),
@@ -1911,6 +1916,12 @@ impl TextShaper for SystemFontBackend {
 }
 
 impl GlyphMaskProvider for SystemFontBackend {
+    fn retained_mask_epoch(&self) -> Option<(u64, u64)> {
+        // A published generation fixes a run's resolved face table; a
+        // different backend or document-font publication forces full paint.
+        Some((self.retained_backend_id, self.generation()))
+    }
+
     fn mask(&self, font: FontInstanceId, glyph: GlyphId, font_size: f32) -> Option<GlyphMask> {
         self.shared_mask(font, glyph, font_size)
             .map(|mask| (*mask).clone())
