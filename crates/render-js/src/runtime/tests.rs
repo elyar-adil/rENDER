@@ -5166,7 +5166,10 @@ fn string_prototype_symbol_iterator_yields_an_iterator_object() {
                 var spread = [...'ab'];
                 results.push(spread.join('-'));
                 var chain = Object.getPrototypeOf(Object.getPrototypeOf(iterator));
-                results.push(chain === Object.prototype);
+                // StringIteratorPrototype is the concrete next holder; the
+                // shared IteratorPrototype is exactly one layer above it.
+                results.push(chain === Iterator.prototype &&
+                             Object.getPrototypeOf(chain) === Object.prototype);
                 results.join(',');
             ",
         )

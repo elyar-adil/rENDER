@@ -2250,6 +2250,21 @@ impl Solver<'_> {
                             child_source,
                         )
                 }
+            } else if horizontal
+                && !child_is_atomic
+                && self.float_side(child) != render_css::properties::Float::None
+            {
+                // A floated block inside an intrinsically measured flex item
+                // occupies its entire margin box, not just its content width.
+                // Atomic inlines already returned an outer contribution.
+                // Direct flex items ignore float and take the is_flex path.
+                let child_node = self.formatting.get(child);
+                let child_source = child_node.and_then(|node| node.source);
+                let child_style = child_node
+                    .and_then(|node| node.style_source)
+                    .and_then(|source| self.styles.get(&source))
+                    .cloned();
+                child_size + self.flex_outer_extras(child_style.as_ref(), true, basis, child_source)
             } else if !horizontal {
                 // A block container's intrinsic height is the sum of its
                 // children's *outer* heights. A padded title line inside a

@@ -3389,16 +3389,14 @@ impl JsRuntime {
         // No script can observe this intermediate object. Preserve the charges
         // for the call and the done/value reads, and keep custom next observable.
         if matches!(
-            self.realm.host_ref(next),
-            Some(ObjectHost::NativeFunction(NativeFunction::IteratorHostNext))
-        ) && matches!(
-            self.realm.host_ref(iterator),
-            Some(ObjectHost::CollectionIterator { .. })
+            (self.realm.host_ref(next), self.realm.host_ref(iterator)),
+            (Some(ObjectHost::NativeFunction(NativeFunction::IteratorHostNext(expected))),
+             Some(ObjectHost::CollectionIterator {kind, ..})) if expected == kind
         ) && self.realm.object_realm(next) == self.realm.current_realm()
         {
             self.consume_step()?;
             self.check_call_depth()?;
-            let Some(ObjectHost::CollectionIterator { source, index }) =
+            let Some(ObjectHost::CollectionIterator { source, index, .. }) =
                 self.realm.host_mut(iterator)
             else {
                 unreachable!()
@@ -7109,18 +7107,6 @@ impl JsRuntime {
             (Some(ObjectHost::RegExp(_)), "exec") => Some(NativeFunction::RegExpExec),
             (Some(ObjectHost::RegExp(_)), "test") => Some(NativeFunction::RegExpTest),
             (Some(ObjectHost::RegExp(_)), "toString") => Some(NativeFunction::RegExpToString),
-            (Some(ObjectHost::CollectionIterator { .. }), "next") => {
-                Some(NativeFunction::CollectionIteratorNext)
-            }
-            (Some(ObjectHost::ArrayIterator { .. }), "next") => {
-                Some(NativeFunction::ArrayIteratorNext)
-            }
-            (Some(ObjectHost::IteratorHelper(_)), "next") => {
-                Some(NativeFunction::IteratorHelperNext)
-            }
-            (Some(ObjectHost::IteratorHelper(_)), "return") => {
-                Some(NativeFunction::IteratorHelperReturn)
-            }
             (Some(ObjectHost::StringPrimitive(_)), name) => string_method_native(name),
             (Some(ObjectHost::Blob { .. }), "text") => Some(NativeFunction::BlobText),
             (Some(ObjectHost::Blob { .. }), "arrayBuffer") => Some(NativeFunction::BlobArrayBuffer),

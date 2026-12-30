@@ -174,6 +174,7 @@ impl PropertyRegistry {
             ("transition-delay", "0s"),
             ("transition-behavior", "normal"),
             ("background-color", "transparent"),
+            ("box-shadow", "none"),
             ("background-image", "none"),
             ("background-repeat", "repeat"),
             ("background-position", "0% 0%"),
@@ -513,11 +514,12 @@ impl ComputedStyle {
     /// reach CSSOM and painting; the layout host may reuse geometry only after
     /// separately proving DOM structure, resource and viewport equivalence.
     #[must_use]
-    pub fn equivalent_except_paint_colors(&self, previous: &Self) -> bool {
+    pub fn equivalent_except_paint_properties(&self, previous: &Self) -> bool {
         fn paint_only(name: &str) -> bool {
-            matches!(name, "color" | "background-color")
+            // Box shadows contribute ink overflow, not layout/scrollable overflow.
+            matches!(name, "color" | "background-color" | "box-shadow")
         }
-        fn same_except_colors<T: PartialEq>(
+        fn same_except_paint<T: PartialEq>(
             left: &BTreeMap<String, T>,
             right: &BTreeMap<String, T>,
         ) -> bool {
@@ -536,10 +538,10 @@ impl ComputedStyle {
                 .iter()
                 .filter(|name| !paint_only(name))
                 .eq(previous.specified.iter().filter(|name| !paint_only(name)))
-            && same_except_colors(&self.properties, &previous.properties)
-            && same_except_colors(&self.typed_properties, &previous.typed_properties)
-            && same_except_colors(&self.inherited_properties, &previous.inherited_properties)
-            && same_except_colors(
+            && same_except_paint(&self.properties, &previous.properties)
+            && same_except_paint(&self.typed_properties, &previous.typed_properties)
+            && same_except_paint(&self.inherited_properties, &previous.inherited_properties)
+            && same_except_paint(
                 &self.inherited_typed_properties,
                 &previous.inherited_typed_properties,
             )

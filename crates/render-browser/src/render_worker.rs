@@ -1183,6 +1183,300 @@ mod tests {
             "the physical surface contains the painted text"
         );
     }
+    /// Drive the real native worker at deterministic animation sample times,
+    /// comparing each retained frame against a fresh complete raster.  The
+    /// CSS animation itself (not a sequence of scripted style mutations)
+    /// changes the blur, spread, offset, hue, and alpha.
+    #[test]
+    fn native_shadow_keyframes_reuse_layout_and_match_full_raster() {
+        check_native_shadow_keyframes(true);
+    }
+
+    #[test]
+    fn native_shadow_keyframes_restore_unsampled_style_when_animation_ends() {
+        check_native_shadow_keyframes(false);
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the native oracle covers stable samples, animation end and real DOM invalidation"
+    )]
+    fn check_native_shadow_keyframes(keeps_fill: bool) {
+        let fonts = SystemFontBackend::load().expect("system fonts");
+        let loader = DocumentFontLoader::new();
+        let html = r"<!doctype html><style>
+            html,body{margin:0;background:white}
+            .card{position:absolute;width:100px;height:50px;background:#eee;border-radius:8px;overflow:hidden}
+            #moving{left:30px;top:40px;animation:shadow 1s linear both}
+            #static{left:440px;top:270px;box-shadow:2px 4px 8px rgba(0,0,0,.2)}
+            @keyframes shadow {
+              from{box-shadow:1px 2px 4px 0px rgba(10,20,30,.15)}
+              to{box-shadow:6px 8px 16px 3px rgba(30,40,60,.5)}
+            }
+            </style><div class=card id=moving>Moving</div><div class=card id=static>Static</div>";
+        let document = if keeps_fill {
+            Document::parse(html)
+        } else {
+            Document::parse(&html.replace(
+                "animation:shadow 1s linear both",
+                "box-shadow:1px 2px 4px 0px rgba(10,20,30,.15);animation:shadow 1s linear",
+            ))
+        };
+        let base_identity = RenderIdentity {
+            tab_id: 1,
+            generation: 1,
+            document_serial: 1,
+            dom_revision: 1,
+            element_scroll_generation: 0,
+            viewport: RenderViewport {
+                width: 640,
+                height: 400,
+            },
+            scroll_offset: RenderOffset { x: 0.0, y: 0.0 },
+            device_scale: 2.0,
+            external_styles_generation: 0,
+            animation_time_millis: 0,
+            dark_mode: false,
+        };
+        let make_payload = || FullPageRenderPayload {
+            previous_layout: None,
+            retained_raster: None,
+            retain_raster: true,
+            document: document.clone(),
+            base_url: Url::parse("https://example.test/shadow-animation.html").unwrap(),
+            document_serial: 1,
+            external_style_sheets: ExternalStyleSheets::default(),
+            style_batch: None,
+            font_resources: Arc::new(HashMap::new()),
+            discover_external_styles: false,
+            images: ImageResources::default(),
+            interaction: InteractionState::default(),
+            transition_state: TransitionState::default(),
+            frame_documents: BTreeMap::default(),
+            element_scroll_offsets: BTreeMap::default(),
+        };
+        let render = |identity, payload| {
+            process_page_render(
+                RenderJob {
+                    identity,
+                    source_snapshot: Arc::from("shadow-animation"),
+                    payload: PageRenderPayload::Full(Box::new(payload)),
+                },
+                &RenderCancellation::default(),
+                &fonts,
+                &loader,
+            )
+            .expect("frame")
+        };
+        // Warm the font publication and capture a stable initial retained scene.
+        let first = render(base_identity, make_payload());
+        let mut warm = make_payload();
+        warm.previous_layout = first.retained_layout.clone();
+        let mut previous = render(base_identity, warm);
+        assert!(
+            previous.retained_raster.is_some(),
+            "initial shadow scene retained"
+        );
+        let initial = previous.frame.clone();
+        for (i, time) in [250, 500, 750, 1000].into_iter().enumerate() {
+            let identity = RenderIdentity {
+                animation_time_millis: time,
+                generation: u64::try_from(i).unwrap() + 2,
+                ..base_identity
+            };
+            let mut full_payload = make_payload();
+            full_payload.retain_raster = false;
+            let full = render(identity, full_payload);
+            let mut retained_payload = make_payload();
+            retained_payload.previous_layout = previous.retained_layout.clone();
+            retained_payload.retained_raster = previous.retained_raster.clone();
+            let partial = render(identity, retained_payload);
+            assert_ne!(partial.frame, previous.frame, "animation actually advanced");
+            assert_eq!(
+                partial.frame, full.frame,
+                "exact native CSS sample at {time}ms"
+            );
+            assert_eq!(partial.geometry, full.geometry, "sample geometry");
+            assert!(partial.layout_reused, "shadow animation must not relayout");
+            assert_eq!(
+                partial.style_reused_roots,
+                Some(0),
+                "unchanged keyframe sample can reuse the unanimated cascade"
+            );
+            assert!(
+                partial
+                    .retained_raster_tiles
+                    .is_some_and(|tiles| tiles > 0 && tiles < 100),
+                "only changed shadow tiles should render at {time}ms"
+            );
+            if !keeps_fill && time == 1000 {
+                assert_eq!(
+                    partial.frame, initial,
+                    "no-fill keyframe restores base style"
+                );
+            }
+            previous = partial;
+        }
+        let mut changed = make_payload();
+        let node = changed
+            .document
+            .dom()
+            .nodes()
+            .find_map(|(id, _)| {
+                (changed.document.dom().attribute(id, "id").ok().flatten() == Some("static"))
+                    .then_some(id)
+            })
+            .expect("static card");
+        changed
+            .document
+            .dom_mut()
+            .set_attribute(node, "style", "width:130px;background:red")
+            .unwrap();
+        let identity = RenderIdentity {
+            generation: 7,
+            dom_revision: 2,
+            animation_time_millis: 1001,
+            ..base_identity
+        };
+        let mut full_payload = changed.clone();
+        full_payload.retain_raster = false;
+        let full = render(identity, full_payload);
+        changed.previous_layout = previous.retained_layout;
+        changed.retained_raster = previous.retained_raster;
+        let actual = render(identity, changed);
+        assert_ne!(actual.frame, previous.frame);
+        assert_eq!(
+            actual.frame, full.frame,
+            "mutation must not reuse stale animation styles"
+        );
+        assert_eq!(actual.geometry, full.geometry);
+        assert!(
+            actual.style_reused_roots.is_none(),
+            "DOM mutation invalidates animation proof"
+        );
+    }
+    #[test]
+    #[ignore = "paired native-worker performance measurement; run both fresh-process arms"]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the benchmark assembles the same full worker inputs in each arm"
+    )]
+    fn native_shadow_animation_feed_performance() {
+        use std::fmt::Write as _;
+        let arm = std::env::var("RENDER_SHADOW_ANIMATION_FEED_ARM").expect("full or retained");
+        assert!(matches!(arm.as_str(), "full" | "retained"));
+        let fonts = SystemFontBackend::load().expect("system fonts");
+        let loader = DocumentFontLoader::new();
+        let mut html = r"<!doctype html><meta charset=utf-8><style>
+            html,body{margin:0;background:#e9edf3;min-height:1400px}
+            .card{position:absolute;width:260px;height:122px;background:#fff;border-radius:12px;
+              overflow:hidden;font:16px sans-serif;color:#29384d;box-shadow:1px 3px 12px rgba(0,0,0,.16)}
+            .card h2{margin:9px 14px;font-size:18px}.card p{margin:7px 14px;line-height:23px}
+            #card5{animation:shadow 1s linear both}
+            @keyframes shadow {
+              from{box-shadow:1px 3px 12px rgba(0,0,0,.16)}
+              to{box-shadow:6px 8px 19px 3px rgba(30,40,60,.5)}
+            }</style>".to_owned();
+        for n in 0..32 {
+            let x = 18 + (n % 4) * 292;
+            let y = 18 + (n / 4) * 156;
+            write!(html, "<article class=card id=card{n} style='left:{x}px;top:{y}px'><h2>News item {n}</h2><p>真实网页卡片 · repeated text<br>Overflow and shadow coverage</p></article>").unwrap();
+        }
+        let document = Document::parse(&html);
+        let base_identity = RenderIdentity {
+            tab_id: 1,
+            generation: 1,
+            document_serial: 1,
+            dom_revision: 1,
+            element_scroll_generation: 0,
+            viewport: RenderViewport {
+                width: 1180,
+                height: 690,
+            },
+            scroll_offset: RenderOffset { x: 0.0, y: 0.0 },
+            device_scale: 2.0,
+            external_styles_generation: 0,
+            animation_time_millis: 0,
+            dark_mode: false,
+        };
+        let make_payload = || FullPageRenderPayload {
+            previous_layout: None,
+            retained_raster: None,
+            retain_raster: true,
+            document: document.clone(),
+            base_url: Url::parse("https://example.test/feed-animation.html").unwrap(),
+            document_serial: 1,
+            external_style_sheets: ExternalStyleSheets::default(),
+            style_batch: None,
+            font_resources: Arc::new(HashMap::new()),
+            discover_external_styles: false,
+            images: ImageResources::default(),
+            interaction: InteractionState::default(),
+            transition_state: TransitionState::default(),
+            frame_documents: BTreeMap::default(),
+            element_scroll_offsets: BTreeMap::default(),
+        };
+        let render = |identity, payload| {
+            process_page_render(
+                RenderJob {
+                    identity,
+                    source_snapshot: Arc::from("animation-feed"),
+                    payload: PageRenderPayload::Full(Box::new(payload)),
+                },
+                &RenderCancellation::default(),
+                &fonts,
+                &loader,
+            )
+            .expect("native frame")
+        };
+        let first = render(base_identity, make_payload());
+        let mut warm = make_payload();
+        warm.previous_layout = first.retained_layout.clone();
+        let mut previous = render(base_identity, warm);
+        assert!(previous.retained_raster.is_some());
+        for (n, time) in [125, 250, 375, 500, 625, 750].into_iter().enumerate() {
+            let identity = RenderIdentity {
+                animation_time_millis: time,
+                generation: u64::try_from(n).unwrap() + 2,
+                ..base_identity
+            };
+            let mut payload = make_payload();
+            if arm == "retained" {
+                payload.previous_layout = previous.retained_layout.clone();
+                payload.retained_raster = previous.retained_raster.clone();
+            } else {
+                payload.retain_raster = false;
+            }
+            let start = std::time::Instant::now();
+            let frame = render(identity, payload);
+            let elapsed = start.elapsed();
+            assert_ne!(frame.frame, previous.frame);
+            assert_eq!(frame.frame.len(), 3_256_800);
+            if arm == "retained" {
+                assert!(frame.layout_reused);
+                assert_eq!(frame.style_reused_roots, Some(0));
+                assert!(
+                    frame
+                        .retained_raster_tiles
+                        .is_some_and(|tiles| tiles > 0 && tiles < 100)
+                );
+            } else {
+                assert!(frame.retained_raster_tiles.is_none());
+            }
+            let hash = frame
+                .frame
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, &pixel| {
+                    (hash ^ u64::from(pixel)).wrapping_mul(0x100_0000_01b3)
+                });
+            eprintln!(
+                "NATIVE_KEYFRAME_FEED arm={arm} frame={n} elapsed_us={} pixels={} hash={hash:016x}",
+                elapsed.as_micros(),
+                frame.frame.len()
+            );
+            previous = frame;
+        }
+    }
 }
 
 #[cfg(test)]

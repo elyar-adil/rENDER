@@ -402,6 +402,9 @@ pub(crate) fn interpolate_property(
     to: &str,
     progress: f32,
 ) -> Option<String> {
+    if property.eq_ignore_ascii_case("box-shadow") {
+        return interpolate_box_shadows(from, to, progress);
+    }
     if property.eq_ignore_ascii_case("transform")
         && let Some(value) = interpolate_transform(from, to, progress)
     {
@@ -410,6 +413,208 @@ pub(crate) fn interpolate_property(
     let from = normalize_zero_length(property, from);
     let to = normalize_zero_length(property, to);
     interpolate(&from, &to, progress)
+}
+
+// CSS Backgrounds 3: pair shadow lists in order, padding the shorter
+// list with a transparent zero shadow matching the other layer's inset flag.
+// The currently painted geometry accepts pixel lengths. Keep other units
+// discrete until the used-value shadow parser supports their resolution.
+#[derive(Clone)]
+struct AnimatedBoxShadow {
+    lengths: [f32; 4],
+    color: CssColor,
+    inset: bool,
+}
+
+impl AnimatedBoxShadow {
+    fn transparent(inset: bool) -> Self {
+        Self {
+            lengths: [0.0; 4],
+            color: CssColor::Srgb {
+                red: 0,
+                green: 0,
+                blue: 0,
+                alpha: 0.0,
+            },
+            inset,
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        let mut shadow = Self::transparent(false);
+        shadow.color = CssColor::CurrentColor;
+        let mut seen_color = false;
+        let mut count = 0;
+        for token in shadow_tokens(value)? {
+            if token.eq_ignore_ascii_case("inset") {
+                if shadow.inset {
+                    return None;
+                }
+                shadow.inset = true;
+            } else if let Some(Ok(TypedPropertyValue::Color(color))) =
+                parse_typed_property("color", token)
+            {
+                if seen_color {
+                    return None;
+                }
+                shadow.color = color;
+                seen_color = true;
+            } else {
+                let token = token.to_ascii_lowercase();
+                let length = if let Some(px) = token.strip_suffix("px") {
+                    px.parse::<f32>().ok()?
+                } else {
+                    // Only unitless zero is a valid CSS length.
+                    let zero = token.parse::<f32>().ok()?;
+                    if zero != 0.0 {
+                        return None;
+                    }
+                    zero
+                };
+                if !length.is_finite() || count == 4 {
+                    return None;
+                }
+                shadow.lengths[count] = length;
+                count += 1;
+            }
+        }
+        if count < 2 || shadow.lengths[2] < 0.0 {
+            return None;
+        }
+        Some(shadow)
+    }
+}
+
+// Split only top-level whitespace, preserving nested color functions.
+fn shadow_tokens(value: &str) -> Option<Vec<&str>> {
+    let mut start = None;
+    let mut depth = 0_u32;
+    let mut tokens = Vec::new();
+    for (index, ch) in value.char_indices() {
+        if ch == '(' {
+            depth = depth.checked_add(1)?;
+        } else if ch == ')' {
+            depth = depth.checked_sub(1)?;
+        }
+        if ch.is_ascii_whitespace() && depth == 0 {
+            if let Some(begin) = start.take() {
+                tokens.push(&value[begin..index]);
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    if let Some(begin) = start {
+        tokens.push(&value[begin..]);
+    }
+    Some(tokens)
+}
+
+fn parse_box_shadow_list(value: &str) -> Option<Vec<AnimatedBoxShadow>> {
+    if value.trim().eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    let mut layers = Vec::new();
+    let mut start = 0;
+    let mut depth = 0_u32;
+    for (index, ch) in value.char_indices() {
+        match ch {
+            '(' => depth = depth.checked_add(1)?,
+            ')' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                layers.push(AnimatedBoxShadow::parse(value[start..index].trim())?);
+                if layers.len() >= 64 {
+                    return None;
+                }
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    layers.push(AnimatedBoxShadow::parse(value[start..].trim())?);
+    Some(layers)
+}
+
+fn shadow_color(from: &CssColor, to: &CssColor, progress: f32) -> Option<String> {
+    use crate::color::{ColorSpace, HueMethod, mix_colors, resolve_absolute, rgba_to_css};
+    if from == to {
+        return Some(from.to_css());
+    }
+    let progress = progress.clamp(0.0, 1.0);
+    if let (Some(a), Some(b)) = (resolve_absolute(from), resolve_absolute(to)) {
+        // Legacy sRGB colors interpolate premultiplied by alpha. In
+        // particular a transparent padding layer keeps the visible hue.
+        return Some(
+            rgba_to_css(mix_colors(
+                ColorSpace::Srgb,
+                HueMethod::Shorter,
+                a,
+                b,
+                1.0 - progress,
+                progress,
+                1.0,
+            ))
+            .to_css(),
+        );
+    }
+    // Keep context-dependent colors for paint-time resolution rather
+    // than guessing the element's current color during interpolation.
+    let value = format!(
+        "color-mix(in srgb, {} {}%, {} {}%)",
+        from.to_css(),
+        format_number(f64::from((1.0 - progress) * 100.0)),
+        to.to_css(),
+        format_number(f64::from(progress * 100.0))
+    );
+    match parse_typed_property("color", &value) {
+        Some(Ok(TypedPropertyValue::Color(color))) => Some(color.to_css()),
+        _ => None,
+    }
+}
+
+fn interpolate_box_shadows(from: &str, to: &str, progress: f32) -> Option<String> {
+    let from = parse_box_shadow_list(from)?;
+    let to = parse_box_shadow_list(to)?;
+    let count = from.len().max(to.len());
+    if count == 0 {
+        return Some("none".to_owned());
+    }
+    let mut output = Vec::with_capacity(count);
+    for i in 0..count {
+        let left = from
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| AnimatedBoxShadow::transparent(to[i].inset));
+        let right = to
+            .get(i)
+            .cloned()
+            .unwrap_or_else(|| AnimatedBoxShadow::transparent(from[i].inset));
+        if left.inset != right.inset {
+            return None;
+        }
+        let mut lengths = [0.0; 4];
+        for (j, length) in lengths.iter_mut().enumerate() {
+            *length = left.lengths[j] + (right.lengths[j] - left.lengths[j]) * progress;
+        }
+        lengths[2] = lengths[2].max(0.0);
+        let color = shadow_color(&left.color, &right.color, progress)?;
+        output.push(format!(
+            "{}{}px {}px {}px {}px {}",
+            if left.inset { "inset " } else { "" },
+            format_number(f64::from(lengths[0])),
+            format_number(f64::from(lengths[1])),
+            format_number(f64::from(lengths[2])),
+            format_number(f64::from(lengths[3])),
+            color
+        ));
+    }
+    Some(output.join(", "))
 }
 
 /// CSS computes a unitless zero length as `0`, while the other endpoint often
@@ -695,6 +900,31 @@ mod tests {
             value: value.to_owned(),
             important: false,
         }
+    }
+
+    #[test]
+    fn shadow_lists_pair_geometry_and_premultiplied_color() {
+        let half = |from, to| interpolate_property("box-shadow", from, to, 0.5);
+        assert_eq!(
+            half("none", "0 8px 12px 2px red").as_deref(),
+            Some("0px 4px 6px 1px rgba(255, 0, 0, 0.5)")
+        );
+        assert_eq!(
+            half("inset 0 4px blue", "inset 2px 8px 6px -2px blue").as_deref(),
+            Some("inset 1px 6px 3px -1px rgb(0, 0, 255)")
+        );
+        assert_eq!(
+            half("0 0 red", "0 0 blue, inset 4px 6px 2px red").as_deref(),
+            Some("0px 0px 0px 0px rgb(128, 0, 128), inset 2px 3px 1px 0px rgba(255, 0, 0, 0.5)")
+        );
+        assert!(half("inset 0 0 red", "0 0 blue").is_none());
+        assert!(half("0 2em red", "0 4em blue").is_none());
+        assert!(half("0 0 red,", "0 0 blue").is_none());
+        assert!(half("0 0 -1px red", "0 0 blue").is_none());
+        assert_eq!(
+            half("0 4px", "0 8px").as_deref(),
+            Some("0px 6px 0px 0px currentcolor")
+        );
     }
 
     #[test]

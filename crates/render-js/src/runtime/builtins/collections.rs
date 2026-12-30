@@ -22,6 +22,7 @@ use crate::runtime::convert::same_value_zero;
 use crate::value::CollectionKind;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
+use crate::value::SourceIteratorKind;
 use crate::value::{CollectionIndex, CollectionKey};
 use render_dom::Dom;
 
@@ -134,7 +135,6 @@ impl JsRuntime {
             NativeFunction::CollectionSize(brand) => self.collection_size(receiver, brand),
             NativeFunction::CollectionSpecies => Ok(JsValue::Object(receiver)),
             NativeFunction::MapGroupBy => self.map_group_by(dom, arguments),
-            NativeFunction::CollectionIteratorNext => self.collection_iterator_next(receiver),
             NativeFunction::CollectionUnion
             | NativeFunction::CollectionIntersection
             | NativeFunction::CollectionDifference
@@ -675,7 +675,14 @@ impl JsRuntime {
         self.transient_roots.truncate(pinned);
         let values = built?;
         self.ensure_heap_capacity(1)?;
-        Ok(JsValue::Object(self.realm.collection_iterator(values)))
+        let kind = if brand.is_map() {
+            SourceIteratorKind::Map
+        } else {
+            SourceIteratorKind::Set
+        };
+        Ok(JsValue::Object(
+            self.realm.collection_iterator(kind, values),
+        ))
     }
 
     /// The values a keys, values or entries iterator yields, in insertion order.
@@ -704,15 +711,22 @@ impl JsRuntime {
     pub(in crate::runtime) fn collection_iterator_next(
         &mut self,
         receiver: ObjectId,
+        kind: SourceIteratorKind,
     ) -> Result<JsValue, JsError> {
         let value = {
-            let Some(ObjectHost::CollectionIterator { source, index }) =
-                self.realm.host_mut(receiver)
+            let Some(ObjectHost::CollectionIterator {
+                kind: actual_kind,
+                source,
+                index,
+            }) = self.realm.host_mut(receiver)
             else {
                 return Err(JsError::type_error(
                     "incompatible collection iterator receiver",
                 ));
             };
+            if *actual_kind != kind {
+                return Err(JsError::type_error("incompatible iterator receiver"));
+            }
             source.advance(index)
         };
         self.ensure_heap_capacity(1)?;
