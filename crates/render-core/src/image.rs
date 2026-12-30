@@ -966,11 +966,23 @@ pub fn decode_image(
             "decoded dimensions differ from header dimensions".to_owned(),
         ));
     }
-    let pixels = decoded
-        .pixels()
-        .map(|pixel| Color::rgba(pixel[0], pixel[1], pixel[2], pixel[3]))
-        .collect();
-    DecodedImage::from_pixels(width, height, pixels)
+    DecodedImage::from_pixels(width, height, owned_rgba8_colors(decoded.into_raw()))
+}
+
+/// `ImageBuffer` owns tightly packed straight-alpha RGBA8. `Color` is `repr(C)`,
+/// four u8 channels, alignment 1 and contains no invalid bit patterns.
+/// Preserve the decoder's allocation when its capacity can be represented
+/// as whole colors; unusual allocator/codec capacities fall back to the
+/// same channel-wise conversion. No handwritten unsafe cast.
+fn owned_rgba8_colors(rgba: Vec<u8>) -> Vec<Color> {
+    bytemuck::allocation::try_cast_vec::<u8, Color>(rgba).unwrap_or_else(|(_, bytes)| {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| Color::rgba(pixel[0], pixel[1], pixel[2], pixel[3]))
+            .collect()
+    })
 }
 
 fn enforce_dimensions(
@@ -1926,6 +1938,25 @@ mod tests {
             pending.extend(dom.children(node).unwrap_or_default().iter().rev());
         }
         panic!("missing test element #{id}");
+    }
+
+    #[test]
+    fn owned_rgba8_conversion_preserves_allocation_and_exact_channels() {
+        let rgba = vec![1, 2, 3, 4, 251, 252, 253, 254];
+        let address = rgba.as_ptr();
+        let colors = super::owned_rgba8_colors(rgba);
+        assert_eq!(colors.as_ptr().cast::<u8>(), address);
+        assert_eq!(
+            colors,
+            [Color::rgba(1, 2, 3, 4), Color::rgba(251, 252, 253, 254)]
+        );
+
+        let mut unusual = Vec::with_capacity(5);
+        unusual.extend([11, 22, 33, 44]);
+        assert_eq!(
+            super::owned_rgba8_colors(unusual),
+            [Color::rgba(11, 22, 33, 44)]
+        );
     }
 
     #[test]

@@ -3,7 +3,8 @@
 use crate::css::color::{Rgba, SpaceColor, mix_space_colors};
 use crate::css::properties::CssColor;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Color {
     pub red: u8,
     pub green: u8,

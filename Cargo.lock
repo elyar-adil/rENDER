@@ -2311,6 +2311,7 @@ name = "render-core"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "bytemuck",
  "cssparser",
  "encoding_rs",
  "entities",
