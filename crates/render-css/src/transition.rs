@@ -180,10 +180,7 @@ pub fn sample_transitions_in_rendered_document(
         // `ComputedStyle` is a handful of refcount bumps; materializing the
         // transition plan would split five value lists and allocate a string
         // per candidate property.
-        let may_transition = !node_state.active.is_empty()
-            || style
-                .get("transition-duration")
-                .is_some_and(|value| duration_list_has_positive(value.css_text()));
+        let may_transition = !node_state.active.is_empty() || may_start_transition(style);
         if !may_transition {
             node_state.previous = style.clone();
             continue;
@@ -646,6 +643,16 @@ fn time_list(text: &str) -> Vec<f32> {
         .iter()
         .filter_map(|value| parse_time(value))
         .collect()
+}
+
+/// A new transition uses its after-change style's duration (CSS
+/// Transitions 2 §3). A starting style cannot make a zero-duration
+/// after-change style animate, even if it declares a duration itself.
+#[must_use]
+pub fn may_start_transition(style: &ComputedStyle) -> bool {
+    style
+        .get("transition-duration")
+        .is_some_and(|value| duration_list_has_positive(value.css_text()))
 }
 
 /// Whether a `transition-duration` list contains a positive time.

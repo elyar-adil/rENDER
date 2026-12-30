@@ -117,18 +117,7 @@ impl NumericValue {
 /// unsupported unit or function, or needs a percentage/font metric that is not
 /// present in the supplied context.
 pub fn resolve_length_expr(input: &str, context: &LengthContext) -> Result<f64, CssValueError> {
-    let mut parser = Parser::new(input, context);
-    parser.skip_whitespace_and_comments()?;
-    if parser.is_eof() {
-        return Err(parser.error("expected a CSS length"));
-    }
-
-    let result = parser.parse_sum()?;
-    parser.skip_whitespace_and_comments()?;
-    if !parser.is_eof() {
-        return Err(parser.error("unexpected trailing input"));
-    }
-
+    let result = resolve_numeric_expr(input, context)?;
     match result.kind {
         NumericKind::Length => Ok(result.value),
         NumericKind::Number if result.value == 0.0 => Ok(0.0),
@@ -137,6 +126,44 @@ pub fn resolve_length_expr(input: &str, context: &LengthContext) -> Result<f64, 
             "a non-zero unitless number is not a CSS length",
         )),
     }
+}
+
+/// Resolve a line-height math expression. A length or percentage resolves
+/// in pixels; a unitless number multiplies the element font size.
+/// # Errors
+/// Returns an error for invalid dimensions or missing required metrics.
+pub fn resolve_line_height_expr(
+    input: &str,
+    context: &LengthContext,
+) -> Result<f64, CssValueError> {
+    let result = resolve_numeric_expr(input, context)?;
+    let used = match result.kind {
+        NumericKind::Length => result.value,
+        NumericKind::Number => result.value * context.em_base,
+    };
+    if used.is_finite() {
+        // CSS math functions clamp to the property's non-negative range.
+        Ok(used.max(0.0))
+    } else {
+        Err(CssValueError::at(0, "non-finite line height"))
+    }
+}
+
+fn resolve_numeric_expr(
+    input: &str,
+    context: &LengthContext,
+) -> Result<NumericValue, CssValueError> {
+    let mut parser = Parser::new(input, context);
+    parser.skip_whitespace_and_comments()?;
+    if parser.is_eof() {
+        return Err(parser.error("expected a CSS numeric value"));
+    }
+    let result = parser.parse_sum()?;
+    parser.skip_whitespace_and_comments()?;
+    if !parser.is_eof() {
+        return Err(parser.error("unexpected trailing input"));
+    }
+    Ok(result)
 }
 
 struct Parser<'a> {
@@ -689,5 +716,35 @@ mod tests {
         assert!(resolve_length_expr("calc(10px / 0)", &context()).is_err());
         assert!(resolve_length_expr("calc(10px + 2px", &context()).is_err());
         assert!(resolve_length_expr("calc(10px +/* broken)", &context()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod line_height_math_tests {
+    use super::*;
+
+    #[test]
+    fn line_height_math_respects_numeric_dimension() {
+        let context = LengthContext {
+            percentage_base: Some(16.0),
+            em_base: 16.0,
+            rem_base: 20.0,
+            ..LengthContext::default()
+        };
+        for (expression, expected) in [
+            ("calc(16px * 1.625)", 26.0),
+            ("calc(1.5 / 1)", 24.0),
+            ("calc(125% + 3px)", 23.0),
+            ("clamp(20px, calc(1em + 8px), 28px)", 24.0),
+            ("calc(1rem + 4px)", 24.0),
+            ("calc(1px - 2px)", 0.0),
+        ] {
+            assert!(
+                (resolve_line_height_expr(expression, &context).unwrap() - expected).abs() < 0.0001,
+                "{expression}"
+            );
+        }
+        assert!(resolve_line_height_expr("calc(1px * 2px)", &context).is_err());
+        assert!(resolve_length_expr("calc(1.5 / 1)", &context).is_err());
     }
 }
