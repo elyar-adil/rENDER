@@ -174,6 +174,7 @@ impl PropertyRegistry {
             ("transition-delay", "0s"),
             ("transition-behavior", "normal"),
             ("background-color", "transparent"),
+            ("box-shadow", "none"),
             ("background-image", "none"),
             ("background-repeat", "repeat"),
             ("background-position", "0% 0%"),

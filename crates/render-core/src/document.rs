@@ -7566,6 +7566,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn css_shadow_animation_matches_static_intermediate_pixels() {
+        let animated = Document::parse(
+            r#"<!doctype html><style>
+            html,body{margin:0;background:white}
+            #box{position:absolute;left:24px;top:24px;width:50px;height:30px;
+                background:#ddd;border-radius:8px;animation:shadow 1s linear forwards}
+            @keyframes shadow{from{box-shadow:none}to{box-shadow:0 8px 12px 4px red}}
+            </style><div id=box></div>"#,
+        );
+        for (time, shadow) in [
+            (0.0, "none"),
+            (0.25, "0 2px 3px 1px rgba(255,0,0,.25)"),
+            (0.5, "0 4px 6px 2px rgba(255,0,0,.5)"),
+            (0.75, "0 6px 9px 3px rgba(255,0,0,.75)"),
+            (1.0, "0 8px 12px 4px red"),
+        ] {
+            let reference = Document::parse(&format!(
+                r#"<!doctype html><style>
+                html,body{{margin:0;background:white}}
+                #box{{position:absolute;left:24px;top:24px;width:50px;height:30px;
+                    background:#ddd;border-radius:8px;box-shadow:{shadow}}}
+                </style><div id=box></div>"#
+            ));
+            let actual = animated.render_reference(DocumentRenderOptions {
+                animation_time: time,
+                ..DocumentRenderOptions::default()
+            });
+            let expected = reference.render_reference(DocumentRenderOptions::default());
+            assert_eq!(
+                actual.raster.surface.pixels(),
+                expected.raster.surface.pixels(),
+                "shadow animation at {time}s must paint the exact static intermediate"
+            );
+        }
+    }
+
     /// CSS Conditional 5 §5.4: a `@keyframes` rule written inside a container
     /// query is a global, name-defining at-rule and is not constrained by the
     /// condition, so it animates even when no container matches it.
