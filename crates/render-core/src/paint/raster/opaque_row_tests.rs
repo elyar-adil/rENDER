@@ -157,15 +157,18 @@ fn full_coverage_rows_clips_and_cancellation_match_legacy_path() {
     let bounds = PhysicalRect::new(1.25, 0.75, 35.5, 25.5);
     let rect_clip = ClipRegion::rect(bounds);
     let mut rounded_clip = ClipRegion::rect(bounds);
-    rounded_clip.shapes[0] = ClipShape::RoundedRect {
-        rect: bounds,
-        radii: CornerRadii {
-            top_left: 4.5,
-            top_right: 7.0,
-            bottom_right: 3.0,
-            bottom_left: 5.5,
+    rounded_clip.set_shape(
+        0,
+        ClipShape::RoundedRect {
+            rect: bounds,
+            radii: CornerRadii {
+                top_left: 4.5,
+                top_right: 7.0,
+                bottom_right: 3.0,
+                bottom_left: 5.5,
+            },
         },
-    };
+    );
     let variants = [None, Some(rect_clip), Some(rounded_clip)];
     let rects = [
         PhysicalRect::new(0.0, 0.0, 41.0, 29.0),

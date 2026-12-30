@@ -1564,6 +1564,7 @@ enum StackingFrame {
 struct ClipRegion {
     rect: PhysicalRect,
     shapes: [ClipShape; MAX_CLIP_SHAPES],
+    normalized_radii: [CornerRadii; MAX_CLIP_SHAPES],
     shape_count: usize,
 }
 
@@ -1577,7 +1578,20 @@ impl ClipRegion {
         Self {
             rect,
             shapes: [ClipShape::Rect(rect); MAX_CLIP_SHAPES],
+            normalized_radii: [CornerRadii {
+                top_left: 0.0,
+                top_right: 0.0,
+                bottom_right: 0.0,
+                bottom_left: 0.0,
+            }; MAX_CLIP_SHAPES],
             shape_count: 1,
+        }
+    }
+
+    fn set_shape(&mut self, index: usize, shape: ClipShape) {
+        self.shapes[index] = shape;
+        if let ClipShape::RoundedRect { rect, radii } = shape {
+            self.normalized_radii[index] = normalize_radii(radii, rect);
         }
     }
 }
@@ -2329,7 +2343,7 @@ impl<'a> RasterState<'a> {
         let bounds = translate_rect(clip_shape_bounds(shape), offset);
         let translated = translate_clip_shape(shape, offset);
         let mut clip = ClipRegion::rect(bounds);
-        clip.shapes[0] = translated;
+        clip.set_shape(0, translated);
         clip.shape_count = 1;
         self.clips.push(
             combine_clip(self.current_clip().as_ref(), &clip)
@@ -2809,9 +2823,11 @@ fn combine_clip(first: Option<&ClipRegion>, second: &ClipRegion) -> Option<ClipR
         .unwrap_or_else(|| ClipRegion::rect(second.rect));
     if first.is_none() {
         combined.shapes[0] = second.shapes[0];
+        combined.normalized_radii[0] = second.normalized_radii[0];
         combined.shape_count = 1;
     } else if combined.shape_count < MAX_CLIP_SHAPES {
         combined.shapes[combined.shape_count] = second.shapes[0];
+        combined.normalized_radii[combined.shape_count] = second.normalized_radii[0];
         combined.shape_count += 1;
     }
     combined.rect = rect;
@@ -2819,17 +2835,34 @@ fn combine_clip(first: Option<&ClipRegion>, second: &ClipRegion) -> Option<ClipR
 }
 
 fn point_in_rounded_rect(rect: PhysicalRect, radii: CornerRadii, point: PhysicalPoint) -> bool {
-    if rect.size.width <= 0.0
+    if outside_rounded_rect(rect, point) {
+        return false;
+    }
+    point_in_rounded_rect_in_bounds(rect, normalize_radii(radii, rect), point)
+}
+
+fn point_in_normalized_rounded_rect(
+    rect: PhysicalRect,
+    radii: CornerRadii,
+    point: PhysicalPoint,
+) -> bool {
+    !outside_rounded_rect(rect, point) && point_in_rounded_rect_in_bounds(rect, radii, point)
+}
+
+fn outside_rounded_rect(rect: PhysicalRect, point: PhysicalPoint) -> bool {
+    rect.size.width <= 0.0
         || rect.size.height <= 0.0
         || point.x < rect.origin.x
         || point.y < rect.origin.y
         || point.x >= rect.right()
         || point.y >= rect.bottom()
-    {
-        return false;
-    }
+}
 
-    let radii = normalize_radii(radii, rect);
+fn point_in_rounded_rect_in_bounds(
+    rect: PhysicalRect,
+    radii: CornerRadii,
+    point: PhysicalPoint,
+) -> bool {
     let top_left = radii.top_left;
     let top_right = radii.top_right;
     let bottom_right = radii.bottom_right;
@@ -3234,20 +3267,71 @@ fn clip_coverage(clip: Option<&ClipRegion>, x: f32, y: f32) -> f32 {
             && cell_y < rect.bottom;
         return if inside { 1.0 } else { 0.0 };
     }
-    let samples = [0.125_f32, 0.375, 0.625, 0.875];
-    let mut covered = 0_u32;
-    for sample_y in samples {
-        for sample_x in samples {
-            let point = PhysicalPoint {
-                x: x.floor() + sample_x,
-                y: y.floor() + sample_y,
-            };
-            if (0..clip.shape_count).all(|index| clip_shape_contains(clip.shapes[index], point)) {
-                covered += 1;
+    let base_x = x.floor();
+    let base_y = y.floor();
+    let lo = PhysicalPoint {
+        x: base_x + CELL_SAMPLES[0],
+        y: base_y + CELL_SAMPLES[0],
+    };
+    let hi = PhysicalPoint {
+        x: base_x + CELL_SAMPLES[3],
+        y: base_y + CELL_SAMPLES[3],
+    };
+    let mut mask = u16::MAX;
+    for (index, shape) in clip.shapes[..clip.shape_count].iter().enumerate() {
+        // Test each shape against the same 16 points as the reference path.
+        // A whole cell on the straight portion of a rounded clip requires
+        // no point tests; intersect masks only at boundaries.
+        if let ClipShape::Rect(rect) | ClipShape::RoundedRect { rect, .. } = *shape {
+            if rect.size.width <= 0.0
+                || rect.size.height <= 0.0
+                || hi.x < rect.origin.x
+                || hi.y < rect.origin.y
+                || lo.x >= rect.right()
+                || lo.y >= rect.bottom()
+            {
+                return 0.0;
+            }
+            if lo.x >= rect.origin.x
+                && lo.y >= rect.origin.y
+                && hi.x < rect.right()
+                && hi.y < rect.bottom()
+            {
+                let radius = if matches!(shape, ClipShape::Rect(_)) {
+                    0.0
+                } else {
+                    max_corner_radius(clip.normalized_radii[index])
+                };
+                if (lo.x >= rect.origin.x + radius && hi.x < rect.right() - radius)
+                    || (lo.y >= rect.origin.y + radius && hi.y < rect.bottom() - radius)
+                {
+                    continue;
+                }
             }
         }
+        let mut remaining = mask;
+        while remaining != 0 {
+            let bit = remaining.trailing_zeros() as usize;
+            let point = PhysicalPoint {
+                x: base_x + CELL_SAMPLES[bit % 4],
+                y: base_y + CELL_SAMPLES[bit / 4],
+            };
+            let inside = match *shape {
+                ClipShape::RoundedRect { rect, .. } => {
+                    point_in_normalized_rounded_rect(rect, clip.normalized_radii[index], point)
+                }
+                _ => clip_shape_contains(*shape, point),
+            };
+            if !inside {
+                mask &= !(1 << bit);
+            }
+            remaining &= remaining - 1;
+        }
+        if mask == 0 {
+            return 0.0;
+        }
     }
-    u32_to_f32(covered) / 16.0
+    u32_to_f32(mask.count_ones()) / 16.0
 }
 
 /// The 16 sample positions of one pixel cell, as fractions of the cell.
@@ -3330,12 +3414,13 @@ fn rounded_rect_cell_coverage(rect: PhysicalRect, radii: CornerRadii, x: u32, y:
     if cell_outside(rect, x, y) {
         return 0.0;
     }
+    let radii = normalize_radii(radii, rect);
     let x_origin = u32_to_f32(x);
     let y_origin = u32_to_f32(y);
     let mut covered = 0_u32;
     for sample_y in CELL_SAMPLES {
         for sample_x in CELL_SAMPLES {
-            if point_in_rounded_rect(
+            if point_in_normalized_rounded_rect(
                 rect,
                 radii,
                 PhysicalPoint {
@@ -5867,7 +5952,9 @@ fn composite_clip_region(shapes: &[ClipShape]) -> Option<ClipRegion> {
     }
     let count = shapes.len().min(MAX_CLIP_SHAPES);
     let mut clip = ClipRegion::rect(rect);
-    clip.shapes[..count].copy_from_slice(&shapes[..count]);
+    for (index, shape) in shapes[..count].iter().copied().enumerate() {
+        clip.set_shape(index, shape);
+    }
     clip.shape_count = count;
     Some(clip)
 }
@@ -6800,6 +6887,10 @@ mod gradient_clip_interior_tests;
 mod mask_alpha_zero_tests;
 #[cfg(test)]
 mod opaque_row_tests;
+#[cfg(test)]
+mod prepared_clip_bench;
+#[cfg(test)]
+mod prepared_clip_tests;
 
 #[cfg(test)]
 mod tests {

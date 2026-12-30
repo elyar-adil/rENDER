@@ -345,6 +345,26 @@ fn screenshot_deadline_precedes_page_timers_and_frame_polling() {
 }
 
 #[test]
+fn pending_pipeline_does_not_delay_earlier_page_or_display_deadline() {
+    let now = Instant::now();
+    let display = now + Duration::from_nanos(8_333_333);
+    let timer = now + Duration::from_millis(2);
+    let later = now + Duration::from_millis(50);
+    assert_eq!(
+        crate::app::next_control_flow(now, true, Some(display), None),
+        ControlFlow::WaitUntil(display)
+    );
+    assert_eq!(
+        crate::app::next_control_flow(now, true, Some(timer), Some(later)),
+        ControlFlow::WaitUntil(timer)
+    );
+    assert_eq!(
+        crate::app::next_control_flow(now, true, Some(later), None),
+        ControlFlow::WaitUntil(now + Duration::from_millis(16))
+    );
+}
+
+#[test]
 fn converts_core_surface_to_softbuffer_rgb_words() {
     let surface = Surface::new(1, 1, Color::rgb(0x12, 0x34, 0x56));
     assert_eq!(surface_to_softbuffer(&surface), [0x0012_3456]);

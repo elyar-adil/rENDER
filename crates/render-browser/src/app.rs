@@ -8281,9 +8281,8 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
             .is_some_and(|page| page.has_active_timeline(page.created_at.elapsed()));
         if animating {
             // CSS animations need a clock even when nothing mutates the DOM.
-            // The 16 ms cadence is the usual 60 fps frame budget; a busy
-            // renderer coalesces this into `render_dirty` rather than
-            // queueing one render per tick.
+            // Wake at the current display cadence below; a busy renderer
+            // coalesces this into `render_dirty` instead of queuing frames.
             self.schedule_page_render_for_tab(active);
         }
         let pending_work = self.has_pending_network()
@@ -8299,11 +8298,24 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         if self.presentation_retry.take_due(now) {
             self.request_redraw();
         }
+        // A 16ms recovery poll must not limit a 120Hz (or faster) display.
+        // Only active timelines need a display-paced wake; ordinary network
+        // and worker recovery can keep the slower cadence, and resource
+        // completion already posts event-loop wakes.
+        let animation_wake = animating.then(|| {
+            let refresh = self
+                .window
+                .as_ref()
+                .and_then(|window| window.current_monitor())
+                .and_then(|monitor| monitor.refresh_rate_millihertz());
+            now + display_frame_interval(refresh)
+        });
         let page_wake = self
             .pages
             .values()
             .filter_map(PageState::next_wake_instant)
             .chain(self.presentation_retry.deadline)
+            .chain(animation_wake)
             .min();
         // The screenshot deadline is a wakeup like any page timer. Leaving it
         // out of the wait strands a settled page in `ControlFlow::Wait` forever,
@@ -8333,6 +8345,16 @@ fn page_turn_ready(page: &PageState, now: Instant) -> bool {
         || page.next_wake_instant().is_some_and(|wake| wake <= now)
 }
 
+/// Convert millihertz to an actual display interval, retaining 60Hz for
+/// headless or unknown-monitor environments. Reject impossible monitor
+/// readings rather than turning a bad platform value into a busy loop.
+fn display_frame_interval(refresh_millihertz: Option<u32>) -> Duration {
+    let refresh = refresh_millihertz
+        .filter(|hz| (10_000..=1_000_000).contains(hz))
+        .unwrap_or(60_000);
+    Duration::from_nanos(1_000_000_000_000 / u64::from(refresh))
+}
+
 /// Chooses how long the event loop may sleep after a pass of application work.
 ///
 /// Pending pipeline work polls at frame cadence, page timers wake at their
@@ -8345,7 +8367,10 @@ pub(super) fn next_control_flow(
     screenshot_deadline: Option<Instant>,
 ) -> ControlFlow {
     let mut wait_until = if pending_work {
-        Some(now + Duration::from_millis(16))
+        let recovery_poll = now + Duration::from_millis(16);
+        // Never defer an earlier timer, presentation retry or animation
+        // deadline just because an unrelated pipeline request is pending.
+        Some(page_wake.map_or(recovery_poll, |wake| wake.min(recovery_poll)))
     } else {
         page_wake.map(|wake| wake.min(now + Duration::from_millis(250)))
     };
@@ -8603,4 +8628,25 @@ fn application_icon() -> Result<winit::window::Icon, Box<dyn Error>> {
 #[test]
 fn embedded_application_icon_decodes() {
     assert!(application_icon().is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn active_display_interval_follows_monitor_refresh() {
+    assert_eq!(
+        display_frame_interval(Some(120_000)),
+        Duration::from_nanos(8_333_333)
+    );
+    assert_eq!(
+        display_frame_interval(Some(144_000)),
+        Duration::from_nanos(6_944_444)
+    );
+    assert_eq!(
+        display_frame_interval(None),
+        Duration::from_nanos(16_666_666)
+    );
+    assert_eq!(
+        display_frame_interval(Some(0)),
+        display_frame_interval(None)
+    );
 }

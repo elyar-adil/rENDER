@@ -112,15 +112,18 @@ fn gradient_interior_frozen_raster_pixels_and_cancel_calls_are_exact() {
     let rect = PhysicalRect::new(2.3, 3.75, 76.5, 36.25);
     let rect_clip = ClipRegion::rect(rect);
     let mut rounded_clip = ClipRegion::rect(rect);
-    rounded_clip.shapes[0] = ClipShape::RoundedRect {
-        rect,
-        radii: CornerRadii {
-            top_left: 6.5,
-            top_right: 2.5,
-            bottom_left: 5.25,
-            bottom_right: 9.75,
+    rounded_clip.set_shape(
+        0,
+        ClipShape::RoundedRect {
+            rect,
+            radii: CornerRadii {
+                top_left: 6.5,
+                top_right: 2.5,
+                bottom_left: 5.25,
+                bottom_right: 9.75,
+            },
         },
-    };
+    );
     let mixed_clip = combine_clip(
         Some(&rounded_clip),
         &ClipRegion::rect(PhysicalRect::new(5.5, 4.25, 69.75, 35.0)),
@@ -205,15 +208,18 @@ fn gradient_interior_frozen_raster_pixels_and_cancel_calls_are_exact() {
 fn further_clips(rounded: &ClipRegion) -> (ClipRegion, ClipRegion, ClipRegion, ClipRegion) {
     let inner = PhysicalRect::new(5.25, 3.75, 69.5, 36.0);
     let mut second_rounded = ClipRegion::rect(inner);
-    second_rounded.shapes[0] = ClipShape::RoundedRect {
-        rect: inner,
-        radii: CornerRadii {
-            top_left: 3.5,
-            top_right: 7.0,
-            bottom_left: 4.0,
-            bottom_right: 7.25,
+    second_rounded.set_shape(
+        0,
+        ClipShape::RoundedRect {
+            rect: inner,
+            radii: CornerRadii {
+                top_left: 3.5,
+                top_right: 7.0,
+                bottom_left: 4.0,
+                bottom_right: 7.25,
+            },
         },
-    };
+    );
     let multi_rounded = combine_clip(Some(rounded), &second_rounded).unwrap();
     let mut polygon = ClipRegion::rect(inner);
     polygon.shapes[0] = ClipShape::polygon(
@@ -244,34 +250,40 @@ fn further_clips(rounded: &ClipRegion) -> (ClipRegion, ClipRegion, ClipRegion, C
 
 fn make_pair(rect: PhysicalRect, radius: f32, two_rounded: bool) -> ClipRegion {
     let mut clip = ClipRegion::rect(rect);
-    clip.shapes[0] = ClipShape::RoundedRect {
-        rect,
-        radii: CornerRadii {
-            top_left: radius,
-            top_right: radius * 0.75,
-            bottom_left: radius * 0.5,
-            bottom_right: radius * 0.25,
+    clip.set_shape(
+        0,
+        ClipShape::RoundedRect {
+            rect,
+            radii: CornerRadii {
+                top_left: radius,
+                top_right: radius * 0.75,
+                bottom_left: radius * 0.5,
+                bottom_right: radius * 0.25,
+            },
         },
-    };
+    );
     let second = PhysicalRect::new(
         rect.origin.x + 0.5,
         rect.origin.y + 0.25,
         rect.size.width - 1.0,
         rect.size.height - 0.5,
     );
-    clip.shapes[1] = if two_rounded {
-        ClipShape::RoundedRect {
-            rect: second,
-            radii: CornerRadii {
-                top_left: radius * 0.25,
-                top_right: radius * 0.5,
-                bottom_left: radius * 0.75,
-                bottom_right: radius,
-            },
-        }
-    } else {
-        ClipShape::Rect(second)
-    };
+    clip.set_shape(
+        1,
+        if two_rounded {
+            ClipShape::RoundedRect {
+                rect: second,
+                radii: CornerRadii {
+                    top_left: radius * 0.25,
+                    top_right: radius * 0.5,
+                    bottom_left: radius * 0.75,
+                    bottom_right: radius,
+                },
+            }
+        } else {
+            ClipShape::Rect(second)
+        },
+    );
     clip.shape_count = 2;
     clip
 }
