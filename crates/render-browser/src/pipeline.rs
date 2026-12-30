@@ -1599,19 +1599,23 @@ impl NavigationStream {
                 .as_ref()
                 .is_none_or(|c| c.media_type != "text/html")
         {
+            state.cancel_early();
             return;
         }
         if state.decoder.is_none() {
             state.begin(&response.final_url, &response.headers, &response.body, true);
         }
         let Some(tail) = response.body.get(state.consumed..) else {
+            state.cancel_early();
             return;
         };
         if state.decoder.is_none() || state.stopped {
+            state.cancel_early();
             return;
         }
         state.feed(tail, true);
         if state.stopped {
+            state.cancel_early();
             return;
         }
         // The canonical decode is also the desktop's original source. A
@@ -1625,6 +1629,7 @@ impl NavigationStream {
             ..HtmlDecodeOptions::default()
         };
         let Ok(decoded) = decode_html_bytes(&response.body, &options) else {
+            state.cancel_early();
             return;
         };
         if self.cancelled.load(Ordering::Acquire) {
@@ -1644,6 +1649,11 @@ impl NavigationStream {
                 state.document = Some(Document::from_parsed(output));
                 state.source = Some(decoded.text.into());
             }
+        } else {
+            // The canonical source no longer matches the speculative DOM.
+            // Release its resources before notifying completion; a parser
+            // worker may still hold an Arc after the receiver wakes.
+            state.cancel_early();
         }
     }
 }
@@ -2534,6 +2544,11 @@ mod tests {
         let _response = complete_final(&parser, response);
         assert!(parser.source().is_none());
         assert!(parser.finish().0.is_none());
+        assert!(
+            cancel.is_cancelled(),
+            "invalid final source cancels speculation before completion"
+        );
+        assert!(lock(&parser.state).discovery.resources.requests.is_empty());
         drop(parser);
         assert!(cancel.is_cancelled());
         drop(listener);
