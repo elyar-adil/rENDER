@@ -3608,6 +3608,14 @@ impl JsObject {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RealmId(pub(crate) usize);
 
+/// Bounded parsed-rule snapshot for the last directly backed CSSOM sheet.
+#[derive(Debug)]
+pub(crate) struct CssomRuleCache {
+    pub(crate) owner: NodeId,
+    pub(crate) source: String,
+    pub(crate) rules: Arc<Vec<String>>,
+}
+
 /// The objects a realm's global environment and intrinsics name, held in one
 /// record per realm. Every realm of an agent shares the one object heap in
 /// [`Realm`], so an object created in one realm can be used from another.
@@ -3709,6 +3717,7 @@ pub struct RealmRecord {
     /// `<style>` element live in the element's text instead, so the cascade
     /// and the CSSOM cannot disagree.
     pub(crate) css_rule_overrides: BTreeMap<NodeId, Vec<String>>,
+    pub(crate) cssom_rule_cache: Option<CssomRuleCache>,
     dataset_wrappers: BTreeMap<NodeId, ObjectId>,
     /// The `childNodes` `NodeList` of each node: one object per node (DOM §4.4).
     child_node_list_wrappers: BTreeMap<NodeId, ObjectId>,
@@ -4380,6 +4389,7 @@ impl Realm {
             css_rule_wrappers: BTreeMap::new(),
             document_style_sheet_wrappers: BTreeMap::new(),
             css_rule_overrides: BTreeMap::new(),
+            cssom_rule_cache: None,
             dataset_wrappers: BTreeMap::new(),
             child_node_list_wrappers: BTreeMap::new(),
             child_collection_wrappers: BTreeMap::new(),

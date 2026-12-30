@@ -183,6 +183,37 @@ fn insert_rule_rejects_extra_tokens_without_mutating_the_sheet() {
 }
 
 #[test]
+fn cssom_cached_rules_follow_same_size_text_edits_other_owners_and_split_nodes() {
+    assert_eq!(
+        eval(
+            "var s = $('s1'), a = s.sheet.cssRules, b = $('s2').sheet.cssRules; \
+      var out = [a.length, a[0].cssText, b[0].cssText]; \
+      s.firstChild.data = 'a { color: tan }'; \
+      out.push(a[0].cssText, a.length); \
+      s.appendChild(document.createTextNode(' c{color:blue}')); \
+      out.push(a.length, a[1].cssText); \
+      s.sheet.insertRule('d{color:red}', a.length); \
+      out.push(a.length, a[2].cssText, b.length, a[0].cssText); \
+      out.join('|')"
+        ),
+        "1|a { color: red }|p{color:blue}|a { color: tan }|1|2|c{color:blue}|3|d{color:red}|1|a { color: tan }"
+    );
+}
+
+#[test]
+fn insert_rule_reads_the_sheet_after_reentrant_index_conversion() {
+    assert_eq!(
+        eval(
+            "var sheet = $('s2').sheet; var index = {valueOf:function(){ \
+      sheet.insertRule('b{color:red}', 1); return 2; }}; \
+      sheet.insertRule('i{color:green}', index); \
+      [sheet.cssRules.length, sheet.cssRules[1].cssText,sheet.cssRules[2].cssText].join('|')"
+        ),
+        "3|b{color:red}|i{color:green}"
+    );
+}
+
+#[test]
 fn many_cssom_insertions_do_not_retain_every_old_stylesheet_text() {
     let mut dom = parse_document("<!doctype html><style id=s>p{color:blue}</style><p>test</p>").dom;
     let mut runtime = JsRuntime::new(&dom);

@@ -22,6 +22,7 @@ use crate::runtime::builtins::dom::is_valid_property_name;
 use crate::runtime::builtins::dom_exception::DomExceptionName;
 use crate::runtime::convert::required_argument;
 use crate::value::ComputedPseudo;
+use crate::value::CssomRuleCache;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
 use render_css::cascade::expand_shorthand;
@@ -34,7 +35,10 @@ use render_css::stylesheet::parse_declaration_list;
 use render_dom::Dom;
 use render_dom::DomError;
 use render_dom::NodeId;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+const MAX_CACHED_CSSOM_BYTES: usize = 512 * 1024;
+const MAX_CACHED_CSSOM_RULES: usize = 8192;
 
 /// Canonicalize aliased property names and collapse declarations of the same
 /// property the way CSSOM's declaration block does: an important declaration
@@ -641,22 +645,82 @@ impl JsRuntime {
         )
     }
 
+    // Most CSS-in-JS sheets have one text node. Borrow its bytes rather
+    // than constructing an owned textContent on every CSSRuleList read.
+    fn direct_style_text(dom: &Dom, node: NodeId) -> Option<&str> {
+        match dom.children(node)? {
+            [] => Some(""),
+            [child] => match dom.node(*child)?.kind() {
+                render_dom::NodeKind::Text(text) => Some(text),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     /// The top-level rules of the sheet owned by `node`, in cascade order.
+    /// This single-entry cache is keyed by the exact current text, not a DOM
+    /// revision or hash that could collide across documents or text updates.
     pub(in crate::runtime) fn style_sheet_rules(
         &mut self,
         dom: &mut Dom,
         node: NodeId,
-    ) -> Result<Vec<String>, JsError> {
+    ) -> Result<Arc<Vec<String>>, JsError> {
         if Self::style_sheet_has_text(dom, node) {
+            if let Some(text) = Self::direct_style_text(dom, node) {
+                if !dom.children(node).unwrap_or_default().is_empty() {
+                    self.consume_step()?;
+                }
+                if let Some(cache) = &self.realm.cssom_rule_cache
+                    && cache.owner == node
+                    && cache.source == text
+                {
+                    return Ok(Arc::clone(&cache.rules));
+                }
+                let rules = Arc::new(split_rule_list(text));
+                self.realm.cssom_rule_cache = (text.len() <= MAX_CACHED_CSSOM_BYTES
+                    && rules.len() <= MAX_CACHED_CSSOM_RULES)
+                    .then(|| CssomRuleCache {
+                        owner: node,
+                        source: text.to_owned(),
+                        rules: Arc::clone(&rules),
+                    });
+                return Ok(rules);
+            }
             let text = self.text_content(dom, node)?;
-            return Ok(split_rule_list(&text));
+            return Ok(Arc::new(split_rule_list(&text)));
         }
-        Ok(self
-            .realm
-            .css_rule_overrides
-            .get(&node)
-            .cloned()
-            .unwrap_or_default())
+        Ok(Arc::new(
+            self.realm
+                .css_rule_overrides
+                .get(&node)
+                .cloned()
+                .unwrap_or_default(),
+        ))
+    }
+
+    /// Move a valid parsed snapshot into the editor. A following write changes
+    /// the source, so retaining or cloning the old rule vector is wasted work.
+    fn take_style_sheet_rules_for_edit(
+        &mut self,
+        dom: &mut Dom,
+        node: NodeId,
+    ) -> Result<Vec<String>, JsError> {
+        if Self::style_sheet_has_text(dom, node)
+            && let Some(text) = Self::direct_style_text(dom, node)
+        {
+            if !dom.children(node).unwrap_or_default().is_empty() {
+                self.consume_step()?;
+            }
+            if let Some(cache) = self.realm.cssom_rule_cache.take()
+                && cache.owner == node
+                && cache.source == text
+            {
+                return Ok(Arc::unwrap_or_clone(cache.rules));
+            }
+            return Ok(split_rule_list(text));
+        }
+        Ok(Arc::unwrap_or_clone(self.style_sheet_rules(dom, node)?))
     }
 
     /// Replace the sheet's rules with `rules`. For a `<style>` owner this
@@ -669,6 +733,14 @@ impl JsRuntime {
         rules: Vec<String>,
     ) -> Result<(), JsError> {
         if Self::style_sheet_has_text(dom, node) {
+            if self
+                .realm
+                .cssom_rule_cache
+                .as_ref()
+                .is_some_and(|cache| cache.owner == node)
+            {
+                self.realm.cssom_rule_cache = None;
+            }
             let text = rules.join("\n");
             // The CSSOM backing text is still the cascade's source of truth.
             // Preserve its single Text node for rule-list edits instead of
@@ -715,13 +787,13 @@ impl JsRuntime {
                 "Failed to execute 'insertRule' on 'CSSStyleSheet': the rule text is not a complete rule",
             ));
         }
-        let mut rules = self.style_sheet_rules(dom, node)?;
         let index = match arguments.get(1) {
             None | Some(JsValue::Undefined) => 0,
             Some(value) => {
                 super::dom_collections::unsigned_long(self.to_number_value(dom, value)?) as usize
             }
         };
+        let mut rules = self.take_style_sheet_rules_for_edit(dom, node)?;
         if index > rules.len() {
             return Err(self.dom_exception(
                 DomExceptionName::IndexSize,
@@ -845,7 +917,7 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let node = self.require_style_sheet(receiver)?;
         let index = self.to_number_value(dom, required_argument(arguments, 0, "deleteRule")?)?;
-        let mut rules = self.style_sheet_rules(dom, node)?;
+        let mut rules = self.take_style_sheet_rules_for_edit(dom, node)?;
         let index = super::dom_collections::unsigned_long(index) as usize;
         if index >= rules.len() {
             return Err(self.dom_exception(
