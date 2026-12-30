@@ -7,6 +7,7 @@
 #![allow(clippy::too_many_lines)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use url::Url;
 
@@ -1835,6 +1836,10 @@ pub struct DocumentRenderOutput {
     /// Effective, clamped document-space origin used for this raster.
     pub paint_viewport_origin: PhysicalPoint,
     pub display: DisplayListBuildOutput,
+    /// Hand the embedder the immutable physical scene already used to
+    /// rasterize this frame, instead of scaling/classifying it a second time.
+    pub physical_paint_scene: Option<Arc<PaintScene>>,
+    direct_damage_scene: Option<PaintScene>,
     /// Owned image table when rendering generated additional resources and
     /// the embedder requested retained replay. Otherwise the caller already
     /// owns the unchanged input table.
@@ -1853,6 +1858,22 @@ pub struct DocumentRenderOutput {
     /// formatting tree, layout, display list and raster; the parent list paints
     /// its viewport as one surface image in the iframe's content box.
     pub frames: Vec<NestedFrameRender>,
+}
+
+impl DocumentRenderOutput {
+    /// Reuse the already normalized direct-damage scene if its glyph table
+    /// still satisfies the accepting host's epoch proof. The host otherwise
+    /// builds a fresh direct scene using its existing validation path.
+    pub fn take_direct_damage_scene(
+        &mut self,
+        accepted_glyph_epoch: Option<(u64, u64)>,
+    ) -> Option<PaintScene> {
+        self.direct_damage_scene.take().filter(|scene| {
+            scene
+                .glyph_epoch()
+                .is_none_or(|epoch| Some(epoch) == accepted_glyph_epoch)
+        })
+    }
 }
 
 /// Bounded accepted style/layout snapshot for the native host. The caller
@@ -3342,9 +3363,9 @@ fn render_dom_with_retained(
     } else {
         1.0
     };
-    let scaled_display =
-        ((device_scale - 1.0).abs() > f32::EPSILON).then(|| display.list.scaled(device_scale));
-    let raster_list = scaled_display.as_ref().unwrap_or(&display.list);
+    let scaled_display = ((device_scale - 1.0).abs() > f32::EPSILON)
+        .then(|| Arc::new(display.list.scaled(device_scale)));
+    let raster_list = scaled_display.as_deref().unwrap_or(&display.list);
     let raster_viewport_origin = PhysicalPoint {
         x: paint_viewport_origin.x * device_scale,
         y: paint_viewport_origin.y * device_scale,
@@ -3352,11 +3373,23 @@ fn render_dom_with_retained(
     if control.is_some_and(RasterControl::is_cancelled) {
         return Err(RasterCancelled);
     }
-    let retained_scene = retained.and_then(|previous| {
-        if previous.viewport_origin() != raster_viewport_origin {
-            return None;
-        }
-        PaintScene::from_display_list(raster_list.clone()).direct_damage_scene_with_glyphs(
+    let matching_previous =
+        retained.filter(|previous| previous.viewport_origin() == raster_viewport_origin);
+    // Native Retina output needs a physical scene for scroll and animation
+    // replay. Share the exact scaled list already used for the raster. At
+    // DPR=1 without previous damage, let the host move its CSS list directly
+    // into the shared scene, avoiding an extra clone.
+    let physical_scene = (matching_previous.is_some()
+        || (options.retain_paint_images && scaled_display.is_some()))
+    .then(|| {
+        Arc::new(PaintScene::from_shared_display_list(
+            scaled_display
+                .clone()
+                .unwrap_or_else(|| Arc::new(display.list.clone())),
+        ))
+    });
+    let retained_scene = matching_previous.and_then(|_| {
+        physical_scene.as_ref()?.direct_damage_scene_with_glyphs(
             raster_viewport_origin,
             backends.glyph_masks.retained_mask_epoch(),
         )
@@ -3471,6 +3504,14 @@ fn render_dom_with_retained(
         layout,
         paint_viewport_origin,
         display,
+        physical_paint_scene: options
+            .retain_paint_images
+            .then_some(physical_scene)
+            .flatten(),
+        direct_damage_scene: options
+            .retain_paint_images
+            .then_some(retained_scene)
+            .flatten(),
         augmented_paint_images,
         raster,
         diagnostics,
@@ -6758,6 +6799,31 @@ mod tests {
             ),
             "none"
         );
+    }
+
+    #[test]
+    fn retained_physical_scene_is_exact_scaled_raster_input() {
+        let document = Document::parse(
+            "<!doctype html><style>body{margin:0}div{width:120px;height:60px;background:blue;box-shadow:2px 3px 4px #777}</style><div>Text</div>",
+        );
+        let options = DocumentRenderOptions {
+            device_scale: 2.0,
+            retain_paint_images: true,
+            ..DocumentRenderOptions::default()
+        };
+        let retained = document.render_reference(options);
+        let scene = retained
+            .physical_paint_scene
+            .as_ref()
+            .expect("physical replay scene");
+        assert_eq!(scene.display_list(), &retained.display.list.scaled(2.0));
+        let regular = document.render_reference(DocumentRenderOptions {
+            retain_paint_images: false,
+            ..options
+        });
+        assert!(regular.physical_paint_scene.is_none());
+        assert_eq!(retained.raster.surface, regular.raster.surface);
+        assert_eq!(retained.raster.diagnostics, regular.raster.diagnostics);
     }
 
     #[test]

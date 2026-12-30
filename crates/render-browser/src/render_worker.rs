@@ -527,15 +527,26 @@ pub(super) fn process_page_render(
             // testing and script geometry. The retained paint scene and
             // compositor are physical device buffers, so they receive the
             // scaled copy.
-            let display_list = Arc::new(output.display.list);
-            let paint_display_list = if (device_scale - 1.0).abs() > f32::EPSILON {
-                Arc::new(display_list.scaled(device_scale))
+            let shared_direct = output.take_direct_damage_scene(mask_epoch_before);
+            let shared_physical = output.physical_paint_scene.take();
+            let display_list = if (device_scale - 1.0).abs() <= f32::EPSILON {
+                if let Some(scene) = &shared_physical {
+                    scene.shared_display_list()
+                } else {
+                    Arc::new(output.display.list)
+                }
             } else {
-                Arc::clone(&display_list)
+                Arc::new(output.display.list)
             };
-            let paint_scene = Arc::new(PaintScene::from_shared_display_list(Arc::clone(
-                &paint_display_list,
-            )));
+            let paint_scene = shared_physical.unwrap_or_else(|| {
+                let physical = if (device_scale - 1.0).abs() > f32::EPSILON {
+                    Arc::new(display_list.scaled(device_scale))
+                } else {
+                    Arc::clone(&display_list)
+                };
+                Arc::new(PaintScene::from_shared_display_list(physical))
+            });
+            let paint_display_list = paint_scene.shared_display_list();
             let compositor = CompositorCache::from_display_list(
                 Arc::clone(&paint_display_list),
                 raster_background,
@@ -564,13 +575,15 @@ pub(super) fn process_page_render(
                 )
                 && output.raster.diagnostics.is_empty()
             {
-                paint_scene
-                    .direct_damage_scene_with_glyphs(
-                        retained_origin,
-                        fonts
-                            .retained_mask_epoch()
-                            .filter(|epoch| Some(*epoch) == mask_epoch_before),
-                    )
+                let accepted_glyph_epoch = fonts
+                    .retained_mask_epoch()
+                    .filter(|epoch| Some(*epoch) == mask_epoch_before);
+                shared_direct
+                    .filter(|_| accepted_glyph_epoch == mask_epoch_before)
+                    .or_else(|| {
+                        paint_scene
+                            .direct_damage_scene_with_glyphs(retained_origin, accepted_glyph_epoch)
+                    })
                     .and_then(|scene| {
                         RetainedFrame::from_complete_raster(
                             scene,
