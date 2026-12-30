@@ -280,6 +280,7 @@ impl JsRuntime {
                 kind,
                 index: crate::value::CollectionIndex::build(&cloned),
                 entries: cloned,
+                order: None,
             };
         }
         Ok(JsValue::Object(object))

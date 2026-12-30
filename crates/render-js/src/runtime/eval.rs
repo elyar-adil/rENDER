@@ -264,16 +264,25 @@ impl ArrayDestructuring {
     /// Drain what is left into a real `Array`, which is what a rest element
     /// binds even when the source was a typed array or a `Set`.
     fn rest(&mut self, runtime: &mut JsRuntime, dom: &mut Dom) -> Result<ObjectId, JsError> {
-        let mut values = Vec::new();
-        if let Some(remaining) = &mut self.values {
-            values.extend(remaining.by_ref());
-        } else {
-            while let Some(value) = self.iterator_next_value(runtime, dom)? {
-                values.push(value);
+        let pinned = runtime.transient_roots.len();
+        let result = (|| {
+            let mut values = Vec::new();
+            if let Some(remaining) = &mut self.values {
+                for value in remaining {
+                    runtime.pin_value(&value);
+                    values.push(value);
+                }
+            } else {
+                while let Some(value) = self.iterator_next_value(runtime, dom)? {
+                    runtime.pin_value(&value);
+                    values.push(value);
+                }
+                self.done = true;
             }
-            self.done = true;
-        }
-        runtime.create_array_from_values(&values)
+            runtime.create_array_from_values(&values)
+        })();
+        runtime.transient_roots.truncate(pinned);
+        result
     }
 
     /// `IteratorClose`, for a pattern that finished before the source did.
@@ -1824,122 +1833,138 @@ impl JsRuntime {
             self.environment.pop();
         }
         let iterable = iterable?;
-        // Arrays and strings are walked directly. Any other iterable goes
-        // through the iterator protocol one step at a time, so an infinite
-        // generator works and leaving the loop early closes the iterator
-        // (ECMA-262 §7.4.12 `IteratorClose`). A value without `@@iterator` is not
-        // iterable, which GetIterator reports as a TypeError.
-        let mut eager = None;
-        let mut lazy = None;
-        match &iterable {
-            JsValue::Object(object)
-                if !matches!(self.realm.host_ref(*object), Some(ObjectHost::Array)) =>
-            {
-                match self.get_iterator(dom, &iterable)? {
-                    Some(pair) => lazy = Some(pair),
-                    None => {
-                        return Err(JsError::type_error(
-                            "the value is not iterable (no @@iterator method)",
-                        ));
-                    }
-                }
-            }
-            JsValue::String(_) | JsValue::Object(_) => {
-                eager = Some(self.iterate_values(dom, &iterable)?.into_iter());
-            }
-            _ => {
-                // A primitive iterates through its wrapper's @@iterator, if any.
-                let boxed = self.to_object(&iterable)?;
-                match self.get_iterator(dom, &JsValue::Object(boxed))? {
-                    Some(pair) => lazy = Some(pair),
-                    None => {
-                        return Err(JsError::type_error(
-                            "the value is not iterable (no @@iterator method)",
-                        ));
-                    }
-                }
-            }
-        }
-        if kind == VariableKind::Var {
-            self.create_binding(name, kind, true, JsValue::Undefined)?;
-        }
-        let mut value = JsValue::Undefined;
-        loop {
-            self.consume_step()?;
-            let item = if let Some(items) = eager.as_mut() {
-                match items.next() {
-                    Some(item) => item,
-                    None => break,
-                }
-            } else if let Some((iterator, next)) = lazy {
-                match self.iterator_next(dom, iterator, next)? {
-                    Some(item) => item,
-                    None => break,
-                }
-            } else {
-                break;
-            };
-            let iteration_environment = if kind == VariableKind::Var {
-                None
-            } else {
-                let environment = Rc::new(RefCell::new(EnvironmentRecord::default()));
-                environment.borrow_mut().bindings.insert(
-                    Rc::from(name),
-                    Binding {
-                        value: item.clone(),
-                        mutable: !kind.is_immutable(),
-                        initialized: true,
-                        kind,
-                    },
-                );
-                self.environment.push(Rc::clone(&environment));
-                Some(environment)
-            };
-            let completion = match &iteration_environment {
-                // Each iteration's `using` value is disposed when the iteration ends.
-                Some(environment) => {
-                    let declared = if kind.is_disposable() {
-                        self.add_disposable_resource(dom, environment, item, kind)
-                    } else {
-                        Ok(())
-                    };
-                    let completion = declared.and_then(|()| self.evaluate_statement(dom, body));
-                    self.dispose_scope(dom, environment, completion)
-                }
-                None => self
-                    .assign_binding(dom, name, item)
-                    .and_then(|()| self.evaluate_statement(dom, body)),
-            };
-            if iteration_environment.is_some() {
-                self.environment.pop();
-            }
-            let completion =
-                completion.map(|completion| own_loop_completion(&own_labels, completion));
-            match completion {
-                Err(error) => {
-                    // The original error wins over anything `return()` throws.
-                    if let Some((iterator, _)) = lazy {
-                        let _ = self.close_iterator_object(dom, iterator);
-                    }
-                    return Err(error);
-                }
-                Ok(Completion::Normal(next)) => value = next,
-                Ok(Completion::Continue(None, carried)) => take_carried(&mut value, carried),
-                Ok(abrupt) => {
-                    if let Some((iterator, _)) = lazy {
-                        self.close_iterator_object(dom, iterator)?;
-                    }
-                    match abrupt {
-                        Completion::Break(None, carried) => {
-                            take_carried(&mut value, carried);
-                            break;
+        let pinned = self.transient_roots.len();
+        // The expression result, iterator record and eager object elements
+        // are held by this Rust frame, not by a JS binding. The loop body
+        // and lazy IteratorStep may both allocate or invoke user code.
+        self.pin_value(&iterable);
+        let result = (|| {
+            // Arrays and strings are walked directly. Any other iterable goes
+            // through the iterator protocol one step at a time, so an infinite
+            // generator works and leaving the loop early closes the iterator
+            // (ECMA-262 §7.4.12 `IteratorClose`). A value without `@@iterator` is not
+            // iterable, which GetIterator reports as a TypeError.
+            let mut eager = None;
+            let mut lazy = None;
+            match &iterable {
+                JsValue::Object(object)
+                    if !matches!(self.realm.host_ref(*object), Some(ObjectHost::Array)) =>
+                {
+                    match self.get_iterator(dom, &iterable)? {
+                        Some(pair) => lazy = Some(pair),
+                        None => {
+                            return Err(JsError::type_error(
+                                "the value is not iterable (no @@iterator method)",
+                            ));
                         }
-                        other => return Ok(update_empty(other, &value)),
+                    }
+                }
+                JsValue::String(_) | JsValue::Object(_) => {
+                    let values = self.iterate_values(dom, &iterable)?;
+                    for item in &values {
+                        self.pin_value(item);
+                    }
+                    eager = Some(values.into_iter());
+                }
+                _ => {
+                    // A primitive iterates through its wrapper's @@iterator, if any.
+                    let boxed = self.to_object(&iterable)?;
+                    match self.get_iterator(dom, &JsValue::Object(boxed))? {
+                        Some(pair) => lazy = Some(pair),
+                        None => {
+                            return Err(JsError::type_error(
+                                "the value is not iterable (no @@iterator method)",
+                            ));
+                        }
                     }
                 }
             }
-        }
-        Ok(Completion::Normal(value))
+            if let Some((iterator, next)) = lazy {
+                self.transient_roots.extend([iterator, next]);
+            }
+            if kind == VariableKind::Var {
+                self.create_binding(name, kind, true, JsValue::Undefined)?;
+            }
+            let mut value = JsValue::Undefined;
+            loop {
+                self.consume_step()?;
+                let item = if let Some(items) = eager.as_mut() {
+                    match items.next() {
+                        Some(item) => item,
+                        None => break,
+                    }
+                } else if let Some((iterator, next)) = lazy {
+                    match self.iterator_next(dom, iterator, next)? {
+                        Some(item) => item,
+                        None => break,
+                    }
+                } else {
+                    break;
+                };
+                let iteration_environment = if kind == VariableKind::Var {
+                    None
+                } else {
+                    let environment = Rc::new(RefCell::new(EnvironmentRecord::default()));
+                    environment.borrow_mut().bindings.insert(
+                        Rc::from(name),
+                        Binding {
+                            value: item.clone(),
+                            mutable: !kind.is_immutable(),
+                            initialized: true,
+                            kind,
+                        },
+                    );
+                    self.environment.push(Rc::clone(&environment));
+                    Some(environment)
+                };
+                let completion = match &iteration_environment {
+                    // Each iteration's `using` value is disposed when the iteration ends.
+                    Some(environment) => {
+                        let declared = if kind.is_disposable() {
+                            self.add_disposable_resource(dom, environment, item, kind)
+                        } else {
+                            Ok(())
+                        };
+                        let completion = declared.and_then(|()| self.evaluate_statement(dom, body));
+                        self.dispose_scope(dom, environment, completion)
+                    }
+                    None => self
+                        .assign_binding(dom, name, item)
+                        .and_then(|()| self.evaluate_statement(dom, body)),
+                };
+                if iteration_environment.is_some() {
+                    self.environment.pop();
+                }
+                let completion =
+                    completion.map(|completion| own_loop_completion(&own_labels, completion));
+                match completion {
+                    Err(error) => {
+                        // The original error wins over anything `return()` throws.
+                        if let Some((iterator, _)) = lazy {
+                            let _ = self.close_iterator_object(dom, iterator);
+                        }
+                        return Err(error);
+                    }
+                    Ok(Completion::Normal(next)) => value = next,
+                    Ok(Completion::Continue(None, carried)) => take_carried(&mut value, carried),
+                    Ok(abrupt) => {
+                        if let Some((iterator, _)) = lazy {
+                            self.close_iterator_object(dom, iterator)?;
+                        }
+                        match abrupt {
+                            Completion::Break(None, carried) => {
+                                take_carried(&mut value, carried);
+                                break;
+                            }
+                            other => return Ok(update_empty(other, &value)),
+                        }
+                    }
+                }
+            }
+            Ok(Completion::Normal(value))
+        })();
+        self.transient_roots.truncate(pinned);
+        result
     }
 
     pub(super) fn evaluate_try_statement(
@@ -2841,6 +2866,9 @@ impl JsRuntime {
             }
             BindingPattern::Array { elements, rest } => {
                 let mut iterator = ArrayDestructuring::open(self, dom, &value)?;
+                let pinned = self.transient_roots.len();
+                self.transient_roots
+                    .extend(iterator.iterator.into_iter().chain(iterator.next));
                 // An abrupt completion part-way through the pattern still has
                 // to close the iterator, or a source holding a resource leaks
                 // it. The original error wins; `close` never masks it.
@@ -2879,6 +2907,7 @@ impl JsRuntime {
                 if outcome.is_err() {
                     iterator.close(self, dom);
                 }
+                self.transient_roots.truncate(pinned);
                 outcome
             }
         }
@@ -2975,6 +3004,9 @@ impl JsRuntime {
                 // values its elements need, and closes the iterator if it stops
                 // before the source is done (ECMA-262 13.15.5.5).
                 let mut iterator = ArrayDestructuring::open(self, dom, &value)?;
+                let pinned = self.transient_roots.len();
+                self.transient_roots
+                    .extend(iterator.iterator.into_iter().chain(iterator.next));
                 let outcome = (|| -> Result<(), JsError> {
                     for target in targets {
                         match target {
@@ -3005,6 +3037,7 @@ impl JsRuntime {
                 if outcome.is_err() {
                     iterator.close(self, dom);
                 }
+                self.transient_roots.truncate(pinned);
                 outcome
             }
             Expr::Object { properties, .. } => {
@@ -3360,22 +3393,27 @@ impl JsRuntime {
         let JsValue::Object(target) = value else {
             return Ok(None);
         };
-        let method = self.get_symbol_value(dom, *target, &JsSymbol::well_known("@@iterator"))?;
-        let JsValue::Object(method) = method else {
-            return Ok(None);
-        };
-        let result = self.call_with_this(dom, method, &[], value.clone())?;
-        let JsValue::Object(iterator) = result else {
-            return Err(JsError::type_error("iterator result is not an object"));
-        };
-        let next = self.get_member(dom, iterator, "next")?;
-        let JsValue::Object(next) = next else {
-            return Err(JsError::type_error("iterator has no callable 'next'"));
-        };
-        if !Self::is_callable_object(next, &self.realm) {
-            return Err(JsError::type_error("iterator has no callable 'next'"));
-        }
-        Ok(Some((iterator, next)))
+        self.with_transient_roots(&[*target], |runtime| {
+            let method =
+                runtime.get_symbol_value(dom, *target, &JsSymbol::well_known("@@iterator"))?;
+            let JsValue::Object(method) = method else {
+                return Ok(None);
+            };
+            let result = runtime.call_with_this(dom, method, &[], value.clone())?;
+            let JsValue::Object(iterator) = result else {
+                return Err(JsError::type_error("iterator result is not an object"));
+            };
+            let next = runtime.with_transient_roots(&[iterator], |runtime| {
+                runtime.get_member(dom, iterator, "next")
+            })?;
+            let JsValue::Object(next) = next else {
+                return Err(JsError::type_error("iterator has no callable 'next'"));
+            };
+            if !Self::is_callable_object(next, &runtime.realm) {
+                return Err(JsError::type_error("iterator has no callable 'next'"));
+            }
+            Ok(Some((iterator, next)))
+        })
     }
 
     /// Step an iterator; `Ok(None)` marks exhaustion (`done`).
@@ -3396,12 +3434,7 @@ impl JsRuntime {
         {
             self.consume_step()?;
             self.check_call_depth()?;
-            let Some(ObjectHost::CollectionIterator { source, index, .. }) =
-                self.realm.host_mut(iterator)
-            else {
-                unreachable!()
-            };
-            let value = source.advance(index);
+            let value = self.advance_collection_iterator(iterator)?;
             self.consume_step()?;
             if value.is_some() {
                 self.consume_step()?;
@@ -3448,15 +3481,16 @@ impl JsRuntime {
                     // its `next` and the values gathered so far stay pinned.
                     let pinned = self.transient_roots.len();
                     self.transient_roots.extend([iterator, next]);
-                    let mut values = Vec::new();
-                    while let Some(step) = self.iterator_next(dom, iterator, next)? {
-                        if let JsValue::Object(object) = step {
-                            self.transient_roots.push(object);
+                    let result = (|| {
+                        let mut values = Vec::new();
+                        while let Some(step) = self.iterator_next(dom, iterator, next)? {
+                            self.pin_value(&step);
+                            values.push(step);
                         }
-                        values.push(step);
-                    }
+                        Ok(values)
+                    })();
                     self.transient_roots.truncate(pinned);
-                    return Ok(values);
+                    return result;
                 }
                 // The `length` of a generic array-like can be an object, whose
                 // `valueOf` must run, so ToLength goes through the runtime.

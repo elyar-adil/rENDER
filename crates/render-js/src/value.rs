@@ -2280,6 +2280,13 @@ pub(crate) enum CollectionKind {
     WeakSet,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CollectionView {
+    Keys,
+    Values,
+    Entries,
+}
+
 /// Hashable `SameValueZero` key. Numeric zeros and NaNs each have a single
 /// representation. No property access, coercion or JS code runs here.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -2329,6 +2336,78 @@ impl CollectionIndex {
             .map(|(position, (key, _))| (CollectionKey::from(key), position))
             .collect();
         Some(Box::new(Self { positions }))
+    }
+}
+
+/// Iteration order for a strong collection that has been iterated. Positions
+/// in the entry vector can shift on deletion, but monotonically assigned
+/// insertion serials never do. Iterating an ordinary append-only collection
+/// needs only two words of cursor state, not an entry snapshot or a vector of
+/// serials. Materialize sparse serials only when a non-leading deletion makes
+/// the remaining entries non-contiguous.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CollectionOrder {
+    first: usize,
+    next: usize,
+    sparse: Option<Vec<usize>>,
+}
+
+impl CollectionOrder {
+    pub(crate) const fn new(length: usize) -> Self {
+        Self {
+            first: 0,
+            next: length,
+            sparse: None,
+        }
+    }
+
+    pub(crate) fn append(&mut self) -> Result<(), JsError> {
+        let next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| JsError::resource("collection insertion order exhausted"))?;
+        if let Some(serials) = &mut self.sparse {
+            serials.push(self.next);
+        }
+        self.next = next;
+        Ok(())
+    }
+
+    pub(crate) fn remove(&mut self, position: usize) {
+        if let Some(serials) = &mut self.sparse {
+            serials.remove(position);
+            if serials.is_empty() {
+                self.clear();
+            }
+        } else if position == 0 {
+            self.first += 1;
+        } else {
+            debug_assert!(position < self.next - self.first);
+            let deleted = self.first + position;
+            self.sparse = Some(
+                (self.first..self.next)
+                    .filter(|serial| *serial != deleted)
+                    .collect(),
+            );
+        }
+    }
+
+    /// Do not reset the increasing serial: a cursor that has not already
+    /// observed exhaustion must see entries added after a clear.
+    pub(crate) fn clear(&mut self) {
+        self.first = self.next;
+        self.sparse = None;
+    }
+
+    pub(crate) fn next_at(&self, cursor: usize) -> Option<(usize, usize)> {
+        if let Some(serials) = &self.sparse {
+            let position = serials.partition_point(|serial| *serial < cursor);
+            let serial = *serials.get(position)?;
+            Some((position, serial + 1))
+        } else {
+            let serial = cursor.max(self.first);
+            (serial < self.next).then(|| (serial - self.first, serial + 1))
+        }
     }
 }
 
@@ -2715,8 +2794,8 @@ pub(crate) struct IteratorHelperState {
 }
 
 /// Concrete iterator identity is an internal slot, independent of a mutable
-/// prototype chain. Snapshot-backed Map/Set/WebIDL iterators and the code-point
-/// String iterator share storage but must not borrow one another's `next()`.
+/// prototype chain. Live Map/Set iterators, snapshot-backed `WebIDL` iterators
+/// and the code-point String iterator must not borrow one another's `next()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceIteratorKind {
     Map,
@@ -2751,11 +2830,18 @@ impl SourceIteratorKind {
 pub(crate) enum IteratorSource {
     Snapshot(Arc<[JsValue]>),
     Text(JsString),
+    /// A strong Map or Set iterator. The collection is kept alive until
+    /// exhaustion, and the shared index is the next insertion serial.
+    LiveCollection {
+        target: Option<ObjectId>,
+        view: CollectionView,
+    },
 }
 
 impl IteratorSource {
     pub(crate) fn advance(&self, index: &mut usize) -> Option<JsValue> {
         match self {
+            Self::LiveCollection { .. } => unreachable!("a live iterator needs the realm"),
             Self::Snapshot(values) => {
                 let value = values.get(*index)?.clone();
                 *index += 1;
@@ -3054,6 +3140,7 @@ pub(crate) enum ObjectHost {
         kind: CollectionKind,
         entries: Vec<(JsValue, JsValue)>,
         index: Option<Box<CollectionIndex>>,
+        order: Option<Box<CollectionOrder>>,
     },
     /// A live `Array` or `TypedArray` iterator (ECMA-262 23.1.5
     /// `CreateArrayIterator`). Each step reads the target's length, so a write or
@@ -15117,6 +15204,7 @@ impl Realm {
                 kind,
                 entries: Vec::new(),
                 index: None,
+                order: None,
             },
             ..JsObject::default()
         })

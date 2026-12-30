@@ -431,7 +431,19 @@ pub(super) fn mark_host(
         }
         ObjectHost::ArrayIterator { target: None, .. } => {}
         ObjectHost::CollectionIterator {
-            source: crate::value::IteratorSource::Text(_),
+            source:
+                crate::value::IteratorSource::LiveCollection {
+                    target: Some(target),
+                    ..
+                },
+            ..
+        } => {
+            mark_object(runtime, marked, work, *target);
+        }
+        ObjectHost::CollectionIterator {
+            source:
+                crate::value::IteratorSource::Text(_)
+                | crate::value::IteratorSource::LiveCollection { target: None, .. },
             ..
         } => {}
         ObjectHost::CollectionIterator {
@@ -1195,6 +1207,125 @@ mod tests {
                 "{expression}"
             );
         }
+    }
+
+    #[test]
+    fn transient_collection_iterations_and_rest_pairs_survive_in_turn_gc() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                r"
+            var map = new Map();
+            for (var i = 0; i < 4096; i++) map.set(i, { value: i });
+        ",
+            )
+            .unwrap();
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 1;
+        let baseline_roots = runtime.transient_roots.len();
+        assert_eq!(
+            runtime
+                .execute(
+                    &mut dom,
+                    r"
+                var sum = 0, count = 0;
+                for (var pair of map.entries()) { sum += pair[1].value; count++; }
+                count + sum
+            "
+                )
+                .expect("temporary for-of iterator must remain rooted during GC")
+                .value,
+            JsValue::Number(8_390_656.0)
+        );
+        assert_eq!(runtime.transient_roots.len(), baseline_roots);
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 1;
+        assert_eq!(
+            runtime
+                .execute(
+                    &mut dom,
+                    r"
+                var [first, ...remaining] = map.entries();
+                first[1].value + remaining[0][1].value +
+                    remaining[4094][1].value + remaining.length
+            "
+                )
+                .expect("each lazily yielded rest pair must remain rooted")
+                .value,
+            JsValue::Number(8_191.0)
+        );
+        assert_eq!(runtime.transient_roots.len(), baseline_roots);
+    }
+
+    #[test]
+    fn live_map_entry_iterators_are_lazy_and_trace_the_target_until_exhaustion() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                r"
+            var map = new Map();
+            for (var i = 0; i < 4096; i++) map.set(i, { value: i });
+        ",
+            )
+            .unwrap();
+        runtime.collect_garbage();
+        let Some(JsValue::Object(target)) = runtime.realm.global("map") else {
+            panic!("expected map object");
+        };
+        let before = runtime.realm.object_count();
+        runtime
+            .execute(&mut dom, "var iter = map.entries();")
+            .unwrap();
+        runtime.collect_garbage();
+        // A fresh entries() iterator must not allocate thousands of pair arrays.
+        assert!(runtime.realm.object_count() <= before + 4);
+        let Some(JsValue::Object(iterator)) = runtime.realm.global("iter") else {
+            panic!("expected iterator object");
+        };
+        assert!(matches!(runtime.realm.host_ref(iterator),
+            Some(crate::value::ObjectHost::CollectionIterator {
+                source: crate::value::IteratorSource::LiveCollection { target: Some(id), .. }, ..
+            }) if *id == target
+        ));
+        assert!(runtime.realm.set_global("map", JsValue::Null));
+        runtime.collect_garbage();
+        assert!(runtime.realm.object(target).is_some());
+        // Collect on the next allocation; the entry pair and the value both
+        // need to survive allocating the direct IteratorResult wrapper.
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 1;
+        assert_eq!(
+            runtime
+                .execute(&mut dom, "iter.next().value[1].value")
+                .unwrap()
+                .value,
+            JsValue::Number(0.0)
+        );
+        assert_eq!(
+            runtime
+                .execute(
+                    &mut dom,
+                    r"
+                var count = 0, last = -1;
+                for (var pair of iter) { count++; last = pair[1].value; }
+                count + last
+            "
+                )
+                .unwrap()
+                .value,
+            JsValue::Number(8190.0)
+        );
+        assert!(runtime.realm.set_global("pair", JsValue::Null));
+        runtime.collect_garbage();
+        assert!(runtime.realm.object(target).is_none());
+        assert!(matches!(
+            runtime.realm.host_ref(iterator),
+            Some(crate::value::ObjectHost::CollectionIterator {
+                source: crate::value::IteratorSource::LiveCollection { target: None, .. },
+                ..
+            })
+        ));
     }
 
     #[test]

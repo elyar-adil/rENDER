@@ -22,12 +22,18 @@ use crate::runtime::convert::same_value_zero;
 use crate::value::CollectionKind;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
-use crate::value::SourceIteratorKind;
 use crate::value::{CollectionIndex, CollectionKey};
+use crate::value::{CollectionOrder, CollectionView, IteratorSource, SourceIteratorKind};
 use render_dom::Dom;
 
 /// The entries of a collection, in insertion order.
 type Entries = Vec<(JsValue, JsValue)>;
+
+type CollectionStorageMut<'a> = (
+    &'a mut Entries,
+    &'a mut Option<Box<CollectionIndex>>,
+    &'a mut Option<Box<CollectionOrder>>,
+);
 
 /// The groups `Map.groupBy` builds: each distinct key with the items it groups.
 type Groups = Vec<(JsValue, Vec<JsValue>)>;
@@ -152,13 +158,6 @@ impl JsRuntime {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(in crate::runtime) enum CollectionView {
-    Keys,
-    Values,
-    Entries,
-}
-
 impl JsRuntime {
     /// `RequireInternalSlot` for a collection method (ECMA-262 24.1.3.1 and its
     /// counterparts): the receiver must be a collection of exactly `brand`. A
@@ -180,13 +179,14 @@ impl JsRuntime {
         &mut self,
         receiver: ObjectId,
         brand: CollectionKind,
-    ) -> Result<(&mut Entries, &mut Option<Box<CollectionIndex>>), JsError> {
+    ) -> Result<CollectionStorageMut<'_>, JsError> {
         match self.realm.host_mut(receiver) {
             Some(ObjectHost::Collection {
                 kind,
                 entries,
                 index,
-            }) if *kind == brand => Ok((entries, index)),
+                order,
+            }) if *kind == brand => Ok((entries, index, order)),
             _ => Err(JsError::type_error(format!(
                 "method called on an incompatible receiver; expected a {brand:?}"
             ))),
@@ -227,13 +227,6 @@ impl JsRuntime {
                 .values()
                 .any(|id| *id == symbol.id()),
             _ => false,
-        }
-    }
-
-    fn pin_entries(&mut self, entries: &Entries) {
-        for (key, value) in entries {
-            self.pin_value(key);
-            self.pin_value(value);
         }
     }
 
@@ -483,10 +476,13 @@ impl JsRuntime {
         }
         let key = normalize_zero(key);
         let position = self.branded_entry_index(receiver, brand, &key)?;
-        let (entries, index) = self.branded_entries_mut(receiver, brand)?;
+        let (entries, index, order) = self.branded_entries_mut(receiver, brand)?;
         if let Some(position) = position {
             entries[position].1 = value;
         } else {
+            if let Some(order) = order {
+                order.append()?;
+            }
             if let Some(index) = index {
                 index
                     .positions
@@ -589,8 +585,11 @@ impl JsRuntime {
         let Some(position) = self.branded_entry_index(receiver, brand, &key)? else {
             return Ok(JsValue::Boolean(false));
         };
-        let (entries, index) = self.branded_entries_mut(receiver, brand)?;
+        let (entries, index, order) = self.branded_entries_mut(receiver, brand)?;
         entries.remove(position);
+        if let Some(order) = order {
+            order.remove(position);
+        }
         if let Some(index) = index {
             index.positions.remove(&CollectionKey::from(&key));
             // Deleting a key shifts later entries in insertion order.
@@ -606,9 +605,12 @@ impl JsRuntime {
         receiver: ObjectId,
         brand: CollectionKind,
     ) -> Result<JsValue, JsError> {
-        let (entries, index) = self.branded_entries_mut(receiver, brand)?;
+        let (entries, index, order) = self.branded_entries_mut(receiver, brand)?;
         entries.clear();
         *index = None;
+        if let Some(order) = order {
+            order.clear();
+        }
         Ok(JsValue::Undefined)
     }
 
@@ -622,6 +624,48 @@ impl JsRuntime {
         Ok(JsValue::Number(entries.len() as f64))
     }
 
+    /// Only strong collections expose iteration. The derived serial order is
+    /// initialized when needed, and a fresh cursor starts before every entry.
+    fn prepare_collection_order(
+        &mut self,
+        receiver: ObjectId,
+        brand: CollectionKind,
+    ) -> Result<(), JsError> {
+        if brand.is_weak() {
+            return Err(JsError::type_error("weak collections are not iterable"));
+        }
+        let (entries, _, order) = self.branded_entries_mut(receiver, brand)?;
+        order.get_or_insert_with(|| Box::new(CollectionOrder::new(entries.len())));
+        Ok(())
+    }
+
+    /// Read the next currently-live entry in insertion order, without a
+    /// snapshot and without holding a borrow across JavaScript callbacks.
+    fn next_ordered_entry(
+        &self,
+        receiver: ObjectId,
+        cursor: &mut usize,
+    ) -> Result<Option<(JsValue, JsValue)>, JsError> {
+        let Some(ObjectHost::Collection {
+            entries,
+            order: Some(order),
+            ..
+        }) = self.realm.host_ref(receiver)
+        else {
+            return Err(JsError::type_error(
+                "invalid live collection iterator target",
+            ));
+        };
+        let Some((position, next)) = order.next_at(*cursor) else {
+            return Ok(None);
+        };
+        *cursor = next;
+        let entry = entries
+            .get(position)
+            .expect("collection order and entries agree");
+        Ok(Some(entry.clone()))
+    }
+
     pub(in crate::runtime) fn collection_for_each(
         &mut self,
         dom: &mut Dom,
@@ -629,36 +673,28 @@ impl JsRuntime {
         brand: CollectionKind,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let entries = self.branded_entries(receiver, brand)?.clone();
+        self.branded_entries(receiver, brand)?;
         let callback_value = first_argument(arguments);
         let callback = Self::require_callable_object(&callback_value, &self.realm)?;
         let this_argument = arguments.get(1).cloned().unwrap_or(JsValue::Undefined);
+        self.prepare_collection_order(receiver, brand)?;
         let pinned = self.transient_roots.len();
-        self.pin_entries(&entries);
-        let outcome = self.for_each_entry(dom, receiver, brand, callback, &this_argument, &entries);
+        self.transient_roots.extend([receiver, callback]);
+        self.pin_value(&this_argument);
+        let outcome = (|| {
+            let mut cursor = 0;
+            while let Some((key, value)) = self.next_ordered_entry(receiver, &mut cursor)? {
+                let callback_arguments = if brand.is_map() {
+                    [value, key, JsValue::Object(receiver)]
+                } else {
+                    [key.clone(), key, JsValue::Object(receiver)]
+                };
+                self.call_with_this(dom, callback, &callback_arguments, this_argument.clone())?;
+            }
+            Ok(JsValue::Undefined)
+        })();
         self.transient_roots.truncate(pinned);
-        outcome?;
-        Ok(JsValue::Undefined)
-    }
-
-    fn for_each_entry(
-        &mut self,
-        dom: &mut Dom,
-        receiver: ObjectId,
-        brand: CollectionKind,
-        callback: ObjectId,
-        this_argument: &JsValue,
-        entries: &Entries,
-    ) -> Result<(), JsError> {
-        for (key, value) in entries {
-            let callback_arguments = if brand.is_map() {
-                [value.clone(), key.clone(), JsValue::Object(receiver)]
-            } else {
-                [key.clone(), key.clone(), JsValue::Object(receiver)]
-            };
-            self.call_with_this(dom, callback, &callback_arguments, this_argument.clone())?;
-        }
-        Ok(())
+        outcome
     }
 
     pub(in crate::runtime) fn collection_iterator(
@@ -667,45 +703,84 @@ impl JsRuntime {
         brand: CollectionKind,
         view: CollectionView,
     ) -> Result<JsValue, JsError> {
-        let entries = self.branded_entries(receiver, brand)?.clone();
-        self.ensure_heap_capacity(1)?;
-        let pinned = self.transient_roots.len();
-        self.pin_entries(&entries);
-        let built = self.collection_view_values(entries, brand, view);
-        self.transient_roots.truncate(pinned);
-        let values = built?;
-        self.ensure_heap_capacity(1)?;
+        self.prepare_collection_order(receiver, brand)?;
+        self.with_transient_roots(&[receiver], |runtime| runtime.ensure_heap_capacity(1))?;
         let kind = if brand.is_map() {
             SourceIteratorKind::Map
         } else {
             SourceIteratorKind::Set
         };
-        Ok(JsValue::Object(
-            self.realm.collection_iterator(kind, values),
-        ))
+        Ok(JsValue::Object(self.realm.source_iterator(
+            kind,
+            IteratorSource::LiveCollection {
+                target: Some(receiver),
+                view,
+            },
+        )))
     }
 
-    /// The values a keys, values or entries iterator yields, in insertion order.
-    fn collection_view_values(
+    /// Step the intrinsic source, shared by direct `next()` and the optimized
+    /// internal iterator protocol (which skips the unobservable result object).
+    pub(in crate::runtime) fn advance_collection_iterator(
         &mut self,
-        entries: Entries,
-        brand: CollectionKind,
-        view: CollectionView,
-    ) -> Result<Vec<JsValue>, JsError> {
-        let mut values = Vec::with_capacity(entries.len());
-        for (key, value) in entries {
+        receiver: ObjectId,
+    ) -> Result<Option<JsValue>, JsError> {
+        let live = match self.realm.host_ref(receiver) {
+            Some(ObjectHost::CollectionIterator {
+                kind,
+                source: IteratorSource::LiveCollection { target, view },
+                index,
+            }) => Some((*kind, *target, *view, *index)),
+            _ => None,
+        };
+        if let Some((kind, target, view, mut cursor)) = live {
+            let Some(target) = target else {
+                return Ok(None);
+            };
+            let entry = self.next_ordered_entry(target, &mut cursor)?;
+            let Some(ObjectHost::CollectionIterator {
+                source: IteratorSource::LiveCollection { target: stored, .. },
+                index,
+                ..
+            }) = self.realm.host_mut(receiver)
+            else {
+                return Err(JsError::type_error(
+                    "incompatible collection iterator receiver",
+                ));
+            };
+            *index = cursor;
+            // Once an iterator reports done, later insertions are invisible.
+            if entry.is_none() {
+                *stored = None;
+            }
+            let Some((key, value)) = entry else {
+                return Ok(None);
+            };
             let item = match view {
                 CollectionView::Keys => key,
-                CollectionView::Values if brand.is_map() => value,
+                CollectionView::Values if kind == SourceIteratorKind::Map => value,
                 CollectionView::Values => key,
                 CollectionView::Entries => {
-                    JsValue::Object(self.create_array_from_values(&[key, value])?)
+                    let values = if kind == SourceIteratorKind::Map {
+                        [key, value]
+                    } else {
+                        [key.clone(), key]
+                    };
+                    JsValue::Object(self.with_transient_roots(&[receiver, target], |runtime| {
+                        runtime.create_array_from_values(&values)
+                    })?)
                 }
             };
-            self.pin_value(&item);
-            values.push(item);
+            return Ok(Some(item));
         }
-        Ok(values)
+        let Some(ObjectHost::CollectionIterator { source, index, .. }) =
+            self.realm.host_mut(receiver)
+        else {
+            return Err(JsError::type_error(
+                "incompatible collection iterator receiver",
+            ));
+        };
+        Ok(source.advance(index))
     }
 
     pub(in crate::runtime) fn collection_iterator_next(
@@ -713,31 +788,37 @@ impl JsRuntime {
         receiver: ObjectId,
         kind: SourceIteratorKind,
     ) -> Result<JsValue, JsError> {
-        let value = {
-            let Some(ObjectHost::CollectionIterator {
-                kind: actual_kind,
-                source,
-                index,
-            }) = self.realm.host_mut(receiver)
-            else {
-                return Err(JsError::type_error(
-                    "incompatible collection iterator receiver",
-                ));
-            };
-            if *actual_kind != kind {
-                return Err(JsError::type_error("incompatible iterator receiver"));
-            }
-            source.advance(index)
+        let Some(ObjectHost::CollectionIterator {
+            kind: actual_kind, ..
+        }) = self.realm.host_ref(receiver)
+        else {
+            return Err(JsError::type_error(
+                "incompatible collection iterator receiver",
+            ));
         };
-        self.ensure_heap_capacity(1)?;
-        let result = self.realm.create_ordinary_object();
-        self.realm
-            .set_property(result, "done".to_owned(), JsValue::Boolean(value.is_none()));
-        self.realm.set_property(
-            result,
-            "value".to_owned(),
-            value.unwrap_or(JsValue::Undefined),
-        );
-        Ok(JsValue::Object(result))
+        if *actual_kind != kind {
+            return Err(JsError::type_error("incompatible iterator receiver"));
+        }
+        let value = self.advance_collection_iterator(receiver)?;
+        // The value may be a newly allocated entry pair, not yet reachable
+        // from the collection. Keep it live while allocating the result.
+        let pinned = self.transient_roots.len();
+        if let Some(value) = &value {
+            self.pin_value(value);
+        }
+        let result = (|| {
+            self.ensure_heap_capacity(1)?;
+            let result = self.realm.create_ordinary_object();
+            self.realm
+                .set_property(result, "done".to_owned(), JsValue::Boolean(value.is_none()));
+            self.realm.set_property(
+                result,
+                "value".to_owned(),
+                value.unwrap_or(JsValue::Undefined),
+            );
+            Ok(JsValue::Object(result))
+        })();
+        self.transient_roots.truncate(pinned);
+        result
     }
 }
