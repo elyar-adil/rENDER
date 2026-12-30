@@ -1874,6 +1874,9 @@ struct RetainedCascadeProof {
     interaction: InteractionState,
     class_changes_local: bool,
     sheets: Vec<(NodeId, StyleSheet)>,
+    // Some only for unchanged-DOM animation replay. Save original computed
+    // styles just for elements whose keyframe values changed the last sample.
+    animation_bases: Option<BTreeMap<NodeId, ComputedStyle>>,
 }
 
 fn inline_delta_sheet_safe(sheet: &StyleSheet) -> bool {
@@ -1923,6 +1926,25 @@ fn cascade_proof_bounded(sheets: &[(NodeId, StyleSheet)]) -> bool {
             })
             .fold(0usize, usize::saturating_add)
             <= 256 * 1024
+}
+
+fn animated_cascade_proof_bounded(sheets: &[(NodeId, StyleSheet)]) -> bool {
+    let mut frames = 0_usize;
+    let mut bytes = 0_usize;
+    for (_, sheet) in sheets {
+        for rule in &sheet.keyframes {
+            frames = frames.saturating_add(rule.keyframes.len());
+            bytes = bytes.saturating_add(rule.name.len());
+            for frame in &rule.keyframes {
+                for declaration in &frame.declarations {
+                    bytes = bytes
+                        .saturating_add(declaration.name.len())
+                        .saturating_add(declaration.value.len());
+                }
+            }
+        }
+    }
+    frames <= 256 && bytes <= 64 * 1024
 }
 
 fn layout_cache_key(mut options: DocumentRenderOptions) -> DocumentRenderOptions {
@@ -1987,7 +2009,8 @@ impl RetainedLayout {
         sheets: &[(NodeId, StyleSheet)],
     ) -> Option<BTreeSet<NodeId>> {
         let proof = self.cascade_proof.as_ref()?;
-        if self.options != layout_cache_key(options)
+        if proof.animation_bases.is_some()
+            || self.options != layout_cache_key(options)
             || proof.root != root
             || proof.quirks_mode != quirks_mode
             || proof.interaction != *interaction
@@ -2013,6 +2036,33 @@ impl RetainedLayout {
         Some(roots)
     }
 
+    fn animation_styles(
+        &self,
+        dom: &Dom,
+        root: NodeId,
+        quirks_mode: QuirksMode,
+        options: DocumentRenderOptions,
+        interaction: &InteractionState,
+        sheets: &[(NodeId, StyleSheet)],
+    ) -> Option<BTreeMap<NodeId, ComputedStyle>> {
+        let proof = self.cascade_proof.as_ref()?;
+        let bases = proof.animation_bases.as_ref()?;
+        if self.options != layout_cache_key(options)
+            || proof.root != root
+            || proof.quirks_mode != quirks_mode
+            || proof.interaction != *interaction
+            || proof.sheets != sheets
+            || self.layout.fragments.dom_revision != dom.revision()
+        {
+            return None;
+        }
+        let mut styles = self.styles.clone();
+        for (node, original) in bases {
+            *styles.get_mut(node)? = original.clone();
+        }
+        Some(styles)
+    }
+
     fn reuse(
         &self,
         dom: &Dom,
@@ -2034,7 +2084,7 @@ impl RetainedLayout {
             || !styles.iter().all(|(node, style)| {
                 self.styles
                     .get(node)
-                    .is_some_and(|previous| style.equivalent_except_paint_colors(previous))
+                    .is_some_and(|previous| style.equivalent_except_paint_properties(previous))
             })
         {
             return None;
@@ -2365,6 +2415,7 @@ fn rendered_elements(
 struct PreparedLayout {
     layout_cacheable: bool,
     cascade_cacheable: bool,
+    animation_bases: Option<BTreeMap<NodeId, ComputedStyle>>,
     ua_sheet: StyleSheet,
     collected: CollectedStyleSheets,
     styles: BTreeMap<NodeId, ComputedStyle>,
@@ -2518,15 +2569,42 @@ fn prepare_layout(
             containers: BTreeMap::new(),
         });
     }
-    let cascade_cacheable = retain_layout
+    let base_cacheable = retain_layout
         && !uses_containers
         && !transitions.has_active()
         && collected.diagnostics.is_empty()
         && collected.font_faces.iter().all(FontFaceSource::is_empty)
+        && cascade_proof_bounded(&collected.sheets);
+    let cascade_cacheable = base_cacheable
         && cascade_inputs
             .iter()
-            .all(|input| inline_delta_sheet_safe(input.sheet))
-        && cascade_proof_bounded(&collected.sheets);
+            .all(|input| inline_delta_sheet_safe(input.sheet));
+    // Keyframes are sampled *after* the static cascade. Reuse that cascade
+    // only for an identical DOM/options/sheets/interaction snapshot; any
+    // attribute mutation or active transition takes the existing full path.
+    let animation_cacheable = base_cacheable
+        && starting_candidates.is_empty()
+        && cascade_inputs
+            .iter()
+            .any(|input| !input.sheet.keyframes.is_empty())
+        && cascade_inputs.iter().all(|input| {
+            input.sheet.diagnostics.is_empty()
+                && input.sheet.rules.iter().all(|rule| !rule.starting_style)
+        })
+        && animated_cascade_proof_bounded(&collected.sheets);
+    let animation_styles = animation_cacheable
+        .then_some(previous_layout)
+        .flatten()
+        .and_then(|previous| {
+            previous.animation_styles(
+                dom,
+                root,
+                quirks_mode,
+                options,
+                environment.interaction,
+                &collected.sheets,
+            )
+        });
     let delta = cascade_cacheable
         .then_some(previous_layout)
         .flatten()
@@ -2542,7 +2620,10 @@ fn prepare_layout(
                 )
                 .map(|roots| (previous, roots))
         });
-    let mut styles = if let Some((previous, roots)) = delta {
+    let mut styles = if let Some(styles) = animation_styles {
+        stages.retained_style_roots = Some(0);
+        styles
+    } else if let Some((previous, roots)) = delta {
         let mut styles = previous.styles.clone();
         recompute_document_styles_with_hints_from_roots(
             dom,
@@ -2701,11 +2782,12 @@ fn prepare_layout(
         eprintln!("stage transitions: {:?}", transitions_started.elapsed());
     }
     let animations_started = std::time::Instant::now();
-    apply_animations(
+    let animation_bases = apply_animations(
         &mut styles,
         &cascade_inputs,
         &match_context,
         options.animation_time,
+        animation_cacheable && !transitions.has_active(),
     );
     stages.animations = stage_micros(animations_started.elapsed());
     if stage_timing {
@@ -2773,6 +2855,7 @@ fn prepare_layout(
             return PreparedLayout {
                 layout_cacheable,
                 cascade_cacheable: cascade_cacheable && !transitions.has_active(),
+                animation_bases,
                 ua_sheet,
                 collected,
                 styles,
@@ -2956,6 +3039,7 @@ fn prepare_layout(
     PreparedLayout {
         layout_cacheable,
         cascade_cacheable: cascade_cacheable && !transitions.has_active(),
+        animation_bases,
         ua_sheet,
         collected,
         styles,
@@ -3020,6 +3104,7 @@ fn render_dom_with_retained(
     let PreparedLayout {
         layout_cacheable,
         cascade_cacheable,
+        animation_bases,
         ua_sheet,
         collected,
         styles,
@@ -3201,17 +3286,19 @@ fn render_dom_with_retained(
     } else {
         None
     };
-    let cascade_proof = (layout_cacheable && cascade_cacheable).then(|| RetainedCascadeProof {
-        root,
-        quirks_mode,
-        interaction: environment.interaction.clone(),
-        class_changes_local: class_delta_sheet_safe(&ua_sheet)
-            && collected
-                .sheets
-                .iter()
-                .all(|(_, sheet)| class_delta_sheet_safe(sheet)),
-        sheets: collected.sheets,
-    });
+    let cascade_proof = (layout_cacheable && (cascade_cacheable || animation_bases.is_some()))
+        .then(|| RetainedCascadeProof {
+            root,
+            quirks_mode,
+            interaction: environment.interaction.clone(),
+            class_changes_local: class_delta_sheet_safe(&ua_sheet)
+                && collected
+                    .sheets
+                    .iter()
+                    .all(|(_, sheet)| class_delta_sheet_safe(sheet)),
+            sheets: collected.sheets,
+            animation_bases,
+        });
     Ok(DocumentRenderOutput {
         layout_cacheable,
         cascade_proof,
@@ -3595,7 +3682,9 @@ fn apply_animations(
     sheets: &[CascadeInput<'_>],
     context: &MatchContext,
     time: f32,
-) {
+    capture_bases: bool,
+) -> Option<BTreeMap<NodeId, ComputedStyle>> {
+    let mut bases = capture_bases.then(BTreeMap::new);
     let mut rules = Vec::new();
     for input in sheets {
         for rule in &input.sheet.keyframes {
@@ -3609,7 +3698,7 @@ fn apply_animations(
         }
     }
     if rules.is_empty() {
-        return;
+        return bases;
     }
     // CSS Conditional 5 §5.4: `@keyframes` is a global, name-defining at-rule,
     // so a container query around it does not gate its visibility.
@@ -3617,11 +3706,24 @@ fn apply_animations(
         .into_iter()
         .map(|rule| (rule.name.clone(), rule))
         .collect();
-    for style in styles.values_mut() {
-        for (property, value) in sample_animations(&keyframes, style, time) {
-            style.set_animated_property(&property, &value);
+    for (node, style) in styles.iter_mut() {
+        let sampled = sample_animations(&keyframes, style, time);
+        if !sampled.is_empty() {
+            if let Some(saved) = &mut bases {
+                // Extra memory is bounded by a small number of animated
+                // elements. A large animation fan-out still renders fully.
+                if saved.len() >= 64 {
+                    bases = None;
+                } else {
+                    saved.insert(*node, style.clone());
+                }
+            }
+            for (property, value) in sampled {
+                style.set_animated_property(&property, &value);
+            }
         }
     }
+    bases
 }
 
 /// A ratio-only SVG can have a natural ratio without natural dimensions.
@@ -7565,6 +7667,43 @@ mod tests {
             at(1.0).raster.surface.pixel(10, 10),
             Some(Color::rgb(255, 0, 0))
         );
+    }
+
+    #[test]
+    fn css_shadow_animation_matches_static_intermediate_pixels() {
+        let animated = Document::parse(
+            r"<!doctype html><style>
+            html,body{margin:0;background:white}
+            #box{position:absolute;left:24px;top:24px;width:50px;height:30px;
+                background:#ddd;border-radius:8px;animation:shadow 1s linear forwards}
+            @keyframes shadow{from{box-shadow:none}to{box-shadow:0 8px 12px 4px red}}
+            </style><div id=box></div>",
+        );
+        for (time, shadow) in [
+            (0.0, "none"),
+            (0.25, "0 2px 3px 1px rgba(255,0,0,.25)"),
+            (0.5, "0 4px 6px 2px rgba(255,0,0,.5)"),
+            (0.75, "0 6px 9px 3px rgba(255,0,0,.75)"),
+            (1.0, "0 8px 12px 4px red"),
+        ] {
+            let reference = Document::parse(&format!(
+                r"<!doctype html><style>
+                html,body{{margin:0;background:white}}
+                #box{{position:absolute;left:24px;top:24px;width:50px;height:30px;
+                    background:#ddd;border-radius:8px;box-shadow:{shadow}}}
+                </style><div id=box></div>"
+            ));
+            let actual = animated.render_reference(DocumentRenderOptions {
+                animation_time: time,
+                ..DocumentRenderOptions::default()
+            });
+            let expected = reference.render_reference(DocumentRenderOptions::default());
+            assert_eq!(
+                actual.raster.surface.pixels(),
+                expected.raster.surface.pixels(),
+                "shadow animation at {time}s must paint the exact static intermediate"
+            );
+        }
     }
 
     /// CSS Conditional 5 §5.4: a `@keyframes` rule written inside a container

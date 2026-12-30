@@ -7624,10 +7624,21 @@ fn native_retina_changing_shadow_repaints_only_damage_and_matches_full() {
 
 #[test]
 fn native_retina_text_feed_shadow_damage_matches_complete_frame() {
-    use std::fmt::Write as _;
+    // Existing moving-shadow damage oracle with a title/DOM mutation.
+    check_native_retina_text_feed_shadow_damage(false);
+}
 
-    // The same real BrowserApp path is exercised in both fresh-process
-    // timing arms; the normal test additionally compares every raw pixel.
+#[test]
+fn native_retina_text_feed_shadow_style_only_reuses_layout() {
+    check_native_retina_text_feed_shadow_damage(true);
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one paired native oracle verifies all six changing shadows, pixel and geometry equality"
+)]
+fn check_native_retina_text_feed_shadow_damage(style_only: bool) {
+    use std::fmt::Write as _;
     let arm = std::env::var("RENDER_DAMAGE_FEED_ARM").unwrap_or_default();
     let (mut app, tab, _render_started) = first_paint_app();
     let layout = ChromeLayout::new(2360, 1560, 2.0, app.tabs.tabs());
@@ -7677,18 +7688,37 @@ fn native_retina_text_feed_shadow_damage_matches_complete_frame() {
     .enumerate()
     {
         let before = app.pages[&tab].frame.clone();
-        let title = format!("Feed {n}");
+        let title = if style_only {
+            "Feed".to_owned()
+        } else {
+            format!("Feed {n}")
+        };
         let page = app.pages.get_mut(&tab).unwrap();
-        page.page.queue_script(format!("document.getElementById('card5').style.setProperty('box-shadow','{css}');document.title='{title}';")).unwrap();
+        let mut script =
+            format!("document.getElementById('card5').style.setProperty('box-shadow','{css}');");
+        if !style_only {
+            write!(script, "document.title='{title}';").unwrap();
+        }
+        page.page.queue_script(script).unwrap();
         assert!(page.run_page_turns().0);
         if arm == "full" {
             page.retained_raster = None;
+        }
+        if arm == "layout-full" {
+            page.retained_layout = None;
         }
         let started = Instant::now();
         app.schedule_page_render_for_tab(tab);
         wait_first_paint(&mut app, tab, &title);
         let elapsed = started.elapsed();
         let page = &app.pages[&tab];
+        if style_only {
+            assert_eq!(
+                page.layout_reused,
+                arm != "layout-full",
+                "shadow changes alone must not invalidate layout"
+            );
+        }
         if arm == "full" {
             assert!(page.retained_raster_tiles.is_none());
         } else {
@@ -7712,10 +7742,17 @@ fn native_retina_text_feed_shadow_damage_matches_complete_frame() {
             partial.len()
         );
         if arm.is_empty() {
-            app.pages.get_mut(&tab).unwrap().retained_raster = None;
+            let page = app.pages.get_mut(&tab).unwrap();
+            let geometry = page.geometry.clone();
+            page.retained_raster = None;
+            page.retained_layout = None;
             app.schedule_page_render_for_tab(tab);
             wait_first_paint(&mut app, tab, &title);
             assert_eq!(app.pages[&tab].frame, partial, "feed frame {n} raw pixels");
+            assert_eq!(
+                app.pages[&tab].geometry, geometry,
+                "feed frame {n} geometry"
+            );
         }
     }
 }
