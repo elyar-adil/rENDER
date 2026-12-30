@@ -134,7 +134,13 @@ impl JsRuntime {
         }
         self.environment
             .push(Rc::new(RefCell::new(class_environment)));
+        // Heritage, constructor and prototype are held in Rust while
+        // computed keys and subsequent method allocations can run script/GC.
+        // The inner class name remains in its TDZ until method definition is
+        // done, and an anonymous class has no binding at all.
+        let roots = self.transient_roots.len();
         let result = self.evaluate_class_in_scope(dom, name, function_name, super_class, elements);
+        self.transient_roots.truncate(roots);
         self.environment.pop();
         result
     }
@@ -165,6 +171,10 @@ impl JsRuntime {
                                 Some(ObjectHost::UserFunction(_))
                             ) || self.is_constructor(object)) =>
                     {
+                        // The evaluated heritage may itself be a temporary
+                        // anonymous class or a callable proxy. Root it before
+                        // a superclass prototype getter can allocate.
+                        self.transient_roots.push(object);
                         // `Get(superclass, "prototype")` runs a getter, and the
                         // result must be an object or null (§15.7.14 step 7.a).
                         let prototype = match self.get_value(dom, object, "prototype")? {
@@ -176,6 +186,11 @@ impl JsRuntime {
                                 ));
                             }
                         };
+                        if let Some(prototype) = prototype {
+                            // A getter may return a prototype that is not yet
+                            // reachable from the constructor's properties.
+                            self.transient_roots.push(prototype);
+                        }
                         (Some(object), prototype)
                     }
                     _ => {
@@ -284,7 +299,11 @@ impl JsRuntime {
                 PropertyKey::Static(key) => ResolvedKey::Named(key.as_str().to_owned()),
                 PropertyKey::Computed(expression) => {
                     let value = self.evaluate(dom, expression)?;
-                    match self.to_property_key_value(dom, value)? {
+                    let key_roots = self.transient_roots.len();
+                    self.pin_value(&value);
+                    let key = self.to_property_key_value(dom, value);
+                    self.transient_roots.truncate(key_roots);
+                    match key? {
                         JsValue::Symbol(symbol) => ResolvedKey::Symbol(symbol),
                         other => ResolvedKey::Named((other.to_js_string()).to_key()),
                     }
@@ -361,6 +380,7 @@ impl JsRuntime {
         let JsValue::Object(constructor) = constructor else {
             return Err(JsError::type_error("class constructor allocation failed"));
         };
+        self.transient_roots.push(constructor);
         let prototype = self
             .realm
             .get_property(constructor, "prototype")
@@ -369,6 +389,7 @@ impl JsRuntime {
                 _ => None,
             })
             .unwrap_or_else(|| self.realm.create_ordinary_object());
+        self.transient_roots.push(prototype);
         self.realm.set_prototype(prototype, super_prototype);
         // Class prototypes and constructors link both ways; the class
         // constructor's `prototype` is non-writable, unlike ordinary

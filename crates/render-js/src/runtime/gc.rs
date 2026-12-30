@@ -1329,6 +1329,93 @@ mod tests {
     }
 
     #[test]
+    fn class_constructor_and_prototype_survive_gc_during_method_definition() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        // Initialize the prelude before arranging the threshold; otherwise
+        // prelude allocation can collect before class construction starts.
+        runtime.execute(&mut dom, "0").unwrap();
+        let garbage = runtime.realm.create_object(None);
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 2;
+        let rooted = runtime.transient_roots.len();
+        let value = runtime
+            .execute(
+                &mut dom,
+                r"
+            class C {
+                method() { return 17; }
+                static n() { return 23; }
+                get value() { return 4; }
+                static field = { x: 5 };
+            }
+            new C().method() + C.n() + new C().value + C.field.x
+        ",
+            )
+            .expect("class under in-turn GC pressure")
+            .value;
+        assert_eq!(value, JsValue::Number(49.0));
+        assert!(
+            runtime.realm.object(garbage).is_none(),
+            "collection actually occurred"
+        );
+        assert_eq!(runtime.transient_roots.len(), rooted);
+    }
+
+    #[test]
+    fn temporary_class_heritage_and_computed_keys_survive_gc_and_abrupt_exit() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                r"
+            function churn() { for (var i=0;i<4000;i++) { var unused={i:i}; } }
+        ",
+            )
+            .unwrap();
+        let garbage = runtime.realm.create_object(None);
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 24;
+        let roots = runtime.transient_roots.len();
+        let value = runtime
+            .execute(
+                &mut dom,
+                r"
+            var D = class extends (class { base() { return 11; } }) {
+                [{ toString() { churn(); return 'derived'; } }]() { return this.base()+7; }
+                static field = { answer: 3 };
+            };
+            new D().derived() + D.field.answer
+        ",
+            )
+            .expect("temporary heritage and key stay alive")
+            .value;
+        assert_eq!(value, JsValue::Number(21.0));
+        assert!(runtime.realm.object(garbage).is_none());
+        assert_eq!(runtime.transient_roots.len(), roots);
+        let value = runtime
+            .execute(
+                &mut dom,
+                r"
+            var caught=0;
+            try { var bad = class extends (class {}) {
+                [(() => { throw 9; })()]() {}
+            }; } catch(e) { caught=e; }
+            try { var bad2 = class { static x = (() => { throw 8; })(); }; }
+            catch(e) { caught+=e; }
+            caught
+        ",
+            )
+            .unwrap()
+            .value;
+        assert_eq!(value, JsValue::Number(17.0));
+        assert_eq!(
+            runtime.transient_roots.len(),
+            roots,
+            "abrupt class evaluation must release temporary roots"
+        );
+    }
+
+    #[test]
     fn weak_map_values_follow_live_keys_across_maps_and_drop_cycles() {
         let mut dom = parse_document("<body>").dom;
         let mut runtime = JsRuntime::new(&dom);
