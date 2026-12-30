@@ -11,8 +11,9 @@ use std::time::Instant;
 use render_core::css::selector::InteractionState;
 use render_core::css::transition::TransitionState;
 use render_core::document::{
-    DocumentBackends, DocumentRenderOptions, ExternalStyleSheets, element_metrics_from_layout,
-    layout_document_geometry,
+    DocumentBackends, DocumentRenderOptions, ExternalStyleSheets, RetainedCssomCascade,
+    computed_document_styles_for_cssom_cached, element_metrics_from_layout,
+    layout_document_geometry_cached,
 };
 use render_core::dom::{Dom, DomRevision, MutationKind};
 use render_core::html::QuirksMode;
@@ -40,6 +41,7 @@ struct Resolver {
     fonts: Arc<SystemFontBackend>,
     context: GeometryContext,
     last_trace: DomRevision,
+    cssom_cache: Option<RetainedCssomCascade>,
 }
 
 #[derive(Clone)]
@@ -58,17 +60,22 @@ impl GeometryHandle {
             fonts,
             context,
             last_trace: DomRevision::default(),
+            cssom_cache: None,
         })))
     }
 
     pub fn update(&self, context: GeometryContext) {
-        self.0.borrow_mut().context = context;
+        let mut resolver = self.0.borrow_mut();
+        resolver.context = context;
+        resolver.cssom_cache = None;
     }
 
     /// Image decode can unblock an onload handler before the background
     /// renderer commits its new frame. Read the actual current image store.
     pub fn update_images(&self, images: ImageResources) {
-        self.0.borrow_mut().context.images = images;
+        let mut resolver = self.0.borrow_mut();
+        resolver.context.images = images;
+        resolver.cssom_cache = None;
     }
 
     /// Interaction-dependent selector changes can invalidate layout even at
@@ -80,11 +87,65 @@ impl GeometryHandle {
             return false;
         }
         resolver.context.interaction = interaction.clone();
+        resolver.cssom_cache = None;
         true
     }
 }
 
 impl GeometryHost for GeometryHandle {
+    fn styles(
+        &mut self,
+        dom: &Dom,
+        viewport: ElementRect,
+        device_pixel_ratio: f64,
+    ) -> Option<
+        std::collections::BTreeMap<
+            render_core::dom::NodeId,
+            render_core::css::computed::ComputedStyle,
+        >,
+    > {
+        let timing = std::env::var_os("RENDER_GEOMETRY_TIMING")
+            .is_some()
+            .then(Instant::now);
+        let mut resolver = self.0.borrow_mut();
+        let mut cache = std::mem::take(&mut resolver.cssom_cache);
+        let context = &resolver.context;
+        let options = cssom_options(context, viewport, device_pixel_ratio);
+        let installer = SystemFontFaceInstaller {
+            backend: &resolver.fonts,
+            loader: &context.font_loader,
+        };
+        let mut transitions = context.transitions.clone();
+        let styles = computed_document_styles_for_cssom_cached(
+            dom,
+            dom.document(),
+            context.quirks_mode,
+            options,
+            DocumentBackends {
+                text_measurer: resolver.fonts.as_ref(),
+                text_shaper: resolver.fonts.as_ref(),
+                glyph_masks: resolver.fonts.as_ref(),
+                font_face_installer: Some(&installer),
+            },
+            Some(&context.base_url),
+            &context.styles,
+            &context.images,
+            &context.interaction,
+            &mut transitions,
+            &mut cache,
+        );
+        resolver.cssom_cache = cache;
+        if let Some(started) = timing {
+            eprintln!(
+                "style-sync revision={} elements={} elapsed_us={}",
+                dom.revision().as_u64(),
+                styles.len(),
+                started.elapsed().as_micros()
+            );
+        }
+        Some(styles)
+    }
+
     fn layout(
         &mut self,
         dom: &Dom,
@@ -121,18 +182,9 @@ impl GeometryHost for GeometryHandle {
                 );
             }
         }
+        let mut cache = std::mem::take(&mut resolver.cssom_cache);
         let context = &resolver.context;
-        let mut options = context.options;
-        options.layout.viewport = PhysicalSize {
-            width: viewport.width,
-            height: viewport.height,
-        };
-        // The browser publishes its native f32 device scale to the runtime
-        // as a JS number (f64); pass it back in the renderer's actual type.
-        #[allow(clippy::cast_possible_truncation)]
-        let device_scale = device_pixel_ratio as f32;
-        options.device_scale = device_scale;
-        options.animation_time = context.document_started.elapsed().as_secs_f32();
+        let options = cssom_options(context, viewport, device_pixel_ratio);
         let installer = SystemFontFaceInstaller {
             backend: &resolver.fonts,
             loader: &context.font_loader,
@@ -140,7 +192,7 @@ impl GeometryHost for GeometryHandle {
         // A read must not consume transition events owned by the next full
         // render. Sample from its last committed transition state instead.
         let mut transitions = context.transitions.clone();
-        let layout = layout_document_geometry(
+        let layout = layout_document_geometry_cached(
             dom,
             dom.document(),
             context.quirks_mode,
@@ -156,7 +208,9 @@ impl GeometryHost for GeometryHandle {
             &context.images,
             &context.interaction,
             &mut transitions,
+            &mut cache,
         );
+        resolver.cssom_cache = cache;
         let metrics = element_metrics_from_layout(&layout.layout.fragments);
         if let Some(started) = timing {
             eprintln!(
@@ -172,4 +226,23 @@ impl GeometryHost for GeometryHandle {
             styles: layout.styles,
         }
     }
+}
+
+fn cssom_options(
+    context: &GeometryContext,
+    viewport: ElementRect,
+    device_pixel_ratio: f64,
+) -> DocumentRenderOptions {
+    let mut options = context.options;
+    options.layout.viewport = PhysicalSize {
+        width: viewport.width,
+        height: viewport.height,
+    };
+    // The browser publishes its native f32 device scale to the runtime
+    // as a JS number (f64); pass it back in the renderer's actual type.
+    #[allow(clippy::cast_possible_truncation)]
+    let device_scale = device_pixel_ratio as f32;
+    options.device_scale = device_scale;
+    options.animation_time = context.document_started.elapsed().as_secs_f32();
+    options
 }

@@ -2424,6 +2424,135 @@ fn offset_geometry_uses_first_fragment_and_fresh_offset_parent_styles() {
 }
 
 #[test]
+fn live_computed_style_refreshes_once_without_forcing_geometry() {
+    use render_css::cascade::{CascadeInput, CascadeOrigin};
+    use render_css::computed::{ComputationLimits, PropertyRegistry, compute_document_styles};
+    use render_css::selector::MatchContext;
+    use render_css::stylesheet::parse_stylesheet;
+    use std::{cell::Cell, rc::Rc};
+
+    #[derive(Debug)]
+    struct Host {
+        node: render_dom::NodeId,
+        style_reads: Rc<Cell<u32>>,
+        layouts: Rc<Cell<u32>>,
+    }
+
+    fn resolve(
+        dom: &render_dom::Dom,
+    ) -> BTreeMap<render_dom::NodeId, render_css::computed::ComputedStyle> {
+        let sheet = parse_stylesheet(
+            "#p { width: 10px; color: red } #p.active { width: var(--size, 25px); color: blue }",
+        );
+        compute_document_styles(
+            dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        )
+    }
+    impl crate::GeometryHost for Host {
+        fn styles(
+            &mut self,
+            dom: &render_dom::Dom,
+            _: ElementRect,
+            _: f64,
+        ) -> Option<BTreeMap<render_dom::NodeId, render_css::computed::ComputedStyle>> {
+            self.style_reads.set(self.style_reads.get() + 1);
+            Some(resolve(dom))
+        }
+        fn layout(
+            &mut self,
+            dom: &render_dom::Dom,
+            _: ElementRect,
+            _: f64,
+        ) -> crate::GeometrySnapshot {
+            self.layouts.set(self.layouts.get() + 1);
+            crate::GeometrySnapshot {
+                metrics: BTreeMap::from([(
+                    self.node.as_u64(),
+                    crate::ElementMetrics {
+                        border: ElementRect {
+                            width: 99.0,
+                            ..ElementRect::default()
+                        },
+                        ..crate::ElementMetrics::default()
+                    },
+                )]),
+                projection: None,
+                styles: resolve(dom),
+            }
+        }
+    }
+    let mut parsed = parse_document("<!doctype html><p id=p>text</p>");
+    let body =
+        crate::runtime::builtins::dom::find_body_node(&parsed.dom, parsed.dom.document()).unwrap();
+    let node = parsed.dom.children(body).unwrap()[0];
+    let style_reads = Rc::new(Cell::new(0));
+    let layouts = Rc::new(Cell::new(0));
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime.install_geometry_host(Box::new(Host {
+        node,
+        style_reads: Rc::clone(&style_reads),
+        layouts: Rc::clone(&layouts),
+    }));
+    let result = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        var p = document.getElementById('p'), s = getComputedStyle(p);
+        var before = [s.width, s.getPropertyValue('color'), s.length > 0];
+        p.className = 'active';
+        var afterClass = [s.width, s.color];
+        p.style.setProperty('--size', '41px');
+        var afterVar = [s.getPropertyValue('width'), s.width];
+        var detached = document.createElement('div');
+        detached.className = 'active';
+        [before, afterClass, afterVar, s.width].join('|')
+    ",
+        )
+        .unwrap();
+    assert_eq!(
+        result.value.to_js_string().to_lossy(),
+        "10px,red,true|25px,blue|41px,41px|41px"
+    );
+    assert_eq!(style_reads.get(), 3);
+    assert_eq!(
+        layouts.get(),
+        0,
+        "a computed value read must not solve final geometry"
+    );
+    let result = runtime
+        .execute(
+            &mut parsed.dom,
+            "[p.offsetWidth, s.width, p.offsetWidth].join('|')",
+        )
+        .unwrap();
+    assert_eq!(result.value.to_js_string().to_lossy(), "99|41px|99");
+    assert_eq!(layouts.get(), 1);
+    assert_eq!(style_reads.get(), 3);
+    runtime.invalidate_element_geometry();
+    let result = runtime.execute(&mut parsed.dom, "s.width").unwrap();
+    assert_eq!(result.value.to_js_string().to_lossy(), "41px");
+    assert_eq!(
+        style_reads.get(),
+        4,
+        "non-DOM inputs must invalidate styles too"
+    );
+    runtime.install_computed_styles(parsed.dom.revision(), &resolve(&parsed.dom));
+    let _ = runtime.execute(&mut parsed.dom, "s.width").unwrap();
+    assert_eq!(
+        style_reads.get(),
+        4,
+        "a fresh committed cascade must not be recomputed"
+    );
+}
+
+#[test]
 fn geometry_host_reads_once_per_dirty_dom_revision() {
     use std::{cell::Cell, rc::Rc};
 

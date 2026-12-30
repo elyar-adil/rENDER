@@ -1879,6 +1879,100 @@ struct RetainedCascadeProof {
     animation_bases: Option<BTreeMap<NodeId, ComputedStyle>>,
 }
 
+#[derive(Clone, Copy)]
+struct CascadeReuse<'a> {
+    proof: &'a RetainedCascadeProof,
+    options: DocumentRenderOptions,
+    revision: crate::dom::DomRevision,
+    styles: &'a BTreeMap<NodeId, ComputedStyle>,
+}
+
+impl CascadeReuse<'_> {
+    fn attribute_delta_roots(
+        &self,
+        dom: &Dom,
+        root: NodeId,
+        quirks_mode: QuirksMode,
+        options: DocumentRenderOptions,
+        interaction: &InteractionState,
+        sheets: &[(NodeId, StyleSheet)],
+    ) -> Option<BTreeSet<NodeId>> {
+        let proof = self.proof;
+        if proof.animation_bases.is_some()
+            || self.options != layout_cache_key(options)
+            || proof.root != root
+            || proof.quirks_mode != quirks_mode
+            || proof.interaction != *interaction
+            || proof.sheets != sheets
+        {
+            return None;
+        }
+        let batch = dom.mutations_since(self.revision).ok()?;
+        let mut roots = BTreeSet::new();
+        for record in batch.records {
+            let crate::dom::MutationKind::Attribute { target, local_name } = record.kind else {
+                return None;
+            };
+            if !(local_name == "style" || (local_name == "class" && proof.class_changes_local))
+                || !self.styles.contains_key(&target)
+            {
+                return None;
+            }
+            roots.insert(target);
+        }
+        Some(roots)
+    }
+
+    fn animation_styles(
+        &self,
+        dom: &Dom,
+        root: NodeId,
+        quirks_mode: QuirksMode,
+        options: DocumentRenderOptions,
+        interaction: &InteractionState,
+        sheets: &[(NodeId, StyleSheet)],
+    ) -> Option<BTreeMap<NodeId, ComputedStyle>> {
+        let proof = self.proof;
+        let bases = proof.animation_bases.as_ref()?;
+        if self.options != layout_cache_key(options)
+            || proof.root != root
+            || proof.quirks_mode != quirks_mode
+            || proof.interaction != *interaction
+            || proof.sheets != sheets
+            || self.revision != dom.revision()
+        {
+            return None;
+        }
+        let mut styles = self.styles.clone();
+        for (node, original) in bases {
+            *styles.get_mut(node)? = original.clone();
+        }
+        Some(styles)
+    }
+}
+
+/// Bounded snapshot for successive synchronous CSSOM style and geometry reads.
+/// It carries the identical stylesheet and mutation proof used by retained
+/// layout; failed proof checks fall back to the full shared cascade.
+#[derive(Debug)]
+pub struct RetainedCssomCascade {
+    proof: RetainedCascadeProof,
+    options: DocumentRenderOptions,
+    revision: crate::dom::DomRevision,
+    styles: BTreeMap<NodeId, ComputedStyle>,
+}
+
+impl RetainedCssomCascade {
+    fn reuse(&self) -> CascadeReuse<'_> {
+        CascadeReuse {
+            proof: &self.proof,
+            options: self.options,
+            revision: self.revision,
+            styles: &self.styles,
+        }
+    }
+}
+
 fn inline_delta_sheet_safe(sheet: &StyleSheet) -> bool {
     sheet.diagnostics.is_empty()
         && sheet.keyframes.is_empty()
@@ -1999,68 +2093,13 @@ impl RetainedLayout {
         })
     }
 
-    fn attribute_delta_roots(
-        &self,
-        dom: &Dom,
-        root: NodeId,
-        quirks_mode: QuirksMode,
-        options: DocumentRenderOptions,
-        interaction: &InteractionState,
-        sheets: &[(NodeId, StyleSheet)],
-    ) -> Option<BTreeSet<NodeId>> {
-        let proof = self.cascade_proof.as_ref()?;
-        if proof.animation_bases.is_some()
-            || self.options != layout_cache_key(options)
-            || proof.root != root
-            || proof.quirks_mode != quirks_mode
-            || proof.interaction != *interaction
-            || proof.sheets != sheets
-        {
-            return None;
-        }
-        let batch = dom
-            .mutations_since(self.layout.fragments.dom_revision)
-            .ok()?;
-        let mut roots = BTreeSet::new();
-        for record in batch.records {
-            let crate::dom::MutationKind::Attribute { target, local_name } = record.kind else {
-                return None;
-            };
-            if !(local_name == "style" || (local_name == "class" && proof.class_changes_local))
-                || !self.styles.contains_key(&target)
-            {
-                return None;
-            }
-            roots.insert(target);
-        }
-        Some(roots)
-    }
-
-    fn animation_styles(
-        &self,
-        dom: &Dom,
-        root: NodeId,
-        quirks_mode: QuirksMode,
-        options: DocumentRenderOptions,
-        interaction: &InteractionState,
-        sheets: &[(NodeId, StyleSheet)],
-    ) -> Option<BTreeMap<NodeId, ComputedStyle>> {
-        let proof = self.cascade_proof.as_ref()?;
-        let bases = proof.animation_bases.as_ref()?;
-        if self.options != layout_cache_key(options)
-            || proof.root != root
-            || proof.quirks_mode != quirks_mode
-            || proof.interaction != *interaction
-            || proof.sheets != sheets
-            || self.layout.fragments.dom_revision != dom.revision()
-        {
-            return None;
-        }
-        let mut styles = self.styles.clone();
-        for (node, original) in bases {
-            *styles.get_mut(node)? = original.clone();
-        }
-        Some(styles)
+    fn cascade_reuse(&self) -> Option<CascadeReuse<'_>> {
+        Some(CascadeReuse {
+            proof: self.cascade_proof.as_ref()?,
+            options: self.options,
+            revision: self.layout.fragments.dom_revision,
+            styles: &self.styles,
+        })
     }
 
     fn reuse(
@@ -2429,14 +2468,66 @@ struct PreparedLayout {
     stages: RenderStageTimings,
 }
 
-/// Run exactly the style and layout phases used by full painting. In particular,
-/// container-query feedback, animated used values and intrinsic image dimensions
-/// are not approximated by a second CSSOM-specific solver.
 #[allow(
     clippy::too_many_arguments,
-    reason = "optional bounded retained-layout proof belongs to the same style/layout phase"
+    reason = "the style-only proof needs the exact cascade context"
 )]
-fn prepare_layout(
+fn capture_cssom_cascade(
+    dom: &Dom,
+    root: NodeId,
+    quirks_mode: QuirksMode,
+    options: DocumentRenderOptions,
+    interaction: &InteractionState,
+    cacheable: bool,
+    ua_sheet: &StyleSheet,
+    collected: &CollectedStyleSheets,
+    styles: &BTreeMap<NodeId, ComputedStyle>,
+    transitions: &TransitionState,
+) -> Option<RetainedCssomCascade> {
+    if !cacheable || transitions.has_active() || styles.len() > 4096 {
+        return None;
+    }
+    let proof = RetainedCascadeProof {
+        root,
+        quirks_mode,
+        interaction: interaction.clone(),
+        class_changes_local: class_delta_sheet_safe(ua_sheet)
+            && collected
+                .sheets
+                .iter()
+                .all(|(_, sheet)| class_delta_sheet_safe(sheet)),
+        sheets: collected.sheets.clone(),
+        animation_bases: None,
+    };
+    Some(RetainedCssomCascade {
+        proof,
+        options: layout_cache_key(options),
+        revision: dom.revision(),
+        styles: styles.clone(),
+    })
+}
+
+struct PreparedCascade {
+    uses_containers: bool,
+    cascade_cacheable: bool,
+    animation_bases: Option<BTreeMap<NodeId, ComputedStyle>>,
+    ua_sheet: StyleSheet,
+    collected: CollectedStyleSheets,
+    styles: BTreeMap<NodeId, ComputedStyle>,
+    match_context: MatchContext,
+    hover_dependencies: HoverDependencies,
+    transition_events: Vec<TransitionEvent>,
+    stages: RenderStageTimings,
+}
+
+/// The shared cascade, including any layout feedback required by container
+/// queries. A CSSOM style read does not need the final formatting tree,
+/// intrinsic-image realization, element metrics or viewport projection.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the cascade needs the same stylesheet, viewport and interaction context as painting"
+)]
+fn prepare_cascade(
     dom: &Dom,
     root: NodeId,
     quirks_mode: QuirksMode,
@@ -2444,9 +2535,10 @@ fn prepare_layout(
     backends: DocumentBackends<'_>,
     environment: RenderEnvironment<'_>,
     transitions: &mut TransitionState,
-    previous_layout: Option<&RetainedLayout>,
-    retain_layout: bool,
-) -> PreparedLayout {
+    previous_cascade: Option<CascadeReuse<'_>>,
+    retain_style: bool,
+    retain_animation_bases: bool,
+) -> PreparedCascade {
     let stage_timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
     let mut stages = RenderStageTimings::default();
     let mut stage_mark = std::time::Instant::now();
@@ -2569,7 +2661,7 @@ fn prepare_layout(
             containers: BTreeMap::new(),
         });
     }
-    let base_cacheable = retain_layout
+    let base_cacheable = retain_style
         && !uses_containers
         && !transitions.has_active()
         && collected.diagnostics.is_empty()
@@ -2583,6 +2675,7 @@ fn prepare_layout(
     // only for an identical DOM/options/sheets/interaction snapshot; any
     // attribute mutation or active transition takes the existing full path.
     let animation_cacheable = base_cacheable
+        && retain_animation_bases
         && starting_candidates.is_empty()
         && cascade_inputs
             .iter()
@@ -2593,7 +2686,7 @@ fn prepare_layout(
         })
         && animated_cascade_proof_bounded(&collected.sheets);
     let animation_styles = animation_cacheable
-        .then_some(previous_layout)
+        .then_some(previous_cascade)
         .flatten()
         .and_then(|previous| {
             previous.animation_styles(
@@ -2606,7 +2699,7 @@ fn prepare_layout(
             )
         });
     let delta = cascade_cacheable
-        .then_some(previous_layout)
+        .then_some(previous_cascade)
         .flatten()
         .and_then(|previous| {
             previous
@@ -2794,6 +2887,74 @@ fn prepare_layout(
         eprintln!("stage animations: {:?}", animations_started.elapsed());
     }
     stages.style = stage_micros(stage_elapsed("cascade", &mut stage_mark));
+    PreparedCascade {
+        uses_containers,
+        cascade_cacheable,
+        animation_bases,
+        ua_sheet,
+        collected,
+        styles,
+        match_context,
+        hover_dependencies,
+        transition_events,
+        stages,
+    }
+}
+
+/// Run exactly the style and layout phases used by full painting.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "optional bounded retained-layout proof belongs to the same style/layout phase"
+)]
+fn prepare_layout(
+    dom: &Dom,
+    root: NodeId,
+    quirks_mode: QuirksMode,
+    options: DocumentRenderOptions,
+    backends: DocumentBackends<'_>,
+    environment: RenderEnvironment<'_>,
+    transitions: &mut TransitionState,
+    previous_layout: Option<&RetainedLayout>,
+    previous_cssom: Option<&RetainedCssomCascade>,
+    retain_layout: bool,
+    retain_style: bool,
+) -> PreparedLayout {
+    let PreparedCascade {
+        uses_containers,
+        cascade_cacheable,
+        animation_bases,
+        ua_sheet,
+        collected,
+        styles,
+        match_context,
+        hover_dependencies,
+        transition_events,
+        mut stages,
+    } = prepare_cascade(
+        dom,
+        root,
+        quirks_mode,
+        options,
+        backends,
+        environment,
+        transitions,
+        previous_cssom
+            .map(RetainedCssomCascade::reuse)
+            .or_else(|| previous_layout.and_then(RetainedLayout::cascade_reuse)),
+        retain_style,
+        retain_layout,
+    );
+    let stage_timing = std::env::var_os("RENDER_STAGE_TIMING").is_some();
+    let mut stage_mark = std::time::Instant::now();
+    let stage_elapsed = |name: &str, mark: &mut std::time::Instant| {
+        let now = std::time::Instant::now();
+        let elapsed = now.duration_since(*mark);
+        if stage_timing {
+            eprintln!("stage {name}: {elapsed:?}");
+        }
+        *mark = now;
+        elapsed
+    };
     let layout_cacheable = retain_layout
         && !uses_containers
         && collected.diagnostics.is_empty()
@@ -3125,6 +3286,8 @@ fn render_dom_with_retained(
         environment,
         transitions,
         previous_layout,
+        None,
+        retain_layout,
         retain_layout,
     );
     let images = inline_images.as_ref().or(environment.images);
@@ -3406,6 +3569,105 @@ pub struct CssomLayoutSnapshot {
     pub projection: Option<std::sync::Arc<dyn render_js::ViewportGeometryProjection>>,
 }
 
+/// Resolve the style snapshot for CSSOM from the same cascade as paint.
+/// Container-query feedback is retained, but the final layout and raster
+/// are not built merely because script reads a computed property.
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "style queries share the exact render context"
+)]
+pub fn computed_document_styles_for_cssom(
+    dom: &Dom,
+    root: NodeId,
+    quirks_mode: QuirksMode,
+    options: DocumentRenderOptions,
+    backends: DocumentBackends<'_>,
+    base_url: Option<&Url>,
+    external: &ExternalStyleSheets,
+    images: &ImageResources,
+    interaction: &InteractionState,
+    transitions: &mut TransitionState,
+) -> BTreeMap<NodeId, ComputedStyle> {
+    prepare_cascade(
+        dom,
+        root,
+        quirks_mode,
+        options,
+        backends,
+        RenderEnvironment {
+            base_url,
+            external,
+            images: Some(images),
+            interaction,
+            frames: &FrameDocuments::new(),
+            frame_depth: 0,
+            element_scroll_offsets: &render_js::ElementScrollOffsets::new(),
+        },
+        transitions,
+        None,
+        false,
+        false,
+    )
+    .styles
+}
+
+/// Resolve CSSOM styles and keep only a bounded, proven attribute-delta
+/// snapshot for the next read. A style-sheet mutation, changed interaction,
+/// unsupported selector, container query or active transition falls back.
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "style queries share render context and the bounded cache"
+)]
+pub fn computed_document_styles_for_cssom_cached(
+    dom: &Dom,
+    root: NodeId,
+    quirks_mode: QuirksMode,
+    options: DocumentRenderOptions,
+    backends: DocumentBackends<'_>,
+    base_url: Option<&Url>,
+    external: &ExternalStyleSheets,
+    images: &ImageResources,
+    interaction: &InteractionState,
+    transitions: &mut TransitionState,
+    cache: &mut Option<RetainedCssomCascade>,
+) -> BTreeMap<NodeId, ComputedStyle> {
+    let prepared = prepare_cascade(
+        dom,
+        root,
+        quirks_mode,
+        options,
+        backends,
+        RenderEnvironment {
+            base_url,
+            external,
+            images: Some(images),
+            interaction,
+            frames: &FrameDocuments::new(),
+            frame_depth: 0,
+            element_scroll_offsets: &render_js::ElementScrollOffsets::new(),
+        },
+        transitions,
+        cache.as_ref().map(RetainedCssomCascade::reuse),
+        true,
+        false,
+    );
+    *cache = capture_cssom_cascade(
+        dom,
+        root,
+        quirks_mode,
+        options,
+        interaction,
+        prepared.cascade_cacheable,
+        &prepared.ua_sheet,
+        &prepared.collected,
+        &prepared.styles,
+        transitions,
+    );
+    prepared.styles
+}
+
 /// A synchronous layout snapshot for script geometry APIs, without display-list
 /// construction, nested-frame painting, or viewport rasterization. The DOM is
 /// borrowed from the executing realm, not reparsed or copied.
@@ -3426,6 +3688,74 @@ pub fn layout_document_geometry(
     interaction: &InteractionState,
     transitions: &mut TransitionState,
 ) -> CssomLayoutSnapshot {
+    layout_document_geometry_impl(
+        dom,
+        root,
+        quirks_mode,
+        options,
+        backends,
+        base_url,
+        external,
+        images,
+        interaction,
+        transitions,
+        None,
+    )
+}
+
+/// Geometry query sharing the previous CSSOM cascade when its exact proof
+/// still holds; final layout remains mandatory for the geometry read.
+#[must_use]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "geometry queries share render context and the bounded cache"
+)]
+pub fn layout_document_geometry_cached(
+    dom: &Dom,
+    root: NodeId,
+    quirks_mode: QuirksMode,
+    options: DocumentRenderOptions,
+    backends: DocumentBackends<'_>,
+    base_url: Option<&Url>,
+    external: &ExternalStyleSheets,
+    images: &ImageResources,
+    interaction: &InteractionState,
+    transitions: &mut TransitionState,
+    cache: &mut Option<RetainedCssomCascade>,
+) -> CssomLayoutSnapshot {
+    layout_document_geometry_impl(
+        dom,
+        root,
+        quirks_mode,
+        options,
+        backends,
+        base_url,
+        external,
+        images,
+        interaction,
+        transitions,
+        Some(cache),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the geometry query needs the same render context as painting"
+)]
+fn layout_document_geometry_impl(
+    dom: &Dom,
+    root: NodeId,
+    quirks_mode: QuirksMode,
+    options: DocumentRenderOptions,
+    backends: DocumentBackends<'_>,
+    base_url: Option<&Url>,
+    external: &ExternalStyleSheets,
+    images: &ImageResources,
+    interaction: &InteractionState,
+    transitions: &mut TransitionState,
+    cache: Option<&mut Option<RetainedCssomCascade>>,
+) -> CssomLayoutSnapshot {
+    let retain_style = cache.is_some();
     let prepared = prepare_layout(
         dom,
         root,
@@ -3443,8 +3773,24 @@ pub fn layout_document_geometry(
         },
         transitions,
         None,
+        cache.as_ref().and_then(|entry| entry.as_ref()),
         false,
+        retain_style,
     );
+    if let Some(cache) = cache {
+        *cache = capture_cssom_cascade(
+            dom,
+            root,
+            quirks_mode,
+            options,
+            interaction,
+            prepared.cascade_cacheable,
+            &prepared.ua_sheet,
+            &prepared.collected,
+            &prepared.styles,
+            transitions,
+        );
+    }
     let projection = viewport_geometry_projection(
         dom,
         &prepared.formatting,
@@ -4641,6 +4987,22 @@ mod tests {
             &interaction,
             &mut TransitionState::default(),
         );
+        let style_only = super::computed_document_styles_for_cssom(
+            document.dom(),
+            document.dom().document(),
+            document.quirks_mode(),
+            options,
+            backends,
+            Some(&url),
+            &sheets,
+            &images,
+            &interaction,
+            &mut TransitionState::default(),
+        );
+        assert_eq!(
+            style_only, full.styles,
+            "container-dependent CSSOM values must retain layout feedback"
+        );
         assert_eq!(cssom.layout.fragments, full.layout.fragments);
         assert_eq!(
             cssom.styles, full.styles,
@@ -4665,6 +5027,169 @@ mod tests {
         let scrollport = full.layout.fragments.scrollport(painted_box.id).unwrap();
         assert_eq!(box_metrics.scroll_width, scrollport.scrollable.width);
         assert_eq!(box_metrics.scroll_height, scrollport.scrollable.height);
+    }
+
+    #[test]
+    fn style_only_cssom_matches_paint_without_measuring_final_text_layout() {
+        struct NoMeasure;
+        impl crate::layout::TextMeasurer for NoMeasure {
+            fn measure(
+                &self,
+                _: &str,
+                _: crate::layout::TextStyle<'_>,
+            ) -> crate::layout::TextMeasure {
+                panic!("a non-container style query must not measure text")
+            }
+        }
+        let document = Document::parse(
+            r"<!doctype html><style>
+            :root { --size: 17px; }
+            #target { font-size: var(--size); color: blue; animation: ink 2s linear both; }
+            #target::before { content:'prefix'; color: red; }
+            @keyframes ink { from { opacity: .2 } to { opacity: 1 } }
+            @media (min-width: 200px) { #target { margin-left: 5px } }
+            </style><div id=target>live text</div>",
+        );
+        let options = DocumentRenderOptions {
+            animation_time: 1.0,
+            ..DocumentRenderOptions::default()
+        };
+        let backends = DocumentBackends {
+            text_measurer: &crate::layout::SimpleTextMeasurer,
+            text_shaper: &crate::paint::ReferenceTextShaper,
+            glyph_masks: &crate::paint::NoGlyphMasks,
+            font_face_installer: None,
+        };
+        let url = Url::parse("https://layout.example/").unwrap();
+        let sheets = ExternalStyleSheets::default();
+        let images = ImageResources::default();
+        let interaction = InteractionState::default();
+        let painted = document.render_with_interaction_and_transitions(
+            options,
+            backends,
+            &url,
+            &sheets,
+            &images,
+            &interaction,
+            &mut TransitionState::default(),
+        );
+        let styles = super::computed_document_styles_for_cssom(
+            document.dom(),
+            document.dom().document(),
+            document.quirks_mode(),
+            options,
+            DocumentBackends {
+                text_measurer: &NoMeasure,
+                ..backends
+            },
+            Some(&url),
+            &sheets,
+            &images,
+            &interaction,
+            &mut TransitionState::default(),
+        );
+        assert_eq!(styles, painted.styles);
+    }
+
+    #[test]
+    fn cached_cssom_styles_match_full_cascade_across_attribute_and_context_changes() {
+        let mut document = Document::parse(
+            r"<!doctype html><style>
+            #target{width:var(--size,10px)} #target.changed + #next{color:red}
+            #target:hover{padding:4px} @media(min-width:500px){#next{width:80px}}
+            </style><div id=target>one</div><div id=next>two</div>",
+        );
+        let target = target_id(document.dom(), "#target");
+        let base_url = Url::parse("https://layout.example/").unwrap();
+        let sheets = ExternalStyleSheets::default();
+        let images = ImageResources::default();
+        let mut interaction = InteractionState::default();
+        let backends = DocumentBackends {
+            text_measurer: &crate::layout::SimpleTextMeasurer,
+            text_shaper: &crate::paint::ReferenceTextShaper,
+            glyph_masks: &crate::paint::NoGlyphMasks,
+            font_face_installer: None,
+        };
+        let mut options = DocumentRenderOptions::default();
+        let mut cache = None;
+        for step in 0..5 {
+            match step {
+                1 => document
+                    .dom_mut()
+                    .set_attribute(target, "style", "--size:31px")
+                    .unwrap(),
+                2 => document
+                    .dom_mut()
+                    .set_attribute(target, "class", "changed")
+                    .unwrap(),
+                3 => interaction.hovered = vec![target].into_iter().collect(),
+                4 => options.layout.viewport.width = 300.0,
+                _ => {}
+            }
+            let cached = super::computed_document_styles_for_cssom_cached(
+                document.dom(),
+                document.dom().document(),
+                document.quirks_mode(),
+                options,
+                backends,
+                Some(&base_url),
+                &sheets,
+                &images,
+                &interaction,
+                &mut TransitionState::default(),
+                &mut cache,
+            );
+            let full = super::computed_document_styles_for_cssom(
+                document.dom(),
+                document.dom().document(),
+                document.quirks_mode(),
+                options,
+                backends,
+                Some(&base_url),
+                &sheets,
+                &images,
+                &interaction,
+                &mut TransitionState::default(),
+            );
+            assert_eq!(cached, full, "style step {step}");
+            assert!(
+                cache.is_some(),
+                "bounded static document can retain exact style proof"
+            );
+            let reused_layout = super::layout_document_geometry_cached(
+                document.dom(),
+                document.dom().document(),
+                document.quirks_mode(),
+                options,
+                backends,
+                Some(&base_url),
+                &sheets,
+                &images,
+                &interaction,
+                &mut TransitionState::default(),
+                &mut cache,
+            );
+            let layout = super::layout_document_geometry(
+                document.dom(),
+                document.dom().document(),
+                document.quirks_mode(),
+                options,
+                backends,
+                Some(&base_url),
+                &sheets,
+                &images,
+                &interaction,
+                &mut TransitionState::default(),
+            );
+            assert_eq!(
+                reused_layout.styles, layout.styles,
+                "layout style step {step}"
+            );
+            assert_eq!(
+                reused_layout.layout.fragments, layout.layout.fragments,
+                "layout step {step}"
+            );
+        }
     }
 
     #[test]

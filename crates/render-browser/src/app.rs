@@ -1576,12 +1576,6 @@ impl BrowserApp {
                     == frame.document_revision)
                     .then_some((completed.identity, dependencies));
             }
-            if let Some(styles) = frame.computed_styles {
-                let _published = page
-                    .page
-                    .publish_computed_styles(frame.document_revision, &styles);
-                page.computed_styles = styles;
-            }
             if let Some(transition_state) = frame.transition_state {
                 page.transition_state = transition_state;
             }
@@ -1659,6 +1653,15 @@ impl BrowserApp {
                 let _published = page
                     .page
                     .publish_render_geometry(frame.document_revision, geometry.clone());
+            }
+            // Updating the CSSOM host invalidates non-DOM inputs. Install
+            // this frame's matching cascade after the new context/viewport
+            // so a clean subsequent style read does not recascade it.
+            if let Some(styles) = frame.computed_styles {
+                let _published = page
+                    .page
+                    .publish_computed_styles(frame.document_revision, &styles);
+                page.computed_styles = styles;
             }
             // Full renders already publish metrics to the runtime. Move
             // their border map into the hit-test cache without cloning it.

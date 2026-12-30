@@ -1012,6 +1012,18 @@ pub struct GeometrySnapshot {
 /// Keeping it a host boundary also leaves standalone ECMAScript runtimes free
 /// of layout, fonts and browser resource state.
 pub trait GeometryHost: std::fmt::Debug {
+    /// Resolve computed CSS values without final layout when the embedding
+    /// has that path. Older embedders can return None and use their layout
+    /// snapshot as the conservative fallback.
+    fn styles(
+        &mut self,
+        _dom: &render_dom::Dom,
+        _viewport: ElementRect,
+        _device_pixel_ratio: f64,
+    ) -> Option<BTreeMap<NodeId, render_css::computed::ComputedStyle>> {
+        None
+    }
+
     fn layout(
         &mut self,
         dom: &render_dom::Dom,
