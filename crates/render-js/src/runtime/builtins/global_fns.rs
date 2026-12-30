@@ -979,7 +979,6 @@ impl JsRuntime {
             | NativeFunction::CollectionSize(_)
             | NativeFunction::CollectionValues(_)
             | NativeFunction::CollectionSpecies
-            | NativeFunction::CollectionIteratorNext
             | NativeFunction::MapGroupBy => {
                 self.dispatch_collections_native(dom, function, receiver, arguments)
             }
@@ -1503,7 +1502,7 @@ impl JsRuntime {
             NativeFunction::RegExpStatic(_) | NativeFunction::RegExpStaticSetter(_) => {
                 unreachable!("dispatched by the RegExp builtins")
             }
-            NativeFunction::IteratorHostNext => {
+            NativeFunction::IteratorHostNext(_) => {
                 unreachable!("dispatched by the iterator builtins")
             }
             // HTML §8.9: no Java plugin, so the capability query answers false.

@@ -95,9 +95,10 @@ fn legacy_descendant_alignment(
     Some(alignment)
 }
 
-fn float_style_source(node: &crate::tree::FormattingNode) -> Option<NodeId> {
+fn principal_box_style_source(node: &crate::tree::FormattingNode) -> Option<NodeId> {
     // Generated principal boxes have a synthetic style key but no DOM id.
-    // Anonymous wrappers may borrow it for text and must not float or clear.
+    // Anonymous wrappers may borrow it for text and must not float, clear,
+    // or establish their own position.
     node.source.or_else(|| {
         node.style_source.filter(|id| {
             render_css::pseudo::is_generated_style_source(*id)
@@ -1854,8 +1855,13 @@ impl Solver<'_> {
     pub(super) fn is_out_of_flow(&self, node: FormattingNodeId) -> bool {
         // An anonymous box borrows its parent's text style but has no box of
         // its own, so `position` is not inherited into it: the out-of-flow test
-        // has to follow the source element, exactly as `float_side` does.
-        self.source_is_out_of_flow(self.formatting.get(node).and_then(|node| node.source))
+        // follows the principal box style, including generated boxes that
+        // have a synthetic style key but no DOM source element.
+        self.source_is_out_of_flow(
+            self.formatting
+                .get(node)
+                .and_then(principal_box_style_source),
+        )
     }
 
     pub(super) fn float_side(&self, node: FormattingNodeId) -> Float {
@@ -1864,7 +1870,7 @@ impl Solver<'_> {
         };
         // Anonymous inline wrappers borrow their parent's text style, but
         // float is not inherited and the wrapper has no box of its own.
-        let Some(source) = float_style_source(formatting_node) else {
+        let Some(source) = principal_box_style_source(formatting_node) else {
             return Float::None;
         };
         let style = self.styles.get(&source);
@@ -1899,7 +1905,8 @@ impl Solver<'_> {
         };
         // Anonymous inline wrappers borrow the surrounding text style, but
         // clear is a box property and must not be inherited by the wrapper.
-        let style = float_style_source(formatting_node).and_then(|source| self.styles.get(&source));
+        let style =
+            principal_box_style_source(formatting_node).and_then(|source| self.styles.get(&source));
         let clear = match style.and_then(|style| style.typed("clear")) {
             Some(TypedPropertyValue::Clear(value)) => *value,
             _ => Clear::None,

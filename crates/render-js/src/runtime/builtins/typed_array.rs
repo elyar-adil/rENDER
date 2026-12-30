@@ -503,7 +503,7 @@ impl JsRuntime {
             && matches!(
                 self.realm.host(next),
                 Some(ObjectHost::NativeFunction(
-                    NativeFunction::ArrayIteratorNext | NativeFunction::IteratorHostNext
+                    NativeFunction::ArrayIteratorNext
                 ))
             )
             && let JsValue::Object(array) = source

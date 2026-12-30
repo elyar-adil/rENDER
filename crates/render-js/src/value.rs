@@ -1538,11 +1538,8 @@ pub(crate) enum NativeFunction {
     CollectionIsSubsetOf,
     CollectionIsSupersetOf,
     CollectionIsDisjointFrom,
-    CollectionIteratorNext,
-    /// The `next` property on `%IteratorPrototype%`, dispatching to the
-    /// engine iterator host the receiver carries, so `'next' in iterator` is
-    /// true like the platform (core-js probes it).
-    IteratorHostNext,
+    /// A branded concrete iterator prototype method, never on Iterator.prototype.
+    IteratorHostNext(SourceIteratorKind),
     ArrayIteratorNext,
     TypedArraySet,
     TypedArraySubarray,
@@ -2713,6 +2710,39 @@ pub(crate) struct IteratorHelperState {
     pub(crate) started: bool,
 }
 
+/// Concrete iterator identity is an internal slot, independent of a mutable
+/// prototype chain. Snapshot-backed Map/Set/WebIDL iterators and the code-point
+/// String iterator share storage but must not borrow one another's `next()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceIteratorKind {
+    Map,
+    Set,
+    String,
+    UrlSearchParams,
+}
+
+impl SourceIteratorKind {
+    const ALL: [Self; 4] = [Self::Map, Self::Set, Self::String, Self::UrlSearchParams];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Map => 0,
+            Self::Set => 1,
+            Self::String => 2,
+            Self::UrlSearchParams => 3,
+        }
+    }
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Map => "Map Iterator",
+            Self::Set => "Set Iterator",
+            Self::String => "String Iterator",
+            Self::UrlSearchParams => "URLSearchParams Iterator",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum IteratorSource {
     Snapshot(Arc<[JsValue]>),
@@ -3030,6 +3060,7 @@ pub(crate) enum ObjectHost {
         view: ArrayView,
     },
     CollectionIterator {
+        kind: SourceIteratorKind,
         source: IteratorSource,
         index: usize,
     },
@@ -3655,6 +3686,8 @@ pub struct RealmRecord {
     dom_prototypes: BTreeMap<&'static str, ObjectId>,
     /// `%IteratorPrototype%` carrying the iterator-helper methods.
     iterator_prototype: ObjectId,
+    array_iterator_prototype: ObjectId,
+    source_iterator_prototypes: [ObjectId; 4],
     /// `%RegExpStringIteratorPrototype%`: the `next` of `matchAll`'s iterator.
     regexp_string_iterator_prototype: ObjectId,
     /// `%GeneratorPrototype%`: `next`, `return` and `throw` of every generator.
@@ -4205,6 +4238,22 @@ impl Realm {
             Self::install_array(objects, global, object_prototype, function_prototype);
         let (iterator_prototype, iterator_helper_prototype, iterator_wrap_prototype) =
             Self::install_iterator(objects, global, object_prototype, function_prototype);
+        let array_iterator_prototype = Self::install_concrete_iterator(
+            objects,
+            iterator_prototype,
+            function_prototype,
+            NativeFunction::ArrayIteratorNext,
+            "Array Iterator",
+        );
+        let source_iterator_prototypes = SourceIteratorKind::ALL.map(|kind| {
+            Self::install_concrete_iterator(
+                objects,
+                iterator_prototype,
+                function_prototype,
+                NativeFunction::IteratorHostNext(kind),
+                kind.tag(),
+            )
+        });
         let regexp_string_iterator_prototype =
             Self::install_regexp_string_iterator(objects, iterator_prototype, function_prototype);
         let generator_prototype =
@@ -4364,6 +4413,8 @@ impl Realm {
             element_prototype,
             dom_prototypes,
             iterator_prototype,
+            array_iterator_prototype,
+            source_iterator_prototypes,
             regexp_string_iterator_prototype,
             generator_prototype,
             async_generator_prototype,
@@ -8253,11 +8304,6 @@ impl Realm {
         // Each method carries its spec `length`, set here because the name-based
         // arity table cannot tell `Iterator.concat` (0) from `Array.prototype.concat` (1).
         for (name, function, arity) in [
-            // The host iterators (array, collection, helper) provide `next`
-            // through a native dispatch on the prototype chain, so `in`,
-            // descriptors and Get all agree on it (core-js's iterator probe
-            // checks `'next' in [].keys()`).
-            ("next", NativeFunction::IteratorHostNext, 0.0),
             ("map", NativeFunction::IteratorMap, 1.0),
             ("filter", NativeFunction::IteratorFilter, 1.0),
             ("take", NativeFunction::IteratorTake, 1.0),
@@ -9656,6 +9702,48 @@ impl Realm {
 
     /// `%RegExpStringIteratorPrototype%` (ECMA-262 22.2.9): its `next`, and the
     /// `RegExp String Iterator` tag, over `%IteratorPrototype%`.
+    /// A concrete iterator prototype owns its native next and tag; the
+    /// abstract Iterator.prototype must not have a next property.
+    fn install_concrete_iterator(
+        objects: &mut ObjectSlots,
+        iterator_prototype: ObjectId,
+        function_prototype: ObjectId,
+        next_function: NativeFunction,
+        name: &str,
+    ) -> ObjectId {
+        let prototype = ObjectId(objects.len());
+        objects.push(JsObject {
+            prototype: Some(iterator_prototype),
+            ..JsObject::default()
+        });
+        let next = ObjectId(objects.len());
+        objects.push(JsObject {
+            prototype: Some(function_prototype),
+            host: ObjectHost::NativeFunction(next_function),
+            properties: Self::function_metadata("next", 0.0),
+            ..JsObject::default()
+        });
+        objects[prototype.0]
+            .properties
+            .insert("next", PropertyDescriptor::builtin(JsValue::Object(next)));
+        let tag = JsSymbol::well_known("@@toStringTag");
+        objects[prototype.0].symbols.insert(
+            tag.id(),
+            (
+                tag,
+                PropertyDescriptor {
+                    getter: None,
+                    setter: None,
+                    value: JsValue::String(name.to_owned().into()),
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            ),
+        );
+        prototype
+    }
+
     fn install_regexp_string_iterator(
         objects: &mut ObjectSlots,
         iterator_prototype: ObjectId,
@@ -13170,6 +13258,8 @@ impl RealmRecord {
         // The iterator prototypes are only reachable through helper objects,
         // which may all be garbage at collection time; keep them rooted.
         roots.push(self.iterator_prototype);
+        roots.push(self.array_iterator_prototype);
+        roots.extend(self.source_iterator_prototypes);
         roots.push(self.generator_prototype);
         roots.push(self.async_generator_prototype);
         roots.push(self.async_generator_function_prototype);
@@ -15021,7 +15111,7 @@ impl Realm {
     /// A live iterator over `target`'s indexed elements, yielding `view`.
     pub(crate) fn array_iterator(&mut self, target: ObjectId, view: ArrayView) -> ObjectId {
         self.allocate(JsObject {
-            prototype: Some(self.iterator_prototype),
+            prototype: Some(self.array_iterator_prototype),
             host: ObjectHost::ArrayIterator {
                 target: Some(target),
                 index: 0,
@@ -15031,14 +15121,26 @@ impl Realm {
         })
     }
 
-    pub(crate) fn collection_iterator(&mut self, values: Vec<JsValue>) -> ObjectId {
-        self.source_iterator(IteratorSource::Snapshot(values.into()))
+    pub(crate) fn collection_iterator(
+        &mut self,
+        kind: SourceIteratorKind,
+        values: Vec<JsValue>,
+    ) -> ObjectId {
+        self.source_iterator(kind, IteratorSource::Snapshot(values.into()))
     }
 
-    pub(crate) fn source_iterator(&mut self, source: IteratorSource) -> ObjectId {
+    pub(crate) fn source_iterator(
+        &mut self,
+        kind: SourceIteratorKind,
+        source: IteratorSource,
+    ) -> ObjectId {
         self.allocate(JsObject {
-            prototype: Some(self.iterator_prototype),
-            host: ObjectHost::CollectionIterator { source, index: 0 },
+            prototype: Some(self.source_iterator_prototypes[kind.index()]),
+            host: ObjectHost::CollectionIterator {
+                kind,
+                source,
+                index: 0,
+            },
             ..JsObject::default()
         })
     }

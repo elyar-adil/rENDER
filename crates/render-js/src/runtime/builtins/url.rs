@@ -332,124 +332,134 @@ impl JsRuntime {
             .get(1)
             .map(|value| value.to_js_string().to_lossy());
         let mut mutated = false;
-        let result = match function {
-            NativeFunction::UrlSearchParamsGet => pairs
-                .iter()
-                .find(|(name, _)| name == &key)
-                .map_or(JsValue::Null, |(_, value)| {
-                    JsValue::String(value.as_str().into())
-                }),
-            NativeFunction::UrlSearchParamsGetAll => {
-                let values: Vec<JsValue> = pairs
+        let result =
+            match function {
+                NativeFunction::UrlSearchParamsGet => pairs
                     .iter()
-                    .filter(|(name, _)| name == &key)
-                    .map(|(_, value)| JsValue::String(value.as_str().into()))
-                    .collect();
-                JsValue::Object(self.create_array_from_values(&values)?)
-            }
-            NativeFunction::UrlSearchParamsHas => {
-                JsValue::Boolean(pairs.iter().any(|(name, v)| {
-                    name == &key && value.as_ref().is_none_or(|wanted| v == wanted)
-                }))
-            }
-            NativeFunction::UrlSearchParamsToString => {
-                JsValue::String(serialize_pairs(&pairs).into())
-            }
-            NativeFunction::UrlSearchParamsSize => JsValue::Number(pairs.len() as f64),
-            NativeFunction::UrlSearchParamsSet => {
-                let value = value.unwrap_or_default();
-                if let Some(first) = pairs.iter().position(|(name, _)| name == &key) {
-                    pairs[first].1 = value;
-                    // `set` keeps the first occurrence and drops later ones
-                    // with the same name (WHATWG URL §6.2).
-                    let mut seen = false;
-                    pairs.retain(|(name, _)| {
-                        if name != &key {
-                            return true;
-                        }
-                        if seen {
-                            false
-                        } else {
-                            seen = true;
-                            true
-                        }
-                    });
-                } else {
-                    pairs.push((key.clone(), value));
+                    .find(|(name, _)| name == &key)
+                    .map_or(JsValue::Null, |(_, value)| {
+                        JsValue::String(value.as_str().into())
+                    }),
+                NativeFunction::UrlSearchParamsGetAll => {
+                    let values: Vec<JsValue> = pairs
+                        .iter()
+                        .filter(|(name, _)| name == &key)
+                        .map(|(_, value)| JsValue::String(value.as_str().into()))
+                        .collect();
+                    JsValue::Object(self.create_array_from_values(&values)?)
                 }
-                mutated = true;
-                JsValue::Object(object)
-            }
-            NativeFunction::UrlSearchParamsAppend => {
-                pairs.push((key.clone(), value.unwrap_or_default()));
-                mutated = true;
-                JsValue::Object(object)
-            }
-            NativeFunction::UrlSearchParamsDelete => {
-                match value {
-                    Some(wanted) => {
-                        pairs.retain(|(name, value)| !(name == &key && value == &wanted));
+                NativeFunction::UrlSearchParamsHas => {
+                    JsValue::Boolean(pairs.iter().any(|(name, v)| {
+                        name == &key && value.as_ref().is_none_or(|wanted| v == wanted)
+                    }))
+                }
+                NativeFunction::UrlSearchParamsToString => {
+                    JsValue::String(serialize_pairs(&pairs).into())
+                }
+                NativeFunction::UrlSearchParamsSize => JsValue::Number(pairs.len() as f64),
+                NativeFunction::UrlSearchParamsSet => {
+                    let value = value.unwrap_or_default();
+                    if let Some(first) = pairs.iter().position(|(name, _)| name == &key) {
+                        pairs[first].1 = value;
+                        // `set` keeps the first occurrence and drops later ones
+                        // with the same name (WHATWG URL §6.2).
+                        let mut seen = false;
+                        pairs.retain(|(name, _)| {
+                            if name != &key {
+                                return true;
+                            }
+                            if seen {
+                                false
+                            } else {
+                                seen = true;
+                                true
+                            }
+                        });
+                    } else {
+                        pairs.push((key.clone(), value));
                     }
-                    None => pairs.retain(|(name, _)| name != &key),
+                    mutated = true;
+                    JsValue::Object(object)
                 }
-                mutated = true;
-                JsValue::Undefined
-            }
-            NativeFunction::UrlSearchParamsSort => {
-                pairs.sort_by(|left, right| left.0.encode_utf16().cmp(right.0.encode_utf16()));
-                mutated = true;
-                JsValue::Undefined
-            }
-            NativeFunction::UrlSearchParamsForEach => {
-                let Some(JsValue::Object(callback)) = arguments.first() else {
-                    return Err(JsError::type_error("forEach requires a callback function"));
-                };
-                if !Self::is_callable_object(*callback, &self.realm) {
-                    return Err(JsError::type_error("forEach requires a callback function"));
+                NativeFunction::UrlSearchParamsAppend => {
+                    pairs.push((key.clone(), value.unwrap_or_default()));
+                    mutated = true;
+                    JsValue::Object(object)
                 }
-                let this_argument = arguments.get(1).cloned().unwrap_or(JsValue::Undefined);
-                let snapshot = pairs.clone();
-                for (name, value) in snapshot {
-                    self.call_with_this(
-                        dom,
-                        *callback,
-                        &[
-                            JsValue::String(value.into()),
-                            JsValue::String(name.into()),
-                            JsValue::Object(object),
-                        ],
-                        this_argument.clone(),
-                    )?;
+                NativeFunction::UrlSearchParamsDelete => {
+                    match value {
+                        Some(wanted) => {
+                            pairs.retain(|(name, value)| !(name == &key && value == &wanted));
+                        }
+                        None => pairs.retain(|(name, _)| name != &key),
+                    }
+                    mutated = true;
+                    JsValue::Undefined
                 }
-                JsValue::Undefined
-            }
-            NativeFunction::UrlSearchParamsKeys => {
-                let values: Vec<JsValue> = pairs
-                    .iter()
-                    .map(|(name, _)| JsValue::String(name.as_str().into()))
-                    .collect();
-                JsValue::Object(self.realm.collection_iterator(values))
-            }
-            NativeFunction::UrlSearchParamsValues => {
-                let values: Vec<JsValue> = pairs
-                    .iter()
-                    .map(|(_, value)| JsValue::String(value.as_str().into()))
-                    .collect();
-                JsValue::Object(self.realm.collection_iterator(values))
-            }
-            NativeFunction::UrlSearchParamsEntries => {
-                let mut values = Vec::with_capacity(pairs.len());
-                for (name, value) in &pairs {
-                    let pair = self.create_array_from_values(&[
-                        JsValue::String(name.as_str().into()),
-                        JsValue::String(value.as_str().into()),
-                    ])?;
-                    values.push(JsValue::Object(pair));
+                NativeFunction::UrlSearchParamsSort => {
+                    pairs.sort_by(|left, right| left.0.encode_utf16().cmp(right.0.encode_utf16()));
+                    mutated = true;
+                    JsValue::Undefined
                 }
-                JsValue::Object(self.realm.collection_iterator(values))
-            }
-            _ => JsValue::Undefined,
-        };
+                NativeFunction::UrlSearchParamsForEach => {
+                    let Some(JsValue::Object(callback)) = arguments.first() else {
+                        return Err(JsError::type_error("forEach requires a callback function"));
+                    };
+                    if !Self::is_callable_object(*callback, &self.realm) {
+                        return Err(JsError::type_error("forEach requires a callback function"));
+                    }
+                    let this_argument = arguments.get(1).cloned().unwrap_or(JsValue::Undefined);
+                    let snapshot = pairs.clone();
+                    for (name, value) in snapshot {
+                        self.call_with_this(
+                            dom,
+                            *callback,
+                            &[
+                                JsValue::String(value.into()),
+                                JsValue::String(name.into()),
+                                JsValue::Object(object),
+                            ],
+                            this_argument.clone(),
+                        )?;
+                    }
+                    JsValue::Undefined
+                }
+                NativeFunction::UrlSearchParamsKeys => {
+                    let values: Vec<JsValue> = pairs
+                        .iter()
+                        .map(|(name, _)| JsValue::String(name.as_str().into()))
+                        .collect();
+                    JsValue::Object(self.realm.collection_iterator(
+                        crate::value::SourceIteratorKind::UrlSearchParams,
+                        values,
+                    ))
+                }
+                NativeFunction::UrlSearchParamsValues => {
+                    let values: Vec<JsValue> = pairs
+                        .iter()
+                        .map(|(_, value)| JsValue::String(value.as_str().into()))
+                        .collect();
+                    JsValue::Object(self.realm.collection_iterator(
+                        crate::value::SourceIteratorKind::UrlSearchParams,
+                        values,
+                    ))
+                }
+                NativeFunction::UrlSearchParamsEntries => {
+                    let mut values = Vec::with_capacity(pairs.len());
+                    for (name, value) in &pairs {
+                        let pair = self.create_array_from_values(&[
+                            JsValue::String(name.as_str().into()),
+                            JsValue::String(value.as_str().into()),
+                        ])?;
+                        values.push(JsValue::Object(pair));
+                    }
+                    JsValue::Object(self.realm.collection_iterator(
+                        crate::value::SourceIteratorKind::UrlSearchParams,
+                        values,
+                    ))
+                }
+                _ => JsValue::Undefined,
+            };
         if mutated {
             if let Some(host) = self.realm.host_mut(object) {
                 *host = ObjectHost::UrlSearchParams {

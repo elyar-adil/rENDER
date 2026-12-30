@@ -17,6 +17,38 @@ fn ok(source: &str) -> String {
 }
 
 #[test]
+fn iterator_prototype_chain_and_native_next_are_brand_specific() {
+    assert_eq!(
+        ok(r"
+            var a = [11].values(), s = 'XY'[Symbol.iterator]();
+            var m = new Map([[1,2]]).keys(), t = new Set([3]).values();
+            var u = new URLSearchParams('a=1').entries();
+            var ap=Object.getPrototypeOf(a), sp=Object.getPrototypeOf(s);
+            var mp=Object.getPrototypeOf(m), tp=Object.getPrototypeOf(t), up=Object.getPrototypeOf(u);
+            var root=Iterator.prototype;
+            var out=[typeof root.next, Object.getPrototypeOf(ap)===root,
+                Object.getPrototypeOf(sp)===root,Object.getPrototypeOf(mp)===root,
+                Object.getPrototypeOf(tp)===root,Object.getPrototypeOf(up)===root,
+                ap!==sp,mp!==tp,mp!==up,
+                Object.prototype.toString.call(a),Object.prototype.toString.call(s),
+                Object.prototype.toString.call(m),Object.prototype.toString.call(t),
+                Object.prototype.toString.call(u)];
+            for (var pair of [[ap,'XY'[Symbol.iterator]()], [sp,new Map([[1,2]]).keys()], [mp,new Set([3]).values()], [tp,new URLSearchParams('a=1').entries()], [up,[11].values()]]) {
+              try { pair[0].next.call(pair[1]); out.push('bad'); }
+              catch(e) { out.push(e.name); }
+            }
+            out.push(a.next().value,s.next().value,m.next().value,t.next().value,u.next().value.join('='));
+            var ordinary = Object.create(root);
+            out.push(typeof ordinary.next);
+            Object.setPrototypeOf(a,null);
+            out.push(typeof a.next);
+            out.join('|')
+        "),
+        "undefined|true|true|true|true|true|true|true|true|[object Array Iterator]|[object String Iterator]|[object Map Iterator]|[object Set Iterator]|[object URLSearchParams Iterator]|TypeError|TypeError|TypeError|TypeError|TypeError|11|X|1|3|a=1|undefined|undefined"
+    );
+}
+
+#[test]
 fn ordinary_and_array_member_reads_preserve_inherited_accessors_and_mutation() {
     assert_eq!(
         ok(r#"

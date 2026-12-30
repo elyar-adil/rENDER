@@ -1362,10 +1362,10 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let text = self.require_string_receiver(dom, receiver)?;
         self.ensure_heap_capacity(1)?;
-        Ok(JsValue::Object(
-            self.realm
-                .source_iterator(crate::value::IteratorSource::Text(text)),
-        ))
+        Ok(JsValue::Object(self.realm.source_iterator(
+            crate::value::SourceIteratorKind::String,
+            crate::value::IteratorSource::Text(text),
+        )))
     }
 
     /// `String.prototype.replace` with `$&`, `$1`–`$9`, `` $` ``, `$'`, `$$`
