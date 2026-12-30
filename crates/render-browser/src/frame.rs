@@ -148,6 +148,60 @@ impl FrameDamage {
     }
 }
 
+/// Compute actual changed physical tiles from two accepted packed page
+/// frames. This avoids relying on the render worker's damage lineage: an
+/// intervening frame could already have been committed. No extra pixel
+/// buffer or hashing is necessary.
+pub(crate) fn changed_page_damage(
+    old: &[u32],
+    new: &[u32],
+    page: PhysicalSize<u32>,
+    window: PhysicalSize<u32>,
+    chrome: u32,
+) -> Option<FrameDamage> {
+    const TILE: u32 = 64;
+    if page.width != window.width
+        || page.height != window.height.checked_sub(chrome)?
+        || page.width == 0
+        || page.height == 0
+    {
+        return None;
+    }
+    let width = usize::try_from(page.width).ok()?;
+    let count = width.checked_mul(usize::try_from(page.height).ok()?)?;
+    if old.len() != count || new.len() != count {
+        return None;
+    }
+    let mut damage = FrameDamage::default();
+    for y in (0..page.height).step_by(TILE as usize) {
+        let bottom = y.saturating_add(TILE).min(page.height);
+        for x in (0..page.width).step_by(TILE as usize) {
+            let right = x.saturating_add(TILE).min(page.width);
+            let changed = (y..bottom).any(|row| {
+                let start = row as usize * width + x as usize;
+                let end = row as usize * width + right as usize;
+                old[start..end] != new[start..end]
+            });
+            if changed {
+                damage.mark_rect(
+                    FrameRect {
+                        x,
+                        y: chrome + y,
+                        width: right - x,
+                        height: bottom - y,
+                    },
+                    window.width,
+                    window.height,
+                );
+                if damage.full {
+                    return Some(damage);
+                }
+            }
+        }
+    }
+    Some(damage)
+}
+
 pub(crate) fn blit_page(
     destination: &mut [u32],
     destination_size: PhysicalSize<u32>,
@@ -193,4 +247,62 @@ pub(crate) fn geometry_from_layout(
         .into_iter()
         .map(|(node, metrics)| (node, metrics.border))
         .collect()
+}
+
+#[cfg(test)]
+#[test]
+fn changed_page_damage_is_exact_for_disjoint_animation_regions_and_resize() {
+    let page = PhysicalSize::new(512, 384);
+    let window = PhysicalSize::new(512, 480);
+    let old = vec![0_u32; 512 * 384];
+    let mut new = old.clone();
+    assert!(
+        changed_page_damage(&old, &new, page, window, 96)
+            .unwrap()
+            .rects
+            .is_empty()
+    );
+    new[9 * 512 + 18] = 0x0012_3456;
+    new[223 * 512 + 375] = 0x0056_789a;
+    let damage = changed_page_damage(&old, &new, page, window, 96).unwrap();
+    assert!(!damage.full);
+    assert_eq!(
+        damage.rects,
+        vec![
+            FrameRect {
+                x: 0,
+                y: 96,
+                width: 64,
+                height: 64
+            },
+            FrameRect {
+                x: 320,
+                y: 288,
+                width: 64,
+                height: 64
+            },
+        ]
+    );
+    for (i, (a, b)) in old.iter().zip(&new).enumerate() {
+        if a == b {
+            continue;
+        }
+        let (x, y) = (
+            u32::try_from(i % 512).unwrap(),
+            u32::try_from(i / 512).unwrap() + 96,
+        );
+        assert!(
+            damage
+                .rects
+                .iter()
+                .any(|r| x >= r.x && x < r.right() && y >= r.y && y < r.bottom())
+        );
+    }
+    assert!(changed_page_damage(&old, &new, page, PhysicalSize::new(500, 480), 96).is_none());
+    assert!(changed_page_damage(&old, &new[..10], page, window, 96).is_none());
+    assert!(
+        changed_page_damage(&old, &vec![1; old.len()], page, window, 96)
+            .unwrap()
+            .full
+    );
 }

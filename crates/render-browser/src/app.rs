@@ -1525,6 +1525,45 @@ impl BrowserApp {
             self.start_external_style_sheets(id, plan);
             return;
         }
+        // Retained paint-only changes (e.g. animated CSS shadows) should
+        // upload only the changed page tiles. Compare the actual accepted
+        // page buffers, not a worker's older retained damage lineage.
+        // Keep the full repaint whenever chrome/content overlays, resizing,
+        // scrolling, or a provisional frame could change the displayed base.
+        let page_damage = if id == self.tabs.active_id()
+            && frame.layout_reused
+            && frame.retained_raster_tiles.is_some()
+            && !self.cpu_frame_stale
+            && !self.frame_damage.full
+            && self.content_editor.is_none()
+            && self.popup.is_none()
+            && self.address_menu.is_none()
+            && !self.active_preview_visible()
+        {
+            self.window.as_ref().and_then(|window| {
+                let size = window.inner_size();
+                let layout = self.layout.as_ref()?;
+                let page = self.pages.get(&id)?;
+                if self.frame_size != size
+                    || page.committed_render.is_none()
+                    || page.has_page_selection()
+                    || page.surface_size != frame.viewport
+                    || page.scroll.content_height().to_bits() != frame.content_height.to_bits()
+                    || page.scroll.viewport_height().to_bits() != frame.viewport_height.to_bits()
+                {
+                    return None;
+                }
+                crate::frame::changed_page_damage(
+                    &page.frame,
+                    &frame.frame,
+                    frame.viewport,
+                    size,
+                    layout.chrome_height,
+                )
+            })
+        } else {
+            None
+        };
         let (style_plan, font_plan) = {
             let Some(page) = self.pages.get_mut(&id) else {
                 return;
@@ -1722,7 +1761,29 @@ impl BrowserApp {
         }
         if id == self.tabs.active_id() {
             if let Some(size) = self.window.as_ref().map(|window| window.inner_size()) {
-                self.mark_page_damage(size);
+                if let Some(damage) = page_damage {
+                    if env::var_os("RENDER_STAGE_TIMING").is_some() {
+                        let pixels = damage
+                            .rects
+                            .iter()
+                            .map(|r| u64::from(r.width) * u64::from(r.height))
+                            .sum::<u64>();
+                        eprintln!(
+                            "NATIVE_PRESENT_DAMAGE full={} rects={} pixels={pixels}",
+                            damage.full,
+                            damage.rects.len()
+                        );
+                    }
+                    if damage.full {
+                        self.frame_damage.mark_full();
+                    } else {
+                        for rect in damage.rects {
+                            self.frame_damage.mark_rect(rect, size.width, size.height);
+                        }
+                    }
+                } else {
+                    self.mark_page_damage(size);
+                }
                 self.compose_frame(size);
             }
             self.request_redraw();

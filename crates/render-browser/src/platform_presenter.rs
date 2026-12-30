@@ -49,6 +49,37 @@ impl SoftbufferPresenter {
             .map_err(|error| error.to_string())
     }
 
+    fn write_base_damage(&mut self, damage: &[softbuffer::Rect]) -> Result<(), String> {
+        if damage.is_empty() {
+            return self.write_base();
+        }
+        let mut buffer = self
+            .surface
+            .buffer_mut()
+            .map_err(|error| error.to_string())?;
+        if buffer.len() != self.base.len() {
+            return Err("native surface and base frame sizes differ".to_owned());
+        }
+        if buffer.age() == 1 {
+            // The back buffer already contains the last accepted frame.
+            // Update only changed rows. Any other age requires the complete
+            // canonical base (including pixels outside this damage set).
+            let stride = self.width as usize;
+            for rect in damage {
+                let count = rect.width.get() as usize;
+                for y in rect.y..rect.y + rect.height.get() {
+                    let start = y as usize * stride + rect.x as usize;
+                    buffer[start..start + count].copy_from_slice(&self.base[start..start + count]);
+                }
+            }
+        } else {
+            buffer.copy_from_slice(&self.base);
+        }
+        buffer
+            .present_with_damage(damage)
+            .map_err(|error| error.to_string())
+    }
+
     fn write_base(&mut self) -> Result<(), String> {
         let mut buffer = self
             .surface
@@ -70,15 +101,27 @@ impl PlatformPresenter for SoftbufferPresenter {
         height: u32,
         damage: &[(u32, u32, u32, u32)],
     ) -> Result<(), String> {
-        if frame.len() != width as usize * height as usize || self.base.len() != frame.len() {
+        if frame.len() != width as usize * height as usize
+            || self.base.len() != frame.len()
+            || self.width != width
+            || self.height != height
+            || damage.is_empty()
+        {
             return self.present_full(frame, width, height);
         }
+        let mut clipped = Vec::with_capacity(damage.len());
         for &(x, y, region_width, region_height) in damage {
             let right = x.saturating_add(region_width).min(width);
             let bottom = y.saturating_add(region_height).min(height);
             if x >= right || y >= bottom {
                 continue;
             }
+            clipped.push(softbuffer::Rect {
+                x,
+                y,
+                width: NonZeroU32::new(right - x).expect("non-empty clipped width"),
+                height: NonZeroU32::new(bottom - y).expect("non-empty clipped height"),
+            });
             let region_width = (right - x) as usize;
             for row in y..bottom {
                 let start = row as usize * width as usize + x as usize;
@@ -88,7 +131,7 @@ impl PlatformPresenter for SoftbufferPresenter {
         }
         self.width = width;
         self.height = height;
-        self.write_base()
+        self.write_base_damage(&clipped)
     }
 
     fn present_full(&mut self, frame: &[u32], width: u32, height: u32) -> Result<(), String> {
