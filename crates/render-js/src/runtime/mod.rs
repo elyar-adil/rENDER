@@ -492,19 +492,13 @@ pub struct JsRuntime {
     pending_element_scroll: Vec<NodeId>,
     element_scroll_generation: u64,
     geometry_host: Option<Box<dyn GeometryHost>>,
-    /// Computed styles from the latest render the embedding committed, keyed
-    /// by DOM node. `getComputedStyle` serves these values; an element that is
-    /// absent (created since the render, or in a page before its first render)
-    /// falls back to its inline declarations and the registry's initial
-    /// values.
+    /// Committed or synchronously refreshed cascade values, keyed by DOM
+    /// node. Runtime-only embedders still fall back to inline/initial values.
     computed_styles: BTreeMap<NodeId, ComputedStyle>,
-    /// DOM revision the installed computed snapshot was computed from. It is
-    /// informational: a later mutation does not invalidate the snapshot,
-    /// because node ids are stable and the next render replaces it. Scripts
-    /// therefore see at most one committed turn of staleness, which is the
-    /// existing computed-style publication boundary. Geometry host reads,
-    /// unlike the computed-style snapshot, may synchronously refresh layout.
     computed_styles_revision: DomRevision,
+    /// Viewport, interaction, external sheets and font changes can invalidate
+    /// the style snapshot without changing the DOM revision.
+    computed_styles_invalidated: bool,
     viewport: ElementRect,
     /// Device pixel ratio exposed as `window.devicePixelRatio` (CSSOM View
     /// §4.2). Viewport and element geometry stay in CSS pixels; only this ratio
@@ -751,6 +745,7 @@ impl JsRuntime {
             geometry_host: None,
             computed_styles: BTreeMap::new(),
             computed_styles_revision: dom.revision(),
+            computed_styles_invalidated: true,
             viewport: ElementRect {
                 x: 0.0,
                 y: 0.0,
@@ -1364,8 +1359,9 @@ impl JsRuntime {
         self.invalidate_element_geometry();
     }
 
-    /// Invalidate layout for non-DOM changes such as loaded CSS or fonts.
+    /// Invalidate style and layout for non-DOM changes such as loaded CSS or fonts.
     pub fn invalidate_element_geometry(&mut self) {
+        self.computed_styles_invalidated = true;
         self.element_geometry_revision = None;
         self.viewport_geometry_projection = None;
         self.projected_geometry = None;
@@ -1441,7 +1437,9 @@ impl JsRuntime {
             }
             // A detached subtree has no boxes. Reuse only a matching style
             // and geometry pair, preserving scroll projections as well.
-            if self.computed_styles_revision == previous
+            if !self.computed_styles_invalidated
+                && (self.computed_styles_revision == previous
+                    || self.computed_styles_revision == revision)
                 && dom.only_detached_mutations_since(previous)
             {
                 self.element_geometry_revision = Some(revision);
@@ -1458,6 +1456,35 @@ impl JsRuntime {
             // offsetParent read must not combine fresh boxes with stale styles.
             self.computed_styles = snapshot.styles;
             self.computed_styles_revision = revision;
+            self.computed_styles_invalidated = false;
+        }
+    }
+
+    /// CSSOM declarations are live. A dirty style-only read refreshes the
+    /// shared cascade once, without enabling a stale geometry snapshot or
+    /// forcing layout when the embedding provides the style-only path.
+    fn ensure_computed_styles(&mut self, dom: &Dom) {
+        let revision = dom.revision();
+        if !self.computed_styles_invalidated {
+            if self.computed_styles_revision == revision {
+                return;
+            }
+            if dom.only_detached_mutations_since(self.computed_styles_revision) {
+                self.computed_styles_revision = revision;
+                return;
+            }
+        }
+        let Some(host) = self.geometry_host.as_mut() else {
+            return;
+        };
+        if let Some(styles) = host.styles(dom, self.viewport, self.device_pixel_ratio) {
+            self.computed_styles = styles;
+            self.computed_styles_revision = revision;
+            self.computed_styles_invalidated = false;
+        } else {
+            // A legacy host exposes only its exact full snapshot.
+            self.element_geometry_revision = None;
+            self.ensure_element_geometry(dom);
         }
     }
 
@@ -1479,6 +1506,7 @@ impl JsRuntime {
     ) {
         self.computed_styles.clone_from(styles);
         self.computed_styles_revision = revision;
+        self.computed_styles_invalidated = false;
     }
 
     /// Drop the computed-style snapshot, restoring the inline/initial fallback
@@ -1486,6 +1514,7 @@ impl JsRuntime {
     pub fn clear_computed_styles(&mut self) {
         self.computed_styles.clear();
         self.computed_styles_revision = DomRevision::default();
+        self.computed_styles_invalidated = true;
     }
 
     /// The DOM revision the installed computed-style snapshot was computed

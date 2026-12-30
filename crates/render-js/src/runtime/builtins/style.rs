@@ -389,7 +389,7 @@ impl JsRuntime {
     /// produced. Before the first render the element's inline names and the
     /// registry's names are the whole answer.
     pub(in crate::runtime) fn computed_style_property_names(
-        &self,
+        &mut self,
         dom: &Dom,
         node: NodeId,
         pseudo: ComputedPseudo,
@@ -397,6 +397,7 @@ impl JsRuntime {
         if pseudo == ComputedPseudo::Unsupported {
             return Vec::new();
         }
+        self.ensure_computed_styles(dom);
         let style = self.computed_style_for(node, pseudo);
         if pseudo != ComputedPseudo::Element && style.is_none() {
             return Vec::new();
@@ -429,16 +430,17 @@ impl JsRuntime {
     /// the registry's initial value. Percentages and `auto` stay computed
     /// values; this method never substitutes a layout used value.
     pub(in crate::runtime) fn computed_property_value(
-        &self,
+        &mut self,
         dom: &Dom,
         node: NodeId,
         pseudo: ComputedPseudo,
         property: &str,
     ) -> String {
         let property = canonical_property_name(&property.trim().to_ascii_lowercase());
-        if property.is_empty() {
+        if property.is_empty() || pseudo == ComputedPseudo::Unsupported {
             return String::new();
         }
+        self.ensure_computed_styles(dom);
         let style = self.computed_style_for(node, pseudo);
         // CSSOM has no useful computed style for a pseudo-element the engine
         // did not generate: the declaration is empty rather than the element's
