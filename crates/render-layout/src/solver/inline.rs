@@ -3129,7 +3129,17 @@ impl<'a> Solver<'a> {
             Some(TypedPropertyValue::BoxSizing(value)) => *value,
             _ => BoxSizing::ContentBox,
         };
-        let specified = self.resolve_node_width(node_id, style.as_ref(), Some(basis), source);
+        // CSS Sizing 3 §5.2.1: a non-replaced atomic box's percentage
+        // preferred width is cyclic when computing its intrinsic contribution.
+        // A viewport is not its containing block; ignore this percentage until
+        // used-size layout resolves it against the actual containing block.
+        // Preserve the existing replaced-element path pending separate
+        // replaced intrinsic percentage-contribution coverage.
+        let width_basis = self
+            .replaced_size(source, None, None)
+            .is_some()
+            .then_some(basis);
+        let specified = self.resolve_node_width(node_id, style.as_ref(), width_basis, source);
         let contained = has_inline_size_containment(style.as_ref());
         let children = node.map(|node| node.children).unwrap_or_default();
         let content_width = specified.map_or_else(

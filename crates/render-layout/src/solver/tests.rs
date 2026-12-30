@@ -5315,3 +5315,33 @@ fn grid_static_absolute_block_alignment_respects_content_box_and_explicit_insets
         assert_eq!(f.rect.origin.y, y, "{selector}");
     }
 }
+
+#[test]
+fn cyclic_atomic_width_does_not_expand_a_max_content_grid_flex_item() {
+    let (output, _, layout) = pipeline(
+        "<header id='header'><div id='left'></div><div id='center'><div id='label'></div><div id='action'></div></div><div id='right'><div id='basis'></div><div id='overlay'><div id='empty'></div></div></div></header>",
+        "* {box-sizing:border-box} html,body {margin:0} \
+         header {display:flex;position:fixed;inset:0 0 auto;height:52px;align-items:center;overflow-x:clip} \
+         #left,#right {position:relative;display:grid;grid-template-columns:max-content minmax(0,auto);flex:none;min-width:max-content;height:100%} \
+         #left {width:340px} #center {display:flex;flex:1 1 0%;min-width:0;padding-inline:8px;align-items:center;height:100%} \
+         #label {flex:1 1 0%;min-width:0} #action {flex:none;width:121px;height:36px} \
+         #basis {grid-column:1;grid-row:1} #overlay {grid-column:1/-1;grid-row:1;height:100%;min-width:max-content;position:relative} \
+         #empty {display:inline-flex;height:100%;width:100%;align-items:center}",
+        1180.0,
+    );
+    for (selector, x, width) in [
+        ("#header", 0.0, 1180.0),
+        ("#left", 0.0, 340.0),
+        ("#center", 340.0, 840.0),
+        ("#label", 348.0, 703.0),
+        ("#action", 1051.0, 121.0),
+        ("#right", 1180.0, 0.0),
+    ] {
+        let f = fragment(&layout, find(&output.dom, selector));
+        assert_eq!(
+            (f.rect.origin.x, f.rect.size.width),
+            (x, width),
+            "{selector}"
+        );
+    }
+}
