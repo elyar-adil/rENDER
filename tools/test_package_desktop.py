@@ -66,19 +66,22 @@ class PackagingChecks(unittest.TestCase):
             path = Path(folder) / "window.png"
             width, height = 400, 300
             header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
-            def make_image(painted):
+            def make_image(painted, *, strip=True, border=True, field=True,
+                           ink=True, fixture=True, old_palette=False):
                 rows = []
                 for y in range(height):
                     row = bytearray()
                     for x in range(width):
                         color = (246, 246, 246)
-                        if painted and y < 30:
-                            color = (233, 235, 240)
-                        elif painted and 35 <= y < 50:
-                            color = (236, 238, 242)
-                        elif painted and 65 <= y < 100 and x < 50:
+                        if painted and strip and y < 30:
+                            color = (233, 235, 240) if old_palette else (224, 232, 246)
+                        elif painted and border and y in (35, 50) and 75 <= x < 385:
+                            color = (236, 238, 242) if old_palette else (210, 220, 234)
+                        elif painted and field and 35 < y < 50 and 75 <= x < 385:
+                            color = (255, 255, 255)
+                        elif painted and fixture and 65 <= y < 100 and x < 50:
                             color = (23, 165, 107)
-                        if painted and 6 <= y < 18 and 100 <= x < 130:
+                        if painted and ink and 6 <= y < 18 and 100 <= x < 130:
                             color = (60, 65, 70)
                         corner = x in (0, width - 1) and y in (0, height - 1)
                         row.extend((*color, 0 if corner else 255))
@@ -90,6 +93,15 @@ class PackagingChecks(unittest.TestCase):
             self.assertFalse(window_content_ready(png_window_content(path)))
             make_image(True)
             self.assertTrue(window_content_ready(png_window_content(path)))
+            # Each visible constituent is independently mandatory. A white
+            # page plus a strip, the obsolete palette, or an unfilled address
+            # outline cannot accidentally satisfy the new check.
+            for missing in ("strip", "border", "field", "ink", "fixture"):
+                with self.subTest(missing=missing):
+                    make_image(True, **{missing: False})
+                    self.assertFalse(window_content_ready(png_window_content(path)))
+            make_image(True, old_palette=True)
+            self.assertFalse(window_content_ready(png_window_content(path)))
 
     @patch("package_desktop.subprocess.Popen")
     @patch("package_desktop.run")

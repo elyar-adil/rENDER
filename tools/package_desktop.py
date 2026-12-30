@@ -441,7 +441,8 @@ def png_window_content(path):
     """Measure visible fixture and browser chrome in the WindowServer capture."""
     width, height, channels, rows = png_rows(path)
     result = {"fixture_green_pixels": 0, "tab_strip_pixels": 0,
-              "address_field_pixels": 0, "chrome_ink_pixels": 0}
+              "address_field_pixels": 0, "address_border_pixels": 0,
+              "chrome_ink_pixels": 0}
     # Inspect the top quarter, including the browser's two control rows and
     # the fixture's green patch immediately below them. Leave room for Retina
     # and WindowServer display fitting; ignore the native traffic-light group
@@ -449,9 +450,19 @@ def png_window_content(path):
     bottom = min(height, max(120, height // 4))
     chrome_bottom = min(height, max(64, height // 6))
     chrome_left = max(8, width // 8)
+    # Palette::new(ChromeTheme::Light) in chrome.rs. The previous colors
+    # described an older palette and counted only incidental antialiasing.
+    # Inspect the right half, away from the active tab and toolbar buttons.
+    # A real address pill has two long border rows enclosing a white field;
+    # a white document or blank native window cannot provide this evidence.
+    strip_rows = []
+    border_rows = []
+    white_rows = {}
+    long_row = max(20, width // 8)
     for y, row in enumerate(rows):
         if y >= bottom:
             break
+        strip_count = border_count = white_count = 0
         for x in range(width):
             i = x * channels
             if channels == 4 and row[i + 3] < 240:
@@ -464,18 +475,35 @@ def png_window_content(path):
                 result["fixture_green_pixels"] += 1
             if x < chrome_left or y >= chrome_bottom:
                 continue
-            if max(abs(red - 233), abs(green - 235), abs(blue - 240)) <= 7:
-                result["tab_strip_pixels"] += 1
-            if max(abs(red - 236), abs(green - 238), abs(blue - 242)) <= 7:
-                result["address_field_pixels"] += 1
             if max(red, green, blue) < 170:
                 result["chrome_ink_pixels"] += 1
+            if x < width // 2:
+                continue
+            if max(abs(red - 224), abs(green - 232), abs(blue - 246)) <= 7:
+                strip_count += 1
+            if max(abs(red - 210), abs(green - 220), abs(blue - 234)) <= 7:
+                border_count += 1
+            if min(red, green, blue) >= 248:
+                white_count += 1
+        if strip_count >= long_row:
+            strip_rows.append((y, strip_count))
+        if border_count >= long_row:
+            border_rows.append((y, border_count))
+        white_rows[y] = white_count
+    if strip_rows:
+        result["tab_strip_pixels"] = sum(count for _, count in strip_rows)
+        address_rows = [(y, count) for y, count in border_rows if y > strip_rows[-1][0]]
+        if len(address_rows) >= 2:
+            top, lower = address_rows[0][0], address_rows[-1][0]
+            result["address_border_pixels"] = sum(count for _, count in address_rows)
+            result["address_field_pixels"] = sum(white_rows[y] for y in range(top + 1, lower))
     return result
 
 
 def window_content_ready(measurement):
     return (measurement["fixture_green_pixels"] >= 300
             and measurement["tab_strip_pixels"] >= 200
+            and measurement["address_border_pixels"] >= 200
             and measurement["address_field_pixels"] >= 200
             and measurement["chrome_ink_pixels"] >= 30)
 
