@@ -2,6 +2,7 @@
 //! Revoking an object URL removes its lookup, but does not detach the media.
 //! Detaching invalidates the old buffer and drops its real bytes and decoder.
 
+use super::audio_output::paired_track_range;
 use super::source_buffer::{AppendOutcome, AvcSourceBuffer, SourceBufferError};
 use super::{AacSourceBuffer, AudioOutputFactory, VideoError, VideoPipeline};
 use crate::{ObjectId, RealmId};
@@ -52,6 +53,7 @@ struct Source {
     // the last duration and terminal state even when there is no buffer.
     removed_duration: f64,
     removed_ended: bool,
+    paired_eos_duration: Option<f64>,
 }
 
 impl Source {
@@ -128,6 +130,7 @@ impl MediaSourceRegistry {
                 video_av1: false,
                 removed_duration: f64::NAN,
                 removed_ended: false,
+                paired_eos_duration: None,
             },
         );
         Ok(())
@@ -476,13 +479,16 @@ impl MediaSourceRegistry {
 
     pub(crate) fn common_buffered_range(&self, source: ObjectId) -> Option<(f64, f64)> {
         let entry = self.sources.get(&source)?;
-        let (v0, v1) = entry.buffer.as_ref()?.1.buffered_range()?;
+        let (_, video) = entry.buffer.as_ref()?;
+        let video_range = video.buffered_range()?;
         if let Some((_, audio)) = &entry.audio {
-            let (a0, a1) = audio.buffered_range()?;
-            let (start, end) = (v0.max(a0), v1.min(a1));
-            (start < end).then_some((start, end))
+            paired_track_range(
+                video_range,
+                audio.buffered_range()?,
+                video.ended() && audio.ended() && !video.failed() && !audio.failed(),
+            )
         } else {
-            Some((v0, v1))
+            Some(video_range)
         }
     }
 
@@ -499,23 +505,24 @@ impl MediaSourceRegistry {
             .as_mut()
             .ok_or(SourceBufferError::InvalidState)?;
         if let Some((_, audio)) = &mut entry.audio {
-            // Validate both before either parser is ended. General ended-range
-            // normalization is not supported by this host-opt-in subset.
-            let (v0, v1) = video
+            // Both independently coded tracks must finish cleanly. Their
+            // actual ranges stay unchanged; the media element's terminal
+            // duration is the highest coded endpoint.
+            let v = video
                 .buffered_range()
                 .ok_or(SourceBufferError::InvalidState)?;
-            let (a0, a1) = audio
+            let a = audio
                 .buffered_range()
                 .ok_or(SourceBufferError::InvalidState)?;
-            if !video.can_finish_avc()
-                || !audio.can_finish()
-                || v0.max(a0) >= v1.min(a1)
-                || (v1 - a1).abs() > 1e-9
-            {
+            let (_, end) = paired_track_range(v, a, true).ok_or(SourceBufferError::InvalidState)?;
+            if !video.can_finish_avc() || !audio.can_finish() {
                 return Err(SourceBufferError::InvalidState);
             }
+            let pipeline = video.pipeline().ok_or(SourceBufferError::InvalidState)?;
             video.finish()?;
             audio.finish()?;
+            pipeline.borrow_mut().set_paired_terminal_duration(end);
+            entry.paired_eos_duration = Some(end);
             Ok(())
         } else {
             video.finish()
@@ -554,6 +561,9 @@ impl MediaSourceRegistry {
         let source = self.sources.get(&source)?;
         if source.attached.is_none() {
             return Some(f64::NAN);
+        }
+        if let Some(duration) = source.paired_eos_duration {
+            return Some(duration);
         }
         Some(
             source
@@ -672,6 +682,7 @@ impl MediaSourceRegistry {
         entry.attached = None;
         entry.removed_duration = f64::NAN;
         entry.removed_ended = false;
+        entry.paired_eos_duration = None;
         entry.video_av1 = false;
         entry.buffer = None;
         entry.audio = None;

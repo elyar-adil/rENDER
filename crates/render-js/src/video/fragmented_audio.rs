@@ -208,6 +208,10 @@ impl FragmentedAacParser {
         ))
     }
 
+    pub(crate) const fn coded_end_frame(&self) -> Option<u64> {
+        self.decode_end
+    }
+
     /// Decode a bounded stereo PCM window by exact sample-clock position.
     /// Restores two access units of overlap context after each random seek.
     /// Unavailable time is returned as silence; malformed compressed data is

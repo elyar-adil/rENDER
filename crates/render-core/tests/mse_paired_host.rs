@@ -180,13 +180,10 @@ fn check_paired_append_stall_resume(page: &mut Page) {
     let trace = run(
         page,
         1060,
-        "log('resumed:'+(v.currentTime>stalled)+':'+(v.currentTime<=0.576)+':'+v.buffered.end(0));log('unequalEOS:'+error(function(){m.endOfStream();})+':'+m.readyState);",
+        "log('resumed:'+(v.currentTime>stalled)+':'+(v.currentTime<=0.576)+':'+v.buffered.end(0));log('playingOpen:'+m.readyState);",
     );
     assert!(trace.contains("resumed:true:true:0.576"), "{trace}");
-    assert!(
-        trace.contains("unequalEOS:InvalidStateError:open"),
-        "{trace}"
-    );
+    assert!(trace.contains("playingOpen:open"), "{trace}");
 }
 
 fn check_paired_remove_replace_close(page: &mut Page) {
@@ -407,4 +404,180 @@ fn actual_page_paired_atomic_end_and_failure_are_not_false_eos() {
     );
     assert_eq!(trace.matches("sourceended:true").count(), 1);
     assert!(!trace.contains("bupdate:true"), "{trace}");
+}
+
+fn presented_frame(page: &mut Page) -> Vec<render_core::paint::Color> {
+    let (_, resources) = page.publish_render_resources();
+    let nodes = resources.video_frame_nodes();
+    assert_eq!(nodes.len(), 1);
+    resources
+        .get_for_node(nodes[0])
+        .unwrap()
+        .image
+        .pixels()
+        .to_vec()
+}
+
+fn assert_real_pcm(max_frames: usize) {
+    PCM.with(|pcm| {
+        let samples = pcm.borrow();
+        assert_ne!(samples.as_slice(), [] as [f32; 0]);
+        assert!(samples.iter().any(|sample| sample.abs() > 0.001));
+        assert!(samples.len() / 2 <= max_frames);
+    });
+}
+
+// Original non-musical 437Hz calibration signal, generated with FFmpeg:
+// ffmpeg -f lavfi -i sine=frequency=437:sample_rate=16000:duration=3.904
+// -c:a aac -b:a 20k -movflags +empty_moov+default_base_moof+frag_keyframe
+// -frag_duration 256000 -f mp4 fragmented-aac-eos-short-calibration.mp4
+// For long, replace duration with 4.032. Coded ends including AAC priming
+// are 3.968 and 4.096 respectively, while real AVC ends at 4.0.
+#[test]
+fn actual_page_paired_unequal_eos_preserves_coded_ranges_and_real_media() {
+    for (audio, audio_end, open_end, terminal_end, tail, audio_tail) in [
+        (
+            include_bytes!(
+                "../../render-js/tests/fixtures/fragmented-aac-eos-short-calibration.mp4"
+            )
+            .as_slice(),
+            3.968,
+            3.968,
+            4.0,
+            3.98,
+            false,
+        ),
+        (
+            include_bytes!(
+                "../../render-js/tests/fixtures/fragmented-aac-eos-long-calibration.mp4"
+            )
+            .as_slice(),
+            4.096,
+            4.0,
+            4.096,
+            4.04,
+            true,
+        ),
+    ] {
+        let mut page = page_with_host(false);
+        page.queue_script(format!("var fullAudio=new Uint8Array({audio:?});"))
+            .unwrap();
+        run(
+            &mut page,
+            25,
+            "a.appendBuffer(fullAudio);b.appendBuffer(vb);",
+        );
+        let trace = run(
+            &mut page,
+            50,
+            "log('openRanges:'+a.buffered.end(0)+':'+b.buffered.end(0)+':'+v.buffered.end(0));m.endOfStream();log('finalRanges:'+m.readyState+':'+a.buffered.end(0)+':'+b.buffered.end(0)+':'+v.buffered.end(0)+':'+m.duration+':'+v.duration);",
+        );
+        assert!(
+            trace.contains(&format!("openRanges:{audio_end}:4:{open_end}")),
+            "{trace}"
+        );
+        assert!(
+            trace.contains(&format!(
+                "finalRanges:ended:{audio_end}:4:{terminal_end}:{terminal_end}:{terminal_end}"
+            )),
+            "{trace}"
+        );
+        assert_eq!(trace.matches("sourceended:true").count(), 1);
+
+        // Seek before both tracks end; real decoded PCM is delivered and
+        // bounded by the exact coded AAC endpoint, even though EOS extends
+        // the media element's common range.
+        run(&mut page, 75, "v.currentTime=3.94;v.play();");
+        for ms in [76, 77, 78] {
+            pump(&mut page, ms);
+        }
+        // Exact sample endpoints: 63,488 or 65,536 minus 63,040 (3.94s).
+        assert_real_pcm(if audio_tail { 2_496 } else { 448 });
+        if audio_tail {
+            // Seek past the video endpoint while paused to capture its
+            // decoded final image, then check it remains held while playing
+            // the AAC-only tail. The frame at 3.94 may not be final.
+            run(&mut page, 78, "v.pause();v.currentTime=4.0;");
+            pump(&mut page, 79);
+        }
+        let before = presented_frame(&mut page);
+
+        // Forward seek into the normalized tail flushes stale PCM; the
+        // shorter track contributes no invented audio or video frames.
+        run(&mut page, 80, &format!("v.currentTime={tail};v.play();"));
+        for ms in [81, 82, 83] {
+            pump(&mut page, ms);
+        }
+        let trace = run(
+            &mut page,
+            84,
+            "log('tail:'+v.seeking+':'+v.ended+':'+(v.error===null));",
+        );
+        assert!(trace.contains("tail:false:false:true"), "{trace}");
+        let after = presented_frame(&mut page);
+        assert_ne!(after, []);
+        if audio_tail {
+            assert_eq!(before, after, "hold the actual final AVC frame");
+            // Only 65,536 - 64,640 = 896 real frames remain at 4.04.
+            assert_real_pcm(896);
+        } else {
+            assert_eq!(Capture.queued_frames(), 0, "no PCM beyond real AAC end");
+        }
+        for ms in [120, 200, 400, 800] {
+            pump(&mut page, ms);
+        }
+        let trace = run(
+            &mut page,
+            900,
+            "log('terminal:'+v.ended+':'+v.currentTime+':'+v.paused+':'+(v.error===null));",
+        );
+        assert!(
+            trace.contains(&format!("terminal:true:{terminal_end}:true:true")),
+            "{trace}"
+        );
+        assert_eq!(Capture.queued_frames(), 0);
+    }
+}
+
+#[test]
+fn paired_eos_rejects_disjoint_or_incomplete_streams_without_ending_either() {
+    for disjoint in [true, false] {
+        let mut page = page_with_host(false);
+        let mut bytes = AUDIO.to_vec();
+        if disjoint {
+            for (offset, base) in [(792usize, 0u64), (1721, 4096), (2491, 8192)] {
+                assert_eq!(&AUDIO[offset..offset + 4], b"tfdt");
+                bytes[offset + 8..offset + 16].copy_from_slice(&(base + 80000).to_be_bytes());
+            }
+        } else {
+            bytes.pop();
+        }
+        page.queue_script(format!("var partial=new Uint8Array({bytes:?});"))
+            .unwrap();
+        run(&mut page, 25, "a.appendBuffer(partial);b.appendBuffer(vb);");
+        let trace = run(
+            &mut page,
+            50,
+            "log('reject:'+error(function(){m.endOfStream();})+':'+m.readyState+':'+a.updating+':'+b.updating+':'+(v.error===null));",
+        );
+        assert!(
+            trace.contains("reject:InvalidStateError:open:false:false:true"),
+            "{trace}"
+        );
+        assert_eq!(trace.matches("sourceended:true").count(), 0);
+        if !disjoint {
+            let last_byte = AUDIO.last().unwrap();
+            run(
+                &mut page,
+                75,
+                &format!("a.appendBuffer(new Uint8Array([{last_byte}]));"),
+            );
+            let trace = run(
+                &mut page,
+                100,
+                "m.endOfStream();log('recovered:'+m.readyState+':'+m.duration);",
+            );
+            assert!(trace.contains("recovered:ended:4"), "{trace}");
+        }
+    }
 }

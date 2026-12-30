@@ -733,7 +733,19 @@ impl VideoPipeline {
 
     /// End of the media in seconds: the container track duration when known,
     /// otherwise the last decoded frame plus one estimated frame duration.
+    pub(super) fn set_paired_terminal_duration(&mut self, duration: f64) {
+        self.presentation.set_duration(Some(duration));
+    }
+
     fn end_of_media(&self) -> f64 {
+        if let AudioGate::Buffered {
+            terminal: true,
+            end,
+            ..
+        } = self.audio_gate()
+        {
+            return end;
+        }
         if let Some(duration) = self.presentation.duration {
             return duration;
         }

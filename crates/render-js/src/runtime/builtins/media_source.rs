@@ -592,14 +592,8 @@ impl JsRuntime {
             .finish_all(receiver)
             .map_err(|e| self.mse_append_error(e))?;
         if let Some(media) = self.media_source_registry.media(receiver)
-            && let Some(pipeline) = self.media_source_registry.video_pipeline(receiver)
+            && let Some(duration) = self.media_source_registry.duration(receiver)
         {
-            let duration = pipeline
-                .borrow()
-                .track()
-                .info
-                .duration_seconds
-                .unwrap_or(f64::NAN);
             self.realm
                 .set_property(media, "duration".to_owned(), JsValue::Number(duration));
             self.queue_video_event(media, "durationchange");

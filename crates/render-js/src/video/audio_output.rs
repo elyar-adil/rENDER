@@ -34,6 +34,25 @@ pub(super) enum AudioGate {
     },
 }
 
+/// Intersect actual contiguous ranges. Only clean EOS extends each track's
+/// last range to the highest end before intersecting the active tracks.
+pub(super) fn paired_track_range(
+    video: (f64, f64),
+    audio: (f64, f64),
+    terminal: bool,
+) -> Option<(f64, f64)> {
+    let start = video.0.max(audio.0);
+    let common_end = video.1.min(audio.1);
+    (start < common_end).then_some((
+        start,
+        if terminal {
+            video.1.max(audio.1)
+        } else {
+            common_end
+        },
+    ))
+}
+
 impl AudioGate {
     pub(super) fn covers(self, position: f64) -> bool {
         match self {
@@ -109,28 +128,25 @@ impl VideoPipeline {
             return AudioGate::Failed;
         };
         let track = track.borrow();
-        if track.is_failed() {
+        let Some(video) = &self.fragmented else {
+            return AudioGate::Failed;
+        };
+        if track.is_failed() || video.is_failed() {
             return AudioGate::Failed;
         }
-        let (Some((a0, a1)), Some((v0, v1))) =
+        let (Some(audio_range), Some(video_range)) =
             (track.buffered_range(), self.fragmented_buffered_range())
         else {
             return AudioGate::Waiting;
         };
-        let (start, end) = (a0.max(v0), a1.min(v1));
-        let terminal = track.is_ended() && !self.is_fragmented_open();
-        if end <= start {
+        let terminal = track.is_ended() && video.is_ended();
+        let Some((start, end)) = paired_track_range(video_range, audio_range, terminal) else {
             return if terminal {
                 AudioGate::Failed
             } else {
                 AudioGate::Waiting
             };
-        }
-        // This initial typed subset only handles coincident terminal track
-        // ends; general MSE ended-range normalization is a later DOM task.
-        if terminal && (a1 - v1).abs() > 1e-9 {
-            return AudioGate::Failed;
-        }
+        };
         AudioGate::Buffered {
             start,
             end,
@@ -138,8 +154,8 @@ impl VideoPipeline {
         }
     }
 
-    /// Common coded retention of the exact attached independent streams.
-    /// This is not a DOM `HTMLMediaElement.buffered` implementation.
+    /// Playable range of the attached independent streams, including the
+    /// normalized terminal range after both tracks finish cleanly.
     #[must_use]
     pub fn paired_fragmented_range(&self) -> Option<(f64, f64)> {
         match self.audio_gate() {
@@ -181,18 +197,28 @@ impl VideoPipeline {
         let Some(audio) = self.audio.as_mut() else {
             return;
         };
-        let rate = match &audio.track {
-            PlaybackAudioTrack::Progressive(track) => track.sample_rate(),
+        let (rate, coded_end) = match &audio.track {
+            PlaybackAudioTrack::Progressive(track) => (track.sample_rate(), None),
             PlaybackAudioTrack::Fragmented(track) => {
                 let Some(track) = track.upgrade() else {
                     return;
                 };
-                let Some(rate) = track.borrow().sample_rate() else {
+                let track = track.borrow();
+                let Some(rate) = track.sample_rate() else {
                     return;
                 };
-                rate
+                (rate, track.coded_end_frame())
             }
         };
+        // A normalized terminal range may outlive the real AAC samples.
+        // Drain/clear the actual queue at the coded end; do not synthesize
+        // decoder PCM for that tail.
+        if matches!(gate, AudioGate::Buffered { terminal: true, .. })
+            && coded_end.is_some_and(|end| now >= end as f64 / f64::from(rate))
+        {
+            self.flush_audio();
+            return;
+        }
         if audio.device.is_none() {
             audio.device = (audio.open)(rate);
         }
@@ -220,7 +246,9 @@ impl VideoPipeline {
             // Use the same integer sample-clock boundary as the decoder,
             // conservatively truncating a fractional end from the video track.
             let start_frame = (next * f64::from(rate)).round() as u64;
-            let end_frame = (end * f64::from(rate)).floor() as u64;
+            let end_frame = coded_end
+                .filter(|coded| end >= *coded as f64 / f64::from(rate))
+                .unwrap_or_else(|| (end * f64::from(rate)).floor() as u64);
             frames = frames.min(end_frame.saturating_sub(start_frame) as usize);
             next = start_frame as f64 / f64::from(rate);
         }
@@ -463,10 +491,23 @@ mod tests {
         }
         audio.finish().unwrap();
         video_buffer.finish().unwrap();
-        assert_eq!(
-            tick(&mut pipeline.borrow_mut(), 5000),
-            vec![PlaybackSignal::DecodeFailed]
-        );
+        {
+            let mut video = pipeline.borrow_mut();
+            assert_eq!(video.paired_fragmented_range(), Some((0.0, 4.0)));
+            video.seek_to(3.5);
+            for ms in 5000..5004 {
+                assert!(!tick(&mut video, ms).contains(&PlaybackSignal::DecodeFailed));
+                if !video.is_seeking() {
+                    break;
+                }
+            }
+            assert!(!video.is_seeking());
+            assert_eq!(video.published_position(), 3.5);
+            assert!(video.current_frame_timestamp().is_some());
+            assert_eq!(Capture.queued_frames(), 0);
+            assert!(tick(&mut video, 6000).contains(&PlaybackSignal::Ended));
+            assert_eq!(video.published_position(), 4.0);
+        }
 
         let mut video_buffer = independent_video();
         video_buffer.finish().unwrap();
