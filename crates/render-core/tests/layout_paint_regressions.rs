@@ -211,7 +211,8 @@ mod presentational_attributes {
                 .unwrap_or_default()
         };
         assert_eq!(get("width"), "120px");
-        assert_eq!(get("text-align"), "center");
+        // Legacy HTML cell alignment also controls descendant block margins.
+        assert_eq!(get("text-align"), "-webkit-center");
         assert_eq!(get("vertical-align"), "top");
         assert_eq!(get("padding-top"), "6px");
         let table = find_by_id(&document, "t");
@@ -240,7 +241,8 @@ mod presentational_attributes {
             .get("text-align")
             .map(|value| value.css_text().to_owned())
             .unwrap_or_default();
-        assert_eq!(text_align, "center");
+        // Unlike ordinary CSS center, the legacy center element also aligns blocks.
+        assert_eq!(text_align, "-webkit-center");
         let img = find_by_id(&document, "i");
         let style = output.styles.get(&img).expect("img style");
         let margin_left = style
