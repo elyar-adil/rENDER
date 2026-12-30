@@ -3612,6 +3612,60 @@ mod tests {
     }
 
     #[test]
+    fn grid_area_numeric_shorthand_preserves_cascade_and_deferred_atomicity() {
+        let output = parse_document(
+            "<!doctype html><html><body><div id='parent'>\
+             <div id='inherited'></div></div><div id='ordinary'></div>\
+             <div id='deferred' class='override'></div><div id='invalid'></div>\
+             <div id='invalid-literal'></div><div id='reset'></div></body></html>",
+        );
+        let sheet = parse_stylesheet(
+            "html { --placement: 2 / 3 / 4 / -1; --bad: 0 / 2 } \
+             #parent { grid-area: 1 / 2 / 3 / 4 } \
+             #inherited { grid-area: inherit } \
+             #ordinary { grid-area: 2 / -1 } \
+             #deferred.override { grid-column-start: 5 } \
+             #deferred { grid-area: var(--placement) } \
+             #invalid { grid-row-start: 6; grid-area: var(--bad) } \
+             #invalid-literal { grid-area: 3 / 4; grid-area: 1 / 0 } \
+             #reset { grid-area: 3 / 4 / 5 / 6; grid-area: initial }",
+        );
+        let styles = compute_document_styles(
+            &output.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        for (selector, expected) in [
+            ("#inherited", ["1", "2", "3", "4"]),
+            ("#ordinary", ["2", "-1", "auto", "auto"]),
+            ("#deferred", ["2", "5", "4", "-1"]),
+            ("#invalid", ["auto", "auto", "auto", "auto"]),
+            ("#invalid-literal", ["3", "4", "auto", "auto"]),
+            ("#reset", ["auto", "auto", "auto", "auto"]),
+        ] {
+            let style = &styles[&target_id(&output.dom, selector)];
+            let properties = [
+                "grid-row-start",
+                "grid-column-start",
+                "grid-row-end",
+                "grid-column-end",
+            ];
+            for (name, expected) in properties.into_iter().zip(expected) {
+                assert_eq!(
+                    style.typed(name).map(TypedPropertyValue::to_css).as_deref(),
+                    Some(expected),
+                    "{selector} {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn shorthand_var_substitution_happens_before_expansion() {
         let output = parse_document(
             "<!doctype html><html id='root'><body><div id='target'></div></body></html>",

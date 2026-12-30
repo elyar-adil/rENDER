@@ -49,6 +49,52 @@ fn iterator_prototype_chain_and_native_next_are_brand_specific() {
 }
 
 #[test]
+fn live_map_and_set_iterators_follow_mutations_without_reopening_after_done() {
+    assert_eq!(
+        ok(r"
+            var m=new Map([[1,'a'],[2,'b'],[3,'c']]), it=m.entries();
+            var other=m.keys(), out=[it.next().value.join(':'),other.next().value];
+            m.delete(1);m.delete(3);m.set(2,'B');m.set(3,'C');m.set(4,'D');
+            out.push(it.next().value.join(':'),it.next().value.join(':'),other.next().value);
+            m.clear();m.set(5,'E');out.push(it.next().value.join(':'),other.next().value);
+            out.push(it.next().done,other.next().done);m.set(6,'F');
+            out.push(it.next().done,other.next().done,Array.from(m.values()).join('/'));
+            var set=new Set([11,12,13]), values=set.values(), entries=set.entries();
+            out.push(values.next().value,entries.next().value.join(':'));
+            set.delete(12);set.add(12);set.delete(11);set.add(14);
+            for (var value of values) {
+                out.push(value);
+                if(value===13){set.delete(12);set.add(15)}
+            }
+            out.push(Array.from(entries).map(x=>x.join(':')).join('/'));
+            set.add(16);out.push(values.next().done);
+            out.join('|')
+        "),
+        "1:a|1|2:B|3:C|2|5:E|5|true|true|true|true|E/F|11|11:11|13|14|15|13:13/14:14/15:15|true"
+    );
+}
+
+#[test]
+fn map_set_foreach_observes_live_values_and_reentrant_clear() {
+    assert_eq!(
+        ok(r"
+            var m=new Map([[1,'a'],[2,'b'],[3,'c']]), out=[];
+            m.forEach(function(v,k,target){
+              out.push(k+':'+v+':'+(target===m)+':'+this.marker);
+              if(k===1){m.delete(2);m.set(3,'C');m.set(4,'D')}
+              if(k===3){m.delete(1);m.set(1,'A2');}
+              if(k===4){m.clear();m.set(5,'E')}
+            },{marker:'x'});
+            var set=new Set([1,2]);set.forEach(function(v,k,target){
+              out.push(v+':'+k+':'+(target===set));
+              if(v===1){set.delete(2);set.add(3)}
+            });out.join('|')
+        "),
+        "1:a:true:x|3:C:true:x|4:D:true:x|5:E:true:x|1:1:true|3:3:true"
+    );
+}
+
+#[test]
 fn iterator_intrinsic_accessors_preserve_raw_receivers_and_own_writes() {
     assert_eq!(
         ok(r"

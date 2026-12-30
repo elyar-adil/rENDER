@@ -4972,6 +4972,30 @@ pub(crate) fn expand_grid_axis_shorthand(css: &str) -> Option<(String, String)> 
         .ok()
 }
 
+/// Expand the supported numeric/auto forms of the four-value grid-area
+/// shorthand (CSS Grid §8.4). Omitted sides default to auto; named tracks
+/// are rejected by the shared grid-line parser until the layout supports them.
+pub(crate) fn expand_grid_area_shorthand(css: &str) -> Option<[String; 4]> {
+    let mut input = ParserInput::new(css);
+    let mut parser = Parser::new(&mut input);
+    parser
+        .parse_entirely(|input| {
+            let mut lines = [GridLine::Auto; 4];
+            lines[0] = parse_grid_line(input)?;
+            for line in &mut lines[1..] {
+                if input
+                    .try_parse(|candidate| candidate.expect_delim('/'))
+                    .is_err()
+                {
+                    break;
+                }
+                *line = parse_grid_line(input)?;
+            }
+            Ok(lines.map(GridLine::to_css))
+        })
+        .ok()
+}
+
 const MAX_PARSED_GRID_TRACKS: usize = 4_096;
 
 enum ParsedGridComponent {
@@ -6425,6 +6449,37 @@ mod tests {
         assert_eq!(expand("1 / 0"), None);
         assert_eq!(expand("/ 2"), None);
         assert_eq!(expand("1 / 2 / 3"), None);
+    }
+
+    #[test]
+    fn grid_area_shorthand_expands_all_four_sides_atomically() {
+        use super::expand_grid_area_shorthand as expand;
+        let lines = |parts: [&str; 4]| Some(parts.map(str::to_owned));
+        assert_eq!(expand("1"), lines(["1", "auto", "auto", "auto"]));
+        assert_eq!(expand("1/1"), lines(["1", "1", "auto", "auto"]));
+        assert_eq!(
+            expand("2 / -1 / span 3"),
+            lines(["2", "-1", "span 3", "auto"])
+        );
+        assert_eq!(
+            expand("1 / 2 / 3 / span 4"),
+            lines(["1", "2", "3", "span 4"])
+        );
+        assert_eq!(
+            expand("auto / auto / auto / auto"),
+            lines(["auto", "auto", "auto", "auto"])
+        );
+        for invalid in [
+            "",
+            "1 /",
+            "1 // 2",
+            "1 / 0",
+            "1 / 2 / 3 / 4 / 5",
+            "named-area",
+            "1 inherit",
+        ] {
+            assert_eq!(expand(invalid), None, "{invalid}");
+        }
     }
 
     #[test]

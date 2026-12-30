@@ -15,7 +15,7 @@ use super::container::{NoStyleQueries, StyleQueryEnvironment};
 use super::length::{LengthContext, resolve_length_expr};
 use super::properties::{
     expand_columns_shorthand, expand_flex_shorthand, expand_gap_shorthand,
-    expand_grid_axis_shorthand, parse_typed_property, physical_size,
+    expand_grid_area_shorthand, expand_grid_axis_shorthand, parse_typed_property, physical_size,
 };
 use super::selector::{
     ColorGamut, ColorScheme, ContrastPreference, DisplayMode, DynamicRange, Hover, MatchContext,
@@ -2433,6 +2433,7 @@ pub(crate) fn is_shorthand(name: &str) -> bool {
             | "grid-gap"
             | "grid-column"
             | "grid-row"
+            | "grid-area"
             | "grid-row-gap"
             | "grid-column-gap"
             | "list-style"
@@ -2552,6 +2553,23 @@ fn expanded_declaration(name: &str, value: &str) -> Vec<(String, String)> {
         "font" => expand_font_shorthand(value)
             .unwrap_or_else(|| vec![(name.to_owned(), value.to_owned())]),
         "text-decoration" => expand_text_decoration_shorthand(value),
+        "grid-area" => {
+            let names = [
+                "grid-row-start",
+                "grid-column-start",
+                "grid-row-end",
+                "grid-column-end",
+            ];
+            let values = if css_wide_keyword(value).is_some() {
+                Some(std::array::from_fn(|_| value.to_owned()))
+            } else {
+                expand_grid_area_shorthand(value)
+            };
+            values.map_or_else(
+                || vec![(name.to_owned(), value.to_owned())],
+                |values| names.into_iter().map(str::to_owned).zip(values).collect(),
+            )
+        }
         // `grid-gap` and its longhands are the legacy spellings real sheets
         // still ship; they expand exactly like their modern counterparts.
         _ => expand_legacy_longhands(name, value),
