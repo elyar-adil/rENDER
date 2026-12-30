@@ -19,7 +19,7 @@ use super::display_list::{
     BorderPaint, BoxShadowPaint, ClipFillRule, ClipShape, ConicGradient, CornerRadii,
     DisplayCommand, DisplayItem, DisplayItemId, DisplayList, FilterEffect, FilterOperation,
     FontInstanceId, GlyphId, GlyphRun, LinearGradient, ListMarkerPaint, ListMarkerShape, MaskImage,
-    MaskLayer, PaintCoordinateSpace, RadialGradient, StackingContext, TextDecoration,
+    MaskLayer, PaintCoordinateSpace, PaintPhase, RadialGradient, StackingContext, TextDecoration,
     TextDecorationStyle, TextShadowPaint, Transform2D,
 };
 use super::scene::{PaintDamage, PaintScene, PaintTile, RetainedFrame};
@@ -1275,8 +1275,8 @@ impl CpuRasterizer {
             let offset = state.item_offset(*space);
             state.push_clip(*shape, offset);
         }
-        for item in items {
-            state.process_item(item, glyphs, images);
+        for (index, item) in items.iter().enumerate() {
+            state.process_item(item, &items[index + 1..], glyphs, images);
         }
         state.finish()
     }
@@ -1329,8 +1329,8 @@ impl CpuRasterizer {
             let offset = state.item_offset(*space);
             state.push_clip(*shape, offset);
         }
-        for item in items {
-            state.process_item(item, glyphs, images);
+        for (index, item) in items.iter().enumerate() {
+            state.process_item(item, &items[index + 1..], glyphs, images);
             if state.was_cancelled() {
                 return Err(RasterCancelled);
             }
@@ -1384,7 +1384,7 @@ impl CpuRasterizer {
             state.push_clip(*shape, offset);
         }
         for item in items {
-            state.process_item(item, glyphs, images);
+            state.process_item(item, &[], glyphs, images);
             if state.was_cancelled() {
                 break;
             }
@@ -1547,7 +1547,8 @@ impl CpuRasterizer {
         state.clips[0] = ClipRegion::rect(region);
         state.damage_clip = request.scene.needs_stable_replay().then_some(region);
         let mut skipped_clip_depth = 0_usize;
-        for item in request.scene.display_list().items() {
+        let items = request.scene.display_list().items();
+        for (index, item) in items.iter().enumerate() {
             if control.is_cancelled() || state.was_cancelled() {
                 return Err(RasterCancelled);
             }
@@ -1592,7 +1593,7 @@ impl CpuRasterizer {
                         | DisplayCommand::GlyphRun(_)
                 );
             if stable || intersection(Some(bounds), region).is_some() {
-                state.process_item(item, request.glyphs, request.images);
+                state.process_item(item, &items[index + 1..], request.glyphs, request.images);
             }
         }
         Ok(())
@@ -1610,9 +1611,10 @@ impl CpuRasterizer {
         let height = ceil_to_u32(list.viewport.height);
         let mut state = RasterState::new(width, height, background, viewport_origin, images);
         let mut profile = raster_profile_enabled().then(RasterProfile::default);
-        for item in list.items() {
+        let items = list.items();
+        for (index, item) in items.iter().enumerate() {
             let started = profile.as_ref().map(|_| std::time::Instant::now());
-            state.process_item(item, glyphs, images);
+            state.process_item(item, &items[index + 1..], glyphs, images);
             if let (Some(profile), Some(started)) = (profile.as_mut(), started) {
                 profile.record(command_label(&item.command), started.elapsed());
             }
@@ -1643,12 +1645,13 @@ impl CpuRasterizer {
             Some(control),
         );
         let mut profile = raster_profile_enabled().then(RasterProfile::default);
-        for item in list.items() {
+        let items = list.items();
+        for (index, item) in items.iter().enumerate() {
             if control.is_cancelled() || state.was_cancelled() {
                 return Err(RasterCancelled);
             }
             let started = profile.as_ref().map(|_| std::time::Instant::now());
-            state.process_item(item, glyphs, images);
+            state.process_item(item, &items[index + 1..], glyphs, images);
             if let (Some(profile), Some(started)) = (profile.as_mut(), started) {
                 profile.record(command_label(&item.command), started.elapsed());
             }
@@ -1841,6 +1844,7 @@ impl<'a> RasterState<'a> {
     fn process_item(
         &mut self,
         item: &DisplayItem,
+        following: &[DisplayItem],
         glyphs: &dyn GlyphMaskProvider,
         images: Option<&ImageResources>,
     ) {
@@ -1921,12 +1925,18 @@ impl<'a> RasterState<'a> {
             | DisplayCommand::ConicGradient(_) => self.paint_gradient(item, offset),
             DisplayCommand::BoxShadow(shadow) => {
                 let clip = self.current_clip();
+                let opaque_cover = if shadow.inset {
+                    None
+                } else {
+                    self.opaque_shadow_cover(item, following, offset, clip.as_ref())
+                };
                 let control = self.control;
                 if !paint_box_shadow(
                     self.current_surface(),
                     shadow,
                     offset,
                     clip.as_ref(),
+                    opaque_cover,
                     control,
                 ) {
                     self.cancelled = true;
@@ -1940,6 +1950,64 @@ impl<'a> RasterState<'a> {
                 });
             }
         }
+    }
+
+    /// Prove a region of an outer shadow will be overwritten by the same
+    /// fragment's unconditional opaque background color on the current
+    /// raster surface. Follow only a bounded consecutive shadow group and,
+    /// optionally, the background clip push. Any other item/state change or
+    /// truncated slice fails closed. The region is exactly the later fill's
+    /// existing bulk-write interior, not a new approximation to its clip.
+    fn opaque_shadow_cover(
+        &self,
+        item: &DisplayItem,
+        following: &[DisplayItem],
+        offset: PhysicalPoint,
+        ambient: Option<&ClipRegion>,
+    ) -> Option<PixelBounds> {
+        let same_fragment = |other: &DisplayItem| {
+            other.fragment == item.fragment
+                && other.coordinate_space == item.coordinate_space
+                && other.source == item.source
+        };
+        let mut tail = following.iter().take(12);
+        let mut next = tail.next()?;
+        while same_fragment(next) && matches!(next.command, DisplayCommand::BoxShadow(_)) {
+            next = tail.next()?;
+        }
+        if !same_fragment(next) || next.id.phase != PaintPhase::Background {
+            return None;
+        }
+        let mut background_clip = ambient.copied();
+        if let DisplayCommand::PushClip(shape) = next.command {
+            if !matches!(shape, ClipShape::Rect(_) | ClipShape::RoundedRect { .. }) {
+                return None;
+            }
+            let translated = translated_clip_region(shape, offset);
+            background_clip = Some(combine_clip(ambient, &translated)?);
+            next = tail.next()?;
+        }
+        if !same_fragment(next) || next.id.phase != PaintPhase::Background {
+            return None;
+        }
+        let DisplayCommand::SolidRect { rect, color } = &next.command else {
+            return None;
+        };
+        // Damage and slice replay may cull by conservative bounds. Require
+        // the actually filled rectangle, not an external inaccurate bound.
+        if color.alpha != u8::MAX || next.bounds != *rect {
+            return None;
+        }
+        let rect = translate_rect(*rect, offset);
+        let (bounds, rect_clip) =
+            solid_fill_bounds(rect, self.width, self.height, background_clip.as_ref())?;
+        let cover = full_coverage_interior(background_clip.as_ref(), rect_clip, bounds);
+        (cover
+            .1
+            .saturating_sub(cover.0)
+            .saturating_mul(cover.3.saturating_sub(cover.2))
+            >= 1024)
+            .then_some(cover)
     }
 
     fn paint_gradient(&mut self, item: &DisplayItem, offset: PhysicalPoint) {
@@ -2475,11 +2543,7 @@ impl<'a> RasterState<'a> {
     }
 
     fn push_clip(&mut self, shape: ClipShape, offset: PhysicalPoint) {
-        let bounds = translate_rect(clip_shape_bounds(shape), offset);
-        let translated = translate_clip_shape(shape, offset);
-        let mut clip = ClipRegion::rect(bounds);
-        clip.set_shape(0, translated);
-        clip.shape_count = 1;
+        let clip = translated_clip_region(shape, offset);
         self.clips.push(
             combine_clip(self.current_clip().as_ref(), &clip)
                 .unwrap_or_else(|| ClipRegion::rect(PhysicalRect::new(0.0, 0.0, 0.0, 0.0))),
@@ -4296,6 +4360,7 @@ fn paint_box_shadow(
     shadow: &BoxShadowPaint,
     offset: PhysicalPoint,
     clip: Option<&ClipRegion>,
+    opaque_cover: Option<PixelBounds>,
     control: Option<&dyn RasterControl>,
 ) -> bool {
     let shape_rect = translate_rect(shadow.rect, offset);
@@ -4314,7 +4379,11 @@ fn paint_box_shadow(
     let top = floor_to_u32(visible.origin.y);
     let right = ceil_to_u32(visible.right().min(u32_to_f32(surface.width)));
     let bottom = ceil_to_u32(visible.bottom().min(u32_to_f32(surface.height)));
-    if left >= right || top >= bottom {
+    if left >= right
+        || top >= bottom
+        || opaque_cover
+            .is_some_and(|(l, r, t, b)| l <= left && r >= right && t <= top && b >= bottom)
+    {
         return true;
     }
     let box_shape = PreparedRoundedShape::new(shape_rect, shadow.radii);
@@ -4431,62 +4500,95 @@ fn paint_box_shadow(
         let Some(row) = mask.row(usize::try_from(mask_y).unwrap_or(0)) else {
             continue;
         };
-        let mut fast_range = (right, right);
-        if let Some((fast_left, fast_right, fast_top, fast_bottom)) = full_bounds
-            && y >= fast_top
-            && y < fast_bottom
-            && let Some(table) = &alpha_table
-        {
-            let first = fast_left.max(u32::try_from(mask_left.max(0)).unwrap_or(u32::MAX));
-            let last = fast_right.min(u32::try_from(mask_right.max(0)).unwrap_or(u32::MAX));
-            if first < last
-                && let (Some(mask_start), Some(mask_end)) = (
-                    usize::try_from(i64::from(first) - mask_left).ok(),
-                    usize::try_from(i64::from(last) - mask_left).ok(),
-                )
-                && let Some(source) = row.get(mask_start..mask_end)
-                && let Some(dest_start) = surface.index(first, y)
-                && let Some(destination) = surface
-                    .pixels
-                    .get_mut(dest_start..dest_start + source.len())
+        let spans = shadow_visible_spans(left, right, y, opaque_cover);
+        for (span_left, span_right) in spans {
+            if span_left >= span_right {
+                continue;
+            }
+            let mut fast_range = (span_right, span_right);
+            if let Some((fast_left, fast_right, fast_top, fast_bottom)) = full_bounds
+                && y >= fast_top
+                && y < fast_bottom
+                && let Some(table) = &alpha_table
             {
-                paint_full_shadow_row(destination, source, table);
-                fast_range = (first, last);
+                let first = fast_left
+                    .max(span_left)
+                    .max(u32::try_from(mask_left.max(0)).unwrap_or(u32::MAX));
+                let last = fast_right
+                    .min(span_right)
+                    .min(u32::try_from(mask_right.max(0)).unwrap_or(u32::MAX));
+                if first < last
+                    && let (Some(mask_start), Some(mask_end)) = (
+                        usize::try_from(i64::from(first) - mask_left).ok(),
+                        usize::try_from(i64::from(last) - mask_left).ok(),
+                    )
+                    && let Some(source) = row.get(mask_start..mask_end)
+                    && let Some(dest_start) = surface.index(first, y)
+                    && let Some(destination) = surface
+                        .pixels
+                        .get_mut(dest_start..dest_start + source.len())
+                {
+                    paint_full_shadow_row(destination, source, table);
+                    fast_range = (first, last);
+                }
             }
-        }
-        for x in (left..fast_range.0).chain(fast_range.1..right) {
-            let mask_x = i64::from(x) - mask_left;
-            if mask_x < 0 || mask_x >= mask_width_i64 {
-                continue;
-            }
-            let Some(mask_alpha) = usize::try_from(mask_x)
-                .ok()
-                .and_then(|mask_x| row.get(mask_x))
-                .copied()
-            else {
-                continue;
-            };
-            let mut alpha = f32::from(mask_alpha) / 255.0;
-            if shadow.inset {
-                alpha *= box_shape.coverage(i64::from(x), i64::from(y));
-            }
-            if alpha <= 0.0 {
-                continue;
-            }
-            let clip_alpha = pixel_coverage(clip, rect_clip, x, y);
-            if clip_alpha <= 0.0 {
-                continue;
-            }
-            if let Some(index) = surface.index(x, y) {
-                surface.pixels[index] = blend(
-                    surface.pixels[index],
-                    shadow.color.with_opacity(alpha * clip_alpha),
-                    1.0,
-                );
+            for x in (span_left..fast_range.0).chain(fast_range.1..span_right) {
+                let mask_x = i64::from(x) - mask_left;
+                if mask_x < 0 || mask_x >= mask_width_i64 {
+                    continue;
+                }
+                let Some(mask_alpha) = usize::try_from(mask_x)
+                    .ok()
+                    .and_then(|mask_x| row.get(mask_x))
+                    .copied()
+                else {
+                    continue;
+                };
+                let mut alpha = f32::from(mask_alpha) / 255.0;
+                if shadow.inset {
+                    alpha *= box_shape.coverage(i64::from(x), i64::from(y));
+                }
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let clip_alpha = pixel_coverage(clip, rect_clip, x, y);
+                if clip_alpha <= 0.0 {
+                    continue;
+                }
+                if let Some(index) = surface.index(x, y) {
+                    surface.pixels[index] = blend(
+                        surface.pixels[index],
+                        shadow.color.with_opacity(alpha * clip_alpha),
+                        1.0,
+                    );
+                }
             }
         }
     }
     true
+}
+
+/// At most two remaining horizontal spans after an opaque fill's proven
+/// write rectangle is removed. Never widen the original shadow damage.
+fn shadow_visible_spans(
+    left: u32,
+    right: u32,
+    y: u32,
+    cover: Option<PixelBounds>,
+) -> [(u32, u32); 2] {
+    if let Some((cover_left, cover_right, top, bottom)) = cover
+        && y >= top
+        && y < bottom
+        && left < cover_right
+        && right > cover_left
+    {
+        [
+            (left, cover_left.clamp(left, right)),
+            (cover_right.clamp(left, right), right),
+        ]
+    } else {
+        [(left, right), (right, right)]
+    }
 }
 
 fn paint_full_shadow_row(
@@ -4672,6 +4774,40 @@ impl FullCoverageAlpha {
     }
 }
 
+type PixelBounds = (u32, u32, u32, u32);
+
+fn translated_clip_region(shape: ClipShape, offset: PhysicalPoint) -> ClipRegion {
+    let bounds = translate_rect(clip_shape_bounds(shape), offset);
+    let mut clip = ClipRegion::rect(bounds);
+    clip.set_shape(0, translate_clip_shape(shape, offset));
+    clip.shape_count = 1;
+    clip
+}
+
+fn solid_fill_bounds(
+    rect: PhysicalRect,
+    surface_width: u32,
+    surface_height: u32,
+    clip: Option<&ClipRegion>,
+) -> Option<(PixelBounds, Option<RectCellClip>)> {
+    if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+        return None;
+    }
+    let rect = intersection(Some(rect), clip.map_or(rect, |c| c.rect))?;
+    let rect_clip = clip.and_then(RectCellClip::of);
+    let mut left = floor_to_u32(rect.origin.x);
+    let mut top = floor_to_u32(rect.origin.y);
+    let mut right = ceil_to_u32(rect.right().min(u32_to_f32(surface_width)));
+    let mut bottom = ceil_to_u32(rect.bottom().min(u32_to_f32(surface_height)));
+    if let Some(rect_clip) = rect_clip {
+        left = left.max(floor_to_u32(rect_clip.left));
+        top = top.max(floor_to_u32(rect_clip.top));
+        right = right.min(ceil_to_u32(rect_clip.right));
+        bottom = bottom.min(ceil_to_u32(rect_clip.bottom));
+    }
+    Some(((left, right, top, bottom), rect_clip))
+}
+
 fn fill_rect(
     surface: &mut Surface,
     rect: PhysicalRect,
@@ -4682,20 +4818,11 @@ fn fill_rect(
     if color.alpha == 0 || rect.size.width <= 0.0 || rect.size.height <= 0.0 {
         return true;
     }
-    let Some(rect) = intersection(Some(rect), clip.map_or(rect, |c| c.rect)) else {
+    let Some(((left, right, top, bottom), rect_clip)) =
+        solid_fill_bounds(rect, surface.width, surface.height, clip)
+    else {
         return true;
     };
-    let rect_clip = clip.and_then(RectCellClip::of);
-    let mut left = floor_to_u32(rect.origin.x);
-    let mut top = floor_to_u32(rect.origin.y);
-    let mut right = ceil_to_u32(rect.right().min(u32_to_f32(surface.width)));
-    let mut bottom = ceil_to_u32(rect.bottom().min(u32_to_f32(surface.height)));
-    if let Some(rect_clip) = rect_clip {
-        left = left.max(floor_to_u32(rect_clip.left));
-        top = top.max(floor_to_u32(rect_clip.top));
-        right = right.min(ceil_to_u32(rect_clip.right));
-        bottom = bottom.min(ceil_to_u32(rect_clip.bottom));
-    }
     let (fast_left, fast_right, fast_top, fast_bottom) =
         full_coverage_interior(clip, rect_clip, (left, right, top, bottom));
     let width = usize::try_from(surface.width).unwrap_or(usize::MAX);
@@ -9173,6 +9300,168 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "compare the admitted and refused ordered background proofs against full original pixel replay"
+    )]
+    fn outer_shadow_opaque_background_lookahead_is_bit_exact() {
+        let rect = PhysicalRect::new(61.25, 43.625, 233.5, 149.125);
+        let radii = CornerRadii {
+            top_left: 12.75,
+            top_right: 24.25,
+            bottom_right: 6.0,
+            bottom_left: 18.375,
+        };
+        let ambient = PhysicalRect::new(28.5, 20.75, 314.0, 219.25);
+        let origin = PhysicalPoint { x: 3.25, y: 5.5 };
+        let rasterizer = CpuRasterizer;
+        for case in 0..10 {
+            let mut items = Vec::new();
+            if case == 8 {
+                items.push(command_item(
+                    0,
+                    DisplayCommand::PushStackingContext(stacking_context(
+                        Transform2D::default(),
+                        0.72,
+                    )),
+                ));
+            }
+            if case == 4 || case == 9 {
+                let shape = if case == 9 {
+                    ClipShape::RoundedRect {
+                        rect: ambient,
+                        radii,
+                    }
+                } else {
+                    ClipShape::Rect(ambient)
+                };
+                items.push(command_item(1, DisplayCommand::PushClip(shape)));
+            }
+            let shadow_position = items.len();
+            for (ordinal, offset, blur, spread) in [
+                (2, PhysicalPoint { x: -3.5, y: 6.25 }, 24.0, 3.5),
+                (3, PhysicalPoint { x: 1.0, y: 5.5 }, 9.5, -1.75),
+            ] {
+                let mut item = command_item(
+                    ordinal,
+                    DisplayCommand::BoxShadow(BoxShadowPaint {
+                        rect,
+                        offset,
+                        blur_radius: blur,
+                        spread_radius: spread,
+                        color: Color::rgba(35, 60, 100, 149),
+                        inset: false,
+                        radii,
+                    }),
+                );
+                item.bounds = PhysicalRect::new(0.0, 0.0, 360.0, 360.0);
+                item.id.phase = PaintPhase::BoxShadow;
+                items.push(item);
+            }
+            let rounded = matches!(case, 1 | 4 | 8 | 9);
+            if case == 5 {
+                items.push(command_item(
+                    4,
+                    DisplayCommand::SolidRect {
+                        rect: PhysicalRect::new(0.0, 0.0, 8.0, 8.0),
+                        color: Color::BLACK,
+                    },
+                ));
+                // An unrelated paint command must not become the pair.
+                items.last_mut().unwrap().fragment = FragmentId::from_index(1);
+            }
+            if rounded {
+                let mut clip = command_item(
+                    5,
+                    DisplayCommand::PushClip(ClipShape::RoundedRect { rect, radii }),
+                );
+                clip.bounds = rect;
+                items.push(clip);
+            }
+            if case != 7 {
+                let mut fill = command_item(
+                    6,
+                    DisplayCommand::SolidRect {
+                        rect,
+                        color: if case == 2 {
+                            Color::rgba(244, 231, 207, 123)
+                        } else {
+                            Color::rgb(244, 231, 207)
+                        },
+                    },
+                );
+                fill.bounds = rect;
+                if case == 3 {
+                    fill.fragment = FragmentId::from_index(1);
+                } else if case == 6 {
+                    fill.coordinate_space = PaintCoordinateSpace::Viewport;
+                }
+                items.push(fill);
+            }
+            if rounded {
+                items.push(command_item(7, DisplayCommand::PopClip));
+            }
+            if case == 4 || case == 9 {
+                items.push(command_item(8, DisplayCommand::PopClip));
+            }
+            if case == 8 {
+                items.push(command_item(9, DisplayCommand::PopStackingContext));
+            }
+            let list = item_list(360.0, items);
+            for background in [
+                Color::WHITE,
+                Color::TRANSPARENT,
+                Color::rgba(50, 80, 110, 130),
+            ] {
+                let mut reference = super::RasterState::new(360, 360, background, origin, None);
+                for (index, item) in list.items().iter().enumerate() {
+                    if index == shadow_position {
+                        let cover = reference.opaque_shadow_cover(
+                            item,
+                            &list.items()[index + 1..],
+                            reference.item_offset(item.coordinate_space),
+                            reference.current_clip().as_ref(),
+                        );
+                        if matches!(case, 0 | 1 | 4 | 8 | 9) {
+                            assert!(cover.is_some(), "admissible case {case}");
+                        } else {
+                            assert!(cover.is_none(), "refused case {case}");
+                        }
+                        assert!(
+                            reference
+                                .opaque_shadow_cover(
+                                    item,
+                                    &[],
+                                    reference.item_offset(item.coordinate_space),
+                                    reference.current_clip().as_ref()
+                                )
+                                .is_none()
+                        );
+                    }
+                    // Empty suffix is the original complete per-item raster.
+                    reference.process_item(item, &[], &NoGlyphMasks, None);
+                }
+                let expected = reference.finish();
+                let actual =
+                    rasterizer.rasterize_viewport(&list, background, &NoGlyphMasks, origin);
+                assert_eq!(actual, expected, "case {case}, background {background:?}");
+                let slice = rasterizer.rasterize_item_slice(
+                    list.items(),
+                    list.viewport,
+                    background,
+                    &NoGlyphMasks,
+                    origin,
+                    None,
+                );
+                assert_eq!(
+                    slice, expected,
+                    "slice case {case}, background {background:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn box_shadow_offset_moves_the_painted_shape_behind_the_element() {
         let rect = PhysicalRect::new(10.0, 10.0, 20.0, 20.0);
         let shadow = black_box_shadow(
@@ -9361,6 +9650,7 @@ mod tests {
                 &mut new_surface,
                 &shadow,
                 PhysicalPoint::default(),
+                None,
                 None,
                 None
             ));
