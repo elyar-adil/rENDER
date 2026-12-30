@@ -1487,7 +1487,11 @@ impl<'a> Solver<'a> {
                 || (*right - containing.right()).abs() > f32::EPSILON
         }) || matches!(
             text_align,
-            TextAlign::Center | TextAlign::End | TextAlign::Right
+            TextAlign::Center
+                | TextAlign::End
+                | TextAlign::Right
+                | TextAlign::LegacyCenter
+                | TextAlign::LegacyRight
         ) || fragments.iter().any(|fragment| {
             self.inline_bidi
                 .get(fragment)
@@ -1554,9 +1558,11 @@ impl<'a> Solver<'a> {
                 .unwrap_or((containing.origin.x, containing.right()));
             let free = (band_right - band_left - line_width).max(0.0);
             let target_left = match text_align {
-                TextAlign::Start | TextAlign::Left | TextAlign::Justify => band_left,
-                TextAlign::End | TextAlign::Right => band_left + free,
-                TextAlign::Center => band_left + free / 2.0,
+                TextAlign::Start | TextAlign::Left | TextAlign::Justify | TextAlign::LegacyLeft => {
+                    band_left
+                }
+                TextAlign::End | TextAlign::Right | TextAlign::LegacyRight => band_left + free,
+                TextAlign::Center | TextAlign::LegacyCenter => band_left + free / 2.0,
             };
             let offset = target_left - start_x;
             if offset != 0.0 {

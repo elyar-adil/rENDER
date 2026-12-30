@@ -122,7 +122,7 @@ html, body, address, article, aside, blockquote, center, details, dialog, div,
 dd, dl, dt, fieldset, figcaption, figure, footer, form, header, hgroup, hr,
 legend, listing, main, menu, nav, ol, p, plaintext, pre, search, section, ul,
 xmp, h1, h2, h3, h4, h5, h6 { display: block; }
-center { text-align: center; }
+center { text-align: -webkit-center; }
 :where(blockquote, listing, p, plaintext, pre, xmp) {
   margin-top: 1em; margin-bottom: 1em;
 }
@@ -658,8 +658,22 @@ fn presentational_hint_declarations(
                 }
                 _ => {}
             },
-            "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" | "caption" | "p" | "div" | "h1"
-            | "h2" | "h3" | "h4" | "h5" | "h6" | "legend" | "col" | "colgroup" => {
+            // HTML's legacy alignment for these containers affects
+            // over-constrained descendant block margins as well as text.
+            "div" | "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" => {
+                let keyword = match align.as_str() {
+                    "left" => Some("-webkit-left"),
+                    "right" => Some("-webkit-right"),
+                    "center" | "middle" => Some("-webkit-center"),
+                    "justify" => Some("justify"),
+                    _ => None,
+                };
+                if let Some(keyword) = keyword {
+                    hints.push(declaration("text-align", keyword.to_owned()));
+                }
+            }
+            "caption" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "legend" | "col"
+            | "colgroup" => {
                 if matches!(align.as_str(), "left" | "right" | "center" | "justify") {
                     hints.push(declaration("text-align", align));
                 }
@@ -4427,6 +4441,30 @@ mod tests {
     use crate::layout::{FragmentKind, PhysicalPoint, PhysicalSize};
     use crate::paint::{Color, DisplayCommand};
     use url::Url;
+
+    #[test]
+    fn html_legacy_alignment_hints_center_nested_tables_but_not_ordinary_css_blocks() {
+        let document = Document::parse(
+            "<!doctype html><style>html,body{margin:0}main{width:600px}table{width:300px} .narrow{width:200px;height:20px} #normal{text-align:center}</style><main><center><form><table id=legacy><tr><td>a</td></tr></table><div class=narrow id=centered></div></form></center><div align=right><div id=right class=narrow></div></div><div id=normal><div id=css class=narrow></div></div></main>",
+        );
+        let output = document.render_reference(DocumentRenderOptions::default());
+        for (selector, x) in [
+            ("#legacy", 150.0),
+            ("#centered", 200.0),
+            ("#right", 400.0),
+            ("#css", 0.0),
+        ] {
+            let node = target_id(document.dom(), selector);
+            let rect = output
+                .layout
+                .fragments
+                .iter()
+                .find(|fragment| fragment.source == Some(node))
+                .expect("box")
+                .rect;
+            assert!((rect.origin.x - x).abs() < 0.001, "{selector}: {rect:?}");
+        }
+    }
 
     #[test]
     fn active_dependency_summary_covers_inactive_rules_and_parse_uncertainty() {

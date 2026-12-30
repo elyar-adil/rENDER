@@ -4759,3 +4759,33 @@ fn inline_block_badge_baseline_aligns_on_an_atomic_only_line() {
     assert!(badge.origin.y > row.origin.y);
     assert!(badge.origin.y + badge.size.height < row.origin.y + row.size.height + 1.0);
 }
+
+#[test]
+fn legacy_text_alignment_applies_to_block_descendants_without_overriding_auto_margins() {
+    let (parsed, _, layout) = pipeline(
+        "<!doctype html><main><center><form><table id='table'><tr><td>A</td></tr></table>\
+         <div id='block'></div><div id='auto'></div><div align='left' id='own'></div>\
+         </form></center><section id='normal'><div id='css'></div></section>\
+         <section id='right'><div id='right-child'></div></section>\
+         <section id='rtl'><div id='rtl-child'></div></section></main>",
+        "html,body,main,center,form,section,div {display:block;margin:0}\
+         center{text-align:-webkit-center} table{display:table;width:300px}\
+         tr{display:table-row} td{display:table-cell} div{width:200px;height:20px}\
+         #auto{margin-left:auto} #own{text-align:-webkit-left}\
+         #normal{text-align:center} #right{text-align:-webkit-right}\
+         #rtl{direction:rtl;text-align:-webkit-left}",
+        600.0,
+    );
+    for (selector, x) in [
+        ("#table", 150.0),
+        ("#block", 200.0),
+        ("#auto", 400.0),
+        ("#own", 0.0),
+        ("#css", 0.0),
+        ("#right-child", 400.0),
+        ("#rtl-child", 0.0),
+    ] {
+        let rect = fragment(&layout, find(&parsed.dom, selector)).rect;
+        assert_eq!(rect.origin.x, x, "{selector}: {rect:?}");
+    }
+}

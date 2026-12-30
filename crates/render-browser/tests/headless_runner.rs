@@ -1001,6 +1001,32 @@ document.title='rejected='+rejected+';rules='+sheet.cssRules.length;
 }
 
 #[test]
+fn headless_centers_legacy_nested_table_without_centering_ordinary_css_blocks() {
+    const PAGE: &str = r#"<!doctype html>
+<style>body{margin:0;background:white}main{width:400px}form{margin:0}
+#table{width:200px;height:40px;border-spacing:0;background:#008000}
+td{padding:0} #css{width:100px;height:20px;background:#c00}</style>
+<main><center><form><table id="table"><tr><td></td></tr></table></form></center>
+<div style="text-align:center"><div id="css"></div></div></main>"#;
+    let run = run_fixture(
+        "legacy-centered-table",
+        HashMap::from([(
+            "/",
+            Response::ok("text/html; charset=utf-8", PAGE.as_bytes()),
+        )]),
+        "/",
+        5000,
+    );
+    assert!(run.stdout.contains("\"ready_state\":\"complete\""));
+    assert_eq!(png_pixel(&run.png, 150, 20), [0, 128, 0, 255]);
+    assert_eq!(png_pixel(&run.png, 50, 20), [255, 255, 255, 255]);
+    assert_eq!(png_pixel(&run.png, 350, 20), [255, 255, 255, 255]);
+    assert_eq!(png_pixel(&run.png, 25, 50), [204, 0, 0, 255]);
+    assert_eq!(png_pixel(&run.png, 200, 50), [255, 255, 255, 255]);
+    run.finish();
+}
+
+#[test]
 fn headless_cssom_geometry_reflects_styles_before_first_paint_and_after_mutation() {
     const PAGE: &str = r#"<!doctype html><link rel="stylesheet" href="/geometry.css">
 <div id="box" class="narrow">box</div><div id="scroller"><div id="child">scroll content</div></div>

@@ -31,6 +31,7 @@ use render_css::properties::Float;
 use render_css::properties::MarginTrim;
 use render_css::properties::Overflow;
 use render_css::properties::Position;
+use render_css::properties::TextAlign;
 use render_css::properties::TypedPropertyValue;
 use render_dom::NodeId;
 
@@ -49,6 +50,48 @@ pub(super) fn declared_containment(style: Option<&ComputedStyle>) -> Containment
         Some(TypedPropertyValue::Contain(value)) => *value,
         _ => Containment::default(),
     }
+}
+
+/// HTML rendering §15: legacy alignment distributes positive over-constraint
+/// in descendant block margins (unlike ordinary CSS `text-align: center`).
+fn legacy_descendant_alignment(
+    dom: &render_dom::Dom,
+    styles: &std::collections::BTreeMap<NodeId, ComputedStyle>,
+    source: Option<NodeId>,
+) -> Option<TextAlign> {
+    let source = source?;
+    let parent = dom.parent(source)?;
+    let alignment = match styles.get(&parent)?.typed("text-align") {
+        Some(TypedPropertyValue::TextAlign(
+            value @ (TextAlign::LegacyLeft | TextAlign::LegacyRight | TextAlign::LegacyCenter),
+        )) => *value,
+        _ => return None,
+    };
+    let render_dom::NodeKind::Element(element) = dom.node(source)?.kind() else {
+        return None;
+    };
+    if element.namespace == render_dom::Namespace::Html
+        && let Some(align) = dom.attribute(source, "align").ok().flatten()
+    {
+        let align = align.to_ascii_lowercase();
+        let applicable = match element.local_name.as_str() {
+            "div" | "td" | "th" | "tr" | "thead" | "tbody" | "tfoot" => matches!(
+                align.as_str(),
+                "left" | "right" | "center" | "middle" | "justify"
+            ),
+            "table" | "img" | "video" | "object" | "embed" => {
+                matches!(align.as_str(), "left" | "right" | "center")
+            }
+            "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                matches!(align.as_str(), "left" | "right" | "center" | "justify")
+            }
+            _ => false,
+        };
+        if applicable {
+            return None;
+        }
+    }
+    Some(alignment)
 }
 
 fn float_style_source(node: &crate::tree::FormattingNode) -> Option<NodeId> {
@@ -712,13 +755,31 @@ impl Solver<'_> {
                 - non_content
                 - margin_left.value
                 - margin_right.value;
-            match (margin_left.auto, margin_right.auto) {
-                (true, true) if remaining > 0.0 => {
+            let legacy_alignment = if remaining > 0.0
+                && !margin_left.auto
+                && !margin_right.auto
+                && matches!(node.kind, FormattingNodeKind::BlockContainer { .. })
+                && !matches!(
+                    style.and_then(|style| style.typed("float")),
+                    Some(TypedPropertyValue::Float(Float::Left | Float::Right))
+                ) {
+                legacy_descendant_alignment(self.dom, self.styles, node.source)
+            } else {
+                None
+            };
+            match (margin_left.auto, margin_right.auto, legacy_alignment) {
+                (true, true, _) if remaining > 0.0 => {
                     margin_left.value = remaining / 2.0;
                     margin_right.value = remaining / 2.0;
                 }
-                (true, false) if remaining > 0.0 => margin_left.value = remaining,
-                (false, true) if remaining > 0.0 => margin_right.value = remaining,
+                (true, false, _) if remaining > 0.0 => margin_left.value = remaining,
+                (false, true, _) if remaining > 0.0 => margin_right.value = remaining,
+                (false, false, Some(TextAlign::LegacyLeft)) => margin_right.value += remaining,
+                (false, false, Some(TextAlign::LegacyRight)) => margin_left.value += remaining,
+                (false, false, Some(TextAlign::LegacyCenter)) => {
+                    margin_left.value += remaining / 2.0;
+                    margin_right.value += remaining / 2.0;
+                }
                 _ => {
                     // CSS 2.1 §10.3.3: when the box is over-constrained, the
                     // ignored margin is the one on the direction-selected

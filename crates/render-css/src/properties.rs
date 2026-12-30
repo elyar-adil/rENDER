@@ -1077,6 +1077,9 @@ keyword_enum!(TextAlign {
     Right => "right",
     Center => "center",
     Justify => "justify",
+    LegacyLeft => "-webkit-left",
+    LegacyRight => "-webkit-right",
+    LegacyCenter => "-webkit-center",
 });
 // CSS Containment 2 §4: `content-visibility`.
 keyword_enum!(ContentVisibility {
