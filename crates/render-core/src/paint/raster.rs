@@ -446,7 +446,16 @@ impl Surface {
         Self {
             width,
             height,
-            pixels: vec![color; len],
+            // Transparent offscreen layers are often larger than their
+            // painted content. Allocating zeroed storage lets the allocator
+            // supply untouched zero pages instead of eagerly writing RGBA
+            // to every viewport pixel. Other colors (including alpha-zero
+            // colors with nonzero RGB) keep their exact byte representation.
+            pixels: if color == Color::TRANSPARENT {
+                bytemuck::allocation::zeroed_vec(len)
+            } else {
+                vec![color; len]
+            },
         }
     }
 
@@ -550,37 +559,38 @@ impl Surface {
         if start_x >= end_x || start_y >= end_y {
             return None;
         }
-        let mut top = None;
-        let mut bottom = 0_usize;
-        let mut left = self.width;
-        let mut right = 0_u32;
-        let x0 = usize::try_from(start_x).unwrap_or(0);
-        let x1 = usize::try_from(end_x).unwrap_or(0);
-        let y0 = usize::try_from(start_y).unwrap_or(0);
-        let y1 = usize::try_from(end_y).unwrap_or(0);
-        for (row, pixels) in self.pixels.chunks_exact(width).enumerate().take(y1) {
-            if row < y0 {
-                continue;
+        let x0 = usize::try_from(start_x).ok()?;
+        let x1 = usize::try_from(end_x).ok()?;
+        let y0 = usize::try_from(start_y).ok()?;
+        let y1 = usize::try_from(end_y).ok()?;
+        let row = |y: usize| &self.pixels[y * width + x0..y * width + x1];
+
+        // Locate the first and last nonempty rows exactly. Interior rows
+        // cannot extend the vertical bounds, so only inspect their portions
+        // outside the already observed horizontal extrema.
+        let (top, mut left) = (y0..y1).find_map(|y| first_alpha(row(y)).map(|x| (y, x)))?;
+        let (bottom, mut right) = (top..y1)
+            .rev()
+            .find_map(|y| last_alpha(row(y)).map(|x| (y, x)))?;
+        right = right.max(last_alpha(row(top)).expect("top row contains alpha"));
+        left = left.min(first_alpha(row(bottom)).expect("bottom row contains alpha"));
+        for y in top + 1..bottom {
+            if left == 0 && right + 1 == x1 - x0 {
+                break;
             }
-            let Some(first) = pixels[x0..x1].iter().position(|pixel| pixel.alpha != 0) else {
-                continue;
-            };
-            let last = pixels[x0..x1]
-                .iter()
-                .rposition(|pixel| pixel.alpha != 0)
-                .unwrap_or(first);
-            top.get_or_insert(row);
-            bottom = row + 1;
-            left = left.min(u32::try_from(x0 + first).unwrap_or(0));
-            right = right.max(u32::try_from(x0 + last + 1).unwrap_or(self.width));
+            let pixels = row(y);
+            if let Some(x) = first_alpha(&pixels[..left]) {
+                left = x;
+            }
+            if let Some(x) = last_alpha(&pixels[right + 1..]) {
+                right += x + 1;
+            }
         }
-        let top = u32::try_from(top?).unwrap_or(0);
-        let bottom = u32::try_from(bottom).unwrap_or(self.height);
         Some((
-            left,
-            top,
-            right.saturating_sub(left),
-            bottom.saturating_sub(top),
+            u32::try_from(x0 + left).ok()?,
+            u32::try_from(top).ok()?,
+            u32::try_from(right - left + 1).ok()?,
+            u32::try_from(bottom - top + 1).ok()?,
         ))
     }
 
@@ -623,6 +633,38 @@ impl Surface {
             .checked_mul(usize::try_from(self.width).ok()?)?
             .checked_add(usize::try_from(x).ok()?)
     }
+}
+
+// Fixed-size reductions let the compiler inspect transparent runs in
+// parallel, without assuming that transparent RGB channels are zero.
+#[inline]
+fn alpha_block_nonempty(block: &[Color; 16]) -> bool {
+    block.iter().fold(0, |alpha, pixel| alpha | pixel.alpha) != 0
+}
+
+fn first_alpha(pixels: &[Color]) -> Option<usize> {
+    let (blocks, tail) = pixels.as_chunks::<16>();
+    if let Some(block) = blocks.iter().position(alpha_block_nonempty) {
+        return blocks[block]
+            .iter()
+            .position(|pixel| pixel.alpha != 0)
+            .map(|x| block * 16 + x);
+    }
+    tail.iter()
+        .position(|pixel| pixel.alpha != 0)
+        .map(|x| blocks.len() * 16 + x)
+}
+
+fn last_alpha(pixels: &[Color]) -> Option<usize> {
+    let (blocks, tail) = pixels.as_chunks::<16>();
+    if let Some(x) = tail.iter().rposition(|pixel| pixel.alpha != 0) {
+        return Some(blocks.len() * 16 + x);
+    }
+    let block = blocks.iter().rposition(alpha_block_nonempty)?;
+    blocks[block]
+        .iter()
+        .rposition(|pixel| pixel.alpha != 0)
+        .map(|x| block * 16 + x)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7331,6 +7373,61 @@ mod tests {
         RasterCancelled, Surface, paint_box_shadow, paint_box_shadow_analytic,
         sample_image_bilinear,
     };
+
+    #[test]
+    fn transparent_surface_initialization_preserves_rgb_and_zero_dimensions() {
+        for color in [
+            Color::TRANSPARENT,
+            Color::rgba(1, 2, 3, 0),
+            Color::rgba(20, 30, 40, 128),
+            Color::WHITE,
+        ] {
+            for (width, height) in [(0, 0), (0, 2), (1, 1), (31, 17)] {
+                let surface = Surface::new(width, height, color);
+                assert_eq!((surface.width(), surface.height()), (width, height));
+                assert_eq!(surface.pixels(), vec![color; (width * height) as usize]);
+            }
+        }
+    }
+
+    #[test]
+    fn tight_alpha_bounds_match_scalar_scan_for_sparse_dense_and_clipped_layers() {
+        let mut seed = 0x8410_a5f3_u32;
+        for (width, height) in [(1, 1), (15, 7), (16, 17), (17, 19), (63, 49), (2360, 47)] {
+            let mut surface = Surface::new(width, height, Color::rgba(10, 30, 70, 0));
+            for density in [0, 1, 17, 255] {
+                for pixel in surface.pixels_mut() {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    pixel.alpha = u8::from(seed % 256 < density);
+                }
+                for (x0, y0, x1, y1) in [
+                    (0, 0, width, height),
+                    (width / 4, height / 4, width / 2, height / 2),
+                    (width / 3, 0, width, height),
+                    (width, height, width, height),
+                ] {
+                    let mut expected: Option<(u32, u32, u32, u32)> = None;
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            if surface.pixel(x, y).expect("in bounds").alpha != 0 {
+                                expected = Some(expected.map_or((x, y, x, y), |(l, t, r, b)| {
+                                    (l.min(x), t.min(y), r.max(x), b.max(y))
+                                }));
+                            }
+                        }
+                    }
+                    let expected = expected.map(|(l, t, r, b)| (l, t, r - l + 1, b - t + 1));
+                    let rect = PhysicalRect::new(
+                        super::u32_to_f32(x0),
+                        super::u32_to_f32(y0),
+                        super::u32_to_f32(x1 - x0),
+                        super::u32_to_f32(y1 - y0),
+                    );
+                    assert_eq!(surface.content_bounds_in(Some(rect)), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn box_blur_interrupts_between_rows_and_columns_without_changing_complete_output() {
