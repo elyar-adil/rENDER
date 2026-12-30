@@ -7569,12 +7569,12 @@ mod tests {
     #[test]
     fn css_shadow_animation_matches_static_intermediate_pixels() {
         let animated = Document::parse(
-            r#"<!doctype html><style>
+            r"<!doctype html><style>
             html,body{margin:0;background:white}
             #box{position:absolute;left:24px;top:24px;width:50px;height:30px;
                 background:#ddd;border-radius:8px;animation:shadow 1s linear forwards}
             @keyframes shadow{from{box-shadow:none}to{box-shadow:0 8px 12px 4px red}}
-            </style><div id=box></div>"#,
+            </style><div id=box></div>",
         );
         for (time, shadow) in [
             (0.0, "none"),
@@ -7584,11 +7584,11 @@ mod tests {
             (1.0, "0 8px 12px 4px red"),
         ] {
             let reference = Document::parse(&format!(
-                r#"<!doctype html><style>
+                r"<!doctype html><style>
                 html,body{{margin:0;background:white}}
                 #box{{position:absolute;left:24px;top:24px;width:50px;height:30px;
                     background:#ddd;border-radius:8px;box-shadow:{shadow}}}
-                </style><div id=box></div>"#
+                </style><div id=box></div>"
             ));
             let actual = animated.render_reference(DocumentRenderOptions {
                 animation_time: time,
