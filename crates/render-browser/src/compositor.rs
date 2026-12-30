@@ -162,11 +162,23 @@ where
         },
         move |job: RenderJob<CompositorScroll>, cancellation: &RenderCancellation| {
             let started = Instant::now();
-            let control = WorkerRasterControl {
+            // Dispatch the actual cancellation token directly in hot raster
+            // loops. Only the two deterministic cancellation probes need
+            // an extra callback; select that control once per frame.
+            #[cfg(test)]
+            let probe_control = WorkerRasterControl {
                 cancellation,
-                #[cfg(test)]
                 probe_tab: job.identity.tab_id,
             };
+            #[cfg(test)]
+            let control: &dyn RasterControl =
+                if fractional_tests::has_raster_cancel_probe(job.identity.tab_id) {
+                    &probe_control
+                } else {
+                    cancellation
+                };
+            #[cfg(not(test))]
+            let control: &dyn RasterControl = cancellation;
             let CompositorScroll {
                 compositor,
                 exact_scene,
@@ -204,7 +216,7 @@ where
                         RasterRequest::new(scene, *background, fonts.as_ref())
                             .with_images(&images)
                             .with_viewport_origin(origin),
-                        &control,
+                        control,
                     )
                     .map_err(|_| RenderFailure::Cancelled)?
             } else {
@@ -212,7 +224,7 @@ where
                     origin,
                     fonts.as_ref() as &dyn GlyphMaskProvider,
                     Some(&images),
-                    Some(&control),
+                    Some(control),
                 )
             };
             cancellation.check()?;
@@ -252,15 +264,22 @@ pub fn present_page(
     (!sink.needs_present_retry()).then_some(elapsed)
 }
 
+impl RasterControl for RenderCancellation {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        RenderCancellation::is_cancelled(self)
+    }
+}
+
+#[cfg(test)]
 struct WorkerRasterControl<'a> {
     cancellation: &'a RenderCancellation,
-    #[cfg(test)]
     probe_tab: u64,
 }
 
+#[cfg(test)]
 impl RasterControl for WorkerRasterControl<'_> {
     fn is_cancelled(&self) -> bool {
-        #[cfg(test)]
         fractional_tests::before_raster_cancel_check(self.probe_tab);
         self.cancellation.is_cancelled()
     }

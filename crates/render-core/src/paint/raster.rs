@@ -5819,8 +5819,8 @@ pub fn composite_surface_with_source_clip(
 /// against the finished layer.
 ///
 /// A rectangle-only clip reuses the exact integer-cell blit. A rounded clip
-/// paints its fully covered interior with the same blit and samples only the
-/// boundary band with the reference rasterizer's own 16-sample coverage.
+/// paints guaranteed fully covered strips with the same blit and samples the
+/// remaining boundary with the reference rasterizer's own 16-sample coverage.
 /// Shapes other than [`ClipShape::Rect`] and [`ClipShape::RoundedRect`] are not
 /// representable here; the caller keeps the complete-raster fallback for them.
 pub fn composite_surface_with_clip_shapes(
@@ -5921,6 +5921,58 @@ fn composite_clip_interior(clip: &ClipRegion) -> Option<PhysicalRect> {
     (right > left && bottom > top).then(|| PhysicalRect::new(left, top, right - left, bottom - top))
 }
 
+/// Guaranteed fully covered horizontal and vertical strips of a conjunction
+/// of rectangular/rounded clips. Excluding the maximum radius on either
+/// axis avoids *every* rounded corner, while preserving the long straight
+/// sides for fast blits. The strips overlap, so partition their union into
+/// disjoint rectangles before compositing.
+fn composite_clip_safe_strips(clip: &ClipRegion) -> [(u32, u32, u32, u32); 3] {
+    let rect = clip.rect;
+    // Begin with the aggregate clip bounds: even shapes beyond the bounded
+    // clip stack contribute to these bounds. Keep edges directly, avoiding
+    // a right/bottom reconstruction that could round a fractional edge out.
+    let mut h = (rect.origin.x, rect.origin.y, rect.right(), rect.bottom());
+    let mut v = h;
+    for shape in &clip.shapes[..clip.shape_count] {
+        let (rect, radius) = match shape {
+            ClipShape::Rect(rect) => (*rect, 0.0),
+            ClipShape::RoundedRect { rect, radii } => (*rect, max_corner_radius(*radii).max(0.0)),
+            _ => return [(0, 0, 0, 0); 3],
+        };
+        h.0 = h.0.max(rect.origin.x);
+        h.1 = h.1.max(rect.origin.y + radius);
+        h.2 = h.2.min(rect.right());
+        h.3 = h.3.min(rect.bottom() - radius);
+        v.0 = v.0.max(rect.origin.x + radius);
+        v.1 = v.1.max(rect.origin.y);
+        v.2 = v.2.min(rect.right() - radius);
+        v.3 = v.3.min(rect.bottom());
+    }
+    let cells = |(l, t, r, b)| {
+        (
+            ceil_to_u32(l),
+            ceil_to_u32(t),
+            floor_to_u32(r),
+            floor_to_u32(b),
+        )
+    };
+    let h = cells(h);
+    let v = cells(v);
+    if h.0 >= h.2 || h.1 >= h.3 {
+        return [v, (0, 0, 0, 0), (0, 0, 0, 0)];
+    }
+    if v.0 >= v.2 || v.1 >= v.3 {
+        return [h, (0, 0, 0, 0), (0, 0, 0, 0)];
+    }
+    // The horizontal strip has the wider x interval and the narrower y
+    // interval. Split the vertical strip at the horizontal strip's y edges.
+    [
+        h,
+        (v.0, v.1, v.2, v.3.min(h.1)),
+        (v.0, v.1.max(h.3), v.2, v.3),
+    ]
+}
+
 /// The whole cells inside `rect`, as `(left, top, right, bottom)` indices.
 fn whole_cell_bounds(rect: PhysicalRect) -> (u32, u32, u32, u32) {
     let left = ceil_to_u32(rect.origin.x);
@@ -5932,8 +5984,8 @@ fn whole_cell_bounds(rect: PhysicalRect) -> (u32, u32, u32, u32) {
 
 /// Composites a pure integer translation of `source` with a shape clip.
 ///
-/// The fully covered interior is one fast row-copy blit; only the clip's
-/// boundary band pays for per-pixel coverage.
+/// Guaranteed fully covered strips use disjoint fast row-copy blits; only
+/// the remaining clip boundary pays for per-pixel coverage.
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -5973,11 +6025,12 @@ fn composite_clip_shapes_translated(
         return true;
     }
 
-    let (fast_left, fast_top, fast_right, fast_bottom) =
-        composite_clip_interior(clip).map_or((0, 0, 0, 0), whole_cell_bounds);
-    let has_fast = fast_left < fast_right && fast_top < fast_bottom;
-    if has_fast
-        && !blit_translated(
+    let strips = composite_clip_safe_strips(clip);
+    for (fast_left, fast_top, fast_right, fast_bottom) in strips {
+        if fast_left >= fast_right || fast_top >= fast_bottom {
+            continue;
+        }
+        if !blit_translated(
             destination,
             source,
             (0, 0, source.width(), source.height()),
@@ -5992,11 +6045,21 @@ fn composite_clip_shapes_translated(
                 u32_to_f32(fast_bottom - fast_top),
             )),
             control,
-        )
-    {
-        return false;
+        ) {
+            return false;
+        }
     }
 
+    let source_strips = strips.map(|(l, t, r, b)| {
+        (
+            usize::try_from((i64::from(l) - translate_x).clamp(column_start, column_end))
+                .expect("clip column fits"),
+            i64::from(t),
+            usize::try_from((i64::from(r) - translate_x).clamp(column_start, column_end))
+                .expect("clip column fits"),
+            i64::from(b),
+        )
+    });
     let destination_width =
         usize::try_from(destination_width).expect("destination width fits usize");
     let source_width = usize::try_from(source_width).expect("source width fits usize");
@@ -6012,18 +6075,16 @@ fn composite_clip_shapes_translated(
         let dest_row = usize::try_from(destination_y).expect("visible row is non-negative");
         let source_row = source_y * source_width;
         let destination_row = dest_row * destination_width;
-        for source_x in column_start..column_end {
+        // At most one disjoint fast strip covers this row. Skip its interior
+        // as a pair of ranges instead of testing every already-copied pixel.
+        let (left_end, right_start) = source_strips
+            .iter()
+            .find(|&&(l, t, r, b)| l < r && destination_y >= t && destination_y < b)
+            .map_or((column_end, column_end), |&(l, _, r, _)| (l, r));
+        for source_x in (column_start..left_end).chain(right_start..column_end) {
             let destination_x = i64::try_from(source_x).expect("column fits i64") + translate_x;
             let dest_column =
                 usize::try_from(destination_x).expect("visible column is non-negative");
-            if has_fast
-                && destination_x >= i64::from(fast_left)
-                && destination_x < i64::from(fast_right)
-                && destination_y >= i64::from(fast_top)
-                && destination_y < i64::from(fast_bottom)
-            {
-                continue;
-            }
             let coverage = pixel_coverage(
                 Some(clip),
                 None,
@@ -8134,6 +8195,111 @@ mod tests {
     /// row-copy fast path for the fully covered interior, and every cell is
     /// still painted exactly once: overlapping edge bands must not blend the
     /// same translucent fill twice.
+    #[test]
+    fn translated_rounded_clip_strips_match_per_cell_coverage() {
+        use super::{
+            blend, composite_clip_region, composite_surface_with_clip_shapes, pixel_coverage,
+        };
+
+        let rounded =
+            |rect, top_left, top_right, bottom_right, bottom_left| ClipShape::RoundedRect {
+                rect,
+                radii: CornerRadii {
+                    top_left,
+                    top_right,
+                    bottom_right,
+                    bottom_left,
+                },
+            };
+        let cases = [
+            vec![rounded(
+                PhysicalRect::new(1.25, 2.5, 126.5, 86.25),
+                4.0,
+                16.0,
+                24.0,
+                11.0,
+            )],
+            vec![
+                rounded(
+                    PhysicalRect::new(-4.25, 1.25, 130.25, 86.5),
+                    14.0,
+                    16.0,
+                    9.0,
+                    5.0,
+                ),
+                rounded(
+                    PhysicalRect::new(7.5, -1.75, 105.25, 91.75),
+                    22.0,
+                    11.0,
+                    19.0,
+                    15.0,
+                ),
+                ClipShape::Rect(PhysicalRect::new(4.75, 3.5, 119.0, 78.75)),
+            ],
+            vec![rounded(
+                PhysicalRect::new(45.5, 21.5, 31.0, 31.0),
+                15.5,
+                15.5,
+                15.5,
+                15.5,
+            )],
+        ];
+        let mut source = Surface::new(150, 90, Color::TRANSPARENT);
+        for (i, pixel) in source.pixels_mut().iter_mut().enumerate() {
+            *pixel = Color::rgba(
+                u8::try_from(i % 251).unwrap(),
+                88,
+                157,
+                [0, 32, 128, 255][i % 4],
+            );
+        }
+        for shapes in cases {
+            let clip = composite_clip_region(&shapes).unwrap();
+            for (dx, dy) in [(-25, -11), (0, 0), (16, 7), (90, 72)] {
+                for opacity in [1.0, 0.37] {
+                    let background = Color::rgba(19, 65, 123, 240);
+                    let mut expected = Surface::new(140, 100, background);
+                    let mut actual = expected.clone();
+                    for y in 0..expected.height() {
+                        for x in 0..expected.width() {
+                            let Ok(sx) = u32::try_from(i64::from(x) - dx) else {
+                                continue;
+                            };
+                            let Ok(sy) = u32::try_from(i64::from(y) - dy) else {
+                                continue;
+                            };
+                            let Some(color) = source.pixel(sx, sy) else {
+                                continue;
+                            };
+                            let coverage = pixel_coverage(Some(&clip), None, x, y);
+                            if coverage > 0.0 && color.alpha != 0 {
+                                let index = expected.index(x, y).unwrap();
+                                expected.pixels[index] =
+                                    blend(background, color, opacity * coverage);
+                            }
+                        }
+                    }
+                    assert!(composite_surface_with_clip_shapes(
+                        &mut actual,
+                        &source,
+                        Transform2D {
+                            translate_x: super::i64_to_f32(dx),
+                            translate_y: super::i64_to_f32(dy),
+                            ..Transform2D::default()
+                        },
+                        opacity,
+                        &shapes,
+                        Some(&NoRasterCancellation),
+                    ));
+                    assert_eq!(
+                        actual, expected,
+                        "shape clip {shapes:?}, translation ({dx},{dy}), opacity {opacity}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn nested_rect_and_rounded_clips_paint_each_cell_once() {
         let dom = Dom::new();

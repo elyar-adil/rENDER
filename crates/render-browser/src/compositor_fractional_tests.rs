@@ -592,6 +592,10 @@ static RASTER_GATE: Mutex<Option<Gate>> = Mutex::new(None);
 const COLD_CANCEL_TAB: u64 = 0x05c0_0023;
 static COLD_RASTER_GATE: Mutex<Option<(usize, Gate)>> = Mutex::new(None);
 
+pub(super) const fn has_raster_cancel_probe(tab: u64) -> bool {
+    matches!(tab, CANCEL_TAB | COLD_CANCEL_TAB)
+}
+
 pub(super) fn before_raster_cancel_check(tab: u64) {
     if tab == COLD_CANCEL_TAB {
         let mut gate = COLD_RASTER_GATE.lock().expect("cold raster gate");

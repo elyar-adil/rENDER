@@ -172,6 +172,7 @@ impl RenderCancellation {
     }
 
     #[must_use]
+    #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
     }
