@@ -1029,34 +1029,35 @@ impl ImageResources {
         self.decoded_bytes
     }
 
+    // The owner is the first part of the ordered store key. Seek directly
+    // to this owner's entries rather than scanning the entire image table
+    // for every replaced element or CSS background in layout and paint.
+    fn entries_for_node(
+        &self,
+        node: NodeId,
+    ) -> impl Iterator<Item = (&(NodeId, String), &LoadedImage)> {
+        self.by_node_url
+            .range((node, String::new())..)
+            .take_while(move |((owner, _), _)| *owner == node)
+    }
+
     #[must_use]
     pub fn get_for_node(&self, node: NodeId) -> Option<&LoadedImage> {
-        // A presented video frame outranks the element's poster: while a
-        // frame is on screen the poster is hidden, exactly like browsers.
-        self.by_node_url
-            .values()
-            .find(|loaded| {
-                loaded.key.owner == node && matches!(loaded.key.source, ImageSource::FrameDocument)
+        // Preserve the existing source precedence and first URL on ties.
+        // CSS backgrounds/masks are not intrinsic images of the element.
+        self.entries_for_node(node)
+            .filter_map(|(_, loaded)| {
+                let priority = match loaded.key.source {
+                    ImageSource::FrameDocument => 0,
+                    ImageSource::VideoFrame => 1,
+                    ImageSource::Canvas => 2,
+                    ImageSource::Element | ImageSource::VideoPoster => 3,
+                    ImageSource::CssBackground | ImageSource::CssMask => return None,
+                };
+                Some((priority, loaded))
             })
-            .or_else(|| {
-                self.by_node_url.values().find(|loaded| {
-                    loaded.key.owner == node && matches!(loaded.key.source, ImageSource::VideoFrame)
-                })
-            })
-            .or_else(|| {
-                self.by_node_url.values().find(|loaded| {
-                    loaded.key.owner == node && matches!(loaded.key.source, ImageSource::Canvas)
-                })
-            })
-            .or_else(|| {
-                self.by_node_url.values().find(|loaded| {
-                    loaded.key.owner == node
-                        && matches!(
-                            loaded.key.source,
-                            ImageSource::Element | ImageSource::VideoPoster
-                        )
-                })
-            })
+            .min_by_key(|(priority, _)| *priority)
+            .map(|(_, loaded)| loaded)
     }
 
     #[must_use]
@@ -1066,21 +1067,22 @@ impl ImageResources {
 
     #[must_use]
     pub fn get_css_background(&self, node: NodeId, snapshot: &str) -> Option<&LoadedImage> {
-        self.by_node_url.values().find(|loaded| {
-            loaded.key.owner == node
-                && loaded.key.source == ImageSource::CssBackground
-                && loaded.key.source_snapshot == snapshot
-        })
+        self.entries_for_node(node)
+            .map(|(_, loaded)| loaded)
+            .find(|loaded| {
+                loaded.key.source == ImageSource::CssBackground
+                    && loaded.key.source_snapshot == snapshot
+            })
     }
 
     /// The loaded `mask-image: url(...)` layer attached to `node`.
     #[must_use]
     pub fn get_css_mask(&self, node: NodeId, snapshot: &str) -> Option<&LoadedImage> {
-        self.by_node_url.values().find(|loaded| {
-            loaded.key.owner == node
-                && loaded.key.source == ImageSource::CssMask
-                && loaded.key.source_snapshot == snapshot
-        })
+        self.entries_for_node(node)
+            .map(|(_, loaded)| loaded)
+            .find(|loaded| {
+                loaded.key.source == ImageSource::CssMask && loaded.key.source_snapshot == snapshot
+            })
     }
 
     #[must_use]
@@ -1238,11 +1240,7 @@ impl ImageResources {
     }
 
     pub fn remove_node(&mut self, node: NodeId) -> Option<LoadedImage> {
-        let key = self
-            .by_node_url
-            .keys()
-            .find(|(owner, _)| *owner == node)
-            .cloned()?;
+        let key = self.entries_for_node(node).next()?.0.clone();
         let loaded = self.by_node_url.remove(&key)?;
         self.by_id.remove(&loaded.id);
         self.decoded_bytes = self.decoded_bytes.saturating_sub(loaded.decoded_bytes());
@@ -1341,12 +1339,10 @@ impl ImageResources {
     /// `<iframe>` element at `node`.
     pub fn remove_frame_bitmap(&mut self, node: NodeId) -> Option<LoadedImage> {
         let map_key = self
-            .by_node_url
-            .iter()
-            .find(|((owner, _), loaded)| {
-                *owner == node && loaded.key.source == ImageSource::FrameDocument
-            })
-            .map(|((owner, url), _)| (*owner, url.clone()))?;
+            .entries_for_node(node)
+            .find(|(_, loaded)| loaded.key.source == ImageSource::FrameDocument)?
+            .0
+            .clone();
         let loaded = self.by_node_url.remove(&map_key)?;
         self.by_id.remove(&loaded.id);
         self.decoded_bytes = self.decoded_bytes.saturating_sub(loaded.decoded_bytes());
@@ -1356,10 +1352,10 @@ impl ImageResources {
     /// Drop the bitmap of the `<canvas>` element at `node`.
     pub fn remove_canvas_bitmap(&mut self, node: NodeId) -> Option<LoadedImage> {
         let map_key = self
-            .by_node_url
-            .iter()
-            .find(|((owner, _), loaded)| *owner == node && loaded.key.source == ImageSource::Canvas)
-            .map(|((owner, url), _)| (*owner, url.clone()))?;
+            .entries_for_node(node)
+            .find(|(_, loaded)| loaded.key.source == ImageSource::Canvas)?
+            .0
+            .clone();
         let loaded = self.by_node_url.remove(&map_key)?;
         self.by_id.remove(&loaded.id);
         self.decoded_bytes = self.decoded_bytes.saturating_sub(loaded.decoded_bytes());
@@ -1370,12 +1366,10 @@ impl ImageResources {
     /// removed, media unloaded, or element collected).
     pub fn remove_video_frame(&mut self, node: NodeId) -> Option<LoadedImage> {
         let map_key = self
-            .by_node_url
-            .iter()
-            .find(|((owner, _), loaded)| {
-                *owner == node && loaded.key.source == ImageSource::VideoFrame
-            })
-            .map(|((owner, url), _)| (*owner, url.clone()))?;
+            .entries_for_node(node)
+            .find(|(_, loaded)| loaded.key.source == ImageSource::VideoFrame)?
+            .0
+            .clone();
         let loaded = self.by_node_url.remove(&map_key)?;
         self.by_id.remove(&loaded.id);
         self.decoded_bytes = self.decoded_bytes.saturating_sub(loaded.decoded_bytes());
@@ -2097,6 +2091,76 @@ mod tests {
             "data:image/png;base64,AA=="
         );
         assert_eq!(discovery.diagnostics, []);
+    }
+
+    #[test]
+    fn owner_range_preserves_source_priority_url_order_and_removal() {
+        use super::{ImageResourceKey, ImageSource, NodeId};
+
+        let node = NodeId::from_u64(100);
+        let before = NodeId::from_u64(99);
+        let after = NodeId::from_u64(101);
+        let limits = ImageLimits::default();
+        let mut images = ImageResources::default();
+        let mut insert = |owner, source, path, snapshot: &str| {
+            images
+                .insert(
+                    ImageResourceKey {
+                        owner,
+                        requested_url: Url::parse(&format!("https://example.test/{path}")).unwrap(),
+                        source_snapshot: snapshot.to_owned(),
+                        source,
+                        selection_context: ImageSelectionContext::default(),
+                    },
+                    DecodedImage::from_pixels(1, 1, vec![Color::BLACK]).unwrap(),
+                    limits,
+                )
+                .unwrap()
+        };
+        let before_id = insert(before, ImageSource::FrameDocument, "a", "");
+        let after_id = insert(after, ImageSource::VideoFrame, "a", "");
+        let max_id = insert(NodeId::from_u64(u64::MAX), ImageSource::Element, "a", "");
+        let bg = insert(node, ImageSource::CssBackground, "a-bg", "bg");
+        let mask = insert(node, ImageSource::CssMask, "b-mask", "mask");
+        let later = insert(node, ImageSource::VideoPoster, "z-poster", "");
+        let first = insert(node, ImageSource::Element, "c-element", "");
+        let canvas = insert(node, ImageSource::Canvas, "d-canvas", "");
+        let video = insert(node, ImageSource::VideoFrame, "e-video", "");
+        let frame = insert(node, ImageSource::FrameDocument, "f-frame", "");
+
+        assert_eq!(images.get_for_node(node).unwrap().id, frame);
+        assert_eq!(images.get_for_node(before).unwrap().id, before_id);
+        assert_eq!(images.get_for_node(after).unwrap().id, after_id);
+        assert_eq!(
+            images.get_for_node(NodeId::from_u64(u64::MAX)).unwrap().id,
+            max_id
+        );
+        assert!(images.get_for_node(NodeId::from_u64(98)).is_none());
+        assert!(images.get_for_node(NodeId::from_u64(102)).is_none());
+        assert_eq!(images.get_css_background(node, "bg").unwrap().id, bg);
+        assert_eq!(images.get_css_mask(node, "mask").unwrap().id, mask);
+        assert!(images.get_css_background(before, "bg").is_none());
+        assert!(images.get_css_mask(after, "mask").is_none());
+
+        assert_eq!(images.remove_frame_bitmap(node).unwrap().id, frame);
+        assert_eq!(images.get_for_node(node).unwrap().id, video);
+        assert_eq!(images.remove_video_frame(node).unwrap().id, video);
+        assert_eq!(images.get_for_node(node).unwrap().id, canvas);
+        assert_eq!(images.remove_canvas_bitmap(node).unwrap().id, canvas);
+        assert_eq!(images.get_for_node(node).unwrap().id, first);
+        // remove_node has always removed only the first URL for that owner.
+        assert_eq!(images.remove_node(node).unwrap().id, bg);
+        assert_eq!(images.remove_node(node).unwrap().id, mask);
+        assert_eq!(images.remove_node(node).unwrap().id, first);
+        assert_eq!(images.get_for_node(node).unwrap().id, later);
+        assert_eq!(images.remove_node(node).unwrap().id, later);
+        assert!(images.get_for_node(node).is_none());
+        assert!(images.remove_node(node).is_none());
+        assert_eq!(images.decoded_bytes(), 3 * 4);
+        assert_eq!(images.len(), 3);
+        for id in [bg, mask, first, later, canvas, video, frame] {
+            assert!(images.get(id).is_none());
+        }
     }
 
     #[test]
