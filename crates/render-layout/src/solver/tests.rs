@@ -5391,6 +5391,45 @@ fn grid_equal_natural_stretch_still_defines_percentage_descendants() {
 }
 
 #[test]
+fn nested_flex_ratio_contributes_definite_height_to_auto_grid_track() {
+    for (extra, icon_width, expected) in [
+        ("", 20, 36.0),
+        ("aspect-ratio:2", 20, 72.0),
+        ("aspect-ratio:1/2", 20, 22.0),
+        ("max-width:24px", 20, 24.0),
+        ("max-height:25px", 20, 25.0),
+        ("box-sizing:content-box;padding:0 3px", 20, 44.0),
+        ("", 80, 82.0),
+        ("min-width:0", 80, 36.0),
+        ("overflow:hidden", 80, 36.0),
+        ("min-height:50px", 20, 50.0),
+        ("height:100%", 20, 22.0),
+        ("width:48px", 20, 48.0),
+        ("aspect-ratio:1/2;min-width:0", 20, 18.0),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=track><div class=row><div class=row><button id=button><span id=icon></span></button></div></div></div><div id=main></div><div id=end></div></div>",
+            &format!(
+                "*{{box-sizing:border-box}}body{{margin:0}}#grid{{display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:8px;width:640px;padding:8px}}#track{{min-width:0;justify-self:start}}.row{{display:flex;min-width:0;align-items:center}}#button{{display:flex;align-items:center;justify-content:center;height:36px;aspect-ratio:1;flex-shrink:0;border:1px solid transparent;padding:0;{extra}}}#icon{{display:block;width:{icon_width}px;height:20px;flex-shrink:0}}#end{{width:110px}}"
+            ),
+            700.0,
+        );
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert_eq!(
+            rect("#track").size.width,
+            expected,
+            "{extra} icon={icon_width}"
+        );
+        assert_eq!(
+            rect("#button").size.width,
+            expected,
+            "{extra} icon={icon_width}"
+        );
+        assert_eq!(rect("#main").size.width, 498.0 - expected, "{extra}");
+    }
+}
+
+#[test]
 fn grid_auto_track_can_shrink_to_explicit_minimum_while_inner_flex_ellipsizes() {
     for (minimum, justify, expected) in [
         ("0", "normal", 320.0),
