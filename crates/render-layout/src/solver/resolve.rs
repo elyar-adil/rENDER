@@ -446,16 +446,6 @@ impl Solver<'_> {
         }
     }
 
-    pub(super) fn resolve_size(
-        &mut self,
-        style: Option<&ComputedStyle>,
-        property: &str,
-        basis: f32,
-        node: Option<NodeId>,
-    ) -> Option<f32> {
-        self.resolve_size_against(style, property, Some(basis), node)
-    }
-
     /// Resolve a sizing property against a possibly indefinite percentage
     /// basis. `basis == None` models a containing size that depends on
     /// content: percentage-dependent sizes compute to `auto` (content

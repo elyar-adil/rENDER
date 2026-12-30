@@ -4789,3 +4789,191 @@ fn legacy_text_alignment_applies_to_block_descendants_without_overriding_auto_ma
         assert_eq!(rect.origin.x, x, "{selector}: {rect:?}");
     }
 }
+
+#[test]
+fn flex_column_percent_replaced_descendants_stay_in_definite_player() {
+    let (parsed, _, layout) = pipeline(
+        "<!doctype html><body><div id=player><div id=area><div id=perch><div id=wrap><video id=video></video></div></div><canvas id=overlay></canvas></div></div></body>",
+        "html,body,div,video,canvas{display:block;margin:0} #player{display:flex;flex-direction:column;width:679px;height:428px} #area{flex:1 1 0%;overflow:hidden} #perch,#wrap,video{width:100%;height:100%} #overlay{height:690px;width:10px}",
+        1180.0,
+    );
+    for id in ["#player", "#area", "#perch", "#wrap", "#video"] {
+        let rect = layout
+            .fragments
+            .reachable_fragments()
+            .find(|fragment| fragment.source == Some(find(&parsed.dom, id)))
+            .expect("final flex layout fragment")
+            .rect;
+        assert_eq!(rect, PhysicalRect::new(0.0, 0.0, 679.0, 428.0), "{id}");
+    }
+}
+
+#[test]
+fn flex_auto_main_minimum_is_zero_only_with_scrollable_computed_overflow() {
+    for (overflow, expected) in [
+        ("visible", 180.0),
+        ("clip", 180.0),
+        ("hidden", 100.0),
+        ("auto", 100.0),
+        ("scroll", 100.0),
+    ] {
+        let css = format!(
+            "html,body,div{{display:block;margin:0}} #row{{display:flex;width:100px}} #item{{flex:1 1 0%;overflow:{overflow}}} #wide{{width:180px;height:180px}}"
+        );
+        let (parsed, _, layout) = pipeline(
+            "<!doctype html><body><div id=row><div id=item><div id=wide></div></div></div></body>",
+            &css,
+            400.0,
+        );
+        assert_eq!(
+            fragment(&layout, find(&parsed.dom, "#item"))
+                .rect
+                .size
+                .width,
+            expected,
+            "row {overflow}"
+        );
+        let css = format!(
+            "html,body,div{{display:block;margin:0}} #col{{display:flex;flex-direction:column;height:100px;width:100px}} #item{{flex:1 1 0%;overflow:{overflow}}} #tall{{height:180px}}"
+        );
+        let (parsed, _, layout) = pipeline(
+            "<!doctype html><body><div id=col><div id=item><div id=tall></div></div></div></body>",
+            &css,
+            400.0,
+        );
+        assert_eq!(
+            fragment(&layout, find(&parsed.dom, "#item"))
+                .rect
+                .size
+                .height,
+            expected,
+            "column {overflow}"
+        );
+    }
+}
+
+#[test]
+fn cyclic_replaced_height_is_intrinsic_not_viewport_height() {
+    let (parsed, _, layout) = pipeline(
+        "<!doctype html><body><div id=player><div id=item><div id=wrap><video id=video></video></div></div></div></body>",
+        "html,body,div,video{display:block;margin:0} #player{display:flex;flex-direction:column;width:300px;height:200px} #item{flex:1 1 0%} #wrap,video{width:100%;height:100%}",
+        400.0,
+    );
+    for id in ["#player", "#item", "#wrap", "#video"] {
+        assert_eq!(
+            layout
+                .fragments
+                .reachable_fragments()
+                .find(|fragment| fragment.source == Some(find(&parsed.dom, id)))
+                .expect("final flex layout fragment")
+                .rect,
+            PhysicalRect::new(0.0, 0.0, 300.0, 200.0),
+            "{id}"
+        );
+    }
+    let (parsed, _, layout) = pipeline(
+        "<!doctype html><body><div id=auto><video id=video></video></div><div id=fixed><video id=half></video></div></body>",
+        "html,body,div,video{display:block;margin:0} #auto,#fixed{display:flex;flex-direction:column;width:300px} #fixed{height:400px} #video{flex:1 1 0%;height:100%} #half{height:50%}",
+        400.0,
+    );
+    let height = |id| {
+        layout
+            .fragments
+            .reachable_fragments()
+            .find(|fragment| fragment.source == Some(find(&parsed.dom, id)))
+            .expect("final flex layout fragment")
+            .rect
+            .size
+            .height
+    };
+    assert_eq!(height("#auto"), 150.0);
+    assert_eq!(height("#video"), 150.0);
+    assert_eq!(height("#fixed"), 400.0);
+    assert_eq!(height("#half"), 200.0);
+}
+
+#[test]
+fn flex_scrollable_auto_floor_survives_natural_measurement_and_ratio_limits() {
+    for (declarations, expected_width, expected_height) in [
+        ("overflow:hidden", 100.0, 100.0),
+        ("overflow-x:clip;overflow-y:auto", 100.0, 100.0),
+        ("overflow-x:auto;overflow-y:clip", 100.0, 100.0),
+        (
+            "overflow:hidden;min-width:130px;min-height:140px",
+            130.0,
+            140.0,
+        ),
+        ("overflow:clip", 180.0, 180.0),
+    ] {
+        let css = format!(
+            "html,body,div{{display:block;margin:0}} #row{{display:flex;width:100px}} #col{{display:flex;flex-direction:column;width:100px;height:100px}} .item{{flex:1 1 auto;{declarations}}} .large{{width:180px;height:180px}}"
+        );
+        let (parsed, _, layout) = pipeline(
+            "<!doctype html><body><div id=row><div id=width class=item><div class=large></div></div></div><div id=col><div id=height class=item><div class=large></div></div></div></body>",
+            &css,
+            400.0,
+        );
+        assert_eq!(
+            fragment(&layout, find(&parsed.dom, "#width"))
+                .rect
+                .size
+                .width,
+            expected_width,
+            "{declarations}"
+        );
+        assert_eq!(
+            fragment(&layout, find(&parsed.dom, "#height"))
+                .rect
+                .size
+                .height,
+            expected_height,
+            "{declarations}"
+        );
+    }
+
+    let (parsed, _, layout) = pipeline(
+        "<!doctype html><body><div id=col><div id=ratio></div></div></body>",
+        "html,body,div{display:block;margin:0} #col{display:flex;flex-direction:column;width:180px;height:100px} #ratio{flex:1 1 auto;aspect-ratio:1;overflow:hidden}",
+        400.0,
+    );
+    assert_eq!(
+        fragment(&layout, find(&parsed.dom, "#ratio"))
+            .rect
+            .size
+            .height,
+        100.0
+    );
+}
+
+#[test]
+fn inline_replaced_percent_height_uses_real_block_containing_height() {
+    let (parsed, _, layout) = pipeline(
+        "<!doctype html><body><div id=player><div id=area><div id=perch><video id=video></video></div></div></div><div id=auto><video id=intrinsic></video></div><div id=zero><video id=collapsed></video></div></body>",
+        "html,body,div{display:block;margin:0} video{display:inline-block;width:100%;height:100%} #player{display:flex;flex-direction:column;width:320px;height:220px} #area{flex:1 1 0%;overflow:hidden} #perch{height:100%} #auto{width:320px} #zero{width:320px;height:0}",
+        640.0,
+    );
+    let height = |id| {
+        let owner = find(&parsed.dom, id);
+        layout
+            .fragments
+            .reachable_fragments()
+            .find(|f| f.source == Some(owner))
+            .expect("final box")
+            .rect
+            .size
+            .height
+    };
+    assert_eq!(height("#area"), 220.0);
+    assert_eq!(height("#perch"), 220.0);
+    assert_eq!(
+        height("#video"),
+        220.0,
+        "definite block height through inline wrapper"
+    );
+    assert_eq!(
+        height("#intrinsic"),
+        150.0,
+        "indefinite percentage behaves as auto"
+    );
+    assert_eq!(height("#collapsed"), 0.0, "zero is a definite height");
+}

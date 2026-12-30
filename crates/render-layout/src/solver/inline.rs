@@ -282,6 +282,7 @@ pub(super) struct InlineTextStyle<'a> {
 pub(super) struct InlineTextContextSource {
     pub style_source: Option<NodeId>,
     pub is_first_child: bool,
+    pub containing_height: Option<f32>,
 }
 
 /// The used value of CSS 2.1 §10.8.1 `vertical-align` for an inline-level box.
@@ -819,6 +820,7 @@ impl<'a> Solver<'a> {
                     line_x,
                     line_y,
                     depth.saturating_add(1),
+                    source.containing_height,
                 ) {
                     if self.is_out_of_flow(atomic) {
                         // Out-of-flow boxes do not participate in the line
@@ -2185,6 +2187,7 @@ impl<'a> Solver<'a> {
         x: f32,
         y: f32,
         depth: usize,
+        containing_height: Option<f32>,
     ) -> Option<(FragmentId, PhysicalRect)> {
         let out_of_flow = self.is_out_of_flow(node_id);
         // CSS Position 3 §3.5 and §4 size an absolutely positioned box from its
@@ -2194,15 +2197,20 @@ impl<'a> Solver<'a> {
         let content_width = if out_of_flow {
             None
         } else {
-            Some(self.atomic_inline_content_width(node_id, containing.size.width))
+            Some(self.atomic_content_width_with_float_band(
+                node_id,
+                containing.size.width,
+                containing_height,
+                None,
+            ))
         };
-        let result = self.layout_block(
+        let result = self.layout_block_with_containing_height(
             node_id,
             PhysicalRect::new(
                 x,
                 containing.origin.y,
                 containing.size.width,
-                containing.size.height,
+                containing_height.unwrap_or(0.0),
             ),
             containing_rtl,
             positioning_containing,
@@ -2210,6 +2218,11 @@ impl<'a> Solver<'a> {
             y,
             depth,
             content_width,
+            containing_height.is_some(),
+            true,
+            None,
+            None,
+            render_css::properties::MarginTrim::default(),
         )?;
         let mut outer = self.fragment_outer_rect(result.fragment)?;
         if out_of_flow {
@@ -2269,14 +2282,6 @@ impl<'a> Solver<'a> {
         Some((result.fragment, outer))
     }
 
-    pub(super) fn atomic_inline_content_width(
-        &mut self,
-        node_id: FormattingNodeId,
-        containing_width: f32,
-    ) -> f32 {
-        self.atomic_content_width_with_float_band(node_id, containing_width, None)
-    }
-
     /// A float can share a horizontal band with earlier floats. That band
     /// limits its shrink-to-fit *available space*, not the CSS percentage
     /// basis: width, min-/max-width, padding and margin still refer to the
@@ -2285,6 +2290,7 @@ impl<'a> Solver<'a> {
         &mut self,
         node_id: FormattingNodeId,
         containing_width: f32,
+        containing_height: Option<f32>,
         float_band_width: Option<f32>,
     ) -> f32 {
         let node = self.formatting.get(node_id).cloned();
@@ -2313,12 +2319,8 @@ impl<'a> Solver<'a> {
         };
         let css_width =
             self.resolve_node_width(node_id, style.as_ref(), Some(containing_width), source);
-        let css_height = self.resolve_size(
-            style.as_ref(),
-            "height",
-            self.options.viewport.height,
-            source,
-        );
+        let css_height =
+            self.resolve_size_against(style.as_ref(), "height", containing_height, source);
         let replaced_width = self
             .replaced_size(source, css_width, css_height)
             .map(|size| size.width);

@@ -439,6 +439,7 @@ impl<'a> Solver<'a> {
                     positioning_containing_rtl,
                     containing.origin.y,
                     depth,
+                    specified_height,
                 ),
             };
             let Some(result) = result else {

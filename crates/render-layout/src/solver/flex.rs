@@ -26,6 +26,7 @@ use render_css::properties::FlexWrap;
 use render_css::properties::JustifyContent;
 use render_css::properties::MarginTrim;
 use render_css::properties::MaxSize;
+use render_css::properties::Overflow;
 use render_css::properties::Size;
 use render_css::properties::TypedPropertyValue;
 use render_dom::NodeId;
@@ -1275,6 +1276,7 @@ impl Solver<'_> {
                     positioning_containing_rtl,
                     containing.origin.y,
                     depth,
+                    specified_height,
                 ),
             };
             if let Some(result) = result {
@@ -1585,7 +1587,6 @@ impl Solver<'_> {
         inline_basis: f32,
         align: AlignItems,
     ) {
-        use render_css::properties::Overflow;
         let (main, cross, min_cross, max_cross) = if horizontal {
             ("width", "height", "min-height", "max-height")
         } else {
@@ -1668,17 +1669,11 @@ impl Solver<'_> {
             item.base_outer = item.base_content + item.outer_extras;
         }
         if item.min_is_auto {
-            let non_scrollable = |axis| matches!(axis, Overflow::Visible | Overflow::Clip);
-            let (x, y) = super::block::overflow_axes(style);
-            let floor = if non_scrollable(x) && non_scrollable(y) {
-                let content = (item.min_outer - item.outer_extras).max(0.0);
-                content
-                    .max(transferred.unwrap_or(0.0))
-                    .min(ratio.transfer(maximum, horizontal))
-                    .min(specified.unwrap_or(f32::INFINITY))
-            } else {
-                0.0
-            };
+            let content = (item.min_outer - item.outer_extras).max(0.0);
+            let floor = content
+                .max(transferred.unwrap_or(0.0))
+                .min(ratio.transfer(maximum, horizontal))
+                .min(specified.unwrap_or(f32::INFINITY));
             item.min_outer = (floor + item.outer_extras).min(item.max_outer);
             // Preserve the content suggestion through the column measurement
             // pass, whose preferred ratio height may be smaller than the child.
@@ -1720,8 +1715,26 @@ impl Solver<'_> {
         let automatic = style
             .and_then(|style| style.typed(min_property))
             .is_none_or(|value| matches!(value, TypedPropertyValue::Size(Size::Auto)));
+        // Flexbox §4.5: only a non-scrollable computed overflow keeps a
+        // content-based automatic minimum. Hidden is scrollable (by script),
+        // while clip is non-scrollable. If either axis is scrollable the other
+        // computes to auto/hidden when specified as visible/clip (Overflow §3.1).
+        // Anonymous text items borrow their container's style source but do not
+        // inherit its overflow property.
+        let (x, y) = super::block::overflow_axes(style);
+        let non_scrollable = |axis| matches!(axis, Overflow::Visible | Overflow::Clip);
+        let anonymous = self.formatting.get(node).is_some_and(|entry| {
+            matches!(
+                entry.kind,
+                FormattingNodeKind::AnonymousBlock | FormattingNodeKind::Text(_)
+            )
+        });
+        let content_based_automatic =
+            automatic && (anonymous || (non_scrollable(x) && non_scrollable(y)));
         let minimum = if automatic {
-            if horizontal
+            if !content_based_automatic {
+                0.0
+            } else if horizontal
                 && self.formatting.get(node).is_some_and(|n| {
                     n.children.is_empty()
                         && matches!(n.kind, FormattingNodeKind::BlockContainer { .. })
@@ -1761,7 +1774,9 @@ impl Solver<'_> {
         if automatic {
             minimum = minimum.min(maximum);
         }
-        (minimum, maximum.max(minimum), automatic)
+        // A zero automatic floor must not be overwritten by the column's
+        // subsequent natural-layout measurement or aspect-ratio transfer.
+        (minimum, maximum.max(minimum), content_based_automatic)
     }
 
     /// CSS Flexbox §9.7: select grow/shrink from hypothetical outer sizes,
@@ -2031,19 +2046,15 @@ impl Solver<'_> {
             // row. Falling back to the viewport made `<img width:100%>` inside
             // a 250px card measure 1180px, and §4.5's automatic minimum then
             // kept it from shrinking, so every cover overflowed its card.
-            let width_basis = if horizontal {
-                basis
-            } else {
-                self.options.viewport.width
-            };
-            let css_width =
-                self.resolve_node_width(node, style.as_ref(), Some(width_basis), source);
-            let css_height = self.resolve_size(
-                style.as_ref(),
-                "height",
-                self.options.viewport.height,
-                source,
-            );
+            // The block-size percentage of an intrinsically measured child
+            // does not have a definite containing-block height. A definite
+            // height still resolves, but a cyclic percentage must behave as
+            // auto (CSS Sizing §5.2.1). Likewise a column's unknown cross
+            // width is not the viewport width. The later used-size layout
+            // resolves percentages against the actual containing block.
+            let width_basis = horizontal.then_some(basis);
+            let css_width = self.resolve_node_width(node, style.as_ref(), width_basis, source);
+            let css_height = self.resolve_size_against(style.as_ref(), "height", None, source);
             if let Some(size) = self.replaced_size(source, css_width, css_height) {
                 return if horizontal { size.width } else { size.height };
             }

@@ -315,6 +315,7 @@ impl Solver<'_> {
                 positioning_containing_rtl,
                 margin_box_y,
                 depth,
+                containing_height_definite.then_some(containing.size.height),
             ),
             FormattingNodeKind::BlockContainer { context } => {
                 if !matches!(
@@ -365,43 +366,6 @@ impl Solver<'_> {
             ),
             FormattingNodeKind::Root => None,
         }
-    }
-
-    /// Entry point for callers that do not track containing-height
-    /// definiteness (the inline solver's atomic inlines). Their percentage
-    /// heights take the CSS 2 §10.5 conservative default: an auto-height
-    /// inline formatting context is indefinite, so the height computes to
-    /// `auto`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the inline solver passes the full containing and positioning geometry through"
-    )]
-    pub(super) fn layout_block(
-        &mut self,
-        node_id: FormattingNodeId,
-        containing: PhysicalRect,
-        containing_rtl: bool,
-        positioning_containing: PhysicalRect,
-        positioning_containing_rtl: bool,
-        margin_box_y: f32,
-        depth: usize,
-        forced_content_width: Option<f32>,
-    ) -> Option<BlockResult> {
-        self.layout_block_with_containing_height(
-            node_id,
-            containing,
-            containing_rtl,
-            positioning_containing,
-            positioning_containing_rtl,
-            margin_box_y,
-            depth,
-            forced_content_width,
-            false,
-            true,
-            None,
-            None,
-            render_css::properties::MarginTrim::default(),
-        )
     }
 
     // Keep the CSS block constraint algorithm in specification order so each
@@ -1204,6 +1168,7 @@ impl Solver<'_> {
                                 positioned_child_containing_rtl,
                                 cursor_y,
                                 depth.saturating_add(1),
+                                specified_content_height,
                                 &floats,
                             )
                         } else {
@@ -1715,6 +1680,7 @@ impl Solver<'_> {
         positioning_containing_rtl: bool,
         y: f32,
         depth: usize,
+        containing_height: Option<f32>,
     ) -> Option<BlockResult> {
         self.layout_anonymous_block_with_floats(
             node_id,
@@ -1724,6 +1690,7 @@ impl Solver<'_> {
             positioning_containing_rtl,
             y,
             depth,
+            containing_height,
             &[],
         )
     }
@@ -1741,6 +1708,7 @@ impl Solver<'_> {
         positioning_containing_rtl: bool,
         y: f32,
         depth: usize,
+        containing_height: Option<f32>,
         floats: &[FloatArea],
     ) -> Option<BlockResult> {
         let node = self.formatting.get(node_id)?.clone();
@@ -1763,8 +1731,9 @@ impl Solver<'_> {
             // An isolated inline-grid is an atomic inline-level box. The
             // surrounding inline solver does not yet mix atomic boxes and text,
             // but it can preserve the grid formatting context and geometry.
-            // Its containing block is the auto-height anonymous wrapper, so
-            // its percentage heights stay indefinite (CSS 2 §10.5).
+            // Anonymous block boxes are ignored for percentage resolution
+            // (CSS 2 §9.2.1.1): the nearest real block container supplies
+            // its definite height, if any.
             return self.layout_block_with_containing_height(
                 *inline_root,
                 containing,
@@ -1774,7 +1743,7 @@ impl Solver<'_> {
                 y,
                 depth,
                 None,
-                false,
+                containing_height.is_some(),
                 false,
                 None,
                 None,
@@ -1805,6 +1774,9 @@ impl Solver<'_> {
                 // CSS Text 3 §8.1: only the first line of an anonymous block
                 // that is its parent's first child is indented.
                 is_first_child: node.is_first_child,
+                // An anonymous line wrapper's auto height is not the
+                // percentage containing block of an atomic inline.
+                containing_height,
             },
             depth.saturating_add(1),
             floats,
@@ -1936,6 +1908,7 @@ impl Solver<'_> {
             let forced_content_width = self.atomic_content_width_with_float_band(
                 node,
                 containing.size.width,
+                containing_height_definite.then_some(containing.size.height),
                 Some(available),
             );
             let result = self.layout_block_with_containing_height(
