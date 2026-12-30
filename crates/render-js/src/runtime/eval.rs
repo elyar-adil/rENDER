@@ -7806,7 +7806,7 @@ impl JsRuntime {
                 self.temporal_construct(dom, kind, &new_target, arguments)
             }
             Some(ObjectHost::IntlConstructor(kind)) => {
-                self.intl_construct(dom, kind, constructor, arguments)
+                self.intl_construct(dom, kind, constructor, Some(&new_target), arguments)
             }
             Some(ObjectHost::PromiseConstructor) => self.construct_promise(dom, arguments),
             Some(ObjectHost::Canvas(
@@ -8318,8 +8318,13 @@ impl JsRuntime {
                 )) => Err(JsError::type_error(
                     "Intl.Segmenter constructor requires 'new'",
                 )),
+                Some(ObjectHost::IntlConstructor(
+                    crate::runtime::builtins::intl::IntlKind::RelativeTimeFormat,
+                )) => Err(JsError::type_error(
+                    "Intl.RelativeTimeFormat constructor requires 'new'",
+                )),
                 Some(ObjectHost::IntlConstructor(kind)) => {
-                    self.intl_construct(dom, kind, callee, arguments)
+                    self.intl_construct(dom, kind, callee, None, arguments)
                 }
                 Some(ObjectHost::DisposeAwaitResume { stack, rejected }) => {
                     let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);

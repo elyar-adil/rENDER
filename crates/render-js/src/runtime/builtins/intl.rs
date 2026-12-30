@@ -1,11 +1,11 @@
 //! `Intl` (ECMA-402): `Collator`, `DateTimeFormat`, `NumberFormat`,
-//! `PluralRules` and `Segmenter`, plus `Intl.getCanonicalLocales`.
+//! `PluralRules`, `RelativeTimeFormat` and `Segmenter`, plus `Intl.getCanonicalLocales`.
 //!
-//! **Locale model.** This engine ships English data only. Every constructor
-//! canonicalizes the requested locale list, but formatting and segmentation
-//! use `en-US` patterns and `en` CLDR rules; `resolvedOptions().locale` reports
-//! `"en-US"` rather than pretending the requested locale was honoured.
-//! `supportedLocalesOf` returns the requested locales whose language is `en`.
+//! **Locale model.** Most formatters ship English data only. Relative time also
+//! supports Simplified and Traditional Chinese and several positional digit
+//! systems; `NumberFormat` supports those decimal digit mappings as well.
+//! Other formatters use English patterns and report the actual fallback
+//! rather than pretending an unsupported locale was honoured.
 //!
 //! **Numbers.** Decimal, percent and currency styles; grouping is the en-US
 //! three-digit grouping; `formatToParts` reports integer/group/decimal/fraction/
@@ -57,6 +57,10 @@ use crate::value::{NativeFunction, ObjectHost};
 use crate::{JsError, JsValue, ObjectId, PropertyDescriptor, Realm};
 use render_dom::Dom;
 
+use super::object::PropertyName;
+mod relative_time;
+use relative_time::{RelativeLocale, RelativeOptions, RelativeStyle, RelativeUnit};
+
 /// The `Intl` classes that carry a constructor, plus the two internal
 /// prototype objects a `Segments` iterable needs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,6 +69,7 @@ pub(crate) enum IntlKind {
     DateTimeFormat,
     NumberFormat,
     PluralRules,
+    RelativeTimeFormat,
     Segmenter,
     /// `%Intl.Segmenter.prototype.segment%`'s result object.
     Segments,
@@ -73,11 +78,12 @@ pub(crate) enum IntlKind {
 }
 
 impl IntlKind {
-    pub(crate) const CLASSES: [Self; 5] = [
+    pub(crate) const CLASSES: [Self; 6] = [
         Self::Collator,
         Self::DateTimeFormat,
         Self::NumberFormat,
         Self::PluralRules,
+        Self::RelativeTimeFormat,
         Self::Segmenter,
     ];
 
@@ -87,6 +93,7 @@ impl IntlKind {
             Self::DateTimeFormat => "DateTimeFormat",
             Self::NumberFormat => "NumberFormat",
             Self::PluralRules => "PluralRules",
+            Self::RelativeTimeFormat => "RelativeTimeFormat",
             Self::Segmenter => "Segmenter",
             Self::Segments => "Segments",
             Self::SegmentIterator => "Segment Iterator",
@@ -99,6 +106,10 @@ impl IntlKind {
 pub(crate) enum IntlOp {
     GetCanonicalLocales,
     SupportedLocalesOf,
+    RelativeSupportedLocalesOf,
+    RelativeResolvedOptions,
+    RelativeFormat,
+    RelativeFormatToParts,
     ResolvedOptions,
     /// The `format`/`compare` accessors, which return a bound callable.
     NumberFormatFormat,
@@ -129,6 +140,7 @@ pub(crate) enum IntlValue {
     NumberFormat(NumberFormatOptions),
     DateTimeFormat(DateTimeFormatOptions),
     PluralRules(PluralRulesOptions),
+    RelativeTimeFormat(RelativeOptions),
     Segmenter(SegmenterOptions),
     Segments {
         input: JsString,
@@ -144,6 +156,7 @@ pub(crate) enum IntlValue {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct NumberFormatOptions {
     pub(crate) locale: String,
+    pub(crate) numbering: String,
     pub(crate) style: NumberStyle,
     pub(crate) notation: NumberNotation,
     pub(crate) use_grouping: bool,
@@ -318,8 +331,77 @@ impl JsRuntime {
                 let array = self.create_array_from_values(&values)?;
                 Ok(JsValue::Object(array))
             }
+            IntlOp::RelativeSupportedLocalesOf => {
+                let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
+                let options = self.intl_relative_options_object(arguments.get(1))?;
+                self.intl_relative_validate_matcher(dom, &options)?;
+                let values: Vec<JsValue> = locales
+                    .into_iter()
+                    .filter(|locale| RelativeLocale::from_request(locale).is_some())
+                    .map(|locale| JsValue::String(locale.into()))
+                    .collect();
+                Ok(JsValue::Object(self.create_array_from_values(&values)?))
+            }
+            IntlOp::RelativeResolvedOptions => {
+                let value = self.intl_receiver(receiver)?;
+                if !matches!(value, IntlValue::RelativeTimeFormat(_)) {
+                    return Err(JsError::type_error("Illegal invocation"));
+                }
+                self.intl_resolved_options(&value)
+            }
+            IntlOp::RelativeFormat | IntlOp::RelativeFormatToParts => {
+                let IntlValue::RelativeTimeFormat(options) = self.intl_receiver(receiver)? else {
+                    return Err(JsError::type_error("Illegal invocation"));
+                };
+                let value = self.intl_to_number(dom, arguments.first())?;
+                let unit_text = self.intl_to_string(dom, arguments.get(1))?.to_lossy();
+                if !value.is_finite() {
+                    return Err(self.range_error("Relative time must be finite"));
+                }
+                let unit = RelativeUnit::parse(&unit_text)
+                    .ok_or_else(|| self.range_error("Invalid relative time unit"))?;
+                let parts = relative_time::parts(&options, value, unit);
+                if operation == IntlOp::RelativeFormat {
+                    Ok(JsValue::String(
+                        parts
+                            .into_iter()
+                            .map(|(_, value)| value)
+                            .collect::<String>()
+                            .into(),
+                    ))
+                } else {
+                    self.ensure_heap_capacity(parts.len().saturating_add(1))?;
+                    let mut values = Vec::with_capacity(parts.len());
+                    for (kind, value) in parts {
+                        let object = self.realm.create_ordinary_object();
+                        let numeric = kind != "literal";
+                        self.realm.set_property(
+                            object,
+                            "type".to_owned(),
+                            JsValue::String(kind.into()),
+                        );
+                        self.realm.set_property(
+                            object,
+                            "value".to_owned(),
+                            JsValue::String(value.into()),
+                        );
+                        if numeric {
+                            self.realm.set_property(
+                                object,
+                                "unit".to_owned(),
+                                JsValue::String(unit.name().into()),
+                            );
+                        }
+                        values.push(JsValue::Object(object));
+                    }
+                    Ok(JsValue::Object(self.create_array_from_values(&values)?))
+                }
+            }
             IntlOp::ResolvedOptions => {
                 let value = self.intl_receiver(receiver)?;
+                if matches!(value, IntlValue::RelativeTimeFormat(_)) {
+                    return Err(JsError::type_error("Illegal invocation"));
+                }
                 self.intl_resolved_options(&value)
             }
             IntlOp::NumberFormatFormat => {
@@ -418,42 +500,53 @@ impl JsRuntime {
         dom: &mut Dom,
         kind: IntlKind,
         constructor: ObjectId,
+        new_target: Option<&JsValue>,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let locales = arguments.first();
-        let options = arguments.get(1);
-        let value = match kind {
-            IntlKind::Collator => self.intl_collator_options(dom, locales, options)?,
-            IntlKind::DateTimeFormat => IntlValue::DateTimeFormat(
-                self.intl_date_time_format_options(dom, locales, options)?,
-            ),
-            IntlKind::NumberFormat => {
-                IntlValue::NumberFormat(self.intl_number_format_options(dom, locales, options)?)
-            }
-            IntlKind::PluralRules => {
-                IntlValue::PluralRules(self.intl_plural_rules_options(dom, locales, options)?)
-            }
-            IntlKind::Segmenter => {
-                IntlValue::Segmenter(self.intl_segmenter_options(dom, locales, options)?)
-            }
-            IntlKind::Segments | IntlKind::SegmentIterator => {
-                return Err(JsError::type_error("Illegal constructor"));
-            }
+        let target = match new_target {
+            Some(JsValue::Object(target)) => *target,
+            _ => constructor,
         };
-        let fallback = self.realm.intl_prototype(kind);
-        let prototype = self
-            .realm
-            .get_property(constructor, "prototype")
-            .and_then(|value| match value {
-                JsValue::Object(object) => Some(object),
-                _ => None,
-            })
-            .unwrap_or(fallback);
-        self.ensure_heap_capacity(1)?;
-        let object = self
-            .realm
-            .allocate_host(Some(prototype), ObjectHost::Intl(Box::new(value)));
-        Ok(JsValue::Object(object))
+        let prototype =
+            if let JsValue::Object(prototype) = self.get_member(dom, target, "prototype")? {
+                prototype
+            } else {
+                let realm = self.function_realm(target)?;
+                let previous = self.realm.enter_realm(realm);
+                let prototype = self.realm.intl_prototype(kind);
+                self.realm.enter_realm(previous);
+                prototype
+            };
+        self.with_transient_roots(&[prototype], |runtime| {
+            let locales = arguments.first();
+            let options = arguments.get(1);
+            let value = match kind {
+                IntlKind::Collator => runtime.intl_collator_options(dom, locales, options)?,
+                IntlKind::DateTimeFormat => IntlValue::DateTimeFormat(
+                    runtime.intl_date_time_format_options(dom, locales, options)?,
+                ),
+                IntlKind::NumberFormat => IntlValue::NumberFormat(
+                    runtime.intl_number_format_options(dom, locales, options)?,
+                ),
+                IntlKind::PluralRules => IntlValue::PluralRules(
+                    runtime.intl_plural_rules_options(dom, locales, options)?,
+                ),
+                IntlKind::RelativeTimeFormat => IntlValue::RelativeTimeFormat(
+                    runtime.intl_relative_options(dom, locales, options)?,
+                ),
+                IntlKind::Segmenter => {
+                    IntlValue::Segmenter(runtime.intl_segmenter_options(dom, locales, options)?)
+                }
+                IntlKind::Segments | IntlKind::SegmentIterator => {
+                    return Err(JsError::type_error("Illegal constructor"));
+                }
+            };
+            runtime.ensure_heap_capacity(1)?;
+            let object = runtime
+                .realm
+                .allocate_host(Some(prototype), ObjectHost::Intl(Box::new(value)));
+            Ok(JsValue::Object(object))
+        })
     }
 
     fn intl_receiver(&self, receiver: ObjectId) -> Result<IntlValue, JsError> {
@@ -521,6 +614,91 @@ impl JsRuntime {
         self.to_string_value(dom, &value)
     }
 
+    fn intl_relative_options_object(
+        &mut self,
+        value: Option<&JsValue>,
+    ) -> Result<Option<JsValue>, JsError> {
+        match value {
+            None | Some(JsValue::Undefined) => Ok(None),
+            Some(value) => Ok(Some(JsValue::Object(self.to_object(value)?))),
+        }
+    }
+
+    fn intl_relative_validate_matcher(
+        &mut self,
+        dom: &mut Dom,
+        options: &Option<JsValue>,
+    ) -> Result<(), JsError> {
+        if self
+            .intl_string_option(dom, options, "localeMatcher")?
+            .is_some_and(|v| !matches!(v.as_str(), "lookup" | "best fit"))
+        {
+            return Err(self.range_error("Invalid localeMatcher"));
+        }
+        Ok(())
+    }
+
+    fn intl_relative_options(
+        &mut self,
+        dom: &mut Dom,
+        locales: Option<&JsValue>,
+        options: Option<&JsValue>,
+    ) -> Result<RelativeOptions, JsError> {
+        let locales = self.intl_canonicalize_locale_list(dom, locales)?;
+        let options = self.intl_relative_options_object(options)?;
+        self.intl_relative_validate_matcher(dom, &options)?;
+        let numbering_option = self.intl_string_option(dom, &options, "numberingSystem")?;
+        if numbering_option.as_ref().is_some_and(|numbering| {
+            !numbering.split('-').all(|part| {
+                (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        }) {
+            return Err(self.range_error("Invalid numberingSystem"));
+        }
+        let (locale, mut resolved_locale, requested_numbering) = locales
+            .iter()
+            .find_map(|requested| {
+                RelativeLocale::from_request(requested).map(|(locale, base)| {
+                    (locale, base, relative_time::requested_numbering(requested))
+                })
+            })
+            .unwrap_or((RelativeLocale::English, "en-US".to_owned(), None));
+        let extension_numbering =
+            requested_numbering.filter(|n| relative_time::numbering_digits(n).is_some());
+        let supported_option = numbering_option
+            .as_deref()
+            .filter(|n| relative_time::numbering_digits(n).is_some());
+        let numbering = supported_option
+            .or(extension_numbering)
+            .unwrap_or("latn")
+            .to_owned();
+        if extension_numbering.is_some_and(|n| n == numbering) {
+            resolved_locale.push_str("-u-nu-");
+            resolved_locale.push_str(&numbering);
+        }
+        let style = match self.intl_string_option(dom, &options, "style")?.as_deref() {
+            None | Some("long") => RelativeStyle::Long,
+            Some("short") => RelativeStyle::Short,
+            Some("narrow") => RelativeStyle::Narrow,
+            _ => return Err(self.range_error("Invalid relative time style")),
+        };
+        let auto = match self
+            .intl_string_option(dom, &options, "numeric")?
+            .as_deref()
+        {
+            None | Some("always") => false,
+            Some("auto") => true,
+            _ => return Err(self.range_error("Invalid relative time numeric")),
+        };
+        Ok(RelativeOptions {
+            locale,
+            resolved_locale,
+            style,
+            auto,
+            numbering,
+        })
+    }
+
     fn intl_locale(&mut self, dom: &mut Dom, locales: Option<&JsValue>) -> Result<String, JsError> {
         // Validate and canonicalize the request, then report the locale whose
         // data is actually used. There is no non-English formatter to resolve
@@ -535,46 +713,52 @@ impl JsRuntime {
         dom: &mut Dom,
         locales: Option<&JsValue>,
     ) -> Result<Vec<String>, JsError> {
+        let mut result = Vec::new();
         let Some(locales) = locales else {
-            return Ok(Vec::new());
+            return Ok(result);
         };
-        let raw = match locales {
-            JsValue::Undefined => return Ok(Vec::new()),
-            JsValue::String(text) => vec![text.to_lossy()],
-            JsValue::Object(object) => {
-                let length_value = self.get_member(dom, *object, "length")?;
+        match locales {
+            JsValue::Undefined => {}
+            JsValue::String(text) => self.intl_append_locale(&mut result, &text.to_lossy())?,
+            other => {
+                let object = self.to_object(other)?;
+                let length_value = self.get_member(dom, object, "length")?;
                 let length = self.to_number_value(dom, &length_value)?;
                 if length.is_nan() || length <= 0.0 {
-                    return Ok(Vec::new());
+                    return Ok(result);
                 }
                 if !length.is_finite() || length > 4_096.0 {
                     return Err(self.range_error("locales is too long"));
                 }
-                let length = length.trunc() as usize;
-                let mut values = Vec::with_capacity(length);
-                for index in 0..length {
-                    let value = self.get_member(dom, *object, &index.to_string())?;
+                for index in 0..length.trunc() as usize {
+                    let name = index.to_string();
+                    if !self.has_property_value(dom, object, &PropertyName::String(name.clone()))? {
+                        continue;
+                    }
+                    let value = self.get_member(dom, object, &name)?;
+                    if !matches!(value, JsValue::String(_) | JsValue::Object(_)) {
+                        return Err(JsError::type_error(
+                            "Intl locale entries must be strings or objects",
+                        ));
+                    }
                     let text = self.to_string_value(dom, &value)?;
-                    values.push(text.to_lossy());
+                    // Canonicalize each entry immediately; a malformed tag must
+                    // throw before reading a later array-like property.
+                    self.intl_append_locale(&mut result, &text.to_lossy())?;
                 }
-                values
-            }
-            _ => {
-                return Err(JsError::type_error(
-                    "Intl locales must be a string or an array of strings",
-                ));
-            }
-        };
-        let mut result = Vec::with_capacity(raw.len());
-        for locale in raw {
-            let Some(canonical) = canonicalize_locale(&locale) else {
-                return Err(self.range_error(&format!("Invalid language tag: {locale}")));
-            };
-            if !result.contains(&canonical) {
-                result.push(canonical);
             }
         }
         Ok(result)
+    }
+
+    fn intl_append_locale(&mut self, locales: &mut Vec<String>, raw: &str) -> Result<(), JsError> {
+        let Some(canonical) = canonicalize_locale(raw) else {
+            return Err(self.range_error(&format!("Invalid language tag: {raw}")));
+        };
+        if !locales.contains(&canonical) {
+            locales.push(canonical);
+        }
+        Ok(())
     }
 
     fn intl_options_object(value: Option<&JsValue>) -> Result<Option<JsValue>, JsError> {
@@ -753,8 +937,37 @@ impl JsRuntime {
         locales: Option<&JsValue>,
         options: Option<&JsValue>,
     ) -> Result<NumberFormatOptions, JsError> {
-        let locale = self.intl_locale(dom, locales)?;
+        let requested = self.intl_canonicalize_locale_list(dom, locales)?;
         let options = Self::intl_options_object(options)?;
+        let numbering_option = self.intl_string_option(dom, &options, "numberingSystem")?;
+        if numbering_option.as_ref().is_some_and(|numbering| {
+            !numbering.split('-').all(|part| {
+                (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+        }) {
+            return Err(self.range_error("Invalid numberingSystem"));
+        }
+        let request = requested
+            .iter()
+            .find(|locale| locale.as_str() == "en" || locale.starts_with("en-"));
+        let mut locale = if request.is_some_and(|r| r == "en" || r.starts_with("en-u-")) {
+            "en".to_owned()
+        } else {
+            "en-US".to_owned()
+        };
+        let extension = request
+            .and_then(|r| relative_time::requested_numbering(r))
+            .filter(|n| relative_time::numbering_digits(n).is_some());
+        let numbering = numbering_option
+            .as_deref()
+            .filter(|n| relative_time::numbering_digits(n).is_some())
+            .or(extension)
+            .unwrap_or("latn")
+            .to_owned();
+        if extension.is_some_and(|n| n == numbering) {
+            locale.push_str("-u-nu-");
+            locale.push_str(&numbering);
+        }
         let style = self
             .intl_string_option(dom, &options, "style")?
             .unwrap_or_else(|| "decimal".to_owned());
@@ -905,6 +1118,7 @@ impl JsRuntime {
             };
         Ok(NumberFormatOptions {
             locale,
+            numbering,
             style,
             notation,
             use_grouping,
@@ -1187,7 +1401,10 @@ impl JsRuntime {
             }
             IntlValue::NumberFormat(options) => {
                 set!("locale", JsValue::String(options.locale.clone().into()));
-                set!("numberingSystem", JsValue::String("latn".into()));
+                set!(
+                    "numberingSystem",
+                    JsValue::String(options.numbering.clone().into())
+                );
                 let style = match &options.style {
                     NumberStyle::Decimal => "decimal",
                     NumberStyle::Percent => "percent",
@@ -1324,6 +1541,21 @@ impl JsRuntime {
                 };
                 let array = self.create_array_from_values(&categories)?;
                 set!("pluralCategories", JsValue::Object(array));
+            }
+            IntlValue::RelativeTimeFormat(options) => {
+                set!(
+                    "locale",
+                    JsValue::String(options.resolved_locale.clone().into())
+                );
+                set!("style", JsValue::String(options.style.name().into()));
+                set!(
+                    "numeric",
+                    JsValue::String(if options.auto { "auto" } else { "always" }.into())
+                );
+                set!(
+                    "numberingSystem",
+                    JsValue::String(options.numbering.clone().into())
+                );
             }
             IntlValue::Segmenter(options) => {
                 set!("locale", JsValue::String(options.locale.clone().into()));
@@ -1671,7 +1903,11 @@ impl Realm {
             self.install_intl_tag(prototype, &tag);
             self.install_intl_static(
                 constructor,
-                IntlOp::SupportedLocalesOf,
+                if kind == IntlKind::RelativeTimeFormat {
+                    IntlOp::RelativeSupportedLocalesOf
+                } else {
+                    IntlOp::SupportedLocalesOf
+                },
                 "supportedLocalesOf",
                 1,
             );
@@ -1727,6 +1963,21 @@ impl Realm {
             IntlKind::PluralRules => {
                 self.install_intl_method(prototype, IntlOp::PluralRulesSelect, "select", 1);
                 self.install_intl_method(prototype, IntlOp::ResolvedOptions, "resolvedOptions", 0);
+            }
+            IntlKind::RelativeTimeFormat => {
+                self.install_intl_method(prototype, IntlOp::RelativeFormat, "format", 2);
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::RelativeFormatToParts,
+                    "formatToParts",
+                    2,
+                );
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::RelativeResolvedOptions,
+                    "resolvedOptions",
+                    0,
+                );
             }
             IntlKind::Segmenter => {
                 self.install_intl_method(prototype, IntlOp::SegmenterSegment, "segment", 1);
@@ -2103,6 +2354,7 @@ fn number_format_parts(options: &NumberFormatOptions, value: f64) -> Vec<(String
     if matches!(options.style, NumberStyle::Percent) {
         parts.push(("percentSign".to_owned(), "%".to_owned()));
     }
+    relative_time::localize_number_parts(&options.numbering, &mut parts);
     parts
 }
 
@@ -2202,7 +2454,6 @@ fn segment_string(input: &JsString, granularity: Granularity) -> Vec<IntlSegment
 /// structural one: it rejects malformed subtags and canonicalizes case, but
 /// does not carry the IANA registry's deprecated-tag replacements.
 fn canonicalize_locale(raw: &str) -> Option<String> {
-    let raw = raw.trim();
     if raw.is_empty() {
         return None;
     }
@@ -2234,6 +2485,7 @@ fn canonicalize_locale(raw: &str) -> Option<String> {
     }
     let mut seen_extension = false;
     let mut singletons = Vec::new();
+    let mut variants = Vec::new();
     while index < rest.len() {
         let tag = rest[index];
         if tag.len() == 1 {
@@ -2281,8 +2533,13 @@ fn canonicalize_locale(raw: &str) -> Option<String> {
             }
             seen_extension = true;
         } else if !seen_extension && is_variant(tag) {
+            let variant = tag.to_ascii_lowercase();
+            if variants.contains(&variant) {
+                return None;
+            }
             output.push('-');
-            output.push_str(&tag.to_ascii_lowercase());
+            output.push_str(&variant);
+            variants.push(variant);
             index += 1;
         } else {
             return None;
@@ -2330,6 +2587,134 @@ mod tests {
         ok(&format!(
             "try {{ {source}; 'no error' }} catch (e) {{ e.name }}"
         ))
+    }
+
+    #[test]
+    fn relative_time_formats_supported_languages_and_styles() {
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('en').format(-1,'days')"),
+            "1 day ago"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('en',{style:'narrow'}).format(-0,'seconds')"),
+            "0s ago"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('en',{numeric:'auto'}).format(-1,'day')"),
+            "yesterday"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('zh-CN').format(-3,'minute')"),
+            "3分钟前"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('zh-CN',{numeric:'auto'}).format(2,'day')"),
+            "后天"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('zh-Hant',{numeric:'auto'}).format(-2,'day')"),
+            "前天"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('zh-TW').format(1.5,'hour')"),
+            "1.5 小時後"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat(['fr','zh-Hans']).resolvedOptions().locale"),
+            "zh-Hans"
+        );
+        assert_eq!(
+            ok(
+                "Intl.RelativeTimeFormat.supportedLocalesOf(['fr','en-US','zh-CN','zh-TW']).join(',')"
+            ),
+            "en-US,zh-CN,zh-TW"
+        );
+    }
+
+    #[test]
+    fn relative_time_parts_numbering_and_brand_checks() {
+        assert_eq!(
+            ok(
+                "new Intl.RelativeTimeFormat('en').formatToParts(-1234.5,'weeks').map(p=>p.type+':'+p.value+':'+(p.unit||'')).join('|')"
+            ),
+            "integer:1:week|group:,:week|integer:234:week|decimal:.:week|fraction:5:week|literal: weeks ago:"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.RelativeTimeFormat('zh-CN',{numeric:'auto'}).formatToParts(0,'day').map(p=>p.type+':'+p.value+':'+(p.unit||'')).join('|')"
+            ),
+            "literal:今天:"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('en-u-nu-arab').format(1234.5,'day')"),
+            "in ١٬٢٣٤٫٥ days"
+        );
+        assert_eq!(
+            ok("new Intl.NumberFormat('en-US-u-nu-arab').format(1234.5)"),
+            "١٬٢٣٤٫٥"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.RelativeTimeFormat('en-u-nu-deva',{numberingSystem:'latn'}).resolvedOptions().locale"
+            ),
+            "en"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.RelativeTimeFormat('en-u-nu-arab',{numberingSystem:'invalid'}).resolvedOptions().numberingSystem"
+            ),
+            "arab"
+        );
+        assert_eq!(error_name("Intl.RelativeTimeFormat()"), "TypeError");
+        assert_eq!(
+            error_name("new Intl.RelativeTimeFormat().format(Infinity,'day')"),
+            "RangeError"
+        );
+        assert_eq!(
+            error_name("new Intl.RelativeTimeFormat().format(1,'DAY')"),
+            "RangeError"
+        );
+        assert_eq!(
+            error_name(
+                "Intl.RelativeTimeFormat.prototype.resolvedOptions.call(new Intl.NumberFormat())"
+            ),
+            "TypeError"
+        );
+        assert_eq!(
+            error_name("Intl.RelativeTimeFormat.prototype.format.call({},1,'year')"),
+            "TypeError"
+        );
+    }
+
+    #[test]
+    fn relative_time_uses_new_target_prototype() {
+        assert_eq!(
+            ok(
+                "function R(){}; Object.getPrototypeOf(Reflect.construct(Intl.RelativeTimeFormat, [], R)) === R.prototype"
+            ),
+            "true"
+        );
+        assert_eq!(
+            error_name(
+                "Intl.NumberFormat.prototype.resolvedOptions.call(new Intl.RelativeTimeFormat())"
+            ),
+            "TypeError"
+        );
+    }
+
+    #[test]
+    fn intl_canonical_locale_array_like_and_variant_errors() {
+        assert_eq!(
+            ok("Intl.getCanonicalLocales({0:'en',2:'zh-CN',length:3}).join(',')"),
+            "en,zh-CN"
+        );
+        assert_eq!(ok("Intl.getCanonicalLocales(12).length"), "0");
+        assert_eq!(error_name("Intl.getCanonicalLocales([null])"), "TypeError");
+        assert_eq!(
+            error_name("Intl.getCanonicalLocales('de-gregory-gregory')"),
+            "RangeError"
+        );
+        assert_eq!(error_name("Intl.getCanonicalLocales(' en')"), "RangeError");
     }
 
     #[test]
