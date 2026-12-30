@@ -342,6 +342,52 @@ fn absolute_box_with_top_and_bottom_stretches_to_the_containing_block() {
 }
 
 #[test]
+fn inset_anchored_inline_absolute_uses_final_auto_height_padding_box() {
+    for display in ["inline", "inline-block", "inline-flex"] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id=profile><button id=hit></button><div id=content></div></div></body>",
+            &format!(
+                "html,body,div{{display:block;margin:0}} *{{box-sizing:border-box}} \
+                 #profile{{position:relative;width:284px;min-height:36px;padding:6px}} \
+                 #hit{{display:{display};position:absolute;inset:0;border:0;padding:0}} #content{{height:40px}}"
+            ),
+            400.0,
+        );
+        let profile = fragment(&layout, find(&output.dom, "#profile")).rect;
+        let hit = fragment(&layout, find(&output.dom, "#hit")).rect;
+        assert_eq!(profile.size.height, 52.0, "{display}");
+        assert_eq!(hit, profile, "{display}");
+    }
+}
+
+#[test]
+fn fully_inset_absolute_inline_does_not_split_the_surrounding_line() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=host><span id=before>A</span><span id=overlay></span><span id=after>B</span></div></body>",
+        "html,body,div{display:block;margin:0} span{display:inline} #host{position:relative;width:180px;padding:5px} \
+         #overlay{display:inline-flex;position:absolute;inset:0}",
+        400.0,
+    );
+    let host = fragment(&layout, find(&output.dom, "#host")).rect;
+    let overlay = fragment(&layout, find(&output.dom, "#overlay")).rect;
+    assert_eq!(overlay, host);
+    let text_rect = |expected| {
+        layout
+            .fragments
+            .iter()
+            .find_map(|fragment| match &fragment.kind {
+                FragmentKind::Text(text) if text.text == expected => Some(fragment.rect),
+                _ => None,
+            })
+            .expect("surrounding text remains in the line")
+    };
+    let before = text_rect("A");
+    let after = text_rect("B");
+    assert_eq!(before.origin.y, after.origin.y);
+    assert!(after.origin.x > before.origin.x);
+}
+
+#[test]
 fn growing_column_item_gives_absolute_children_its_final_height() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='form'><div id='main'><div id='abs'></div></div></div></body>",

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use render_css::computed::ComputedStyle;
 use render_css::properties::{
-    Display, DisplayBox, DisplayInside, DisplayInternal, DisplayOutside, Float, Position,
-    TypedPropertyValue,
+    AutoLengthPercentage, Display, DisplayBox, DisplayInside, DisplayInternal, DisplayOutside,
+    Float, Position, TypedPropertyValue,
 };
 use render_css::pseudo::{self, PseudoElement};
 use render_dom::{Dom, DomRevision, Namespace, NodeId, NodeKind};
@@ -689,6 +689,34 @@ impl Builder<'_> {
                 };
                 if independent_children {
                     *anonymous = None;
+                    self.append_child(format_parent, id);
+                } else if parent_accepts_inline
+                    && inline_level
+                    && crate::solver::resolve::position(Some(style)) == Position::Absolute
+                    && ["top", "right", "bottom", "left"].iter().all(|inset| {
+                        matches!(
+                            style.typed(inset),
+                            Some(TypedPropertyValue::Inset(
+                                AutoLengthPercentage::LengthPercentage(_)
+                            ))
+                        )
+                    })
+                    && self.get(format_parent).is_some_and(|parent| {
+                        let parent_style = parent
+                            .style_source
+                            .and_then(|source| self.styles.get(&source));
+                        crate::solver::resolve::position(parent_style) != Position::Static
+                            || render_css::positioning::establishes_fixed_containing_block(
+                                parent_style,
+                            )
+                    })
+                {
+                    // An inset-anchored absolute child needs neither axis of
+                    // its hypothetical inline static position. Keep it at its
+                    // positioning parent, outside the anonymous inline run,
+                    // so block layout resolves its insets against the *final*
+                    // padding box, after the in-flow content established its
+                    // auto height. Do not end the surrounding inline run.
                     self.append_child(format_parent, id);
                 } else if parent_accepts_inline && inline_level {
                     self.append_with_anonymous_if_needed(
