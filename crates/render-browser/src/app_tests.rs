@@ -1897,6 +1897,95 @@ fn a_settled_image_applies_before_the_rest_of_its_batch() {
 }
 
 #[test]
+fn held_canonical_image_decode_keeps_input_responsive_and_rechecks_source_after_decode() {
+    // Independently generated red 2x2 and green 3x3 PNGs.
+    const RED: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGPcwqXBwMDAxMDAwMDAAAALfgDqOflJPQAAAABJRU5ErkJggg==";
+    const GREEN: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAIAAADZSiLoAAAAF0lEQVR4nGPkWqXBwMDAwMDAxAADCBYAGGoA4sjU4A0AAAAASUVORK5CYII=";
+    let html = format!("<title>Held</title><img id=photo src='{RED}'>");
+    let (mut app, tab) = headless_app_with(&html);
+    let (entered, did_enter) = std::sync::mpsc::channel();
+    let (release, do_release) = std::sync::mpsc::channel();
+    let (event, events) = std::sync::mpsc::channel();
+    let wake = render_net::CompletionWake::new(move || {
+        let _ = event.send(());
+    });
+    app.image_decoder =
+        crate::app::image_decoder::ImageDecoder::with_test_gate(wake.clone(), entered, do_release);
+    app.pages.get_mut(&tab).unwrap().styles_resolved = true;
+    app.start_classic_scripts(tab);
+    app.start_images(tab);
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.poll_network();
+        if did_enter.try_recv().is_ok() {
+            break;
+        }
+        assert!(Instant::now() < end, "canonical decoder never started");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let photo = find_id(app.pages[&tab].page.document().dom(), "photo");
+    assert_eq!(
+        app.pages[&tab].page.document().dom().image_state(photo),
+        render_core::dom::ImageLoadState::Pending
+    );
+    assert!(
+        app.pages
+            .get_mut(&tab)
+            .unwrap()
+            .fire_load_when_settled()
+            .is_none()
+    );
+    // Drive the actual shell address shortcut/IME handler while the decoder
+    // is held; the window thread cannot have performed the held CPU job.
+    app.modifiers = browser_primary();
+    app.handle_keyboard(&pressed_character("l"));
+    app.modifiers = ModifiersState::empty();
+    app.handle_address_ime_commit("image-probe");
+    assert_eq!(app.editor.text(), "image-probe");
+    app.pages
+        .get_mut(&tab)
+        .unwrap()
+        .page
+        .document_mut()
+        .dom_mut()
+        .set_attribute(photo, "src", GREEN)
+        .unwrap();
+    release.send(()).unwrap();
+    events.recv_timeout(Duration::from_secs(10)).unwrap();
+    wake.begin_drain();
+    app.poll_network();
+    // Old pixels cannot be installed or reported as a broken new source.
+    assert!(app.pages[&tab].images.is_empty());
+    assert_eq!(app.pages[&tab].image_errors, 0);
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        app.poll_network();
+        let page = &app.pages[&tab];
+        if page.pending_images.is_none() {
+            assert_eq!(
+                page.page.document().dom().image_state(photo),
+                render_core::dom::ImageLoadState::Loaded {
+                    width: 3,
+                    height: 3
+                }
+            );
+            assert_eq!(page.images.len(), 1);
+            assert_eq!(page.image_errors, 0);
+            let image = &page
+                .images
+                .get_for_node(photo)
+                .expect("replacement pixels")
+                .image;
+            assert_eq!(image.pixel(0, 0), Some(Color::rgb(10, 170, 40)));
+            assert_eq!(image.intrinsic_size(), (3, 3));
+            break;
+        }
+        assert!(Instant::now() < end, "replacement image did not settle");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
 fn an_image_whose_load_fails_fires_error_at_its_element() {
     let (mut app, tab) = headless_app_with("<img id=photo src=https://example.test/a.png>");
     {
@@ -3095,6 +3184,10 @@ fn headless_app_with_render_worker_and_network(
         storage: crate::profile::ProfileStorage::open(None),
         pending_fetches: Vec::new(),
         compiler: crate::app::compiler::ScriptCompiler::default(),
+        image_decoder: crate::app::image_decoder::ImageDecoder::new(
+            render_net::CompletionWake::default(),
+        ),
+        last_image_decode_tab: None,
         disk_cache: None,
         pending_disk_clear: None,
         cache_clear_state: CacheClearUiState::Ready,

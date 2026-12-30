@@ -161,7 +161,7 @@ impl PreparedResources {
         response: &FetchResponse,
         format: ImageFormat,
         limits: ImageLimits,
-    ) -> Option<DecodedImage> {
+    ) -> Option<Arc<DecodedImage>> {
         if limits != ImageLimits::default() {
             return None;
         }
@@ -169,7 +169,7 @@ impl PreparedResources {
             response,
             |p| matches!(p, Product::Image(f, _) if *f == format),
         )? {
-            Product::Image(_, image) => Some(Arc::unwrap_or_clone(image)),
+            Product::Image(_, image) => Some(image),
             _ => None,
         }
     }
@@ -1833,10 +1833,15 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert!(prepared.take_css(&css).is_some());
+        let preview = prepared
+            .preview_image_exact(&image)
+            .expect("exact preview pixels");
+        let adopted = prepared
+            .take_image(&image, ImageFormat::Png, ImageLimits::default())
+            .expect("canonical decode product");
         assert!(
-            prepared
-                .take_image(&image, ImageFormat::Png, ImageLimits::default())
-                .is_some()
+            Arc::ptr_eq(&preview, &adopted),
+            "adoption must not copy RGBA"
         );
         assert!(prepared.take_script(&code, false, &limits).is_some());
         assert_eq!(prepared.ready_counts(), (0, 0, 0));

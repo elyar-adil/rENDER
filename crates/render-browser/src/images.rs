@@ -5,6 +5,7 @@
 //! perform GUI work and it never disables TLS verification.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use render_core::css::computed::ComputedStyle;
 use render_core::document::Document;
@@ -443,10 +444,88 @@ pub fn apply_image_batch_prepared(
     application
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "one response walks status, format, fallback and storage in order"
-)]
+/// Immutable, fully validated image product. No document or image store is
+/// accessed by the decoding phase, so it can run independently of the UI.
+struct DecodedResponse {
+    final_url: Url,
+    format: ImageFormat,
+    encoded_bytes: usize,
+    image: Arc<DecodedImage>,
+}
+
+/// One result prepared off the document thread. Its source key is carried
+/// with the pixels and must be checked again against the live document.
+pub struct PreparedImageResult {
+    resource: ImageFetch,
+    decoded: Option<DecodedResponse>,
+    diagnostics: Vec<ImageResourceDiagnostic>,
+}
+
+/// Validate and decode one settled response without accessing document state.
+#[must_use]
+pub fn prepare_image_result(
+    resource: ImageFetch,
+    result: FetchResult,
+    limits: ImageLimits,
+    prepared: &crate::pipeline::PreparedResources,
+) -> PreparedImageResult {
+    let mut diagnostics = Vec::new();
+    let decoded = match result {
+        Ok(response) => decode_response(&resource, response, limits, &mut diagnostics, prepared),
+        Err(error) => {
+            diagnostics.push(resource_diagnostic(
+                &resource,
+                ImageDiagnosticSeverity::Error,
+                ImageResourceDiagnosticCode::Transport,
+                format!("image transfer failed: {error}"),
+            ));
+            None
+        }
+    };
+    PreparedImageResult {
+        resource,
+        decoded,
+        diagnostics,
+    }
+}
+
+/// Admit prepared pixels only after the current source is independently
+/// revalidated. A stale result never changes the live image or fires errors.
+#[must_use]
+pub fn apply_prepared_image_result(
+    document: &Document,
+    plan: &ImageFetchPlan,
+    result: PreparedImageResult,
+    images: &mut ImageResources,
+    limits: ImageLimits,
+) -> ImageBatchApplication {
+    let mut application = ImageBatchApplication {
+        plan_revision: plan.revision,
+        applied_revision: document.dom().revision(),
+        loaded: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    let PreparedImageResult {
+        resource,
+        decoded,
+        diagnostics,
+    } = result;
+    if !image_key_is_current(document.dom(), &plan.document_url, &resource.key) {
+        application.diagnostics.push(resource_diagnostic(
+            &resource,
+            ImageDiagnosticSeverity::Warning,
+            ImageResourceDiagnosticCode::StaleSource,
+            "image response ignored because img src or document base changed".to_owned(),
+        ));
+        return application;
+    }
+    application.diagnostics = diagnostics;
+    if let Some(decoded) = decoded {
+        store_decoded_response(&resource, decoded, images, limits, &mut application);
+    }
+    application
+}
+
 fn apply_response(
     resource: &ImageFetch,
     response: FetchResponse,
@@ -455,8 +534,31 @@ fn apply_response(
     application: &mut ImageBatchApplication,
     prepared: &crate::pipeline::PreparedResources,
 ) {
+    let Some(decoded) = decode_response(
+        resource,
+        response,
+        limits,
+        &mut application.diagnostics,
+        prepared,
+    ) else {
+        return;
+    };
+    store_decoded_response(resource, decoded, images, limits, application);
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one response walks status, format, fallback and decode in order"
+)]
+fn decode_response(
+    resource: &ImageFetch,
+    response: FetchResponse,
+    limits: ImageLimits,
+    diagnostics: &mut Vec<ImageResourceDiagnostic>,
+    prepared: &crate::pipeline::PreparedResources,
+) -> Option<DecodedResponse> {
     if response.requested_url != resource.key.requested_url {
-        application.diagnostics.push(resource_diagnostic(
+        diagnostics.push(resource_diagnostic(
             resource,
             ImageDiagnosticSeverity::Error,
             ImageResourceDiagnosticCode::UnexpectedResponseUrl,
@@ -465,10 +567,10 @@ fn apply_response(
                 response.requested_url, resource.key.requested_url
             ),
         ));
-        return;
+        return None;
     }
     if !response.status.is_success() {
-        application.diagnostics.push(resource_diagnostic(
+        diagnostics.push(resource_diagnostic(
             resource,
             ImageDiagnosticSeverity::Error,
             ImageResourceDiagnosticCode::HttpStatus,
@@ -477,7 +579,7 @@ fn apply_response(
                 response.status.as_u16()
             ),
         ));
-        return;
+        return None;
     }
     let sniffed_format = sniff_image_format(&response.body);
     let declared_format = response
@@ -494,35 +596,29 @@ fn apply_response(
         && !looks_like_svg(&response.body)
         && response.body.len() <= 4096
     {
-        store_placeholder(
+        return decode_placeholder(
             resource,
             response.final_url,
             declared_format.unwrap_or(ImageFormat::Png),
             1,
             1,
-            images,
-            limits,
-            application,
-            ImageResourceDiagnosticCode::PlaceholderFallback,
+            diagnostics,
             "image response has no supported signature; inserted a transparent placeholder",
         );
-        return;
     }
-    let Some(format) = resolve_image_format(
+    let format = resolve_image_format(
         resource,
         response.content_type.as_ref(),
         sniffed_format,
-        application,
-    ) else {
-        return;
-    };
+        diagnostics,
+    )?;
     if format != ImageFormat::Svg && sniffed_format != Some(format) {
         // Bytes contradicting a *supported* declared type stay a hard error
         // (corrupted transfer, wrong asset). An unsupported declared type
         // already fell back to the sniffed format above; the bytes are the
         // only source of truth at that point.
         if declared_supported {
-            application.diagnostics.push(resource_diagnostic(
+            diagnostics.push(resource_diagnostic(
                 resource,
                 ImageDiagnosticSeverity::Error,
                 ImageResourceDiagnosticCode::ContentTypeMismatch,
@@ -534,13 +630,13 @@ fn apply_response(
                         .map_or("unknown", |content_type| content_type.media_type.as_str())
                 ),
             ));
-            return;
+            return None;
         }
     }
-    let decoded = match prepared
-        .take_image(&response, format, limits)
-        .map_or_else(|| decode_image(&response.body, format, limits), Ok)
-    {
+    let decoded = match prepared.take_image(&response, format, limits).map_or_else(
+        || decode_image(&response.body, format, limits).map(Arc::new),
+        Ok,
+    ) {
         Ok(decoded) => decoded,
         Err(error) => {
             // Bing and other sites probe AVIF support with a tiny, truncated
@@ -551,40 +647,51 @@ fn apply_response(
                 && is_tiny_avif_probe(resource, &response.body)
                 && let Some((width, height)) = avif_probe_size(&response.body)
             {
-                store_placeholder(
+                return decode_placeholder(
                     resource,
                     response.final_url,
                     format,
                     width,
                     height,
-                    images,
-                    limits,
-                    application,
-                    ImageResourceDiagnosticCode::PlaceholderFallback,
+                    diagnostics,
                     "truncated AVIF capability probe; inserted a transparent placeholder",
                 );
-                return;
             }
-            application.diagnostics.push(resource_diagnostic(
+            diagnostics.push(resource_diagnostic(
                 resource,
                 ImageDiagnosticSeverity::Error,
                 ImageResourceDiagnosticCode::Decode,
                 error.to_string(),
             ));
-            return;
+            return None;
         }
     };
-    let (width, height) = decoded.intrinsic_size();
-    match images.insert(resource.key.clone(), decoded, limits) {
+    Some(DecodedResponse {
+        final_url: response.final_url,
+        format,
+        encoded_bytes: response.body.len(),
+        image: decoded,
+    })
+}
+
+fn store_decoded_response(
+    resource: &ImageFetch,
+    decoded: DecodedResponse,
+    images: &mut ImageResources,
+    limits: ImageLimits,
+    application: &mut ImageBatchApplication,
+) {
+    let (width, height) = decoded.image.intrinsic_size();
+    match images.insert_shared(resource.key.clone(), decoded.image, limits) {
         Ok(resource_id) => application.loaded.push(LoadedImageMetadata {
             source_order: resource.source_order,
             owner: resource.key.owner,
             source: resource.key.source,
             requested_url: resource.key.requested_url.clone(),
-            final_url: response.final_url,
+            final_url: decoded.final_url,
             resource_id,
-            format,
-            encoded_bytes: response.body.len(),
+            format: decoded.format,
+            encoded_bytes: decoded.encoded_bytes,
             width,
             height,
         }),
@@ -624,56 +731,36 @@ fn avif_probe_size(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width, height))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn store_placeholder(
+fn decode_placeholder(
     resource: &ImageFetch,
     final_url: Url,
     format: ImageFormat,
     width: u32,
     height: u32,
-    images: &mut ImageResources,
-    limits: ImageLimits,
-    application: &mut ImageBatchApplication,
-    code: ImageResourceDiagnosticCode,
+    diagnostics: &mut Vec<ImageResourceDiagnostic>,
     message: &str,
-) {
-    application.diagnostics.push(resource_diagnostic(
+) -> Option<DecodedResponse> {
+    diagnostics.push(resource_diagnostic(
         resource,
         ImageDiagnosticSeverity::Warning,
-        code,
+        ImageResourceDiagnosticCode::PlaceholderFallback,
         message.to_owned(),
     ));
     let bytes = vec![0_u8; width as usize * height as usize * 4];
-    let Ok(decoded) = DecodedImage::from_rgba8(width, height, &bytes) else {
-        return;
-    };
-    match images.insert(resource.key.clone(), decoded, limits) {
-        Ok(resource_id) => application.loaded.push(LoadedImageMetadata {
-            source_order: resource.source_order,
-            owner: resource.key.owner,
-            source: resource.key.source,
-            requested_url: resource.key.requested_url.clone(),
-            final_url,
-            resource_id,
-            format,
-            encoded_bytes: 0,
-            width,
-            height,
-        }),
-        Err(error) => application.diagnostics.push(resource_diagnostic(
-            resource,
-            ImageDiagnosticSeverity::Error,
-            ImageResourceDiagnosticCode::Store,
-            error.to_string(),
-        )),
-    }
+    let decoded = DecodedImage::from_rgba8(width, height, &bytes).ok()?;
+    Some(DecodedResponse {
+        final_url,
+        format,
+        encoded_bytes: 0,
+        image: Arc::new(decoded),
+    })
 }
 
 fn resolve_image_format(
     resource: &ImageFetch,
     content_type: Option<&render_net::ContentType>,
     sniffed_format: Option<ImageFormat>,
-    application: &mut ImageBatchApplication,
+    diagnostics: &mut Vec<ImageResourceDiagnostic>,
 ) -> Option<ImageFormat> {
     let Some(content_type) = content_type else {
         let Some(sniffed_format) = sniffed_format else {
@@ -686,7 +773,7 @@ fn resolve_image_format(
             {
                 return Some(ImageFormat::Svg);
             }
-            application.diagnostics.push(resource_diagnostic(
+            diagnostics.push(resource_diagnostic(
                 resource,
                 ImageDiagnosticSeverity::Error,
                 ImageResourceDiagnosticCode::MissingContentType,
@@ -695,7 +782,7 @@ fn resolve_image_format(
             ));
             return None;
         };
-        application.diagnostics.push(resource_diagnostic(
+        diagnostics.push(resource_diagnostic(
             resource,
             ImageDiagnosticSeverity::Warning,
             ImageResourceDiagnosticCode::MissingContentType,
@@ -714,7 +801,7 @@ fn resolve_image_format(
         if let Some(sniffed_format) = sniffed_format
             && sniffed_format != declared_format
         {
-            application.diagnostics.push(resource_diagnostic(
+            diagnostics.push(resource_diagnostic(
                 resource,
                 ImageDiagnosticSeverity::Warning,
                 ImageResourceDiagnosticCode::ContentTypeMismatch,
@@ -731,7 +818,7 @@ fn resolve_image_format(
     if is_generic_binary_media_type(&content_type.media_type)
         && let Some(sniffed_format) = sniffed_format
     {
-        application.diagnostics.push(resource_diagnostic(
+        diagnostics.push(resource_diagnostic(
             resource,
             ImageDiagnosticSeverity::Warning,
             ImageResourceDiagnosticCode::UnsupportedContentType,
@@ -747,7 +834,7 @@ fn resolve_image_format(
     // (common CDNs label SVG/PNG URLs inconsistently) decodes by content:
     // browsers honor the actual bytes over a wrong label.
     if let Some(sniffed_format) = sniffed_format {
-        application.diagnostics.push(resource_diagnostic(
+        diagnostics.push(resource_diagnostic(
             resource,
             ImageDiagnosticSeverity::Warning,
             ImageResourceDiagnosticCode::UnsupportedContentType,
@@ -759,7 +846,7 @@ fn resolve_image_format(
         ));
         return Some(sniffed_format);
     }
-    application.diagnostics.push(resource_diagnostic(
+    diagnostics.push(resource_diagnostic(
         resource,
         ImageDiagnosticSeverity::Error,
         ImageResourceDiagnosticCode::UnsupportedContentType,

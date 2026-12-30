@@ -96,9 +96,13 @@ use render_browser::images::ImageDiagnosticSeverity;
 use render_browser::images::ImageFetchPlan;
 #[cfg(test)]
 use render_browser::images::apply_image_batch;
+#[cfg(test)]
 use render_browser::images::apply_image_batch_prepared;
 use render_browser::images::plan_images_with_styles_and_context;
 use render_browser::images::{IMAGE_ACCEPT, ImageBatchApplication};
+use render_browser::images::{
+    PreparedImageResult, apply_prepared_image_result, prepare_image_result,
+};
 use render_browser::model::TabIntent;
 use render_browser::model::TabModel;
 use render_browser::model::{PageZoom, TabId};
@@ -157,6 +161,7 @@ use softbuffer::Context;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 pub(super) mod compiler;
+pub(super) mod image_decoder;
 mod menus;
 pub(super) mod page_turn_scheduler;
 
@@ -324,6 +329,8 @@ pub(super) struct BrowserApp {
     /// and the runtime's correlation id.
     pub(super) pending_fetches: Vec<PendingPageFetch>,
     pub(super) compiler: compiler::ScriptCompiler,
+    pub(super) image_decoder: image_decoder::ImageDecoder,
+    pub(super) last_image_decode_tab: Option<TabId>,
     pub(super) disk_cache: Option<DiskCacheWorker>,
     pub(super) pending_disk_clear: Option<DiskCacheOperationId>,
     pub(super) cache_clear_state: CacheClearUiState,
@@ -567,7 +574,9 @@ impl BrowserApp {
             cookies: ProfileCookies::open(profile_directory()),
             storage: ProfileStorage::open(profile_directory()),
             pending_fetches: Vec::new(),
-            compiler: compiler::ScriptCompiler::with_wake(completion_wake),
+            compiler: compiler::ScriptCompiler::with_wake(completion_wake.clone()),
+            image_decoder: image_decoder::ImageDecoder::new(completion_wake),
+            last_image_decode_tab: None,
             screenshot: None,
             stylesheet_errors: 0,
             stylesheet_warnings: 0,
@@ -3826,9 +3835,12 @@ impl BrowserApp {
         }
         let handle = self.submit_document_batch(id, requests, |_| ResourceKind::Image);
         if let Some(page) = self.pages.get_mut(&id) {
+            page.image_batch_serial = page.image_batch_serial.saturating_add(1);
             page.pending_images = Some(PendingImages {
                 plan,
                 handle,
+                serial: page.image_batch_serial,
+                decode: None,
                 since: Instant::now(),
                 stall_reported: false,
             });
@@ -3972,7 +3984,7 @@ impl BrowserApp {
         let mut completed_style_sheets = Vec::new();
         let mut completed_fonts = Vec::new();
         let mut completed_scripts = Vec::new();
-        let mut completed_images = Vec::new();
+        let mut decoded_images = Vec::new();
         let mut new_fetches: Vec<(TabId, PendingFetch)> = Vec::new();
         // Queue-full-parked requests retry from this polling pass: the
         // event loop must never block on submission, and a parked request
@@ -4060,13 +4072,22 @@ impl BrowserApp {
             }
             if let Some(pending) = page.pending_images.as_mut() {
                 pending.handle.retry_deferred(resubmit);
-                // Images are independent: apply every response that has
-                // arrived instead of holding pixels behind the slowest
-                // request in the batch. The batch stays installed until its
-                // last member settles, so later polling passes keep draining.
-                let ready = pending.handle.drain_ready();
-                if !ready.is_empty() {
-                    completed_images.push((*id, ready, pending.handle.is_complete()));
+                if let Some((indices, decode)) = pending.decode.as_ref() {
+                    let prepared = match decode.try_recv() {
+                        Ok(result) => Some(Ok(result)),
+                        Err(TryRecvError::Disconnected) => Some(Err(())),
+                        Err(TryRecvError::Empty) => None,
+                    };
+                    if let Some(prepared) = prepared {
+                        decoded_images.push((
+                            *id,
+                            page.document_serial,
+                            pending.serial,
+                            indices.clone(),
+                            prepared,
+                        ));
+                        pending.decode = None;
+                    }
                 }
             }
             for request in page.page.take_pending_fetch_requests() {
@@ -4135,14 +4156,85 @@ impl BrowserApp {
             let results = self.finish_cached_batch(completions);
             self.finish_classic_scripts(id, results);
         }
-        for (id, completions, complete) in completed_images {
-            let results = completions
+        for (id, serial, batch_serial, indices, prepared) in decoded_images {
+            match prepared {
+                Ok(decoded) => {
+                    self.finish_decoded_images(id, serial, batch_serial, &indices, decoded.results);
+                }
+                Err(()) => {
+                    self.finish_decoded_images(id, serial, batch_serial, &indices, Vec::new());
+                }
+            }
+        }
+        self.submit_next_image_decode();
+        self.schedule_navigation_preview();
+    }
+
+    /// Work-conserving round-robin admission of canonical responses. A tab
+    /// with thousands of thumbnails cannot starve a newly opened tab.
+    fn submit_next_image_decode(&mut self) {
+        if !self.image_decoder.available() {
+            return;
+        }
+        let mut ids: Vec<_> = self.pages.keys().copied().collect();
+        ids.sort_unstable_by_key(|id| id.as_u64());
+        if let Some(last) = self.last_image_decode_tab {
+            let next = ids.partition_point(|id| id.as_u64() <= last.as_u64());
+            ids.rotate_left(next);
+        }
+        for id in ids {
+            let Some(page) = self.pages.get_mut(&id) else {
+                continue;
+            };
+            let Some(pending) = page
+                .pending_images
+                .as_mut()
+                .filter(|pending| pending.decode.is_none())
+            else {
+                continue;
+            };
+            // Do not take ownership of any more transport responses while
+            // a canonical decode is running or waiting for application.
+            let completions = pending
+                .handle
+                .drain_ready_until(image_decoder::MAX_GROUP, |result| {
+                    image_decoder::coalescible_response(&result.result)
+                });
+            if completions.is_empty() {
+                continue;
+            }
+            let results: Vec<_> = completions
                 .into_iter()
                 .map(|(index, completion)| (index, self.finish_cached_fetch(completion)))
                 .collect();
-            self.finish_image_results(id, results, complete);
+            let Some(page) = self.pages.get_mut(&id) else {
+                continue;
+            };
+            let Some(pending) = page.pending_images.as_mut() else {
+                continue;
+            };
+            let (indices, inputs): (Vec<_>, Vec<_>) = results
+                .into_iter()
+                .filter_map(|(index, result)| {
+                    pending
+                        .plan
+                        .resources
+                        .get(index)
+                        .cloned()
+                        .map(|resource| (index, (resource, result)))
+                })
+                .unzip();
+            if indices.is_empty() {
+                continue;
+            }
+            pending.decode = Some((
+                indices,
+                self.image_decoder
+                    .submit(inputs, page.early.prepared.clone()),
+            ));
+            self.last_image_decode_tab = Some(id);
+            break;
         }
-        self.schedule_navigation_preview();
     }
 
     fn finish_pending_navigation(
@@ -4404,6 +4496,8 @@ impl BrowserApp {
         self.finish_image_application(id, &pending.plan, &application, true);
     }
 
+    /// Test-facing ordered subset path.
+    #[cfg(test)]
     /// Applies the subset of an in-flight image batch that has already
     /// settled. Each result keeps its index in the original plan.
     ///
@@ -4469,6 +4563,73 @@ impl BrowserApp {
             }
             return;
         };
+        self.finish_image_application(id, &subset, &application, complete);
+    }
+
+    fn finish_decoded_images(
+        &mut self,
+        id: TabId,
+        serial: u64,
+        batch_serial: u64,
+        indices: &[usize],
+        decoded: Vec<PreparedImageResult>,
+    ) {
+        let Some(page) = self
+            .pages
+            .get_mut(&id)
+            .filter(|page| page.document_serial == serial)
+        else {
+            return;
+        };
+        let Some(pending) = page
+            .pending_images
+            .as_ref()
+            .filter(|pending| pending.serial == batch_serial)
+        else {
+            return;
+        };
+        let resources: Vec<_> = indices
+            .iter()
+            .filter_map(|index| pending.plan.resources.get(*index).cloned())
+            .collect();
+        let subset = ImageFetchPlan {
+            revision: pending.plan.revision,
+            // pushState can change the document's fallback base without a
+            // new document serial. Re-resolve against the live history URL.
+            document_url: page.navigation.committed().target.history_url(),
+            resources,
+            diagnostics: Vec::new(),
+        };
+        let mut decoded = decoded.into_iter();
+        let mut application = ImageBatchApplication {
+            plan_revision: subset.revision,
+            applied_revision: page.page.document().dom().revision(),
+            loaded: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+        for resource in &subset.resources {
+            let next = decoded.next().unwrap_or_else(|| {
+                prepare_image_result(
+                    resource.clone(),
+                    Err(render_net::FetchError::WorkerStopped),
+                    ImageLimits::default(),
+                    &page.early.prepared,
+                )
+            });
+            let result = apply_prepared_image_result(
+                page.page.document(),
+                &subset,
+                next,
+                &mut page.images,
+                ImageLimits::default(),
+            );
+            application.loaded.extend(result.loaded);
+            application.diagnostics.extend(result.diagnostics);
+        }
+        let complete = pending.handle.is_complete();
+        if complete {
+            page.pending_images = None;
+        }
         self.finish_image_application(id, &subset, &application, complete);
     }
 

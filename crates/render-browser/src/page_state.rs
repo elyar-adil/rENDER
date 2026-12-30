@@ -123,6 +123,9 @@ pub(super) struct PageState {
     /// Failed image loads are retried when their source changes, but not on
     /// every paint of the same broken URL.
     pub(super) attempted_images: HashSet<ImageResourceKey>,
+    /// Distinguishes batches even when a navigation starts and cancels the
+    /// old work before the document serial changes.
+    pub(super) image_batch_serial: u64,
     /// Accepted offscreen lazy rectangles used to avoid expensive image
     /// rediscovery on unrelated root wheel events.
     pub(super) deferred_lazy_images: Vec<DeferredLazyImage>,
@@ -329,6 +332,8 @@ pub(super) struct PendingDynamicImport {
 pub(super) struct PendingImages {
     pub(super) plan: ImageFetchPlan,
     pub(super) handle: CachedBatchHandle,
+    pub(super) serial: u64,
+    pub(super) decode: Option<(Vec<usize>, crate::app::image_decoder::DecodeReply)>,
     pub(super) since: Instant,
     pub(super) stall_reported: bool,
 }
@@ -502,6 +507,7 @@ impl PageState {
             images: ImageResources::default(),
             initial_image_loads: Vec::new(),
             attempted_images: HashSet::new(),
+            image_batch_serial: 0,
             deferred_lazy_images: Vec::new(),
             deferred_lazy_layout: None,
             deferred_lazy_styles_generation: 0,

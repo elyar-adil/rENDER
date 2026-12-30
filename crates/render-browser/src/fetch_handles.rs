@@ -185,16 +185,42 @@ impl CachedBatchHandle {
     /// the rest is still in flight. The normal [`Self::try_recv`] waits for the
     /// whole batch and is still used where order or completeness is semantic,
     /// such as stylesheets and scripts.
+    #[cfg(test)]
     pub(super) fn drain_ready(&mut self) -> Vec<(usize, CachedFetchResult)> {
+        self.drain_ready_limit(usize::MAX)
+    }
+
+    /// Limit the number of owned responses moved out of the transfer layer
+    /// while the canonical decoder has bounded capacity.
+    #[cfg(test)]
+    pub(super) fn drain_ready_limit(&mut self, limit: usize) -> Vec<(usize, CachedFetchResult)> {
+        self.drain_ready_until(limit, |_| true)
+    }
+
+    /// The last drained response may end the group; no later response is
+    /// taken from its handle. This permits small-image coalescing without
+    /// accumulating several potentially huge decoded image allocations.
+    pub(super) fn drain_ready_until(
+        &mut self,
+        limit: usize,
+        mut keep_going: impl FnMut(&CachedFetchResult) -> bool,
+    ) -> Vec<(usize, CachedFetchResult)> {
         let mut ready = Vec::new();
         for index in 0..self.handles.len() {
+            if ready.len() == limit {
+                break;
+            }
             let Some(handle) = self.handles[index].as_mut() else {
                 continue;
             };
             match handle.try_recv() {
                 Ok(result) => {
+                    let more = keep_going(&result);
                     ready.push((index, result));
                     self.handles[index] = None;
+                    if !more {
+                        break;
+                    }
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => unreachable!("cache handle maps disconnects"),
@@ -331,6 +357,46 @@ mod tests {
             batch.drain_ready().is_empty(),
             "a drained member is not returned twice"
         );
+    }
+
+    #[test]
+    fn bounded_drain_stops_at_first_unproved_response_and_preserves_indices() {
+        let epoch = CacheEpoch::default();
+        let handles = (0..20)
+            .map(|index| {
+                let url = test_url(&format!("/{index}"));
+                CachedRequestHandle::ready(
+                    render_net::FetchRequest::get(url.clone()),
+                    epoch,
+                    render_net::FetchResponse {
+                        requested_url: url.clone(),
+                        final_url: url.clone(),
+                        redirect_chain: vec![url],
+                        redirects: Vec::new(),
+                        status: render_net::HttpStatus::from_u16(200),
+                        headers: Vec::new(),
+                        content_type: None,
+                        body: vec![u8::try_from(index).unwrap()],
+                    },
+                )
+            })
+            .collect();
+        let mut batch = CachedBatchHandle::new(handles);
+        let ready = batch.drain_ready_until(16, |response| {
+            response.result.as_ref().unwrap().body[0] != 2
+        });
+        assert_eq!(
+            ready.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert!(!batch.is_complete());
+        let ready = batch.drain_ready_limit(16);
+        assert_eq!(ready.len(), 16);
+        assert_eq!(ready.first().unwrap().0, 3);
+        assert_eq!(ready.last().unwrap().0, 18);
+        assert!(!batch.is_complete());
+        assert_eq!(batch.drain_ready_limit(16)[0].0, 19);
+        assert!(batch.is_complete());
     }
 
     #[test]
