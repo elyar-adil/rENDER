@@ -1013,3 +1013,48 @@ fn abort_signal_state_is_internal_and_survives_collection() {
         "run,abort,true,yes,true,yes"
     );
 }
+
+#[test]
+fn native_click_event_survives_collection_while_constructing_dispatch_path() {
+    let mut dom = parse_document("<body><div><button id=leaf>Click</button></div></body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime
+        .execute(
+            &mut dom,
+            r"
+        'use strict';
+        var leaf = document.getElementById('leaf'), log = [];
+        leaf.addEventListener('click', function(e) {
+            e.marker = 42;
+            log.push(e instanceof PointerEvent, e.type, e.target === leaf,
+                e.marker, e.isTrusted);
+        });
+    ",
+        )
+        .expect("setup");
+    let node = runtime
+        .value_as_node(&runtime.realm.global("leaf").expect("leaf"))
+        .expect("button");
+    let junk = runtime.realm.create_object(None);
+    // Creating the Event succeeds. The immediately following target wrapper
+    // capacity check crosses the threshold before the event path is rooted.
+    runtime.gc_threshold_objects = runtime.realm.object_count() + 1;
+    assert!(
+        runtime
+            .dispatch_dom_event(&mut dom, node, "click", true, true, true, &[])
+            .expect("click")
+    );
+    assert!(
+        runtime.realm.object(junk).is_none(),
+        "GC ran inside dispatch"
+    );
+    assert_eq!(
+        runtime
+            .execute(&mut dom, "log.join(',')")
+            .expect("log")
+            .value
+            .to_js_string()
+            .to_lossy(),
+        "true,click,true,42,true"
+    );
+}

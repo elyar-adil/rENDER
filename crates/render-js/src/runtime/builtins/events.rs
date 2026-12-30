@@ -667,6 +667,18 @@ impl JsRuntime {
         event: ObjectId,
         event_type: &str,
     ) -> Result<bool, JsError> {
+        self.with_transient_roots(&[event], |runtime| {
+            runtime.dispatch_rooted_at_target(dom, stop, event, event_type)
+        })
+    }
+
+    fn dispatch_rooted_at_target(
+        &mut self,
+        dom: &mut Dom,
+        stop: Stop,
+        event: ObjectId,
+        event_type: &str,
+    ) -> Result<bool, JsError> {
         let object = self.stop_wrapper(dom, stop)?;
         let error_event = self
             .pending_error_event
@@ -1039,6 +1051,23 @@ impl JsRuntime {
     }
 
     fn dispatch_event_inner(
+        &mut self,
+        dom: &mut Dom,
+        target: NodeId,
+        event: ObjectId,
+        event_type: &str,
+        bubbles: bool,
+        page_load: Option<crate::RealmId>,
+    ) -> Result<bool, JsError> {
+        // Building the path can allocate node wrappers and run GC before
+        // event_flags is installed. A native-created Event is not otherwise
+        // reachable from JavaScript until the first listener is invoked.
+        self.with_transient_roots(&[event], |runtime| {
+            runtime.dispatch_rooted_event(dom, target, event, event_type, bubbles, page_load)
+        })
+    }
+
+    fn dispatch_rooted_event(
         &mut self,
         dom: &mut Dom,
         target: NodeId,
