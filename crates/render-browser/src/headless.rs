@@ -1722,6 +1722,39 @@ impl HeadlessSession {
         self.page.runtime_mut().invalidate_element_geometry();
     }
 
+    fn publish_accepted_scroll(&mut self, accepted: render_core::layout::PhysicalPoint) {
+        // A style/layout change can shrink the root scrolling area without a
+        // new script request. The raster has already clamped its viewport;
+        // publish that same accepted origin instead of retaining stale state.
+        let previous = self.last_render.as_ref().map_or(
+            render_core::layout::PhysicalPoint { x: 0.0, y: 0.0 },
+            |previous| previous.paint_viewport_origin,
+        );
+        if self.scroll_x.to_bits() != accepted.x.to_bits()
+            || self.scroll_y.to_bits() != accepted.y.to_bits()
+        {
+            self.scroll_x = accepted.x;
+            self.scroll_y = accepted.y;
+            self.page.runtime_mut().install_viewport(
+                self.options.viewport_width as f32,
+                self.options.viewport_height as f32,
+                self.scroll_x,
+                self.scroll_y,
+            );
+        }
+        // CSSOM View §13.2: viewport scrolling fires a bubbling scroll
+        // event at Document. Compare accepted (clamped) render offsets, not
+        // requests that may have been coalesced or clamped to no change.
+        if previous.x.to_bits() != accepted.x.to_bits()
+            || previous.y.to_bits() != accepted.y.to_bits()
+        {
+            let document = self.page.document().dom().document();
+            let _ = self
+                .page
+                .queue_dom_event(PageDomEvent::new(document, "scroll").bubbles(true));
+        }
+    }
+
     fn render(&mut self) -> Result<(), String> {
         let (_, canvas_images) = self.page.publish_render_resources();
         let mut render_images = self.images.clone();
@@ -1803,37 +1836,7 @@ impl HeadlessSession {
             .page
             .publish_render_metrics_with_projection(revision, metrics, projection);
         let _ = self.page.publish_computed_styles(revision, &output.styles);
-        // A style/layout change can shrink the root scrolling area without a
-        // new script request. The raster has already clamped its viewport;
-        // publish that same accepted origin instead of retaining stale state.
-        let accepted = output.paint_viewport_origin;
-        let previous = self.last_render.as_ref().map_or(
-            render_core::layout::PhysicalPoint { x: 0.0, y: 0.0 },
-            |previous| previous.paint_viewport_origin,
-        );
-        if self.scroll_x.to_bits() != accepted.x.to_bits()
-            || self.scroll_y.to_bits() != accepted.y.to_bits()
-        {
-            self.scroll_x = accepted.x;
-            self.scroll_y = accepted.y;
-            self.page.runtime_mut().install_viewport(
-                self.options.viewport_width as f32,
-                self.options.viewport_height as f32,
-                self.scroll_x,
-                self.scroll_y,
-            );
-        }
-        // CSSOM View §13.2: viewport scrolling fires a bubbling scroll
-        // event at Document. Compare accepted (clamped) render offsets, not
-        // requests that may have been coalesced or clamped to no change.
-        if previous.x.to_bits() != accepted.x.to_bits()
-            || previous.y.to_bits() != accepted.y.to_bits()
-        {
-            let document = self.page.document().dom().document();
-            let _ = self
-                .page
-                .queue_dom_event(PageDomEvent::new(document, "scroll").bubbles(true));
-        }
+        self.publish_accepted_scroll(output.paint_viewport_origin);
         self.page.queue_pending_runtime_microtasks();
         self.computed_styles = output.styles.clone();
         self.last_geometry = geometry;
