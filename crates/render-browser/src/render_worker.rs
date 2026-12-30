@@ -58,6 +58,21 @@ use std::sync::Arc;
 use winit::dpi::PhysicalSize as WindowSize;
 use winit::event_loop::EventLoopProxy;
 
+// Keep one reusable raw surface for the active tab, with a byte budget.
+// The previous 2M-pixel cap excluded a normal 1180x690 CSS viewport at
+// 2x. 16 MiB fits that surface (12.42 MiB) while bounding the retained
+// surface and its temporary damage replay copy to 32 MiB combined.
+const RETAINED_SURFACE_BYTE_BUDGET: u64 = 16 * 1024 * 1024;
+
+fn can_retain_surface(width: u32, height: u32) -> bool {
+    width != 0
+        && height != 0
+        && u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(std::mem::size_of::<Color>() as u64))
+            .is_some_and(|bytes| bytes <= RETAINED_SURFACE_BYTE_BUDGET)
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum PageRenderPayload {
     Full(Box<FullPageRenderPayload>),
@@ -538,12 +553,10 @@ pub(super) fn process_page_render(
             let frame = surface_to_softbuffer(&output.raster.surface);
             let retained_raster = if retain_raster
                 && output.paint_viewport_origin == PhysicalPoint::default()
-                && output
-                    .raster
-                    .surface
-                    .width()
-                    .saturating_mul(output.raster.surface.height())
-                    <= 2_000_000
+                && can_retain_surface(
+                    output.raster.surface.width(),
+                    output.raster.surface.height(),
+                )
                 && output.raster.diagnostics.is_empty()
             {
                 paint_scene.unscrolled_direct_scene().map(|scene| {
@@ -1157,4 +1170,15 @@ mod tests {
             "the physical surface contains the painted text"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn retained_surface_budget_admits_retina_and_rejects_4k_and_overflow() {
+    assert!(can_retain_surface(2360, 1380));
+    assert!(can_retain_surface(2048, 2048));
+    assert!(!can_retain_surface(2048, 2049));
+    assert!(!can_retain_surface(3840, 2160));
+    assert!(!can_retain_surface(u32::MAX, u32::MAX));
+    assert!(!can_retain_surface(0, 1));
 }
