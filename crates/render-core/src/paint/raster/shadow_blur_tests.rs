@@ -14,7 +14,8 @@ fn dense_shadow_reference(
         dimensions,
         radius,
         inset,
-        ShadowRowPlan::default(),
+        ShadowAxisPlan::default(),
+        ShadowAxisPlan::default(),
         control,
     )
     .map(|mask| mask.pixels)
@@ -22,7 +23,7 @@ fn dense_shadow_reference(
 
 fn expanded_shadow(mask: &BoxShadowCoverageMask, height: usize) -> Vec<u8> {
     (0..height)
-        .flat_map(|row| mask.row(row).unwrap().iter().copied())
+        .flat_map(|row| mask.row(row).unwrap().expanded())
         .collect()
 }
 
@@ -208,7 +209,8 @@ fn shadow_cache_is_bounded_and_never_caches_cancelled_masks() {
             Arc::new(BoxShadowCoverageMask {
                 pixels: vec![0_u8; 256 * 1024],
                 width: 1,
-                rows: ShadowRowPlan::default(),
+                rows: ShadowAxisPlan::default(),
+                columns: ShadowAxisPlan::default(),
             }),
         );
     }
@@ -226,7 +228,8 @@ fn shadow_cache_is_bounded_and_never_caches_cancelled_masks() {
         Arc::new(BoxShadowCoverageMask {
             pixels: vec![0_u8; BOX_SHADOW_CACHE_MASK_BYTES + 1],
             width: 1,
-            rows: ShadowRowPlan::default(),
+            rows: ShadowAxisPlan::default(),
+            columns: ShadowAxisPlan::default(),
         }),
     );
     assert!(!cache.entries.contains_key(&oversized));
