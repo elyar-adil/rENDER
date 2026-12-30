@@ -256,11 +256,11 @@ fn changed_page_damage_is_exact_for_disjoint_animation_regions_and_resize() {
     let window = PhysicalSize::new(512, 480);
     let old = vec![0_u32; 512 * 384];
     let mut new = old.clone();
-    assert!(
+    assert_eq!(
         changed_page_damage(&old, &new, page, window, 96)
             .unwrap()
-            .rects
-            .is_empty()
+            .rects,
+        Vec::<FrameRect>::new()
     );
     new[9 * 512 + 18] = 0x0012_3456;
     new[223 * 512 + 375] = 0x0056_789a;
