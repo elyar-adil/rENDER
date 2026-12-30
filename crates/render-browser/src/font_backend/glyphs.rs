@@ -14,7 +14,7 @@ pub(super) enum RasterFace {
 }
 
 pub(super) struct IndexedFace {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     index: u32,
     units: f32,
     lines: [f32; 3],
@@ -24,7 +24,7 @@ pub(super) struct IndexedFace {
 }
 
 impl RasterFace {
-    pub(super) fn installed(bytes: Vec<u8>, index: u32) -> Option<Arc<Self>> {
+    pub(super) fn installed(bytes: Arc<Vec<u8>>, index: u32) -> Option<Arc<Self>> {
         let face = Face::parse(&bytes, index).ok()?;
         if face.number_of_glyphs() < 12_000 {
             return super::font_from_bytes(&bytes, index)

@@ -11,13 +11,13 @@
 //!
 //! # Two kinds of face, one table
 //!
-//! The *installed* face *metadata* comes from a declared platform table rather
-//! than from parsing each font's `name` and `OS/2` tables. That is the same
-//! design a platform font-configuration file uses, and it is a deliberate trade:
-//! reading the tables would make the metadata follow whatever the file happens to
-//! contain, at the cost of a hand-rolled sfnt parser this project would have to
-//! audit. The declared table is checkable, reviewable, and has one face per row,
-//! so a wrong row is a visible row rather than a subtle parse result.
+//! Latin and the other installed platform faces use a declared platform
+//! table. macOS Simplified Chinese fonts are discovered from the system's
+//! actual sfnt family, OS/2 weight/style and cmap tables: a collection's
+//! filename and member order can change between macOS releases. Both paths
+//! share the same lazy decoder and face matcher.
+//!
+//! The installed face metadata never requires compiling glyph outlines.
 //!
 //! A *document's* faces come from the network, for a document that did not exist
 //! when the engine started, and they are in the same [`FaceTable`] rather than in
@@ -120,9 +120,11 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 
 mod glyphs;
+#[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
+mod mac_cjk;
 use fontdue::{Font, FontSettings};
 use glyphs::RasterFace;
 use render_core::layout::{
@@ -146,6 +148,14 @@ type CharacterFaces = HashMap<char, Option<(Arc<RasterFace>, bool, f32)>>;
 // Temporary diagnostics: `RENDER_FONT_STATS=1` reports how much of a render is
 // spent reaching a face from a character.
 static FONT_STATS_ENABLED: OnceLock<bool> = OnceLock::new();
+static FONT_DEBUG_ENABLED: OnceLock<bool> = OnceLock::new();
+static DEBUG_SELECTION_COUNT: AtomicU64 = AtomicU64::new(0);
+const MAX_DEBUG_SELECTIONS: u64 = 128;
+
+fn debug_font_selection_enabled() -> bool {
+    *FONT_DEBUG_ENABLED.get_or_init(|| env::var_os("RENDER_DEBUG_FONTS").is_some())
+        && DEBUG_SELECTION_COUNT.fetch_add(1, Ordering::Relaxed) < MAX_DEBUG_SELECTIONS
+}
 static STAT_MEASURE_CALLS: AtomicU64 = AtomicU64::new(0);
 static STAT_MEASURE_CHARS: AtomicU64 = AtomicU64::new(0);
 static STAT_MEASURE_NANOS: AtomicU64 = AtomicU64::new(0);
@@ -596,22 +606,14 @@ const PLATFORM_FACES: &[FaceSource] = &[
         style: FontStyle::Normal,
         local_names: &[],
     },
-    FaceSource {
-        family: "PingFang SC",
-        aliases: &["pingfang sc", "苹方-简", "heiti sc", "pingfang"],
-        generics: &[],
-        files: &["/System/Library/Fonts/PingFang.ttc"],
-        // Index 0 in this collection is PingFang HK, not SC. Simplified
-        // Chinese pages must get the SC face; loading HK draws Traditional
-        // Hong Kong glyph forms for the same codepoints.
-        collection_index: 2,
-        weight: 400,
-        style: FontStyle::Normal,
-        local_names: &[],
-    },
+    // macOS regional CJK faces are discovered from the system fonts, not
+    // a fixed collection member index (see mac_cjk).
     FaceSource {
         family: "Arial Unicode MS",
-        aliases: &["arial unicode ms", "helvetica"],
+        // This is a last-resort Unicode font, not the named Helvetica
+        // family. The real platform Helvetica/SF aliases above still handle
+        // its Latin text; a missing Han glyph can reach regional CJK fallback.
+        aliases: &["arial unicode ms"],
         generics: &[],
         files: &["/System/Library/Fonts/Supplemental/Arial Unicode.ttf"],
         collection_index: 0,
@@ -807,7 +809,6 @@ const FALLBACK_FAMILIES: &[&str] = &[
     "Microsoft YaHei",
     "SF Pro",
     "Menlo",
-    "PingFang SC",
     "Arial Unicode MS",
     "DejaVu Sans",
     "DejaVu Sans Mono",
@@ -918,9 +919,13 @@ impl Coverage {
         if let Some(cmap) = face.tables().cmap {
             for subtable in cmap.subtables {
                 subtable.codepoints(|codepoint| {
-                    if subtable
-                        .glyph_index(codepoint)
-                        .is_some_and(|glyph| glyph.0 != 0)
+                    // An installed face's coverage is the union, so a
+                    // previously confirmed codepoint needs no repeated glyph
+                    // lookup in duplicate Unicode/platform cmap subtables.
+                    if !coverage.contains_codepoint(codepoint)
+                        && subtable
+                            .glyph_index(codepoint)
+                            .is_some_and(|glyph| glyph.0 != 0)
                     {
                         coverage.insert(codepoint);
                     }
@@ -940,22 +945,53 @@ impl Coverage {
     }
 
     fn contains(&self, character: char) -> bool {
-        let codepoint = character as usize;
-        self.bits
-            .get(codepoint / 64)
-            .is_some_and(|word| word & (1_u64 << (codepoint % 64)) != 0)
+        self.contains_codepoint(u32::from(character))
+    }
+
+    fn contains_codepoint(&self, codepoint: u32) -> bool {
+        usize::try_from(codepoint).is_ok_and(|codepoint| {
+            self.bits
+                .get(codepoint / 64)
+                .is_some_and(|word| word & (1_u64 << (codepoint % 64)) != 0)
+        })
+    }
+}
+
+/// A lazily read sfnt. Multiple large faces of a TTC share one immutable
+/// allocation while any decoded member still needs its bytes. Small compiled
+/// fonts do not keep an unnecessary copy of their source file.
+struct FontFile {
+    path: PathBuf,
+    bytes: Mutex<Weak<Vec<u8>>>,
+}
+
+impl FontFile {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            bytes: Mutex::new(Weak::new()),
+        }
+    }
+
+    fn bytes(&self) -> Option<Arc<Vec<u8>>> {
+        let mut cached = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(bytes) = cached.upgrade() {
+            return Some(bytes);
+        }
+        let bytes = Arc::new(fs::read(&self.path).ok()?);
+        *cached = Arc::downgrade(&bytes);
+        Some(bytes)
     }
 }
 
 /// An installed face whose outlines are decoded on first use.
-///
 /// The file and its collection index are resolved at start-up, so a load later
 /// in the session reads the same bytes the eager loader would have read and
-/// cannot be redirected by a working-directory change. The `OnceLock` holds the
-/// one decoded `Font` for the process; a file that has since disappeared or
-/// stopped decoding is cached as `None` rather than retried for every glyph.
+/// cannot be redirected by a working-directory change. The `OnceLock` holds
+/// the decoded face; a file that has since disappeared or stopped decoding is
+/// cached as `None` rather than retried for every glyph.
 struct LazyFace {
-    path: PathBuf,
+    file: Arc<FontFile>,
     collection_index: u32,
     coverage: Coverage,
     font: OnceLock<Option<Arc<RasterFace>>>,
@@ -967,13 +1003,14 @@ impl LazyFace {
         self.font
             .get_or_init(|| {
                 let started = std::time::Instant::now();
-                let font = fs::read(&self.path)
-                    .ok()
+                let font = self
+                    .file
+                    .bytes()
                     .and_then(|bytes| RasterFace::installed(bytes, self.collection_index));
                 if env::var_os("RENDER_DEBUG_FONTS").is_some() {
                     eprintln!(
                         "font-backend decoded {} index={} ok={} decode_us={}",
-                        self.path.display(),
+                        self.file.path.display(),
                         self.collection_index,
                         font.is_some(),
                         started.elapsed().as_micros(),
@@ -1031,6 +1068,7 @@ impl FaceSlot {
 
 /// The installed faces, which are a property of the machine and never change
 /// while the process runs.
+#[derive(Default)]
 struct InstalledFaces {
     /// The table's faces, indexed by `loaded[family][face]`.
     loaded: Vec<Vec<FaceSlot>>,
@@ -1038,7 +1076,7 @@ struct InstalledFaces {
     families: Vec<Family>,
     /// §4.3.3.1's `local()` names, indexed the same way: `names[family][face]`
     /// is the list of full font names and PostScript names for that one face.
-    local_names: Vec<Vec<&'static [&'static str]>>,
+    local_names: Vec<Vec<Vec<String>>>,
     /// The families installed font fallback visits, by index into `families`.
     fallback: Vec<usize>,
 }
@@ -1148,11 +1186,15 @@ impl SystemFontBackend {
                 started.elapsed().as_micros(),
             );
         }
+        Ok(Self::from_installed(installed))
+    }
+
+    fn from_installed(installed: InstalledFaces) -> Self {
         let table = FaceTable::empty()
             .with_installed_families(installed.families.clone())
             .with_fallback(&installed.fallback);
         let loaded = installed.loaded.clone();
-        Ok(Self {
+        Self {
             installed: Arc::new(installed),
             state: RwLock::new(FontState {
                 table,
@@ -1162,7 +1204,7 @@ impl SystemFontBackend {
             published_generation: AtomicU64::new(1),
             instances: RwLock::new(HashMap::new()),
             glyph_cache: Mutex::new(HashMap::new()),
-        })
+        }
     }
 
     /// Use the same platform faces for synchronous layout without sharing the
@@ -1650,6 +1692,22 @@ impl SystemFontBackend {
                         skipped.push((matched.family, matched.face));
                         continue;
                     }
+                    if let FaceSlot::Lazy(installed) = &face
+                        && debug_font_selection_enabled()
+                    {
+                        // Only an accepted, decoded face is logged. The path,
+                        // member and actual drawn weight can be checked by a
+                        // native smoke test without relying on fc-match.
+                        eprintln!(
+                            "font-backend selected codepoint=U+{:04X} requested_weight={} actual_weight={} synthetic_weight={} index={} path={}",
+                            u32::from(character),
+                            instance.request.weight,
+                            matched.weight,
+                            matched.embolden,
+                            installed.collection_index,
+                            installed.file.path.display(),
+                        );
+                    }
                     return Some((font, matched.embolden, matched.shear_degrees));
                 }
             }
@@ -2081,7 +2139,7 @@ fn shear_coverage(coverage: &[u8], width: u32, height: u32, degrees: f32) -> Opt
 fn load_installed_faces() -> InstalledFaces {
     let mut families: Vec<Family> = Vec::new();
     let mut loaded: Vec<Vec<FaceSlot>> = Vec::new();
-    let mut local_names: Vec<Vec<&'static [&'static str]>> = Vec::new();
+    let mut local_names: Vec<Vec<Vec<String>>> = Vec::new();
     let mut family_index: HashMap<&'static str, usize> = HashMap::new();
     for source in PLATFORM_FACES {
         let Ok(path) = find_face_file(source) else {
@@ -2119,23 +2177,43 @@ fn load_installed_faces() -> InstalledFaces {
             .faces
             .push(Face::new(source.weight, source.style));
         loaded[family].push(FaceSlot::Lazy(Arc::new(LazyFace {
-            path,
+            file: Arc::new(FontFile::new(path)),
             collection_index: source.collection_index,
             coverage,
             font: OnceLock::new(),
         })));
-        local_names[family].push(source.local_names);
+        local_names[family].push(
+            source
+                .local_names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+        );
     }
     let fallback = FALLBACK_FAMILIES
         .iter()
         .filter_map(|name| family_index.get(name).copied())
         .collect();
-    InstalledFaces {
+    let installed = InstalledFaces {
         loaded,
         families,
         local_names,
         fallback,
-    }
+    };
+    #[cfg(target_os = "macos")]
+    let installed = {
+        let mut installed = installed;
+        mac_cjk::install(
+            &mut installed,
+            &[
+                Path::new("/System/Library/Fonts"),
+                Path::new("/Library/Fonts"),
+            ],
+            &mut family_index,
+        );
+        installed
+    };
+    installed
 }
 
 /// Builds the rasteriser's face from already-decoded sfnt bytes.
@@ -2926,7 +3004,7 @@ mod tests {
         let super::FaceSlot::Lazy(lazy) = slot else {
             panic!("installed face")
         };
-        let bytes = std::fs::read(&lazy.path).expect("font file");
+        let bytes = std::fs::read(&lazy.file.path).expect("font file");
         let face = ttf_parser::Face::parse(&bytes, lazy.collection_index).expect("sfnt");
         if face.number_of_glyphs() < 12_000 {
             return;
@@ -3846,7 +3924,7 @@ mod tests {
             .local_names
             .iter()
             .flatten()
-            .find_map(|candidates| candidates.first().copied());
+            .find_map(|candidates| candidates.first().map(String::as_str));
         let Some(name) = installed_name else {
             // No installed face declares a local() name, so the lookup must miss.
             assert!(

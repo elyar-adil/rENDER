@@ -8,6 +8,7 @@ on:
       - '.github/workflows/desktop.yml'
       - 'tools/package_desktop.py'
       - 'tools/test_package_desktop.py'
+      - 'tools/test_macos_cjk_fonts.py'
       - 'tools/desktop-notices/**'
       - 'docs/desktop-packaging.md'
       - 'crates/render-browser/assets/**'
@@ -85,6 +86,12 @@ jobs:
         run: python tools/test_setup_macos_dav1d.py
       - name: Build release desktop and headless binaries
         run: cargo build --locked --release -p render-browser --bin render-browser --bin render-headless
+      - name: Verify actual macOS CJK weight selection
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          export DYLD_LIBRARY_PATH="$(dirname "$DAV1D_LIBRARY")${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+          python tools/test_macos_cjk_fonts.py --binary target/release/render-headless
       - name: Record target dependency metadata
         shell: bash
         run: cargo metadata --locked --format-version 1 --filter-platform "$RUST_TARGET" > desktop-metadata.json
