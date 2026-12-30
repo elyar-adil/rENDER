@@ -2554,7 +2554,12 @@ fn expanded_declaration(name: &str, value: &str) -> Vec<(String, String)> {
             .unwrap_or_else(|| vec![(name.to_owned(), value.to_owned())]),
         "text-decoration" => expand_text_decoration_shorthand(value),
         "grid-area" => {
-            let names = ["grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"];
+            let names = [
+                "grid-row-start",
+                "grid-column-start",
+                "grid-row-end",
+                "grid-column-end",
+            ];
             let values = if css_wide_keyword(value).is_some() {
                 Some(std::array::from_fn(|_| value.to_owned()))
             } else {
@@ -2564,7 +2569,7 @@ fn expanded_declaration(name: &str, value: &str) -> Vec<(String, String)> {
                 || vec![(name.to_owned(), value.to_owned())],
                 |values| names.into_iter().map(str::to_owned).zip(values).collect(),
             )
-        },
+        }
         // `grid-gap` and its longhands are the legacy spellings real sheets
         // still ship; they expand exactly like their modern counterparts.
         _ => expand_legacy_longhands(name, value),

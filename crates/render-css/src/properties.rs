@@ -4983,7 +4983,10 @@ pub(crate) fn expand_grid_area_shorthand(css: &str) -> Option<[String; 4]> {
             let mut lines = [GridLine::Auto; 4];
             lines[0] = parse_grid_line(input)?;
             for line in &mut lines[1..] {
-                if input.try_parse(|candidate| candidate.expect_delim('/')).is_err() {
+                if input
+                    .try_parse(|candidate| candidate.expect_delim('/'))
+                    .is_err()
+                {
                     break;
                 }
                 *line = parse_grid_line(input)?;
@@ -6454,10 +6457,27 @@ mod tests {
         let lines = |parts: [&str; 4]| Some(parts.map(str::to_owned));
         assert_eq!(expand("1"), lines(["1", "auto", "auto", "auto"]));
         assert_eq!(expand("1/1"), lines(["1", "1", "auto", "auto"]));
-        assert_eq!(expand("2 / -1 / span 3"), lines(["2", "-1", "span 3", "auto"]));
-        assert_eq!(expand("1 / 2 / 3 / span 4"), lines(["1", "2", "3", "span 4"]));
-        assert_eq!(expand("auto / auto / auto / auto"), lines(["auto", "auto", "auto", "auto"]));
-        for invalid in ["", "1 /", "1 // 2", "1 / 0", "1 / 2 / 3 / 4 / 5", "named-area", "1 inherit"] {
+        assert_eq!(
+            expand("2 / -1 / span 3"),
+            lines(["2", "-1", "span 3", "auto"])
+        );
+        assert_eq!(
+            expand("1 / 2 / 3 / span 4"),
+            lines(["1", "2", "3", "span 4"])
+        );
+        assert_eq!(
+            expand("auto / auto / auto / auto"),
+            lines(["auto", "auto", "auto", "auto"])
+        );
+        for invalid in [
+            "",
+            "1 /",
+            "1 // 2",
+            "1 / 0",
+            "1 / 2 / 3 / 4 / 5",
+            "named-area",
+            "1 inherit",
+        ] {
             assert_eq!(expand(invalid), None, "{invalid}");
         }
     }

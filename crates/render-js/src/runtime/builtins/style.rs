@@ -202,7 +202,10 @@ fn shorthand_longhands(property: &str) -> Option<&'static [&'static str]> {
         "grid-column" => Some(&["grid-column-start", "grid-column-end"]),
         "grid-row" => Some(&["grid-row-start", "grid-row-end"]),
         "grid-area" => Some(&[
-            "grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end",
+            "grid-row-start",
+            "grid-column-start",
+            "grid-row-end",
+            "grid-column-end",
         ]),
         "columns" => Some(&["column-width", "column-count"]),
         _ => None,
@@ -245,9 +248,17 @@ fn serialize_shorthand(property: &str, values: &[String]) -> Option<String> {
                 return None;
             };
             let mut parts = [
-                row_start.trim(), column_start.trim(), row_end.trim(), column_end.trim(),
-            ].to_vec();
-            while parts.len() > 1 && parts.last().is_some_and(|part| part.eq_ignore_ascii_case("auto")) {
+                row_start.trim(),
+                column_start.trim(),
+                row_end.trim(),
+                column_end.trim(),
+            ]
+            .to_vec();
+            while parts.len() > 1
+                && parts
+                    .last()
+                    .is_some_and(|part| part.eq_ignore_ascii_case("auto"))
+            {
                 parts.pop();
             }
             Some(parts.join(" / "))
