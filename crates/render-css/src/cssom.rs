@@ -38,74 +38,7 @@ pub fn split_rule_list(source: &str) -> Vec<String> {
             continue;
         }
         let start = index;
-        let mut braces = 0usize;
-        let mut brackets = 0usize;
-        let mut parentheses = 0usize;
-        let mut quote = None;
-        let mut saw_block = false;
-        while index < bytes.len() {
-            let byte = bytes[index];
-            if let Some(active) = quote {
-                if byte == b'\\' {
-                    index += 2;
-                    continue;
-                }
-                if byte == active {
-                    quote = None;
-                }
-                index += 1;
-                continue;
-            }
-            if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
-                index = skip_comment(bytes, index);
-                continue;
-            }
-            match byte {
-                b'\'' | b'"' => {
-                    quote = Some(byte);
-                    index += 1;
-                }
-                b'\\' => index += 2,
-                b'{' => {
-                    braces += 1;
-                    saw_block = true;
-                    index += 1;
-                }
-                b'}' => {
-                    if braces == 0 {
-                        // Stray closing brace: CSS Syntax consumes it as a
-                        // parse error and starts a fresh rule after it.
-                        break;
-                    }
-                    braces -= 1;
-                    index += 1;
-                    if braces == 0 && brackets == 0 && parentheses == 0 {
-                        break;
-                    }
-                }
-                b'[' => {
-                    brackets += 1;
-                    index += 1;
-                }
-                b']' => {
-                    brackets = brackets.saturating_sub(1);
-                    index += 1;
-                }
-                b'(' => {
-                    parentheses += 1;
-                    index += 1;
-                }
-                b')' => {
-                    parentheses = parentheses.saturating_sub(1);
-                    index += 1;
-                }
-                b';' if !saw_block && braces == 0 && brackets == 0 && parentheses == 0 => {
-                    index += 1;
-                    break;
-                }
-                _ => index += 1,
-            }
-        }
+        index = rule_end(bytes, start);
         let rule = source[start..index].trim();
         if !rule.is_empty() {
             rules.push(rule.to_owned());
@@ -116,6 +49,97 @@ pub fn split_rule_list(source: &str) -> Vec<String> {
         }
     }
     rules
+}
+
+/// CSS Syntax §5.4.6: consume exactly one rule with no remaining tokens.
+/// Unlike a stylesheet list, this entry point must not skip malformed trailing
+/// input or legacy stylesheet-only CDO/CDC tokens. The caller still validates
+/// the rule's grammar and supported type.
+#[must_use]
+pub fn single_rule(source: &str) -> Option<&str> {
+    let start = skip_trivia(source, 0);
+    if start == source.len()
+        || source[start..].starts_with("<!--")
+        || source[start..].starts_with("-->")
+    {
+        return None;
+    }
+    let end = rule_end(source.as_bytes(), start);
+    (end > start && skip_trivia(source, end) == source.len()).then(|| source[start..end].trim())
+}
+
+/// Scan one top-level rule boundary without ever stepping past EOF, even if
+/// an incomplete CSS-in-JS update ends in a backslash inside or outside a string.
+fn rule_end(bytes: &[u8], mut index: usize) -> usize {
+    let mut braces = 0usize;
+    let mut brackets = 0usize;
+    let mut parentheses = 0usize;
+    let mut quote = None;
+    let mut saw_block = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(active) = quote {
+            if byte == b'\\' {
+                index = (index + 2).min(bytes.len());
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+            index = skip_comment(bytes, index);
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => {
+                quote = Some(byte);
+                index += 1;
+            }
+            b'\\' => index = (index + 2).min(bytes.len()),
+            b'{' => {
+                braces += 1;
+                saw_block = true;
+                index += 1;
+            }
+            b'}' => {
+                if braces == 0 {
+                    // Stray closing brace: CSS Syntax consumes it as a
+                    // parse error and starts a fresh rule after it.
+                    break;
+                }
+                braces -= 1;
+                index += 1;
+                if braces == 0 && brackets == 0 && parentheses == 0 {
+                    break;
+                }
+            }
+            b'[' => {
+                brackets += 1;
+                index += 1;
+            }
+            b']' => {
+                brackets = brackets.saturating_sub(1);
+                index += 1;
+            }
+            b'(' => {
+                parentheses += 1;
+                index += 1;
+            }
+            b')' => {
+                parentheses = parentheses.saturating_sub(1);
+                index += 1;
+            }
+            b';' if !saw_block && braces == 0 && brackets == 0 && parentheses == 0 => {
+                index += 1;
+                break;
+            }
+            _ => index += 1,
+        }
+    }
+    index
 }
 
 /// Skip whitespace and `/* … */` comments at the top level.
@@ -148,7 +172,7 @@ fn skip_comment(bytes: &[u8], mut index: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::split_rule_list;
+    use super::{single_rule, split_rule_list};
 
     #[test]
     fn splits_top_level_style_rules() {
@@ -210,6 +234,36 @@ mod tests {
         assert!(split_rule_list("").is_empty());
         assert!(split_rule_list(" \n\t").is_empty());
         assert!(split_rule_list("/* only a comment */").is_empty());
+    }
+
+    #[test]
+    fn single_rule_does_not_discard_remaining_tokens() {
+        assert_eq!(single_rule(" /* before */ a{} /* after */"), Some("a{}"));
+        assert_eq!(
+            single_rule("@media (min-width: 1px) { a{} b{} }"),
+            Some("@media (min-width: 1px) { a{} b{} }")
+        );
+        for source in [
+            "a{} b{}",
+            "a{} }",
+            "a{} junk",
+            "} a{}",
+            "<!-- a{}",
+            "a{} -->",
+            "/* empty */",
+        ] {
+            assert_eq!(single_rule(source), None, "{source}");
+        }
+    }
+
+    #[test]
+    fn trailing_escape_is_bounded_at_eof() {
+        assert_eq!(split_rule_list("a\\"), ["a\\"]);
+        assert_eq!(split_rule_list("p { content: \"\\"), ["p { content: \"\\"]);
+        assert_eq!(
+            split_rule_list(".\\中{color:red} b{color:blue}"),
+            [".\\中{color:red}", "b{color:blue}"]
+        );
     }
 
     #[test]

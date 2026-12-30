@@ -160,14 +160,25 @@ fn invalid_rule_text_and_out_of_range_indices_are_dom_exceptions() {
 }
 
 #[test]
-fn insert_rule_consumes_one_rule_and_ignores_the_rest() {
+fn insert_rule_rejects_extra_tokens_without_mutating_the_sheet() {
     assert_eq!(
         eval(
             "var sheet = $('s2').sheet; \
-             var index = sheet.insertRule('b { color: green } i { color: black }', 1); \
-             [index, sheet.cssRules.length, sheet.cssRules[1].cssText].join('|')"
+             var invalid = ['b { color: green } i { color: black }', \
+                            'b {color:green} }', 'b {color:green} junk', \
+                            '} b {color:green}', '<!-- b {color:green}', \
+                            'b' + String.fromCharCode(92)]; \
+             var out = []; \
+             for (var i = 0; i < invalid.length; i++) { \
+                 try { sheet.insertRule(invalid[i], 1); out.push('accepted'); } \
+                 catch (e) { out.push(e.name); } \
+             } \
+             out.push(sheet.cssRules.length, $('s2').textContent); \
+             out.push(sheet.insertRule('/* before */ b { color: green } /* after */', 1)); \
+             out.push(sheet.cssRules.length, sheet.cssRules[1].cssText); \
+             out.join('|')"
         ),
-        "1|2|b { color: green }"
+        "SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|SyntaxError|1|p{color:blue}|1|2|b { color: green }"
     );
 }
 

@@ -27,7 +27,7 @@ use crate::value::ObjectHost;
 use render_css::cascade::expand_shorthand;
 use render_css::computed::ComputedStyle;
 use render_css::computed::PropertyRegistry;
-use render_css::cssom::split_rule_list;
+use render_css::cssom::{single_rule, split_rule_list};
 use render_css::pseudo::PseudoElement;
 use render_css::pseudo::style_source;
 use render_css::stylesheet::parse_declaration_list;
@@ -688,16 +688,15 @@ impl JsRuntime {
         let source = required_argument(arguments, 0, "insertRule")?
             .to_js_string()
             .to_lossy();
-        // CSSOM §6.4.2 parses one rule from the string; anything after that
-        // rule is outside what `insertRule` consumes. A string that starts
-        // with no rule at all is a SyntaxError.
-        let Some(rule) = split_rule_list(&source).into_iter().next() else {
+        // CSS Syntax §5.4.6 rejects remaining tokens after the single rule.
+        // In particular, do not silently insert the first of several rules.
+        let Some(rule) = single_rule(&source) else {
             return Err(self.dom_exception(
                 DomExceptionName::Syntax,
                 "Failed to execute 'insertRule' on 'CSSStyleSheet': the rule text did not contain a rule",
             ));
         };
-        if !is_complete_rule(&rule) {
+        if !is_complete_rule(rule) {
             return Err(self.dom_exception(
                 DomExceptionName::Syntax,
                 "Failed to execute 'insertRule' on 'CSSStyleSheet': the rule text is not a complete rule",
@@ -716,7 +715,7 @@ impl JsRuntime {
                 "Failed to execute 'insertRule' on 'CSSStyleSheet': the index is larger than the rule count",
             ));
         }
-        rules.insert(index, rule.clone());
+        rules.insert(index, rule.to_owned());
         self.write_style_sheet_rules(dom, node, rules)?;
         #[allow(
             clippy::cast_precision_loss,

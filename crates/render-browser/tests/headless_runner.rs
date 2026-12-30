@@ -938,6 +938,69 @@ fn headless_final_pass_paints_an_image_discovered_after_timeout() {
 }
 
 #[test]
+fn headless_rejects_malformed_cssom_insertions_and_paints_the_next_valid_rule() {
+    const PAGE: &str = r##"<!doctype html>
+<style id="sheet">body{margin:0;background:white}#ready{width:60px;height:60px;background:#c00}</style>
+<div id="ready"></div><script>
+var sheet = document.getElementById('sheet').sheet;
+var invalid = ['b {color:green} i {color:black}', 'b{color:green} }',
+               'b{color:green} junk', '} b{color:green}', '<!-- b{color:green}',
+               'b'+String.fromCharCode(92)];
+var rejected = 0;
+for (var i=0; i<invalid.length; i++) {
+  try { sheet.insertRule(invalid[i],sheet.cssRules.length); }
+  catch(e) { if(e.name === 'SyntaxError') rejected++; }
+}
+if(rejected === invalid.length && sheet.cssRules.length === 2) {
+  sheet.insertRule('#ready {background:#008000}',sheet.cssRules.length);
+}
+document.title='rejected='+rejected+';rules='+sheet.cssRules.length;
+</script>"##;
+    let directory = scratch_directory("cssom-recover-invalid-rule");
+    let input = directory.join("input.html");
+    let png = directory.join("frame.png");
+    let dom = directory.join("dom.html");
+    fs::write(&input, PAGE).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_render-headless"))
+        .arg(&input)
+        .arg("--out")
+        .arg(&png)
+        .arg("--dump-dom")
+        .arg(&dom)
+        .args([
+            "--width",
+            "160",
+            "--height",
+            "100",
+            "--print-health",
+            "--fail-on-timeout",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let health = String::from_utf8(output.stdout).unwrap();
+    assert!(health.contains("\"ready_state\":\"complete\""));
+    assert_eq!(health_number(&health, "scripts_threw"), Some(0));
+    assert!(
+        fs::read_to_string(dom)
+            .unwrap()
+            .contains("<title>rejected=6;rules=3</title>")
+    );
+    let image = image_codec::load_from_memory_with_format(
+        &fs::read(png).unwrap(),
+        image_codec::ImageFormat::Png,
+    )
+    .unwrap()
+    .to_rgba8();
+    for y in 0..60 {
+        for x in 0..60 {
+            assert_eq!(image.get_pixel(x, y).0, [0, 128, 0, 255], "{x},{y}");
+        }
+    }
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
 fn headless_cssom_geometry_reflects_styles_before_first_paint_and_after_mutation() {
     const PAGE: &str = r#"<!doctype html><link rel="stylesheet" href="/geometry.css">
 <div id="box" class="narrow">box</div><div id="scroller"><div id="child">scroll content</div></div>
