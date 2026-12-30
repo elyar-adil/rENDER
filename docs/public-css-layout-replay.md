@@ -1,6 +1,6 @@
 # Public original CSS layout replay (limited diagnostic)
 
-This workflow runs manually or only when its own exact workflow file changes on master.
+This workflow runs manually or only when its own exact workflow file changes on main.
 It is a second diagnostic after the static semantic
 shell smoke. It addresses a different question: **given the original public
 HTML and a bounded capture of its actual inline/linked author CSS, how does
@@ -97,7 +97,7 @@ trace, cookies or account data. The workflow's success means comparison data
 was collected, not that sites are supported.
 
 Run the workflow manually or on a reviewed change to its own exact workflow
-file on master; the controlled fixture gate must pass before public requests.
+file on main; the controlled fixture gate must pass before public requests.
 Unrelated source or documentation changes never trigger capture. No retry of a blocked route and no alternative path to a site that
 denies this diagnostic. Follow-up work should add genuine browser transport
 destination and pre-body policy before any real-site JS dependency replay.

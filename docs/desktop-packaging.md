@@ -2,7 +2,7 @@
 
 The [Desktop builds workflow](../.github/workflows/desktop.yml) builds rENDER's
 own Rust desktop and headless binaries (no Electron or system WebView). Run it
-manually from Actions, or push a version tag; a master change to packaging files
+manually from Actions, or push a version tag; a main change to packaging files
 or the locked dependency graph, browser window or icon assets also runs it. It only uploads Actions artifacts and has read-only repository
 permission. It does not create tags, draft/published releases, installers with
 a paid signing identity, or Apple notarization.

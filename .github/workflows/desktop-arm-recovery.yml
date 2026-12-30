@@ -1,6 +1,6 @@
 name: Preview 2 Apple Silicon recovery
 
-# Manual only: do not rebuild a published preview from a newer master.
+# Manual only: do not rebuild a published preview from a newer main.
 # This workflow uploads verified artifacts; it never modifies tags/releases.
 on:
   workflow_dispatch:
@@ -35,7 +35,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/master
+          test "$GITHUB_REF" = refs/heads/main
           test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
           test "$SOURCE_TAG" = v0.1.0-preview.2
           test "$SOURCE_SHA" = 8155b739183acf65dc26187dafb2a9a9e2a4bb60

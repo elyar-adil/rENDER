@@ -1,6 +1,6 @@
 name: Preview 3 Apple Silicon recovery
 
-# Manual only: build the exact tested Preview 3 candidate, never newer master.
+# Manual only: build the exact tested Preview 3 candidate, never newer main.
 # This workflow uploads verified artifacts; it never modifies tags/releases.
 on:
   workflow_dispatch:
@@ -36,7 +36,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/master
+          test "$GITHUB_REF" = refs/heads/main
           test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
           test "$SOURCE_TAG" = v0.1.0-preview.3
           test "$SOURCE_SHA" = 55cb3af9bbaa00b4fe6ea2420abffa280aef5087

@@ -48,7 +48,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$GITHUB_REF" = refs/heads/master
+          test "$GITHUB_REF" = refs/heads/main
           test "$GITHUB_REPOSITORY" = elyar-adil/rENDER
           test "$SOURCE_TAG" = v0.1.0-preview.3
           test "$SOURCE_SHA" = 55cb3af9bbaa00b4fe6ea2420abffa280aef5087

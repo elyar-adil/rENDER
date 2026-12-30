@@ -3,14 +3,14 @@ name: Public original CSS layout (Rust-only diagnostic)
 # source changes never trigger public capture. No Chromium is executed.
 on:
   push:
-    branches: [master]
+    branches: [main]
     paths: ['.github/workflows/public-css-static-diagnostic.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   static-layout:
-    if: github.ref == 'refs/heads/master' && github.repository == 'elyar-adil/rENDER'
+    if: github.ref == 'refs/heads/main' && github.repository == 'elyar-adil/rENDER'
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:

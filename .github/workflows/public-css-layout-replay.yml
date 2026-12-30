@@ -4,14 +4,14 @@ name: Public original CSS layout replay (isolated comparison)
 # not use the browser; controlled sandbox fixture must pass first.
 on:
   push:
-    branches: [master]
+    branches: [main]
     paths: ['.github/workflows/public-css-layout-replay.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   layout:
-    if: github.ref == 'refs/heads/master' && github.repository == 'elyar-adil/rENDER'
+    if: github.ref == 'refs/heads/main' && github.repository == 'elyar-adil/rENDER'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

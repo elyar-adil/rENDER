@@ -5,7 +5,7 @@ Apple Silicon runner is unavailable, the manually dispatched
 [Preview 2 Apple Silicon recovery](../.github/workflows/desktop-arm-recovery.yml)
 workflow uses the alternate standard GitHub-hosted `macos-26` ARM64 runner.
 
-Dispatch the workflow from the current `master` branch with these exact inputs:
+Dispatch the workflow from the current `main` branch with these exact inputs:
 
 - `source_tag`: `v0.1.0-preview.2`
 - `source_sha`: `8155b739183acf65dc26187dafb2a9a9e2a4bb60`

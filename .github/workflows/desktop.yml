@@ -2,7 +2,7 @@ name: Desktop builds
 on:
   workflow_dispatch:
   push:
-    branches: [master]
+    branches: [main]
     tags: ['v*']
     paths:
       - '.github/workflows/desktop.yml'

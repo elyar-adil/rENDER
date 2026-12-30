@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   shell:
-    if: github.ref == 'refs/heads/master' && github.repository == 'elyar-adil/rENDER'
+    if: github.ref == 'refs/heads/main' && github.repository == 'elyar-adil/rENDER'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

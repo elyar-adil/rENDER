@@ -2,7 +2,7 @@ name: Project website
 
 on:
   push:
-    branches: [master]
+    branches: [main]
     paths:
       - 'site/**'
       - '.github/workflows/pages.yml'
@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # A release runs on a version tag. Dispatch the website build on master
+  # A release runs on a version tag. Dispatch the website build on main
   # instead so the Pages environment does not need deployment access for tags.
   refresh-for-release:
     if: github.event_name == 'release' && github.event.release.prerelease == true && github.event.release.draft == false
@@ -26,13 +26,13 @@ jobs:
     permissions:
       actions: write
     steps:
-      - name: Refresh website from master
+      - name: Refresh website from main
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref master
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
 
   build:
-    if: github.event_name != 'release' && github.ref == 'refs/heads/master'
+    if: github.event_name != 'release' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read

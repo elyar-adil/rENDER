@@ -4,8 +4,8 @@ A deliberately limited next step after the [static-shell smoke](public-site-shel
 and the isolated [two-engine CSS replay design](public-css-layout-replay.md).
 The Chromium sandbox gate failed on the hosted container's zygote chroot
 operation. This workflow does **not** retry Chromium, weaken its sandbox,
-or claim Chromium parity. It starts only when manually dispatched on master
-or when this exact workflow file changes on master.
+or claim Chromium parity. It starts only when manually dispatched on main
+or when this exact workflow file changes on main.
 
 ## What is and is not tested
 
