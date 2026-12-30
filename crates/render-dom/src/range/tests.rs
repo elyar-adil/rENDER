@@ -67,6 +67,21 @@ fn replace_data_clamps_points_into_the_replaced_span() {
 }
 
 #[test]
+fn full_character_data_replacement_keeps_utf16_range_semantics_and_node_identity() {
+    let mut dom = Dom::new();
+    let text = dom.create_text("a😀b");
+    let range = range_between(&mut dom, point(text, 1), point(text, 4));
+    let node_count = dom.node_count();
+    let previous_revision = dom.revision();
+    dom.set_character_data(text, "中文🙂").expect("replace all");
+    assert_eq!(text_of(&dom, text), "中文🙂");
+    assert_eq!(dom.node_count(), node_count);
+    assert_eq!(dom.range_start(range).unwrap(), point(text, 0));
+    assert_eq!(dom.range_end(range).unwrap(), point(text, 0));
+    assert!(dom.revision() > previous_revision);
+}
+
+#[test]
 fn split_text_moves_points_after_the_split_into_the_new_node() {
     let mut dom = Dom::new();
     let (parent, _) = parent_with_children(&mut dom, &[]);

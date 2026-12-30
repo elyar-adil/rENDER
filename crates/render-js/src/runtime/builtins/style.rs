@@ -670,6 +670,19 @@ impl JsRuntime {
     ) -> Result<(), JsError> {
         if Self::style_sheet_has_text(dom, node) {
             let text = rules.join("\n");
+            // The CSSOM backing text is still the cascade's source of truth.
+            // Preserve its single Text node for rule-list edits instead of
+            // detaching a complete previous copy on every insertion/deletion.
+            // Do not change ordinary DOM textContent replacement semantics.
+            if let Some([child]) = dom.children(node)
+                && matches!(
+                    dom.node(*child).map(render_dom::Node::kind),
+                    Some(render_dom::NodeKind::Text(_))
+                )
+            {
+                dom.set_character_data(*child, text)?;
+                return Ok(());
+            }
             return self.set_text_content(dom, node, text);
         }
         self.realm.css_rule_overrides.insert(node, rules);

@@ -10,7 +10,10 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
 
-use crate::dom::{Dom, DomRevision, MutationBatch, MutationHistoryError, MutationImpact, NodeId};
+use crate::dom::{
+    Dom, DomRevision, MutationBatch, MutationHistoryError, MutationImpact, MutationKind, NodeId,
+    NodeKind,
+};
 
 macro_rules! define_phase_invalidation {
     ($name:ident, $description:literal) => {
@@ -109,7 +112,33 @@ impl RenderingInvalidationPlan {
     /// exceeds the DOM's current revision.
     pub fn from_dom(dom: &Dom, from_revision: DomRevision) -> Result<Self, InvalidationError> {
         match dom.mutations_since(from_revision) {
-            Ok(batch) => Ok(Self::from_batch(&batch)),
+            Ok(batch) => {
+                let mut plan = Self::from_batch(&batch);
+                // Ordinary text edits need no selector pass, but stylesheet
+                // text can change any computed style in its composed tree.
+                for record in &batch.records {
+                    if let MutationKind::CharacterData { target } = record.kind
+                        && matches!(
+                            dom.node(target).map(crate::dom::Node::kind),
+                            Some(NodeKind::Text(_))
+                        )
+                    {
+                        let mut ancestor = dom.parent(target);
+                        while let Some(node) = ancestor {
+                            if matches!(dom.node(node).map(crate::dom::Node::kind), Some(NodeKind::Element(element)) if element.local_name == "style")
+                            {
+                                let root = dom.root_node(node, true);
+                                plan.style.roots.insert(root);
+                                plan.layout.roots.insert(root);
+                                plan.paint.roots.insert(root);
+                                break;
+                            }
+                            ancestor = dom.parent(node);
+                        }
+                    }
+                }
+                Ok(plan)
+            }
             Err(MutationHistoryError::HistoryDiscarded {
                 requested,
                 oldest_available,
@@ -328,6 +357,24 @@ mod tests {
         );
         assert_eq!(plan.paint.roots.iter().copied().collect::<Vec<_>>(), [text]);
         assert_eq!(plan.to_revision, dom.revision());
+    }
+
+    #[test]
+    fn stylesheet_character_data_invalidates_computed_style_across_the_document() {
+        let mut dom = Dom::new();
+        let style = dom.create_element("style");
+        let text = dom.create_text("p {color:red}");
+        dom.append_child(dom.document(), style).unwrap();
+        dom.append_child(style, text).unwrap();
+        let mut cursor = InvalidationCursor::at_current(&dom);
+        dom.set_character_data(text, "p {color:blue}").unwrap();
+        let plan = cursor.take(&dom).unwrap();
+        assert_eq!(
+            plan.style.roots.iter().copied().collect::<Vec<_>>(),
+            [dom.document()]
+        );
+        assert!(plan.layout.roots.contains(&dom.document()));
+        assert!(plan.paint.roots.contains(&dom.document()));
     }
 
     #[test]

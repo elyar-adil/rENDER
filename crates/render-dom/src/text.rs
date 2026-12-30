@@ -6,6 +6,29 @@
 use crate::{Dom, DomError, MutationKind, Node, NodeId, NodeKind};
 
 impl Dom {
+    /// Replace character data for a Text, Comment, or `ProcessingInstruction`.
+    /// # Errors
+    /// Returns an error when the node is unknown or cannot contain character
+    /// data.
+    pub fn set_character_data(
+        &mut self,
+        node: NodeId,
+        value: impl Into<String>,
+    ) -> Result<(), DomError> {
+        // A complete replacement already owns valid UTF-8. Do not encode and
+        // decode both old and new strings solely to copy the entire value.
+        let old = self.character_data_text(node)?;
+        let value = value.into();
+        let lengths = (!self.ranges.is_empty())
+            .then(|| (old.encode_utf16().count(), value.encode_utf16().count()));
+        self.set_data_text(node, value);
+        if let Some((removed, inserted)) = lengths {
+            self.update_ranges_for_replace_data(node, 0, removed, inserted);
+        }
+        self.record_character_data(node);
+        Ok(())
+    }
+
     /// DOM §4.10 "replace data": replace `count` UTF-16 code units at `offset`
     /// with `data`. `count` is clamped to the data that remains.
     ///

@@ -90,3 +90,26 @@ fn a_dom_text_edit_and_a_cssom_edit_observe_the_same_rules() {
     // assignment rather than layered underneath it.
     assert_eq!(background(&page, "box"), "rgb(4, 5, 6)");
 }
+
+#[test]
+fn repeated_cssom_edits_preserve_live_cascade_without_retaining_old_text() {
+    let mut page = page(
+        "<!doctype html><style id=sheet>#box { background-color: rgb(0, 0, 255) }</style><div id=box></div>",
+    );
+    run(&mut page, "0");
+    let before = page.document().dom().node_count();
+    assert_eq!(background(&page, "box"), "rgb(0, 0, 255)");
+    run(
+        &mut page,
+        "var owner = document.getElementById('sheet'); var sheet = owner.sheet; for (var i=0;i<64;i++) sheet.insertRule('.row'+i+'{color:red}',sheet.cssRules.length); sheet.insertRule('#box {background-color: rgb(0, 255, 0)}',sheet.cssRules.length)",
+    );
+    assert_eq!(background(&page, "box"), "rgb(0, 255, 0)");
+    run(&mut page, "sheet.deleteRule(sheet.cssRules.length-1)");
+    assert_eq!(background(&page, "box"), "rgb(0, 0, 255)");
+    run(
+        &mut page,
+        "owner.firstChild.data = '#box { background-color: rgb(4, 5, 6) }'",
+    );
+    assert_eq!(background(&page, "box"), "rgb(4, 5, 6)");
+    assert_eq!(page.document().dom().node_count(), before);
+}

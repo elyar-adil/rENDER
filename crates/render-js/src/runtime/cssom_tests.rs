@@ -183,6 +183,49 @@ fn insert_rule_rejects_extra_tokens_without_mutating_the_sheet() {
 }
 
 #[test]
+fn many_cssom_insertions_do_not_retain_every_old_stylesheet_text() {
+    let mut dom = parse_document("<!doctype html><style id=s>p{color:blue}</style><p>test</p>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    let before = dom.node_count();
+    let result = runtime
+        .execute(
+            &mut dom,
+            r"
+      var sheet = document.getElementById('s').sheet;
+      for (var i = 0; i < 1024; i++) {
+        sheet.insertRule('.row'+i+'{color:red}', sheet.cssRules.length);
+      }
+      for (var j = 0; j < 64; j++) sheet.deleteRule(sheet.cssRules.length-1);
+      sheet.cssRules.length + '|' + sheet.cssRules[960].cssText;
+    ",
+        )
+        .expect("all CSSOM edits complete");
+    assert_eq!(
+        result.value.to_js_string().to_lossy(),
+        "961|.row959{color:red}"
+    );
+    let text_bytes: usize = dom
+        .nodes()
+        .filter_map(|(_, node)| match node.kind() {
+            render_dom::NodeKind::Text(text) => Some(text.len()),
+            _ => None,
+        })
+        .sum();
+    eprintln!(
+        "cssom allocated nodes before={before} after={} text_bytes={text_bytes}",
+        dom.node_count()
+    );
+    assert!(
+        dom.node_count() <= before + 1,
+        "stylesheet edits retained old text nodes"
+    );
+    assert!(
+        text_bytes < 32 * 1024,
+        "superseded CSS text is still retained: {text_bytes}"
+    );
+}
+
+#[test]
 fn a_link_sheets_rules_are_a_cssom_only_list() {
     // A link's CSS was fetched as a resource and is not a DOM text child, so
     // the sheet keeps programmatic rules in the CSSOM list. The test pins the

@@ -1651,23 +1651,6 @@ impl Dom {
         Ok(())
     }
 
-    /// Replace character data for a Text, Comment, or `ProcessingInstruction`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the node is unknown or cannot contain character
-    /// data.
-    pub fn set_character_data(
-        &mut self,
-        node: NodeId,
-        value: impl Into<String>,
-    ) -> Result<(), DomError> {
-        // DOM §4.10 "set data" is "replace data" over the whole of the node.
-        let value = value.into();
-        let length = self.character_data_text(node)?.encode_utf16().count();
-        self.replace_data(node, 0, length, &value)
-    }
-
     fn allocate(&mut self, kind: NodeKind) -> NodeId {
         let id = NodeId::from_index(self.nodes.len());
         self.nodes.push(Node {
