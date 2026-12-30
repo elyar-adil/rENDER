@@ -681,10 +681,11 @@ impl Solver<'_> {
                 containing.size.width,
                 source,
                 extras,
+                None,
             );
             // CSS Flexbox §9.3: collect items into lines using their outer
             // hypothetical main sizes, not the unclamped flex bases.
-            let outer = (basis + extras).max(0.0).clamp(minimum, maximum);
+            let outer = (basis + extras).clamp(minimum, maximum);
             // A candidate may trim its end edge for the fit test. Once
             // another item follows it that end margin becomes interior.
             let (start, end) = self.flex_wrap_trim(
@@ -849,8 +850,9 @@ impl Solver<'_> {
                 containing.size.width,
                 source,
                 vertical_extras,
+                None,
             );
-            let outer_height = (basis + vertical_extras).max(0.0).clamp(minimum, maximum);
+            let outer_height = (basis + vertical_extras).clamp(minimum, maximum);
             let (start, end) = self.flex_wrap_trim(
                 style,
                 source,
@@ -1067,7 +1069,10 @@ impl Solver<'_> {
                 );
                 let extras =
                     self.flex_outer_extras(style, horizontal, containing.size.width, source);
-                let base_outer = (basis + extras).max(0.0);
+                // A flex item may have a negative outer main size (Flexbox §9.2).
+                // The content size remains nonnegative; negative margins increase
+                // the available free space rather than disappearing.
+                let base_outer = basis + extras;
                 // A main-axis auto margin absorbs free space on the side it is
                 // declared on. `row` starts at the inline-start edge, so under
                 // RTL that is the right margin; `row-reverse` starts at the
@@ -1173,6 +1178,7 @@ impl Solver<'_> {
                 containing.size.width,
                 source,
                 item.outer_extras,
+                None,
             );
             item.min_outer = minimum;
             item.max_outer = maximum;
@@ -1198,7 +1204,7 @@ impl Solver<'_> {
         let mut available_main = if horizontal {
             containing.size.width
         } else {
-            specified_height.unwrap_or(initial_main_total)
+            specified_height.unwrap_or(initial_main_total.max(0.0))
         };
         Self::distribute_flex_space(&mut items, available_main - gaps);
 
@@ -1249,7 +1255,7 @@ impl Solver<'_> {
                         PhysicalRect::new(
                             containing.origin.x,
                             containing.origin.y,
-                            outer_width,
+                            containing.size.width,
                             specified_height.unwrap_or(0.0),
                         ),
                         container_rtl,
@@ -1294,6 +1300,52 @@ impl Solver<'_> {
                     self.fragment_outer_rect(result.fragment)
                         .map_or(outer_width, |rect| rect.size.width)
                 };
+                if !horizontal
+                    && (matches!(
+                        item_style.and_then(|style| style.typed("min-height")),
+                        Some(TypedPropertyValue::Size(
+                            Size::MinContent | Size::MaxContent
+                        ))
+                    ) || matches!(
+                        item_style.and_then(|style| style.typed("max-height")),
+                        Some(TypedPropertyValue::MaxSize(MaxSize::Size(
+                            Size::MinContent | Size::MaxContent
+                        )))
+                    ))
+                {
+                    // Intrinsic block limits depend on the used inline size.
+                    // Replace the preliminary estimates with the same content
+                    // measurement consumed by block layout's min/max-height.
+                    let (minimum, maximum, automatic) = self.flex_main_outer_bounds(
+                        item.node,
+                        item_style,
+                        false,
+                        main_size,
+                        main_axis_definite,
+                        containing.size.width,
+                        item.source,
+                        item.outer_extras,
+                        Some(result.intrinsic_height),
+                    );
+                    item.min_outer = minimum;
+                    item.max_outer = maximum;
+                    item.min_is_auto = automatic;
+                    if let Some(ratio) =
+                        self.flex_ratio(item_style, containing.size.width, item.source)
+                    {
+                        self.apply_flex_ratio(
+                            item,
+                            item_style,
+                            ratio,
+                            false,
+                            cross_hint,
+                            main_axis_definite.then_some(main_size),
+                            containing.size.width,
+                            align,
+                        );
+                    }
+                    item.target_outer = item.base_outer.clamp(item.min_outer, item.max_outer);
+                }
                 if !horizontal && Self::flex_basis_is_auto(item_style) {
                     item.base_outer = result.outer_height;
                     item.base_content = (result.outer_height - item.outer_extras).max(0.0);
@@ -1306,7 +1358,7 @@ impl Solver<'_> {
                     // automatic floor equal to what its content actually used;
                     // a definite computed minimum is never relaxed this way.
                     if item.min_is_auto {
-                        item.min_outer = result.outer_height.max(0.0).min(item.max_outer);
+                        item.min_outer = result.outer_height.min(item.max_outer);
                     }
                     item.target_outer = item.target_outer.clamp(item.min_outer, item.max_outer);
                 }
@@ -1316,7 +1368,8 @@ impl Solver<'_> {
         if !horizontal && specified_height.is_some() {
             Self::distribute_flex_space(&mut items, available_main - gaps);
         } else if !horizontal {
-            let natural_main = items.iter().map(|item| item.target_outer).sum::<f32>() + gaps;
+            let natural_main =
+                (items.iter().map(|item| item.target_outer).sum::<f32>() + gaps).max(0.0);
             available_main = natural_main.max(minimum_height);
             if available_main > natural_main {
                 Self::distribute_flex_space(&mut items, available_main - gaps);
@@ -1331,7 +1384,12 @@ impl Solver<'_> {
             let resized: Vec<(usize, FormattingNodeId, f32)> = items
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| (item.target_outer - item.base_outer).abs() > 0.01)
+                .filter(|(_, item)| {
+                    let measured = item
+                        .fragment
+                        .and_then(|fragment| self.fragment_outer_rect(fragment));
+                    measured.is_some_and(|rect| (item.target_outer - rect.size.height).abs() > 0.01)
+                })
                 .map(|(index, item)| (index, item.node, item.target_outer))
                 .collect();
             for (index, node, target_outer) in resized {
@@ -1358,8 +1416,8 @@ impl Solver<'_> {
                     PhysicalRect::new(
                         containing.origin.x,
                         containing.origin.y,
-                        outer_width,
-                        target_outer,
+                        containing.size.width,
+                        specified_height.unwrap_or(0.0),
                     ),
                     container_rtl,
                     positioning_containing,
@@ -1711,6 +1769,7 @@ impl Solver<'_> {
         inline_basis: f32,
         source: Option<NodeId>,
         extras: f32,
+        intrinsic_block_height: Option<f32>,
     ) -> (f32, f32, bool) {
         let min_property = if horizontal {
             "min-width"
@@ -1761,6 +1820,16 @@ impl Solver<'_> {
             } else {
                 self.intrinsic_flex_size(node, false, main_size, 0)
             }
+        } else if let Some(TypedPropertyValue::Size(
+            keyword @ (Size::MinContent | Size::MaxContent),
+        )) = style.and_then(|style| style.typed(min_property))
+        {
+            if horizontal {
+                self.intrinsic_width_limit(node, style, keyword)
+            } else {
+                intrinsic_block_height
+                    .unwrap_or_else(|| self.intrinsic_flex_size(node, false, inline_basis, 0))
+            }
         } else {
             let specified = self
                 .resolve_size_against(style, min_property, basis, source)
@@ -1775,13 +1844,24 @@ impl Solver<'_> {
                 if main_definite || !length_depends_on_percentage(value) =>
             {
                 let specified = self.resolve_length(value, main_size, source, max_property);
-                (self.flex_basis_content_box(style, specified, horizontal, inline_basis, source)
-                    + extras)
+                self.flex_basis_content_box(style, specified, horizontal, inline_basis, source)
                     .max(0.0)
+                    + extras
+            }
+            Some(TypedPropertyValue::MaxSize(MaxSize::Size(
+                keyword @ (Size::MinContent | Size::MaxContent),
+            ))) => {
+                let content = if horizontal {
+                    self.intrinsic_width_limit(node, style, keyword)
+                } else {
+                    intrinsic_block_height
+                        .unwrap_or_else(|| self.intrinsic_flex_size(node, false, inline_basis, 0))
+                };
+                content.max(0.0) + extras
             }
             _ => f32::INFINITY,
         };
-        let mut minimum = (minimum + extras).max(0.0);
+        let mut minimum = minimum.max(0.0) + extras;
         if automatic {
             minimum = minimum.min(maximum);
         }
@@ -2342,7 +2422,7 @@ impl Solver<'_> {
         }
         let mut edge = |edge, name| {
             if trim.contains(edge) {
-                self.resolve_edge(style, name, basis, source).max(0.0)
+                self.resolve_edge(style, name, basis, source)
             } else {
                 0.0
             }
@@ -2381,7 +2461,7 @@ impl Solver<'_> {
         };
         margins
             .iter()
-            .map(|property| self.resolve_edge(style, property, basis, source).max(0.0))
+            .map(|property| self.resolve_edge(style, property, basis, source))
             .sum::<f32>()
             + self.flex_non_margin_extras(style, horizontal, basis, source)
     }

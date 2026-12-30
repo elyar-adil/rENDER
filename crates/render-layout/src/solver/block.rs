@@ -1675,6 +1675,7 @@ impl Solver<'_> {
                 effective_top + border_height + effective_bottom
             },
             flow_height: auto_height,
+            intrinsic_height,
         })
     }
 
@@ -1804,6 +1805,7 @@ impl Solver<'_> {
             collapses_through: height <= 0.0,
             outer_height: height,
             flow_height: height,
+            intrinsic_height: height,
         })
     }
 

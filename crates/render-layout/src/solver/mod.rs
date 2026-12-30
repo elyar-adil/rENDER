@@ -746,6 +746,9 @@ struct BlockResult {
     /// content within the cell's content box, and the content box is not the
     /// content's height.
     flow_height: f32,
+    /// Intrinsic content height used for min/max-content block sizing, before
+    /// an explicit or flex-assigned height clamps the box.
+    intrinsic_height: f32,
 }
 
 #[allow(

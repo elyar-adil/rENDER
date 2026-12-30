@@ -5007,3 +5007,170 @@ fn inline_replaced_percent_height_uses_real_block_containing_height() {
     );
     assert_eq!(height("#collapsed"), 0.0, "zero is a definite height");
 }
+
+#[test]
+fn signed_flex_margin_grows_grid_descendants_at_final_column_height() {
+    let html = "<!doctype html><body><div id='parent'><div id='grid'><div id='a'></div><div id='b'></div><div id='c'></div></div></div></body>";
+    let css = "html,body{margin:0} #parent{display:flex;flex-direction:column;width:300px;height:638px;margin-top:52px} #grid{flex:1;min-height:0;margin-top:-52px;display:grid;grid-template-rows:minmax(0,1fr) minmax(52px,auto) minmax(0,1fr);grid-template-columns:1fr} #b{height:52px}";
+    let (output, _, layout) = pipeline(html, css, 900.0);
+    let rect = |selector| {
+        let source = find(&output.dom, selector);
+        layout
+            .fragments
+            .reachable_fragments()
+            .find(|f| f.source == Some(source))
+            .unwrap()
+            .rect
+    };
+    assert_eq!(
+        (rect("#grid").origin.y, rect("#grid").size.height),
+        (0.0, 690.0)
+    );
+    assert_eq!((rect("#a").origin.y, rect("#a").size.height), (0.0, 319.0));
+    assert_eq!((rect("#b").origin.y, rect("#b").size.height), (319.0, 52.0));
+    assert_eq!(
+        (rect("#c").origin.y, rect("#c").size.height),
+        (371.0, 319.0)
+    );
+}
+
+#[test]
+fn signed_flex_margin_negative_outer_size_reserves_negative_space() {
+    let html = "<!doctype html><body><div id='flex'><div id='a'><div id='inside'></div></div><div id='b'></div></div></body>";
+    for (direction, dim, margin, min, max) in [
+        ("row", "width", "margin-left", "min-width", "max-width"),
+        ("column", "height", "margin-top", "min-height", "max-height"),
+    ] {
+        for margin_value in ["-50px", "-50%"] {
+            let css = format!(
+                "html,body{{margin:0}} #flex{{display:flex;flex-direction:{direction};width:100px;height:100px}} #a{{flex:0 0 20px;{min}:0;{max}:20px;{margin}:{margin_value};box-sizing:border-box;padding:5px;border:2px solid}} #inside{{display:block;{dim}:100%}} #b{{flex:1 1 0%;{min}:0}}"
+            );
+            let (output, _, layout) = pipeline(html, &css, 800.0);
+            let rect = |selector| {
+                let source = find(&output.dom, selector);
+                layout
+                    .fragments
+                    .reachable_fragments()
+                    .find(|f| f.source == Some(source))
+                    .unwrap()
+                    .rect
+            };
+            let main = |r: PhysicalRect| {
+                if direction == "row" {
+                    (r.origin.x, r.size.width)
+                } else {
+                    (r.origin.y, r.size.height)
+                }
+            };
+            assert_eq!(main(rect("#a")), (-50.0, 20.0), "{direction}");
+            assert_eq!(main(rect("#inside")), (-43.0, 6.0), "{direction}");
+            assert_eq!(main(rect("#b")), (-30.0, 130.0), "{direction}");
+        }
+    }
+}
+
+#[test]
+fn signed_flex_margin_negative_outer_sizes_control_wrap() {
+    let html = "<!doctype html><body><div id='flex'><div id='a'></div><div id='b'></div><div id='c'></div></div></body>";
+    for (direction, margin) in [("row", "margin-left"), ("column", "margin-top")] {
+        let css = format!(
+            "html,body{{margin:0}} #flex{{display:flex;flex-direction:{direction};flex-wrap:wrap;align-content:flex-start;width:100px;height:100px}} #flex>div{{flex:0 0 60px;width:20px;height:20px}} #flex>#a{{flex-basis:20px;{margin}:-50px}} #b,#c{{min-width:0;min-height:0}}"
+        );
+        let (output, _, layout) = pipeline(html, &css, 800.0);
+        let rect = |selector| {
+            let source = find(&output.dom, selector);
+            layout
+                .fragments
+                .reachable_fragments()
+                .find(|f| f.source == Some(source))
+                .unwrap()
+                .rect
+        };
+        let main = |r: PhysicalRect| {
+            if direction == "row" {
+                (r.origin.x, r.size.width)
+            } else {
+                (r.origin.y, r.size.height)
+            }
+        };
+        assert_eq!(main(rect("#a")), (-50.0, 20.0), "{direction}");
+        assert_eq!(main(rect("#b")), (-30.0, 60.0), "{direction}");
+        assert_eq!(main(rect("#c")), (30.0, 60.0), "{direction}");
+    }
+}
+
+#[test]
+fn explicit_intrinsic_minimum_keeps_zero_basis_nested_flex_content() {
+    let html = "<!doctype html><body><div id='outer'><div id='item'><div id='square'><div id='child'></div></div></div></div></body>";
+    for keyword in ["min-content", "max-content"] {
+        let css = format!(
+            "html,body,div{{display:block;margin:0}} #outer{{display:flex;flex-direction:column;width:300px}} #item{{display:flex;flex-basis:0;min-height:{keyword}}} #child{{width:100px;height:100px}}"
+        );
+        let (output, _, layout) = pipeline(html, &css, 800.0);
+        let rect = |selector| {
+            let source = find(&output.dom, selector);
+            layout
+                .fragments
+                .reachable_fragments()
+                .find(|f| f.source == Some(source))
+                .unwrap()
+                .rect
+        };
+        assert_eq!(rect("#outer").size.height, 100.0, "{keyword}");
+        assert_eq!(rect("#item").size.height, 100.0, "{keyword}");
+        assert_eq!(rect("#square").size.height, 100.0, "{keyword}");
+        assert_eq!(rect("#square").size.width, 100.0, "{keyword}");
+    }
+}
+
+#[test]
+fn explicit_intrinsic_flex_limits_override_basis_and_preferred_size() {
+    let html = "<!doctype html><body><div id='outer'><div id='item'><div id='child'></div></div><div id='next'></div></div></body>";
+    for (direction, dimension, margin) in [
+        ("row", "width", "margin-left"),
+        ("column", "height", "margin-top"),
+    ] {
+        for keyword in ["min-content", "max-content"] {
+            for (constraint, basis, preferred, other) in
+                [("min", 0, 20, "max"), ("max", 200, 200, "min")]
+            {
+                let other_value = if other == "min" { "0" } else { "none" };
+                let css = format!(
+                    "html,body,div{{display:block;margin:0}} #outer{{display:flex;flex-direction:{direction};width:300px;height:300px}} #item{{flex:0 0 {basis}px;{dimension}:{preferred}px;{constraint}-{dimension}:{keyword};{other}-{dimension}:{other_value};box-sizing:border-box;padding:5px;border:2px solid;{margin}:-20px}} #child{{width:100px;height:100px}} #next{{flex:0 0 10px;min-{dimension}:0}}"
+                );
+                let (output, _, layout) = pipeline(html, &css, 800.0);
+                let rect = |selector| {
+                    let source = find(&output.dom, selector);
+                    layout
+                        .fragments
+                        .reachable_fragments()
+                        .find(|f| f.source == Some(source))
+                        .unwrap()
+                        .rect
+                };
+                let main = |r: PhysicalRect| {
+                    if direction == "row" {
+                        (r.origin.x, r.size.width)
+                    } else {
+                        (r.origin.y, r.size.height)
+                    }
+                };
+                assert_eq!(
+                    main(rect("#item")),
+                    (-20.0, 114.0),
+                    "{direction} {constraint}-{dimension}:{keyword}"
+                );
+                assert_eq!(
+                    main(rect("#child")),
+                    (-13.0, 100.0),
+                    "{direction} {constraint}-{dimension}:{keyword}"
+                );
+                assert_eq!(
+                    main(rect("#next")),
+                    (94.0, 10.0),
+                    "{direction} {constraint}-{dimension}:{keyword}"
+                );
+            }
+        }
+    }
+}

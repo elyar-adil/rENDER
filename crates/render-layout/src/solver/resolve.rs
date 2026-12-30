@@ -529,7 +529,7 @@ impl Solver<'_> {
     /// Measure the content box, not this box's own specified width. A
     /// contribution lookup on the box itself would simply return that width
     /// and make an intrinsic minimum or maximum have no effect.
-    fn intrinsic_width_limit(
+    pub(super) fn intrinsic_width_limit(
         &mut self,
         node: FormattingNodeId,
         style: Option<&ComputedStyle>,
