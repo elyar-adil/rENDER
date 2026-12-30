@@ -939,7 +939,7 @@ fn headless_final_pass_paints_an_image_discovered_after_timeout() {
 
 #[test]
 fn headless_rejects_malformed_cssom_insertions_and_paints_the_next_valid_rule() {
-    const PAGE: &str = r##"<!doctype html>
+    const PAGE: &str = r#"<!doctype html>
 <style id="sheet">body{margin:0;background:white}#ready{width:60px;height:60px;background:#c00}</style>
 <div id="ready"></div><script>
 var sheet = document.getElementById('sheet').sheet;
@@ -955,7 +955,7 @@ if(rejected === invalid.length && sheet.cssRules.length === 2) {
   sheet.insertRule('#ready {background:#008000}',sheet.cssRules.length);
 }
 document.title='rejected='+rejected+';rules='+sheet.cssRules.length;
-</script>"##;
+</script>"#;
     let directory = scratch_directory("cssom-recover-invalid-rule");
     let input = directory.join("input.html");
     let png = directory.join("frame.png");
