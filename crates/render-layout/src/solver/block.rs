@@ -999,17 +999,27 @@ impl Solver<'_> {
         }
         let (mut children, auto_height) = match context {
             FormattingContextKind::Flex => {
-                // A `min-height` resolving against a definite containing
-                // block gives the flex container a definite main size for
-                // `justify-content` distribution (CSS Flexbox §9).
-                let flex_height = specified_content_height.or_else(|| {
-                    self.resolve_size_against(
+                // An auto flex container's min-height is a lower bound,
+                // not a definite preferred height. Measuring a column
+                // against min-height:0 must not collapse its in-flow content
+                // or turn a percentage flex basis into a definite zero.
+                // Apply the floor after intrinsic line measurement, while
+                // preserving alignment when a positive floor adds space.
+                let minimum_height = if specified_content_height.is_none() {
+                    self.apply_min_max_height(
                         style,
-                        "min-height",
-                        containing_height_definite.then_some(containing.size.height),
+                        0.0,
+                        0.0,
+                        containing.size.height,
+                        containing_height_definite,
                         node.source,
+                        padding.vertical() + border.vertical(),
+                        box_sizing,
                     )
-                });
+                } else {
+                    0.0
+                };
+                let flex_height = specified_content_height;
                 self.layout_flex_children(
                     &flow_children,
                     PhysicalRect::new(
@@ -1021,6 +1031,7 @@ impl Solver<'_> {
                     positioned_child_containing,
                     positioned_child_containing_rtl,
                     flex_height,
+                    minimum_height,
                     depth.saturating_add(1),
                     style,
                     node.source,

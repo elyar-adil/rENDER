@@ -554,6 +554,7 @@ impl Solver<'_> {
         positioning_containing: PhysicalRect,
         positioning_containing_rtl: bool,
         specified_height: Option<f32>,
+        minimum_height: f32,
         depth: usize,
         container_style: Option<&ComputedStyle>,
         container_source: Option<NodeId>,
@@ -576,6 +577,7 @@ impl Solver<'_> {
                 positioning_containing,
                 positioning_containing_rtl,
                 specified_height,
+                minimum_height,
                 depth,
                 container_style,
                 container_source,
@@ -608,6 +610,7 @@ impl Solver<'_> {
             positioning_containing,
             positioning_containing_rtl,
             specified_height,
+            minimum_height,
             depth,
             container_style,
             container_source,
@@ -623,6 +626,7 @@ impl Solver<'_> {
         positioning_containing: PhysicalRect,
         positioning_containing_rtl: bool,
         specified_height: Option<f32>,
+        minimum_height: f32,
         depth: usize,
         container_style: Option<&ComputedStyle>,
         container_source: Option<NodeId>,
@@ -719,6 +723,7 @@ impl Solver<'_> {
                 positioning_containing,
                 positioning_containing_rtl,
                 None,
+                0.0,
                 depth,
                 container_style,
                 container_source,
@@ -728,7 +733,10 @@ impl Solver<'_> {
         }
         let natural_height = laid_out.iter().map(|(_, height)| height).sum::<f32>()
             + row_gap * count_as_f32(laid_out.len().saturating_sub(1));
-        let free_cross = specified_height.map_or(0.0, |height| (height - natural_height).max(0.0));
+        let used_height = specified_height
+            .unwrap_or(natural_height.max(minimum_height))
+            .max(natural_height);
+        let free_cross = (used_height - natural_height).max(0.0);
         let align_content = match container_style.and_then(|style| style.typed("align-content")) {
             Some(TypedPropertyValue::AlignContent(value)) => *value,
             _ => AlignContent::Normal,
@@ -736,9 +744,6 @@ impl Solver<'_> {
         let line_count = laid_out.len();
         let (extra_per_line, line_offset, extra_gap) =
             Self::flex_line_distribution(align_content, line_count, free_cross);
-        let used_height = specified_height
-            .unwrap_or(natural_height)
-            .max(natural_height);
         let align = match container_style.and_then(|style| style.typed("align-items")) {
             Some(TypedPropertyValue::AlignItems(AlignItems::Normal)) => AlignItems::Stretch,
             Some(TypedPropertyValue::AlignItems(value)) => *value,
@@ -941,6 +946,7 @@ impl Solver<'_> {
                 positioning_containing,
                 positioning_containing_rtl,
                 Some(specified_height),
+                0.0,
                 depth,
                 container_style,
                 container_source,
@@ -980,6 +986,7 @@ impl Solver<'_> {
         positioning_containing: PhysicalRect,
         positioning_containing_rtl: bool,
         specified_height: Option<f32>,
+        minimum_height: f32,
         depth: usize,
         container_style: Option<&ComputedStyle>,
         container_source: Option<NodeId>,
@@ -1309,7 +1316,11 @@ impl Solver<'_> {
         if !horizontal && specified_height.is_some() {
             Self::distribute_flex_space(&mut items, available_main - gaps);
         } else if !horizontal {
-            available_main = items.iter().map(|item| item.target_outer).sum::<f32>() + gaps;
+            let natural_main = items.iter().map(|item| item.target_outer).sum::<f32>() + gaps;
+            available_main = natural_main.max(minimum_height);
+            if available_main > natural_main {
+                Self::distribute_flex_space(&mut items, available_main - gaps);
+            }
         }
         // A column item's used main size is known only after space is
         // distributed. Relaying it out with that height makes percentage and
@@ -1388,7 +1399,7 @@ impl Solver<'_> {
             .map(|item| item.natural_outer_cross)
             .fold(0.0_f32, f32::max);
         let line_cross = if horizontal {
-            specified_height.unwrap_or(natural_cross)
+            specified_height.unwrap_or(natural_cross.max(minimum_height))
         } else {
             containing.size.width
         };

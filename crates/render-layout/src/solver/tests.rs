@@ -3142,6 +3142,36 @@ fn column_flex_container_fills_containing_block_and_centers_narrow_children() {
     // asserted above and is the behavior this regression covers.
 }
 
+#[test]
+fn auto_column_flex_min_height_is_a_floor_not_a_preferred_height() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=outer><div id=grid><div id=item><div id=wrapper><div id=inner><div id=track><div id=control></div></div></div></div></div></div></div><div id=small><div></div></div><div id=large><div id=center></div></div><div id=row><div id=rowchild></div></div></body>",
+        "html,body,div{display:block;margin:0}          #outer,#small,#large,#inner{display:flex;flex-direction:column;width:300px}          #grid{display:grid;min-width:0} #inner{min-height:0;flex:1 1 0%;overflow-x:clip}          #track{display:grid;grid-template-rows:36px;padding:8px;box-sizing:border-box} #control{height:36px}          #small{min-height:12px} #small>div,#center,#rowchild{height:52px}          #large{min-height:100px;justify-content:center} #row{display:flex;min-height:100px;align-items:center}",
+        900.0,
+    );
+    let rect = |selector| {
+        layout
+            .fragments
+            .iter()
+            .find(|f| f.source == Some(find(&output.dom, selector)))
+            .expect("box fragment")
+            .rect
+    };
+    for selector in [
+        "#outer", "#grid", "#item", "#wrapper", "#inner", "#track", "#small",
+    ] {
+        assert_eq!(
+            rect(selector).size.height,
+            52.0,
+            "{selector} must contain the actual 52px of content"
+        );
+    }
+    assert_eq!(rect("#large").size.height, 100.0);
+    assert_eq!(rect("#center").origin.y - rect("#large").origin.y, 24.0);
+    assert_eq!(rect("#row").size.height, 100.0);
+    assert_eq!(rect("#rowchild").origin.y - rect("#row").origin.y, 24.0);
+}
+
 // `justify-content` on a `flex-direction:column` container works on the
 // vertical main axis: with `align-items:center` the item stack is centered
 // on the cross axis too, `center` centers the stack in the definite
