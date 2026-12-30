@@ -485,6 +485,14 @@ impl Surface {
     /// source. Derive the extent from pixels so glyph overhangs and shadows
     /// survive even when they extend beyond display-item bounds.
     pub(super) fn trim_transparent_edges(&mut self) -> PhysicalPoint {
+        // Opposite nontransparent corners already prove the tight bounds
+        // span the complete surface. Avoid even the edge scan for opaque
+        // document backgrounds and dense image bands.
+        if self.pixels.first().is_some_and(|pixel| pixel.alpha != 0)
+            && self.pixels.last().is_some_and(|pixel| pixel.alpha != 0)
+        {
+            return PhysicalPoint::default();
+        }
         let Some((x, y, width, height)) = self.content_bounds() else {
             *self = Self::new(0, 0, Color::TRANSPARENT);
             return PhysicalPoint::default();

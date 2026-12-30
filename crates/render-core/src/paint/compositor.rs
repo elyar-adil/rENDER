@@ -193,6 +193,8 @@ pub struct CompositorStats {
 }
 
 type BandKey = (u8, usize, u32);
+// Independent cache namespace; ordinary root segments use kind 0.
+const TRIMMED_DOCUMENT_BAND_KIND: u8 = 4;
 
 /// At 1920 pixels wide, 64 MiB holds seventeen full-height document bands.
 /// Bound metadata separately for scenes with many small layers.
@@ -956,7 +958,6 @@ impl CompositorCache {
             if band_size.width <= 0.0 || band_size.height <= 0.0 {
                 continue;
             }
-            let key = (kind, index, band);
             let band_origin = Transform2D {
                 translate_x: if space == PaintCoordinateSpace::Viewport {
                     scroll.x
@@ -971,6 +972,27 @@ impl CompositorCache {
                 ..Transform2D::default()
             };
             let mapped = to_viewport.then(&transform.then(&band_origin));
+            // A document root band can contain a few sparse elements inside
+            // a huge union of display-item bounds. Keep only painted pixels
+            // for integer translations, which never sample the discarded
+            // transparent neighbors. Fractional direct callers use the
+            // original full-width source under a separate key; never reuse
+            // a trimmed surface for a bilinear warp.
+            let trim_document = kind == 0
+                && space == PaintCoordinateSpace::Document
+                && transform.is_identity()
+                && mapped.translate_x.fract() == 0.0
+                && mapped.translate_y.fract() == 0.0
+                && source_width * band_height >= 65_536.0;
+            let key = (
+                if trim_document {
+                    TRIMMED_DOCUMENT_BAND_KIND
+                } else {
+                    kind
+                },
+                index,
+                band,
+            );
             if self.exact_alpha && kind == 0 && state.direct_bands.contains(&key) {
                 if !self.paint_direct_band(
                     output,
@@ -1099,7 +1121,8 @@ impl CompositorCache {
                 // Fixed sources stay on the viewport grid across scrolls.
                 // Keep the original padding for warped sources: transparent
                 // neighbors participate in bilinear sampling at their edges.
-                let trim = space == PaintCoordinateSpace::Viewport && transform.is_identity();
+                let trim = trim_document
+                    || (space == PaintCoordinateSpace::Viewport && transform.is_identity());
                 let band = CachedBand::new(
                     raster.surface,
                     trim,
@@ -2283,6 +2306,74 @@ mod tests {
         );
         assert!(third_stats.cached_bands <= 4);
         assert_eq!(third_stats.frames, 3);
+    }
+
+    #[test]
+    fn sparse_document_bands_trim_exactly_without_aliasing_fractional_sources() {
+        let viewport = PhysicalSize {
+            width: 2360.0,
+            height: 1380.0,
+        };
+        let items = vec![
+            item(
+                0,
+                PhysicalRect::new(4.0, 4.0, 12.0, 20.0),
+                rect(4.0, 4.0, 12.0, 20.0, Color::BLACK),
+            ),
+            item(
+                1,
+                PhysicalRect::new(100.25, 630.5, 80.5, 50.25),
+                rect(100.25, 630.5, 80.5, 50.25, Color::rgb(100, 18, 205)),
+            ),
+            item(
+                2,
+                PhysicalRect::new(2340.0, 1800.0, 15.0, 12.0),
+                rect(2340.0, 1800.0, 15.0, 12.0, Color::BLACK),
+            ),
+        ];
+        let display = Arc::new(list(viewport, items));
+        let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE).unwrap();
+        let origin = PhysicalPoint { x: 0.0, y: 0.0 };
+        assert_matches_complete_raster(
+            &cache,
+            &display,
+            Color::WHITE,
+            origin,
+            "trimmed sparse bands",
+        );
+        let first = cache.stats();
+        assert!(
+            first.cached_bytes < 128 * 1024,
+            "sparse pixels only: {first:?}"
+        );
+        assert_matches_complete_raster(
+            &cache,
+            &display,
+            Color::WHITE,
+            PhysicalPoint { x: 0.0, y: 16.0 },
+            "warm translated band",
+        );
+        assert_eq!(cache.stats().last_frame_bands, 0);
+        let fractional_origin = PhysicalPoint { x: 0.25, y: 0.375 };
+        // Compare against a freshly built fractional cache, which cannot
+        // have inherited any trimmed integer-grid entries.
+        let fresh = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE).unwrap();
+        let expected = fresh.render(fractional_origin, &NoGlyphMasks, None, None);
+        let actual = cache.render(fractional_origin, &NoGlyphMasks, None, None);
+        assert_eq!(actual.surface, expected.surface);
+        assert_eq!(actual.diagnostics, expected.diagnostics);
+        assert!(
+            cache.stats().last_frame_bands > 0,
+            "fractional path is distinct"
+        );
+        assert_matches_complete_raster(
+            &cache,
+            &display,
+            Color::WHITE,
+            origin,
+            "integer after fractional",
+        );
+        assert_eq!(cache.stats().last_frame_bands, 0);
     }
 
     #[test]

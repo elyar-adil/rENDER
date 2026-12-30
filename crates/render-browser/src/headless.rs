@@ -645,6 +645,7 @@ impl HeadlessSession {
             .take()
             .ok_or_else(|| "the page produced no render output".to_owned())?;
         let elapsed = self.created_at.elapsed();
+        self.debug_final_replay(&output, timed_out);
         let health = self.health(&output, elapsed, timed_out);
         let dom_html = self.options.dump_dom.then(|| {
             let dom = self.page.document().dom();
@@ -1728,6 +1729,9 @@ impl HeadlessSession {
             .overlay(&canvas_images, ImageLimits::default())
             .map_err(|error| format!("could not publish canvas pixels: {error}"))?;
         let frame_documents = self.page.runtime().frame_documents();
+        let diagnostic_replay = std::env::var_os("RENDER_DEBUG_COMPOSITOR").is_some()
+            || std::env::var_os("RENDER_DEBUG_COMPOSITOR_FINAL").is_some()
+            || std::env::var_os("RENDER_DEBUG_FINAL_RASTER").is_some();
         let options = DocumentRenderOptions {
             layout: LayoutOptions {
                 viewport: PhysicalSize {
@@ -1742,6 +1746,7 @@ impl HeadlessSession {
             },
             device_scale: self.options.device_scale,
             animation_time: self.document_started_at.elapsed().as_secs_f32(),
+            retain_paint_images: diagnostic_replay,
             ..DocumentRenderOptions::default()
         };
         self.font_loader.begin_document((1, 1));
@@ -1749,7 +1754,7 @@ impl HeadlessSession {
             backend: &self.fonts,
             loader: &self.font_loader,
         };
-        let output = {
+        let mut output = {
             let backends = DocumentBackends {
                 text_measurer: self.fonts.as_ref(),
                 text_shaper: self.fonts.as_ref(),
@@ -1768,7 +1773,19 @@ impl HeadlessSession {
                 self.page.runtime().element_scroll_offsets(),
             )
         };
-        self.debug_compositor_report(&options, &output.display.list);
+        if diagnostic_replay && output.augmented_paint_images.is_none() {
+            // The augmented table includes any generated SVG and iframe
+            // surfaces. Otherwise keep the exact input table, including
+            // canvas/media overlays, from the render that produced the list.
+            output.augmented_paint_images = Some(render_images);
+        }
+        if std::env::var_os("RENDER_DEBUG_COMPOSITOR_FINAL").is_none() {
+            let images = output
+                .augmented_paint_images
+                .as_ref()
+                .unwrap_or(&self.images);
+            self.debug_compositor_report(&options, &output.display.list, images);
+        }
         let revision = output.revision.as_u64();
         let metrics = render_core::document::element_metrics_from_layout(&output.layout.fragments);
         let geometry = metrics
@@ -1811,6 +1828,36 @@ impl HeadlessSession {
         Ok(())
     }
 
+    fn debug_final_replay(
+        &self,
+        output: &render_core::document::DocumentRenderOutput,
+        timed_out: bool,
+    ) {
+        // Keep diagnostic paint work outside the navigation elapsed time and
+        // run only against the final settled display list. This avoids timing
+        // partially loaded layer trees or delaying resource discovery by
+        // repeated 32-frame scroll probes.
+        if !timed_out
+            && (std::env::var_os("RENDER_DEBUG_COMPOSITOR_FINAL").is_some()
+                || std::env::var_os("RENDER_DEBUG_FINAL_RASTER").is_some())
+        {
+            let options = DocumentRenderOptions {
+                device_scale: self.options.device_scale,
+                ..DocumentRenderOptions::default()
+            };
+            let images = output
+                .augmented_paint_images
+                .as_ref()
+                .unwrap_or(&self.images);
+            if std::env::var_os("RENDER_DEBUG_COMPOSITOR_FINAL").is_some() {
+                self.debug_compositor_report(&options, &output.display.list, images);
+            }
+            if std::env::var_os("RENDER_DEBUG_FINAL_RASTER").is_some() {
+                self.debug_final_raster_scroll(&options, output, images);
+            }
+        }
+    }
+
     /// Reports whether the scene can use the incremental scroll compositor.
     ///
     /// A headless run has no window, so the retained path is not used for
@@ -1820,6 +1867,7 @@ impl HeadlessSession {
         &self,
         options: &DocumentRenderOptions,
         display: &render_core::paint::DisplayList,
+        images: &ImageResources,
     ) {
         if std::env::var_os("RENDER_DEBUG_COMPOSITOR").is_none() {
             return;
@@ -1839,10 +1887,10 @@ impl HeadlessSession {
                     cache.layer_count()
                 );
                 if std::env::var_os("RENDER_DEBUG_COMPOSITOR_SCROLL").is_some() {
-                    self.debug_compositor_scroll(&cache, options);
+                    self.debug_compositor_scroll(&cache, options, images);
                 }
                 if std::env::var_os("RENDER_DEBUG_COMPOSITOR_COMPARE").is_some() {
-                    self.debug_compositor_compare(&cache, options, &scaled);
+                    self.debug_compositor_compare(&cache, options, &scaled, images);
                 }
             }
             None => eprintln!(
@@ -1851,7 +1899,12 @@ impl HeadlessSession {
         }
     }
 
-    fn debug_compositor_scroll(&self, cache: &CompositorCache, options: &DocumentRenderOptions) {
+    fn debug_compositor_scroll(
+        &self,
+        cache: &CompositorCache,
+        options: &DocumentRenderOptions,
+        images: &ImageResources,
+    ) {
         let mut samples = Vec::new();
         for step in 0..32 {
             let origin = render_core::layout::PhysicalPoint {
@@ -1859,15 +1912,70 @@ impl HeadlessSession {
                 y: f32::from(u16::try_from(step).unwrap_or(0)) * 16.0 * options.device_scale,
             };
             let started = std::time::Instant::now();
-            let _ = cache.render(origin, self.fonts.as_ref(), Some(&self.images), None);
+            let _ = cache.render(origin, self.fonts.as_ref(), Some(images), None);
             samples.push(started.elapsed().as_micros());
         }
+        let cold = samples[0];
         samples.sort_unstable();
         let median = samples[samples.len() / 2];
         eprintln!(
             "render-headless compositor scroll16 median_us={median} p95_us={} max_us={}",
             samples[samples.len() * 95 / 100],
             samples[samples.len() - 1],
+        );
+        let stats = cache.stats();
+        eprintln!(
+            "render-headless compositor cache cold_us={cold} frames={} bands_rasterized={} cached_bands={} cached_bytes={} evicted_bands={}",
+            stats.frames,
+            stats.bands_rasterized,
+            stats.cached_bands,
+            stats.cached_bytes,
+            stats.evicted_bands,
+        );
+    }
+
+    fn debug_final_raster_scroll(
+        &self,
+        options: &DocumentRenderOptions,
+        output: &render_core::document::DocumentRenderOutput,
+        images: &ImageResources,
+    ) {
+        use render_core::paint::{CpuRasterizer, NoRasterCancellation, PaintScene, RasterRequest};
+        let scene = PaintScene::from_display_list(output.display.list.scaled(options.device_scale));
+        let initial = render_core::layout::PhysicalPoint {
+            x: output.paint_viewport_origin.x * options.device_scale,
+            y: output.paint_viewport_origin.y * options.device_scale,
+        };
+        let mut times = Vec::with_capacity(16);
+        let mut diagnostic_count = 0_usize;
+        let mut first_exact = false;
+        for step in 0_u16..16 {
+            let origin = render_core::layout::PhysicalPoint {
+                x: initial.x,
+                y: initial.y + f32::from(step) * 16.0 * options.device_scale,
+            };
+            let start = Instant::now();
+            let frame = CpuRasterizer
+                .rasterize_request(
+                    RasterRequest::new(&scene, options.raster_background, self.fonts.as_ref())
+                        .with_images(images)
+                        .with_viewport_origin(origin),
+                    &NoRasterCancellation,
+                )
+                .expect("diagnostic raster is not cancelled");
+            times.push(start.elapsed().as_micros());
+            diagnostic_count += frame.diagnostics.len();
+            if step == 0 {
+                first_exact = frame.surface == output.raster.surface;
+            }
+        }
+        let cold = times[0];
+        times.sort_unstable();
+        eprintln!(
+            "render-headless final raster scroll16 median_us={} p95_us={} max_us={} first_us={cold} first_exact={first_exact} diagnostics={diagnostic_count}",
+            times[times.len() / 2],
+            times[times.len() * 95 / 100],
+            times[times.len() - 1],
         );
     }
 
@@ -1876,6 +1984,7 @@ impl HeadlessSession {
         cache: &CompositorCache,
         options: &DocumentRenderOptions,
         scaled: &render_core::paint::DisplayList,
+        images: &ImageResources,
     ) {
         let scene = render_core::paint::PaintScene::from_display_list(scaled.clone());
         for step in [0.0_f32, 200.0, 600.0] {
@@ -1884,7 +1993,7 @@ impl HeadlessSession {
                 y: step * options.device_scale,
             };
             let composited_started = std::time::Instant::now();
-            let composited = cache.render(origin, self.fonts.as_ref(), Some(&self.images), None);
+            let composited = cache.render(origin, self.fonts.as_ref(), Some(images), None);
             let composited_micros = composited_started.elapsed().as_micros();
             let full = render_core::paint::CpuRasterizer
                 .rasterize_request(
@@ -1893,7 +2002,7 @@ impl HeadlessSession {
                         options.raster_background,
                         self.fonts.as_ref(),
                     )
-                    .with_images(&self.images)
+                    .with_images(images)
                     .with_viewport_origin(origin),
                     &render_core::paint::NoRasterCancellation,
                 )
