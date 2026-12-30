@@ -467,7 +467,7 @@ impl JsRuntime {
         object: ObjectId,
         prototype: Option<ObjectId>,
     ) -> Result<bool, JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_set_prototype_of(dom, object, prototype);
         }
         Ok(self.realm.set_prototype(object, prototype))
@@ -656,7 +656,7 @@ impl JsRuntime {
     ) -> Result<bool, JsError> {
         let mut current = object;
         loop {
-            if matches!(self.realm.host(current), Some(ObjectHost::Proxy { .. })) {
+            if matches!(self.realm.host_ref(current), Some(ObjectHost::Proxy { .. })) {
                 return self.proxy_has_property(dom, current, key);
             }
             // ECMA-262 10.4.5.2 [[HasProperty]]: a canonical numeric key of a typed
@@ -727,7 +727,7 @@ impl JsRuntime {
         key: &PropertyName,
         receiver: JsValue,
     ) -> Result<JsValue, JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_get_property(dom, object, key, receiver);
         }
         if matches!(receiver, JsValue::Object(this) if this == object) {
@@ -738,7 +738,7 @@ impl JsRuntime {
         }
         let mut current = object;
         loop {
-            if matches!(self.realm.host(current), Some(ObjectHost::Proxy { .. })) {
+            if matches!(self.realm.host_ref(current), Some(ObjectHost::Proxy { .. })) {
                 return self.proxy_get_property(dom, current, key, receiver);
             }
             // ECMA-262 10.4.5.4 [[Get]]: a typed array answers a canonical numeric
@@ -844,7 +844,7 @@ impl JsRuntime {
         value: JsValue,
         receiver: JsValue,
     ) -> Result<bool, JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_set_property(dom, object, key, value, receiver);
         }
         // ECMA-262 10.4.6.8: a module namespace's [[Set]] of a string key is false.
@@ -999,7 +999,7 @@ impl JsRuntime {
         object: ObjectId,
         key: &PropertyName,
     ) -> Result<bool, JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_delete_property(dom, object, key);
         }
         // An indexed or named member is not deletable (WebIDL §3.9.3 [[Delete]]).

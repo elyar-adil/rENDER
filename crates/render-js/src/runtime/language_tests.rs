@@ -17,6 +17,32 @@ fn ok(source: &str) -> String {
 }
 
 #[test]
+fn ordinary_and_array_member_reads_preserve_inherited_accessors_and_mutation() {
+    assert_eq!(
+        ok(r#"
+            var calls = 0;
+            var prototypeRecord = { value: 3, get extra() { calls++; return this.value + 1; } };
+            var child = Object.create(prototypeRecord);
+            child.value = 7;
+            var array = [2];
+            Object.setPrototypeOf(array, prototypeRecord);
+            array.value = 12;
+            Object.defineProperty(Object.prototype, "shared", {
+                value: 43, configurable: true
+            });
+            var out = [child.value, child.extra, array.extra, child.shared, array.shared,
+                       child.absent === undefined, array.absent === undefined, calls];
+            delete Object.prototype.shared;
+            prototypeRecord.value = 30;
+            delete child.value;
+            out.push(child.extra, child.shared === undefined, calls);
+            out.join()
+        "#),
+        "7,8,13,43,43,true,true,2,31,true,3"
+    );
+}
+
+#[test]
 fn typed_array_prototype_is_shared_through_the_intrinsic() {
     // §23.2.1: %TypedArray% is the abstract constructor the concrete ones inherit
     // from, and its prototype holds the methods every concrete prototype shares.

@@ -640,7 +640,7 @@ impl JsRuntime {
         dom: &mut Dom,
         object: ObjectId,
     ) -> Result<bool, JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_prevent_extensions(dom, object);
         }
         Ok(self.realm.prevent_extensions(object))
@@ -652,7 +652,7 @@ impl JsRuntime {
         dom: &mut Dom,
         object: ObjectId,
     ) -> Result<bool, JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_is_extensible(dom, object);
         }
         Ok(self.realm.is_extensible(object))
@@ -858,7 +858,7 @@ impl JsRuntime {
     fn error_is_error(arguments: &[JsValue], realm: &crate::value::Realm) -> JsValue {
         JsValue::Boolean(matches!(
             arguments.first(),
-            Some(JsValue::Object(object)) if matches!(realm.host(*object), Some(ObjectHost::ErrorInstance))
+            Some(JsValue::Object(object)) if matches!(realm.host_ref(*object), Some(ObjectHost::ErrorInstance))
         ))
     }
 
@@ -905,7 +905,10 @@ impl JsRuntime {
     /// implementation-defined; it never consumes user code or an own
     /// `stack` property.
     fn error_stack_getter(&self, receiver: ObjectId) -> JsValue {
-        if !matches!(self.realm.host(receiver), Some(ObjectHost::ErrorInstance)) {
+        if !matches!(
+            self.realm.host_ref(receiver),
+            Some(ObjectHost::ErrorInstance)
+        ) {
             return JsValue::Undefined;
         }
         if let Some(stack) = self.internal_error_stack(receiver) {
@@ -1575,7 +1578,7 @@ impl JsRuntime {
                 )));
             }
         }
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_get_own_property(dom, object, key);
         }
         // The indexed members of a NodeList, HTMLCollection or DOMTokenList are
@@ -1645,7 +1648,7 @@ impl JsRuntime {
         object: ObjectId,
     ) -> Result<Vec<PropertyName>, JsError> {
         self.ensure_deferred_namespace(dom, object, None)?;
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_own_property_keys(dom, object);
         }
         // Indexed members first, then named members, then the ordinary own names
@@ -1684,7 +1687,7 @@ impl JsRuntime {
         dom: &mut Dom,
         object: ObjectId,
     ) -> Result<Option<ObjectId>, JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_get_prototype_of(dom, object);
         }
         Ok(self.realm.object(object).and_then(JsObject::prototype))
@@ -1741,7 +1744,7 @@ impl JsRuntime {
         let mut inherited = None;
         let mut holder = Some(object);
         while let Some(current) = holder {
-            if matches!(self.realm.host(current), Some(ObjectHost::Proxy { .. })) {
+            if matches!(self.realm.host_ref(current), Some(ObjectHost::Proxy { .. })) {
                 // The proxy's [[Set]] receives the original object as receiver.
                 return self.proxy_set_property(dom, current, key, value, JsValue::Object(object));
             }

@@ -468,7 +468,7 @@ impl JsRuntime {
     /// `HasProperty` for an integral index (§7.3.11), including the virtual
     /// indexed properties of string wrappers and typed arrays.
     fn has_index(&mut self, dom: &mut Dom, object: ObjectId, index: f64) -> Result<bool, JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_has(dom, object, &index_key(index));
         }
         // A NodeList, HTMLCollection or DOMTokenList has an index for each member
@@ -517,7 +517,7 @@ impl JsRuntime {
         key: &str,
         value: JsValue,
     ) -> Result<(), JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             let name = PropertyName::String(key.to_owned());
             if !self.proxy_set_property(dom, object, &name, value, JsValue::Object(object))? {
                 return Err(JsError::type_error(format!(
@@ -568,7 +568,7 @@ impl JsRuntime {
                 own.writable
             };
         }
-        if matches!(self.realm.host(object), Some(ObjectHost::Array))
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Array))
             && let Some(index) = array_index(key)
         {
             let length_writable = self
@@ -615,7 +615,7 @@ impl JsRuntime {
         object: ObjectId,
         length: f64,
     ) -> Result<(), JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Array)) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Array)) {
             if !self.set_array_length_value(dom, object, &JsValue::Number(length))? {
                 return Err(JsError::type_error("could not shrink array length"));
             }
@@ -635,7 +635,7 @@ impl JsRuntime {
     ) -> Result<(), JsError> {
         // CreateDataProperty (ECMA-262 7.3.7): `[[DefineOwnProperty]]` with a
         // full data descriptor, which a Proxy answers through its trap.
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             let key = PropertyName::String(index_key(index));
             let partial = PartialDescriptor {
                 value: Some(value),
@@ -667,7 +667,7 @@ impl JsRuntime {
             }
             None => {}
         }
-        let is_array = matches!(self.realm.host(object), Some(ObjectHost::Array));
+        let is_array = matches!(self.realm.host_ref(object), Some(ObjectHost::Array));
         let grows = is_array && index >= self.array_length_or_zero(object);
         if grows && !self.array_length_writable(object) {
             return Err(JsError::type_error("array length is not writable"));
@@ -945,7 +945,10 @@ impl JsRuntime {
         let Some(target) = target else {
             return self.iterator_result(JsValue::Undefined, true);
         };
-        let length = if matches!(self.realm.host(target), Some(ObjectHost::TypedArray { .. })) {
+        let length = if matches!(
+            self.realm.host_ref(target),
+            Some(ObjectHost::TypedArray { .. })
+        ) {
             let (_, _, _, current) = self.typed_array_parts(target)?;
             current.ok_or_else(|| {
                 JsError::type_error("typed array is out of bounds of its resized ArrayBuffer")
@@ -982,7 +985,10 @@ impl JsRuntime {
         target: ObjectId,
         index: usize,
     ) -> Result<JsValue, JsError> {
-        if matches!(self.realm.host(target), Some(ObjectHost::TypedArray { .. })) {
+        if matches!(
+            self.realm.host_ref(target),
+            Some(ObjectHost::TypedArray { .. })
+        ) {
             return Ok(self.typed_array_get_index(target, index));
         }
         self.get_index(dom, target, index as f64)

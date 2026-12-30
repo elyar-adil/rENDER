@@ -28,6 +28,21 @@ const PAGE: &str = "<!doctype html><html><body><div id=host></div>\
     <div id=toString></div></body></html>";
 
 #[test]
+fn ordinary_descendant_of_window_preserves_inherited_named_members() {
+    assert_eq!(
+        run(
+            PAGE,
+            "var child = Object.create(window); \
+             log.push(child.host === document.getElementById('host'), \
+                      child['not-named'] === undefined); \
+             Object.defineProperty(child, 'host', {value: 55}); \
+             log.push(child.host, window.host.tagName);"
+        ),
+        "true,true,55,DIV"
+    );
+}
+
+#[test]
 fn an_element_id_is_a_property_of_window() {
     assert_eq!(
         run(

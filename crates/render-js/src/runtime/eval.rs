@@ -1833,7 +1833,7 @@ impl JsRuntime {
         let mut lazy = None;
         match &iterable {
             JsValue::Object(object)
-                if !matches!(self.realm.host(*object), Some(ObjectHost::Array)) =>
+                if !matches!(self.realm.host_ref(*object), Some(ObjectHost::Array)) =>
             {
                 match self.get_iterator(dom, &iterable)? {
                     Some(pair) => lazy = Some(pair),
@@ -3435,7 +3435,7 @@ impl JsRuntime {
     ) -> Result<Vec<JsValue>, JsError> {
         match value {
             JsValue::Object(object)
-                if matches!(self.realm.host(*object), Some(ObjectHost::Array)) =>
+                if matches!(self.realm.host_ref(*object), Some(ObjectHost::Array)) =>
             {
                 self.array_elements_for(dom, *object)
             }
@@ -3496,7 +3496,7 @@ impl JsRuntime {
         object: ObjectId,
         symbol: &JsSymbol,
     ) -> Result<JsValue, JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             let key = PropertyName::Symbol(symbol.clone());
             return self.proxy_get_property(dom, object, &key, JsValue::Object(object));
         }
@@ -3520,7 +3520,7 @@ impl JsRuntime {
         symbol: &JsSymbol,
         value: JsValue,
     ) -> Result<(), JsError> {
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             // Sloppy-mode assignment: a `false` from the proxy is ignored.
             let key = PropertyName::Symbol(symbol.clone());
             self.proxy_set_property(dom, object, &key, value, JsValue::Object(object))?;
@@ -5112,7 +5112,7 @@ impl JsRuntime {
         match container {
             JsValue::Object(object) => {
                 self.ensure_deferred_namespace(dom, *object, Some(&name.to_lossy()))?;
-                if matches!(self.realm.host(*object), Some(ObjectHost::Proxy { .. })) {
+                if matches!(self.realm.host_ref(*object), Some(ObjectHost::Proxy { .. })) {
                     return self.proxy_has(dom, *object, &(name).to_key());
                 }
                 // ECMA-262 10.4.5.2 [[HasProperty]]: a canonical numeric key of a
@@ -5986,6 +5986,28 @@ impl JsRuntime {
         let inherited = self
             .realm
             .get_property_descriptor_with_origin(object, property);
+        // An ordinary object or array has no synthesized host members to
+        // compete with the descriptor already found by the chain walk.
+        // Proxy prototypes, deferred namespace evaluation and own accessors
+        // have been handled above. Keep named-window access for a miss:
+        // Object.create(window) can inherit the WindowProperties object.
+        if object != self.realm.global_object()
+            && matches!(
+                self.realm.host_ref(object),
+                Some(ObjectHost::Ordinary | ObjectHost::Array)
+            )
+        {
+            if let Some((descriptor, _)) = inherited {
+                if descriptor.is_accessor() {
+                    return self.get_value(dom, object, property);
+                }
+                return Ok(descriptor.value);
+            }
+            if let Some(value) = self.named_access_value(dom, object, property)? {
+                return Ok(value);
+            }
+            return self.get_value(dom, object, property);
+        }
         // Collection methods and iterator methods live on their prototypes.
         // Avoid copying the full entry vector and lookup index on every read.
         // Own properties and proxy prototypes have already answered above.
@@ -6025,7 +6047,7 @@ impl JsRuntime {
         // Node identity properties apply to every node wrapper, including
         // the Document host.
         if matches!(
-            self.realm.host(object),
+            self.realm.host_ref(object),
             Some(ObjectHost::Document(_) | ObjectHost::Node(_))
         ) {
             let Some(ObjectHost::Document(node_id) | ObjectHost::Node(node_id)) =
@@ -7198,7 +7220,7 @@ impl JsRuntime {
         value: JsValue,
     ) -> Result<(), JsError> {
         self.consume_step()?;
-        if matches!(self.realm.host(object), Some(ObjectHost::Proxy { .. })) {
+        if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_set(dom, object, property, value);
         }
         // An indexed or named member of a form or a collection is read-only
@@ -7222,7 +7244,8 @@ impl JsRuntime {
             _ => None,
         };
         // `document.cookie = "name=value"`: store in the JS-visible jar.
-        if property == "cookie" && matches!(self.realm.host(object), Some(ObjectHost::Document(_)))
+        if property == "cookie"
+            && matches!(self.realm.host_ref(object), Some(ObjectHost::Document(_)))
         {
             self.js_cookie_store(&(value.to_js_string()).to_lossy());
             return Ok(());
@@ -7279,7 +7302,7 @@ impl JsRuntime {
             return self.set_outer_html(dom, node, &source);
         }
         if matches!(
-            self.realm.host(object),
+            self.realm.host_ref(object),
             Some(ObjectHost::ComputedStyleDeclaration { .. })
         ) {
             // CSSOM computed declarations are read-only: assignment is a
