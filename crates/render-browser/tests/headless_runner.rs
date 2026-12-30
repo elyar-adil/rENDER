@@ -1410,6 +1410,56 @@ document.addEventListener('DOMContentLoaded',function(){
 }
 
 #[test]
+fn headless_root_scroll_events_bubble_only_for_the_document() {
+    const PAGE: &str = r"<!doctype html><style>
+    html,body {margin:0;padding:0} main {height:1800px}
+    #nested {width:100px;height:100px;overflow:auto}
+    #nested div {height:400px}
+    #out {position:fixed;top:0}
+    </style><main><div id=nested><div></div></div><p id=out></p></main>
+    <script>
+    var n=document.getElementById('nested'), out=document.getElementById('out'), log=[];
+    function note(s,e) {
+        log.push([s,e.target===document,e.bubbles,e.cancelable,e.isTrusted,scrollY].join(':'));
+        out.textContent=log.join('|');
+    }
+    n.addEventListener('scroll',function(e){note('N',e)});
+    document.addEventListener('scroll',function(e){note('D',e)});
+    window.addEventListener('scroll',function(e){note('W',e)});
+    document.addEventListener('DOMContentLoaded',function(){
+        n.scrollTop=25;
+        window.scrollTo(0,120);
+    });
+    </script>";
+    let run = run_fixture(
+        "root-scroll-event",
+        HashMap::from([(
+            "/",
+            Response::ok("text/html; charset=utf-8", PAGE.as_bytes()),
+        )]),
+        "/",
+        5_000,
+    );
+    assert!(
+        run.dom.contains("N:false:false:false:true:120"),
+        "{}",
+        run.dom
+    );
+    assert!(
+        run.dom
+            .contains("D:true:true:false:true:120|W:true:true:false:true:120"),
+        "{}",
+        run.dom
+    );
+    assert_eq!(run.dom.matches("W:true:true:false:true:120").count(), 1);
+    assert!(
+        !run.dom.contains("W:false:false:false:true"),
+        "nested event must not bubble"
+    );
+    run.finish();
+}
+
+#[test]
 fn headless_element_scroll_moves_cssom_pixels_and_hit_target() {
     const PAGE: &str = r"<!doctype html><style>
 html,body{margin:0;padding:0} #outer{width:160px;height:100px;overflow:MODE;scrollbar-width:none}

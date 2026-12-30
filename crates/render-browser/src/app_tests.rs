@@ -6704,6 +6704,45 @@ fn zoom_reflows_real_css_and_shares_the_source_across_scroll_frames() {
     assert!(snapshots.iter().all(|s| Arc::ptr_eq(s, &source)));
 }
 
+/// A real wheel scroll must reach the document and Window.
+#[test]
+fn root_wheel_scroll_notifies_document_and_window() {
+    let (mut app, tab) = headless_app_with(
+        r"<main style='height:4000px'>scroll</main><script>
+          var log = [];
+          function record(e) {
+              log.push((this === window ? 'W' : 'D') + ':' + scrollY + ':' +
+                  (e.target === document) + ':' + e.bubbles + ':' + e.cancelable);
+          }
+          document.addEventListener('scroll', record);
+          window.addEventListener('scroll', record);
+          </script>",
+    );
+    run_page_scripts(&mut app, tab);
+    let chrome = app.layout.as_ref().unwrap().chrome_height;
+    app.cursor = Point {
+        x: 200.0,
+        y: f32::from(u16::try_from(chrome).expect("small chrome height")) + 20.0,
+    };
+    app.pages
+        .get_mut(&tab)
+        .unwrap()
+        .scroll
+        .update_metrics(4000.0, 560.0);
+    app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
+        0.0, -120.0,
+    )));
+    assert!(app.flush_pending_scroll());
+    let page = app.pages.get_mut(&tab).unwrap();
+    let _ = page.run_page_turns();
+    page.page.queue_script("log.join('|')").unwrap();
+    let turn = page.page.run_one_turn_reference().unwrap().unwrap();
+    assert_eq!(
+        turn.executions[0].result.as_ref().unwrap().value,
+        render_core::js::JsValue::String("D:120:true:true:false|W:120:true:true:false".into())
+    );
+}
+
 #[test]
 fn wheel_events_coalesce_until_the_next_redraw() {
     let (mut app, tab) = headless_app_with("<main style='height:4000px'>scroll</main>");

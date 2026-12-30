@@ -1807,6 +1807,10 @@ impl HeadlessSession {
         // new script request. The raster has already clamped its viewport;
         // publish that same accepted origin instead of retaining stale state.
         let accepted = output.paint_viewport_origin;
+        let previous = self.last_render.as_ref().map_or(
+            render_core::layout::PhysicalPoint { x: 0.0, y: 0.0 },
+            |previous| previous.paint_viewport_origin,
+        );
         if self.scroll_x.to_bits() != accepted.x.to_bits()
             || self.scroll_y.to_bits() != accepted.y.to_bits()
         {
@@ -1818,6 +1822,17 @@ impl HeadlessSession {
                 self.scroll_x,
                 self.scroll_y,
             );
+        }
+        // CSSOM View §13.2: viewport scrolling fires a bubbling scroll
+        // event at Document. Compare accepted (clamped) render offsets, not
+        // requests that may have been coalesced or clamped to no change.
+        if previous.x.to_bits() != accepted.x.to_bits()
+            || previous.y.to_bits() != accepted.y.to_bits()
+        {
+            let document = self.page.document().dom().document();
+            let _ = self
+                .page
+                .queue_dom_event(PageDomEvent::new(document, "scroll").bubbles(true));
         }
         self.page.queue_pending_runtime_microtasks();
         self.computed_styles = output.styles.clone();

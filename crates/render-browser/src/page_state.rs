@@ -1366,7 +1366,7 @@ impl PageState {
             let document = self.page.document().dom().document();
             let _ = self
                 .page
-                .queue_dom_event(PageDomEvent::new(document, "scroll"));
+                .queue_dom_event(PageDomEvent::new(document, "scroll").bubbles(true));
             self.page.queue_pending_runtime_microtasks();
         }
         changed || nested_changed

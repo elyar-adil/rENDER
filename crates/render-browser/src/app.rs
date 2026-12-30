@@ -7265,7 +7265,7 @@ impl BrowserApp {
                 let document = page.page.document().dom().document();
                 let _scroll_event = page
                     .page
-                    .queue_dom_event(PageDomEvent::new(document, "scroll"));
+                    .queue_dom_event(PageDomEvent::new(document, "scroll").bubbles(true));
             }
             // Provisional document-only feedback is grid-aligned to physical
             // pixels. An accepted frame containing fixed/sticky ink cannot
