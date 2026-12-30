@@ -5430,6 +5430,34 @@ fn nested_flex_ratio_contributes_definite_height_to_auto_grid_track() {
 }
 
 #[test]
+fn line_height_math_resolves_in_actual_line_layout() {
+    for (leading, expected) in [
+        ("calc(var(--size) * var(--relaxed))", 26.0),
+        ("calc(1.5 / 1)", 24.0),
+        ("calc(125% + 3px)", 23.0),
+        ("clamp(20px,calc(1em + 8px),28px)", 24.0),
+        ("calc(1rem + 4px)", 20.0),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><p id=p>One line</p><div id=next>Next</div>",
+            &format!(
+                "html,body,p,div{{display:block;margin:0}}html,body{{font-size:16px}}p{{margin:0;--size:16px;--relaxed:1.625;line-height:{leading}}}"
+            ),
+            500.0,
+        );
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert!(
+            (rect("#p").size.height - expected).abs() < 0.01,
+            "{leading}"
+        );
+        assert!(
+            (rect("#next").origin.y - expected).abs() < 0.01,
+            "{leading}"
+        );
+    }
+}
+
+#[test]
 fn grid_auto_track_can_shrink_to_explicit_minimum_while_inner_flex_ellipsizes() {
     for (minimum, justify, expected) in [
         ("0", "normal", 320.0),
