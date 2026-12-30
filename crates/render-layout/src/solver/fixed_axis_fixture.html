@@ -1,0 +1,40 @@
+<!doctype html><meta charset="utf-8"><style>
+*{box-sizing:border-box}html,body,div{display:block}html,body{margin:0;padding:0}
+.shell{display:flex;width:800px;height:160px;align-items:center}
+.side{width:200px;height:160px;flex-shrink:0;background:#ccd}
+.main{flex:1;height:80px;position:relative;background:#eee}
+.fixed{position:fixed;width:100px;height:20px;background:#0cf}
+#nav{top:0;left:0;right:0;width:auto;height:30px}
+#abs{position:absolute;left:0;top:5px;width:100px;height:20px}
+#autox{top:80px} #autoy{left:12px} #bothauto{}
+#rtlright{top:45px;right:10px;width:60px}
+#outer{top:120px;width:120px;height:55px}
+#inner{top:11px;left:9px}
+#inner-autox{top:125px}
+#inner-autoy{left:33px}
+#localouter{top:220px;width:120px;height:40px;transform:translateX(0px)}
+#localinner{top:6px;left:5px;width:50px;height:10px}
+#relative-child{position:relative;left:15px;top:20px;width:100px;height:20px}
+#relative-fixed{top:8px;left:7px}
+#relative-static{}
+.trans{transform:translateX(0px)}
+#localfixed{top:0;left:0;right:0;width:auto;height:30px}
+#grid{display:grid;grid-template-columns:200px 1fr;width:800px;height:100px}
+#gridmain{position:relative;height:100px}
+#gridfixed{top:305px;left:0;right:0;width:auto;height:30px}
+#gridautox{top:310px}
+#wrap{display:flex;flex-wrap:wrap;width:300px;align-content:start}
+#wrap>div{width:200px;height:50px;flex:none}
+#wrapfixed{top:7px;left:0}
+#wrapauto{left:20px}
+</style>
+<div class=shell><div class=side></div><div class=main id=main>
+<div id=nav class=fixed></div><div id=abs></div><div id=autox class=fixed></div>
+<div id=autoy class=fixed></div><div id=bothauto class=fixed></div><div id=rtlright class=fixed></div>
+<div id=outer class=fixed><div id=inner class=fixed></div><div id=inner-autox class=fixed></div><div id=inner-autoy class=fixed></div></div>
+<div id=localouter class=fixed><div id=localinner class=fixed></div></div>
+<div id=relative-child><div id=relative-fixed class=fixed></div><div id=relative-static class=fixed></div></div>
+</div></div>
+<div class=shell><div class=side></div><div class="main trans" id=trans><div id=localfixed class=fixed></div></div></div>
+<div id=grid><div></div><div id=gridmain><div id=gridfixed class=fixed></div><div id=gridautox class=fixed></div></div></div>
+<div id=wrap><div></div><div id=wrapitem><div id=wrapfixed class=fixed></div><div id=wrapauto class=fixed></div></div></div>

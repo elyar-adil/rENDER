@@ -26,7 +26,7 @@ use render_dom::Node;
 use render_dom::NodeId;
 use render_dom::NodeKind;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod block;
 mod columns;
@@ -45,6 +45,8 @@ mod collapse_tests;
 mod columns_tests;
 #[cfg(test)]
 mod content_visibility_tests;
+#[cfg(test)]
+mod fixed_alignment_tests;
 #[cfg(test)]
 mod linebreak_tests;
 #[cfg(test)]
@@ -497,6 +499,8 @@ fn run_reference_layout(
         sticky_boxes: Vec::new(),
         clipping_boxes: Vec::new(),
         fixed_positioning_containing: None,
+        fixed_relocations: BTreeMap::new(),
+        fixed_containing_fragments: BTreeSet::new(),
         initial_containing_rtl: false,
     };
     let viewport_rect = PhysicalRect::new(
@@ -661,12 +665,26 @@ struct Solver<'a> {
     clipping_boxes: Vec<(FragmentId, Option<NodeId>)>,
     /// The padding box of the nearest ancestor that establishes a fixed
     /// positioning containing block (CSS Position 3 §2.1). `None` means the
-    /// viewport is the containing block. The flag is that containing block's
-    /// used `direction`.
-    fixed_positioning_containing: Option<(PhysicalRect, bool)>,
+    /// viewport is the containing block. Store its used direction and actual
+    /// layout fragment, so later alignment can move anchored descendants by
+    /// precisely that containing block's displacement.
+    fixed_positioning_containing: Option<(PhysicalRect, bool, FragmentId)>,
+    /// Fixed descendants record their resolved containing-block fragment and
+    /// which axes use their static position, not that containing block.
+    fixed_relocations: BTreeMap<FragmentId, FixedRelocation>,
+    /// Only containing blocks actually used by a fixed fragment need their
+    /// per-axis displacement tracked during subtree alignment.
+    fixed_containing_fragments: BTreeSet<FragmentId>,
     /// The initial containing block's direction, which is the root element's
     /// used `direction` (CSS 2 §10.1).
     initial_containing_rtl: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FixedRelocation {
+    containing: Option<FragmentId>,
+    static_x: bool,
+    static_y: bool,
 }
 
 /// The used border and padding of a box whose edges the table algorithm has
@@ -783,6 +801,15 @@ struct FlexItem {
 
 struct GridItem {
     fragment: FragmentId,
+    node: FormattingNodeId,
+    trim: render_css::properties::MarginTrim,
+    forced_content_width: Option<f32>,
+    tentative_height: Option<f32>,
+    align: render_css::properties::AlignItems,
+    auto_block_start: bool,
+    auto_block_end: bool,
+    sticky_range: std::ops::Range<usize>,
+    clipping_range: std::ops::Range<usize>,
     row: usize,
     row_span: usize,
     column: usize,
@@ -946,9 +973,76 @@ impl Solver<'_> {
     }
 
     fn remove_fragment_subtree(&mut self, root: FragmentId) {
-        let root = usize::try_from(root.as_u32()).unwrap_or(self.fragments.len());
-        if root < self.fragments.len() {
-            self.fragments.truncate(root);
+        let index = usize::try_from(root.as_u32()).unwrap_or(self.fragments.len());
+        if index < self.fragments.len() {
+            self.fragments.truncate(index);
+            // Speculative flex/grid/float measurement reuses truncated ids.
+            // Never let a removed fixed fragment's axes or containing-block
+            // identity apply to the subsequently allocated replacement.
+            if self.fixed_relocations.range(root..).next().is_some() {
+                let _discarded = self.fixed_relocations.split_off(&root);
+                self.fixed_containing_fragments = self
+                    .fixed_relocations
+                    .values()
+                    .filter_map(|fixed| fixed.containing)
+                    .collect();
+            }
+        }
+    }
+
+    /// Fragment ids reachable through this subtree, before any measuring-pass
+    /// slots are cleared or replaced by a final layout.
+    fn fragment_subtree_ids(&self, root: FragmentId) -> Vec<FragmentId> {
+        let mut result = Vec::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            let fragment = &self.fragments[id.as_u32() as usize];
+            result.push(id);
+            stack.extend(fragment.children.iter().rev().copied());
+        }
+        result
+    }
+
+    /// Grid and column-flex relayouts keep some measuring-pass fragment ids
+    /// for stable geometry identity. The final fixed metadata belongs to the
+    /// replacement fragment, including its *actual* containing block id.
+    /// Discard all measuring-pass records before moving new ones into their
+    /// reused slots; keep unremapped replacement descendants, and update
+    /// containing ids throughout the remaining records.
+    fn remap_fixed_fragment_metadata(
+        &mut self,
+        obsolete: &[FragmentId],
+        remap: &HashMap<FragmentId, FragmentId>,
+    ) {
+        if self.fixed_relocations.is_empty() {
+            return;
+        }
+        for id in obsolete {
+            self.fixed_relocations.remove(id);
+        }
+        let mut replacements = Vec::new();
+        for (&old, &new) in remap {
+            if let Some(fixed) = self.fixed_relocations.remove(&old) {
+                replacements.push((new, fixed));
+            }
+        }
+        self.fixed_relocations.extend(replacements);
+        for fixed in self.fixed_relocations.values_mut() {
+            if let Some(containing) = fixed.containing
+                && let Some(&mapped) = remap.get(&containing)
+            {
+                fixed.containing = Some(mapped);
+            }
+        }
+        self.fixed_containing_fragments = self
+            .fixed_relocations
+            .values()
+            .filter_map(|fixed| fixed.containing)
+            .collect();
+        if let Some((_, _, id)) = &mut self.fixed_positioning_containing
+            && let Some(&mapped) = remap.get(id)
+        {
+            *id = mapped;
         }
     }
 

@@ -1056,6 +1056,8 @@ keyword_enum!(AlignSelf {
     FlexEnd => "flex-end",
     Start => "start",
     End => "end",
+    SelfStart => "self-start",
+    SelfEnd => "self-end",
     Center => "center",
 });
 keyword_enum!(AlignContent {

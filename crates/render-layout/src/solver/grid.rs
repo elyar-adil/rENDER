@@ -1,6 +1,6 @@
 //! Deterministic reference layout for block and inline formatting contexts.
 
-use crate::fragment::FragmentId;
+use crate::fragment::{FragmentId, FragmentKind};
 use crate::geometry::PhysicalRect;
 use crate::grid::GridLimitError;
 use crate::grid::TrackSizing;
@@ -8,18 +8,18 @@ use crate::grid::automatic_position;
 use crate::grid::collapse_auto_fit_tracks;
 use crate::grid::expand_auto_repeat;
 use crate::grid::required_rows;
-use crate::grid::size_axis;
+use crate::grid::{size_axis, size_axis_with_minimums};
 use crate::solver::GridItem;
 use crate::solver::LayoutDiagnostic;
 use crate::solver::LayoutDiagnosticCode;
 use crate::solver::Solver;
+use crate::solver::block::FlexHeight;
 use crate::solver::resolve::count_as_f32;
 use crate::solver::resolve::is_rtl;
 use crate::solver::resolve::length_depends_on_percentage;
 use crate::tree::FormattingNodeId;
 use crate::tree::FormattingNodeKind;
 use render_css::computed::ComputedStyle;
-use render_css::properties::AlignContent;
 use render_css::properties::GridAutoFlow;
 use render_css::properties::GridAutoRepeat;
 use render_css::properties::GridLine;
@@ -31,8 +31,11 @@ use render_css::properties::LengthPercentage;
 use render_css::properties::MarginTrim;
 use render_css::properties::Size;
 use render_css::properties::TypedPropertyValue;
+use render_css::properties::{
+    AlignContent, AlignItems, AlignSelf, AutoLengthPercentage, FlexBasis, Gap, MaxSize,
+};
 use render_dom::NodeId;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// One child's declared placement before the auto-placement pass resolves the
 /// automatic axes. Spans are already normalized to at least one track.
@@ -311,23 +314,31 @@ impl<'a> Solver<'a> {
         // in the column, exactly as the row axis takes its height from the
         // row's tallest item.
         let mut column_contributions = vec![0.0_f32; columns.len()];
+        let mut column_minimums = vec![0.0_f32; columns.len()];
+        let mut has_separate_minimum = false;
         for (spec, placement) in specs.iter().zip(&placements) {
             let Some((row, column)) = *placement else {
                 continue;
             };
-            let contribution = self.grid_item_max_content_outer_width(
+            let (preferred, minimum) = self.grid_item_outer_width_contributions(
                 spec.node,
                 containing.size.width,
                 item_trim(spec, row, column),
                 container_rtl,
             );
+            has_separate_minimum |= minimum < preferred;
             let column_end = column.saturating_add(spec.column_span);
-            let current = column_contributions[column..column_end].iter().sum::<f32>()
-                + column_gap * count_as_f32(spec.column_span.saturating_sub(1));
-            if contribution > current {
-                let additional = (contribution - current) / count_as_f32(spec.column_span);
-                for track in &mut column_contributions[column..column_end] {
-                    *track += additional;
+            for (contributions, contribution) in [
+                (&mut column_contributions, preferred),
+                (&mut column_minimums, minimum),
+            ] {
+                let current = contributions[column..column_end].iter().sum::<f32>()
+                    + column_gap * count_as_f32(spec.column_span.saturating_sub(1));
+                if contribution > current {
+                    let additional = (contribution - current) / count_as_f32(spec.column_span);
+                    for track in &mut contributions[column..column_end] {
+                        *track += additional;
+                    }
                 }
             }
         }
@@ -339,11 +350,15 @@ impl<'a> Solver<'a> {
             Some(TypedPropertyValue::JustifyContent(value)) => *value,
             _ => JustifyContent::Normal,
         };
-        let column_axis = size_axis(
+        for (preferred, minimum) in column_contributions.iter_mut().zip(&column_minimums) {
+            *preferred = preferred.max(*minimum);
+        }
+        let column_axis = size_axis_with_minimums(
             &columns,
             Some(containing.size.width),
             column_gap,
             &column_contributions,
+            has_separate_minimum.then_some(column_minimums.as_slice()),
             matches!(justify, JustifyContent::Normal | JustifyContent::Stretch),
         );
         let free_inline = (containing.size.width - column_axis.extent()).max(0.0);
@@ -366,6 +381,10 @@ impl<'a> Solver<'a> {
             } else {
                 containing.origin.x + justify_offset + logical
             }
+        };
+        let block_align = match container_style.and_then(|s| s.typed("align-items")) {
+            Some(TypedPropertyValue::AlignItems(align)) => *align,
+            _ => AlignItems::Normal,
         };
         let mut row_contributions = vec![0.0_f32; rows.len()];
         let mut items = Vec::with_capacity(children.len());
@@ -398,6 +417,30 @@ impl<'a> Solver<'a> {
                 );
                 (track_width - extras - margins).max(0.0)
             });
+            // Fixed tracks already have a definite grid area; otherwise
+            // measuring against the whole container height incorrectly
+            // resolves cyclic percentages before row sizing.
+            let tentative_height = rows[row..row_end]
+                .iter()
+                .try_fold(0.0, |sum, track| {
+                    if let TrackSizing::Fixed(height) = track {
+                        Some(sum + height)
+                    } else {
+                        None
+                    }
+                })
+                .map(|height| height + row_gap * count_as_f32(row_span.saturating_sub(1)));
+            let align = self.grid_item_block_align(node, block_align);
+            let auto_block_start = !trim.contains(MarginTrim::BLOCK_START)
+                && Self::margin_is_auto(item_style, "margin-top");
+            let auto_block_end = !trim.contains(MarginTrim::BLOCK_END)
+                && Self::margin_is_auto(item_style, "margin-bottom");
+            let stretch_height = self.grid_item_axis_is_auto(node, "height")
+                && matches!(align, AlignItems::Normal | AlignItems::Stretch)
+                && !auto_block_start
+                && !auto_block_end;
+            let sticky_start = self.sticky_boxes.len();
+            let clipping_start = self.clipping_boxes.len();
             let result = match self.formatting.get(node).map(|node| &node.kind) {
                 Some(FormattingNodeKind::BlockContainer { .. }) => self
                     .layout_block_with_containing_height(
@@ -406,7 +449,7 @@ impl<'a> Solver<'a> {
                             track_x,
                             containing.origin.y,
                             track_width,
-                            specified_height.unwrap_or(0.0),
+                            tentative_height.unwrap_or(0.0),
                         ),
                         container_rtl,
                         positioning_containing,
@@ -420,9 +463,11 @@ impl<'a> Solver<'a> {
                         // Grid items establish independent formatting
                         // contexts; their margins do not collapse with their
                         // children (CSS Grid §6).
-                        specified_height.is_some(),
+                        tentative_height.is_some(),
                         false,
-                        None,
+                        tentative_height
+                            .filter(|_| stretch_height)
+                            .map(FlexHeight::StretchMarginBox),
                         None,
                         trim,
                     ),
@@ -432,14 +477,14 @@ impl<'a> Solver<'a> {
                         track_x,
                         containing.origin.y,
                         track_width,
-                        specified_height.unwrap_or(0.0),
+                        tentative_height.unwrap_or(0.0),
                     ),
                     container_rtl,
                     positioning_containing,
                     positioning_containing_rtl,
                     containing.origin.y,
                     depth,
-                    specified_height,
+                    tentative_height,
                 ),
             };
             let Some(result) = result else {
@@ -455,12 +500,21 @@ impl<'a> Solver<'a> {
             }
             items.push(GridItem {
                 fragment: result.fragment,
+                node,
+                trim,
+                forced_content_width,
+                tentative_height,
+                align,
+                auto_block_start,
+                auto_block_end,
+                sticky_range: sticky_start..self.sticky_boxes.len(),
+                clipping_range: clipping_start..self.clipping_boxes.len(),
                 row,
                 row_span,
                 column,
                 column_span,
                 natural_outer_height: result.outer_height,
-                stretch_height: self.grid_item_axis_is_auto(node, "height"),
+                stretch_height,
             });
         }
 
@@ -499,29 +553,282 @@ impl<'a> Solver<'a> {
                 .map(|row| row_axis.size(row))
                 .sum::<f32>()
                 + (row_gap + extra_row_gap) * count_as_f32(item.row_span.saturating_sub(1));
-            if item.stretch_height {
-                self.resize_fragment_outer_height(item.fragment, row_height);
+            let track_x = column_origin(item.column, item.column_span);
+            let row_y = containing.origin.y
+                + align_offset
+                + row_axis.offset(item.row)
+                + extra_row_gap * count_as_f32(row_axis.active_ordinal(item.row));
+            let track_width = column_width(item.column, item.column_span);
+            let basis_changed = item
+                .tentative_height
+                .is_none_or(|height| (height - row_height).abs() > 0.01);
+            let is_block = matches!(
+                self.formatting.get(item.node).map(|node| &node.kind),
+                Some(FormattingNodeKind::BlockContainer { .. })
+            );
+            let changed_stretch = item.stretch_height
+                && basis_changed
+                && (item.natural_outer_height - row_height).abs() > 0.01;
+            let needs_definite_descendants = !changed_stretch
+                && item.stretch_height
+                && basis_changed
+                && self.grid_height_sensitive_subtree(item.node);
+            let own_percent = basis_changed && self.grid_height_uses_percentage(item.node);
+            let mut laid_out_at_row = false;
+            let fragment = if changed_stretch || needs_definite_descendants || own_percent {
+                let fragment_start = self.fragments.len();
+                let sticky_start = self.sticky_boxes.len();
+                let clipping_start = self.clipping_boxes.len();
+                let area = PhysicalRect::new(track_x, row_y, track_width, row_height);
+                let result = match self.formatting.get(item.node).map(|node| &node.kind) {
+                    Some(FormattingNodeKind::BlockContainer { .. }) => self
+                        .layout_block_with_containing_height(
+                            item.node,
+                            area,
+                            container_rtl,
+                            positioning_containing,
+                            positioning_containing_rtl,
+                            row_y,
+                            depth,
+                            item.forced_content_width,
+                            true,
+                            false,
+                            item.stretch_height
+                                .then_some(FlexHeight::StretchMarginBox(row_height)),
+                            None,
+                            item.trim,
+                        ),
+                    _ => self.layout_anonymous_block(
+                        item.node,
+                        area,
+                        container_rtl,
+                        positioning_containing,
+                        positioning_containing_rtl,
+                        row_y,
+                        depth,
+                        Some(row_height),
+                    ),
+                };
+                if let Some(result) = result {
+                    self.replace_grid_item_fragments(
+                        item.fragment,
+                        result.fragment,
+                        item.sticky_range,
+                        item.clipping_range,
+                        sticky_start,
+                        clipping_start,
+                    );
+                    laid_out_at_row = true;
+                    item.fragment
+                } else {
+                    self.remove_fragment_subtree(FragmentId::from_index(fragment_start));
+                    self.sticky_boxes.truncate(sticky_start);
+                    self.clipping_boxes.truncate(clipping_start);
+                    self.inline_bidi
+                        .retain(|id, _| (id.as_u32() as usize) < fragment_start);
+                    item.fragment
+                }
+            } else {
+                // No second layout when the used height did not change and
+                // no descendant depends on a newly definite block size.
+                item.fragment
+            };
+            // Anonymous grid line wrappers do not run the block solver;
+            // their inline contents already used the correct available area.
+            if item.stretch_height && !is_block {
+                self.resize_fragment_outer_height(fragment, row_height);
             }
             let outer = self
-                .fragment_outer_rect(item.fragment)
+                .fragment_outer_rect(fragment)
                 .unwrap_or(PhysicalRect::new(
-                    containing.origin.x,
-                    containing.origin.y,
-                    column_axis.size(item.column),
+                    track_x,
+                    row_y,
+                    track_width,
                     item.natural_outer_height,
                 ));
-            self.translate_fragment_subtree(
-                item.fragment,
-                column_origin(item.column, item.column_span) - outer.origin.x,
-                containing.origin.y
-                    + align_offset
-                    + row_axis.offset(item.row)
-                    + extra_row_gap * count_as_f32(row_axis.active_ordinal(item.row))
-                    - outer.origin.y,
+            let free = (row_height - outer.size.height).max(0.0);
+            let offset = match (item.auto_block_start, item.auto_block_end) {
+                (true, true) => free / 2.0,
+                (true, false) => free,
+                (false, true) => 0.0,
+                _ => match item.align {
+                    AlignItems::End | AlignItems::FlexEnd => free,
+                    AlignItems::Center => free / 2.0,
+                    _ => 0.0,
+                },
+            };
+            // Both passes use the resolved track x; translate only the row
+            // origin/alignment delta, preserving authored relative offsets.
+            self.translate_fragment_subtree_for_margin(
+                fragment,
+                0.0,
+                offset
+                    + if laid_out_at_row {
+                        0.0
+                    } else {
+                        row_y - containing.origin.y
+                    },
             );
-            fragments.push(item.fragment);
+            fragments.push(fragment);
         }
         (fragments, row_axis.extent())
+    }
+
+    pub(super) fn grid_item_block_align(
+        &self,
+        node: FormattingNodeId,
+        inherited: AlignItems,
+    ) -> AlignItems {
+        match self
+            .grid_item_style(node)
+            .and_then(|s| s.typed("align-self"))
+        {
+            Some(TypedPropertyValue::AlignSelf(AlignSelf::Normal)) => AlignItems::Normal,
+            Some(TypedPropertyValue::AlignSelf(AlignSelf::Stretch)) => AlignItems::Stretch,
+            Some(TypedPropertyValue::AlignSelf(
+                AlignSelf::Start | AlignSelf::FlexStart | AlignSelf::SelfStart,
+            )) => AlignItems::Start,
+            Some(TypedPropertyValue::AlignSelf(
+                AlignSelf::End | AlignSelf::FlexEnd | AlignSelf::SelfEnd,
+            )) => AlignItems::End,
+            Some(TypedPropertyValue::AlignSelf(AlignSelf::Center)) => AlignItems::Center,
+            _ => inherited,
+        }
+    }
+
+    fn grid_height_uses_percentage(&self, node: FormattingNodeId) -> bool {
+        let Some(style) = self.grid_item_style(node) else {
+            return false;
+        };
+        [
+            "height",
+            "min-height",
+            "max-height",
+            "flex-basis",
+            "row-gap",
+            "top",
+            "bottom",
+        ]
+        .iter()
+        .any(|property| match style.typed(property) {
+            Some(
+                TypedPropertyValue::Size(Size::LengthPercentage(value))
+                | TypedPropertyValue::MaxSize(MaxSize::Size(Size::LengthPercentage(value)))
+                | TypedPropertyValue::FlexBasis(FlexBasis::LengthPercentage(value))
+                | TypedPropertyValue::Gap(Gap::LengthPercentage(value))
+                | TypedPropertyValue::Inset(AutoLengthPercentage::LengthPercentage(value)),
+            ) => length_depends_on_percentage(value),
+            _ => false,
+        }) || ["grid-template-rows", "grid-auto-rows"]
+            .iter()
+            .any(|property| {
+                let breadth = |breadth: &GridTrackBreadth| {
+                    matches!(breadth,
+                GridTrackBreadth::LengthPercentage(value) if length_depends_on_percentage(value))
+                };
+                let track = |track: &GridTrack| match track {
+                    GridTrack::Breadth(value) => breadth(value),
+                    GridTrack::MinMax { minimum, maximum } => {
+                        length_depends_on_percentage(minimum) || breadth(maximum)
+                    }
+                };
+                match style.typed(property) {
+                    Some(TypedPropertyValue::GridTemplate(
+                        GridTemplate::Tracks(tracks) | GridTemplate::AutoRepeat { tracks, .. },
+                    )) => tracks.iter().any(track),
+                    Some(TypedPropertyValue::GridAutoTracks(tracks)) => tracks.0.iter().any(track),
+                    _ => false,
+                }
+            })
+    }
+
+    /// The equal-height case usually needs no second layout. A percentage in
+    /// the item's formatting subtree is an exception: stretch makes its
+    /// containing height definite even if the numerical height stayed equal.
+    fn grid_height_sensitive_subtree(&self, node: FormattingNodeId) -> bool {
+        let mut stack = vec![node];
+        while let Some(current) = stack.pop() {
+            if self.grid_height_uses_percentage(current) {
+                return true;
+            }
+            if let Some(node) = self.formatting.get(current) {
+                stack.extend(node.children.iter().copied());
+            }
+        }
+        false
+    }
+
+    /// Reuse the measuring pass's logical fragment identities where the
+    /// same formatting node appears in the final pass. Abandoned edges
+    /// cannot form a second paint tree or override sticky parent links.
+    fn replace_grid_item_fragments(
+        &mut self,
+        previous: FragmentId,
+        replacement: FragmentId,
+        sticky_range: std::ops::Range<usize>,
+        clipping_range: std::ops::Range<usize>,
+        sticky_start: usize,
+        clipping_start: usize,
+    ) {
+        let old = self.fragment_subtree_ids(previous);
+        let new = self.fragment_subtree_ids(replacement);
+        let mut slots: HashMap<_, VecDeque<_>> = HashMap::new();
+        for id in &old {
+            let fragment = &mut self.fragments[id.as_u32() as usize];
+            let key = (
+                fragment.formatting_node,
+                matches!(fragment.kind, FragmentKind::Text(_)),
+            );
+            slots.entry(key).or_default().push_back(*id);
+            fragment.children.clear();
+            self.inline_bidi.remove(id);
+        }
+        let mut remap = HashMap::new();
+        for id in &new {
+            let fragment = &self.fragments[id.as_u32() as usize];
+            let key = (
+                fragment.formatting_node,
+                matches!(fragment.kind, FragmentKind::Text(_)),
+            );
+            if let Some(target) = slots.get_mut(&key).and_then(VecDeque::pop_front) {
+                remap.insert(*id, target);
+                let a = id.as_u32() as usize;
+                let b = target.as_u32() as usize;
+                self.fragments.swap(a, b);
+                self.fragments[a].id = *id;
+                self.fragments[b].id = target;
+                if let Some(placement) = self.inline_bidi.remove(id) {
+                    self.inline_bidi.insert(target, placement);
+                }
+            }
+        }
+        debug_assert_eq!(remap.get(&replacement), Some(&previous));
+        self.remap_fixed_fragment_metadata(&old, &remap);
+        for id in new {
+            let target = remap.get(&id).copied().unwrap_or(id);
+            for child in &mut self.fragments[target.as_u32() as usize].children {
+                if let Some(new_id) = remap.get(child) {
+                    *child = *new_id;
+                }
+            }
+        }
+        // Keep recording ranges stable for other measuring-pass items. An
+        // invalid id is never reachable and sticky resolution skips it.
+        let abandoned = FragmentId::from_index(u32::MAX as usize);
+        self.sticky_boxes[sticky_range].fill(abandoned);
+        for record in &mut self.clipping_boxes[clipping_range] {
+            record.0 = abandoned;
+        }
+        for id in &mut self.sticky_boxes[sticky_start..] {
+            if let Some(new_id) = remap.get(id) {
+                *id = *new_id;
+            }
+        }
+        for (id, _) in &mut self.clipping_boxes[clipping_start..] {
+            if let Some(new_id) = remap.get(id) {
+                *id = *new_id;
+            }
+        }
     }
 
     pub(super) fn expand_grid_template(
@@ -659,42 +966,67 @@ impl<'a> Solver<'a> {
         .sum()
     }
 
-    /// The margin-box max-content width of a grid item, used as an auto
-    /// track's intrinsic contribution. A specified border-box width already
-    /// contains its padding and border, so only a content-box or an auto width
-    /// adds those edges again.
-    pub(super) fn grid_item_max_content_outer_width(
+    /// Track preferred and minimum outer contributions. Keep the existing
+    /// preferred sizing for auto minima and intrinsic keywords. A length
+    /// minimum on an auto-sized item, notably min-width:0, explicitly allows
+    /// an auto track to be narrower than its unbreakable max-content.
+    fn grid_item_outer_width_contributions(
         &mut self,
         node: FormattingNodeId,
         available: f32,
         trim: MarginTrim,
         rtl: bool,
-    ) -> f32 {
+    ) -> (f32, f32) {
+        use render_css::properties::BoxSizing;
         let source = self.formatting.get(node).and_then(|node| node.source);
-        let style = self.grid_item_style(node).cloned();
+        let style = self.grid_item_style(node);
         let content = self.max_content_width(node);
-        let margin = self.grid_inline_margins(style.as_ref(), available, source, trim, rtl);
-        let padding = self.resolve_edge(style.as_ref(), "padding-left", available, source)
-            + self.resolve_edge(style.as_ref(), "padding-right", available, source);
-        let border = self.resolve_border(style.as_ref(), "border-left-width", available, source)
-            + self.resolve_border(style.as_ref(), "border-right-width", available, source);
-        let width_is_auto = matches!(
-            style.as_ref().and_then(|style| style.typed("width")),
-            Some(TypedPropertyValue::Size(Size::Auto)) | None
-        );
-        let border_box = matches!(
-            style.as_ref().and_then(|style| style.typed("box-sizing")),
-            Some(TypedPropertyValue::BoxSizing(
-                render_css::properties::BoxSizing::BorderBox
-            ))
-        );
+        let margin = self.grid_inline_margins(style, available, source, trim, rtl);
+        let padding = self.resolve_edge(style, "padding-left", available, source)
+            + self.resolve_edge(style, "padding-right", available, source);
+        let border = self.resolve_border(style, "border-left-width", available, source)
+            + self.resolve_border(style, "border-right-width", available, source);
+        let width_is_auto = self.grid_item_axis_is_auto(node, "width");
+        let sizing = match style.and_then(|style| style.typed("box-sizing")) {
+            Some(TypedPropertyValue::BoxSizing(value)) => *value,
+            _ => BoxSizing::ContentBox,
+        };
         let extras = margin
-            + if width_is_auto || !border_box {
+            + if width_is_auto || sizing != BoxSizing::BorderBox {
                 padding + border
             } else {
                 0.0
             };
-        (content + extras).max(0.0)
+        if width_is_auto
+            && let Some(TypedPropertyValue::Size(Size::LengthPercentage(minimum))) =
+                style.and_then(|style| style.typed("min-width"))
+            && !length_depends_on_percentage(minimum)
+        {
+            let non_content = padding + border;
+            let minimum = self
+                .resolve_length(minimum, 0.0, source, "min-width")
+                .max(0.0);
+            let minimum_content = if sizing == BoxSizing::BorderBox {
+                (minimum - non_content).max(0.0)
+            } else {
+                minimum
+            };
+            let preferred = self.apply_min_max_width(
+                style,
+                content,
+                None,
+                source,
+                non_content,
+                sizing,
+                Some(node),
+            );
+            return (
+                (preferred + extras).max(0.0),
+                (minimum_content + extras).max(0.0),
+            );
+        }
+        let preferred = (content + extras).max(0.0);
+        (preferred, preferred)
     }
 
     /// CSS Grid §8.5 auto-placement. Items with a definite placement are fixed

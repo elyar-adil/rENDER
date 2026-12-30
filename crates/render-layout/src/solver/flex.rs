@@ -546,6 +546,30 @@ impl Solver<'_> {
         }
     }
 
+    /// CSS Grid §9.1 and CSS Position §3.5.2: a grid child's static-position
+    /// rectangle is the grid container's content box when its area is not
+    /// explicitly positioned. Resolve the block self-alignment on that box,
+    /// not the viewport used for definite absolute insets.
+    pub(super) fn grid_static_block_alignment(
+        &self,
+        child: FormattingNodeId,
+        style: Option<&ComputedStyle>,
+    ) -> Option<FlexStaticAlignment> {
+        let inherited = match style.and_then(|s| s.typed("align-items")) {
+            Some(TypedPropertyValue::AlignItems(align)) => *align,
+            _ => AlignItems::Normal,
+        };
+        let y = match self.grid_item_block_align(child, inherited) {
+            AlignItems::Center => 0.5,
+            AlignItems::End | AlignItems::FlexEnd => 1.0,
+            _ => return None,
+        };
+        Some(FlexStaticAlignment {
+            x: physical_start(is_rtl(style)),
+            y,
+        })
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn layout_flex_children(
         &mut self,
@@ -1437,6 +1461,12 @@ impl Solver<'_> {
                     // size would paint the old position behind the new one.
                     let fragment = match items[index].fragment {
                         Some(previous) => {
+                            if !self.fixed_relocations.is_empty() {
+                                let obsolete = self.fragment_subtree_ids(previous);
+                                let remap =
+                                    std::collections::HashMap::from([(result.fragment, previous)]);
+                                self.remap_fixed_fragment_metadata(&obsolete, &remap);
+                            }
                             let mut replacement =
                                 self.fragments[result.fragment.as_u32() as usize].clone();
                             replacement.id = previous;
@@ -1593,8 +1623,12 @@ impl Solver<'_> {
             }
             Some(TypedPropertyValue::AlignSelf(AlignSelf::FlexStart)) => AlignItems::FlexStart,
             Some(TypedPropertyValue::AlignSelf(AlignSelf::FlexEnd)) => AlignItems::FlexEnd,
-            Some(TypedPropertyValue::AlignSelf(AlignSelf::Start)) => AlignItems::Start,
-            Some(TypedPropertyValue::AlignSelf(AlignSelf::End)) => AlignItems::End,
+            Some(TypedPropertyValue::AlignSelf(AlignSelf::Start | AlignSelf::SelfStart)) => {
+                AlignItems::Start
+            }
+            Some(TypedPropertyValue::AlignSelf(AlignSelf::End | AlignSelf::SelfEnd)) => {
+                AlignItems::End
+            }
             Some(TypedPropertyValue::AlignSelf(AlignSelf::Center)) => AlignItems::Center,
             _ => inherited,
         }

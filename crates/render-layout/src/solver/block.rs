@@ -6,6 +6,7 @@ use crate::fragment::FragmentKind;
 use crate::geometry::EdgeSizes;
 use crate::geometry::PhysicalRect;
 use crate::solver::BlockResult;
+use crate::solver::FixedRelocation;
 use crate::solver::FloatArea;
 use crate::solver::LayoutDiagnostic;
 use crate::solver::LayoutDiagnosticCode;
@@ -452,7 +453,7 @@ impl Solver<'_> {
                         true,
                     )
                 },
-                |(rect, rtl)| (rect, rtl, true),
+                |(rect, rtl, _)| (rect, rtl, true),
             ),
             Position::Absolute => (positioning_containing, positioning_containing_rtl, true),
             _ => (containing, containing_rtl, containing_height_definite),
@@ -827,6 +828,20 @@ impl Solver<'_> {
             .flatten();
         let top = self.resolve_inset(style, "top", containing.size.height, node.source);
         let bottom = self.resolve_inset(style, "bottom", containing.size.height, node.source);
+        if position == Position::Fixed {
+            let containing = saved_fixed_containing.map(|(_, _, fragment)| fragment);
+            if let Some(containing) = containing {
+                self.fixed_containing_fragments.insert(containing);
+            }
+            self.fixed_relocations.insert(
+                fragment,
+                FixedRelocation {
+                    containing,
+                    static_x: left.is_none() && right.is_none(),
+                    static_y: top.is_none() && bottom.is_none(),
+                },
+            );
+        }
         let specified_content_height = forced_content_height.or_else(|| {
             css_height
                 .or(replaced_size.map(|size| size.height))
@@ -892,6 +907,7 @@ impl Solver<'_> {
                     child_containing_height + padding.vertical(),
                 ),
                 self_rtl,
+                fragment,
             ));
         }
         let relative_offset = if position == Position::Relative {
@@ -1492,6 +1508,7 @@ impl Solver<'_> {
                     content_height + padding.vertical(),
                 ),
                 self_rtl,
+                fragment,
             ));
         }
         let positioned_child_containing = if position == Position::Static && !positioning_contained
@@ -1557,8 +1574,11 @@ impl Solver<'_> {
                 // final containing rects above are the post-layout padding
                 // box (or viewport), never a tentative content estimate.
                 true,
-                (context == FormattingContextKind::Flex)
-                    .then(|| self.flex_static_alignment(child, style)),
+                match context {
+                    FormattingContextKind::Flex => Some(self.flex_static_alignment(child, style)),
+                    FormattingContextKind::Grid => self.grid_static_block_alignment(child, style),
+                    _ => None,
+                },
             ) {
                 children.push(result.fragment);
             }

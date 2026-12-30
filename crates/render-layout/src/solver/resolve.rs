@@ -162,62 +162,106 @@ impl Solver<'_> {
     }
 
     pub(super) fn translate_fragment_subtree(&mut self, root: FragmentId, dx: f32, dy: f32) {
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
-            let Some(fragment) = self.fragment_mut(id) else {
-                continue;
-            };
-            translate_fragment(fragment, dx, dy);
-            stack.extend(fragment.children.iter().copied());
+        // Preserve the original plain walk for pages with no fixed fragments.
+        if self.fixed_relocations.is_empty() {
+            let mut stack = vec![root];
+            while let Some(id) = stack.pop() {
+                let Some(fragment) = self.fragment_mut(id) else {
+                    continue;
+                };
+                translate_fragment(fragment, dx, dy);
+                stack.extend(fragment.children.iter().copied());
+            }
+            return;
         }
+        self.translate_fragment_subtree_with_fixed(root, dx, dy, false);
     }
 
     /// Move a subtree during a layout correction (collapsed margin or static positioning).
     ///
-    /// An absolutely or fixed positioned descendant whose containing block
-    /// lies outside the moved subtree must keep its document position: its
-    /// coordinates were resolved against that ancestor, and that ancestor is
-    /// not moving. A descendant whose containing block is inside the subtree
-    /// moves with it. This is why `translate_fragment_subtree` cannot be used
-    /// blindly for margin adjustments.
+    /// Absolute descendants whose containing block lies outside the subtree
+    /// retain their previous margin-correction behavior. Fixed descendants
+    /// are different: only their anchored axes follow the actual containing
+    /// block, while an axis with both insets auto follows its static position.
     pub(super) fn translate_fragment_subtree_for_margin(
         &mut self,
         root: FragmentId,
         dx: f32,
         dy: f32,
     ) {
+        self.translate_fragment_subtree_with_fixed(root, dx, dy, true);
+    }
+
+    /// Alignment, relative offsets, and late out-of-flow positioning may move
+    /// a laid-out ancestor after its fixed descendants have resolved their
+    /// insets. Move every normal descendant with its parent, but retain the
+    /// anchored axes of a fixed descendant whose containing block did not
+    /// move. A transformed fixed ancestor can itself move on just one axis;
+    /// use the actual recorded containing fragment's displacement, rather
+    /// than blindly applying the original root movement to nested boxes.
+    fn translate_fragment_subtree_with_fixed(
+        &mut self,
+        root: FragmentId,
+        dx: f32,
+        dy: f32,
+        freeze_external_absolute: bool,
+    ) {
         if dx == 0.0 && dy == 0.0 {
             return;
         }
-        let root_source = self
-            .fragments
-            .get(usize::try_from(root.as_u32()).unwrap_or(usize::MAX))
-            .and_then(|fragment| fragment.source);
-        let mut stack = vec![root];
-        while let Some(id) = stack.pop() {
+        let root_source = if freeze_external_absolute {
+            self.fragments
+                .get(usize::try_from(root.as_u32()).unwrap_or(usize::MAX))
+                .and_then(|fragment| fragment.source)
+        } else {
+            None
+        };
+        let mut moved_containing_blocks = std::collections::BTreeMap::new();
+        let mut stack = vec![(root, dx, dy)];
+        while let Some((id, inherited_x, inherited_y)) = stack.pop() {
             let Some(fragment) = self
                 .fragments
                 .get(usize::try_from(id.as_u32()).unwrap_or(usize::MAX))
             else {
                 continue;
             };
-            let out_of_flow = fragment.source.is_some_and(|source| {
-                matches!(
-                    position(self.styles.get(&source)),
-                    Position::Absolute | Position::Fixed
-                )
-            });
-            if id != root
-                && out_of_flow
+            if freeze_external_absolute
+                && id != root
+                && fragment
+                    .source
+                    .is_some_and(|source| position(self.styles.get(&source)) == Position::Absolute)
                 && !self.positioned_containing_block_within(root_source, fragment.source)
             {
                 continue;
             }
-            let children = fragment.children.clone();
-            if let Some(fragment) = self.fragment_mut(id) {
-                translate_fragment(fragment, dx, dy);
+            let (mut move_x, mut move_y) = (inherited_x, inherited_y);
+            if id != root
+                && let Some(fixed) = self.fixed_relocations.get(&id)
+            {
+                let (anchored_x, anchored_y) = fixed
+                    .containing
+                    .and_then(|containing| moved_containing_blocks.get(&containing).copied())
+                    .unwrap_or((0.0, 0.0));
+                if !fixed.static_x {
+                    move_x = anchored_x;
+                }
+                if !fixed.static_y {
+                    move_y = anchored_y;
+                }
             }
-            stack.extend(children);
+            if self.fixed_containing_fragments.contains(&id) {
+                moved_containing_blocks.insert(id, (move_x, move_y));
+            }
+            if let Some(fragment) = self.fragment_mut(id) {
+                translate_fragment(fragment, move_x, move_y);
+                stack.extend(
+                    fragment
+                        .children
+                        .iter()
+                        .copied()
+                        .map(|child| (child, move_x, move_y)),
+                );
+            }
         }
     }
 

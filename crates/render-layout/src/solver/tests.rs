@@ -5174,3 +5174,144 @@ fn explicit_intrinsic_flex_limits_override_basis_and_preferred_size() {
         }
     }
 }
+
+#[test]
+fn grid_stretch_relayouts_flex_descendants_at_final_fractional_row_height() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='grid'><div id='top'><div id='heading'></div></div><div id='middle'></div><div id='bottom'></div></div>",
+        "html,body{margin:0} #grid{display:grid;grid-template-rows:1fr 50px 1fr;width:300px;height:300px} #top{display:flex;flex-direction:column;justify-content:flex-end;min-height:0;overflow:hidden} #heading{height:30px;position:sticky;top:0} #middle{height:50px}",
+        300.0,
+    );
+    let top = fragment(&layout, find(&output.dom, "#top"));
+    let heading = fragment(&layout, find(&output.dom, "#heading"));
+    assert_eq!(top.rect, PhysicalRect::new(0.0, 0.0, 300.0, 125.0));
+    assert_eq!(heading.rect, PhysicalRect::new(0.0, 95.0, 300.0, 30.0));
+    assert_eq!(
+        fragment(&layout, find(&output.dom, "#middle"))
+            .rect
+            .origin
+            .y,
+        125.0
+    );
+    assert_eq!(
+        fragment(&layout, find(&output.dom, "#bottom"))
+            .rect
+            .origin
+            .y,
+        175.0
+    );
+    let reachable: Vec<_> = layout
+        .fragments
+        .reachable_fragments()
+        .filter(|f| f.source == heading.source)
+        .collect();
+    assert_eq!(reachable, [heading]);
+    let sticky: Vec<_> = layout.fragments.sticky_fragments().collect();
+    assert_eq!(sticky.len(), 1);
+    assert_eq!(sticky[0].0, heading.id);
+    assert_eq!(sticky[0].1.containing_block.size.height, 125.0);
+    assert!(layout.fragments.scrollport(top.id).is_some());
+}
+
+#[test]
+fn grid_spanning_stretch_uses_area_margins_borders_and_max_height() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='grid'><div id='item'><div id='child'></div></div></div></body>",
+        "html,body,div{display:block;margin:0} #grid{display:grid;width:200px;height:150px;grid-template-rows:60px 80px;row-gap:10px} #item{grid-row:1 / 3;margin:5px 0;padding:5px;border:2px solid;box-sizing:border-box;max-height:100px} #child{height:50%}",
+        200.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#item"), PhysicalRect::new(0.0, 5.0, 200.0, 100.0));
+    assert_eq!(rect("#child"), PhysicalRect::new(7.0, 12.0, 186.0, 43.0));
+}
+
+#[test]
+fn grid_item_percent_height_resolves_against_its_area_not_whole_grid() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='grid'><div id='item'><div id='child'></div></div><div id='bottom'></div></div></body>",
+        "html,body,div{display:block;margin:0} #grid{display:grid;width:200px;height:200px;grid-template-rows:1fr 120px} #item{height:50%;margin:3px 0 5px;padding:5px;border:2px solid;box-sizing:border-box} #child{height:50%}",
+        200.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#item"), PhysicalRect::new(0.0, 3.0, 200.0, 40.0));
+    assert_eq!(rect("#child"), PhysicalRect::new(7.0, 10.0, 186.0, 13.0));
+    assert_eq!(rect("#bottom"), PhysicalRect::new(0.0, 80.0, 200.0, 120.0));
+}
+
+#[test]
+fn grid_equal_natural_stretch_still_defines_percentage_descendants() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='grid'><div id='item'><div id='fixed'></div><div id='percent'></div></div></div></body>",
+        "html,body,div{display:block;margin:0} #grid{display:grid;width:200px;height:100px;grid-template-rows:1fr} #item{min-height:0} #fixed{height:100px} #percent{height:50%}",
+        200.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#item"), PhysicalRect::new(0.0, 0.0, 200.0, 100.0));
+    assert_eq!(rect("#percent"), PhysicalRect::new(0.0, 100.0, 200.0, 50.0));
+}
+
+#[test]
+fn grid_auto_track_can_shrink_to_explicit_minimum_while_inner_flex_ellipsizes() {
+    for (minimum, justify, expected) in [
+        ("0", "normal", 320.0),
+        ("0", "start", 320.0),
+        ("500px", "normal", 500.0),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id='grid'><div id='item'><div id='row'><span id='label'>ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ</span><div id='icon'></div></div></div></div></body>",
+            &format!(
+                "html,body{{margin:0}} #grid{{width:320px;display:grid;grid-template-rows:1fr;overflow:hidden;justify-content:{justify}}} #item{{min-width:{minimum};min-height:0}} #row{{display:flex;min-width:0}} #label{{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}} #icon{{width:20px;height:20px;flex-shrink:0}}"
+            ),
+            900.0,
+        );
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert_eq!(rect("#item").size.width, expected, "{minimum} {justify}");
+        assert_eq!(rect("#row").size.width, expected);
+        assert_eq!(rect("#label").size.width, expected - 20.0);
+        assert_eq!(rect("#icon").origin.x, expected - 20.0);
+    }
+}
+
+#[test]
+fn grid_auto_minimum_reduction_preserves_unbreakable_default_and_fixed_tracks() {
+    let html = "<!doctype html><body><div id='grid'><div id='fixed'></div><div id='item'>ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQRSTUVWXYZ</div></div></body>";
+    for (minimum, shrink) in [("0", true), ("auto", false)] {
+        let (output, _, layout) = pipeline(
+            html,
+            &format!(
+                "html,body{{margin:0}} #grid{{display:grid;width:320px;grid-template-columns:100px auto}} #item{{min-width:{minimum};white-space:nowrap}}"
+            ),
+            900.0,
+        );
+        let fixed = fragment(&layout, find(&output.dom, "#fixed")).rect;
+        let item = fragment(&layout, find(&output.dom, "#item")).rect;
+        assert_eq!(fixed.size.width, 100.0);
+        assert_eq!(item.origin.x, 100.0);
+        if shrink {
+            assert_eq!(item.size.width, 220.0);
+        } else {
+            assert!(item.size.width > 220.0, "{item:?}");
+        }
+    }
+}
+
+#[test]
+fn grid_static_absolute_block_alignment_respects_content_box_and_explicit_insets() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id='grid'><div id='normal'></div><div id='center'></div><div id='end'></div><div id='selfend'></div><div id='inset'></div></div>",
+        "html,body {margin:0} #grid {display:grid;position:relative;width:100px;height:100px;padding:10px;border:3px solid black;align-items:center} \
+         #grid>div {position:absolute;width:50px;height:50px} \
+         #normal {align-self:start} #end {align-self:end} #selfend {align-self:self-end} #inset {top:2px}",
+        400.0,
+    );
+    for (selector, y) in [
+        ("#normal", 13.0),
+        ("#center", 38.0),
+        ("#end", 63.0),
+        ("#selfend", 63.0),
+        ("#inset", 5.0),
+    ] {
+        let f = fragment(&layout, find(&output.dom, selector));
+        assert_eq!(f.rect.origin.y, y, "{selector}");
+    }
+}

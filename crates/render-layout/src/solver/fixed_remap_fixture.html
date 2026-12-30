@@ -1,0 +1,37 @@
+<!doctype html><meta charset="utf-8"><style>
+*{box-sizing:border-box}html,body,div{display:block;margin:0;padding:0}
+.shell{display:flex;width:800px;height:180px;align-items:center}
+.side{flex:0 0 200px;height:180px}
+.main{flex:1;height:140px;position:relative}
+.grid{display:grid;grid-template-columns:100px 100px 100px;width:300px;align-items:stretch}
+.tall{height:90px}
+.flow{height:10px}
+.trans{transform:translateX(0)}
+.fix{position:fixed;width:30px;height:12px}
+#gv{left:2px;top:3px}
+#gax{top:44px}
+#gay{left:12px}
+#gl{left:4px;top:6px;right:6px;bottom:8px;width:auto;height:auto}
+#gla{top:15px}
+.column-main{height:150px}
+.column{display:flex;flex-direction:column;width:300px;height:150px}
+.grow{flex:1 1 10px;min-height:0}
+.filler{flex:0 0 50px}
+#fl{left:5px;top:8px;right:5px;bottom:8px;width:auto;height:auto}
+#fla{top:14px}
+#fv{left:7px;top:9px}
+#fax{top:120px}
+#fay{left:18px}
+</style>
+<div class=shell><div class=side></div><div class=main id=gm>
+<div class=grid id=grid>
+<div id=gp><div class=flow></div><div id=gv class=fix></div><div id=gax class=fix></div><div id=gay class=fix></div></div>
+<div id=gt class=trans><div class=flow></div><div id=gl class=fix></div><div id=gla class=fix></div></div>
+<div class=tall id=growheight></div>
+</div></div></div>
+<div class=shell><div class=side></div><div class="main column-main" id=fm>
+<div class=column id=col>
+<div class="grow trans" id=ft><div class=flow></div><div id=fl class=fix></div><div id=fla class=fix></div></div>
+<div class=grow id=fp><div class=flow></div><div id=fv class=fix></div><div id=fax class=fix></div><div id=fay class=fix></div></div>
+<div class=filler id=filler></div>
+</div></div></div>

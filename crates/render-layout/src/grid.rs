@@ -161,6 +161,25 @@ pub(crate) fn size_axis(
     contributions: &[f32],
     stretch_auto: bool,
 ) -> SizedAxis {
+    size_axis_with_minimums(tracks, available, gap, contributions, None, stretch_auto)
+}
+
+/// An auto maximum has a preferred contribution and a minimum contribution.
+/// The latter matters only if preferred sizes cannot fit a definite axis.
+/// Existing tracks without a separately measured minimum retain their
+/// previous contribution as a floor; fixed and intrinsic tracks never shrink.
+#[allow(
+    clippy::too_many_lines,
+    reason = "Keep base sizing, constrained growth, flex distribution and final track offsets in one deterministic pipeline"
+)]
+pub(crate) fn size_axis_with_minimums(
+    tracks: &[TrackSizing],
+    available: Option<f32>,
+    gap: f32,
+    contributions: &[f32],
+    minimums: Option<&[f32]>,
+    stretch_auto: bool,
+) -> SizedAxis {
     let gap = gap.max(0.0);
     let active = |track: &TrackSizing| *track != TrackSizing::Collapsed;
     let active_count = tracks.iter().filter(|track| active(track)).count();
@@ -189,6 +208,43 @@ pub(crate) fn size_axis(
         .collect::<Vec<_>>();
 
     if let Some(available) = available {
+        if let Some(minimums) = minimums
+            && sizes.iter().sum::<f32>() + gaps > available.max(0.0)
+        {
+            let mut capacity = Vec::new();
+            for (index, track) in tracks.iter().enumerate() {
+                if let TrackSizing::Auto { minimum } = *track {
+                    let preferred = sizes[index];
+                    let floor = minimum
+                        .max(minimums.get(index).copied().unwrap_or(preferred))
+                        .max(0.0)
+                        .min(preferred);
+                    if floor < preferred {
+                        sizes[index] = floor;
+                        capacity.push((index, preferred - floor));
+                    }
+                }
+            }
+            // Grow the auto bases equally towards their preferred limits.
+            // This never shrinks unrelated tracks, or goes below an authored
+            // track/item minimum when the grid itself must overflow.
+            let mut free = (available.max(0.0) - gaps - sizes.iter().sum::<f32>()).max(0.0);
+            capacity.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let mut level = 0.0;
+            for (index, &(_, limit)) in capacity.iter().enumerate() {
+                let count = count_as_f32(capacity.len() - index);
+                let needed = (limit - level) * count;
+                if needed > free {
+                    level += free / count;
+                    break;
+                }
+                free -= needed;
+                level = limit;
+            }
+            for (index, limit) in capacity {
+                sizes[index] += limit.min(level);
+            }
+        }
         let base = sizes.iter().sum::<f32>() + gaps;
         let free = (available.max(0.0) - base).max(0.0);
         let factor_sum = tracks
@@ -468,5 +524,33 @@ mod tests {
         assert_eq!(automatic_position(0, 3), (0, 0));
         assert_eq!(automatic_position(4, 3), (1, 1));
         assert_eq!(automatic_position(6, 3), (2, 0));
+    }
+}
+
+#[cfg(test)]
+mod independent_auto_minimum_tests {
+    #![allow(clippy::float_cmp)]
+    use super::*;
+
+    #[test]
+    fn auto_bases_grow_equally_toward_limits_without_shrinking_fixed_or_intrinsic() {
+        let tracks = [
+            TrackSizing::Fixed(40.0),
+            TrackSizing::Auto { minimum: 20.0 },
+            TrackSizing::Auto { minimum: 10.0 },
+            TrackSizing::Intrinsic { minimum: 30.0 },
+        ];
+        let axis = size_axis_with_minimums(
+            &tracks,
+            Some(220.0),
+            0.0,
+            &[0.0, 200.0, 140.0, 30.0],
+            Some(&[0.0, 20.0, 40.0, 0.0]),
+            false,
+        );
+        assert_eq!(
+            [axis.size(0), axis.size(1), axis.size(2), axis.size(3)],
+            [40.0, 65.0, 85.0, 30.0]
+        );
     }
 }

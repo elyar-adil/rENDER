@@ -4,6 +4,36 @@ A site is accepted only when a native rENDER window completes the representative
 user workflow. A URL load attempt, an API's presence, or a synthetic fixture is
 not site acceptance. No host-specific compatibility branches are permitted.
 
+## Experience release gate
+
+Standards tests (WPT and Test262) remain regression gates; their aggregate
+scores alone do not accept a release. A reftest can pass while both its test
+and reference are rendered incorrectly. Investigate lost passes using an
+independent Chromium geometry/visual oracle rather than preserving the same
+incorrect output. Do not alter expectations or remove difficult test cases
+to improve the score.
+
+The primary acceptance evidence must use the same content, viewport, device
+pixel ratio, scroll position, and interaction sequence in rENDER and Chrome
+on the same hardware. For public routes, exercise Google search, Zhihu
+navigation, X scrolling, Bilibili and YouTube playback, and ChatGPT composer
+input; include real React and Vue applications. An authorized local archive
+can establish layout correctness but cannot establish live scripting,
+authentication, streaming, or network performance. Never commit a user's
+private capture, screenshot, raw DOM, or personal data as a test fixture;
+derive neutral minimal regressions instead.
+
+Record the first useful frame and input-to-visible latency, scroll and
+animation presentation frame-time distributions, peak and steady memory,
+multitab behavior, and actual video cadence and A/V synchronization.
+The target on a 120 Hz display is a sustained frame-time P95 of at most
+8.33 ms for representative scrolling and animated effects, not merely a
+fast median or an internal raster microbenchmark. Report device refresh rate,
+CPU/GPU path, visible resolution, cold/warm cache, and rejected compositor
+frames. Test true 4K playback at the source cadence, not just decode or
+a declared supported format. Compare numbers to Chrome without claiming
+a speed advantage unless the relevant measured workflow supports it.
+
 ## Public routes checked (2026-12-24, engine 2ee3157a)
 
 Native Linux X11 windows with fresh profiles attempted the following public
