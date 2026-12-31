@@ -1060,6 +1060,12 @@ impl Solver<'_> {
                 positioned_child_containing,
                 positioned_child_containing_rtl,
                 specified_content_height,
+                super::grid::GridBlockConstraints {
+                    outer_basis: containing.size.height,
+                    outer_basis_definite: containing_height_definite,
+                    non_content: padding.vertical() + border.vertical(),
+                    box_sizing,
+                },
                 depth.saturating_add(1),
                 style,
                 node.source,

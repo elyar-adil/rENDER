@@ -17,8 +17,8 @@ use crate::solver::block::FlexHeight;
 use crate::solver::resolve::count_as_f32;
 use crate::solver::resolve::is_rtl;
 use crate::solver::resolve::length_depends_on_percentage;
-use crate::tree::FormattingNodeId;
 use crate::tree::FormattingNodeKind;
+use crate::tree::{FormattingContextKind, FormattingNodeId};
 use render_css::computed::ComputedStyle;
 use render_css::properties::GridAutoFlow;
 use render_css::properties::GridAutoRepeat;
@@ -32,7 +32,7 @@ use render_css::properties::MarginTrim;
 use render_css::properties::Size;
 use render_css::properties::TypedPropertyValue;
 use render_css::properties::{
-    AlignContent, AlignItems, AlignSelf, AutoLengthPercentage, FlexBasis, Gap,
+    AlignContent, AlignItems, AlignSelf, AutoLengthPercentage, BoxSizing, FlexBasis, Gap,
     InlineAlignmentPosition, InlineSelfAlignment, MaxSize,
 };
 use render_dom::NodeId;
@@ -56,7 +56,85 @@ pub(super) fn grid_template(style: Option<&ComputedStyle>, property: &str) -> Gr
     }
 }
 
+/// The outer block-axis basis and box edges needed to resolve an auto
+/// grid's used size without treating its intrinsic size as an input constraint.
+#[derive(Clone, Copy)]
+pub(super) struct GridBlockConstraints {
+    pub outer_basis: f32,
+    pub outer_basis_definite: bool,
+    pub non_content: f32,
+    pub box_sizing: BoxSizing,
+}
+
 impl<'a> Solver<'a> {
+    /// Fixed explicit columns contribute their track widths (even if
+    /// every item is empty), plus intrinsic gutters evaluated with cyclic
+    /// percentages zero. Other/implicit column sizing remains on its
+    /// existing intrinsic measurement path until its contributions are
+    /// solved independently of the used grid size.
+    pub(super) fn grid_fixed_intrinsic_width(&mut self, node: FormattingNodeId) -> Option<f32> {
+        let entry = self.formatting.get(node)?;
+        if !matches!(
+            entry.kind,
+            FormattingNodeKind::BlockContainer {
+                context: FormattingContextKind::Grid
+            } | FormattingNodeKind::AtomicInline {
+                context: FormattingContextKind::Grid
+            }
+        ) {
+            return None;
+        }
+        let source = entry.source;
+        let style = self.grid_item_style(node);
+        if matches!(
+            style.and_then(|s| s.typed("grid-auto-flow")),
+            Some(TypedPropertyValue::GridAutoFlow(flow)) if flow.is_column()
+        ) {
+            return None;
+        }
+        let GridTemplate::Tracks(tracks) = grid_template(style, "grid-template-columns") else {
+            return None;
+        };
+        if tracks.is_empty() || tracks.len() > self.options.limits.max_grid_tracks {
+            return None;
+        }
+        // An implicit column may be needed when a child has an out-of-range
+        // line, or when an explicit-row placement collides with its peers.
+        // Do not approximate such placement using only the explicit widths.
+        for child in &entry.children {
+            if self.is_out_of_flow(*child) {
+                continue;
+            }
+            let (start, span) = grid_axis_placement(
+                self.grid_item_style(*child),
+                "grid-column-start",
+                "grid-column-end",
+                tracks.len(),
+            );
+            let (row, _) = grid_axis_placement(
+                self.grid_item_style(*child),
+                "grid-row-start",
+                "grid-row-end",
+                1,
+            );
+            if row.is_some()
+                || span > tracks.len()
+                || start.is_some_and(|i| i.saturating_add(span) > tracks.len())
+            {
+                return None;
+            }
+        }
+        let mut width = 0.0;
+        for track in &tracks {
+            let GridTrack::Breadth(GridTrackBreadth::LengthPercentage(value)) = track else {
+                return None;
+            };
+            width += self.resolve_grid_length(value, None, "grid-template-columns", source)?;
+        }
+        let gap = self.resolve_gap(style, "column-gap", 0.0, source);
+        Some(width + gap * count_as_f32(tracks.len().saturating_sub(1)))
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn layout_grid_children(
         &mut self,
@@ -65,6 +143,7 @@ impl<'a> Solver<'a> {
         positioning_containing: PhysicalRect,
         positioning_containing_rtl: bool,
         specified_height: Option<f32>,
+        block_constraints: GridBlockConstraints,
         depth: usize,
         container_style: Option<&ComputedStyle>,
         container_source: Option<NodeId>,
@@ -569,10 +648,54 @@ impl<'a> Solver<'a> {
             &row_contributions,
             matches!(align, JustifyContent::Normal | JustifyContent::Stretch),
         );
-        let free_block =
-            specified_height.map_or(0.0, |height| (height - row_axis.extent()).max(0.0));
+        // CSS Align §8.3: a cyclic percentage gutter is zero during
+        // intrinsic sizing, then resolves against the used content-box
+        // height for layout. The gap must not grow that intrinsic height.
+        // With fixed row tracks no track contribution can change in this
+        // second phase. Complex auto/flexible row sizing is separate.
+        let cyclic_fixed_gap = specified_height.is_none()
+            && rows
+                .iter()
+                .all(|r| matches!(r, TrackSizing::Fixed(_) | TrackSizing::Collapsed))
+            && matches!(
+                container_style.and_then(|style| style.typed("row-gap")),
+                Some(TypedPropertyValue::Gap(Gap::LengthPercentage(value))) if length_depends_on_percentage(value)
+            );
+        let used_for_gap = if cyclic_fixed_gap {
+            let intrinsic = if super::block::has_size_containment(container_style) {
+                0.0
+            } else {
+                row_axis.extent()
+            };
+            Some(self.apply_min_max_height(
+                container_style,
+                intrinsic,
+                intrinsic,
+                block_constraints.outer_basis,
+                block_constraints.outer_basis_definite,
+                container_source,
+                block_constraints.non_content,
+                block_constraints.box_sizing,
+            ))
+        } else {
+            specified_height
+        };
+        let resolved_gap_delta = if cyclic_fixed_gap {
+            self.resolve_gap(
+                container_style,
+                "row-gap",
+                used_for_gap.unwrap_or(0.0),
+                container_source,
+            ) - row_gap
+        } else {
+            0.0
+        };
+        let effective_extent = row_axis.extent()
+            + resolved_gap_delta * count_as_f32(row_axis.active_count().saturating_sub(1));
+        let free_block = used_for_gap.map_or(0.0, |height| (height - effective_extent).max(0.0));
         let (align_offset, extra_row_gap) =
             grid_content_offsets(align, free_block, row_axis.active_count());
+        let extra_row_gap = extra_row_gap + resolved_gap_delta;
         let mut fragments = Vec::with_capacity(items.len());
         for item in items {
             let row_height = (item.row..item.row.saturating_add(item.row_span))

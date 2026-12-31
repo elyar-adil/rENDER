@@ -2564,6 +2564,9 @@ impl<'a> Solver<'a> {
     /// in-flow child measured by its min-content width instead of its
     /// max-content one.
     pub(super) fn atomic_inline_min_content_width(&mut self, node_id: FormattingNodeId) -> f32 {
+        if let Some(width) = self.grid_fixed_intrinsic_width(node_id) {
+            return width;
+        }
         if self.is_flex_container(node_id) {
             return self.flex_intrinsic_size(node_id, true, self.options.viewport.width, 0, true);
         }
@@ -2621,6 +2624,9 @@ impl<'a> Solver<'a> {
             .unwrap_or_default();
         // Rows sum contributions. Columns take the widest contribution,
         // including each item's min/max constraints and box edges.
+        if let Some(width) = self.grid_fixed_intrinsic_width(node_id) {
+            return width;
+        }
         if self.is_flex_container(node_id) {
             return self.flex_intrinsic_size(node_id, true, self.options.viewport.width, 0, false);
         }
@@ -2740,6 +2746,9 @@ impl<'a> Solver<'a> {
         {
             return width.max(0.0);
         }
+        if let Some(width) = self.grid_fixed_intrinsic_width(node_id) {
+            return width;
+        }
         self.block_intrinsic_width(&node.children, false, 0)
     }
 
@@ -2835,6 +2844,9 @@ impl<'a> Solver<'a> {
             // `<p>aaa<b>bbb</b>ccc</p>`, where UAX #14 forbids the break before
             // the `<b>` and the answer is all nine characters wide.
             return self.inline_sequence_min_content_width(&node.children, depth);
+        }
+        if let Some(width) = self.grid_fixed_intrinsic_width(node_id) {
+            return width;
         }
         self.block_intrinsic_width(&node.children, true, depth)
     }
@@ -3172,6 +3184,9 @@ impl<'a> Solver<'a> {
                 // size plus the padding, border, and margin below.
                 if contained {
                     return 0.0;
+                }
+                if let Some(width) = self.grid_fixed_intrinsic_width(node_id) {
+                    return width;
                 }
                 if self.is_flex_container(node_id) {
                     return self.flex_intrinsic_size(node_id, true, basis, 0, minimum);

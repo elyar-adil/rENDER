@@ -5688,3 +5688,58 @@ fn grid_legacy_justify_items_propagates_only_legacy_alignment() {
         );
     }
 }
+
+#[test]
+fn fixed_grid_intrinsic_width_ignores_cyclic_gutters_then_lays_them_out() {
+    for (display, dimensions, gap, expected_box, expected_step) in [
+        ("inline-grid", "", "20%", 80., 56.),
+        (
+            "inline-grid",
+            "min-width:140px;min-height:140px",
+            "20%",
+            140.,
+            68.,
+        ),
+        ("inline-grid", "", "calc(20px + 5%)", 100., 65.),
+        ("grid", "width:80px", "20%", 80., 56.),
+        ("grid", "width:80px;height:120px", "20%", 120., 64.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:{display};grid-template-columns:40px 40px;grid-template-rows:40px 40px;gap:{gap};{dimensions}}}"
+            ),
+            300.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        let grid = rect("#grid");
+        assert_eq!(
+            grid.size.height, expected_box,
+            "{display} {dimensions} {gap}"
+        );
+        if display == "inline-grid" {
+            assert_eq!(grid.size.width, expected_box, "{dimensions} {gap}");
+            assert_eq!(rect("#b").origin.x - rect("#a").origin.x, expected_step);
+        }
+        assert_eq!(rect("#c").origin.y - rect("#a").origin.y, expected_step);
+        assert_eq!((rect("#a").size.width, rect("#a").size.height), (40., 40.));
+    }
+}
+
+#[test]
+fn fixed_grid_cyclic_gaps_preserve_auto_height_with_spanning_item() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=grid><div id=span></div></div>",
+        "html,body,div{display:block;margin:0}#grid{display:inline-grid;width:50px;grid-template-columns:50px;grid-template-rows:40px 60px;row-gap:10%}#span{grid-row:1 / 3}",
+        300.,
+    );
+    let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+    assert_eq!(
+        (rect("#grid").size.width, rect("#grid").size.height),
+        (50., 100.)
+    );
+    assert_eq!(
+        (rect("#span").size.width, rect("#span").size.height),
+        (50., 110.)
+    );
+}
