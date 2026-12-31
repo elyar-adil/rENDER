@@ -532,6 +532,24 @@ fn dom_point_writes_go_through_and_dom_point_read_only_stays_read_only() {
 }
 
 #[test]
+fn geometry_mutable_accessors_have_getters_and_setters_without_hiding_readonly_values() {
+    assert_eq!(
+        eval(
+            "var pairs = [[DOMPoint, DOMPointReadOnly, ['x','y','z','w']], \
+                          [DOMRect, DOMRectReadOnly, ['x','y','width','height']]]; \
+             pairs.every(function(p){return p[2].every(function(k){ \
+                var d=Object.getOwnPropertyDescriptor(p[0].prototype,k); \
+                var ro=Object.getOwnPropertyDescriptor(p[1].prototype,k); \
+                return typeof d.get === 'function' && typeof d.set === 'function' && \
+                       typeof ro.get === 'function' && ro.set === undefined; \
+             });}).toString()"
+        )
+        .expect("complete geometry accessor pair"),
+        "true"
+    );
+}
+
+#[test]
 fn dom_rect_derived_edges_use_min_and_max() {
     // Geometry Specification §2: top/left/right/bottom are the min/max forms,
     // so a negative width flips which edge is which.

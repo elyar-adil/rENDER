@@ -176,6 +176,11 @@ pub(super) enum AssignmentReference {
         object: ObjectId,
         symbol: JsSymbol,
     },
+    PrimitiveProperty {
+        object: ObjectId,
+        receiver: JsValue,
+        key: PropertyName,
+    },
     Private {
         object: ObjectId,
         name: String,
@@ -2349,14 +2354,14 @@ impl JsRuntime {
                     // allocation for `obj.count++` in a loop.
                     let base = self.evaluate(dom, object)?;
                     let object = self.coerce_member_base(&base, property)?;
-                    let previous = self.get_member(dom, object, property)?;
+                    let previous = self.read_named_reference(dom, object, property, &base)?;
                     let numeric = self.to_numeric_value(dom, &previous)?;
                     let step = match numeric {
                         JsValue::BigInt(_) => JsValue::BigInt(JsBigInt::from_i64(1)),
                         _ => JsValue::Number(1.0),
                     };
                     let next = self.binary_operation(dom, *operator, numeric.clone(), step)?;
-                    self.set_member(dom, object, property, next.clone())?;
+                    self.write_named_reference(dom, object, property, base, next.clone())?;
                     return Ok(if *prefix { next } else { numeric });
                 }
                 let reference = self.resolve_assignment_reference(dom, target)?;
@@ -2510,10 +2515,10 @@ impl JsRuntime {
                     // current value (ECMA-262 13.15.2 compound assignment).
                     let base = self.evaluate(dom, object)?;
                     let object = self.coerce_member_base(&base, property)?;
-                    let current = self.get_member(dom, object, property)?;
+                    let current = self.read_named_reference(dom, object, property, &base)?;
                     let right = self.evaluate(dom, value)?;
                     let combined = self.binary_operation(dom, *operator, current, right)?;
-                    self.set_member(dom, object, property, combined.clone())?;
+                    self.write_named_reference(dom, object, property, base, combined.clone())?;
                     return Ok(combined);
                 }
                 let reference = self.resolve_assignment_reference(dom, target)?;
@@ -2594,7 +2599,7 @@ impl JsRuntime {
                     let base = self.evaluate(dom, object)?;
                     let value = self.evaluate(dom, value)?;
                     let object = self.coerce_member_base(&base, property)?;
-                    self.set_member(dom, object, property, value.clone())?;
+                    self.write_named_reference(dom, object, property, base, value.clone())?;
                     return Ok(value);
                 }
                 if let Expr::ComputedMember {
@@ -2623,6 +2628,14 @@ impl JsRuntime {
                     }
                     let object = self.coerce_member_base_for_key(&base, &key)?;
                     let property = self.to_property_key_value(dom, key)?;
+                    if !matches!(base, JsValue::Object(_)) {
+                        let key = match property {
+                            JsValue::Symbol(symbol) => PropertyName::Symbol(symbol),
+                            key => PropertyName::String(key.to_js_string().to_key()),
+                        };
+                        self.set_primitive_property(dom, object, &key, value.clone(), base)?;
+                        return Ok(value);
+                    }
                     match property {
                         JsValue::Symbol(symbol) => {
                             self.set_symbol_value(dom, object, &symbol, value.clone())?;
@@ -2674,7 +2687,7 @@ impl JsRuntime {
                 {
                     let base = self.evaluate(dom, object)?;
                     let object = self.coerce_member_base(&base, property)?;
-                    let current = self.get_member(dom, object, property)?;
+                    let current = self.read_named_reference(dom, object, property, &base)?;
                     let short_circuits = match operator {
                         BinaryOp::LogicalAnd => !current.is_truthy(),
                         BinaryOp::LogicalOr => current.is_truthy(),
@@ -2685,7 +2698,7 @@ impl JsRuntime {
                         return Ok(current);
                     }
                     let value = self.evaluate(dom, value)?;
-                    self.set_member(dom, object, property, value.clone())?;
+                    self.write_named_reference(dom, object, property, base, value.clone())?;
                     return Ok(value);
                 }
                 let reference = self.resolve_assignment_reference(dom, target)?;
@@ -2726,7 +2739,15 @@ impl JsRuntime {
             return Ok(reference);
         };
         let object = self.coerce_member_base_for_key(&base, &key)?;
-        Ok(match self.property_name_of(dom, key)? {
+        let key = self.property_name_of(dom, key)?;
+        if !matches!(base, JsValue::Object(_)) {
+            return Ok(AssignmentReference::PrimitiveProperty {
+                object,
+                receiver: base,
+                key,
+            });
+        }
+        Ok(match key {
             PropertyName::Symbol(symbol) => AssignmentReference::SymbolProperty { object, symbol },
             PropertyName::String(property) => AssignmentReference::Property { object, property },
         })
@@ -3125,6 +3146,64 @@ impl JsRuntime {
         }
     }
 
+    // PutValue uses ToObject(base) as target, but retains the original
+    // primitive as receiver; an inherited setter can still accept it.
+    fn set_primitive_property(
+        &mut self,
+        dom: &mut Dom,
+        object: ObjectId,
+        key: &PropertyName,
+        value: JsValue,
+        receiver: JsValue,
+    ) -> Result<(), JsError> {
+        if !self.set_value_with_receiver(dom, object, key, value, receiver)?
+            && self.code_is_strict()
+        {
+            return Err(JsError::type_error("cannot assign a primitive property"));
+        }
+        Ok(())
+    }
+
+    fn read_named_reference(
+        &mut self,
+        dom: &mut Dom,
+        object: ObjectId,
+        property: &str,
+        base: &JsValue,
+    ) -> Result<JsValue, JsError> {
+        if matches!(base, JsValue::Object(_)) {
+            self.get_member(dom, object, property)
+        } else {
+            self.get_property_from(
+                dom,
+                object,
+                &PropertyName::String(property.to_owned()),
+                base.clone(),
+            )
+        }
+    }
+
+    fn write_named_reference(
+        &mut self,
+        dom: &mut Dom,
+        object: ObjectId,
+        property: &str,
+        base: JsValue,
+        value: JsValue,
+    ) -> Result<(), JsError> {
+        if matches!(base, JsValue::Object(_)) {
+            self.set_member(dom, object, property, value)
+        } else {
+            self.set_primitive_property(
+                dom,
+                object,
+                &PropertyName::String(property.to_owned()),
+                value,
+                base,
+            )
+        }
+    }
+
     pub(super) fn read_assignment_reference(
         &mut self,
         dom: &mut Dom,
@@ -3144,6 +3223,11 @@ impl JsRuntime {
             AssignmentReference::SymbolProperty { object, symbol } => {
                 self.get_symbol_value(dom, *object, symbol)
             }
+            AssignmentReference::PrimitiveProperty {
+                object,
+                receiver,
+                key,
+            } => self.get_property_from(dom, *object, key, receiver.clone()),
             AssignmentReference::Private { object, name } => {
                 self.read_private(dom, &JsValue::Object(*object), name)
             }
@@ -3191,6 +3275,11 @@ impl JsRuntime {
             AssignmentReference::SymbolProperty { object, symbol } => {
                 self.set_symbol_value(dom, *object, symbol, value)
             }
+            AssignmentReference::PrimitiveProperty {
+                object,
+                receiver,
+                key,
+            } => self.set_primitive_property(dom, *object, key, value, receiver.clone()),
             AssignmentReference::Private { object, name } => {
                 self.write_private(dom, &JsValue::Object(*object), name, value)
             }
@@ -3249,6 +3338,10 @@ impl JsRuntime {
                     }
                     AssignmentReference::SymbolProperty { object, symbol } => {
                         let key = PropertyName::Symbol(symbol);
+                        let deleted = self.delete_property_on(dom, object, &key)?;
+                        self.refuse_failed_delete(deleted)
+                    }
+                    AssignmentReference::PrimitiveProperty { object, key, .. } => {
                         let deleted = self.delete_property_on(dom, object, &key)?;
                         self.refuse_failed_delete(deleted)
                     }
@@ -3385,9 +3478,9 @@ impl JsRuntime {
         }
         match self.realm.get_descriptor(object, key) {
             Some(descriptor) if descriptor.is_accessor() => {
-                // A setter without a getter defers to the parent chain, per
-                // `OrdinaryGet`; the getter may live on an ancestor.
-                match self.realm.getter_on_chain(object, key) {
+                // OrdinaryGet found this descriptor; no getter means undefined,
+                // even if an ancestor has another accessor for the same key.
+                match descriptor.getter {
                     Some(getter) => self.call_with_this(dom, getter, &[], JsValue::Object(object)),
                     None => Ok(JsValue::Undefined),
                 }
@@ -3595,7 +3688,7 @@ impl JsRuntime {
                 return Self::failed_set(strict, "symbol property");
             }
             self.realm
-                .define_symbol_property(object, symbol, PropertyDescriptor::data(value));
+                .define_symbol_property(object, symbol, PropertyDescriptor { value, ..own });
             return Ok(());
         }
         if let Some(descriptor) = self.realm.get_symbol_descriptor(object, symbol) {
@@ -3908,39 +4001,24 @@ impl JsRuntime {
         // String, Number, BigInt and Boolean wrappers take the ordinary path
         // (ECMA-262 7.1.1.1 OrdinaryToPrimitive), so a user `valueOf` or
         // `toString` on the wrapper is consulted, as the spec requires.
-        match self.realm.host(object) {
-            // §20.4.3 `Symbol.prototype[@@toPrimitive]` returns the symbol itself,
-            // so a symbol wrapper converts to the symbol (and not its description).
-            Some(ObjectHost::SymbolInstance(symbol)) => return Ok(JsValue::Symbol(symbol)),
-            Some(ObjectHost::Array) => {
-                // An array already being joined further up the stack is a
-                // cycle and contributes nothing (ECMA-262 leaves this to the
-                // host; every engine returns the empty string).
-                if self.arrays_joining.contains(&object) {
-                    return Ok(JsValue::String((String::new()).into()));
-                }
-                self.arrays_joining.push(object);
-                let text = self.join_array_elements(dom, object);
-                self.arrays_joining.pop();
-                return Ok(JsValue::String(text?));
+        if let Some(ObjectHost::Array) = self.realm.host(object) {
+            // An array already being joined further up the stack is a
+            // cycle and contributes nothing (ECMA-262 leaves this to the
+            // host; every engine returns the empty string).
+            if self.arrays_joining.contains(&object) {
+                return Ok(JsValue::String((String::new()).into()));
             }
-            _ => {}
+            self.arrays_joining.push(object);
+            let text = self.join_array_elements(dom, object);
+            self.arrays_joining.pop();
+            return Ok(JsValue::String(text?));
         }
         // An exotic `Symbol.toPrimitive` method gets first refusal, called
         // with the coercion hint; a primitive result short-circuits. The method
         // is read with [[Get]]: an accessor is run as its getter, with the object
         // as receiver, and the getter's result is the method.
-        let exotic_method = match self
-            .realm
-            .get_symbol_descriptor(object, &JsSymbol::well_known("@@toPrimitive"))
-        {
-            None => JsValue::Undefined,
-            Some(descriptor) if descriptor.is_accessor() => match descriptor.getter {
-                Some(getter) => self.call_with_this(dom, getter, &[], JsValue::Object(object))?,
-                None => JsValue::Undefined,
-            },
-            Some(descriptor) => descriptor.value,
-        };
+        let exotic_method =
+            self.get_symbol_value(dom, object, &JsSymbol::well_known("@@toPrimitive"))?;
         // ECMA-262 7.1.1 `GetMethod`: `undefined` and `null` mean there is no
         // exotic method, and any other value must be callable or the
         // conversion throws.
@@ -3990,7 +4068,11 @@ impl JsRuntime {
         // abort on an incomplete platform object.
         if matches!(
             self.realm.host_ref(object),
-            Some(ObjectHost::Ordinary | ObjectHost::TypedArray { .. }) | None
+            Some(
+                ObjectHost::Ordinary
+                    | ObjectHost::TypedArray { .. }
+                    | ObjectHost::SymbolInstance(_)
+            ) | None
         ) {
             return Err(JsError::type_error(
                 "Cannot convert object to primitive value",
@@ -5420,8 +5502,9 @@ impl JsRuntime {
             self.add_disposable_resource(dom, &scope, value.clone(), kind)?;
         }
         if kind == VariableKind::Var
-            && name == "location"
-            && self.realm.window_location().is_some()
+            && self
+                .realm
+                .has_own_accessor(self.realm.global_object(), name)
             && self.resolve_name(dom, name)?.is_none()
         {
             return self.write_global_binding(dom, name, value);
@@ -5663,10 +5746,13 @@ impl JsRuntime {
         } {
             return Ok(JsValue::Number(f64::from(value)));
         }
+        let global = self.realm.global_object();
+        if self.realm.has_own_accessor(global, name) {
+            return self.get_member(dom, global, name);
+        }
         if let Some(value) = self.realm.global(name) {
             return Ok(value);
         }
-        let global = self.realm.global_object();
         self.named_access_value(dom, global, name)?
             .ok_or_else(|| JsError::reference(format!("{name} is not defined")))
     }
@@ -5879,9 +5965,11 @@ impl JsRuntime {
         {
             return Err(JsError::reference(format!("{name} is not defined")));
         }
-        // The unforgeable Location is an accessor, not an ordinary data
-        // binding. PutValue through its real setter, including strict code.
-        if name == "location" && self.realm.window_location().is_some() {
+        // Accessor bindings use their real [[Set]], including strict code.
+        if self
+            .realm
+            .has_own_accessor(self.realm.global_object(), name)
+        {
             return self.set_value(dom, self.realm.global_object(), name, value);
         }
         // A failed [[Set]] throws only in strict code (PutValue, ECMA-262 6.2.5.6).
@@ -7061,8 +7149,6 @@ impl JsRuntime {
         }
         let function = match (self.realm.host(object), property) {
             (Some(ObjectHost::Promise(_)), "then") => Some(NativeFunction::PromiseThen),
-            (Some(ObjectHost::SymbolConstructor), "for") => Some(NativeFunction::SymbolFor),
-            (Some(ObjectHost::SymbolConstructor), "keyFor") => Some(NativeFunction::SymbolKeyFor),
             (Some(ObjectHost::Promise(_)), "catch") => Some(NativeFunction::PromiseCatch),
             (_, "addEventListener") if object == self.realm.global_object() => {
                 Some(NativeFunction::AddEventListener)
@@ -7636,6 +7722,8 @@ impl JsRuntime {
                 // `BigInt` has [[Construct]] and throws from it (21.2.1.1),
                 // so it can be extended; a plain `new` still fails.
                 | ObjectHost::BigIntConstructor
+                // Symbol also has [[Construct]]; its body rejects NewTarget.
+                | ObjectHost::SymbolConstructor
                 | ObjectHost::BooleanConstructor
                 | ObjectHost::FunctionConstructor
                 | ObjectHost::DateConstructor
@@ -7875,6 +7963,9 @@ impl JsRuntime {
             _ => constructor,
         };
         match self.realm.host(constructor) {
+            Some(ObjectHost::SymbolConstructor) => {
+                Err(JsError::type_error("Symbol is not a constructor"))
+            }
             Some(ObjectHost::ObjectConstructor) => {
                 // Object called with a distinct NewTarget creates a fresh
                 // object, ignoring the argument, even when it is an object.
@@ -8269,6 +8360,10 @@ impl JsRuntime {
         arguments: &[JsValue],
         receiver: JsValue,
     ) -> Result<JsValue, JsError> {
+        // The transient primitive receiver belongs only to the currently
+        // executing native. A nested explicit wrapper or user callback must
+        // never see that outer receiver as its own this value.
+        let previous_primitive = self.primitive_receiver.take();
         let target_realm = self.realm.object_realm(callee);
         // The realm the call is made from. A native that acts for its caller, such
         // as `postMessage`, reads it from `caller_realms`, because the callee's
@@ -8285,6 +8380,7 @@ impl JsRuntime {
             result
         };
         self.caller_realms.pop();
+        self.primitive_receiver = previous_primitive;
         result
     }
 
@@ -8402,15 +8498,13 @@ impl JsRuntime {
                     Err(JsError::type_error("Symbol wrapper is not callable"))
                 }
                 // `Symbol(desc)` creates a unique primitive symbol.
-                Some(ObjectHost::SymbolConstructor) => Ok(JsValue::Symbol(self.create_symbol(
-                    arguments.first().and_then(|value| {
-                        if matches!(value, JsValue::Undefined) {
-                            None
-                        } else {
-                            Some(value.to_js_string())
-                        }
-                    }),
-                ))),
+                Some(ObjectHost::SymbolConstructor) => {
+                    let description = match arguments.first() {
+                        None | Some(JsValue::Undefined) => None,
+                        Some(value) => Some(self.to_string_value(dom, value)?),
+                    };
+                    Ok(JsValue::Symbol(self.create_symbol(description)))
+                }
                 Some(ObjectHost::EventConstructor) => {
                     Err(JsError::type_error("Event constructor requires 'new'"))
                 }
@@ -9653,15 +9747,6 @@ impl JsRuntime {
         }
     }
 
-    /// The primitive that `object` was boxed from, when `object` is the wrapper of
-    /// the most recent primitive receiver.
-    pub(super) fn boxed_primitive(&self, object: ObjectId) -> Option<JsValue> {
-        self.boxed_receiver
-            .as_ref()
-            .filter(|(boxed, _)| *boxed == object)
-            .map(|(_, primitive)| primitive.clone())
-    }
-
     /// ECMA-262 `ToObject` (§7.1.18): every primitive except `null` and
     /// `undefined` boxes into a fresh wrapper whose `[[Prototype]]` is the
     /// matching `%TypeName%.prototype%`, so `valueOf`/`toString` stay on the
@@ -9700,7 +9785,6 @@ impl JsRuntime {
                 ));
             }
         };
-        self.boxed_receiver = Some((object, value.clone()));
         // Nothing script-visible holds this wrapper yet, so pin it: a later
         // allocation in the same builtin may collect, and a swept slot reads
         // back as a prototype-less tombstone.

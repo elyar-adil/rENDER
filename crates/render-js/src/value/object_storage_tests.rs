@@ -63,8 +63,8 @@ fn mutating_function_slots_does_not_affect_other_functions_or_their_prototypes()
 fn preserves_order_across_replacement_deletion_and_promotion_to_a_hash_table() {
     let mut realm = fresh_realm();
     let record = realm.create_ordinary_object();
-    // Mix ordinary insertions with the installer-only keys that historically
-    // follow them alphabetically. Indices are always sorted separately.
+    // Hidden non-enumerable own properties have the same chronological order
+    // as other string keys. Array indices are sorted separately.
     realm.define_hidden_data(record, "zeta", JsValue::Undefined);
     for key in ["b", "1", "a", "c", "0", "d"] {
         assert!(realm.set_property_str(record, key, JsValue::Undefined));
@@ -75,7 +75,7 @@ fn preserves_order_across_replacement_deletion_and_promotion_to_a_hash_table() {
     assert!(realm.set_property_str(record, "b", JsValue::Null));
     assert_eq!(
         realm.own_property_names(record).unwrap(),
-        ["0", "1", "b", "c", "d", "a", "alpha", "zeta"]
+        ["0", "1", "zeta", "b", "c", "d", "alpha", "a"]
     );
     for key in ["i", "j", "h", "2", "g", "e", "f", "k"] {
         assert!(realm.set_property_str(record, key, JsValue::Null));
@@ -90,7 +90,7 @@ fn preserves_order_across_replacement_deletion_and_promotion_to_a_hash_table() {
     assert_eq!(
         realm.own_property_names(record).unwrap(),
         [
-            "0", "1", "2", "b", "c", "d", "a", "j", "h", "g", "e", "f", "k", "i", "alpha", "zeta"
+            "0", "1", "2", "zeta", "b", "c", "d", "alpha", "a", "j", "h", "g", "e", "f", "k", "i"
         ]
     );
     assert_eq!(

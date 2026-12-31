@@ -20,7 +20,6 @@ use crate::runtime::JsRuntime;
 use crate::runtime::builtins::array::MAX_MATERIALIZED_ELEMENTS;
 use crate::runtime::convert::integer_or_infinity;
 use crate::runtime::convert::uint32_of_number;
-use crate::runtime::eval::PrimitiveHint;
 use crate::utf16;
 use crate::utf16::JsString;
 use crate::value::HTML_METHODS;
@@ -588,21 +587,7 @@ impl JsRuntime {
         dom: &mut Dom,
         value: &JsValue,
     ) -> Result<JsString, JsError> {
-        let primitive = match value {
-            // A primitive receiver boxed for this call converts as the primitive
-            // itself (ECMA-262 22.1.3 `thisStringValue` steps use `ToString(this)`).
-            JsValue::Object(object) => match self.boxed_primitive(*object) {
-                Some(primitive) => primitive,
-                None => self.to_primitive_with_hint(dom, value.clone(), PrimitiveHint::String)?,
-            },
-            other => other.clone(),
-        };
-        match primitive {
-            JsValue::Symbol(_) => Err(JsError::type_error(
-                "Cannot convert a Symbol value to a string",
-            )),
-            other => Ok(other.to_js_string()),
-        }
+        self.to_string_value(dom, value)
     }
 
     /// Brand-check the receiver required by `String.prototype.toString` and

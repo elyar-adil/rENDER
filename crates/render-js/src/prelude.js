@@ -705,6 +705,10 @@
   });
 
   class DOMPoint extends DOMPointReadOnly {
+    get x() { return super.x; }
+    get y() { return super.y; }
+    get z() { return super.z; }
+    get w() { return super.w; }
     set x(v) { if (this.__pointValues) this.__pointValues[0] = Number(v); }
     set y(v) { if (this.__pointValues) this.__pointValues[1] = Number(v); }
     set z(v) { if (this.__pointValues) this.__pointValues[2] = Number(v); }
@@ -755,6 +759,10 @@
   });
 
   class DOMRect extends DOMRectReadOnly {
+    get x() { return super.x; }
+    get y() { return super.y; }
+    get width() { return super.width; }
+    get height() { return super.height; }
     set x(v) { if (this.__rectValues) this.__rectValues[0] = Number(v); }
     set y(v) { if (this.__rectValues) this.__rectValues[1] = Number(v); }
     set width(v) { if (this.__rectValues) this.__rectValues[2] = Number(v); }

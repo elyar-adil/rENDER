@@ -34,12 +34,6 @@ impl Layout {
             Self::Method | Self::Builtin => &[Static("length"), Static("name")],
         }
     }
-
-    /// Bootstrap properties historically follow the tracked keys in sorted
-    /// order. User function and arguments slots participate in insertion order.
-    fn ordered(self) -> bool {
-        matches!(self, Self::Function | Self::Method | Self::Arguments)
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -69,8 +63,7 @@ enum Storage {
     },
     Small {
         entries: Vec<Entry>,
-        /// One bit per entry, tracking the string keys created by normal
-        /// property definitions as distinct from bootstrap-installed keys.
+        /// One bit per entry, tracking non-index string keys in creation order.
         ordered: u16,
     },
     Large(Box<Large>),
@@ -97,6 +90,60 @@ impl PropertyMap {
             layout,
             slots: Box::new(slots),
         })
+    }
+
+    /// `CreateBuiltinFunction` creates length and then name before adding the
+    /// function's remaining own properties. The realm bootstrap computes their
+    /// descriptors after installing the intrinsic graph, so restore that actual
+    /// initial order once; ordinary script definitions never call this helper.
+    pub(super) fn finalize_builtin_callable_order(&mut self) {
+        match &mut self.0 {
+            Storage::Fixed { .. } => {} // callable fixed layouts already have the prefix
+            Storage::Small { entries, ordered } => {
+                let Some(length_index) =
+                    entries.iter().position(|(key, _)| key.as_str() == "length")
+                else {
+                    return;
+                };
+                let Some(name_index) = entries.iter().position(|(key, _)| key.as_str() == "name")
+                else {
+                    return;
+                };
+                if length_index == 0 && name_index == 1 {
+                    return;
+                }
+                let length = entries.remove(length_index);
+                let name = entries.remove(name_index - usize::from(name_index > length_index));
+                entries.insert(0, length);
+                entries.insert(1, name);
+                *ordered = entries.iter().enumerate().fold(0, |mask, (i, (key, _))| {
+                    mask | if is_canonical_index(key.as_str()) {
+                        0
+                    } else {
+                        1 << i
+                    }
+                });
+            }
+            Storage::Large(map) => {
+                let Some((_, length)) = map.entries.get("length") else {
+                    return;
+                };
+                let Some((_, name)) = map.entries.get("name") else {
+                    return;
+                };
+                if *length == 1 && *name == 2 {
+                    return;
+                }
+                for (_, ordinal) in map.entries.values_mut() {
+                    if *ordinal != 0 {
+                        *ordinal += 2;
+                    }
+                }
+                map.entries.get_mut("length").expect("checked length").1 = 1;
+                map.entries.get_mut("name").expect("checked name").1 = 2;
+                map.next += 2;
+            }
+        }
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&PropertyDescriptor> {
@@ -141,17 +188,15 @@ impl PropertyMap {
                     .cloned()
                     .zip(std::mem::take(slots).into_vec()),
             );
-            let ordered = if layout.ordered() {
-                (1 << entries.len()) - 1
-            } else {
-                0
-            };
+            let ordered = (1 << entries.len()) - 1;
             self.0 = Storage::Small { entries, ordered };
         }
     }
 
     pub(crate) fn insert(&mut self, key: impl Into<PropertyNameKey>, value: PropertyDescriptor) {
-        self.set(key.into(), value, false);
+        let key = key.into();
+        let ordered = !is_canonical_index(key.as_str());
+        self.set(key, value, ordered);
     }
 
     pub(super) fn define(&mut self, key: PropertyNameKey, value: PropertyDescriptor) {
@@ -230,13 +275,9 @@ impl PropertyMap {
     /// Append string keys after integer indices. Large maps sort by ordinal
     /// instead of scanning a second key vector for every property.
     pub(super) fn append_named_keys(&self, names: &mut Vec<String>) {
-        let start = names.len();
         match &self.0 {
             Storage::Fixed { layout, .. } => {
                 names.extend(layout.keys().iter().map(|key| key.as_str().to_owned()));
-                if !layout.ordered() {
-                    names[start..].sort_unstable();
-                }
             }
             Storage::Small { entries, ordered } => {
                 names.reserve(entries.len());

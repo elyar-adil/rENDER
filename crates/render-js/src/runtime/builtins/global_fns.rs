@@ -285,6 +285,12 @@ impl JsRuntime {
                 self.remove_event_listener(dom, receiver, arguments)
             }
             NativeFunction::DispatchEvent => self.dispatch_event(dom, receiver, arguments),
+            NativeFunction::WindowParentGetter
+            | NativeFunction::WindowSelfGetter
+            | NativeFunction::WindowParentSetter
+            | NativeFunction::WindowSelfSetter => {
+                self.window_replaceable_attribute(receiver, function, arguments)
+            }
             NativeFunction::WindowLocationGetter | NativeFunction::DocumentLocationGetter => {
                 self.location_attribute(receiver, function)
             }
@@ -396,11 +402,12 @@ impl JsRuntime {
                 self.dispatch_promise_native(dom, function, receiver, arguments)
             }
             NativeFunction::SymbolFor => {
-                let key = required_argument(arguments, 0, "Symbol.for")?.to_js_string();
+                let key =
+                    self.to_string_value(dom, arguments.first().unwrap_or(&JsValue::Undefined))?;
                 Ok(JsValue::Symbol(self.symbol_for(key)))
             }
             NativeFunction::SymbolKeyFor => {
-                let value = required_argument(arguments, 0, "Symbol.keyFor")?;
+                let value = arguments.first().unwrap_or(&JsValue::Undefined);
                 let result = match value {
                     JsValue::Symbol(symbol) => self
                         .global_symbol_registry
@@ -408,7 +415,7 @@ impl JsRuntime {
                         .find(|(_, id)| **id == symbol.id())
                         .map(|(key, _)| JsValue::String(JsString::from_key(key)))
                         .unwrap_or(JsValue::Undefined),
-                    _ => JsValue::Undefined,
+                    _ => return Err(JsError::type_error("Symbol.keyFor requires a Symbol")),
                 };
                 Ok(result)
             }

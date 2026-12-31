@@ -36,7 +36,7 @@ use render_dom::Dom;
 
 /// A property key after `ToPropertyKey` (ECMA-262 7.1.19): a string name, or a
 /// symbol that addresses the object's symbol slots and never its string form.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::runtime) enum PropertyName {
     String(String),
     Symbol(JsSymbol),

@@ -488,7 +488,7 @@ pub(crate) fn canonical_index(key: &str) -> Option<u32> {
             return None;
         }
         value = value * 10 + u64::from(byte - b'0');
-        if value > u64::from(u32::MAX) {
+        if value >= u64::from(u32::MAX) {
             return None;
         }
     }
@@ -1185,6 +1185,10 @@ pub(crate) enum NativeFunction {
     /// `DocumentFragment` gets the non-element parent query (DOM §4.2.6).
     NonElementGetElementById,
     LocationToString,
+    WindowParentGetter,
+    WindowParentSetter,
+    WindowSelfGetter,
+    WindowSelfSetter,
     WindowLocationGetter,
     WindowLocationSetter,
     DocumentLocationGetter,
@@ -3863,6 +3867,7 @@ pub struct RealmRecord {
     document: ObjectId,
     /// The browsing context’s unforgeable Location identity, not a script-writable binding.
     window_location: Option<ObjectId>,
+    window_parent: ObjectId,
     object_prototype: ObjectId,
     /// `%Error.prototype%`, the home object the `stack` setter checks against
     /// (the error-stack-accessor proposal's
@@ -4331,6 +4336,10 @@ impl Realm {
         self.realms[realm.0].window_location
     }
 
+    pub(crate) fn window_parent_of(&self, realm: RealmId) -> ObjectId {
+        self.realms[realm.0].window_parent
+    }
+
     pub(crate) fn window_location(&self) -> Option<ObjectId> {
         self.window_location
     }
@@ -4346,8 +4355,8 @@ impl Realm {
         frame_element: JsValue,
     ) {
         let global = self.realms[realm.0].global;
+        self.realms[realm.0].window_parent = parent;
         for (name, value) in [
-            ("parent", JsValue::Object(parent)),
             ("top", JsValue::Object(top)),
             ("frameElement", frame_element),
         ] {
@@ -4625,6 +4634,7 @@ impl Realm {
             global,
             document,
             window_location,
+            window_parent: global,
             object_prototype,
             error_prototype,
             function_prototype,
@@ -8872,19 +8882,6 @@ impl Realm {
                 continue;
             }
             let name = names[index].clone().unwrap_or_default();
-            if !object.properties.contains_key("name") {
-                object.properties.insert(
-                    "name",
-                    PropertyDescriptor {
-                        getter: None,
-                        setter: None,
-                        value: JsValue::String(JsString::from_key(&name)),
-                        writable: false,
-                        enumerable: false,
-                        configurable: true,
-                    },
-                );
-            }
             if !object.properties.contains_key("length") {
                 #[allow(
                     clippy::cast_precision_loss,
@@ -8903,6 +8900,20 @@ impl Realm {
                     },
                 );
             }
+            if !object.properties.contains_key("name") {
+                object.properties.insert(
+                    "name",
+                    PropertyDescriptor {
+                        getter: None,
+                        setter: None,
+                        value: JsValue::String(JsString::from_key(&name)),
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                );
+            }
+            object.properties.finalize_builtin_callable_order();
         }
     }
 
@@ -9341,8 +9352,38 @@ impl Realm {
                 .expect("installed attribute")
                 .configurable = false;
         }
+        Self::install_window_context_attributes(objects, global, function_prototype);
+        location
+    }
+
+    fn install_window_context_attributes(
+        objects: &mut ObjectSlots,
+        global: ObjectId,
+        function_prototype: ObjectId,
+    ) {
         // The top-level browsing context is its own parent and top window.
-        for name in ["window", "self", "parent", "top"] {
+        for (name, getter, setter) in [
+            (
+                "self",
+                NativeFunction::WindowSelfGetter,
+                NativeFunction::WindowSelfSetter,
+            ),
+            (
+                "parent",
+                NativeFunction::WindowParentGetter,
+                NativeFunction::WindowParentSetter,
+            ),
+        ] {
+            Self::install_attribute(
+                objects,
+                function_prototype,
+                global,
+                name,
+                getter,
+                Some(setter),
+            );
+        }
+        for name in ["window", "top"] {
             objects[global.0].properties.insert(
                 name.to_owned(),
                 PropertyDescriptor {
@@ -9355,7 +9396,6 @@ impl Realm {
                 },
             );
         }
-        location
     }
 
     #[allow(
@@ -10677,7 +10717,7 @@ impl Realm {
         prototype
     }
 
-    /// Install the `Symbol` constructor (value-level subset: unique tokens).
+    /// Install the `Symbol` constructor and its ECMAScript built-ins.
     fn install_symbol(
         objects: &mut ObjectSlots,
         global: ObjectId,
@@ -10702,6 +10742,7 @@ impl Realm {
         ] {
             let method = ObjectId(objects.len());
             objects.push(JsObject {
+                prototype: Some(function_prototype),
                 host: ObjectHost::NativeFunction(function),
                 ..JsObject::default()
             });
@@ -10715,6 +10756,17 @@ impl Realm {
         if let Some(descriptor) = objects[prototype.0].properties.remove("[description]")
             && let JsValue::Object(getter) = descriptor.value
         {
+            objects[getter.0].properties.insert(
+                "name",
+                PropertyDescriptor {
+                    getter: None,
+                    setter: None,
+                    value: JsValue::String("get description".into()),
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            );
             objects[prototype.0].properties.insert(
                 "description",
                 PropertyDescriptor {
@@ -10727,6 +10779,118 @@ impl Realm {
                 },
             );
         }
+        Self::install_symbol_methods_and_constants(
+            objects,
+            constructor,
+            prototype,
+            function_prototype,
+        );
+        objects[constructor.0].properties.insert(
+            "prototype",
+            PropertyDescriptor {
+                getter: None,
+                setter: None,
+                value: JsValue::Object(prototype),
+                writable: false,
+                enumerable: false,
+                configurable: false,
+            },
+        );
+        objects[constructor.0].properties.insert(
+            "length",
+            PropertyDescriptor {
+                getter: None,
+                setter: None,
+                value: JsValue::Number(0.0),
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        );
+        objects[global.0].properties.insert(
+            "Symbol",
+            PropertyDescriptor {
+                getter: None,
+                setter: None,
+                value: JsValue::Object(constructor),
+                writable: true,
+                enumerable: false,
+                configurable: true,
+            },
+        );
+        prototype
+    }
+
+    /// Symbol registry functions, the exotic conversion method, and
+    /// non-writable well-known Symbol properties.
+    fn install_symbol_methods_and_constants(
+        objects: &mut ObjectSlots,
+        constructor: ObjectId,
+        prototype: ObjectId,
+        function_prototype: ObjectId,
+    ) {
+        // Static registry methods are ordinary writable/configurable own
+        // built-in functions, not synthesized during property lookup.
+        for (name, function) in [
+            ("for", NativeFunction::SymbolFor),
+            ("keyFor", NativeFunction::SymbolKeyFor),
+        ] {
+            let method = ObjectId(objects.len());
+            objects.push(JsObject {
+                prototype: Some(function_prototype),
+                host: ObjectHost::NativeFunction(function),
+                ..JsObject::default()
+            });
+            objects[constructor.0]
+                .properties
+                .insert(name, PropertyDescriptor::builtin(JsValue::Object(method)));
+            objects[method.0].properties.insert(
+                "length",
+                PropertyDescriptor {
+                    getter: None,
+                    setter: None,
+                    value: JsValue::Number(1.0),
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            );
+        }
+        // `Symbol.prototype[@@toPrimitive]` has the same internal-slot
+        // extraction algorithm as `valueOf` but is a distinct builtin with
+        // a one-argument signature and a read-only configurable property.
+        let primitive_method = ObjectId(objects.len());
+        objects.push(JsObject {
+            prototype: Some(function_prototype),
+            host: ObjectHost::NativeFunction(NativeFunction::SymbolValueOf),
+            ..JsObject::default()
+        });
+        objects[primitive_method.0].properties.insert(
+            "length",
+            PropertyDescriptor {
+                getter: None,
+                setter: None,
+                value: JsValue::Number(1.0),
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        );
+        let primitive = JsSymbol::well_known("@@toPrimitive");
+        objects[prototype.0].symbols.insert(
+            primitive.id(),
+            (
+                primitive,
+                PropertyDescriptor {
+                    getter: None,
+                    setter: None,
+                    value: JsValue::Object(primitive_method),
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                },
+            ),
+        );
         // Well-known symbols are real symbol values at fixed ids so engine
         // internals can key on them without a registry lookup.
         for (name, key) in [
@@ -10746,7 +10910,11 @@ impl Realm {
         ] {
             objects[constructor.0].properties.insert(
                 name.to_owned(),
-                PropertyDescriptor::builtin(JsValue::Symbol(JsSymbol::well_known(key))),
+                PropertyDescriptor {
+                    writable: false,
+                    configurable: false,
+                    ..PropertyDescriptor::builtin(JsValue::Symbol(JsSymbol::well_known(key)))
+                },
             );
         }
         Self::install_dispose_symbols(objects, constructor);
@@ -10757,33 +10925,17 @@ impl Realm {
                 tag.id(),
                 (
                     tag,
-                    PropertyDescriptor::builtin(JsValue::String(("Symbol".to_owned()).into())),
+                    PropertyDescriptor {
+                        getter: None,
+                        setter: None,
+                        value: JsValue::String(("Symbol".to_owned()).into()),
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                    },
                 ),
             );
         }
-        objects[constructor.0].properties.insert(
-            "prototype",
-            PropertyDescriptor {
-                getter: None,
-                setter: None,
-                value: JsValue::Object(prototype),
-                writable: false,
-                enumerable: false,
-                configurable: false,
-            },
-        );
-        objects[global.0].properties.insert(
-            "Symbol",
-            PropertyDescriptor {
-                getter: None,
-                setter: None,
-                value: JsValue::Object(constructor),
-                writable: true,
-                enumerable: false,
-                configurable: true,
-            },
-        );
-        prototype
     }
 
     /// Install the `BigInt` function and `BigInt.prototype` (ECMA-262 21.2).
@@ -11936,11 +12088,9 @@ impl Realm {
         objects.push(JsObject {
             prototype: Some(function_prototype),
             host: ObjectHost::ProxyConstructor,
+            properties: Self::function_metadata("Proxy", 2.0),
             ..JsObject::default()
         });
-        objects[proxy_constructor.0]
-            .properties
-            .insert("length", PropertyDescriptor::builtin(JsValue::Number(2.0)));
         objects[global.0].properties.insert(
             "Proxy",
             PropertyDescriptor::builtin(JsValue::Object(proxy_constructor)),
@@ -11950,19 +12100,9 @@ impl Realm {
         objects.push(JsObject {
             prototype: Some(function_prototype),
             host: ObjectHost::NativeFunction(NativeFunction::ProxyRevocable),
+            properties: Self::function_metadata("revocable", 2.0),
             ..JsObject::default()
         });
-        objects[revocable.0].properties.insert(
-            "length",
-            PropertyDescriptor {
-                value: JsValue::Number(2.0),
-                writable: false,
-                getter: None,
-                setter: None,
-                enumerable: false,
-                configurable: true,
-            },
-        );
         objects[proxy_constructor.0].properties.insert(
             "revocable",
             PropertyDescriptor::builtin(JsValue::Object(revocable)),
@@ -11973,24 +12113,41 @@ impl Realm {
             prototype: Some(object_prototype),
             ..JsObject::default()
         });
-        for (name, function) in [
-            ("get", NativeFunction::ReflectGet),
-            ("set", NativeFunction::ReflectSet),
-            ("has", NativeFunction::ReflectHas),
-            ("deleteProperty", NativeFunction::ReflectDeleteProperty),
-            ("ownKeys", NativeFunction::ReflectOwnKeys),
+        let tag = JsSymbol::well_known("@@toStringTag");
+        objects[reflect.0].symbols.insert(
+            tag.id(),
+            (
+                tag,
+                PropertyDescriptor {
+                    value: JsValue::String("Reflect".into()),
+                    writable: false,
+                    getter: None,
+                    setter: None,
+                    enumerable: false,
+                    configurable: true,
+                },
+            ),
+        );
+        for (name, length, function) in [
+            ("get", 2.0, NativeFunction::ReflectGet),
+            ("set", 3.0, NativeFunction::ReflectSet),
+            ("has", 2.0, NativeFunction::ReflectHas),
+            ("deleteProperty", 2.0, NativeFunction::ReflectDeleteProperty),
+            ("ownKeys", 1.0, NativeFunction::ReflectOwnKeys),
             (
                 "getOwnPropertyDescriptor",
+                2.0,
                 NativeFunction::ReflectGetOwnPropertyDescriptor,
             ),
-            ("defineProperty", NativeFunction::ReflectDefineProperty),
-            ("construct", NativeFunction::ReflectConstruct),
-            ("apply", NativeFunction::ReflectApply),
-            ("getPrototypeOf", NativeFunction::ReflectGetPrototypeOf),
-            ("setPrototypeOf", NativeFunction::ReflectSetPrototypeOf),
-            ("isExtensible", NativeFunction::ReflectIsExtensible),
+            ("defineProperty", 3.0, NativeFunction::ReflectDefineProperty),
+            ("construct", 2.0, NativeFunction::ReflectConstruct),
+            ("apply", 3.0, NativeFunction::ReflectApply),
+            ("getPrototypeOf", 1.0, NativeFunction::ReflectGetPrototypeOf),
+            ("setPrototypeOf", 2.0, NativeFunction::ReflectSetPrototypeOf),
+            ("isExtensible", 1.0, NativeFunction::ReflectIsExtensible),
             (
                 "preventExtensions",
+                1.0,
                 NativeFunction::ReflectPreventExtensions,
             ),
         ] {
@@ -11998,6 +12155,7 @@ impl Realm {
             objects.push(JsObject {
                 prototype: Some(function_prototype),
                 host: ObjectHost::NativeFunction(function),
+                properties: Self::function_metadata(name, length),
                 ..JsObject::default()
             });
             objects[reflect.0].properties.insert(
@@ -13610,6 +13768,7 @@ impl RealmRecord {
         roots.push(self.global);
         roots.push(self.document);
         roots.extend(self.window_location);
+        roots.push(self.window_parent);
         // A script can replace a global constructor. Literal creation,
         // boxing, async functions and host wrappers still use the original
         // intrinsics even after that property no longer names them.
@@ -14086,6 +14245,14 @@ impl Realm {
             .getter
     }
 
+    pub(crate) fn has_own_accessor(&self, object: ObjectId, key: &str) -> bool {
+        self.objects
+            .get(object.0)
+            .and_then(|target| own_descriptor_ref(target, key))
+            .and_then(PropertyRef::detailed)
+            .is_some_and(PropertyDescriptor::is_accessor)
+    }
+
     /// Whether `object` has an own property named `key`, without cloning it.
     pub(crate) fn has_own_string_key(&self, object: ObjectId, key: &str) -> bool {
         if self.namespace_export(object, key).is_some() {
@@ -14324,34 +14491,6 @@ impl Realm {
     /// chain): the raw descriptor, accessor slots included. Pure reads that
     /// must not run user code stay on `get_property`; accessor invocation
     /// belongs to the runtime's [[Get]]/[[Set]] layer.
-    /// The getter a `key`'s accessor chain ends in: the nearest accessor,
-    /// continuing past a setter without a getter the way `ECMA-262`
-    /// `OrdinaryGet` does ("if `rec.[[Get]]` is `undefined`, set parent to
-    /// `O.[[GetPrototypeOf]]()` and repeat"). A data property anywhere on the
-    /// chain ends the search with no getter.
-    pub(crate) fn getter_on_chain(&self, object: ObjectId, key: &str) -> Option<ObjectId> {
-        let mut candidate = Some(object);
-        let mut visited = 0usize;
-        while let Some(id) = candidate {
-            let current = self.objects.get(id.0)?;
-            if let Some(descriptor) = own_descriptor_ref(current, key) {
-                if descriptor.is_accessor() {
-                    if let Some(getter) = descriptor.detailed()?.getter {
-                        return Some(getter);
-                    }
-                } else {
-                    return None;
-                }
-            }
-            candidate = current.prototype;
-            visited = visited.saturating_add(1);
-            if visited > self.objects.len() {
-                return None;
-            }
-        }
-        None
-    }
-
     pub(crate) fn get_descriptor(&self, object: ObjectId, key: &str) -> Option<PropertyDescriptor> {
         if let Some(export) = self.namespace_export(object, key) {
             return Some(namespace_export_descriptor(export));
@@ -14450,12 +14589,12 @@ impl Realm {
         indices.sort_by_cached_key(|key| canonical_index(key).unwrap_or(0));
         indices.dedup();
         let mut names = indices;
-        target.properties.append_named_keys(&mut names);
         if matches!(target.host, ObjectHost::StringPrimitive(_)) {
-            // `length` is the only non-index own key of a String exotic
-            // object, and it sorts last.
+            // The virtual length key exists from construction, before any
+            // later named properties (ECMA-262 10.4.3.3).
             names.push("length".to_owned());
         }
+        target.properties.append_named_keys(&mut names);
         Some(names)
     }
 

@@ -4961,12 +4961,12 @@ fn to_object_on_nullish_throws_while_strings_expose_exotic_own_keys() {
         .expect("String exotic probe executes");
     assert_eq!(
         outcome.value,
-        JsValue::String("true,true,false,0,1,length,0,1,a,false,true,false,2,false,false,false,true,true,a,b,0,1,tag,length,true,true,a2x".into())
+        JsValue::String("true,true,false,0,1,length,0,1,a,false,true,false,2,false,false,false,true,true,a,b,0,1,length,tag,true,true,a2x".into())
     );
 }
 
 #[test]
-fn object_statics_and_reflect_share_one_to_object() {
+fn object_statics_coerce_primitives_but_reflect_requires_object_targets() {
     let mut parsed = parse_document("<!doctype html><p></p>");
     let mut runtime = JsRuntime::new(&parsed.dom);
     let outcome = runtime
@@ -4974,19 +4974,18 @@ fn object_statics_and_reflect_share_one_to_object() {
             &mut parsed.dom,
             r"
                 var results = [];
-                // Reflect builtins all start with ToObject (§27.1), so a
-                // primitive target is its wrapper.
-                results.push(Reflect.getPrototypeOf('') === String.prototype);
-                results.push(Reflect.getPrototypeOf(1) === Number.prototype);
-                results.push(Reflect.get(1, 'toFixed') === Number.prototype.toFixed);
-                results.push(Reflect.get(1, 'toFixed').call(1, 2) === '1.00');
-                results.push(Reflect.has('ab', '0'));
-                results.push(Reflect.ownKeys('ab').join(','));
+                // ECMA-262 Reflect targets must be objects, unlike Object statics.
+                results.push(thrown(function () { Reflect.getPrototypeOf(''); }));
+                results.push(thrown(function () { Reflect.getPrototypeOf(1); }));
+                results.push(thrown(function () { Reflect.get(1, 'toFixed'); }));
+                results.push(Reflect.get(Object(1), 'toFixed').call(1, 2) === '1.00');
+                results.push(thrown(function () { Reflect.has('ab', '0'); }));
+                results.push(thrown(function () { Reflect.ownKeys('ab'); }));
                 results.push(Reflect.isExtensible({}) === true);
                 results.push(Reflect.preventExtensions(Object(1)) === true);
                 results.push(Reflect.apply(Math.max, null, [1, 5, 2]) === 5);
                 results.push(typeof Reflect.setPrototypeOf === 'function');
-                // `Reflect.setPrototypeOf` and the `newTarget` check stay strict.
+                // `Reflect.setPrototypeOf` and the `newTarget` check also require objects.
                 function thrown(fn) { try { fn(); return false; } catch (e) { return e instanceof TypeError; } }
                 results.push(thrown(function () { Reflect.setPrototypeOf(1, null); }));
                 results.push(thrown(function () { Reflect.construct(function () {}, [], 1); }));
@@ -5022,7 +5021,7 @@ fn object_statics_and_reflect_share_one_to_object() {
         .expect("Object/Reflect probe executes");
     assert_eq!(
         outcome.value,
-        JsValue::String("true,true,true,true,true,0,1,length,true,true,true,true,true,true,true,true,true,true,true,true/2/a,true,true,true,true,true,true,true,true".into())
+        JsValue::String("true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true/2/a,true,true,true,true,true,true,true,true".into())
     );
 }
 
@@ -8618,15 +8617,129 @@ fn object_set_prototype_of_changes_lookup_and_rejects_cycles() {
 }
 
 #[test]
-fn global_var_does_not_replace_read_only_window_parent() {
+fn intrinsic_callable_metadata_precedes_remaining_own_properties() {
     let mut parsed = parse_document("<!doctype html><p></p>");
     let mut runtime = JsRuntime::new(&parsed.dom);
     let outcome = runtime
         .execute(
             &mut parsed.dom,
-            "var parent = 42; parent === window && window.parent === window && top === window",
+            r"
+        [Object, Array, Symbol, Proxy, Date, RegExp, Math.abs, Reflect.get].every(f=>{
+            let keys=Object.getOwnPropertyNames(f);
+            return keys[0]==='length' && keys[1]==='name';
+        })
+    ",
         )
-        .expect("global var may coexist with a read-only Window property");
+        .expect("CreateBuiltinFunction metadata creation order");
+    assert_eq!(outcome.value, JsValue::Boolean(true));
+}
+
+#[test]
+fn reflect_requires_object_and_retains_real_property_creation_order() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        let calls = 0;
+        let key = {toString(){calls++;return 'x'}};
+        let rejected = false;
+        try { Reflect.get(3, key) } catch(e){ rejected = e instanceof TypeError }
+        let o = {4294967295:1, a:2, 4294967294:3, 1:4};
+        let str = new String('q'); str.x=1; str.y=2;
+        Object.defineProperty(str,'x',{get(){return 3}});
+        let inherited = {get x(){return 7}};
+        let child = Object.create(inherited,{x:{set(v){}}});
+        let sym = Symbol();let symObj = {};
+        Object.defineProperty(symObj,sym,{value:1,writable:true});
+        symObj[sym]=2;
+        let attr=Object.getOwnPropertyDescriptor(symObj,sym);
+        rejected && calls===0 &&
+            Reflect.get.length===2 && Reflect.set.length===3 &&
+            Object.prototype.toString.call(Reflect)==='[object Reflect]' &&
+            Reflect.ownKeys(o).join(',')==='1,4294967294,4294967295,a' &&
+            Reflect.ownKeys(str).join(',')==='0,length,x,y' &&
+            child.x===undefined && symObj[sym]===2 && !attr.configurable && !attr.enumerable
+    ",
+        )
+        .expect("Reflect and ordinary descriptor semantics");
+    assert_eq!(outcome.value, JsValue::Boolean(true));
+}
+
+#[test]
+fn nested_wrapper_coercion_does_not_reuse_outer_native_primitive_receiver() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        let o = {toString() { return String(Object('nested')); }};
+        'a'.concat(Object('b')) === 'ab' &&
+            '__foo__'.indexOf(Object('foo')) === 2 &&
+            '__false__'.indexOf(Object(false)) === 2 &&
+            '__0__'.indexOf(Object(0)) === 2 &&
+            '['.concat(o, ']') === '[nested]'
+    ",
+        )
+        .expect("nested wrapper conversions use their own receivers");
+    assert_eq!(outcome.value, JsValue::Boolean(true));
+}
+
+#[test]
+fn primitive_assignments_keep_original_receiver_and_strict_failure() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime.execute(&mut parsed.dom, r"
+        let s = Symbol();
+        let strictFailed = false;
+        try { (function() { 'use strict'; s.extra = 3; })(); } catch (e) { strictFailed = e instanceof TypeError; }
+        s.extra = 4;
+        let read, write;
+        Object.defineProperty(Symbol.prototype, 'custom', {
+            get() { 'use strict'; read = this; return 2; },
+            set(v) { 'use strict'; write = [this, v]; }, configurable:true
+        });
+        s.custom += 3;
+        strictFailed && s.extra === undefined && read === s && write[0] === s && write[1] === 5
+    ").expect("primitive references");
+    assert_eq!(outcome.value, JsValue::Boolean(true));
+}
+
+#[test]
+fn window_replaceable_self_parent_accessors_and_context_identity() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        let p = Object.getOwnPropertyDescriptor(window, 'parent');
+        let s = Object.getOwnPropertyDescriptor(window, 'self');
+        let initial = parent === window && self === window;
+        parent = 42;
+        self = 7;
+        let replacement = Object.getOwnPropertyDescriptor(window, 'parent');
+        initial && p.get.call(window) === window && s.get.call(window) === window &&
+            parent === 42 && self === 7 && replacement.writable && replacement.configurable &&
+            replacement.enumerable && p.configurable && s.configurable && top === window
+    ",
+        )
+        .expect("WebIDL Replaceable Window attributes");
+    assert_eq!(outcome.value, JsValue::Boolean(true));
+}
+
+#[test]
+fn global_var_replaces_window_parent_attribute() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            "var parent = 42; parent === 42 && window.parent === 42 && top === window",
+        )
+        .expect("Window parent is a WebIDL Replaceable attribute");
     assert_eq!(outcome.value, JsValue::Boolean(true));
 }
 

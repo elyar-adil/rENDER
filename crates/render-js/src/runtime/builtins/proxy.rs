@@ -139,18 +139,17 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         match function {
-            // Every `Reflect.*` builtin but `Reflect.construct`'s `newTarget`
-            // check begins with `ToObject` (§27.1), so a primitive target
-            // becomes its wrapper rather than throwing.
+            // ECMA-262 Reflect internal methods require an Object target.
+            // Unlike Object.* helpers, they never perform ToObject.
             NativeFunction::ReflectGet => {
-                let target = self.to_object(required_argument(arguments, 0, "Reflect.get")?)?;
+                let target = Self::require_object(required_argument(arguments, 0, "Reflect.get")?)?;
                 let key =
                     self.to_property_name(dom, required_argument(arguments, 1, "Reflect.get")?)?;
                 let receiver = arguments.get(2).cloned().unwrap_or(JsValue::Object(target));
                 self.get_property_from(dom, target, &key, receiver)
             }
             NativeFunction::ReflectSet => {
-                let target = self.to_object(required_argument(arguments, 0, "Reflect.set")?)?;
+                let target = Self::require_object(required_argument(arguments, 0, "Reflect.set")?)?;
                 let key =
                     self.to_property_name(dom, required_argument(arguments, 1, "Reflect.set")?)?;
                 let value = arguments.get(2).cloned().unwrap_or(JsValue::Undefined);
@@ -160,7 +159,7 @@ impl JsRuntime {
                 )?))
             }
             NativeFunction::ReflectHas => {
-                let target = self.to_object(required_argument(arguments, 0, "Reflect.has")?)?;
+                let target = Self::require_object(required_argument(arguments, 0, "Reflect.has")?)?;
                 let key =
                     self.to_property_name(dom, required_argument(arguments, 1, "Reflect.has")?)?;
                 Ok(JsValue::Boolean(
@@ -168,8 +167,11 @@ impl JsRuntime {
                 ))
             }
             NativeFunction::ReflectDeleteProperty => {
-                let target =
-                    self.to_object(required_argument(arguments, 0, "Reflect.deleteProperty")?)?;
+                let target = Self::require_object(required_argument(
+                    arguments,
+                    0,
+                    "Reflect.deleteProperty",
+                )?)?;
                 let key = self.to_property_name(
                     dom,
                     required_argument(arguments, 1, "Reflect.deleteProperty")?,
@@ -179,7 +181,8 @@ impl JsRuntime {
                 ))
             }
             NativeFunction::ReflectOwnKeys => {
-                let target = self.to_object(required_argument(arguments, 0, "Reflect.ownKeys")?)?;
+                let target =
+                    Self::require_object(required_argument(arguments, 0, "Reflect.ownKeys")?)?;
                 let keys = self
                     .own_property_keys(dom, target)?
                     .iter()
@@ -188,7 +191,7 @@ impl JsRuntime {
                 Ok(JsValue::Object(self.create_array_from_values(&keys)?))
             }
             NativeFunction::ReflectGetOwnPropertyDescriptor => {
-                let target = self.to_object(required_argument(
+                let target = Self::require_object(required_argument(
                     arguments,
                     0,
                     "Reflect.getOwnPropertyDescriptor",
@@ -205,8 +208,11 @@ impl JsRuntime {
                 }
             }
             NativeFunction::ReflectDefineProperty => {
-                let target =
-                    self.to_object(required_argument(arguments, 0, "Reflect.defineProperty")?)?;
+                let target = Self::require_object(required_argument(
+                    arguments,
+                    0,
+                    "Reflect.defineProperty",
+                )?)?;
                 let key = self.to_property_name(
                     dom,
                     required_argument(arguments, 1, "Reflect.defineProperty")?,
@@ -225,7 +231,8 @@ impl JsRuntime {
             }
             NativeFunction::ReflectConstruct => self.reflect_construct(dom, arguments),
             NativeFunction::ReflectApply => {
-                let target = self.to_object(required_argument(arguments, 0, "Reflect.apply")?)?;
+                let target =
+                    Self::require_object(required_argument(arguments, 0, "Reflect.apply")?)?;
                 if !Self::is_callable_object(target, &self.realm) {
                     return Err(JsError::type_error("Reflect.apply target is not callable"));
                 }
@@ -235,10 +242,11 @@ impl JsRuntime {
                 self.call_with_this(dom, target, &values, this_argument)
             }
             NativeFunction::ReflectGetPrototypeOf => {
-                // §27.1.7: `ToObject` first, so a primitive reports its
-                // wrapper's prototype and only `null`/`undefined` throw.
-                let target =
-                    self.to_object(required_argument(arguments, 0, "Reflect.getPrototypeOf")?)?;
+                let target = Self::require_object(required_argument(
+                    arguments,
+                    0,
+                    "Reflect.getPrototypeOf",
+                )?)?;
                 Ok(self
                     .prototype_of(dom, target)?
                     .map_or(JsValue::Null, JsValue::Object))
@@ -263,11 +271,11 @@ impl JsRuntime {
             }
             NativeFunction::ReflectIsExtensible => {
                 let target =
-                    self.to_object(required_argument(arguments, 0, "Reflect.isExtensible")?)?;
+                    Self::require_object(required_argument(arguments, 0, "Reflect.isExtensible")?)?;
                 Ok(JsValue::Boolean(self.is_extensible_value(dom, target)?))
             }
             NativeFunction::ReflectPreventExtensions => {
-                let target = self.to_object(required_argument(
+                let target = Self::require_object(required_argument(
                     arguments,
                     0,
                     "Reflect.preventExtensions",

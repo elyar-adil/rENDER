@@ -298,10 +298,6 @@ pub struct JsRuntime {
     /// Strictness of the top-level script code that is running, used when no
     /// [`ClassFrame`] is active (ECMA-262 11.2.2 and 16.1.7).
     root_strict: bool,
-    /// The wrapper a primitive receiver was last boxed into, with the primitive it
-    /// came from (ECMA-262 7.1.18 `ToObject`). A builtin that applies `ToString` to
-    /// its `this` reads the primitive, so the prototype's `toString` is not called.
-    boxed_receiver: Option<(ObjectId, JsValue)>,
     /// Inside a native builtin invoked on a primitive receiver this carries
     /// that primitive, so the method helpers read it without first
     /// materialising a wrapper object. Saved and restored per call, so a
@@ -637,7 +633,6 @@ impl JsRuntime {
             functions: FunctionTable::default(),
             class_frames: Vec::new(),
             root_strict: false,
-            boxed_receiver: None,
             primitive_receiver: None,
             new_target_stack: Vec::new(),
             arrays_joining: Vec::new(),
@@ -2291,6 +2286,51 @@ impl JsRuntime {
     /// pools; the bound keeps a hostile `new Float64Array(2**53-1)` from
     /// attempting a multi-gigabyte allocation.
     const MAX_TYPED_ARRAY_ELEMENTS: usize = 1 << 24;
+
+    // HTML Window.parent and Window.self use WebIDL [Replaceable].
+    // Replacing the public attribute never changes the underlying context.
+    fn window_replaceable_attribute(
+        &mut self,
+        receiver: ObjectId,
+        function: NativeFunction,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        use NativeFunction::{
+            WindowParentGetter, WindowParentSetter, WindowSelfGetter, WindowSelfSetter,
+        };
+        let realm = self
+            .realm_of_global(receiver)
+            .filter(|realm| self.realm.window_location_of(*realm).is_some())
+            .ok_or_else(|| JsError::type_error("incompatible Window receiver"))?;
+        match function {
+            WindowParentGetter => Ok(JsValue::Object(self.realm.window_parent_of(realm))),
+            WindowSelfGetter => Ok(JsValue::Object(receiver)),
+            WindowParentSetter | WindowSelfSetter => {
+                let name = if function == WindowParentSetter {
+                    "parent"
+                } else {
+                    "self"
+                };
+                let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+                if !self.realm.define_property(
+                    receiver,
+                    name,
+                    crate::value::PropertyDescriptor {
+                        value,
+                        writable: true,
+                        enumerable: true,
+                        configurable: true,
+                        getter: None,
+                        setter: None,
+                    },
+                ) {
+                    return Err(JsError::type_error("cannot replace Window attribute"));
+                }
+                Ok(JsValue::Undefined)
+            }
+            _ => unreachable!("only replaceable Window attributes are dispatched here"),
+        }
+    }
 
     /// HTML Window/Document Location getters. A detached document's
     /// browsing context is absent, so its attribute is null.

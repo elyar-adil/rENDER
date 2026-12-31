@@ -4344,3 +4344,50 @@ fn constructor_observable_prototypes_and_dataview_bounds() {
         "true"
     );
 }
+
+#[test]
+fn symbol_registry_functions_are_real_own_properties_and_coerce_keys_once() {
+    assert_eq!(
+        ok(r"
+            var effects=[], key={toString(){effects.push('string');return 'registry';},valueOf(){effects.push('value');return 2;}};
+            var a=Symbol.for(key), b=Symbol.for('registry'), c=Symbol(key);
+            var desc=Object.getOwnPropertyDescriptor(Symbol,'iterator');
+            var forDesc=Object.getOwnPropertyDescriptor(Symbol,'for');
+            [
+              a===b, c!==a, Symbol.keyFor(a), c.description, effects.join(','),
+              Symbol.for(undefined)===Symbol.for(), Symbol.keyFor(Symbol('registry'))===undefined,
+              [desc.writable,desc.enumerable,desc.configurable].join(','),
+              [typeof forDesc.value,forDesc.writable,forDesc.enumerable,forDesc.configurable].join(','),
+              Symbol.length, Symbol.for.length, Symbol.keyFor.length
+            ].join('|')
+        "),
+        "true|true|registry|registry|string,string|true|true|false,false,false|function,true,false,true|0|1|1"
+    );
+    assert_eq!(
+        ok(
+            "var out=[]; for (var action of [()=>Symbol(Symbol()),()=>Symbol.for(Symbol()),()=>Symbol.keyFor(1),()=>new Symbol()]) {try{action();out.push('unexpected');}catch(e){out.push(e.name);}} out.join(',')"
+        ),
+        "TypeError,TypeError,TypeError,TypeError"
+    );
+}
+
+#[test]
+fn symbol_wrapper_uses_observable_primitive_conversion_and_construct_rejection() {
+    assert_eq!(
+        ok(r"
+          var sym=Symbol('token'), wrapper=Object(sym), proto=Symbol.prototype;
+          var desc=Object.getOwnPropertyDescriptor(proto,Symbol.toPrimitive);
+          var out=[desc.value.call(wrapper)===sym, desc.value.length,
+                   desc.value.name,desc.writable,desc.configurable,
+                   Object.getPrototypeOf(Reflect.construct(function(){},[],Symbol))===proto];
+          Object.defineProperty(proto,Symbol.toPrimitive,{value:null});
+          out.push(String(wrapper));
+          delete proto[Symbol.toPrimitive];
+          var calls=0;
+          Object.defineProperty(proto,'valueOf',{get(){calls++;return function(){return 9;};}});
+          out.push(wrapper+1,calls,String(wrapper),calls);
+          out.join('|')
+        "),
+        "true|1|[Symbol.toPrimitive]|false|true|true|Symbol(token)|10|1|Symbol(token)|1"
+    );
+}
