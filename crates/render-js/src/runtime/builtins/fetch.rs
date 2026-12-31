@@ -235,9 +235,7 @@ impl JsRuntime {
 
     /// The committed document URL behind the `location` global, if any.
     pub(in crate::runtime) fn document_base_url(&self) -> Option<Url> {
-        let location = self
-            .realm
-            .get_property(self.realm.global_object(), "location")?;
+        let location = self.realm.global("location")?;
         match location {
             JsValue::Object(object) => match self.realm.host(object) {
                 Some(ObjectHost::Location(url)) => Some(url.as_ref().clone()),

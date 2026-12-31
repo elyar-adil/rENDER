@@ -46,6 +46,133 @@ fn location_exposes_normalized_committed_url_components() {
 }
 
 #[test]
+fn location_put_forwards_uses_unforgeable_accessors_and_preserves_identity() {
+    let mut parsed = parse_document("<!doctype html><base href='/assets/'><p></p>");
+    let url = Url::parse("https://example.test/current").unwrap();
+    let mut runtime = JsRuntime::with_url(&parsed.dom, &url);
+    let outcome = runtime.execute(&mut parsed.dom, r"
+        'use strict';
+        const original = location;
+        const owners = [window, document, original];
+        let descriptors = owners.every((owner, i) => {
+            let key = i === 2 ? 'href' : 'location';
+            let d = Object.getOwnPropertyDescriptor(owner, key);
+            return typeof d.get === 'function' && typeof d.set === 'function' &&
+                d.get.name === 'get ' + key && d.set.name === 'set ' + key &&
+                d.get.length === 0 && d.set.length === 1 &&
+                d.enumerable && !d.configurable && !('value' in d) && !('writable' in d);
+        });
+        let effects = '';
+        let target = { [Symbol.toPrimitive](hint) { effects += hint; return 'object'; } };
+        let assignmentValue = (window.location = target);
+        location = '/global';
+        document.location = '/document';
+        top.location = '/top';
+        self.location = '/self';
+        let reflected = Reflect.set(window, 'location', 42);
+        let reflectedDocument = Reflect.set(document, 'location', '/reflect-doc');
+        let reflectedHref = Reflect.set(original, 'href', '/reflect-href');
+        var location = '/var';
+        let ordinary = {location: 1}; ordinary.location = 2;
+        let local = (function(location){ location = '/local'; return location; })(0);
+        descriptors && effects === 'string' && assignmentValue === target &&
+            reflected && reflectedDocument && reflectedHref && ordinary.location === 2 &&
+            local === '/local' && location === original && window.location === original &&
+            document.location === original && self.location === original && top.location === original &&
+            original.href === 'https://example.test/current' &&
+            !Reflect.defineProperty(window, 'location', {value: 'no'}) &&
+            !Reflect.deleteProperty(window, 'location') &&
+            !Reflect.defineProperty(original, 'href', {value: 'no'});
+    ").expect("Location forwarding and descriptors");
+    assert_eq!(outcome.value, JsValue::Boolean(true));
+    let urls: Vec<_> = runtime
+        .take_pending_navigations()
+        .into_iter()
+        .map(|r| {
+            assert!(!r.replace);
+            r.url
+        })
+        .collect();
+    assert_eq!(
+        urls,
+        [
+            "https://example.test/assets/object",
+            "https://example.test/global",
+            "https://example.test/document",
+            "https://example.test/top",
+            "https://example.test/self",
+            "https://example.test/assets/42",
+            "https://example.test/reflect-doc",
+            "https://example.test/reflect-href",
+            "https://example.test/var"
+        ]
+    );
+}
+
+#[test]
+fn location_put_forwards_coercion_errors_and_detached_receivers() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let url = Url::parse("https://example.test/current").unwrap();
+    let mut runtime = JsRuntime::with_url(&parsed.dom, &url);
+    let outcome = runtime.execute(&mut parsed.dom, r"
+        'use strict';
+        let calls = 0, errors = [];
+        const d = Object.getOwnPropertyDescriptor(document, 'location');
+        const w = Object.getOwnPropertyDescriptor(window, 'location');
+        const h = Object.getOwnPropertyDescriptor(location, 'href');
+        const detached = document.implementation.createHTMLDocument('other');
+        const detachedDescriptor = Object.getOwnPropertyDescriptor(detached, 'location');
+        const obj = { toString() { calls++; throw new Error('coercion'); } };
+        for (const action of [
+            () => window.location = obj,
+            () => document.location = Symbol('bad'),
+            () => window.location = 'http://[',
+            () => Reflect.set(window, 'location', '/bad', {}),
+            () => Reflect.set(document, 'location', '/bad', {}),
+            () => Reflect.set(location, 'href', '/bad', {}),
+            () => d.get.call(null),
+            () => h.get.call(undefined),
+            () => detached.location = '/bad'
+        ]) {
+            try { action(); errors.push('none'); } catch(e) { errors.push(e.name); }
+        }
+        calls === 1 && detached.location === null &&
+        detachedDescriptor.get.call(detached) === null && !detachedDescriptor.configurable &&
+        w.get.call(undefined) === location && w.get.call(null) === location &&
+        errors.join(',') === 'Error,TypeError,SyntaxError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError' &&
+        location.href === 'https://example.test/current';
+    ").expect("Location errors and detached documents");
+    assert_eq!(outcome.value, JsValue::Boolean(true));
+    assert_eq!(runtime.take_pending_navigations(), []);
+}
+
+#[test]
+fn location_put_forwards_after_conversion_resolves_latest_base() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let url = Url::parse("https://example.test/current").unwrap();
+    let mut runtime = JsRuntime::with_url(&parsed.dom, &url);
+    let outcome = runtime.execute(&mut parsed.dom, r"
+        let prior = location;
+        let calls = 0;
+        document.location = {toString() {
+            calls++;
+            history.replaceState({}, '', '/changed/folder/');
+            return 'next';
+        }};
+        calls === 1 && location === prior && location.href === 'https://example.test/changed/folder/';
+    ").expect("Location conversion observes script effects");
+    assert_eq!(outcome.value, JsValue::Boolean(true));
+    let requests = runtime.take_pending_navigations();
+    assert_eq!(
+        requests,
+        [crate::NavigationRequest {
+            url: "https://example.test/changed/folder/next".to_owned(),
+            replace: false
+        }]
+    );
+}
+
+#[test]
 fn object_literals_keep_earlier_members_across_collection() {
     let mut parsed = parse_document("<!doctype html><p></p>");
     let mut runtime = JsRuntime::new(&parsed.dom);

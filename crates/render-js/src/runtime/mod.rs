@@ -2200,6 +2200,111 @@ impl JsRuntime {
     /// attempting a multi-gigabyte allocation.
     const MAX_TYPED_ARRAY_ELEMENTS: usize = 1 << 24;
 
+    /// HTML Window/Document Location getters. A detached document's
+    /// browsing context is absent, so its attribute is null.
+    fn location_attribute(
+        &self,
+        receiver: ObjectId,
+        function: NativeFunction,
+    ) -> Result<JsValue, JsError> {
+        use NativeFunction::{DocumentLocationGetter, DocumentLocationSetter};
+        let realm = if matches!(function, DocumentLocationGetter | DocumentLocationSetter) {
+            let Some(ObjectHost::Document(document)) = self.realm.host_ref(receiver) else {
+                return Err(JsError::type_error(
+                    "incompatible Document.location receiver",
+                ));
+            };
+            self.realm_of_document(*document)
+        } else {
+            let Some(realm) = self.realm_of_global(receiver) else {
+                return Err(JsError::type_error("incompatible Window.location receiver"));
+            };
+            if self.realm.window_location_of(realm).is_none() {
+                return Err(JsError::type_error("incompatible Window.location receiver"));
+            }
+            Some(realm)
+        };
+        Ok(realm
+            .and_then(|id| self.realm.window_location_of(id))
+            .map_or(JsValue::Null, JsValue::Object))
+    }
+
+    /// `WebIDL` `PutForwards`: Get the readonly Location value, then set href
+    /// through its genuine setter. This never replaces a window binding.
+    fn forward_location_assignment(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        function: NativeFunction,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let JsValue::Object(location) = self.location_attribute(receiver, function)? else {
+            return Err(JsError::type_error("Document.location is null"));
+        };
+        self.set_value(
+            dom,
+            location,
+            "href",
+            arguments.first().cloned().unwrap_or(JsValue::Undefined),
+        )?;
+        Ok(JsValue::Undefined)
+    }
+
+    /// Location.href `WebIDL` `USVString` setter. Object conversion runs script
+    /// exactly once, before resolving against the current document base.
+    fn set_location_href(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        value: &JsValue,
+    ) -> Result<JsValue, JsError> {
+        use builtins::dom_exception::DomExceptionName;
+        if !matches!(self.realm.host_ref(receiver), Some(ObjectHost::Location(_))) {
+            return Err(JsError::type_error("incompatible Location href receiver"));
+        }
+        // The existing embedding request has no nested browsing-context
+        // target or cross-origin navigation policy. Refuse those writes
+        // rather than accidentally navigating a different document.
+        if self.current_realm() != RealmId(0)
+            || self.realm.window_location_of(RealmId(0)) != Some(receiver)
+        {
+            return Err(self.dom_exception(
+                DomExceptionName::Security,
+                "nested Location navigation is not supported",
+            ));
+        }
+        let text = self.to_string_value(dom, value)?.to_lossy();
+        let Some(ObjectHost::Location(base)) = self.realm.host(receiver) else {
+            return Err(JsError::type_error("incompatible Location href receiver"));
+        };
+        let resolved = self
+            .reflection_base(dom)
+            .unwrap_or_else(|| base.as_ref().clone())
+            .join(&text)
+            .map_err(|error| {
+                self.dom_exception(
+                    DomExceptionName::Syntax,
+                    format!("invalid navigation URL {text:?}: {error}"),
+                )
+            })?;
+        // A cross-document navigation is queued but the committed URL is
+        // unchanged until the embedding loads it. A same-document fragment
+        // navigation is visible immediately, as with the History API.
+        let mut before = base.as_ref().clone();
+        let mut after = resolved.clone();
+        before.set_fragment(None);
+        after.set_fragment(None);
+        if before == after && resolved.fragment().is_some() {
+            self.realm.set_location_url(resolved.clone());
+            self.reflection_base_cache = None;
+        }
+        self.pending_navigations.push(NavigationRequest {
+            url: resolved.to_string(),
+            replace: false,
+        });
+        Ok(JsValue::Undefined)
+    }
+
     /// Resolve a `location.assign`/`replace` argument against the committed
     /// document URL and queue the navigation for the embedding.
     fn request_location_navigation(

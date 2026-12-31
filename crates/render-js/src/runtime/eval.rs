@@ -5382,6 +5382,13 @@ impl JsRuntime {
                 .ok_or_else(|| JsError::syntax("using declaration outside a block", 0))?;
             self.add_disposable_resource(dom, &scope, value.clone(), kind)?;
         }
+        if kind == VariableKind::Var
+            && name == "location"
+            && self.realm.window_location().is_some()
+            && self.resolve_name(dom, name)?.is_none()
+        {
+            return self.write_global_binding(dom, name, value);
+        }
         self.initialize_declared_binding(name, value, kind)
     }
 
@@ -5834,6 +5841,11 @@ impl JsRuntime {
             && !self.named_global_exists(dom, name)?
         {
             return Err(JsError::reference(format!("{name} is not defined")));
+        }
+        // The unforgeable Location is an accessor, not an ordinary data
+        // binding. PutValue through its real setter, including strict code.
+        if name == "location" && self.realm.window_location().is_some() {
+            return self.set_value(dom, self.realm.global_object(), name, value);
         }
         // A failed [[Set]] throws only in strict code (PutValue, ECMA-262 6.2.5.6).
         let set = self.realm.set_global(name, value);
@@ -7281,6 +7293,14 @@ impl JsRuntime {
             return self.write_document_colour(dom, document, property, &value);
         }
         if let Some(base) = location_base {
+            if property == "href"
+                && self
+                    .realm
+                    .own_property(object, property)
+                    .is_some_and(|d| d.is_accessor())
+            {
+                return self.set_value(dom, object, property, value);
+            }
             if matches!(
                 property,
                 "href" | "protocol" | "host" | "hostname" | "port" | "pathname" | "search" | "hash"
@@ -8604,6 +8624,19 @@ impl JsRuntime {
                     _ if crate::runtime::builtins::object::requires_object_receiver(function) => {
                         Err(JsError::type_error(
                             "Error.prototype.toString requires that 'this' be an Object",
+                        ))
+                    }
+                    JsValue::Null | JsValue::Undefined
+                        if matches!(
+                            function,
+                            NativeFunction::DocumentLocationGetter
+                                | NativeFunction::DocumentLocationSetter
+                                | NativeFunction::LocationHrefGetter
+                                | NativeFunction::LocationHrefSetter
+                        ) =>
+                    {
+                        Err(JsError::type_error(
+                            "incompatible Location accessor receiver",
                         ))
                     }
                     JsValue::Null | JsValue::Undefined
