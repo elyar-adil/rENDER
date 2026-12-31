@@ -10396,6 +10396,37 @@ fn computed_legacy_line_clamp_serializes_the_derived_display_without_aliasing_fl
 }
 
 #[test]
+fn webkit_cssom_members_use_the_vendor_property_and_canonical_computed_values() {
+    use render_css::cascade::{CascadeInput, CascadeOrigin};
+    use render_css::computed::{ComputationLimits, PropertyRegistry, compute_document_styles};
+    use render_css::selector::MatchContext;
+    use render_css::stylesheet::parse_stylesheet;
+    let mut parsed = parse_document("<!doctype html><div id=a>text</div>");
+    let sheet = parse_stylesheet(
+        "#a{display:-webkit-box;-webkit-line-clamp:02;-webkit-box-orient:block-axis}",
+    );
+    let styles = compute_document_styles(
+        &parsed.dom,
+        &[CascadeInput {
+            sheet: &sheet,
+            origin: CascadeOrigin::Author,
+        }],
+        &PropertyRegistry::standard_baseline(),
+        &ComputationLimits::default(),
+        &MatchContext::default(),
+    );
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime.install_computed_styles(parsed.dom.revision(), &styles);
+    let outcome = runtime.execute(&mut parsed.dom,
+        "var el=document.getElementById('a'),s=getComputedStyle(el); var a=[s.webkitLineClamp,s.WebkitLineClamp,s.webkitBoxOrient,s.getPropertyValue('-webkit-box-orient')]; el.style.webkitLineClamp='3'; a.push(el.style.getPropertyValue('-webkit-line-clamp')); a.join('|')")
+        .expect("webkit CSSOM aliases execute");
+    assert_eq!(
+        outcome.value.to_js_string().to_lossy(),
+        "2|2|vertical|vertical|3"
+    );
+}
+
+#[test]
 fn cssom_viewport_projection_is_cached_by_exact_origin_and_revision() {
     use std::sync::{
         Arc,

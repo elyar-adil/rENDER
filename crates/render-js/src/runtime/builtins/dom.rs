@@ -1008,6 +1008,15 @@ pub(in crate::runtime) fn css_prop_from_member(property: &str) -> String {
         return "float".to_owned();
     }
     let mut mapped = String::with_capacity(property.len() + 4);
+    // CSSOM §6.6.1 exposes the historical lower-case webkit spelling
+    // alongside the ordinary Webkit camel-case spelling. In either case
+    // the CSS declaration name has a leading vendor hyphen.
+    if property
+        .strip_prefix("webkit")
+        .is_some_and(|tail| tail.starts_with(|c: char| c.is_ascii_uppercase()))
+    {
+        mapped.push('-');
+    }
     for character in property.chars() {
         if character.is_ascii_uppercase() {
             mapped.push('-');
