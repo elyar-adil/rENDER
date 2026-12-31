@@ -2592,11 +2592,12 @@ impl<'a> RasterState<'a> {
         }
         // Offscreen pass: the layer stores `document point + offset` pixels,
         // so the pop can warp them back through the rebased transform. The
-        // frame anchors on the document-space offset at push time; nested
+        // frame anchors on the actual item's coordinate space at push time.
+        // Fixed viewport content has no document scroll displacement; nested
         // fast-path translations keep composing through item_offset.
         self.frames.push(StackingFrame::Layer {
             transform: context.transform,
-            offset: self.item_offset(PaintCoordinateSpace::Document),
+            offset,
             coordinate_space,
             opacity: context.opacity,
             filter: context.filter,
