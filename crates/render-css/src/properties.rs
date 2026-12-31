@@ -1060,6 +1060,13 @@ keyword_enum!(AlignSelf {
     SelfEnd => "self-end",
     Center => "center",
 });
+// CSS Box Alignment: the inline axis additionally has physical left/right.
+keyword_enum!(InlineSelfAlignment {
+    Auto => "auto", Normal => "normal", Stretch => "stretch",
+    FlexStart => "flex-start", FlexEnd => "flex-end",
+    Start => "start", End => "end", SelfStart => "self-start", SelfEnd => "self-end",
+    Left => "left", Right => "right", Center => "center",
+});
 keyword_enum!(AlignContent {
     Normal => "normal",
     Stretch => "stretch",
@@ -1774,6 +1781,8 @@ pub enum TypedPropertyValue {
     JustifyContent(JustifyContent),
     AlignItems(AlignItems),
     AlignSelf(AlignSelf),
+    JustifyItems(InlineSelfAlignment),
+    JustifySelf(InlineSelfAlignment),
     AlignContent(AlignContent),
     TextAlign(TextAlign),
     Direction(Direction),
@@ -1846,6 +1855,8 @@ impl TypedPropertyValue {
             Self::JustifyContent(_) => "justify-content",
             Self::AlignItems(_) => "align-items",
             Self::AlignSelf(_) => "align-self",
+            Self::JustifyItems(_) => "justify-items",
+            Self::JustifySelf(_) => "justify-self",
             Self::AlignContent(_) => "align-content",
             Self::TextAlign(_) => "text-align",
             Self::Direction(_) => "direction",
@@ -1917,6 +1928,7 @@ impl TypedPropertyValue {
             Self::JustifyContent(value) => value.as_str().to_owned(),
             Self::AlignItems(value) => value.as_str().to_owned(),
             Self::AlignSelf(value) => value.as_str().to_owned(),
+            Self::JustifyItems(value) | Self::JustifySelf(value) => value.as_str().to_owned(),
             Self::AlignContent(value) => value.as_str().to_owned(),
             Self::TextAlign(value) => value.as_str().to_owned(),
             Self::Direction(value) => value.as_str().to_owned(),
@@ -2288,6 +2300,8 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "justify-content",
     "align-items",
     "align-self",
+    "justify-items",
+    "justify-self",
     "align-content",
     "text-align",
     "direction",
@@ -2531,6 +2545,13 @@ fn parse_property<'i>(
             parse_keyword(input, AlignItems::parse).map(TypedPropertyValue::AlignItems)
         }
         "align-self" => parse_keyword(input, AlignSelf::parse).map(TypedPropertyValue::AlignSelf),
+        "justify-self" => {
+            parse_keyword(input, InlineSelfAlignment::parse).map(TypedPropertyValue::JustifySelf)
+        }
+        "justify-items" => parse_keyword(input, |word| {
+            InlineSelfAlignment::parse(word).filter(|v| *v != InlineSelfAlignment::Auto)
+        })
+        .map(TypedPropertyValue::JustifyItems),
         "align-content" => {
             parse_keyword(input, AlignContent::parse).map(TypedPropertyValue::AlignContent)
         }

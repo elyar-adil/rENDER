@@ -5588,3 +5588,51 @@ fn overflowing_flex_groups_preserve_positional_alignment_and_safe_distribution()
         }
     }
 }
+
+#[test]
+fn grid_place_items_centres_intrinsic_width_and_height_inside_margin_box() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=grid><div id=item><div id=child></div></div></div>",
+        "html,body,div{display:block;margin:0}#grid{display:grid;width:200px;height:100px;place-items:center} #item{padding:5px;border:1px solid;margin-left:6px;margin-right:2px} #child{width:60px;height:20px}",
+        300.,
+    );
+    let rect = |s| fragment(&layout, find(&output.dom, s)).rect;
+    assert_eq!(rect("#item"), PhysicalRect::new(66., 34., 72., 32.));
+    assert_eq!(rect("#child"), PhysicalRect::new(72., 40., 60., 20.));
+}
+
+#[test]
+fn grid_place_items_variable_respects_later_longhands_and_rtl() {
+    for (direction, alignment, expected) in [
+        ("ltr", "start", 6.),
+        ("rtl", "start", 126.),
+        ("ltr", "right", 126.),
+        ("rtl", "left", 6.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=item><div id=child></div></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:200px;height:100px;direction:{direction};--a:center;place-items:var(--a);justify-items:{alignment}}}#item{{padding:5px;border:1px solid;margin-left:6px;margin-right:2px}}#child{{width:60px;height:20px}}"
+            ),
+            300.,
+        );
+        assert_eq!(
+            fragment(&layout, find(&output.dom, "#item")).rect,
+            PhysicalRect::new(expected, 34., 72., 32.),
+            "{direction} {alignment}"
+        );
+    }
+}
+
+#[test]
+fn grid_auto_margin_absorbs_free_space_before_inline_self_alignment() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=grid><div id=item></div></div>",
+        "html,body,div{display:block;margin:0}#grid{display:grid;width:200px;height:100px;place-items:center}#item{width:50px;height:20px;margin-left:auto;margin-right:5px;justify-self:left}",
+        300.,
+    );
+    assert_eq!(
+        fragment(&layout, find(&output.dom, "#item")).rect,
+        PhysicalRect::new(145., 40., 50., 20.)
+    );
+}

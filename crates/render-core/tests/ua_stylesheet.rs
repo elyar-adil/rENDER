@@ -604,3 +604,13 @@ fn an_unauthored_document_renders_headings_at_their_own_size() {
     assert_eq!(paragraph_size, "16px");
     let _ = computed_text(&document, "h");
 }
+
+#[test]
+fn authored_flex_button_uses_normal_alignment_not_native_centering() {
+    let document = Document::parse(
+        "<!doctype html><style>#authored{display:flex;align-items:center;gap:4px;width:270px;height:36px;padding:2px 4px;border:0}#child{display:block;width:28px;height:18px}</style><button id=native>Native</button><button id=authored><span id=child></span></button>",
+    );
+    assert_eq!(computed(&document, "native", "justify-content"), "center");
+    assert_eq!(computed(&document, "authored", "justify-content"), "normal");
+    assert_eq!(computed(&document, "authored", "align-items"), "center");
+}

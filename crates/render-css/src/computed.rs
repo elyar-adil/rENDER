@@ -260,6 +260,8 @@ impl PropertyRegistry {
             ("justify-content", "normal"),
             ("align-items", "stretch"),
             ("align-self", "auto"),
+            ("justify-items", "normal"),
+            ("justify-self", "auto"),
             ("align-content", "normal"),
             ("order", "0"),
             ("row-gap", "normal"),

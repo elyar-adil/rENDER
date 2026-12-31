@@ -815,6 +815,7 @@ struct GridItem {
     forced_content_width: Option<f32>,
     tentative_height: Option<f32>,
     align: render_css::properties::AlignItems,
+    inline_align: render_css::properties::InlineSelfAlignment,
     auto_block_start: bool,
     auto_block_end: bool,
     sticky_range: std::ops::Range<usize>,

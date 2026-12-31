@@ -32,7 +32,8 @@ use render_css::properties::MarginTrim;
 use render_css::properties::Size;
 use render_css::properties::TypedPropertyValue;
 use render_css::properties::{
-    AlignContent, AlignItems, AlignSelf, AutoLengthPercentage, FlexBasis, Gap, MaxSize,
+    AlignContent, AlignItems, AlignSelf, AutoLengthPercentage, FlexBasis, Gap, InlineSelfAlignment,
+    MaxSize,
 };
 use render_dom::NodeId;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -386,6 +387,10 @@ impl<'a> Solver<'a> {
             Some(TypedPropertyValue::AlignItems(align)) => *align,
             _ => AlignItems::Normal,
         };
+        let inline_align = match container_style.and_then(|s| s.typed("justify-items")) {
+            Some(TypedPropertyValue::JustifyItems(align)) => *align,
+            _ => InlineSelfAlignment::Normal,
+        };
         let mut row_contributions = vec![0.0_f32; rows.len()];
         let mut items = Vec::with_capacity(children.len());
         for (spec, placement) in specs.iter().zip(&placements) {
@@ -405,6 +410,9 @@ impl<'a> Solver<'a> {
             // width. A definite item width is resolved by the block solver
             // against its grid area, retaining box-sizing and inline margins.
             // Only an auto-width item uses the existing stretch path.
+            let inline_align = self.grid_item_inline_align(node, inline_align);
+            let (auto_left, auto_right) =
+                Self::grid_auto_inline_margins(item_style, trim, container_rtl);
             let forced_content_width = self.grid_item_axis_is_auto(node, "width").then(|| {
                 let extras =
                     self.flex_non_margin_extras(item_style, true, track_width, item_source);
@@ -415,7 +423,18 @@ impl<'a> Solver<'a> {
                     trim,
                     container_rtl,
                 );
-                (track_width - extras - margins).max(0.0)
+                let available = (track_width - extras - margins).max(0.0);
+                if matches!(
+                    inline_align,
+                    InlineSelfAlignment::Normal | InlineSelfAlignment::Stretch
+                ) && !auto_left
+                    && !auto_right
+                {
+                    available
+                } else {
+                    self.max_content_width(node)
+                        .min(self.min_content_width(node).max(available))
+                }
             });
             // Fixed tracks already have a definite grid area; otherwise
             // measuring against the whole container height incorrectly
@@ -505,6 +524,7 @@ impl<'a> Solver<'a> {
                 forced_content_width,
                 tentative_height,
                 align,
+                inline_align,
                 auto_block_start,
                 auto_block_end,
                 sticky_range: sticky_start..self.sticky_boxes.len(),
@@ -659,9 +679,17 @@ impl<'a> Solver<'a> {
             };
             // Both passes use the resolved track x; translate only the row
             // origin/alignment delta, preserving authored relative offsets.
+            let inline_offset = self.align_grid_item_inline(
+                fragment,
+                item.node,
+                item.inline_align,
+                track_width,
+                item.trim,
+                container_rtl,
+            );
             self.translate_fragment_subtree_for_margin(
                 fragment,
-                0.0,
+                inline_offset,
                 offset
                     + if laid_out_at_row {
                         0.0
@@ -672,6 +700,150 @@ impl<'a> Solver<'a> {
             fragments.push(fragment);
         }
         (fragments, row_axis.extent())
+    }
+
+    fn grid_item_inline_align(
+        &self,
+        node: FormattingNodeId,
+        inherited: InlineSelfAlignment,
+    ) -> InlineSelfAlignment {
+        if self
+            .formatting
+            .get(node)
+            .is_some_and(|node| node.source.is_none())
+        {
+            return inherited;
+        }
+        match self
+            .grid_item_style(node)
+            .and_then(|s| s.typed("justify-self"))
+        {
+            Some(TypedPropertyValue::JustifySelf(align)) if *align != InlineSelfAlignment::Auto => {
+                *align
+            }
+            _ => inherited,
+        }
+    }
+
+    fn grid_auto_inline_margins(
+        style: Option<&ComputedStyle>,
+        trim: MarginTrim,
+        rtl: bool,
+    ) -> (bool, bool) {
+        let (left, right) = if rtl {
+            (MarginTrim::INLINE_END, MarginTrim::INLINE_START)
+        } else {
+            (MarginTrim::INLINE_START, MarginTrim::INLINE_END)
+        };
+        (
+            !trim.contains(left) && Self::margin_is_auto(style, "margin-left"),
+            !trim.contains(right) && Self::margin_is_auto(style, "margin-right"),
+        )
+    }
+
+    /// Grid self-alignment uses the margin box, not the content box.
+    /// Correct the block solver's direction/auto margin placement without
+    /// overwriting relative positioning or moving viewport-fixed descendants.
+    fn align_grid_item_inline(
+        &mut self,
+        id: FragmentId,
+        node: FormattingNodeId,
+        align: InlineSelfAlignment,
+        width: f32,
+        trim: MarginTrim,
+        rtl: bool,
+    ) -> f32 {
+        let style = self.grid_item_style(node);
+        let source = self.formatting.get(node).and_then(|n| n.source);
+        let (auto_left, auto_right) = Self::grid_auto_inline_margins(style, trim, rtl);
+        if matches!(
+            align,
+            InlineSelfAlignment::Normal | InlineSelfAlignment::Stretch
+        ) && !auto_left
+            && !auto_right
+        {
+            return 0.;
+        }
+        let (lt, rt) = if rtl {
+            (MarginTrim::INLINE_END, MarginTrim::INLINE_START)
+        } else {
+            (MarginTrim::INLINE_START, MarginTrim::INLINE_END)
+        };
+        let left = if trim.contains(lt) || auto_left {
+            0.
+        } else {
+            self.resolve_edge(style, "margin-left", width, source)
+        };
+        let right = if trim.contains(rt) || auto_right {
+            0.
+        } else {
+            self.resolve_edge(style, "margin-right", width, source)
+        };
+        let Some(f) = self.fragments.get_mut(id.as_u32() as usize) else {
+            return 0.;
+        };
+        let FragmentKind::Box(geometry) = &mut f.kind else {
+            return 0.;
+        };
+        let old_left = geometry.margin.left;
+        let free = width - geometry.border_rect().size.width - left - right;
+        let inline_rtl =
+            style.is_some_and(|s| s.get("direction").is_some_and(|v| v.css_text() == "rtl"));
+        let mut actual_left = left;
+        let mut actual_right = right;
+        let offset = if (auto_left || auto_right) && free > 0. {
+            let share = if auto_left && auto_right {
+                free / 2.
+            } else {
+                free
+            };
+            if auto_left {
+                actual_left += share;
+            }
+            if auto_right {
+                actual_right += share;
+            }
+            0.
+        } else if auto_left || auto_right {
+            if rtl { free } else { 0. }
+        } else {
+            match align {
+                InlineSelfAlignment::Center => free / 2.,
+                InlineSelfAlignment::Right => free,
+                InlineSelfAlignment::Left => 0.,
+                InlineSelfAlignment::End | InlineSelfAlignment::FlexEnd => {
+                    if rtl {
+                        0.
+                    } else {
+                        free
+                    }
+                }
+                InlineSelfAlignment::SelfEnd => {
+                    if inline_rtl {
+                        0.
+                    } else {
+                        free
+                    }
+                }
+                InlineSelfAlignment::SelfStart => {
+                    if inline_rtl {
+                        free
+                    } else {
+                        0.
+                    }
+                }
+                _ => {
+                    if rtl {
+                        free
+                    } else {
+                        0.
+                    }
+                }
+            }
+        };
+        geometry.margin.left = actual_left;
+        geometry.margin.right = actual_right;
+        actual_left - old_left + offset
     }
 
     pub(super) fn grid_item_block_align(
