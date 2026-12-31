@@ -2397,7 +2397,7 @@ impl JsRuntime {
             {
                 self.to_string_value(dom, value)?
             }
-            _ => Default::default(),
+            _ => JsString::default(),
         };
         let node = match kind {
             DomNodeKind::Text => dom.create_text(data.to_lossy()),
