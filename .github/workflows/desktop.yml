@@ -11,10 +11,8 @@ on:
       - 'tools/test_macos_cjk_fonts.py'
       - 'tools/desktop-notices/**'
       - 'docs/desktop-packaging.md'
-      - 'crates/render-browser/assets/**'
-      - 'crates/render-browser/build.rs'
-      - 'crates/render-browser/Cargo.toml'
-      - 'crates/render-browser/src/app.rs'
+      # Any engine revision can change the native binaries.
+      - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'tools/setup_macos_dav1d.sh'

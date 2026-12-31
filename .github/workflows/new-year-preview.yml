@@ -1,0 +1,89 @@
+name: Verified New Year preview publication
+
+# Creating this dedicated branch is the explicit release operation. Ordinary
+# main pushes, a schedule, a tag, or a packaging completion cannot publish.
+on:
+  push:
+    branches: ['release/new-year-preview5-2027']
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-new-year-preview5-2027
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/release/new-year-preview5-2027' && github.event.created == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: v0.1.0-preview.5
+      TZ: Asia/Singapore
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Enforce date and exact tested main revision
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(date +%F)" = 2027-01-01
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # The explicitly selected source must be part of the owner's main.
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)"
+          test "$status" = identical || test "$status" = ahead
+          for workflow in rust.yml perf.yml real-site-compat.yml desktop.yml; do
+            runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --branch main --event push --commit "$GITHUB_SHA" --limit 10 --json databaseId,headSha,status,conclusion,createdAt)"
+            run="$(jq -ce --arg sha "$GITHUB_SHA" '[.[]|select(.headSha==$sha)]|sort_by(.createdAt)|last|select(.status=="completed" and .conclusion=="success")' <<<"$runs")"
+            echo "$workflow exact successful run: $(jq -r .databaseId <<<"$run")"
+            if test "$workflow" = desktop.yml; then
+              echo "DESKTOP_RUN=$(jq -r .databaseId <<<"$run")" >> "$GITHUB_ENV"
+            fi
+          done
+      - name: Test and verify four exact native artifact sets
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tools/test_prepare_preview_assets.py
+          gh run download "$DESKTOP_RUN" --repo "$GITHUB_REPOSITORY" --pattern 'rENDER-*' --dir desktop-input
+          python tools/prepare_preview_assets.py --artifacts desktop-input --out verified-release
+          (cd verified-release && sha256sum -c SHA256SUMS.txt)
+      - name: Create a draft and verify every uploaded package before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(date +%F)" = 2027-01-01
+          # Never reuse, overwrite, or silently change an existing release/tag.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; inspect it rather than overwrite it." >&2
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag already exists; inspect it rather than move it." >&2
+            exit 1
+          fi
+          {
+            echo "New Year engineering preview of rENDER."
+            echo
+            echo "Exact source: $GITHUB_SHA. Rust Core, WPT, Test262, renderer performance and real-site compatibility gates passed for this revision. Native desktop packages were built and smoke-tested on Windows x64, Linux x64, macOS Intel and Apple Silicon. SHA256SUMS.txt covers every downloadable package."
+            echo
+            echo "This remains an engineering preview, not a claim of full browser compatibility, Chrome-beating performance, 120 Hz scrolling or 4K playback on all sites. Complex pages, modern JavaScript/Web APIs, media and GPU coverage still require work."
+          } > release-notes.txt
+          gh release create "$TAG" verified-release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "rENDER 0.1.0 Preview 5" --notes-file release-notes.txt --draft --prerelease --latest=false
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .assets > remote-assets.json
+          python tools/prepare_preview_assets.py --out verified-release --remote-assets remote-assets.json
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.target_commitish' | grep -Fx "$GITHUB_SHA"
+          test "$(date +%F)" = 2027-01-01
+          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,publishedAt,url
+      - name: Refresh official download pages from main
+        # A GITHUB_TOKEN publication does not normally start another workflow
+        # via release events. Request the exact existing Pages workflow.
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
