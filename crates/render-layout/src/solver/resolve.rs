@@ -227,16 +227,42 @@ impl Solver<'_> {
             else {
                 continue;
             };
+            let (mut move_x, mut move_y) = (inherited_x, inherited_y);
             if freeze_external_absolute
                 && id != root
-                && fragment
-                    .source
-                    .is_some_and(|source| position(self.styles.get(&source)) == Position::Absolute)
-                && !self.positioned_containing_block_within(root_source, fragment.source)
+                && let Some(source) = self.relocation_position_source(fragment)
+                && position(self.styles.get(&source)) == Position::Absolute
+                && !self.positioned_containing_block_within(root_source, Some(source))
             {
-                continue;
+                if !render_css::pseudo::is_generated_style_source(source) {
+                    // Preserve the established relocation behavior for ordinary
+                    // DOM-backed absolute descendants in this correction.
+                    continue;
+                }
+                // A generated absolute box has no DOM node, but it is
+                // anchored to the same containing block as a real box.
+                // With both insets auto an axis still follows its static
+                // position, just as for fixed descendants below. Do not
+                // suppress that axis when the containing block is external.
+                let style = self.styles.get(&source);
+                let anchored = |name| {
+                    matches!(
+                        style.and_then(|style| style.typed(name)),
+                        Some(TypedPropertyValue::Inset(
+                            AutoLengthPercentage::LengthPercentage(_)
+                        ))
+                    )
+                };
+                if anchored("left") || anchored("right") {
+                    move_x = 0.0;
+                }
+                if anchored("top") || anchored("bottom") {
+                    move_y = 0.0;
+                }
+                if move_x == 0.0 && move_y == 0.0 {
+                    continue;
+                }
             }
-            let (mut move_x, mut move_y) = (inherited_x, inherited_y);
             if id != root
                 && let Some(fixed) = self.fixed_relocations.get(&id)
             {
@@ -267,6 +293,26 @@ impl Solver<'_> {
         }
     }
 
+    /// The positioning style key of a principal fragment. Generated block
+    /// and atomic boxes carry a synthetic style ID but no DOM ID; anonymous
+    /// wrappers and generated text must not be mistaken for another box.
+    fn relocation_position_source(&self, fragment: &Fragment) -> Option<NodeId> {
+        fragment.source.or_else(|| {
+            if !matches!(fragment.kind, FragmentKind::Box(_)) {
+                return None;
+            }
+            let node = self.formatting.get(fragment.formatting_node)?;
+            if !matches!(
+                node.kind,
+                FormattingNodeKind::BlockContainer { .. } | FormattingNodeKind::AtomicInline { .. }
+            ) {
+                return None;
+            }
+            node.style_source
+                .filter(|source| render_css::pseudo::is_generated_style_source(*source))
+        })
+    }
+
     /// Whether the containing block of `source` is `root` or a descendant of
     /// `root`. A fixed box with no containing-block-forming ancestor resolves
     /// against the viewport, which is never inside a shifted subtree.
@@ -279,9 +325,24 @@ impl Solver<'_> {
             return true;
         };
         let fixed = position(self.styles.get(&source)) == Position::Fixed;
-        let mut current = self.dom.parent(source);
+        let generated = render_css::pseudo::originating_element(source);
+        // A generated ::before/::after is a child of the originating
+        // element. That element itself may establish its containing block;
+        // start there, not at the origin's parent.
+        let mut current = generated.or_else(|| self.dom.parent(source));
         while let Some(node) = current {
             let style = self.styles.get(&node);
+            if generated.is_some()
+                && matches!(
+                    style.and_then(|style| style.typed("display")),
+                    Some(TypedPropertyValue::Display(Display::Box(
+                        DisplayBox::Contents
+                    )))
+                )
+            {
+                current = self.dom.parent(node);
+                continue;
+            }
             let establishes = if fixed {
                 super::block::establishes_fixed_positioning_containing_block(style)
             } else {

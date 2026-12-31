@@ -2892,6 +2892,54 @@ fn an_inline_block_sums_its_atomic_children_and_their_margins() {
 }
 
 #[test]
+fn generated_absolute_anchor_survives_collapsed_margin_and_keeps_static_axis() {
+    use render_css::pseudo::PseudoElement::{After, Before};
+    let (output, styles, layout) = pipeline(
+        "<!doctype html><body><div id=entry></div><div id=external></div><div id=local></div><div id=static></div></body>",
+        "html,body,div{display:block}body{margin:8px}
+         #entry{margin-top:28px;height:40px}
+         #external{height:20px}
+         #external::after{content:'';position:absolute;right:0;bottom:0;width:30px;height:20px}
+         #local{position:relative;margin-top:30px;width:120px;height:60px}
+         #local::before{content:'';position:absolute;right:0;bottom:0;width:20px;height:20px}
+         #static{margin-top:40px;width:90px;height:30px}
+         #static::before{content:'';position:absolute;left:150px;width:20px;height:20px}",
+        320.0,
+    );
+    let formatting = build_formatting_tree(&output.dom, &styles, &FormattingLimits::default());
+    let generated = |host, pseudo| {
+        let key = render_css::pseudo::style_source(find(&output.dom, host), pseudo);
+        layout
+            .fragments
+            .iter()
+            .find(|fragment| {
+                fragment.source.is_none()
+                    && matches!(fragment.kind, FragmentKind::Box(_))
+                    && formatting
+                        .get(fragment.formatting_node)
+                        .and_then(|node| node.style_source)
+                        == Some(key)
+            })
+            .expect("generated principal box")
+            .rect
+    };
+    assert_eq!(
+        generated("#external", After),
+        PhysicalRect::new(290.0, 580.0, 30.0, 20.0)
+    );
+    let local = fragment(&layout, find(&output.dom, "#local")).rect;
+    assert_eq!(
+        generated("#local", Before),
+        PhysicalRect::new(local.right() - 20.0, local.bottom() - 20.0, 20.0, 20.0)
+    );
+    let static_host = fragment(&layout, find(&output.dom, "#static")).rect;
+    assert_eq!(
+        generated("#static", Before),
+        PhysicalRect::new(150.0, static_host.origin.y, 20.0, 20.0)
+    );
+}
+
+#[test]
 fn an_absolute_after_pseudo_element_lays_out_against_its_host() {
     // Bing's language pills are `#est_switch .est_common::after` with
     // `content: ''; position:absolute; left:0; right:0; top:4px; height:32px`.
