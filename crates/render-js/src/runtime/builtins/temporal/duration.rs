@@ -3,8 +3,10 @@
 
 use super::format::{Precision, duration_text};
 use super::iso::{IsoDate, NANOS_PER_DAY, add_iso_date, difference_iso_date, epoch_days};
+use super::options::DifferenceSettings;
 use super::parse::{Component, ParsedDuration, parse_duration};
 use super::rounding::{RoundingMode, Unit, increment_is_valid, round_to_increment};
+use super::zoned_date_time::ZonedDateTime;
 use super::{Surface, TemporalKind, TemporalMethod, TemporalValue, argument, member};
 use crate::JsError;
 use crate::JsValue;
@@ -13,6 +15,12 @@ use crate::runtime::JsRuntime;
 use crate::value::ObjectHost;
 use render_dom::Dom;
 
+/// The actual relative date or timezone-bearing instant of a duration.
+#[derive(Clone, Copy)]
+pub(super) enum RelativeTo {
+    Plain(IsoDate),
+    Zoned(ZonedDateTime),
+}
 /// The ten fields of a Duration, in the order `years` through `nanoseconds`.
 /// Each is an integer, held as a Number so that the getters return it as is.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -214,7 +222,45 @@ fn exact_sign_apply(sign: i128, exact: Exact) -> [f64; 10] {
 
 /// `numerator / denominator` as the nearest Number to the exact quotient.
 fn ratio(numerator: i128, denominator: i128) -> f64 {
-    numerator as f64 / denominator as f64
+    if numerator == 0 || denominator == 0 {
+        return numerator as f64 / denominator as f64;
+    }
+    let sign = if (numerator < 0) == (denominator < 0) {
+        1.0
+    } else {
+        -1.0
+    };
+    let n = numerator.unsigned_abs();
+    let d = denominator.unsigned_abs();
+    let mut exponent = n.ilog2() as i32 - d.ilog2() as i32;
+    // Scale the rational to [1, 2) with exact integers.
+    if if exponent >= 0 {
+        n < d << exponent
+    } else {
+        n << -exponent < d
+    } {
+        exponent -= 1;
+    }
+    let (n, d) = if exponent >= 0 {
+        (n, d << exponent)
+    } else {
+        (n << -exponent, d)
+    };
+    let mut remainder = n - d;
+    let mut significand = 1_u64;
+    for _ in 0..52 {
+        significand <<= 1;
+        if remainder >= d - remainder {
+            remainder -= d - remainder;
+            significand |= 1;
+        } else {
+            remainder *= 2;
+        }
+    }
+    if remainder > d - remainder || (remainder == d - remainder && significand & 1 != 0) {
+        significand += 1;
+    }
+    sign * significand as f64 * 2.0_f64.powi(exponent - 52)
 }
 
 /// The sign of `one` against `two` as -1, 0 or 1.
@@ -374,21 +420,13 @@ impl JsRuntime {
         if calendar(&first) || calendar(&second) {
             return Err(self.range_error(NEEDS_RELATIVE_TO));
         }
-        // The time total is balanced up to whole days, which absorb into the
-        // day field, and the rest into hours and below.
-        let days = first.days as i128 + second.days as i128;
-        let parts = balance_time(first.time_nanos() + second.time_nanos(), Unit::Day);
+        let largest = first.largest_unit().min(second.largest_unit());
+        let total = (first.days as i128 + second.days as i128) * NANOS_PER_DAY
+            + first.time_nanos()
+            + second.time_nanos();
+        let parts = balance_time(total, largest);
         let exact = [
-            0,
-            0,
-            0,
-            days + parts[0],
-            parts[1],
-            parts[2],
-            parts[3],
-            parts[4],
-            parts[5],
-            parts[6],
+            0, 0, 0, parts[0], parts[1], parts[2], parts[3], parts[4], parts[5], parts[6],
         ];
         let fields = exact.map(|value| value as f64);
         if !is_valid(&fields) {
@@ -397,58 +435,53 @@ impl JsRuntime {
         Ok(DurationRecord::from_array(fields))
     }
 
-    /// `relativeTo` as an option: a date, read through `to_relative_date`.
-    pub(super) fn relative_to_option(
+    /// Convert the actual relative date or zoned instant, preserving named
+    /// timezone rules and exact offsets instead of discarding them.
+    fn relative_to_option(
         &mut self,
         dom: &mut Dom,
         options: Option<ObjectId>,
-    ) -> Result<Option<IsoDate>, JsError> {
+    ) -> Result<Option<RelativeTo>, JsError> {
         let value = self.option_value(dom, options, "relativeTo")?;
         if matches!(value, JsValue::Undefined) {
             return Ok(None);
         }
-        self.to_relative_date(dom, &value).map(Some)
-    }
-
-    /// The ISO date a `relativeTo` value stands for, with `constrain` overflow.
-    pub(super) fn to_relative_date(
-        &mut self,
-        dom: &mut Dom,
-        value: &JsValue,
-    ) -> Result<IsoDate, JsError> {
-        match value {
-            // A relativeTo string may carry an offset or `Z`: its local date is
-            // the one used, and the offset and any zone name do not change it.
+        let relative = match &value {
             JsValue::String(text) => {
-                let Some(parsed) = super::parse::parse_date_time(&(text).to_lossy()) else {
-                    return Err(self.range_error("invalid relativeTo string"));
-                };
-                if parsed
-                    .calendar
-                    .as_deref()
-                    .is_some_and(|calendar| calendar != "iso8601")
-                {
-                    return Err(self.range_error("only the iso8601 calendar is supported"));
+                let parsed = super::parse::parse_date_time(&text.to_lossy())
+                    .ok_or_else(|| self.range_error("invalid relativeTo string"))?;
+                if parsed.time_zone.is_some() {
+                    RelativeTo::Zoned(self.to_temporal_zoned_datetime(
+                        dom,
+                        &value,
+                        &JsValue::Undefined,
+                    )?)
+                } else {
+                    if parsed.utc
+                        || !super::iso::is_valid_date(
+                            parsed.date.year,
+                            i64::from(parsed.date.month),
+                            i64::from(parsed.date.day),
+                        )
+                        || parsed
+                            .calendar
+                            .as_deref()
+                            .is_some_and(|calendar| !calendar.eq_ignore_ascii_case("iso8601"))
+                        || !super::iso::date_within_limits(parsed.date)
+                    {
+                        return Err(self.range_error("invalid relativeTo date"));
+                    }
+                    RelativeTo::Plain(parsed.date)
                 }
-                super::iso::regulate_date(
-                    parsed.date.year,
-                    i64::from(parsed.date.month),
-                    i64::from(parsed.date.day),
-                    true,
-                )
-                .filter(|date| super::iso::date_within_limits(*date))
-                .ok_or_else(|| self.range_error("relativeTo is out of range"))
             }
-            // A property bag contributes its time fields too, which are read and
-            // converted even though only the date is kept.
-            JsValue::Object(object) if self.temporal_host(*object).is_none() => {
-                let (bag, time) = self.read_datetime_bag(dom, *object)?;
-                let date = self.date_from_bag(&bag, true)?;
-                self.time_from_bag(&time, true)?;
-                Ok(date)
-            }
-            _ => self.to_relative_plain_date(dom, value),
-        }
+            JsValue::Object(object) => match self.temporal_host(*object) {
+                Some(TemporalValue::ZonedDateTime(zdt)) => RelativeTo::Zoned(zdt),
+                None => self.relative_datetime_bag(dom, *object)?,
+                _ => RelativeTo::Plain(self.to_relative_plain_date(dom, &value)?),
+            },
+            _ => return Err(JsError::type_error("relativeTo must be a string or object")),
+        };
+        Ok(Some(relative))
     }
 
     /// `RoundDuration` for a record already read: the rounding of `unit` to
@@ -729,7 +762,32 @@ impl JsRuntime {
                 "cannot round to an increment of a calendar unit while balancing up",
             ));
         }
-        let rounded = self.round_record(record, largest, unit, increment, mode, relative_to)?;
+        let rounded = match relative_to {
+            Some(RelativeTo::Zoned(zdt)) => {
+                let end = self.zoned_add_record(zdt, record, true)?;
+                self.zoned_difference_record(
+                    zdt,
+                    end,
+                    DifferenceSettings {
+                        largest,
+                        smallest: unit,
+                        increment,
+                        mode,
+                    },
+                )?
+            }
+            relative => self.round_record(
+                record,
+                largest,
+                unit,
+                increment,
+                mode,
+                relative.map(|relative| match relative {
+                    RelativeTo::Plain(date) => date,
+                    RelativeTo::Zoned(_) => unreachable!(),
+                }),
+            )?,
+        };
         self.duration_value(rounded)
     }
 
@@ -759,7 +817,57 @@ impl JsRuntime {
         let Some(unit) = unit else {
             return Err(self.range_error("total requires a unit"));
         };
-        Ok(JsValue::Number(self.total_of(record, unit, relative_to)?))
+        let total = match relative_to {
+            Some(RelativeTo::Zoned(zdt)) => self.zoned_duration_total(zdt, record, unit)?,
+            relative => self.total_of(
+                record,
+                unit,
+                relative.map(|relative| match relative {
+                    RelativeTo::Plain(date) => date,
+                    RelativeTo::Zoned(_) => unreachable!(),
+                }),
+            )?,
+        };
+        Ok(JsValue::Number(total))
+    }
+
+    /// The fractional count of a calendar unit is interpolated between
+    /// actual successive timezone-aware date-add endpoints.
+    fn zoned_duration_total(
+        &mut self,
+        zdt: ZonedDateTime,
+        record: DurationRecord,
+        unit: Unit,
+    ) -> Result<f64, JsError> {
+        let end = self.zoned_add_record(zdt, record, true)?;
+        if unit.is_time() {
+            return Ok(ratio(end - zdt.nanos, unit.nanos().unwrap_or(1)));
+        }
+        if end == zdt.nanos {
+            return Ok(0.0);
+        }
+        let sign = (end - zdt.nanos).signum();
+        let raw = self.zoned_difference_exact(zdt, end, unit)?;
+        let index = match unit {
+            Unit::Year => 0,
+            Unit::Month => 1,
+            Unit::Week => 2,
+            Unit::Day => 3,
+            _ => return Err(self.range_error("invalid duration total unit")),
+        };
+        let mut fields = [0.0; 10];
+        let whole = raw.to_array()[index] as i128;
+        fields[index] = whole as f64;
+        let near = self.zoned_add_record(zdt, DurationRecord::from_array(fields), true)?;
+        fields[index] = (whole + sign) as f64;
+        let far = self.zoned_add_record(zdt, DurationRecord::from_array(fields), true)?;
+        let span = (far - near) * sign;
+        if span <= 0 {
+            return Err(self.range_error("invalid calendar interval"));
+        }
+        // Form one exact rational before rounding to a Number, to avoid
+        // losing precision in the integral part plus fractional part.
+        Ok(ratio(whole * span + (end - near), span))
     }
 
     /// The number of `unit` in `record`, signed. A calendar unit counts whole
@@ -958,7 +1066,26 @@ impl JsRuntime {
                 let two = self.to_temporal_duration(dom, &argument(arguments, 1))?;
                 let options = Self::options_object(&argument(arguments, 2))?;
                 let relative_to = self.relative_to_option(dom, options)?;
-                let order = self.compare_durations(one, two, relative_to)?;
+                let order = if one == two {
+                    0
+                } else if let Some(RelativeTo::Zoned(zdt)) = relative_to {
+                    if one.largest_unit().is_time() && two.largest_unit().is_time() {
+                        order(one.time_nanos(), two.time_nanos())
+                    } else {
+                        let first = self.zoned_add_record(zdt, one, true)?;
+                        let second = self.zoned_add_record(zdt, two, true)?;
+                        order(first, second)
+                    }
+                } else {
+                    self.compare_durations(
+                        one,
+                        two,
+                        relative_to.map(|relative| match relative {
+                            RelativeTo::Plain(date) => date,
+                            RelativeTo::Zoned(_) => unreachable!(),
+                        }),
+                    )?
+                };
                 Ok(JsValue::Number(f64::from(order)))
             }
             TemporalMethod::Add | TemporalMethod::Subtract => {

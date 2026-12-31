@@ -268,6 +268,7 @@ impl JsRuntime {
         dom: &mut Dom,
         object: ObjectId,
         partial: bool,
+        require_zone: bool,
     ) -> Result<ZonedBag, JsError> {
         let mut bag = ZonedBag::default();
         for field in [
@@ -289,7 +290,7 @@ impl JsRuntime {
             }
             let value = self.get_member(dom, object, field)?;
             if matches!(value, JsValue::Undefined) {
-                if field == "timeZone" {
+                if field == "timeZone" && require_zone {
                     return Err(JsError::type_error("a zoned date-time needs timeZone"));
                 }
                 continue;
@@ -386,6 +387,43 @@ impl JsRuntime {
         })
     }
 
+    /// `relativeTo` property bags use the same alphabetically ordered field
+    /// conversions as `ZonedDateTime`, but a missing timezone denotes a date.
+    pub(super) fn relative_datetime_bag(
+        &mut self,
+        dom: &mut Dom,
+        object: ObjectId,
+    ) -> Result<super::duration::RelativeTo, JsError> {
+        let calendar = self.get_member(dom, object, "calendar")?;
+        self.calendar_id(&calendar)?;
+        let bag = self.read_zoned_fields(dom, object, false, false)?;
+        let date = self.date_from_bag(&bag.date, true)?;
+        let time = self.time_from_bag(&bag.time, true)?;
+        let Some(zone) = bag.zone else {
+            return Ok(super::duration::RelativeTo::Plain(date));
+        };
+        let behavior = bag
+            .offset
+            .map_or(OffsetBehavior::Wall, |nanos| OffsetBehavior::Option {
+                nanos,
+                match_minutes: false,
+            });
+        let nanos = self.checked_interpret(
+            zone,
+            IsoDateTime { date, time },
+            behavior,
+            ZonedOptions {
+                disambiguation: Disambiguation::Compatible,
+                offset: OffsetOption::Reject,
+                constrain: true,
+            },
+        )?;
+        Ok(super::duration::RelativeTo::Zoned(ZonedDateTime {
+            nanos,
+            zone,
+        }))
+    }
+
     pub(super) fn to_temporal_zoned_datetime(
         &mut self,
         dom: &mut Dom,
@@ -400,7 +438,7 @@ impl JsRuntime {
                 }
                 let calendar = self.get_member(dom, *object, "calendar")?;
                 self.calendar_id(&calendar)?;
-                let bag = self.read_zoned_fields(dom, *object, false)?;
+                let bag = self.read_zoned_fields(dom, *object, false, true)?;
                 let opts = self.zoned_options(dom, options, OffsetOption::Reject)?;
                 let date = self.date_from_bag(&bag.date, opts.constrain)?;
                 let time = self.time_from_bag(&bag.time, opts.constrain)?;
@@ -605,7 +643,7 @@ impl JsRuntime {
         }
         let base = self.checked_local(zdt)?;
         let old_offset = self.checked_offset(zdt)?;
-        let bag = self.read_zoned_fields(dom, *object, true)?;
+        let bag = self.read_zoned_fields(dom, *object, true, false)?;
         if !bag.any_field() {
             return Err(JsError::type_error("with requires at least one field"));
         }
@@ -650,7 +688,7 @@ impl JsRuntime {
 
     /// Calendar portions of a duration advance local date first; clock
     /// portions then advance absolute time, so one day can differ from 24h.
-    fn zoned_add_record(
+    pub(super) fn zoned_add_record(
         &mut self,
         zdt: ZonedDateTime,
         duration: DurationRecord,
@@ -768,7 +806,7 @@ impl JsRuntime {
     /// Compute a difference with ISO dates first and the exact time remainder.
     /// The intermediate date can need up to two corrections around an
     /// offset change; never blindly divide elapsed nanoseconds by 86400.
-    fn zoned_difference_exact(
+    pub(super) fn zoned_difference_exact(
         &mut self,
         start: ZonedDateTime,
         end: i128,
@@ -922,6 +960,52 @@ impl JsRuntime {
         Err(self.range_error("could not construct calendar rounding interval"))
     }
 
+    /// A rounded instant difference with already validated Temporal units.
+    pub(super) fn zoned_difference_record(
+        &mut self,
+        zdt: ZonedDateTime,
+        end: i128,
+        settings: DifferenceSettings,
+    ) -> Result<DurationRecord, JsError> {
+        let duration = if settings.largest.is_time() {
+            let unit = settings
+                .smallest
+                .nanos()
+                .ok_or_else(|| self.range_error("invalid time unit"))?;
+            let ns = round_to_increment(end - zdt.nanos, unit * settings.increment, settings.mode);
+            let parts = balance_time(ns, settings.largest);
+            DurationRecord::from_array([
+                0.,
+                0.,
+                0.,
+                0.,
+                parts[1] as f64,
+                parts[2] as f64,
+                parts[3] as f64,
+                parts[4] as f64,
+                parts[5] as f64,
+                parts[6] as f64,
+            ])
+        } else {
+            let raw = self.zoned_difference_exact(zdt, end, settings.largest)?;
+            if settings.smallest == Unit::Nanosecond && settings.increment == 1 {
+                raw
+            } else if settings.smallest.is_time() {
+                let unit = settings
+                    .smallest
+                    .nanos()
+                    .ok_or_else(|| self.range_error("invalid time unit"))?;
+                let rounded =
+                    round_to_increment(raw.time_nanos(), unit * settings.increment, settings.mode);
+                let endpoint = end - raw.time_nanos() + rounded;
+                self.zoned_difference_exact(zdt, endpoint, settings.largest)?
+            } else {
+                self.round_zoned_calendar_difference(zdt, end, raw, settings)?
+            }
+        };
+        Ok(duration)
+    }
+
     fn zoned_difference(
         &mut self,
         dom: &mut Dom,
@@ -943,46 +1027,7 @@ impl JsRuntime {
         if settings.largest <= Unit::Day && !zdt.zone.equivalent(other.zone) {
             return Err(self.range_error("date-unit difference requires equal time zones"));
         }
-        let mut duration = if settings.largest.is_time() {
-            let unit = settings
-                .smallest
-                .nanos()
-                .ok_or_else(|| self.range_error("invalid time unit"))?;
-            let ns = round_to_increment(
-                other.nanos - zdt.nanos,
-                unit * settings.increment,
-                settings.mode,
-            );
-            let parts = balance_time(ns, settings.largest);
-            DurationRecord::from_array([
-                0.,
-                0.,
-                0.,
-                0.,
-                parts[1] as f64,
-                parts[2] as f64,
-                parts[3] as f64,
-                parts[4] as f64,
-                parts[5] as f64,
-                parts[6] as f64,
-            ])
-        } else {
-            let raw = self.zoned_difference_exact(zdt, other.nanos, settings.largest)?;
-            if settings.smallest == Unit::Nanosecond && settings.increment == 1 {
-                raw
-            } else if settings.smallest.is_time() {
-                let unit = settings
-                    .smallest
-                    .nanos()
-                    .ok_or_else(|| self.range_error("invalid time unit"))?;
-                let rounded =
-                    round_to_increment(raw.time_nanos(), unit * settings.increment, settings.mode);
-                let endpoint = other.nanos - raw.time_nanos() + rounded;
-                self.zoned_difference_exact(zdt, endpoint, settings.largest)?
-            } else {
-                self.round_zoned_calendar_difference(zdt, other.nanos, raw, settings)?
-            }
-        };
+        let mut duration = self.zoned_difference_record(zdt, other.nanos, settings)?;
         if since {
             duration = duration.negated();
         }

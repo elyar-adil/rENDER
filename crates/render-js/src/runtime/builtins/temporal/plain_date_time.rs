@@ -74,7 +74,7 @@ impl JsRuntime {
             }
             let number = match name {
                 "monthCode" => {
-                    let code = self.to_string_checked(dom, &value)?;
+                    let code = self.temporal_field_string(dom, &value)?;
                     self.check_month_code_syntax(&code)?;
                     date.month_code = Some(code);
                     continue;
