@@ -3328,8 +3328,7 @@ fn localized_number_parts(
 
 fn number_format_parts(options: &NumberFormatOptions, value: f64) -> Vec<(String, String)> {
     if options.notation == NumberNotation::Standard
-        && (matches!(options.style, NumberStyle::Unit(..))
-            || options.truncate && matches!(options.style, NumberStyle::Decimal))
+        && matches!(options.style, NumberStyle::Decimal | NumberStyle::Unit(..))
         && let Some(number) = UnitDecimal::from_number(value)
     {
         return localized_number_parts(options, number);
@@ -3639,6 +3638,12 @@ mod tests {
 
     #[test]
     fn real_unit_numbering_and_enumeration() {
+        assert_eq!(
+            ok(
+                "let f=new Intl.NumberFormat('en-US-u-nu-arab',{useGrouping:false,minimumIntegerDigits:3,minimumFractionDigits:1,maximumFractionDigits:3}); f.format(-0)===f.format('-0')"
+            ),
+            "true"
+        );
         assert_eq!(
             ok("[0].toLocaleString('en',{minimumFractionDigits:3})"),
             "0.000"
