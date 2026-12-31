@@ -1551,9 +1551,7 @@ fn cascade_element_with_origins_impl(
     {
         for name in ["align-items", "justify-content"] {
             if properties.get(name).is_some_and(|value| {
-                value.origin == CascadeOrigin::UserAgent
-                    && !value.is_authored()
-                    && value.value == "center"
+                value.origin == CascadeOrigin::UserAgent && !value.is_authored()
             }) {
                 properties.remove(name);
             }
