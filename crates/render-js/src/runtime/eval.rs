@@ -83,6 +83,7 @@ use crate::value::ErrorKind;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
 use crate::value::PropertyNameKey;
+use crate::value::RealmRecord;
 use crate::value::TypedKey;
 use crate::value::canonical_index;
 use crate::value::is_canonical_index;
@@ -7745,6 +7746,35 @@ impl JsRuntime {
         result
     }
 
+    /// ECMA-262 `GetPrototypeFromConstructor`: use the observable [[Get]]
+    /// and fall back to the original intrinsic of `GetFunctionRealm(newTarget)`,
+    /// not to a potentially replaced global constructor binding.
+    pub(in crate::runtime) fn get_constructor_prototype(
+        &mut self,
+        dom: &mut Dom,
+        target: ObjectId,
+        intrinsic: impl FnOnce(&RealmRecord) -> ObjectId,
+    ) -> Result<ObjectId, JsError> {
+        if let JsValue::Object(prototype) = self.get_member(dom, target, "prototype")? {
+            return Ok(prototype);
+        }
+        let realm = self.function_realm(target)?;
+        Ok(intrinsic(self.realm.record(realm)))
+    }
+
+    pub(in crate::runtime) fn new_target_intrinsic_prototype(
+        &mut self,
+        dom: &mut Dom,
+        constructor: ObjectId,
+        intrinsic: impl FnOnce(&RealmRecord) -> ObjectId,
+    ) -> Result<ObjectId, JsError> {
+        let target = match self.new_target_stack.last() {
+            Some(JsValue::Object(target)) => *target,
+            _ => constructor,
+        };
+        self.get_constructor_prototype(dom, target, intrinsic)
+    }
+
     fn construct_dispatch(
         &mut self,
         dom: &mut Dom,
@@ -7759,46 +7789,58 @@ impl JsRuntime {
             .last()
             .cloned()
             .unwrap_or(JsValue::Object(constructor));
-        let instance_prototype = |runtime: &mut Self| -> Option<ObjectId> {
-            let target = match &new_target {
-                JsValue::Object(target) => Some(*target),
-                _ => None,
-            }
-            .unwrap_or(constructor);
-            runtime
-                .realm
-                .get_property(target, "prototype")
-                .and_then(|value| match value {
-                    JsValue::Object(prototype) => Some(prototype),
-                    _ => None,
-                })
-        };
-        let ordinary_prototype = |runtime: &mut Self, dom: &mut Dom| -> Result<ObjectId, JsError> {
-            let target = match &new_target {
-                JsValue::Object(id) => *id,
-                _ => constructor,
-            };
-            if let JsValue::Object(prototype) = runtime.get_member(dom, target, "prototype")? {
-                return Ok(prototype);
-            }
-            let realm = runtime.realm.object_realm(target);
-            let previous = runtime.realm.enter_realm(realm);
-            let prototype = runtime.realm.object_prototype();
-            runtime.realm.enter_realm(previous);
-            Ok(prototype)
+        let target = match &new_target {
+            JsValue::Object(target) => *target,
+            _ => constructor,
         };
         match self.realm.host(constructor) {
-            Some(ObjectHost::ObjectConstructor) => self.object_constructor(arguments),
-            Some(ObjectHost::ArrayConstructor) => self.array_constructor(arguments),
+            Some(ObjectHost::ObjectConstructor) => {
+                // Object called with a distinct NewTarget creates a fresh
+                // object, ignoring the argument, even when it is an object.
+                if target == constructor {
+                    self.object_constructor(arguments)
+                } else {
+                    let prototype = self.get_constructor_prototype(
+                        dom,
+                        target,
+                        RealmRecord::ordinary_object_prototype,
+                    )?;
+                    self.with_transient_roots(&[prototype], |runtime| {
+                        runtime.ensure_heap_capacity(1)?;
+                        Ok(JsValue::Object(
+                            runtime.realm.create_object(Some(prototype)),
+                        ))
+                    })
+                }
+            }
+            Some(ObjectHost::ArrayConstructor) => {
+                let prototype = self.get_constructor_prototype(
+                    dom,
+                    target,
+                    RealmRecord::array_intrinsic_prototype,
+                )?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    let JsValue::Object(array) = runtime.array_constructor(arguments)? else {
+                        unreachable!("Array constructor returns an object")
+                    };
+                    let applied = runtime.realm.set_prototype(array, Some(prototype));
+                    debug_assert!(applied);
+                    Ok(JsValue::Object(array))
+                })
+            }
             Some(ObjectHost::StringConstructor) => {
                 let text = match arguments.first() {
-                    None => String::new(),
-                    Some(value) => (self.to_string_value(dom, value)?).to_lossy(),
+                    None => JsString::from(String::new()),
+                    Some(value) => self.to_string_value(dom, value)?,
                 };
-                self.ensure_heap_capacity(1)?;
-                Ok(JsValue::Object(
-                    self.realm.string_wrapper(JsString::from(text)),
-                ))
+                let prototype =
+                    self.get_constructor_prototype(dom, target, RealmRecord::string_prototype)?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    runtime.ensure_heap_capacity(1)?;
+                    Ok(JsValue::Object(
+                        runtime.realm.string_wrapper_with_prototype(text, prototype),
+                    ))
+                })
             }
             // ECMA-262 21.1.1.1: an absent value is +0, while an explicit
             // `undefined` converts to NaN; the prototype comes from new.target.
@@ -7807,26 +7849,53 @@ impl JsRuntime {
                     None => 0.0,
                     Some(value) => self.number_conversion(dom, value)?,
                 };
-                self.ensure_heap_capacity(1)?;
-                let prototype = instance_prototype(self);
-                Ok(JsValue::Object(
-                    self.realm.number_primitive_wrapper(number, prototype),
-                ))
+                let prototype = self.get_constructor_prototype(
+                    dom,
+                    target,
+                    RealmRecord::number_primitive_prototype,
+                )?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    runtime.ensure_heap_capacity(1)?;
+                    Ok(JsValue::Object(
+                        runtime
+                            .realm
+                            .number_primitive_wrapper(number, Some(prototype)),
+                    ))
+                })
             }
             Some(ObjectHost::BooleanConstructor) => {
                 // ECMA-262 20.3.1.1: an absent value is `undefined`, which is falsy.
                 let value = arguments.first().is_some_and(JsValue::is_truthy);
-                self.ensure_heap_capacity(1)?;
-                Ok(JsValue::Object(self.realm.boolean_primitive_wrapper(value)))
+                let prototype = self.get_constructor_prototype(
+                    dom,
+                    target,
+                    RealmRecord::boolean_primitive_prototype,
+                )?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    runtime.ensure_heap_capacity(1)?;
+                    Ok(JsValue::Object(
+                        runtime
+                            .realm
+                            .boolean_wrapper_with_prototype(value, prototype),
+                    ))
+                })
             }
             Some(ObjectHost::FunctionConstructor) => self.function_constructor(dom, arguments),
             // OrdinaryCreateFromConstructor(NewTarget, %Date.prototype%): after the
             // value is converted, the prototype comes from new.target.
             Some(ObjectHost::DateConstructor) => {
                 let ms = self.date_from_constructor_arguments(dom, arguments)?;
-                self.ensure_heap_capacity(1)?;
-                let prototype = instance_prototype(self);
-                Ok(JsValue::Object(self.realm.date_wrapper(ms, prototype)))
+                let prototype = self.get_constructor_prototype(
+                    dom,
+                    target,
+                    RealmRecord::date_intrinsic_prototype,
+                )?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    runtime.ensure_heap_capacity(1)?;
+                    Ok(JsValue::Object(
+                        runtime.realm.date_wrapper(ms, Some(prototype)),
+                    ))
+                })
             }
             Some(ObjectHost::ErrorConstructor(kind)) => {
                 self.error_constructor(dom, constructor, &new_target, kind, arguments)
@@ -7946,9 +8015,17 @@ impl JsRuntime {
                 if new_target == JsValue::Object(constructor) {
                     return Err(JsError::type_error("Iterator is abstract"));
                 }
-                self.ensure_heap_capacity(1)?;
-                let prototype = instance_prototype(self);
-                Ok(JsValue::Object(self.realm.create_object(prototype)))
+                let prototype = self.get_constructor_prototype(
+                    dom,
+                    target,
+                    RealmRecord::iterator_intrinsic_prototype,
+                )?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    runtime.ensure_heap_capacity(1)?;
+                    Ok(JsValue::Object(
+                        runtime.realm.create_object(Some(prototype)),
+                    ))
+                })
             }
             Some(ObjectHost::UserFunction(index))
                 if self
@@ -7996,7 +8073,11 @@ impl JsRuntime {
                             }
                         } else {
                             self.ensure_heap_capacity(1)?;
-                            let prototype = Some(ordinary_prototype(self, dom)?);
+                            let prototype = Some(self.get_constructor_prototype(
+                                dom,
+                                target,
+                                RealmRecord::ordinary_object_prototype,
+                            )?);
                             let instance = self.realm.create_object(prototype);
                             self.run_instance_fields(dom, &class, instance)?;
                             let result = self.invoke_user_body(
@@ -8016,7 +8097,11 @@ impl JsRuntime {
                     }
                     None => {
                         self.ensure_heap_capacity(1)?;
-                        let prototype = Some(ordinary_prototype(self, dom)?);
+                        let prototype = Some(self.get_constructor_prototype(
+                            dom,
+                            target,
+                            RealmRecord::ordinary_object_prototype,
+                        )?);
                         let instance = self.realm.create_object(prototype);
                         let result = self.invoke_user_body(
                             dom,

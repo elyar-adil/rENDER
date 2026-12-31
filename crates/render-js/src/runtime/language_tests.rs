@@ -4311,3 +4311,36 @@ fn member_assignment_paths_keep_evaluation_order_and_setters() {
         "keyvalue:TypeError"
     );
 }
+
+#[test]
+fn constructor_observable_prototypes_and_dataview_bounds() {
+    assert_eq!(
+        ok(r"
+        var p={}; var seen=[];
+        var nt=function(){}.bind(null);
+        Object.defineProperty(nt,'prototype',{get(){seen.push('get');return p}});
+        var value={x:2};
+        var a=Reflect.construct(Object,[value],nt);
+        var b=Reflect.construct(Array,[9,8],nt);
+        var c=Reflect.construct(Number,[{valueOf(){seen.push('number');return 5}}],nt);
+        var d=Reflect.construct(String,[{toString(){seen.push('string');return 'x'}}],nt);
+        var e=Reflect.construct(Boolean,[true],nt);
+        var f=Reflect.construct(Date,[0],nt);
+        var g=Reflect.construct(ArrayBuffer,[3],nt);
+        var h=Reflect.construct(SharedArrayBuffer,[3],nt);
+        var i=Reflect.construct(DataView,[g,1],nt);
+        var checks=[a!==value,Object.getPrototypeOf(a)===p,Array.isArray(b),b[0]===9,b.length===2,
+           Number.prototype.valueOf.call(c)===5,String.prototype.valueOf.call(d)==='x',
+           Boolean.prototype.valueOf.call(e),Date.prototype.getTime.call(f)===0,
+           Object.getPrototypeOf(g)===p,Object.getPrototypeOf(h)===p,Object.getPrototypeOf(i)===p,
+           Boolean.prototype.valueOf()===false];
+        var rb=new ArrayBuffer(4,{maxByteLength:8});
+        var nt2=function(){}.bind(null);
+        Object.defineProperty(nt2,'prototype',{get(){rb.resize(2);return null}});
+        try {Reflect.construct(DataView,[rb,1,2],nt2);checks.push(false)}
+        catch(err){checks.push(err instanceof RangeError)}
+        checks.every(Boolean) && seen.join(',')==='get,get,number,get,string,get,get,get,get,get,get'
+    "),
+        "true"
+    );
+}

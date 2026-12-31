@@ -389,7 +389,9 @@ impl JsRuntime {
         }
         // Step 2: the object is created with the prototype of newTarget
         // (GetPrototypeFromConstructor), so a getter there runs at this point.
-        let prototype = self.new_target_prototype(dom, constructor)?;
+        let prototype = self.new_target_intrinsic_prototype(dom, constructor, |record| {
+            record.buffer_intrinsic_prototype(shared)
+        })?;
         // CreateByteDataBlock runs after the object exists, and a size the engine
         // cannot hold is a RangeError.
         if length > Self::MAX_TYPED_ARRAY_ELEMENTS
@@ -403,7 +405,9 @@ impl JsRuntime {
             (false, Some(max)) => TypedBuffer::new_resizable(bytes, max),
             (false, None) => TypedBuffer::new(bytes),
         };
-        let object = self.new_array_buffer(prototype, &buffer)?;
+        let object = self.with_transient_roots(&[prototype], |runtime| {
+            runtime.new_array_buffer(Some(prototype), &buffer)
+        })?;
         Ok(JsValue::Object(object))
     }
 
@@ -482,7 +486,7 @@ impl JsRuntime {
         }
         // The new buffer's object exists before the old one is detached, so an
         // allocation failure leaves the receiver intact.
-        let prototype = self.array_buffer_prototype(false);
+        let prototype = Some(self.realm.buffer_intrinsic_prototype(false));
         self.ensure_heap_capacity(1)?;
         let mut bytes = buffer.bytes();
         bytes.resize(new_length, 0);
@@ -518,7 +522,7 @@ impl JsRuntime {
         }
         // `AllocateImmutableArrayBuffer` reads the prefix and zero-fills any
         // growth; the source is detached only after the copy exists.
-        let prototype = self.array_buffer_prototype(false);
+        let prototype = Some(self.realm.buffer_intrinsic_prototype(false));
         self.ensure_heap_capacity(1)?;
         let mut bytes = buffer.bytes();
         bytes.resize(new_length, 0);
@@ -582,7 +586,7 @@ impl JsRuntime {
         } else {
             buffer.read_bytes(usize_from(start), new_length)?
         };
-        let prototype = self.array_buffer_prototype(false);
+        let prototype = Some(self.realm.buffer_intrinsic_prototype(false));
         self.ensure_heap_capacity(1)?;
         let copied = TypedBuffer::new_immutable(bytes);
         let object = self.new_array_buffer(prototype, &copied)?;
@@ -632,28 +636,8 @@ impl JsRuntime {
         if let Some(object) = buffer.object() {
             return Ok(object);
         }
-        let prototype = self.array_buffer_prototype(buffer.is_shared());
+        let prototype = Some(self.realm.buffer_intrinsic_prototype(buffer.is_shared()));
         self.new_array_buffer(prototype, buffer)
-    }
-
-    /// `%ArrayBuffer.prototype%`, or `%SharedArrayBuffer.prototype%` when `shared`,
-    /// read from the global constructor.
-    fn array_buffer_prototype(&self, shared: bool) -> Option<ObjectId> {
-        let constructor_name = if shared {
-            "SharedArrayBuffer"
-        } else {
-            "ArrayBuffer"
-        };
-        self.realm
-            .global(constructor_name)
-            .and_then(|value| match value {
-                JsValue::Object(constructor) => self.realm.get_property(constructor, "prototype"),
-                _ => None,
-            })
-            .and_then(|value| match value {
-                JsValue::Object(object) => Some(object),
-                _ => None,
-            })
     }
 
     /// `DetachArrayBuffer` (ECMA-262 25.1.3.5) for an embedder, such as the
@@ -946,24 +930,31 @@ impl JsRuntime {
             }
         };
         let offset = usize_from(offset);
-        let prototype = self
-            .realm
-            .get_property(constructor, "prototype")
-            .and_then(|value| match value {
-                JsValue::Object(object) => Some(object),
-                _ => None,
-            });
-        self.ensure_heap_capacity(1)?;
-        // The `buffer` getter answers with `source`, which made this store.
-        buffer.identify(source);
-        let object = self.realm.create_object(prototype);
-        if let Some(host) = self.realm.host_mut(object) {
-            *host = ObjectHost::DataView {
-                buffer,
-                byte_offset: offset,
-                byte_length,
-            };
+        let prototype = self.new_target_intrinsic_prototype(
+            dom,
+            constructor,
+            crate::value::RealmRecord::data_view_intrinsic_prototype,
+        )?;
+        // Reading NewTarget.prototype can execute arbitrary JS. Recheck
+        // detachment and the current byte length before creating the view.
+        buffer.ensure_attached()?;
+        let total = buffer.byte_length();
+        if offset > total || byte_length.is_some_and(|length| length > total - offset) {
+            return Err(self.range_error("DataView bounds changed during construction"));
         }
+        let object = self.with_transient_roots(&[prototype], |runtime| {
+            runtime.ensure_heap_capacity(1)?;
+            buffer.identify(source);
+            let object = runtime.realm.create_object(Some(prototype));
+            if let Some(host) = runtime.realm.host_mut(object) {
+                *host = ObjectHost::DataView {
+                    buffer,
+                    byte_offset: offset,
+                    byte_length,
+                };
+            }
+            Ok::<ObjectId, JsError>(object)
+        })?;
         Ok(JsValue::Object(object))
     }
 }

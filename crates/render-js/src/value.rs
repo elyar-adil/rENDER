@@ -3772,6 +3772,9 @@ pub struct RealmRecord {
     regexp_prototype: ObjectId,
     regexp_constructor: ObjectId,
     date_prototype: ObjectId,
+    array_buffer_prototype: ObjectId,
+    shared_array_buffer_prototype: ObjectId,
+    data_view_prototype: ObjectId,
     symbol_prototype: ObjectId,
     /// `%BigInt.prototype%`, the prototype of every `BigInt` wrapper.
     bigint_prototype: ObjectId,
@@ -4376,7 +4379,8 @@ impl Realm {
             function_prototype,
             array_prototype,
         );
-        Self::install_binary_data(objects, global, object_prototype, function_prototype);
+        let (array_buffer_prototype, shared_array_buffer_prototype, data_view_prototype) =
+            Self::install_binary_data(objects, global, object_prototype, function_prototype);
         Self::install_atomics(objects, global, object_prototype, function_prototype);
         Self::install_json(objects, global, object_prototype, function_prototype);
         Self::install_proxy_reflect(objects, global, object_prototype, function_prototype);
@@ -4510,6 +4514,9 @@ impl Realm {
             regexp_prototype,
             regexp_constructor,
             date_prototype,
+            array_buffer_prototype,
+            shared_array_buffer_prototype,
+            data_view_prototype,
             symbol_prototype,
             promise_constructor,
             bigint_prototype,
@@ -7840,7 +7847,7 @@ impl Realm {
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
-    ) {
+    ) -> (ObjectId, ObjectId, ObjectId) {
         // `ArrayBuffer` comes first because it is the buffer every binary
         // format constructs a `DataView` over, and a `DataView` a script cannot
         // build is a global that exists and cannot be used.
@@ -8011,6 +8018,31 @@ impl Realm {
             ],
         );
         Self::install_length(objects, data_view_constructor, 1.0);
+        // ECMAScript constructor prototype properties are immutable (unlike
+        // the shared WebIDL installer defaults). Keep the originals as realm
+        // intrinsics even if a global constructor binding is replaced.
+        for (constructor, prototype) in [
+            (array_buffer_constructor, array_buffer_prototype),
+            (shared_constructor, shared_prototype),
+            (data_view_constructor, data_view_prototype),
+        ] {
+            objects[constructor.0].properties.insert(
+                "prototype",
+                PropertyDescriptor {
+                    getter: None,
+                    setter: None,
+                    value: JsValue::Object(prototype),
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            );
+        }
+        (
+            array_buffer_prototype,
+            shared_prototype,
+            data_view_prototype,
+        )
     }
 
     /// `TextEncoder` and `TextDecoder` (WHATWG Encoding). `TextEncoder` is
@@ -10285,6 +10317,7 @@ impl Realm {
         let bool_proto = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(object_prototype),
+            host: ObjectHost::BooleanPrimitive(false),
             ..JsObject::default()
         });
         for (name, function) in [
@@ -13338,6 +13371,34 @@ impl Realm {
 }
 
 impl RealmRecord {
+    pub(crate) const fn ordinary_object_prototype(&self) -> ObjectId {
+        self.object_prototype
+    }
+
+    pub(crate) const fn array_intrinsic_prototype(&self) -> ObjectId {
+        self.array_prototype
+    }
+
+    pub(crate) const fn date_intrinsic_prototype(&self) -> ObjectId {
+        self.date_prototype
+    }
+
+    pub(crate) const fn iterator_intrinsic_prototype(&self) -> ObjectId {
+        self.iterator_prototype
+    }
+
+    pub(crate) const fn buffer_intrinsic_prototype(&self, shared: bool) -> ObjectId {
+        if shared {
+            self.shared_array_buffer_prototype
+        } else {
+            self.array_buffer_prototype
+        }
+    }
+
+    pub(crate) const fn data_view_intrinsic_prototype(&self) -> ObjectId {
+        self.data_view_prototype
+    }
+
     /// `%Error.prototype%` of this realm, the home object of the `stack`
     /// accessor's setter.
     pub(crate) const fn error_prototype(&self) -> ObjectId {
@@ -13398,6 +13459,9 @@ impl RealmRecord {
             self.regexp_prototype,
             self.regexp_constructor,
             self.date_prototype,
+            self.array_buffer_prototype,
+            self.shared_array_buffer_prototype,
+            self.data_view_prototype,
             self.symbol_prototype,
             self.bigint_prototype,
             self.promise_constructor,
@@ -14746,8 +14810,16 @@ impl Realm {
 
     /// Create a fresh transient wrapper exposing string prototype members.
     pub(crate) fn string_wrapper(&mut self, value: JsString) -> ObjectId {
+        self.string_wrapper_with_prototype(value, self.string_prototype)
+    }
+
+    pub(crate) fn string_wrapper_with_prototype(
+        &mut self,
+        value: JsString,
+        prototype: ObjectId,
+    ) -> ObjectId {
         self.allocate(JsObject {
-            prototype: Some(self.string_prototype),
+            prototype: Some(prototype),
             host: ObjectHost::StringPrimitive(value),
             ..JsObject::default()
         })
@@ -14768,8 +14840,16 @@ impl Realm {
 
     /// Create a transient boolean wrapper exposing Boolean.prototype members.
     pub(crate) fn boolean_primitive_wrapper(&mut self, value: bool) -> ObjectId {
+        self.boolean_wrapper_with_prototype(value, self.boolean_primitive_prototype)
+    }
+
+    pub(crate) fn boolean_wrapper_with_prototype(
+        &mut self,
+        value: bool,
+        prototype: ObjectId,
+    ) -> ObjectId {
         self.allocate(JsObject {
-            prototype: Some(self.boolean_primitive_prototype),
+            prototype: Some(prototype),
             host: ObjectHost::BooleanPrimitive(value),
             ..JsObject::default()
         })
