@@ -58,7 +58,10 @@ use crate::{JsError, JsValue, ObjectId, PropertyDescriptor, Realm};
 use render_dom::Dom;
 
 use super::object::PropertyName;
+mod locale;
+mod locale_aliases;
 mod relative_time;
+use locale::LocaleTag;
 use relative_time::{RelativeLocale, RelativeOptions, RelativeStyle, RelativeUnit};
 
 /// The `Intl` classes that carry a constructor, plus the two internal
@@ -66,6 +69,7 @@ use relative_time::{RelativeLocale, RelativeOptions, RelativeStyle, RelativeUnit
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum IntlKind {
     Collator,
+    Locale,
     DateTimeFormat,
     NumberFormat,
     PluralRules,
@@ -78,8 +82,9 @@ pub(crate) enum IntlKind {
 }
 
 impl IntlKind {
-    pub(crate) const CLASSES: [Self; 6] = [
+    pub(crate) const CLASSES: [Self; 7] = [
         Self::Collator,
+        Self::Locale,
         Self::DateTimeFormat,
         Self::NumberFormat,
         Self::PluralRules,
@@ -90,6 +95,7 @@ impl IntlKind {
     const fn name(self) -> &'static str {
         match self {
             Self::Collator => "Collator",
+            Self::Locale => "Locale",
             Self::DateTimeFormat => "DateTimeFormat",
             Self::NumberFormat => "NumberFormat",
             Self::PluralRules => "PluralRules",
@@ -105,6 +111,10 @@ impl IntlKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IntlOp {
     GetCanonicalLocales,
+    LocaleGetter(&'static str),
+    LocaleToString,
+    LocaleMaximize,
+    LocaleMinimize,
     SupportedLocalesOf,
     RelativeSupportedLocalesOf,
     RelativeResolvedOptions,
@@ -137,6 +147,7 @@ pub(crate) enum IntlValue {
     Collator {
         locale: String,
     },
+    Locale(LocaleTag),
     NumberFormat(NumberFormatOptions),
     DateTimeFormat(DateTimeFormatOptions),
     PluralRules(PluralRulesOptions),
@@ -312,6 +323,26 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         match operation {
+            IntlOp::LocaleGetter(name) => self.intl_locale_getter(receiver, name),
+            IntlOp::LocaleToString | IntlOp::LocaleMaximize | IntlOp::LocaleMinimize => {
+                let IntlValue::Locale(mut tag) = self.intl_receiver(receiver)? else {
+                    return Err(JsError::type_error("Illegal invocation"));
+                };
+                if operation == IntlOp::LocaleToString {
+                    return Ok(JsValue::String(tag.to_string().into()));
+                }
+                if operation == IntlOp::LocaleMaximize {
+                    tag.maximize();
+                } else {
+                    tag.minimize();
+                }
+                self.ensure_heap_capacity(1)?;
+                let prototype = self.realm.intl_prototype(IntlKind::Locale);
+                Ok(JsValue::Object(self.realm.allocate_host(
+                    Some(prototype),
+                    ObjectHost::Intl(Box::new(IntlValue::Locale(tag))),
+                )))
+            }
             IntlOp::GetCanonicalLocales => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
                 let values: Vec<JsValue> = locales
@@ -521,6 +552,9 @@ impl JsRuntime {
             let locales = arguments.first();
             let options = arguments.get(1);
             let value = match kind {
+                IntlKind::Locale => {
+                    IntlValue::Locale(runtime.intl_locale_tag(dom, locales, options)?)
+                }
                 IntlKind::Collator => runtime.intl_collator_options(dom, locales, options)?,
                 IntlKind::DateTimeFormat => IntlValue::DateTimeFormat(
                     runtime.intl_date_time_format_options(dom, locales, options)?,
@@ -721,6 +755,13 @@ impl JsRuntime {
             JsValue::Undefined => {}
             JsValue::String(text) => self.intl_append_locale(&mut result, &text.to_lossy())?,
             other => {
+                if let JsValue::Object(object) = other {
+                    if let Some(ObjectHost::Intl(value)) = self.realm.host(*object) {
+                        if let IntlValue::Locale(tag) = value.as_ref() {
+                            return Ok(vec![tag.to_string()]);
+                        }
+                    }
+                }
                 let object = self.to_object(other)?;
                 let length_value = self.get_member(dom, object, "length")?;
                 let length = self.to_number_value(dom, &length_value)?;
@@ -741,7 +782,21 @@ impl JsRuntime {
                             "Intl locale entries must be strings or objects",
                         ));
                     }
-                    let text = self.to_string_value(dom, &value)?;
+                    let text = if let JsValue::Object(object) = &value {
+                        match self.realm.host(*object) {
+                            Some(ObjectHost::Intl(value))
+                                if matches!(value.as_ref(), IntlValue::Locale(_)) =>
+                            {
+                                let IntlValue::Locale(tag) = value.as_ref() else {
+                                    unreachable!()
+                                };
+                                JsString::from(tag.to_string())
+                            }
+                            _ => self.to_string_value(dom, &value)?,
+                        }
+                    } else {
+                        self.to_string_value(dom, &value)?
+                    };
                     // Canonicalize each entry immediately; a malformed tag must
                     // throw before reading a later array-like property.
                     self.intl_append_locale(&mut result, &text.to_lossy())?;
@@ -759,6 +814,140 @@ impl JsRuntime {
             locales.push(canonical);
         }
         Ok(())
+    }
+
+    fn intl_locale_tag(
+        &mut self,
+        dom: &mut Dom,
+        input: Option<&JsValue>,
+        options: Option<&JsValue>,
+    ) -> Result<LocaleTag, JsError> {
+        let input = input
+            .filter(|v| matches!(v, JsValue::String(_) | JsValue::Object(_)))
+            .ok_or_else(|| JsError::type_error("Intl.Locale requires a string or object tag"))?;
+        let internal_tag = if let JsValue::Object(object) = input {
+            match self.realm.host(*object) {
+                Some(ObjectHost::Intl(value)) => match value.as_ref() {
+                    IntlValue::Locale(tag) => Some(tag.clone()),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut tag = match internal_tag {
+            Some(tag) => tag,
+            None => {
+                let text = self.to_string_value(dom, input)?.to_lossy();
+                let mut tag = LocaleTag::parse(&text)
+                    .ok_or_else(|| self.range_error("Invalid locale identifier"))?;
+                tag.canonicalize_base();
+                tag
+            }
+        };
+        let options = self.intl_relative_options_object(options)?;
+        if let Some(language) = self.intl_string_option(dom, &options, "language")? {
+            if !locale::valid_language(&language) {
+                return Err(self.range_error("Invalid locale language"));
+            }
+            tag.language = language.to_ascii_lowercase();
+        }
+        if let Some(script) = self.intl_string_option(dom, &options, "script")? {
+            if !locale::valid_script(&script) {
+                return Err(self.range_error("Invalid locale script"));
+            }
+            tag.script = Some(title_case(&script));
+        }
+        if let Some(region) = self.intl_string_option(dom, &options, "region")? {
+            if !locale::valid_region(&region) {
+                return Err(self.range_error("Invalid locale region"));
+            }
+            tag.region = Some(region.to_ascii_uppercase());
+        }
+        if let Some(variants) = self.intl_string_option(dom, &options, "variants")? {
+            let mut parsed = Vec::new();
+            for variant in variants.split('-') {
+                let variant = variant.to_ascii_lowercase();
+                if !is_variant(&variant) || parsed.contains(&variant) {
+                    return Err(self.range_error("Invalid locale variants"));
+                }
+                parsed.push(variant);
+            }
+            parsed.sort_unstable();
+            tag.variants = parsed;
+        }
+        for (name, key) in [
+            ("calendar", "ca"),
+            ("collation", "co"),
+            ("firstDayOfWeek", "fw"),
+            ("hourCycle", "hc"),
+            ("caseFirst", "kf"),
+            ("numeric", "kn"),
+            ("numberingSystem", "nu"),
+        ] {
+            let Some(value) = self.intl_get_option(dom, &options, name)? else {
+                continue;
+            };
+            let mut text = if name == "numeric" {
+                if value.is_truthy() {
+                    "true".to_owned()
+                } else {
+                    "false".to_owned()
+                }
+            } else {
+                self.to_string_value(dom, &value)?.to_lossy()
+            };
+            if name == "firstDayOfWeek" {
+                text = match text.as_str() {
+                    "1" => "mon".to_owned(),
+                    "2" => "tue".to_owned(),
+                    "3" => "wed".to_owned(),
+                    "4" => "thu".to_owned(),
+                    "5" => "fri".to_owned(),
+                    "6" => "sat".to_owned(),
+                    "0" | "7" => "sun".to_owned(),
+                    _ => text,
+                };
+            }
+            let valid = match name {
+                "hourCycle" => matches!(text.as_str(), "h11" | "h12" | "h23" | "h24"),
+                "caseFirst" => matches!(text.as_str(), "upper" | "lower" | "false"),
+                _ => locale::valid_type(&text),
+            };
+            if !valid {
+                return Err(self.range_error("Invalid locale extension option"));
+            }
+            tag.set_keyword(key, &text);
+        }
+        tag.canonicalize_base();
+        Ok(tag)
+    }
+
+    fn intl_locale_getter(&self, receiver: ObjectId, name: &str) -> Result<JsValue, JsError> {
+        let IntlValue::Locale(tag) = self.intl_receiver(receiver)? else {
+            return Err(JsError::type_error("Illegal invocation"));
+        };
+        let value = match name {
+            "baseName" => Some(tag.base_name()),
+            "language" => Some(tag.language.clone()),
+            "script" => tag.script,
+            "region" => tag.region,
+            "variants" => (!tag.variants.is_empty()).then(|| tag.variants.join("-")),
+            "calendar" => tag.keyword("ca"),
+            "collation" => tag.keyword("co"),
+            "firstDayOfWeek" => tag.keyword("fw"),
+            "hourCycle" => tag.keyword("hc"),
+            "caseFirst" => tag.keyword("kf"),
+            "numberingSystem" => tag.keyword("nu"),
+            "numeric" => {
+                return Ok(JsValue::Boolean(
+                    tag.keyword("kn").is_some_and(|s| s.is_empty()),
+                ));
+            }
+            _ => None,
+        };
+        Ok(value.map_or(JsValue::Undefined, |text| JsValue::String(text.into())))
     }
 
     fn intl_options_object(value: Option<&JsValue>) -> Result<Option<JsValue>, JsError> {
@@ -1571,7 +1760,9 @@ impl JsRuntime {
                     ),
                 );
             }
-            IntlValue::Segments { .. } | IntlValue::SegmentIterator { .. } => {
+            IntlValue::Locale(_)
+            | IntlValue::Segments { .. }
+            | IntlValue::SegmentIterator { .. } => {
                 return Err(JsError::type_error("Illegal invocation"));
             }
         }
@@ -1888,7 +2079,11 @@ impl Realm {
             self.intl_prototypes.insert(kind, prototype);
             let constructor =
                 self.allocate_host(Some(function_prototype), ObjectHost::IntlConstructor(kind));
-            self.install_function_metadata(constructor, kind.name(), 0);
+            self.install_function_metadata(
+                constructor,
+                kind.name(),
+                usize::from(kind == IntlKind::Locale),
+            );
             self.define_property(
                 constructor,
                 "prototype",
@@ -1901,16 +2096,18 @@ impl Realm {
             );
             let tag = format!("Intl.{}", kind.name());
             self.install_intl_tag(prototype, &tag);
-            self.install_intl_static(
-                constructor,
-                if kind == IntlKind::RelativeTimeFormat {
-                    IntlOp::RelativeSupportedLocalesOf
-                } else {
-                    IntlOp::SupportedLocalesOf
-                },
-                "supportedLocalesOf",
-                1,
-            );
+            if kind != IntlKind::Locale {
+                self.install_intl_static(
+                    constructor,
+                    if kind == IntlKind::RelativeTimeFormat {
+                        IntlOp::RelativeSupportedLocalesOf
+                    } else {
+                        IntlOp::SupportedLocalesOf
+                    },
+                    "supportedLocalesOf",
+                    1,
+                );
+            }
             self.install_intl_members(kind, prototype);
             self.define_property(
                 namespace,
@@ -1936,6 +2133,27 @@ impl Realm {
 
     fn install_intl_members(&mut self, kind: IntlKind, prototype: ObjectId) {
         match kind {
+            IntlKind::Locale => {
+                for name in [
+                    "baseName",
+                    "language",
+                    "script",
+                    "region",
+                    "variants",
+                    "calendar",
+                    "collation",
+                    "firstDayOfWeek",
+                    "hourCycle",
+                    "caseFirst",
+                    "numeric",
+                    "numberingSystem",
+                ] {
+                    self.install_intl_getter(prototype, IntlOp::LocaleGetter(name), name);
+                }
+                self.install_intl_method(prototype, IntlOp::LocaleToString, "toString", 0);
+                self.install_intl_method(prototype, IntlOp::LocaleMaximize, "maximize", 0);
+                self.install_intl_method(prototype, IntlOp::LocaleMinimize, "minimize", 0);
+            }
             IntlKind::Collator => {
                 self.install_intl_getter(prototype, IntlOp::CollatorCompare, "compare");
                 self.install_intl_method(prototype, IntlOp::ResolvedOptions, "resolvedOptions", 0);
@@ -2450,102 +2668,11 @@ fn segment_string(input: &JsString, granularity: Granularity) -> Vec<IntlSegment
     entries
 }
 
-/// Canonicalize one Unicode BCP 47 language tag. The parser is deliberately a
-/// structural one: it rejects malformed subtags and canonicalizes case, but
-/// does not carry the IANA registry's deprecated-tag replacements.
+/// Canonicalize and validate Unicode BCP47 identifiers using CLDR data.
 fn canonicalize_locale(raw: &str) -> Option<String> {
-    if raw.is_empty() {
-        return None;
-    }
-    let mut subtags = raw.split('-');
-    let language = subtags.next()?;
-    if !(2..=8).contains(&language.len())
-        || !language.bytes().all(|byte| byte.is_ascii_alphabetic())
-    {
-        return None;
-    }
-    let mut output = language.to_ascii_lowercase();
-    let rest: Vec<&str> = subtags.collect();
-    let mut index = 0;
-    if index < rest.len()
-        && rest[index].len() == 4
-        && rest[index].bytes().all(|b| b.is_ascii_alphabetic())
-    {
-        output.push('-');
-        output.push_str(&title_case(rest[index]));
-        index += 1;
-    }
-    if index < rest.len()
-        && ((rest[index].len() == 2 && rest[index].bytes().all(|b| b.is_ascii_alphabetic()))
-            || (rest[index].len() == 3 && rest[index].bytes().all(|b| b.is_ascii_digit())))
-    {
-        output.push('-');
-        output.push_str(&rest[index].to_ascii_uppercase());
-        index += 1;
-    }
-    let mut seen_extension = false;
-    let mut singletons = Vec::new();
-    let mut variants = Vec::new();
-    while index < rest.len() {
-        let tag = rest[index];
-        if tag.len() == 1 {
-            let singleton = tag.to_ascii_lowercase();
-            if !tag.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                || singletons.contains(&singleton)
-            {
-                return None;
-            }
-            singletons.push(singleton.clone());
-            output.push('-');
-            output.push_str(&singleton);
-            index += 1;
-            if singleton == "x" {
-                let mut count = 0;
-                while index < rest.len() {
-                    let private = rest[index];
-                    if private.is_empty()
-                        || private.len() > 8
-                        || !private.bytes().all(|byte| byte.is_ascii_alphanumeric())
-                    {
-                        return None;
-                    }
-                    output.push('-');
-                    output.push_str(&private.to_ascii_lowercase());
-                    index += 1;
-                    count += 1;
-                }
-                if count == 0 {
-                    return None;
-                }
-                break;
-            }
-            let start = index;
-            while index < rest.len()
-                && (2..=8).contains(&rest[index].len())
-                && rest[index].bytes().all(|byte| byte.is_ascii_alphanumeric())
-            {
-                output.push('-');
-                output.push_str(&rest[index].to_ascii_lowercase());
-                index += 1;
-            }
-            if index == start {
-                return None;
-            }
-            seen_extension = true;
-        } else if !seen_extension && is_variant(tag) {
-            let variant = tag.to_ascii_lowercase();
-            if variants.contains(&variant) {
-                return None;
-            }
-            output.push('-');
-            output.push_str(&variant);
-            variants.push(variant);
-            index += 1;
-        } else {
-            return None;
-        }
-    }
-    Some(output)
+    let mut tag = LocaleTag::parse(raw)?;
+    tag.canonicalize_base();
+    Some(tag.to_string())
 }
 
 fn is_variant(tag: &str) -> bool {
@@ -2587,6 +2714,49 @@ mod tests {
         ok(&format!(
             "try {{ {source}; 'no error' }} catch (e) {{ e.name }}"
         ))
+    }
+
+    #[test]
+    fn locale_canonicalization_and_identity() {
+        assert_eq!(
+            ok(
+                "Intl.getCanonicalLocales(['CMN-hANS-cn','sl-rozaj-biske-1994','de-u-kn-yes','en-t-iw']).join(',')"
+            ),
+            "zh-Hans-CN,sl-1994-biske-rozaj,de-u-kn,en-t-he"
+        );
+        assert_eq!(
+            error_name("Intl.getCanonicalLocales('abcd-US')"),
+            "RangeError"
+        );
+        assert_eq!(
+            error_name("Intl.getCanonicalLocales('en-t-de-1901-1901')"),
+            "RangeError"
+        );
+        assert_eq!(
+            error_name("Intl.getCanonicalLocales('en-u-x0-foo')"),
+            "RangeError"
+        );
+        assert_eq!(error_name("Intl.Locale('en')"), "TypeError");
+        assert_eq!(
+            ok("new Intl.Locale('zh').maximize().toString()"),
+            "zh-Hans-CN"
+        );
+        assert_eq!(
+            ok("new Intl.Locale('zh-Hans-CN').minimize().toString()"),
+            "zh"
+        );
+        assert_eq!(
+            ok("new Intl.Locale(new Intl.Locale('en-US'),{region:'gb',numeric:true}).toString()"),
+            "en-GB-u-kn"
+        );
+        assert_eq!(
+            ok("new Intl.Locale('zh-u-ca-islamicc').calendar"),
+            "islamic-civil"
+        );
+        assert_eq!(
+            ok("Intl.getCanonicalLocales(new Intl.Locale('en-gb'))[0]"),
+            "en-GB"
+        );
     }
 
     #[test]
