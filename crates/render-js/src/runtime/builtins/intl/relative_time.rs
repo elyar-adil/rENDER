@@ -124,28 +124,7 @@ pub(crate) struct RelativeOptions {
 /// Decimal numbering systems with a genuine positional digit mapping.
 /// Algorithmic systems are not advertised as supported.
 pub(super) fn numbering_digits(numbering: &str) -> Option<&'static str> {
-    Some(match numbering {
-        "latn" => "0123456789",
-        "arab" => "٠١٢٣٤٥٦٧٨٩",
-        "arabext" => "۰۱۲۳۴۵۶۷۸۹",
-        "beng" => "০১২৩৪৫৬৭৮৯",
-        "deva" => "०१२३४५६७८९",
-        "fullwide" => "０１２３４５６７８９",
-        "gujr" => "૦૧૨૩૪૫૬૭૮૯",
-        "guru" => "੦੧੨੩੪੫੬੭੮੯",
-        "hanidec" => "〇一二三四五六七八九",
-        "khmr" => "០១២៣៤៥៦៧៨៩",
-        "knda" => "೦೧೨೩೪೫೬೭೮೯",
-        "laoo" => "໐໑໒໓໔໕໖໗໘໙",
-        "mlym" => "൦൧൨൩൪൫൬൭൮൯",
-        "mymr" => "၀၁၂၃၄၅၆၇၈၉",
-        "orya" => "୦୧୨୩୪୫୬୭୮୯",
-        "tamldec" => "௦௧௨௩௪௫௬௭௮௯",
-        "telu" => "౦౧౨౩౪౫౬౭౮౯",
-        "thai" => "๐๑๒๓๔๕๖๗๘๙",
-        "tibt" => "༠༡༢༣༤༥༦༧༨༩",
-        _ => return None,
-    })
+    super::unit_format::numbering_digits(numbering)
 }
 
 /// The Unicode locale extension's numbering system keyword, if present.
@@ -341,6 +320,7 @@ pub(super) fn parts(
         compact_default_rounding: false,
         currency_display: CurrencyDisplay::Symbol,
         sign_display: SignDisplay::Never,
+        truncate: false,
     };
     let mut parts = number_format_parts(&num, value.abs());
     let one = parts.len() == 1 && parts[0].0 == "integer" && parts[0].1 == "1";

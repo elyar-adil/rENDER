@@ -21,6 +21,33 @@ pub(super) const SORT_COLLATIONS: &[&str] = &[
     "stroke", "trad", "unihan", "zhuyin",
 ];
 
+/// Global sort collations whose exact tailoring is actually present in ICU.
+/// Probe the ISO 639 two-letter language space rather than asserting that a
+/// syntactically valid BCP47 type is a supported collation.
+pub(super) fn available_collations() -> &'static [&'static str] {
+    static AVAILABLE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    AVAILABLE.get_or_init(|| {
+        let mut locales = Vec::new();
+        for a in b'a'..=b'z' {
+            for b in b'a'..=b'z' {
+                let locale = String::from_utf8(vec![a, b]).expect("ASCII language");
+                if let Some(base) = match_locale(&locale) {
+                    locales.push(base);
+                }
+            }
+        }
+        SORT_COLLATIONS
+            .iter()
+            .copied()
+            .filter(|kind| {
+                locales
+                    .iter()
+                    .any(|locale| supports_collation(locale, kind))
+            })
+            .collect()
+    })
+}
+
 /// Locale matching includes CLDR locales whose correct collation is inherited
 /// from the Unicode root, not just those with a non-root collation tailoring.
 /// The list pattern locale data provides the available CLDR language set.

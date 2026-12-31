@@ -343,13 +343,11 @@ impl JsRuntime {
                     crate::runtime::convert::format_precision(value, precision as usize).into(),
                 ))
             }
-            // ECMA-262 21.1.3.4 `toLocaleString`: without locale data the
-            // implementation-defined form is `Number::toString`.
+            // ECMA-402 Number.prototype.toLocaleString uses the actual
+            // NumberFormat options rather than an unlocalized Number string.
             NativeFunction::NumToLocaleString => {
                 let value = self.this_number_value(receiver)?;
-                Ok(JsValue::String(
-                    crate::value::number_to_string(value).into(),
-                ))
+                self.intl_number_to_locale_string(dom, value, arguments)
             }
             // ECMA-262 21.1.3.6: an absent or `undefined` radix means 10, and
             // anything outside 2..=36 is a `RangeError`.
