@@ -216,27 +216,47 @@ impl<'a> Solver<'a> {
         }
         let mut resolved = Vec::with_capacity(tracks.len());
         for track in &tracks {
-            resolved.push(match track {
-                GridTrack::Breadth(GridTrackBreadth::Auto) => TrackSizing::Auto { minimum: 0.0 },
+            let allowed = match track {
+                GridTrack::Breadth(
+                    GridTrackBreadth::Auto
+                    | GridTrackBreadth::MinContent
+                    | GridTrackBreadth::MaxContent,
+                ) => true,
                 GridTrack::Breadth(GridTrackBreadth::LengthPercentage(value)) => {
-                    TrackSizing::Fixed(self.resolve_grid_length(
-                        value,
-                        None,
-                        "grid-template-columns",
-                        source,
-                    )?)
+                    !length_depends_on_percentage(value)
                 }
-                _ => return None,
-            });
+                GridTrack::MinMax {
+                    minimum,
+                    maximum:
+                        GridTrackBreadth::Auto
+                        | GridTrackBreadth::MinContent
+                        | GridTrackBreadth::MaxContent,
+                } => !length_depends_on_percentage(minimum),
+                _ => false,
+            };
+            if !allowed {
+                return None;
+            }
+            resolved.push(self.resolve_grid_track(track, None, "grid-template-columns", source));
         }
         let count = resolved.len();
         let mut widths = vec![0.0_f32; count];
         for (index, child) in children.into_iter().enumerate() {
             let column = index % count;
-            if matches!(resolved[column], TrackSizing::Auto { .. }) {
-                widths[column] =
-                    widths[column].max(self.block_intrinsic_width(&[child], minimum, 0));
-            }
+            let measurement_minimum = match resolved[column] {
+                // A definite minmax() minimum is the min-content size
+                // of the track even when its growth limit is intrinsic.
+                TrackSizing::AutoFixedMinimum { .. }
+                | TrackSizing::Content {
+                    fixed_minimum: true,
+                    ..
+                } if minimum => continue,
+                TrackSizing::Auto { .. } | TrackSizing::AutoFixedMinimum { .. } => minimum,
+                TrackSizing::Content { min_content, .. } => min_content,
+                _ => continue,
+            };
+            widths[column] =
+                widths[column].max(self.block_intrinsic_width(&[child], measurement_minimum, 0));
         }
         let gap = self.resolve_gap(style, "column-gap", 0.0, source);
         Some(size_axis(&resolved, None, gap, &widths, false).extent())
@@ -522,12 +542,35 @@ impl<'a> Solver<'a> {
             let Some((row, column)) = *placement else {
                 continue;
             };
-            let (preferred, minimum) = self.grid_item_outer_width_contributions(
-                spec.node,
-                containing.size.width,
-                item_trim(spec, row, column),
-                container_rtl,
-            );
+            let trim = item_trim(spec, row, column);
+            let (preferred, minimum) = if spec.column_span == 1 {
+                if let TrackSizing::Content { min_content, .. } = columns[column] {
+                    // Intrinsic keyword tracks use the matching outer
+                    // contribution, including definite width, margins and
+                    // box-sizing. The track's own minimum controls shrink.
+                    let value = self.grid_content_track_contribution(
+                        spec.node,
+                        min_content,
+                        trim,
+                        container_rtl,
+                    );
+                    (value, value)
+                } else {
+                    self.grid_item_outer_width_contributions(
+                        spec.node,
+                        containing.size.width,
+                        trim,
+                        container_rtl,
+                    )
+                }
+            } else {
+                self.grid_item_outer_width_contributions(
+                    spec.node,
+                    containing.size.width,
+                    trim,
+                    container_rtl,
+                )
+            };
             has_separate_minimum |= minimum < preferred;
             let column_end = column.saturating_add(spec.column_span);
             for (contributions, contribution) in [
@@ -784,7 +827,11 @@ impl<'a> Solver<'a> {
             && rows.iter().all(|r| {
                 matches!(
                     r,
-                    TrackSizing::Fixed(_) | TrackSizing::Collapsed | TrackSizing::Auto { .. }
+                    TrackSizing::Fixed(_)
+                        | TrackSizing::Collapsed
+                        | TrackSizing::Auto { .. }
+                        | TrackSizing::AutoFixedMinimum { .. }
+                        | TrackSizing::Content { .. }
                 )
             });
         let cyclic_gap = specified_height.is_none()
@@ -1288,19 +1335,39 @@ impl<'a> Solver<'a> {
                 factor: *factor,
             },
             GridTrack::Breadth(GridTrackBreadth::Auto) => TrackSizing::Auto { minimum: 0.0 },
+            GridTrack::Breadth(GridTrackBreadth::MinContent | GridTrackBreadth::MaxContent) => {
+                TrackSizing::Content {
+                    minimum: 0.0,
+                    min_content: matches!(track, GridTrack::Breadth(GridTrackBreadth::MinContent)),
+                    fixed_minimum: false,
+                }
+            }
             GridTrack::Breadth(GridTrackBreadth::LengthPercentage(value)) => self
                 .resolve_grid_length(value, available, property, source)
                 .map_or(TrackSizing::Intrinsic { minimum: 0.0 }, TrackSizing::Fixed),
             GridTrack::MinMax { minimum, maximum } => {
-                let minimum = self
-                    .resolve_grid_length(minimum, available, property, source)
-                    .unwrap_or(0.0);
+                let resolved_minimum =
+                    self.resolve_grid_length(minimum, available, property, source);
+                let minimum = resolved_minimum.unwrap_or(0.0);
                 match maximum {
                     GridTrackBreadth::Fraction(factor) => TrackSizing::Flexible {
                         minimum,
                         factor: *factor,
                     },
-                    GridTrackBreadth::Auto => TrackSizing::Auto { minimum },
+                    GridTrackBreadth::Auto => {
+                        if resolved_minimum.is_some() {
+                            TrackSizing::AutoFixedMinimum { minimum }
+                        } else {
+                            TrackSizing::Auto { minimum }
+                        }
+                    }
+                    GridTrackBreadth::MinContent | GridTrackBreadth::MaxContent => {
+                        TrackSizing::Content {
+                            minimum,
+                            min_content: matches!(maximum, GridTrackBreadth::MinContent),
+                            fixed_minimum: resolved_minimum.is_some(),
+                        }
+                    }
                     GridTrackBreadth::LengthPercentage(maximum) => self
                         .resolve_grid_length(maximum, available, property, source)
                         .map_or(TrackSizing::Intrinsic { minimum }, |maximum| {
@@ -1367,6 +1434,24 @@ impl<'a> Solver<'a> {
         .filter(|(edge, _)| !trim.contains(*edge))
         .map(|(_, name)| self.resolve_edge(style, name, basis, source))
         .sum()
+    }
+
+    fn grid_content_track_contribution(
+        &mut self,
+        node: FormattingNodeId,
+        minimum: bool,
+        trim: MarginTrim,
+        rtl: bool,
+    ) -> f32 {
+        let width = self.block_intrinsic_width(&[node], minimum, 0);
+        if trim == MarginTrim::default() {
+            return width;
+        }
+        let source = self.formatting.get(node).and_then(|entry| entry.source);
+        let style = self.grid_item_style(node);
+        let trimmed = self.grid_inline_margins(style, 0.0, source, MarginTrim::default(), rtl)
+            - self.grid_inline_margins(style, 0.0, source, trim, rtl);
+        (width - trimmed).max(0.0)
     }
 
     /// Track preferred and minimum outer contributions. Keep the existing

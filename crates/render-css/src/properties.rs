@@ -1641,6 +1641,8 @@ pub enum GridTrack {
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridTrackBreadth {
     Auto,
+    MinContent,
+    MaxContent,
     LengthPercentage(LengthPercentage),
     Fraction(f32),
 }
@@ -2270,6 +2272,8 @@ impl GridTrackBreadth {
     fn to_css(&self) -> String {
         match self {
             Self::Auto => "auto".to_owned(),
+            Self::MinContent => "min-content".to_owned(),
+            Self::MaxContent => "max-content".to_owned(),
             Self::LengthPercentage(value) => value.to_css(),
             Self::Fraction(value) => format_number_unit(*value, "fr"),
         }
@@ -5406,6 +5410,16 @@ fn parse_grid_track_breadth<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, Gri
         .is_ok()
     {
         Ok(GridTrackBreadth::Auto)
+    } else if input
+        .try_parse(|candidate| candidate.expect_ident_matching("min-content"))
+        .is_ok()
+    {
+        Ok(GridTrackBreadth::MinContent)
+    } else if input
+        .try_parse(|candidate| candidate.expect_ident_matching("max-content"))
+        .is_ok()
+    {
+        Ok(GridTrackBreadth::MaxContent)
     } else if let Ok(fraction) = input.try_parse(parse_grid_fraction) {
         Ok(GridTrackBreadth::Fraction(fraction))
     } else {
@@ -6707,6 +6721,36 @@ mod tests {
     fn accepts_legacy_flex_display_values_used_by_163() {
         for value in ["-webkit-box", "-webkit-flex", "-ms-flexbox"] {
             assert_eq!(parse("display", value).to_css(), "flex", "{value}");
+        }
+    }
+
+    #[test]
+    fn parses_intrinsic_grid_track_breadths_and_fixed_minmax() {
+        for (css, expected) in [
+            (
+                "max-content minmax(0,auto)",
+                "max-content minmax(0px, auto)",
+            ),
+            ("min-content max-content", "min-content max-content"),
+            ("minmax(20px,min-content)", "minmax(20px, min-content)"),
+            (
+                "repeat(2,minmax(0,max-content))",
+                "minmax(0px, max-content) minmax(0px, max-content)",
+            ),
+        ] {
+            assert_eq!(parse("grid-template-columns", css).to_css(), expected);
+        }
+        for css in [
+            "repeat(auto-fit,max-content)",
+            "minmax(1fr,max-content)",
+            "min-content 1foo",
+        ] {
+            assert!(
+                parse_typed_property("grid-template-columns", css)
+                    .unwrap()
+                    .is_err(),
+                "{css}"
+            );
         }
     }
 

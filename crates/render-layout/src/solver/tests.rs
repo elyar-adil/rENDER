@@ -5932,3 +5932,70 @@ fn grid_auto_flow_shorthand_cycles_implicit_rows_and_columns_and_resets_subprope
         }
     }
 }
+
+#[test]
+fn intrinsic_max_content_track_preserves_narrow_column_inside_flex_grid() {
+    for width in [340_f32, 50.] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=outer><div id=grid><div id=a><div id=icon></div></div><div id=b><div id=text></div></div></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#outer{{display:flex;width:{width}px;height:52px}}#grid{{display:grid;width:100%;height:100%;grid-template-columns:max-content minmax(0,auto);min-width:max-content;flex-shrink:0}}#icon{{width:8px;height:20px}}#text{{width:100px;height:18px}}"
+            ),
+            800.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        // min-width:max-content overrides the smaller flex width: 8 + 100.
+        let used = width.max(108.);
+        assert_eq!(rect("#grid"), PhysicalRect::new(0., 0., used, 52.));
+        assert_eq!(rect("#a"), PhysicalRect::new(0., 0., 8., 52.));
+        assert_eq!(rect("#b"), PhysicalRect::new(8., 0., used - 8., 52.));
+    }
+}
+
+#[test]
+fn intrinsic_grid_track_keywords_match_min_max_content_and_fixed_minimum_growth() {
+    for (track, grid_width, item_width) in [
+        ("min-content", 120., 40.),
+        ("max-content", 120., 70.),
+        ("max-content", 40., 70.),
+        ("minmax(0,auto)", 40., 40.),
+        ("minmax(0,auto)", 120., 120.),
+        ("minmax(0,min-content)", 120., 40.),
+        ("minmax(0,max-content)", 120., 70.),
+        ("minmax(0,max-content)", 40., 40.),
+        ("minmax(30px,max-content)", 20., 30.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=item><span id=a></span><wbr><span id=b></span></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:{grid_width}px;grid-template-columns:{track}}}span{{display:inline-block;height:10px}}#a{{width:30px}}#b{{width:40px}}"
+            ),
+            300.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        assert_eq!(rect("#grid").size.width, grid_width, "{track}");
+        assert_eq!(rect("#item").size.width, item_width, "{track} {grid_width}");
+    }
+}
+
+#[test]
+fn intrinsic_grid_tracks_contribute_to_shrink_to_fit_width() {
+    for (track, expected) in [
+        ("min-content", 40.),
+        ("max-content", 70.),
+        ("minmax(0,auto)", 40.),
+        ("minmax(0,min-content)", 40.),
+        ("minmax(0,max-content)", 40.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=outer><div id=grid><div id=item><span id=a></span><wbr><span id=b></span></div></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#outer{{width:40px}}#grid{{display:inline-grid;grid-template-columns:{track}}}span{{display:inline-block;height:10px}}#a{{width:30px}}#b{{width:40px}}"
+            ),
+            300.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        assert_eq!(rect("#grid").size.width, expected, "{track}");
+        assert_eq!(rect("#item").size.width, expected, "{track}");
+    }
+}
