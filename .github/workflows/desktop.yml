@@ -6,6 +6,9 @@ on:
     tags: ['v*']
     paths:
       - '.github/workflows/desktop.yml'
+      - '.github/workflows/new-year-preview.yml'
+      - 'tools/prepare_preview_assets.py'
+      - 'tools/test_prepare_preview_assets.py'
       - 'tools/package_desktop.py'
       - 'tools/test_package_desktop.py'
       - 'tools/test_macos_cjk_fonts.py'

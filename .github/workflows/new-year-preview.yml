@@ -61,8 +61,9 @@ jobs:
           set -euo pipefail
           test "$(date +%F)" = 2027-01-01
           # Never reuse, overwrite, or silently change an existing release/tag.
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "Release already exists; inspect it rather than overwrite it." >&2
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > release-list.json
+          if jq -e --arg tag "$TAG" 'flatten | any(.tag_name == $tag)' release-list.json >/dev/null; then
+            echo "Release already exists (including a draft); inspect it rather than overwrite it." >&2
             exit 1
           fi
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
@@ -77,9 +78,15 @@ jobs:
             echo "This remains an engineering preview, not a claim of full browser compatibility, Chrome-beating performance, 120 Hz scrolling or 4K playback on all sites. Complex pages, modern JavaScript/Web APIs, media and GPU coverage still require work."
           } > release-notes.txt
           gh release create "$TAG" verified-release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "rENDER 0.1.0 Preview 5" --notes-file release-notes.txt --draft --prerelease --latest=false
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq .assets > remote-assets.json
+          # Drafts need not be addressable through the published-by-tag API.
+          # Resolve the draft by repository release ID, then verify that exact
+          # draft and its complete uploaded asset metadata.
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > release-list.json
+          release_id="$(jq -er --arg tag "$TAG" --arg sha "$GITHUB_SHA" '[flatten[] | select(.tag_name==$tag and .draft==true and .target_commitish==$sha)] | select(length==1) | .[0].id' release-list.json)"
+          gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > draft-release.json
+          jq -e --arg sha "$GITHUB_SHA" --arg tag "$TAG" '.target_commitish==$sha and .tag_name==$tag and .draft==true and .prerelease==true' draft-release.json
+          jq .assets draft-release.json > remote-assets.json
           python tools/prepare_preview_assets.py --out verified-release --remote-assets remote-assets.json
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.target_commitish' | grep -Fx "$GITHUB_SHA"
           test "$(date +%F)" = 2027-01-01
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
           gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,publishedAt,url
