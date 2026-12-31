@@ -30,23 +30,49 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Enforce date and exact tested main revision
         shell: bash
         run: |
           set -euo pipefail
           test "$(date +%F)" = 2027-01-01
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          # Normally publish exactly the branch source. If the newest main has
+          # a red gate, an explicit, single-file plan commit may select an
+          # earlier verified main ancestor. A workflow never releases the plan
+          # commit itself, and never turns a failed run into a pass.
+          release_sha="$GITHUB_SHA"
+          if test -f release-target.txt; then
+            test "$(git diff-tree --no-commit-id --name-only -r HEAD)" = release-target.txt
+            test "$(git diff-tree --no-commit-id --diff-filter=A --name-only -r HEAD)" = release-target.txt
+            parent="$(git rev-parse HEAD^)"
+            parent_status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$parent...main" --jq .status)"
+            test "$parent_status" = identical || test "$parent_status" = ahead
+            release_sha="$(cat release-target.txt)"
+            [[ "$release_sha" =~ ^[a-f0-9]{40}$ ]]
+            ancestor_status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$release_sha...$parent" --jq .status)"
+            test "$ancestor_status" = identical || test "$ancestor_status" = ahead
+          fi
           # The explicitly selected source must be part of the owner's main.
-          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$GITHUB_SHA...main" --jq .status)"
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$release_sha...main" --jq .status)"
           test "$status" = identical || test "$status" = ahead
           for workflow in rust.yml perf.yml real-site-compat.yml desktop.yml; do
-            runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --branch main --event push --commit "$GITHUB_SHA" --limit 10 --json databaseId,headSha,status,conclusion,createdAt)"
-            run="$(jq -ce --arg sha "$GITHUB_SHA" '[.[]|select(.headSha==$sha)]|sort_by(.createdAt)|last|select(.status=="completed" and .conclusion=="success")' <<<"$runs")"
+            runs="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$workflow" --branch main --event push --commit "$release_sha" --limit 10 --json databaseId,headSha,status,conclusion,createdAt)"
+            run="$(jq -ce --arg sha "$release_sha" '[.[]|select(.headSha==$sha)]|sort_by(.createdAt)|last|select(.status=="completed" and .conclusion=="success")' <<<"$runs")"
             echo "$workflow exact successful run: $(jq -r .databaseId <<<"$run")"
             if test "$workflow" = desktop.yml; then
               echo "DESKTOP_RUN=$(jq -r .databaseId <<<"$run")" >> "$GITHUB_ENV"
             fi
           done
+          gh api "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$release_sha" --jq .content | base64 -d > selected-Cargo.toml
+          python - <<'PY'
+          import tomllib
+          from pathlib import Path
+          def version(path):
+              return tomllib.loads(Path(path).read_text())["workspace"]["package"]["version"]
+          assert version("selected-Cargo.toml") == version("Cargo.toml") == "0.1.0"
+          PY
+          echo "RELEASE_SHA=$release_sha" >> "$GITHUB_ENV"
       - name: Test and verify four exact native artifact sets
         shell: bash
         run: |
@@ -73,18 +99,18 @@ jobs:
           {
             echo "New Year engineering preview of rENDER."
             echo
-            echo "Exact source: $GITHUB_SHA. Rust Core, WPT, Test262, renderer performance and real-site compatibility gates passed for this revision. Native desktop packages were built and smoke-tested on Windows x64, Linux x64, macOS Intel and Apple Silicon. SHA256SUMS.txt covers every downloadable package."
+            echo "Exact source: $RELEASE_SHA. The repository’s Rust Core, selected WPT and pinned Test262 regression gates, renderer performance and real-site compatibility gates passed for this revision. These gate results are not full standards-conformance percentages. Native desktop packages were built and smoke-tested on Windows x64, Linux x64, macOS Intel and Apple Silicon. SHA256SUMS.txt covers every downloadable package."
             echo
             echo "This remains an engineering preview, not a claim of full browser compatibility, Chrome-beating performance, 120 Hz scrolling or 4K playback on all sites. Complex pages, modern JavaScript/Web APIs, media and GPU coverage still require work."
           } > release-notes.txt
-          gh release create "$TAG" verified-release/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "rENDER 0.1.0 Preview 5" --notes-file release-notes.txt --draft --prerelease --latest=false
+          gh release create "$TAG" verified-release/* --repo "$GITHUB_REPOSITORY" --target "$RELEASE_SHA" --title "rENDER 0.1.0 Preview 5" --notes-file release-notes.txt --draft --prerelease --latest=false
           # Drafts need not be addressable through the published-by-tag API.
           # Resolve the draft by repository release ID, then verify that exact
           # draft and its complete uploaded asset metadata.
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > release-list.json
-          release_id="$(jq -er --arg tag "$TAG" --arg sha "$GITHUB_SHA" '[flatten[] | select(.tag_name==$tag and .draft==true and .target_commitish==$sha)] | select(length==1) | .[0].id' release-list.json)"
+          release_id="$(jq -er --arg tag "$TAG" --arg sha "$RELEASE_SHA" '[flatten[] | select(.tag_name==$tag and .draft==true and .target_commitish==$sha)] | select(length==1) | .[0].id' release-list.json)"
           gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > draft-release.json
-          jq -e --arg sha "$GITHUB_SHA" --arg tag "$TAG" '.target_commitish==$sha and .tag_name==$tag and .draft==true and .prerelease==true' draft-release.json
+          jq -e --arg sha "$RELEASE_SHA" --arg tag "$TAG" '.target_commitish==$sha and .tag_name==$tag and .draft==true and .prerelease==true' draft-release.json
           jq .assets draft-release.json > remote-assets.json
           python tools/prepare_preview_assets.py --out verified-release --remote-assets remote-assets.json
           test "$(date +%F)" = 2027-01-01
