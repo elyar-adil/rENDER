@@ -1,6 +1,7 @@
 """Reduced, platform-independent tests for desktop artifact verification."""
 
 import os
+import json
 import plistlib
 import shutil
 import struct
@@ -12,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from package_desktop import (
-    APP_ID, ICON_DIR, ICON_SIZES, check_arch, icon_png_dimensions, png_patch, png_window_corners, macos_outer_window_smoke, png_window_content, window_content_ready,
+    APP_ID, ICON_DIR, ICON_SIZES, check_arch, collect_notices, icon_png_dimensions, png_patch, png_window_corners, macos_outer_window_smoke, png_window_content, window_content_ready,
     smoke_environment, verify_linux_icons, verify_mac_icon, write_portable_zip,
 )
 
@@ -47,6 +48,21 @@ def rgba_window_png(path, rounded):
 
 
 class PackagingChecks(unittest.TestCase):
+    def test_cldr_data_notice_is_packaged(self):
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder)
+            metadata = work / "metadata.json"
+            metadata.write_text(json.dumps({
+                "packages": [{"name": "render-browser", "id": "browser"}],
+                "resolve": {"nodes": [{"id": "browser", "deps": []}]},
+                "workspace_members": ["browser"],
+            }))
+            destination = work / "package"
+            destination.mkdir()
+            collect_notices(destination, metadata)
+            self.assertIn("UNICODE LICENSE V3", (destination / "third-party-notices" /
+                          "cldr-bcp47-48" / "LICENSE").read_text())
+
     def test_outer_window_corner_mask_checks_real_alpha(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "window.png"

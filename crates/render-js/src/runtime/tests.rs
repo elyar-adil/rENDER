@@ -10545,3 +10545,46 @@ fn synthetic_event_listener_exception_preserves_the_callers_lexical_scope_and_er
         JsValue::Boolean(true)
     );
 }
+
+#[test]
+fn float16_typed_array_uses_binary16_rounding_and_shared_buffer_bytes() {
+    let value = evaluate_script(
+        r#"
+        const a = new Float16Array([2049, 2051, -0, 2 ** -24, 2 ** -25, 65520, NaN]);
+        const raw = new Uint16Array(a.buffer);
+        const view = new DataView(a.buffer);
+        const expected = [2048, 2052, -0, 2 ** -24, 0, Infinity, NaN];
+        let ok = a.length === 7 && a.byteLength === 14 &&
+            Float16Array.BYTES_PER_ELEMENT === 2 &&
+            Object.prototype.toString.call(a) === '[object Float16Array]';
+        for (let i = 0; i < a.length; ++i) {
+            ok = ok && Object.is(a[i], expected[i]) &&
+                 Object.is(view.getFloat16(i * 2, true), expected[i]);
+        }
+        ok = ok && raw[2] === 0x8000 && raw[3] === 1 && raw[5] === 0x7c00;
+        raw[0] = 0x7e01;
+        const copied = new Uint16Array(a.slice(0).buffer);
+        ok = ok && copied[0] === 0x7e01;
+        try { Atomics.load(a, 0); ok = false; } catch (e) { ok = ok && e instanceof TypeError; }
+        ok
+        "#,
+    );
+    assert_eq!(value, JsValue::Boolean(true));
+}
+
+#[test]
+fn math_f16round_preserves_signed_zero_and_rounds_ties_to_even() {
+    let value = evaluate_script(
+        r#"
+        Math.f16round.length === 1 &&
+        Math.f16round.name === 'f16round' &&
+        Math.f16round({valueOf: () => 2049}) === 2048 &&
+        Math.f16round(2051) === 2052 &&
+        Math.f16round(65519.99) === 65504 &&
+        Math.f16round(65520) === Infinity &&
+        Object.is(Math.f16round(-(2 ** -25)), -0) &&
+        Number.isNaN(Math.f16round(NaN))
+        "#,
+    );
+    assert_eq!(value, JsValue::Boolean(true));
+}

@@ -87,6 +87,12 @@ def collect_notices(destination, metadata):
     shutil.copy2(ROOT / "LICENSE", destination / "LICENSE")
     notices = destination / "third-party-notices"
     notices.mkdir()
+    # Locale identity also embeds a generated subset of the CLDR 48 BCP47
+    # alias data alongside (but separate from) ICU4X's packaged data.
+    locale_data = notices / "cldr-bcp47-48"
+    locale_data.mkdir()
+    shutil.copy2(ROOT / "crates/render-js/src/runtime/builtins/intl/locale_aliases.LICENSE",
+                 locale_data / "LICENSE")
     data = json.loads(metadata.read_text(encoding="utf-8"))
     by_id = {pkg["id"]: pkg for pkg in data["packages"]}
     # Only packages reachable from the browser target's normal dependency graph.
