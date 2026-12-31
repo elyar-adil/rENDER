@@ -53,6 +53,8 @@ pub struct ScrollportGeometry {
     pub y_mode: ScrollAxisMode,
     /// Both axes clip locally (not propagated to viewport).
     pub clips_content: bool,
+    /// CSS overflow is applied at the viewport, not at this element.
+    pub overflow_propagated: bool,
     /// The padding box in document space. Content is painted only inside it and
     /// the scroll offset moves the content within it.
     pub clip: PhysicalRect,

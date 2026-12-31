@@ -1502,12 +1502,21 @@ impl<'a> Builder<'a> {
         // would crop absolutely positioned descendants that are only *statically*
         // placed inside it (a transformed button beside a form field is the
         // common case). The real ancestor with `overflow` still clips them.
+        // CSS Overflow 3 viewport propagation gives root/body overflow a
+        // used value of visible on the element. The viewport already clips
+        // the raster output. A padding-box clip on a zero-height body would
+        // otherwise erase out-of-flow children visible in the viewport.
+        // Explicit paint containment remains independent.
+        let overflow_propagated = fragments
+            .scrollport(id)
+            .is_some_and(|port| port.overflow_propagated);
         let overflow_clip = match (&fragment.kind, style) {
             (FragmentKind::Box(geometry), Some(style)) if fragment.source.is_some() => {
                 let mut clip_geometry = (*geometry).clone();
                 clip_geometry.content_rect =
                     self.recovered_content_rect(fragment, geometry, Some(style));
-                if let Some(shape) = overflow_clip_shape(&clip_geometry, style) {
+                if let Some(shape) = overflow_clip_shape(&clip_geometry, style, overflow_propagated)
+                {
                     let rect = clip_shape_rect(shape);
                     self.push(
                         fragment,
@@ -2899,6 +2908,7 @@ impl<'a> Builder<'a> {
 fn overflow_clip_shape(
     geometry: &crate::layout::BoxGeometry,
     style: &ComputedStyle,
+    overflow_propagated: bool,
 ) -> Option<ClipShape> {
     let clips_x = matches!(
         style.typed("overflow-x"),
@@ -2910,7 +2920,7 @@ fn overflow_clip_shape(
         Some(TypedPropertyValue::Overflow(value))
             if !matches!(value, Overflow::Visible)
     );
-    if clips_x || clips_y || has_paint_containment(Some(style)) {
+    if (!overflow_propagated && (clips_x || clips_y)) || has_paint_containment(Some(style)) {
         let rect = geometry.padding_rect();
         let radii = inset_corner_radii(
             corner_radii(Some(style), geometry.border_rect()),

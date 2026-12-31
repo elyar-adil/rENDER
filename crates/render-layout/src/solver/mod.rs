@@ -681,6 +681,15 @@ struct Solver<'a> {
 }
 
 #[derive(Clone, Copy)]
+struct ScrollportMode {
+    mode: ClipMode,
+    x_mode: ScrollAxisMode,
+    y_mode: ScrollAxisMode,
+    clips_content: bool,
+    overflow_propagated: bool,
+}
+
+#[derive(Clone, Copy)]
 struct FixedRelocation {
     containing: Option<FragmentId>,
     static_x: bool,
@@ -1261,16 +1270,49 @@ impl Solver<'_> {
         ) {
             return true;
         }
-        let is_body = matches!(
-            self.dom.node(source).map(Node::kind),
-            Some(NodeKind::Element(element)) if element.local_name == "body"
-        );
+        use render_css::container::ContainerType;
+        use render_css::properties::{ContentVisibility, Display, DisplayBox, TypedPropertyValue};
+        use render_dom::Namespace;
+        let html_element = |node, name: &str| {
+            matches!(self.dom.node(node).map(Node::kind),
+                Some(NodeKind::Element(element))
+                    if element.namespace == Namespace::Html && element.local_name == name)
+        };
         let parent_is_root = self
             .dom
             .parent(parent)
             .and_then(|grandparent| self.dom.node(grandparent))
             .is_some_and(|node| matches!(node.kind(), NodeKind::Document));
-        if !(is_body && parent_is_root) {
+        if !(parent_is_root && html_element(parent, "html") && html_element(source, "body")) {
+            return false;
+        }
+        let first_body = self
+            .dom
+            .children(parent)
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .find(|&child| {
+                html_element(child, "body")
+                    && !matches!(
+                        self.styles.get(&child).and_then(|s| s.typed("display")),
+                        Some(TypedPropertyValue::Display(Display::Box(DisplayBox::None)))
+                    )
+            });
+        // CSS Containment 2 disables body-to-viewport propagation when
+        // containment is active on either HTML element.
+        let contained = |node| {
+            let style = self.styles.get(&node);
+            !block::declared_containment(style).is_none()
+                || style.is_some_and(|s| ContainerType::from_style(s) != ContainerType::Normal)
+                || matches!(
+                    style.and_then(|s| s.typed("content-visibility")),
+                    Some(TypedPropertyValue::ContentVisibility(
+                        ContentVisibility::Auto | ContentVisibility::Hidden
+                    ))
+                )
+        };
+        if first_body != Some(source) || contained(parent) || contained(source) {
             return false;
         }
         let (x, y) = block::overflow_axes(self.styles.get(&parent));
@@ -1340,9 +1382,7 @@ impl Solver<'_> {
     /// nearest clipping descendant. The reach of a box is the end direction only,
     /// since overflow past the start edge is clipped away rather than scrollable
     /// to.
-    fn scrollport_modes(
-        &self,
-    ) -> BTreeMap<FragmentId, (ClipMode, ScrollAxisMode, ScrollAxisMode, bool)> {
+    fn scrollport_modes(&self) -> BTreeMap<FragmentId, ScrollportMode> {
         use render_css::properties::Overflow;
         self.clipping_boxes
             .iter()
@@ -1363,8 +1403,18 @@ impl Solver<'_> {
                 };
                 let clips_content = !propagated
                     && (cross_normalizes || (x != Overflow::Visible && y != Overflow::Visible));
-                block::overflow_clip_mode(style)
-                    .map(|mode| (*fragment, (mode, axis(x), axis(y), clips_content)))
+                block::overflow_clip_mode(style).map(|mode| {
+                    (
+                        *fragment,
+                        ScrollportMode {
+                            mode,
+                            x_mode: axis(x),
+                            y_mode: axis(y),
+                            clips_content,
+                            overflow_propagated: propagated,
+                        },
+                    )
+                })
             })
             .collect()
     }
@@ -1421,7 +1471,14 @@ impl Solver<'_> {
                     entry.2.width = entry.2.width.max(right - entry.1.origin.x);
                     entry.2.height = entry.2.height.max(bottom - entry.1.origin.y);
                 }
-                if let Some((mode, x_mode, y_mode, clips_content)) = modes.get(&id).copied() {
+                if let Some(ScrollportMode {
+                    mode,
+                    x_mode,
+                    y_mode,
+                    clips_content,
+                    overflow_propagated,
+                }) = modes.get(&id).copied()
+                {
                     let clip = match &fragment.kind {
                         FragmentKind::Box(geometry) => geometry.padding_rect(),
                         FragmentKind::Text(_) => fragment.rect,
@@ -1433,6 +1490,7 @@ impl Solver<'_> {
                             x_mode,
                             y_mode,
                             clips_content,
+                            overflow_propagated,
                             clip,
                             scrollable: clip.size,
                         },

@@ -393,3 +393,87 @@ fn clipped_second_hot_row_does_not_leak_its_badge() {
         "no badge pixel may leak into the clipped row"
     );
 }
+
+// The body may have no in-flow height while all visible content is
+// positioned. Viewport propagation must not give the body a zero-height
+// padding-box clip. Nested overflow and root-controlled body overflow still
+// clip in their ordinary containing block.
+#[test]
+fn viewport_overflow_does_not_clip_zero_height_body_to_its_padding_box() {
+    for style in [
+        "html{overflow:visible} body{overflow-y:scroll}",
+        "html{overflow:hidden} body{overflow:visible}",
+        "html{overflow:auto} body{overflow:visible}",
+    ] {
+        let document = Document::parse(&format!(
+            "<!doctype html><style>html,body{{margin:0}} {style}
+             #app{{position:absolute;inset:0 auto auto 0;width:100px;height:120px;background:#12ab34}}
+             #nested{{position:relative;width:80px;height:30px;overflow:hidden}}
+             #child{{position:absolute;top:0;left:0;width:80px;height:80px;background:red}}
+             </style><div id=app><div id=nested><div id=child></div></div></div>"
+        ));
+        let render = document.render_reference(DocumentRenderOptions::default());
+        let surface = &render.raster.surface;
+        assert_eq!(
+            surface.pixel(10, 10),
+            Some(Color::rgb(255, 0, 0)),
+            "{style}"
+        );
+        assert_eq!(
+            surface.pixel(10, 60),
+            Some(Color::rgb(18, 171, 52)),
+            "{style}"
+        );
+        assert_eq!(
+            surface.pixel(10, 130),
+            Some(Color::rgb(255, 255, 255)),
+            "{style}"
+        );
+    }
+}
+
+#[test]
+fn body_retains_local_overflow_clip_when_root_handles_viewport_overflow() {
+    let doc = Document::parse(
+        "<!doctype html><style>html{margin:0;overflow:auto}
+        body{margin:0;position:relative;height:20px;overflow:hidden}
+        div{position:absolute;top:0;left:0;width:100px;height:100px;background:red}
+        </style><div></div>",
+    );
+    let render = doc.render_reference(DocumentRenderOptions::default());
+    assert_eq!(
+        render.raster.surface.pixel(10, 10),
+        Some(Color::rgb(255, 0, 0))
+    );
+    assert_eq!(
+        render.raster.surface.pixel(10, 40),
+        Some(Color::rgb(255, 255, 255))
+    );
+}
+
+#[test]
+fn body_containment_disables_viewport_overflow_propagation() {
+    for containment in [
+        "body{contain:layout}",
+        "html{contain:style}",
+        "body{contain:paint}",
+    ] {
+        let doc = Document::parse(&format!(
+            "<!doctype html><style>html{{margin:0;overflow:visible}}
+            body{{margin:0;position:relative;height:20px;overflow:hidden}} {containment}
+            div{{position:absolute;top:0;left:0;width:100px;height:100px;background:red}}
+            </style><div></div>"
+        ));
+        let render = doc.render_reference(DocumentRenderOptions::default());
+        assert_eq!(
+            render.raster.surface.pixel(10, 10),
+            Some(Color::rgb(255, 0, 0)),
+            "{containment}"
+        );
+        assert_eq!(
+            render.raster.surface.pixel(10, 40),
+            Some(Color::rgb(255, 255, 255)),
+            "{containment}"
+        );
+    }
+}
