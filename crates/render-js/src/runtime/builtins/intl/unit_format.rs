@@ -611,10 +611,40 @@ fn push_affix(parts: &mut Parts, text: &str) {
     }
 }
 
+/// ECMA-402 grouping policy. Automatic grouping uses the locale pattern's
+/// documented minimum; explicit always/min2 select their own threshold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Grouping {
+    Never,
+    Auto,
+    Always,
+    Min2,
+}
+
+impl Grouping {
+    pub(super) fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Never => None,
+            Self::Auto => Some("auto"),
+            Self::Always => Some("always"),
+            Self::Min2 => Some("min2"),
+        }
+    }
+
+    fn minimum(self, locale: &str) -> usize {
+        match self {
+            Self::Never => usize::MAX,
+            Self::Auto => locale_info(locale).min_grouping,
+            Self::Always => 1,
+            Self::Min2 => 2,
+        }
+    }
+}
+
 pub(super) struct NumberPartsOptions<'a> {
     pub(super) locale: &'a str,
     pub(super) numbering: &'a str,
-    pub(super) grouping: bool,
+    pub(super) grouping: Grouping,
     pub(super) min_integer: u8,
     pub(super) min_fraction: u8,
     pub(super) max_fraction: u8,
@@ -650,12 +680,44 @@ fn push_sign(parts: &mut Parts, key: &str, text: &str) {
     }
 }
 
+/// Sign and non-finite number parts use the same CLDR symbol lookup as
+/// finite decimal formatting. NaN itself is unsigned except for always.
+pub(super) fn nonfinite_parts(
+    locale: &str,
+    numbering: &str,
+    is_nan: bool,
+    negative: bool,
+    sign_visible: bool,
+) -> Parts {
+    let mut parts = Vec::new();
+    let symbols = symbols(locale, numbering);
+    if sign_visible {
+        if negative {
+            push_sign(&mut parts, "minusSign", symbols.minus);
+        } else {
+            push_sign(&mut parts, "plusSign", symbols.plus);
+        }
+    }
+    parts.push(if is_nan {
+        ("nan".to_owned(), "NaN".to_owned())
+    } else {
+        ("infinity".to_owned(), "∞".to_owned())
+    });
+    parts
+}
+
 pub(super) fn decimal_parts(options: &NumberPartsOptions<'_>, value: Decimal) -> Parts {
     let number = value.round(
         usize::from(options.min_fraction),
         usize::from(options.max_fraction),
         options.trunc,
     );
+    rounded_decimal_parts(options, &number)
+}
+
+/// Format a number whose exact rounding has already been selected by
+/// `FormatNumericToString`. `DurationFormat` still uses its fixed-scale wrapper.
+pub(super) fn rounded_decimal_parts(options: &NumberPartsOptions<'_>, number: &Decimal) -> Parts {
     let symbols = symbols(options.locale, options.numbering);
     let zero = number.zero();
     let show_sign = match options.sign {
@@ -678,8 +740,8 @@ pub(super) fn decimal_parts(options: &NumberPartsOptions<'_>, value: Decimal) ->
         "0".repeat(usize::from(options.min_integer).saturating_sub(number.integer.len())),
         number.integer
     );
-    if options.grouping
-        && integer.len() >= symbols.primary + locale_info(options.locale).min_grouping
+    if options.grouping != Grouping::Never
+        && integer.len() >= symbols.primary + options.grouping.minimum(options.locale)
     {
         let prefix = integer.len() - symbols.primary;
         let first = if prefix.is_multiple_of(symbols.secondary) {
@@ -711,7 +773,7 @@ pub(super) fn decimal_parts(options: &NumberPartsOptions<'_>, value: Decimal) ->
             options.locale,
             unit,
             width,
-            plural(options.locale, &number),
+            plural(options.locale, number),
             parts,
         )
     } else {
@@ -780,7 +842,7 @@ mod tests {
         let options = NumberPartsOptions {
             locale: "en",
             numbering: "latn",
-            grouping: false,
+            grouping: Grouping::Never,
             min_integer: 1,
             min_fraction: 0,
             max_fraction: 9,
