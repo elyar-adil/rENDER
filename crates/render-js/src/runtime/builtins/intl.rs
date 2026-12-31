@@ -61,6 +61,13 @@ mod collator;
 use collator::{CollatorInstance, RequestedOptions as CollatorRequestedOptions};
 mod display_names;
 use display_names::{DisplayKind, DisplayOptions, DisplayStyle};
+mod duration_format;
+use duration_format::{
+    BaseStyle as DurationBaseStyle, DurationOptions, UnitOption as DurationUnitOption,
+    UnitStyle as DurationUnitStyle,
+};
+mod unit_format;
+use unit_format::{Decimal as UnitDecimal, NumberPartsOptions, UnitWidth};
 mod list_format;
 mod locale;
 use list_format::{ListOptions, ListStyle, ListType};
@@ -79,6 +86,7 @@ pub(crate) enum IntlKind {
     Locale,
     ListFormat,
     DisplayNames,
+    DurationFormat,
     DateTimeFormat,
     NumberFormat,
     PluralRules,
@@ -91,11 +99,12 @@ pub(crate) enum IntlKind {
 }
 
 impl IntlKind {
-    pub(crate) const CLASSES: [Self; 9] = [
+    pub(crate) const CLASSES: [Self; 10] = [
         Self::Collator,
         Self::Locale,
         Self::ListFormat,
         Self::DisplayNames,
+        Self::DurationFormat,
         Self::DateTimeFormat,
         Self::NumberFormat,
         Self::PluralRules,
@@ -109,6 +118,7 @@ impl IntlKind {
             Self::Locale => "Locale",
             Self::ListFormat => "ListFormat",
             Self::DisplayNames => "DisplayNames",
+            Self::DurationFormat => "DurationFormat",
             Self::DateTimeFormat => "DateTimeFormat",
             Self::NumberFormat => "NumberFormat",
             Self::PluralRules => "PluralRules",
@@ -124,6 +134,7 @@ impl IntlKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum IntlOp {
     GetCanonicalLocales,
+    SupportedValuesOf,
     LocaleGetter(&'static str),
     LocaleInfo(&'static str),
     LocaleToString,
@@ -134,6 +145,10 @@ pub(crate) enum IntlOp {
     DisplaySupportedLocalesOf,
     DisplayOf,
     DisplayResolvedOptions,
+    DurationSupportedLocalesOf,
+    DurationFormat,
+    DurationFormatToParts,
+    DurationResolvedOptions,
     LocaleMaximize,
     LocaleMinimize,
     SupportedLocalesOf,
@@ -174,6 +189,7 @@ pub(crate) enum IntlValue {
     Locale(LocaleTag),
     ListFormat(ListOptions),
     DisplayNames(DisplayOptions),
+    DurationFormat(DurationOptions),
     NumberFormat(NumberFormatOptions),
     DateTimeFormat(DateTimeFormatOptions),
     PluralRules(PluralRulesOptions),
@@ -205,6 +221,7 @@ pub(crate) struct NumberFormatOptions {
     pub(crate) compact_default_rounding: bool,
     pub(crate) currency_display: CurrencyDisplay,
     pub(crate) sign_display: SignDisplay,
+    pub(crate) truncate: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,6 +235,7 @@ pub(crate) enum NumberStyle {
     Decimal,
     Percent,
     Currency(String),
+    Unit(String, UnitWidth),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -238,6 +256,7 @@ pub(crate) enum SignDisplay {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DateTimeFormatOptions {
     pub(crate) locale: String,
+    pub(crate) numbering: String,
     pub(crate) year: Option<NumericStyle>,
     pub(crate) month: Option<MonthStyle>,
     pub(crate) day: Option<NumericStyle>,
@@ -421,6 +440,71 @@ impl JsRuntime {
                 }
                 self.intl_resolved_options(&value)
             }
+            IntlOp::DurationSupportedLocalesOf => {
+                let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
+                let options = self.intl_relative_options_object(arguments.get(1))?;
+                self.intl_relative_validate_matcher(dom, &options)?;
+                let values: Vec<_> = locales
+                    .into_iter()
+                    .filter(|locale| unit_format::match_locale(locale).is_some())
+                    .map(|locale| JsValue::String(locale.into()))
+                    .collect();
+                Ok(JsValue::Object(self.create_array_from_values(&values)?))
+            }
+            IntlOp::DurationResolvedOptions => {
+                let value = self.intl_receiver(receiver)?;
+                if !matches!(&value, IntlValue::DurationFormat(_)) {
+                    return Err(JsError::type_error("Illegal invocation"));
+                }
+                self.intl_resolved_options(&value)
+            }
+            IntlOp::DurationFormat | IntlOp::DurationFormatToParts => {
+                let IntlValue::DurationFormat(options) = self.intl_receiver(receiver)? else {
+                    return Err(JsError::type_error("Illegal invocation"));
+                };
+                let record = self
+                    .to_temporal_duration(dom, arguments.first().unwrap_or(&JsValue::Undefined))?;
+                let parts = options
+                    .parts(record)
+                    .ok_or_else(|| self.range_error("Duration formatting data unavailable"))?;
+                if operation == IntlOp::DurationFormat {
+                    Ok(JsValue::String(
+                        parts
+                            .iter()
+                            .map(|(_, value, _)| value.as_str())
+                            .collect::<String>()
+                            .into(),
+                    ))
+                } else {
+                    self.ensure_heap_capacity(parts.len().saturating_add(1))?;
+                    self.with_transient_roots(&[], |runtime| {
+                        let mut result = Vec::with_capacity(parts.len());
+                        for (kind, value, unit) in parts {
+                            let object = runtime.realm.create_ordinary_object();
+                            runtime.realm.set_property(
+                                object,
+                                "type".to_owned(),
+                                JsValue::String(kind.into()),
+                            );
+                            runtime.realm.set_property(
+                                object,
+                                "value".to_owned(),
+                                JsValue::String(value.into()),
+                            );
+                            if let Some(unit) = unit {
+                                runtime.realm.set_property(
+                                    object,
+                                    "unit".to_owned(),
+                                    JsValue::String(unit.into()),
+                                );
+                            }
+                            runtime.transient_roots.push(object);
+                            result.push(JsValue::Object(object));
+                        }
+                        Ok(JsValue::Object(runtime.create_array_from_values(&result)?))
+                    })
+                }
+            }
             IntlOp::DisplaySupportedLocalesOf => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
                 let options = Self::intl_options_object(arguments.get(1))?;
@@ -468,6 +552,43 @@ impl JsRuntime {
                     Some(prototype),
                     ObjectHost::Intl(Box::new(IntlValue::Locale(tag))),
                 )))
+            }
+            IntlOp::SupportedValuesOf => {
+                let key = self.intl_to_string(dom, arguments.first())?.to_lossy();
+                // Report the engine's actual available data/formatting
+                // capabilities, not the many calendar and IANA zone names
+                // known to CLDR but not yet implemented in DateTimeFormat.
+                let values = match key.as_str() {
+                    "calendar" => vec!["gregory"],
+                    "collation" => collator::available_collations().to_vec(),
+                    "currency" => {
+                        let display = DisplayOptions {
+                            locale: "en".to_owned(),
+                            style: DisplayStyle::Long,
+                            kind: DisplayKind::Currency,
+                            fallback_code: false,
+                            dialect: true,
+                        };
+                        unit_format::currency_codes()
+                            .into_iter()
+                            .filter(|code| {
+                                display_names::display_name(&display, code)
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                            })
+                            .collect()
+                    }
+                    "numberingSystem" => unit_format::numbering_systems(),
+                    "timeZone" => vec!["UTC"],
+                    "unit" => unit_format::SIMPLE_UNITS.to_vec(),
+                    _ => return Err(self.range_error("Invalid Intl.supportedValuesOf key")),
+                };
+                let values: Vec<_> = values
+                    .into_iter()
+                    .map(|value| JsValue::String(value.into()))
+                    .collect();
+                Ok(JsValue::Object(self.create_array_from_values(&values)?))
             }
             IntlOp::GetCanonicalLocales => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
@@ -567,8 +688,8 @@ impl JsRuntime {
             }
             IntlOp::NumberFormatBoundFormat => {
                 let options = self.intl_number_format_receiver(receiver)?;
-                let number = self.intl_to_number(dom, arguments.first())?;
-                let parts = number_format_parts(&options, number);
+                let parts =
+                    self.intl_number_parts_from_argument(dom, &options, arguments.first())?;
                 Ok(JsValue::String(
                     parts
                         .into_iter()
@@ -579,8 +700,8 @@ impl JsRuntime {
             }
             IntlOp::NumberFormatFormatToParts => {
                 let options = self.intl_number_format_receiver(receiver)?;
-                let number = self.intl_to_number(dom, arguments.first())?;
-                let parts = number_format_parts(&options, number);
+                let parts =
+                    self.intl_number_parts_from_argument(dom, &options, arguments.first())?;
                 self.intl_parts_array(parts)
             }
             IntlOp::DateTimeFormatFormat => {
@@ -680,6 +801,9 @@ impl JsRuntime {
                 }
                 IntlKind::DisplayNames => {
                     IntlValue::DisplayNames(runtime.intl_display_options(dom, locales, options)?)
+                }
+                IntlKind::DurationFormat => {
+                    IntlValue::DurationFormat(runtime.intl_duration_options(dom, locales, options)?)
                 }
                 IntlKind::Locale => {
                     IntlValue::Locale(runtime.intl_locale_tag(dom, locales, options)?)
@@ -781,6 +905,50 @@ impl JsRuntime {
             IntlValue::Segmenter(options) => Ok(options),
             _ => Err(JsError::type_error("Illegal invocation")),
         }
+    }
+
+    fn intl_number_parts_from_argument(
+        &mut self,
+        dom: &mut Dom,
+        options: &NumberFormatOptions,
+        value: Option<&JsValue>,
+    ) -> Result<Vec<(String, String)>, JsError> {
+        let primitive = self.to_primitive_with_hint(
+            dom,
+            value.cloned().unwrap_or(JsValue::Undefined),
+            crate::runtime::eval::PrimitiveHint::Number,
+        )?;
+        if options.notation == NumberNotation::Standard
+            && matches!(options.style, NumberStyle::Decimal | NumberStyle::Unit(..))
+        {
+            let exact = match &primitive {
+                JsValue::String(value) => UnitDecimal::parse(&value.to_lossy()),
+                JsValue::BigInt(value) => UnitDecimal::parse(&value.to_string_radix(10)),
+                _ => None,
+            };
+            if let Some(exact) = exact {
+                return Ok(localized_number_parts(options, exact));
+            }
+        }
+        let number = self.to_number_value(dom, &primitive)?;
+        Ok(number_format_parts(options, number))
+    }
+
+    pub(super) fn intl_number_to_locale_string(
+        &mut self,
+        dom: &mut Dom,
+        number: f64,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let options = self.intl_number_format_options(dom, arguments.first(), arguments.get(1))?;
+        let parts = number_format_parts(&options, number);
+        Ok(JsValue::String(
+            parts
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect::<String>()
+                .into(),
+        ))
     }
 
     fn intl_to_number(&mut self, dom: &mut Dom, value: Option<&JsValue>) -> Result<f64, JsError> {
@@ -962,6 +1130,85 @@ impl JsRuntime {
             locales.push(canonical);
         }
         Ok(())
+    }
+
+    fn intl_duration_options(
+        &mut self,
+        dom: &mut Dom,
+        locales: Option<&JsValue>,
+        options: Option<&JsValue>,
+    ) -> Result<DurationOptions, JsError> {
+        let requested = self.intl_canonicalize_locale_list(dom, locales)?;
+        let options = Self::intl_options_object(options)?;
+        self.intl_relative_validate_matcher(dom, &options)?;
+        let numbering = self.intl_string_option(dom, &options, "numberingSystem")?;
+        if numbering.as_ref().is_some_and(|n| !locale::valid_type(n)) {
+            return Err(self.range_error("Invalid numberingSystem"));
+        }
+        let request = requested
+            .iter()
+            .find_map(|request| unit_format::match_locale(request).map(|base| (request, base)));
+        let mut locale = request
+            .as_ref()
+            .map_or_else(|| "en-US".to_owned(), |(_, base)| base.clone());
+        let extension = request
+            .as_ref()
+            .and_then(|(request, _)| relative_time::requested_numbering(request))
+            .filter(|n| unit_format::numbering_digits(n).is_some());
+        let numbering = numbering
+            .as_deref()
+            .filter(|n| unit_format::numbering_digits(n).is_some())
+            .or(extension)
+            .unwrap_or_else(|| unit_format::default_numbering(&locale))
+            .to_owned();
+        if extension.is_some_and(|n| n == numbering) {
+            locale.push_str("-u-nu-");
+            locale.push_str(&numbering);
+        }
+        let style = match self.intl_string_option(dom, &options, "style")? {
+            None => DurationBaseStyle::Short,
+            Some(value) => DurationBaseStyle::parse(&value)
+                .ok_or_else(|| self.range_error("Invalid DurationFormat style"))?,
+        };
+        let (_, _, two_digit_hours) = unit_format::digital_format(&locale, &numbering);
+        let mut units = [DurationUnitOption::default(); 10];
+        let mut previous = None;
+        for (index, name) in duration_format::UNIT_NAMES.iter().enumerate() {
+            let requested = self
+                .intl_string_option(dom, &options, name)?
+                .map(|value| {
+                    DurationUnitStyle::parse(&value, index)
+                        .ok_or_else(|| self.range_error(&format!("Invalid {name} style")))
+                })
+                .transpose()?;
+            let mut unit =
+                duration_format::unit_default(index, requested, style, previous, two_digit_hours);
+            if let Some(value) =
+                self.intl_string_option(dom, &options, &format!("{name}Display"))?
+            {
+                unit.always = match value.as_str() {
+                    "always" => true,
+                    "auto" => false,
+                    _ => return Err(self.range_error(&format!("Invalid {name} display"))),
+                };
+            }
+            if !duration_format::valid_option(unit, previous) {
+                return Err(self.range_error(&format!("Incompatible {name} duration style")));
+            }
+            units[index] = unit;
+            if (4..=8).contains(&index) {
+                previous = Some(unit.style);
+            }
+        }
+        let fractional_digits =
+            self.intl_integer_option(dom, &options, "fractionalDigits", 0, 9)?;
+        Ok(DurationOptions {
+            locale,
+            numbering,
+            style,
+            units,
+            fractional_digits,
+        })
     }
 
     fn intl_display_options(
@@ -1348,11 +1595,10 @@ impl JsRuntime {
         if !number.is_finite() {
             return Err(self.range_error(&format!("{name} is not finite")));
         }
-        let number = number.trunc();
         if number < f64::from(minimum) || number > f64::from(maximum) {
             return Err(self.range_error(&format!("{name} is out of range")));
         }
-        Ok(Some(number as u8))
+        Ok(Some(number.floor() as u8))
     }
 
     fn intl_numeric_style_option(
@@ -1504,40 +1750,32 @@ impl JsRuntime {
     ) -> Result<NumberFormatOptions, JsError> {
         let requested = self.intl_canonicalize_locale_list(dom, locales)?;
         let options = Self::intl_options_object(options)?;
+        self.intl_relative_validate_matcher(dom, &options)?;
         let numbering_option = self.intl_string_option(dom, &options, "numberingSystem")?;
-        if numbering_option.as_ref().is_some_and(|numbering| {
-            !numbering.split('-').all(|part| {
-                (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
-        }) {
+        if numbering_option
+            .as_ref()
+            .is_some_and(|numbering| !locale::valid_type(numbering))
+        {
             return Err(self.range_error("Invalid numberingSystem"));
         }
-        let request = requested
-            .iter()
-            .find(|locale| locale.as_str() == "en" || locale.starts_with("en-"));
-        let mut locale = if request.is_some_and(|r| r == "en" || r.starts_with("en-u-")) {
-            "en".to_owned()
-        } else {
-            "en-US".to_owned()
-        };
-        let extension = request
-            .and_then(|r| relative_time::requested_numbering(r))
-            .filter(|n| relative_time::numbering_digits(n).is_some());
-        let numbering = numbering_option
-            .as_deref()
-            .filter(|n| relative_time::numbering_digits(n).is_some())
-            .or(extension)
-            .unwrap_or("latn")
-            .to_owned();
-        if extension.is_some_and(|n| n == numbering) {
-            locale.push_str("-u-nu-");
-            locale.push_str(&numbering);
-        }
-        let style = self
+        let style_name = self
             .intl_string_option(dom, &options, "style")?
             .unwrap_or_else(|| "decimal".to_owned());
         let currency = self.intl_string_option(dom, &options, "currency")?;
-        let style = match style.as_str() {
+        let unit = self.intl_string_option(dom, &options, "unit")?;
+        if unit
+            .as_deref()
+            .is_some_and(|unit| !unit_format::valid_unit(unit))
+        {
+            return Err(self.range_error("Invalid unit identifier"));
+        }
+        let unit_width = match self.intl_string_option(dom, &options, "unitDisplay")? {
+            None => UnitWidth::Short,
+            Some(value) => {
+                UnitWidth::parse(&value).ok_or_else(|| self.range_error("Invalid unitDisplay"))?
+            }
+        };
+        let style = match style_name.as_str() {
             "decimal" => {
                 if currency.is_some() {
                     return Err(JsError::type_error(
@@ -1563,8 +1801,51 @@ impl JsRuntime {
                 }
                 NumberStyle::Currency(code.to_ascii_uppercase())
             }
+            "unit" => {
+                let unit =
+                    unit.ok_or_else(|| JsError::type_error("unit is required with style 'unit'"))?;
+                NumberStyle::Unit(unit, unit_width)
+            }
             _ => return Err(self.range_error("Invalid number format style")),
         };
+        let has_unit = matches!(style, NumberStyle::Unit(..));
+        let request = requested.iter().find_map(|request| {
+            if has_unit {
+                unit_format::match_locale(request).map(|base| (request, base))
+            } else if request == "en" || request.starts_with("en-") {
+                let base = if request == "en" || request.starts_with("en-u-") {
+                    "en"
+                } else {
+                    "en-US"
+                };
+                Some((request, base.to_owned()))
+            } else {
+                None
+            }
+        });
+        let mut locale = request
+            .as_ref()
+            .map_or_else(|| "en-US".to_owned(), |(_, base)| base.clone());
+        let extension = request
+            .as_ref()
+            .and_then(|(request, _)| relative_time::requested_numbering(request))
+            .filter(|n| relative_time::numbering_digits(n).is_some());
+        let numbering = numbering_option
+            .as_deref()
+            .filter(|n| relative_time::numbering_digits(n).is_some())
+            .or(extension)
+            .unwrap_or_else(|| {
+                if has_unit {
+                    unit_format::default_numbering(&locale)
+                } else {
+                    "latn"
+                }
+            })
+            .to_owned();
+        if extension.is_some_and(|n| n == numbering) {
+            locale.push_str("-u-nu-");
+            locale.push_str(&numbering);
+        }
         let notation = match self
             .intl_string_option(dom, &options, "notation")?
             .as_deref()
@@ -1577,6 +1858,9 @@ impl JsRuntime {
                 ));
             }
         };
+        if has_unit && notation != NumberNotation::Standard {
+            return Err(self.range_error("Compact unit notation is not implemented"));
+        }
         let compact_display = self
             .intl_string_option(dom, &options, "compactDisplay")?
             .unwrap_or_else(|| "short".to_owned());
@@ -1599,13 +1883,14 @@ impl JsRuntime {
             return Err(self
                 .range_error("minimumSignificantDigits is not implemented by Intl.NumberFormat"));
         }
-        if let Some(mode) = self.intl_string_option(dom, &options, "roundingMode")?
-            && mode != "halfExpand"
+        let truncate = match self
+            .intl_string_option(dom, &options, "roundingMode")?
+            .as_deref()
         {
-            return Err(
-                self.range_error("Intl.NumberFormat only implements roundingMode 'halfExpand'")
-            );
-        }
+            None | Some("halfExpand") => false,
+            Some("trunc") => true,
+            _ => return Err(self.range_error("Unsupported Intl.NumberFormat roundingMode")),
+        };
         if let Some(sign) = self.intl_string_option(dom, &options, "currencySign")?
             && sign != "standard"
         {
@@ -1658,14 +1943,17 @@ impl JsRuntime {
             && maximum_fraction_digits.is_none();
         let default_maximum = match (&style, notation) {
             (NumberStyle::Decimal, NumberNotation::Compact) => 0,
-            (NumberStyle::Decimal, NumberNotation::Standard) => 3,
+            (NumberStyle::Decimal, NumberNotation::Standard) | (NumberStyle::Unit(..), _) => 3,
             (NumberStyle::Percent, _) => 0,
             (NumberStyle::Currency(code), _) => currency_digits(code),
         };
         let default_minimum = match (&style, notation) {
             (_, NumberNotation::Compact) => 0,
             (NumberStyle::Currency(code), NumberNotation::Standard) => currency_digits(code),
-            (NumberStyle::Decimal | NumberStyle::Percent, NumberNotation::Standard) => 0,
+            (
+                NumberStyle::Decimal | NumberStyle::Percent | NumberStyle::Unit(..),
+                NumberNotation::Standard,
+            ) => 0,
         };
         let (minimum_fraction_digits, maximum_fraction_digits) =
             match (minimum_fraction_digits, maximum_fraction_digits) {
@@ -1693,6 +1981,7 @@ impl JsRuntime {
             compact_default_rounding,
             currency_display,
             sign_display,
+            truncate,
         })
     }
 
@@ -1702,23 +1991,45 @@ impl JsRuntime {
         locales: Option<&JsValue>,
         options: Option<&JsValue>,
     ) -> Result<DateTimeFormatOptions, JsError> {
-        let locale = self.intl_locale(dom, locales)?;
+        let requested = self.intl_canonicalize_locale_list(dom, locales)?;
+        let request = requested
+            .iter()
+            .find(|locale| locale.as_str() == "en" || locale.starts_with("en-"));
+        // English date/time field placement is still the only available
+        // DateTimeFormat locale, but the digits really support every data-
+        // backed positional numbering system.
+        let mut locale = "en-US".to_owned();
         let options = Self::intl_options_object(options)?;
         let date_style = self.intl_string_option(dom, &options, "dateStyle")?;
         let time_style = self.intl_string_option(dom, &options, "timeStyle")?;
         if let Some(calendar) = self.intl_string_option(dom, &options, "calendar")?
-            && calendar != "gregory"
+            && !locale::valid_type(&calendar)
         {
-            return Err(
-                self.range_error("Intl.DateTimeFormat only implements the gregory calendar")
-            );
+            return Err(self.range_error("Invalid calendar"));
         }
-        if let Some(system) = self.intl_string_option(dom, &options, "numberingSystem")?
-            && system != "latn"
-        {
-            return Err(
-                self.range_error("Intl.DateTimeFormat only implements the latn numbering system")
-            );
+        // A valid but unavailable calendar is ignored by locale resolution.
+        // Gregorian is the implemented calendar, never an advertised alias
+        // for an unavailable calendar's date arithmetic.
+
+        let system = self.intl_string_option(dom, &options, "numberingSystem")?;
+        if system.as_deref().is_some_and(|n| !locale::valid_type(n)) {
+            return Err(self.range_error("Invalid numberingSystem"));
+        }
+        let extension = request
+            .and_then(|s| relative_time::requested_numbering(s))
+            .filter(|n| unit_format::numbering_digits(n).is_some());
+        let numbering = system
+            .as_deref()
+            .filter(|n| unit_format::numbering_digits(n).is_some())
+            .or(extension)
+            .unwrap_or("latn")
+            .to_owned();
+        if extension.is_some_and(|n| n == numbering) {
+            if request.is_some_and(|r| r.starts_with("en-u-")) {
+                "en".clone_into(&mut locale);
+            }
+            locale.push_str("-u-nu-");
+            locale.push_str(&numbering);
         }
         let time_zone = self.intl_string_option(dom, &options, "timeZone")?;
         if let Some(zone) = &time_zone {
@@ -1791,6 +2102,7 @@ impl JsRuntime {
         }
         let mut result = DateTimeFormatOptions {
             locale,
+            numbering,
             year,
             month,
             day,
@@ -1955,6 +2267,25 @@ impl JsRuntime {
             };
         }
         match value {
+            IntlValue::DurationFormat(options) => {
+                set!("locale", JsValue::String(options.locale.clone().into()));
+                set!(
+                    "numberingSystem",
+                    JsValue::String(options.numbering.clone().into())
+                );
+                set!("style", JsValue::String(options.style.name().into()));
+                for (index, name) in duration_format::UNIT_NAMES.iter().enumerate() {
+                    let unit = options.units[index];
+                    set!(*name, JsValue::String(unit.style.name().into()));
+                    set!(
+                        &format!("{name}Display"),
+                        JsValue::String(if unit.always { "always" } else { "auto" }.into())
+                    );
+                }
+                if let Some(digits) = options.fractional_digits {
+                    set!("fractionalDigits", JsValue::Number(f64::from(digits)));
+                }
+            }
             IntlValue::ListFormat(options) => {
                 set!("locale", JsValue::String(options.locale.clone().into()));
                 set!("type", JsValue::String(options.kind.name().into()));
@@ -2021,6 +2352,7 @@ impl JsRuntime {
                     NumberStyle::Decimal => "decimal",
                     NumberStyle::Percent => "percent",
                     NumberStyle::Currency(_) => "currency",
+                    NumberStyle::Unit(..) => "unit",
                 };
                 set!("style", JsValue::String(style.into()));
                 if let NumberStyle::Currency(code) = &options.style {
@@ -2032,6 +2364,10 @@ impl JsRuntime {
                             CurrencyDisplay::Code => "code".into(),
                         }),
                     );
+                }
+                if let NumberStyle::Unit(unit, width) = &options.style {
+                    set!("unit", JsValue::String(unit.clone().into()));
+                    set!("unitDisplay", JsValue::String(width.name().into()));
                 }
                 set!(
                     "minimumIntegerDigits",
@@ -2067,11 +2403,25 @@ impl JsRuntime {
                     SignDisplay::Negative => "negative",
                 };
                 set!("signDisplay", JsValue::String(sign_display.into()));
+                set!(
+                    "roundingMode",
+                    JsValue::String(
+                        if options.truncate {
+                            "trunc"
+                        } else {
+                            "halfExpand"
+                        }
+                        .into()
+                    )
+                );
             }
             IntlValue::DateTimeFormat(options) => {
                 set!("locale", JsValue::String(options.locale.clone().into()));
                 set!("calendar", JsValue::String("gregory".into()));
-                set!("numberingSystem", JsValue::String("latn".into()));
+                set!(
+                    "numberingSystem",
+                    JsValue::String(options.numbering.clone().into())
+                );
                 set!("timeZone", JsValue::String("UTC".into()));
                 if let Some(year) = options.year {
                     set!("year", JsValue::String(numeric_style_name(year).into()));
@@ -2487,6 +2837,23 @@ impl JsRuntime {
                 },
             ));
         }
+        if options.numbering != "latn" {
+            let digits: Vec<char> = unit_format::numbering_digits(&options.numbering)
+                .expect("resolved positional digits")
+                .chars()
+                .collect();
+            for (kind, value) in &mut parts {
+                if matches!(
+                    kind.as_str(),
+                    "year" | "month" | "day" | "hour" | "minute" | "second"
+                ) {
+                    *value = value
+                        .chars()
+                        .map(|ch| ch.to_digit(10).map_or(ch, |n| digits[n as usize]))
+                        .collect();
+                }
+            }
+        }
         Ok(parts)
     }
 }
@@ -2528,6 +2895,8 @@ impl Realm {
                     constructor,
                     if kind == IntlKind::RelativeTimeFormat {
                         IntlOp::RelativeSupportedLocalesOf
+                    } else if kind == IntlKind::DurationFormat {
+                        IntlOp::DurationSupportedLocalesOf
                     } else if kind == IntlKind::DisplayNames {
                         IntlOp::DisplaySupportedLocalesOf
                     } else if kind == IntlKind::ListFormat {
@@ -2559,6 +2928,7 @@ impl Realm {
             "getCanonicalLocales",
             1,
         );
+        self.install_intl_static(namespace, IntlOp::SupportedValuesOf, "supportedValuesOf", 1);
         self.install_intl_tag(namespace, "Intl");
         let global = self.global_object();
         self.define_property(global, "Intl", builtin_data(JsValue::Object(namespace)));
@@ -2566,6 +2936,21 @@ impl Realm {
 
     fn install_intl_members(&mut self, kind: IntlKind, prototype: ObjectId) {
         match kind {
+            IntlKind::DurationFormat => {
+                self.install_intl_method(prototype, IntlOp::DurationFormat, "format", 1);
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::DurationFormatToParts,
+                    "formatToParts",
+                    1,
+                );
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::DurationResolvedOptions,
+                    "resolvedOptions",
+                    0,
+                );
+            }
             IntlKind::DisplayNames => {
                 self.install_intl_method(prototype, IntlOp::DisplayOf, "of", 1);
                 self.install_intl_method(
@@ -2910,34 +3295,50 @@ const GROUP_SEPARATOR: char = ',';
 const DECIMAL_SEPARATOR: char = '.';
 
 fn currency_digits(code: &str) -> u8 {
-    match code {
-        "BIF" | "CLP" | "DJF" | "GNF" | "ISK" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF" | "UGX"
-        | "UYI" | "VND" | "VUV" | "XAF" | "XOF" | "XPF" => 0,
-        _ => 2,
-    }
+    unit_format::currency_digits(code)
 }
 
 fn currency_symbol(code: &str) -> &'static str {
-    match code {
-        "USD" => "$",
-        "EUR" => "€",
-        "GBP" => "£",
-        "JPY" => "¥",
-        "CNY" => "CN¥",
-        "KRW" => "₩",
-        "INR" => "₹",
-        "RUB" => "₽",
-        "BRL" => "R$",
-        "CAD" => "CA$",
-        "AUD" => "A$",
-        "CHF" => "CHF",
-        _ => "",
-    }
+    unit_format::currency_symbol(code)
+}
+
+fn localized_number_parts(
+    options: &NumberFormatOptions,
+    number: UnitDecimal,
+) -> Vec<(String, String)> {
+    unit_format::decimal_parts(
+        &NumberPartsOptions {
+            locale: &options.locale,
+            numbering: &options.numbering,
+            grouping: options.use_grouping,
+            min_integer: options.minimum_integer_digits,
+            min_fraction: options.minimum_fraction_digits,
+            max_fraction: options.maximum_fraction_digits,
+            trunc: options.truncate,
+            sign: options.sign_display,
+            unit: if let NumberStyle::Unit(unit, width) = &options.style {
+                Some((unit, *width))
+            } else {
+                None
+            },
+        },
+        number,
+    )
 }
 
 fn number_format_parts(options: &NumberFormatOptions, value: f64) -> Vec<(String, String)> {
+    if options.notation == NumberNotation::Standard
+        && matches!(options.style, NumberStyle::Decimal | NumberStyle::Unit(..))
+        && let Some(number) = UnitDecimal::from_number(value)
+    {
+        return localized_number_parts(options, number);
+    }
     if value.is_nan() {
-        return vec![("nan".to_owned(), "NaN".to_owned())];
+        let parts = vec![("nan".to_owned(), "NaN".to_owned())];
+        if let NumberStyle::Unit(unit, width) = &options.style {
+            return unit_format::decorate_unit(&options.locale, unit, *width, "other", parts);
+        }
+        return parts;
     }
     let negative = value.is_sign_negative();
     let mut parts = Vec::new();
@@ -2955,6 +3356,9 @@ fn number_format_parts(options: &NumberFormatOptions, value: f64) -> Vec<(String
     }
     if value.is_infinite() {
         parts.push(("infinity".to_owned(), "∞".to_owned()));
+        if let NumberStyle::Unit(unit, width) = &options.style {
+            return unit_format::decorate_unit(&options.locale, unit, *width, "other", parts);
+        }
         return parts;
     }
     let mut magnitude = value.abs();
@@ -2972,11 +3376,18 @@ fn number_format_parts(options: &NumberFormatOptions, value: f64) -> Vec<(String
         } else {
             usize::from(options.maximum_fraction_digits)
         };
+        let round = |n: f64| {
+            if options.truncate {
+                n.trunc()
+            } else {
+                n.round()
+            }
+        };
         let rounded = if maximum_fraction == 0 {
-            scaled.round()
+            round(scaled)
         } else {
             let factor = 10f64.powi(i32::try_from(maximum_fraction).unwrap_or(100));
-            (scaled * factor).round() / factor
+            round(scaled * factor) / factor
         };
         if options.notation == NumberNotation::Compact && rounded >= 1_000.0 && exponent < 4 {
             exponent += 1;
@@ -3182,6 +3593,97 @@ mod tests {
         ok(&format!(
             "try {{ {source}; 'no error' }} catch (e) {{ e.name }}"
         ))
+    }
+
+    #[test]
+    fn duration_format_actual_unit_digital_and_temporal_data() {
+        assert_eq!(
+            ok(
+                "new Intl.DurationFormat('en',{style:'digital',fractionalDigits:9}).format({seconds:10000000,nanoseconds:1})"
+            ),
+            "0:00:10000000.000000001"
+        );
+        assert_eq!(
+            ok("new Intl.DurationFormat('en',{style:'digital'}).format({hours:0,seconds:-1})"),
+            "-0:00:01"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.DurationFormat('en',{style:'short'}).format({hours:3,minutes:7,seconds:11})"
+            ),
+            "3 hr, 7 min, 11 sec"
+        );
+        assert_eq!(
+            ok("new Intl.DurationFormat('en',{style:'digital'}).format('PT1H2M3.004005006S')"),
+            "1:02:03.004005006"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.DurationFormat('en',{style:'digital'}).format(new Temporal.Duration(0,0,0,0,1,2,3,4,5,6))"
+            ),
+            "1:02:03.004005006"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.DurationFormat('en',{style:'digital'}).formatToParts({hours:1,minutes:2,seconds:3}).map(x=>x.type+':'+x.value+':'+(x.unit||'')).join('|')"
+            ),
+            "integer:1:hour|literal:::|integer:02:minute|literal:::|integer:03:second"
+        );
+        assert_eq!(error_name("Intl.DurationFormat()"), "TypeError");
+        assert_eq!(
+            error_name("new Intl.DurationFormat().format({hours:-1,minutes:1})"),
+            "RangeError"
+        );
+    }
+
+    #[test]
+    fn real_unit_numbering_and_enumeration() {
+        assert_eq!(
+            ok(
+                "let f=new Intl.NumberFormat('en-US-u-nu-arab',{useGrouping:false,minimumIntegerDigits:3,minimumFractionDigits:1,maximumFractionDigits:3}); f.format(-0)===f.format('-0')"
+            ),
+            "true"
+        );
+        assert_eq!(
+            ok("[0].toLocaleString('en',{minimumFractionDigits:3})"),
+            "0.000"
+        );
+        assert_eq!(
+            ok("new Float64Array([0]).toLocaleString('en',{minimumFractionDigits:3})"),
+            "0.000"
+        );
+        assert_eq!(
+            ok(
+                "[{toLocaleString(...args){return args.length+':'+args[0]}}].toLocaleString('en',{},'extra')"
+            ),
+            "2:en"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('de',{style:'unit',unit:'kilometer-per-hour',unitDisplay:'long'}).format(-0.125)"
+            ),
+            "-0,125 Kilometer pro Stunde"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('en',{maximumFractionDigits:9,roundingMode:'trunc',useGrouping:false}).format('10000000.000000001')"
+            ),
+            "10000000.000000001"
+        );
+        assert_eq!(
+            ok("(123).toLocaleString('en',{style:'unit',unit:'kilometer'})"),
+            "123 km"
+        );
+        assert_eq!(
+            ok("new Intl.DateTimeFormat('en',{numberingSystem:'deva',year:'numeric'}).format(0)"),
+            "१९७०"
+        );
+        assert_eq!(
+            ok(
+                "Intl.supportedValuesOf('unit').includes('microsecond') && Intl.supportedValuesOf('numberingSystem').includes('tols') && Intl.supportedValuesOf('calendar').join(',')==='gregory'"
+            ),
+            "true"
+        );
     }
 
     #[test]

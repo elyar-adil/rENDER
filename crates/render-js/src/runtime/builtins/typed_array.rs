@@ -77,7 +77,7 @@ impl JsRuntime {
                 // after ValidateTypedArray.
                 let (_, _, _, length) = self.typed_array_host(receiver)?;
                 let length = length as f64;
-                self.locale_string_of(dom, receiver, length)
+                self.locale_string_of(dom, receiver, length, arguments)
             }
             NativeFunction::TypedArrayValues => {
                 self.typed_array_host(receiver)?;

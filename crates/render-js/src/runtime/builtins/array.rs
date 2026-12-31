@@ -98,7 +98,9 @@ impl JsRuntime {
             }
             NativeFunction::ArrayIncludes => self.array_includes(dom, receiver, arguments),
             NativeFunction::ArrayPrototypeToString => self.array_to_string(dom, receiver),
-            NativeFunction::ArrayToLocaleString => self.array_to_locale_string(dom, receiver),
+            NativeFunction::ArrayToLocaleString => {
+                self.array_to_locale_string(dom, receiver, arguments)
+            }
             NativeFunction::ArrayIsArray => {
                 let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
                 Ok(JsValue::Boolean(self.is_array_value(&value)?))
@@ -862,9 +864,10 @@ impl JsRuntime {
         &mut self,
         dom: &mut Dom,
         receiver: ObjectId,
+        arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let length = self.length_of_array_like(dom, receiver)?;
-        self.locale_string_of(dom, receiver, length)
+        self.locale_string_of(dom, receiver, length, arguments)
     }
 
     /// The element walk shared by `Array.prototype.toLocaleString` and
@@ -876,7 +879,14 @@ impl JsRuntime {
         dom: &mut Dom,
         receiver: ObjectId,
         length: f64,
+        arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
+        // ECMA-402 always invokes the element with the locales/options pair,
+        // including undefined for omitted arguments, and ignores extras.
+        let locale_arguments = [
+            arguments.first().cloned().unwrap_or(JsValue::Undefined),
+            arguments.get(1).cloned().unwrap_or(JsValue::Undefined),
+        ];
         if length > MAX_MATERIALIZED_ELEMENTS as f64 {
             return Err(self.range_error("Invalid string length"));
         }
@@ -893,7 +903,7 @@ impl JsRuntime {
                 let JsValue::Object(method) = method else {
                     return Err(JsError::type_error("toLocaleString is not a function"));
                 };
-                let text = self.call_with_this(dom, method, &[], element)?;
+                let text = self.call_with_this(dom, method, &locale_arguments, element)?;
                 output.push_str(&(self.to_string_value(dom, &text)?).to_lossy());
             }
             index += 1.0;

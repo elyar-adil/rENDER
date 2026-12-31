@@ -281,7 +281,7 @@ impl JsRuntime {
 
     /// `ToTemporalDurationRecord`: a Duration, a duration string, or a
     /// property bag with at least one duration field.
-    pub(super) fn to_temporal_duration(
+    pub(in crate::runtime::builtins) fn to_temporal_duration(
         &mut self,
         dom: &mut Dom,
         item: &JsValue,
