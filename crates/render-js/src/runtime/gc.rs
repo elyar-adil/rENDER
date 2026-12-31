@@ -267,7 +267,6 @@ pub(super) fn mark_host(
         | ObjectHost::TemporalConstructor(_)
         | ObjectHost::Temporal(_)
         | ObjectHost::IntlConstructor(_)
-        | ObjectHost::Intl(_)
         | ObjectHost::CollectionConstructor(_)
         | ObjectHost::TypedArrayConstructor(_)
         | ObjectHost::DataViewConstructor
@@ -371,6 +370,15 @@ pub(super) fn mark_host(
         }
         ObjectHost::ResponseHeaders { owner } => {
             mark_object(runtime, marked, work, *owner);
+        }
+        ObjectHost::Intl(value) => {
+            if let crate::runtime::builtins::intl::IntlValue::Collator {
+                bound_compare: Some(function),
+                ..
+            } = value.as_ref()
+            {
+                mark_object(runtime, marked, work, *function);
+            }
         }
         ObjectHost::BoundFunction { receiver, .. } => {
             mark_object(runtime, marked, work, *receiver);
