@@ -409,12 +409,7 @@ impl JsRuntime {
         value: JsValue,
         done: bool,
     ) -> Result<JsValue, JsError> {
-        self.ensure_heap_capacity(1)?;
-        let result = self.realm.create_ordinary_object();
-        self.realm.set_property(result, "value".to_owned(), value);
-        self.realm
-            .set_property(result, "done".to_owned(), JsValue::Boolean(done));
-        Ok(JsValue::Object(result))
+        self.iterator_result(value, done)
     }
 
     // ------------------------------------------------------------------- async
@@ -534,6 +529,10 @@ impl JsRuntime {
         let Some(mut coroutine) = slot.take() else {
             return Err(JsError::type_error("generator is already running"));
         };
+        // A nested generator removes its caller's running coroutine from
+        // the active scope chain. Keep that caller's lexical values visible
+        // to GC until the outer chain has been restored.
+        let depth = self.suspend_scopes();
         let outer_environment = std::mem::replace(
             &mut self.environment,
             std::mem::take(&mut coroutine.environment),
@@ -545,6 +544,7 @@ impl JsRuntime {
         self.call_stack.pop();
         self.class_frames.pop();
         coroutine.environment = std::mem::replace(&mut self.environment, outer_environment);
+        self.resume_scopes(depth);
         if matches!(result, Ok(CoStep::Complete(_)) | Err(_)) {
             coroutine.state = CoState::Done;
             coroutine.environment.clear();

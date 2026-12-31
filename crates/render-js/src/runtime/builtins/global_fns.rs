@@ -1265,7 +1265,9 @@ impl JsRuntime {
             NativeFunction::Matches | NativeFunction::Closest => {
                 self.dispatch_dom_native(dom, function, receiver, arguments)
             }
-            NativeFunction::MathOp(_) | NativeFunction::NumberOp(_) => {
+            NativeFunction::MathOp(_)
+            | NativeFunction::NumberOp(_)
+            | NativeFunction::MathSumPrecise => {
                 self.dispatch_math_native(dom, function, receiver, arguments)
             }
             NativeFunction::MathAbs => {

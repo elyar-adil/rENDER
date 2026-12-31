@@ -60,20 +60,21 @@ impl Access {
         matches!(self, Self::BigInt64 | Self::BigUint64)
     }
 
-    /// The typed-array element type this accessor converts with. `Float16` has
-    /// no typed-array counterpart, so it converts through `f16_bits`.
-    const fn kind(self) -> Option<TypedArrayKind> {
-        Some(match self {
+    /// The typed-array element type this accessor converts with.
+    const fn kind(self) -> TypedArrayKind {
+        match self {
             Self::Int8 => TypedArrayKind::Int8,
             Self::Uint8 => TypedArrayKind::Uint8,
             Self::Int16 => TypedArrayKind::Int16,
             Self::Uint16 => TypedArrayKind::Uint16,
             Self::Int32 => TypedArrayKind::Int32,
             Self::Uint32 => TypedArrayKind::Uint32,
+            Self::Float16 => TypedArrayKind::Float16,
             Self::Float32 => TypedArrayKind::Float32,
             Self::Float64 => TypedArrayKind::Float64,
-            Self::Float16 | Self::BigInt64 | Self::BigUint64 => return None,
-        })
+            Self::BigInt64 => TypedArrayKind::BigInt64,
+            Self::BigUint64 => TypedArrayKind::BigUint64,
+        }
     }
 
     fn from_native(function: NativeFunction) -> Option<Self> {
@@ -152,10 +153,7 @@ fn decode_bigint(access: Access, bytes: &[u8]) -> JsBigInt {
 /// reverses those bytes.
 fn encode_bytes(access: Access, value: f64, big_endian: bool) -> Vec<u8> {
     let mut bytes = vec![0_u8; access.width()];
-    match access.kind() {
-        Some(kind) => kind.store(value, &mut bytes),
-        None => bytes.copy_from_slice(&f16_bits(value).to_le_bytes()),
-    }
+    access.kind().store(value, &mut bytes);
     if big_endian {
         bytes.reverse();
     }
@@ -165,61 +163,7 @@ fn encode_bytes(access: Access, value: f64, big_endian: bool) -> Vec<u8> {
 /// The `Number` a getter returns for an element's bytes, given in little-endian
 /// order. A float accessor reinterprets the bits; it does not convert them.
 fn decode_number(access: Access, bytes: &[u8]) -> f64 {
-    match access.kind() {
-        Some(kind) => kind.load(bytes),
-        None => f16_value(u16::from_le_bytes([bytes[0], bytes[1]])),
-    }
-}
-
-/// Round a number to the nearest IEEE 754 binary16 value, ties to even, and
-/// return its 16-bit pattern (ECMA-262 `Float16Round`). A magnitude from 65520
-/// up is past the halfway point to 2^16, so it rounds to infinity.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_wrap,
-    reason = "every value here is a small integer checked against the binary16 ranges"
-)]
-fn f16_bits(value: f64) -> u16 {
-    if value.is_nan() {
-        return 0x7E00;
-    }
-    let sign: u16 = if value.is_sign_negative() { 0x8000 } else { 0 };
-    let magnitude = value.abs();
-    if magnitude >= 65520.0 {
-        return sign | 0x7C00;
-    }
-    if magnitude < 2f64.powi(-14) {
-        // Subnormal: the quantum is 2^-24. A mantissa that rounds up to 1024
-        // is the smallest normal, and that is exactly the bit pattern 1024.
-        let mantissa = (magnitude * 2f64.powi(24)).round_ties_even();
-        return sign | mantissa as u16;
-    }
-    // Normal: the exponent is the binary64 one, and the 11-bit significand
-    // rounds to ten stored bits.
-    let exponent = ((magnitude.to_bits() >> 52) & 0x7FF) as i32 - 1023;
-    let scaled = magnitude * 2f64.powi(10 - exponent);
-    let mut significand = scaled.round_ties_even() as u32;
-    let mut biased = exponent + 15;
-    if significand == 2048 {
-        significand = 1024;
-        biased += 1;
-    }
-    sign | ((biased as u16) << 10) | ((significand - 1024) as u16)
-}
-
-/// The number a binary16 bit pattern denotes.
-fn f16_value(bits: u16) -> f64 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exponent = i32::from((bits >> 10) & 0x1F);
-    let significand = f64::from(bits & 0x3FF);
-    let magnitude = match exponent {
-        0 => significand * 2f64.powi(-24),
-        31 if significand == 0.0 => f64::INFINITY,
-        31 => f64::NAN,
-        _ => (1024.0 + significand) * 2f64.powi(exponent - 25),
-    };
-    sign * magnitude
+    access.kind().load(bytes)
 }
 
 /// A byte or element count as a JavaScript Number. Buffer and view sizes are
@@ -313,10 +257,9 @@ impl JsRuntime {
         if new_length > max || new_length > Self::MAX_TYPED_ARRAY_ELEMENTS {
             return Err(self.range_error("new length is outside the buffer's maxByteLength"));
         }
-        if new_length < buffer.byte_length() {
+        if !buffer.grow_shared(new_length) {
             return Err(self.range_error("a SharedArrayBuffer cannot shrink"));
         }
-        buffer.resize(new_length);
         Ok(JsValue::Undefined)
     }
 
@@ -445,7 +388,9 @@ impl JsRuntime {
         }
         // Step 2: the object is created with the prototype of newTarget
         // (GetPrototypeFromConstructor), so a getter there runs at this point.
-        let prototype = self.new_target_prototype(dom, constructor)?;
+        let prototype = self.new_target_intrinsic_prototype(dom, constructor, |record| {
+            record.buffer_intrinsic_prototype(shared)
+        })?;
         // CreateByteDataBlock runs after the object exists, and a size the engine
         // cannot hold is a RangeError.
         if length > Self::MAX_TYPED_ARRAY_ELEMENTS
@@ -453,13 +398,14 @@ impl JsRuntime {
         {
             return Err(self.range_error("ArrayBuffer size exceeds the engine bound"));
         }
-        let bytes = vec![0; length];
         let buffer = match (shared, max_byte_length) {
-            (true, max) => TypedBuffer::new_shared(bytes, max),
-            (false, Some(max)) => TypedBuffer::new_resizable(bytes, max),
-            (false, None) => TypedBuffer::new(bytes),
+            (true, max) => TypedBuffer::new_shared(length, max),
+            (false, Some(max)) => TypedBuffer::new_resizable(vec![0; length], max),
+            (false, None) => TypedBuffer::new(vec![0; length]),
         };
-        let object = self.new_array_buffer(prototype, &buffer)?;
+        let object = self.with_transient_roots(&[prototype], |runtime| {
+            runtime.new_array_buffer(Some(prototype), &buffer)
+        })?;
         Ok(JsValue::Object(object))
     }
 
@@ -538,7 +484,7 @@ impl JsRuntime {
         }
         // The new buffer's object exists before the old one is detached, so an
         // allocation failure leaves the receiver intact.
-        let prototype = self.array_buffer_prototype(false);
+        let prototype = Some(self.realm.buffer_intrinsic_prototype(false));
         self.ensure_heap_capacity(1)?;
         let mut bytes = buffer.bytes();
         bytes.resize(new_length, 0);
@@ -574,7 +520,7 @@ impl JsRuntime {
         }
         // `AllocateImmutableArrayBuffer` reads the prefix and zero-fills any
         // growth; the source is detached only after the copy exists.
-        let prototype = self.array_buffer_prototype(false);
+        let prototype = Some(self.realm.buffer_intrinsic_prototype(false));
         self.ensure_heap_capacity(1)?;
         let mut bytes = buffer.bytes();
         bytes.resize(new_length, 0);
@@ -638,7 +584,7 @@ impl JsRuntime {
         } else {
             buffer.read_bytes(usize_from(start), new_length)?
         };
-        let prototype = self.array_buffer_prototype(false);
+        let prototype = Some(self.realm.buffer_intrinsic_prototype(false));
         self.ensure_heap_capacity(1)?;
         let copied = TypedBuffer::new_immutable(bytes);
         let object = self.new_array_buffer(prototype, &copied)?;
@@ -688,28 +634,38 @@ impl JsRuntime {
         if let Some(object) = buffer.object() {
             return Ok(object);
         }
-        let prototype = self.array_buffer_prototype(buffer.is_shared());
+        let prototype = Some(self.realm.buffer_intrinsic_prototype(buffer.is_shared()));
         self.new_array_buffer(prototype, buffer)
     }
 
-    /// `%ArrayBuffer.prototype%`, or `%SharedArrayBuffer.prototype%` when `shared`,
-    /// read from the global constructor.
-    fn array_buffer_prototype(&self, shared: bool) -> Option<ObjectId> {
-        let constructor_name = if shared {
-            "SharedArrayBuffer"
-        } else {
-            "ArrayBuffer"
-        };
-        self.realm
-            .global(constructor_name)
-            .and_then(|value| match value {
-                JsValue::Object(constructor) => self.realm.get_property(constructor, "prototype"),
-                _ => None,
-            })
-            .and_then(|value| match value {
-                JsValue::Object(object) => Some(object),
-                _ => None,
-            })
+    /// Export only the `SharedArrayBuffer` data block. Its JS object identity,
+    /// prototype, heap and realm stay local to this agent.
+    ///
+    /// # Errors
+    /// Returns a `TypeError` when the value is not a shared array buffer.
+    pub fn export_shared_array_buffer(
+        &self,
+        value: &JsValue,
+    ) -> Result<crate::SharedBufferHandle, JsError> {
+        if let JsValue::Object(object) = value
+            && let Some(ObjectHost::ArrayBufferHost(buffer)) = self.realm.host(*object)
+            && let Some(handle) = buffer.shared_handle()
+        {
+            return Ok(handle);
+        }
+        Err(JsError::type_error("a SharedArrayBuffer is required"))
+    }
+
+    /// Construct a fresh realm-local SAB object over another agent's data block.
+    ///
+    /// # Errors
+    /// Returns a resource-limit error when the new JS object cannot be allocated.
+    pub fn import_shared_array_buffer(
+        &mut self,
+        shared: crate::SharedBufferHandle,
+    ) -> Result<JsValue, JsError> {
+        let buffer = TypedBuffer::from_shared_handle(shared);
+        Ok(JsValue::Object(self.array_buffer_object(&buffer)?))
     }
 
     /// `DetachArrayBuffer` (ECMA-262 25.1.3.5) for an embedder, such as the
@@ -722,7 +678,7 @@ impl JsRuntime {
     pub fn detach_array_buffer(&mut self, value: &JsValue) -> Result<(), JsError> {
         match value {
             JsValue::Object(object) => match self.realm.host(*object) {
-                Some(ObjectHost::ArrayBufferHost(buffer)) => {
+                Some(ObjectHost::ArrayBufferHost(buffer)) if !buffer.is_shared() => {
                     // `DetachArrayBuffer` refuses an immutable buffer.
                     buffer.ensure_mutable()?;
                     buffer.detach();
@@ -1002,24 +958,31 @@ impl JsRuntime {
             }
         };
         let offset = usize_from(offset);
-        let prototype = self
-            .realm
-            .get_property(constructor, "prototype")
-            .and_then(|value| match value {
-                JsValue::Object(object) => Some(object),
-                _ => None,
-            });
-        self.ensure_heap_capacity(1)?;
-        // The `buffer` getter answers with `source`, which made this store.
-        buffer.identify(source);
-        let object = self.realm.create_object(prototype);
-        if let Some(host) = self.realm.host_mut(object) {
-            *host = ObjectHost::DataView {
-                buffer,
-                byte_offset: offset,
-                byte_length,
-            };
+        let prototype = self.new_target_intrinsic_prototype(
+            dom,
+            constructor,
+            crate::value::RealmRecord::data_view_intrinsic_prototype,
+        )?;
+        // Reading NewTarget.prototype can execute arbitrary JS. Recheck
+        // detachment and the current byte length before creating the view.
+        buffer.ensure_attached()?;
+        let total = buffer.byte_length();
+        if offset > total || byte_length.is_some_and(|length| length > total - offset) {
+            return Err(self.range_error("DataView bounds changed during construction"));
         }
+        let object = self.with_transient_roots(&[prototype], |runtime| {
+            runtime.ensure_heap_capacity(1)?;
+            buffer.identify(source);
+            let object = runtime.realm.create_object(Some(prototype));
+            if let Some(host) = runtime.realm.host_mut(object) {
+                *host = ObjectHost::DataView {
+                    buffer,
+                    byte_offset: offset,
+                    byte_length,
+                };
+            }
+            Ok::<ObjectId, JsError>(object)
+        })?;
         Ok(JsValue::Object(object))
     }
 }

@@ -434,6 +434,103 @@ fn math_has_its_constants_and_functions() {
 }
 
 #[test]
+fn math_min_max_coercion_and_pow_special_values() {
+    assert_eq!(
+        ok(r"
+        var log = [];
+        var a = {valueOf(){log.push('a');return NaN}};
+        var b = {valueOf(){log.push('b');return 5}};
+        var c = {valueOf(){log.push('c');throw 9}};
+        var result = [Number.isNaN(Math.max(a,b)),log.join('')];
+        try {Math.min(a,c)} catch (e) {result.push(e,log.join(''))}
+        result.concat([
+            Object.is(Math.min(0,-0),-0),Object.is(Math.min(-0,0),-0),
+            Object.is(Math.max(0,-0),0),Object.is(Math.max(-0,0),0),
+            Number.isNaN(Math.pow(1,NaN)),Number.isNaN(Math.pow(-1,Infinity)),
+            Number.isNaN(Math.pow(1,-Infinity)),Math.pow(NaN,0)
+        ]).join('|')
+    "),
+        "true|ab|9|abac|true|true|true|true|true|true|true|1"
+    );
+}
+
+#[test]
+fn math_sum_precise_iterators_and_abrupt_completions() {
+    assert_eq!(
+        ok(r"
+        var events = [];
+        var make = mode => ({
+            [Symbol.iterator]() {
+                events.push('iterator');
+                var n=0;
+                return {
+                    get next() {
+                        events.push('get next');
+                        return function() {
+                            events.push('next');
+                            if (mode === 'next') throw 12;
+                            if (++n === 1) return {done:false,value:NaN};
+                            if (mode === 'done') return {get done(){throw 13}};
+                            if (mode === 'value') return {done:false,get value(){throw 14}};
+                            if (mode === 'bad') return {done:false,value:{valueOf(){throw 15}}};
+                            return {done:true};
+                        };
+                    },
+                    return(){events.push('close');throw 17}
+                };
+            }
+        });
+        var out = [];
+        for(var mode of ['next','done','value','bad','ok']){
+            events.length = 0;
+            try {out.push(String(Math.sumPrecise(make(mode))))}
+            catch(e){out.push(e.name || e)}
+            out.push(events.join(','));
+        }
+        Number.prototype[Symbol.iterator] = function() {'use strict';out.push(typeof this);return [this,2].values()};
+        out.push(Math.sumPrecise(5));
+        Object.defineProperty(Boolean.prototype,Symbol.iterator,{get:function(){
+            'use strict';out.push(typeof this);return function(){'use strict';out.push(typeof this);return [2,3].values()};
+        }});
+        out.push(Math.sumPrecise(true));
+        var inherited=Object.create(new Proxy({}, {get(t,k,r){
+            if(k===Symbol.iterator)return function(){return [8,9].values()};
+        }}));
+        out.push(Math.sumPrecise(inherited));
+        out.join('|')
+    "),
+        "12|iterator,get next,next|13|iterator,get next,next,next|14|iterator,get next,next,next|TypeError|iterator,get next,next,next,close|NaN|iterator,get next,next,next|number|7|boolean|boolean|5|17"
+    );
+}
+
+#[test]
+fn math_sum_precise_binary64_rounding_and_special_values() {
+    assert_eq!(
+        ok(r"
+        [
+            Math.sumPrecise([1e300,1,-1e300]),
+            Math.sumPrecise([Number.MAX_VALUE,Number.MAX_VALUE,-Number.MAX_VALUE])===Number.MAX_VALUE,
+            Math.sumPrecise([Number.MAX_VALUE,Number.MAX_VALUE])===Infinity,
+            Math.sumPrecise([Number.MAX_VALUE,2**969])===Number.MAX_VALUE,
+            Math.sumPrecise([Number.MAX_VALUE,2**970])===Infinity,
+            Math.sumPrecise([1,2**-53])===1,
+            Math.sumPrecise([1,2**-53,Number.MIN_VALUE])===1+Number.EPSILON,
+            Math.sumPrecise([1+Number.EPSILON,2**-53])===1+2*Number.EPSILON,
+            Math.sumPrecise([Number.MIN_VALUE,Number.MIN_VALUE])===2*Number.MIN_VALUE,
+            Math.sumPrecise([-Number.MIN_VALUE,Number.MIN_VALUE,-Number.MIN_VALUE])===-Number.MIN_VALUE,
+            Object.is(Math.sumPrecise([]),-0),
+            Object.is(Math.sumPrecise([-0,-0]),-0),
+            Object.is(Math.sumPrecise([-0,0]),0),
+            Object.is(Math.sumPrecise([1,-1]),0),
+            Number.isNaN(Math.sumPrecise([Infinity,-Infinity])),
+            Math.sumPrecise([-Infinity,Number.MAX_VALUE])===-Infinity
+        ].join('|')
+    "),
+        "1|true|true|true|true|true|true|true|true|true|true|true|true|true|true|true"
+    );
+}
+
+#[test]
 fn math_round_matches_the_specification() {
     assert_eq!(ok("Math.round(0.49999999999999994)"), "0");
     assert_eq!(ok("Math.round(2.5)"), "3");
@@ -4212,5 +4309,38 @@ fn member_assignment_paths_keep_evaluation_order_and_setters() {
             order;
         "#),
         "keyvalue:TypeError"
+    );
+}
+
+#[test]
+fn constructor_observable_prototypes_and_dataview_bounds() {
+    assert_eq!(
+        ok(r"
+        var p={}; var seen=[];
+        var nt=function(){}.bind(null);
+        Object.defineProperty(nt,'prototype',{get(){seen.push('get');return p}});
+        var value={x:2};
+        var a=Reflect.construct(Object,[value],nt);
+        var b=Reflect.construct(Array,[9,8],nt);
+        var c=Reflect.construct(Number,[{valueOf(){seen.push('number');return 5}}],nt);
+        var d=Reflect.construct(String,[{toString(){seen.push('string');return 'x'}}],nt);
+        var e=Reflect.construct(Boolean,[true],nt);
+        var f=Reflect.construct(Date,[0],nt);
+        var g=Reflect.construct(ArrayBuffer,[3],nt);
+        var h=Reflect.construct(SharedArrayBuffer,[3],nt);
+        var i=Reflect.construct(DataView,[g,1],nt);
+        var checks=[a!==value,Object.getPrototypeOf(a)===p,Array.isArray(b),b[0]===9,b.length===2,
+           Number.prototype.valueOf.call(c)===5,String.prototype.valueOf.call(d)==='x',
+           Boolean.prototype.valueOf.call(e),Date.prototype.getTime.call(f)===0,
+           Object.getPrototypeOf(g)===p,Object.getPrototypeOf(h)===p,Object.getPrototypeOf(i)===p,
+           Boolean.prototype.valueOf()===false];
+        var rb=new ArrayBuffer(4,{maxByteLength:8});
+        var nt2=function(){}.bind(null);
+        Object.defineProperty(nt2,'prototype',{get(){rb.resize(2);return null}});
+        try {Reflect.construct(DataView,[rb,1,2],nt2);checks.push(false)}
+        catch(err){checks.push(err instanceof RangeError)}
+        checks.every(Boolean) && seen.join(',')==='get,get,number,get,string,get,get,get,get,get,get'
+    "),
+        "true"
     );
 }

@@ -730,12 +730,13 @@ impl JsRuntime {
         if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_get_property(dom, object, key, receiver);
         }
-        if matches!(receiver, JsValue::Object(this) if this == object) {
-            return match key {
-                PropertyName::String(name) => self.get_member(dom, object, name),
-                PropertyName::Symbol(symbol) => self.get_symbol_value(dom, object, symbol),
-            };
+        if matches!(receiver, JsValue::Object(this) if this == object)
+            && let PropertyName::String(name) = key
+        {
+            return self.get_member(dom, object, name);
         }
+        // The generic path must retain the original receiver and consult a
+        // proxy's [[Get]] even when it is inherited via the prototype chain.
         let mut current = object;
         loop {
             if matches!(self.realm.host_ref(current), Some(ObjectHost::Proxy { .. })) {
@@ -1198,24 +1199,32 @@ impl JsRuntime {
     ) -> Result<Vec<JsValue>, JsError> {
         let object = Self::require_object(value)
             .map_err(|_| JsError::type_error("CreateListFromArrayLike called on a non-object"))?;
-        // LengthOfArrayLike: `Get(obj, "length")`, so getters and proxies run.
-        let length_value = self.get_member(dom, object, "length")?;
-        let length = self.to_length_value(dom, &length_value)?;
-        if length > MAX_MATERIALIZED_ELEMENTS as f64 {
-            return Err(JsError::resource(
-                "argument list exceeds the materialization bound",
-            ));
-        }
-        let mut elements = Vec::new();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let count = length as usize;
-        elements
-            .try_reserve_exact(count)
-            .map_err(|_| JsError::resource("argument list allocation refused"))?;
-        for index in 0..count {
-            elements.push(self.get_member(dom, object, &index.to_string())?);
-        }
-        Ok(elements)
+        // Each getter may allocate or trigger GC. Until the native list is
+        // passed directly to [[Call]]/[[Construct]], earlier getter results
+        // are only Rust locals, not necessarily properties of the list object.
+        self.with_transient_roots(&[object], |runtime| {
+            // LengthOfArrayLike: `Get(obj, "length")`, so getters and proxies run.
+            let length_value = runtime.get_member(dom, object, "length")?;
+            runtime.pin_value(&length_value);
+            let length = runtime.to_length_value(dom, &length_value)?;
+            if length > MAX_MATERIALIZED_ELEMENTS as f64 {
+                return Err(JsError::resource(
+                    "argument list exceeds the materialization bound",
+                ));
+            }
+            let mut elements = Vec::new();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let count = length as usize;
+            elements
+                .try_reserve_exact(count)
+                .map_err(|_| JsError::resource("argument list allocation refused"))?;
+            for index in 0..count {
+                let element = runtime.get_member(dom, object, &index.to_string())?;
+                runtime.pin_value(&element);
+                elements.push(element);
+            }
+            Ok(elements)
+        })
     }
 
     /// `[[Delete]]` for a string key, as the `delete` operator performs it.

@@ -25,7 +25,6 @@ use crate::parser::SourceSpan;
 use crate::parser::Statement;
 use crate::parser::VariableKind;
 use crate::runtime::builtins::promise::PromiseState;
-use crate::value::TypedBuffer;
 use crate::value::canonical_index;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -703,19 +702,19 @@ pub enum TimerKind {
 /// An `Atomics.waitAsync` waiter (ECMA-262 25.4.3.14 `AddWaiter`): the location it
 /// waits on, the promise its caller holds, and the timeout the embedding fires for
 /// it when the wait is finite. A waiter is removed when it is notified or times out.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct AtomicsWaiter {
     /// Identifies the waiter in the arguments of its timeout.
     pub(super) id: u64,
-    /// The shared block the location belongs to.
-    pub(super) buffer: TypedBuffer,
-    /// Byte offset of the location in the block.
-    pub(super) byte_index: usize,
+    /// The registered cross-agent waiter; dropping it unregisters it.
+    pub(super) shared_waiter: crate::shared_memory::SharedWaiter,
     /// The promise record the result settles, and the object that wraps it.
     pub(super) promise: usize,
     pub(super) promise_object: ObjectId,
     /// The timer that times the wait out, while it is still scheduled.
     pub(super) timer: Option<u64>,
+    /// A timeout longer than one host timer must re-arm instead of expiring early.
+    pub(super) timer_recheck: bool,
 }
 
 /// The `document.readyState` of the page that owns a runtime (HTML 3.1.3). A new

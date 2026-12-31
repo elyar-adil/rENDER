@@ -267,7 +267,6 @@ pub(super) fn mark_host(
         | ObjectHost::TemporalConstructor(_)
         | ObjectHost::Temporal(_)
         | ObjectHost::IntlConstructor(_)
-        | ObjectHost::Intl(_)
         | ObjectHost::CollectionConstructor(_)
         | ObjectHost::TypedArrayConstructor(_)
         | ObjectHost::DataViewConstructor
@@ -371,6 +370,15 @@ pub(super) fn mark_host(
         }
         ObjectHost::ResponseHeaders { owner } => {
             mark_object(runtime, marked, work, *owner);
+        }
+        ObjectHost::Intl(value) => {
+            if let crate::runtime::builtins::intl::IntlValue::Collator {
+                bound_compare: Some(function),
+                ..
+            } = value.as_ref()
+            {
+                mark_object(runtime, marked, work, *function);
+            }
         }
         ObjectHost::BoundFunction { receiver, .. } => {
             mark_object(runtime, marked, work, *receiver);
@@ -1130,6 +1138,80 @@ mod tests {
     }
 
     #[test]
+    fn constructor_and_call_arguments_survive_later_callbacks_and_gc() {
+        for source in [
+            // Direct and spread argument evaluation, with a fresh temporary
+            // object that has no heap owner except the native argument list.
+            r"result = new (function(a,b) { this.answer=a.x+b; })({x:40}, (churn(),2)).answer;",
+            r"var source = { [Symbol.iterator]() {
+                let first=true;
+                return { next() { if (!first) return {done:true}; first=false; return {done:false,value:{x:40}}; } };
+            } };
+            result = new (function(a,b) { this.answer=a.x+b; })(...source,(churn(),2)).answer;",
+            // A later array-like getter can collect values returned from an
+            // earlier getter. The list object itself does not own these values.
+            r"result = Reflect.construct(function(a,b){this.answer=a.x+b;}, {
+                length:2, get 0(){return {x:40};}, get 1(){churn();return 2;}
+            }).answer;",
+            r"result = Reflect.apply((a,b)=>a.x+b, null, {
+                length:2, get 0(){return {x:40};}, get 1(){churn();return 2;}
+            });",
+            r"result = (function(a,b){return a.x+b;}).apply(null, {
+                length:2, get 0(){return {x:40};}, get 1(){churn();return 2;}
+            });",
+            // Arguments returned by a native list must stay rooted through
+            // an observable NewTarget.prototype getter, past list collection.
+            r"var target = new Proxy(function(){}, {
+                get(t,k,r){ if(k==='prototype') churn(); return Reflect.get(t,k,r); }
+            });
+            result = Reflect.construct(function(a){this.answer=a.x;},
+                {length:1,get 0(){return {x:42};}},target).answer;",
+            // super() and tagged template sites use the same argument evaluator.
+            r"var Parent=class{constructor(a,b){this.answer=a.x+b;}};
+            var Child=class extends Parent{constructor(){super({x:40}, (churn(),2));}};
+            result=new Child().answer;",
+            r"result = (function(strings,a,b){return strings.raw[0]==='start' ? a.x+b : -1;})`start${{x:40}}${(churn(),2)}`;",
+            // The constructor/call reference itself can be a fresh computed
+            // base evaluated before a collecting key expression.
+            r"result=new (({C:function(){this.answer=42;}})[(churn(),'C')])().answer;",
+            r"result=({answer:42,m(){return this.answer;}})[(churn(),'m')]();",
+            // A returned proxy observes the class field descriptor via a
+            // getter, while the initializer's fresh object is still temporary.
+            r"var Parent=function(){return new Proxy({}, {
+                get defineProperty(){churn();return Reflect.defineProperty;}
+            });};
+            var Child=class extends Parent{field={answer:42};};
+            result=new Child().field.answer;",
+        ] {
+            assert_eq!(
+                run_collecting_expression(source),
+                JsValue::Number(42.0),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn abrupt_constructor_and_array_like_argument_evaluation_releases_roots() {
+        for source in [
+            r"try {new (function(){})({x:40}, (churn(), (()=>{throw 42;})()));}
+            catch(e){result=e;}",
+            r"try {Reflect.construct(function(){}, {
+                length:2, get 0(){return {x:40};}, get 1(){churn();throw 42;}
+            });} catch(e){result=e;}",
+            r"var Parent=class{}; var Child=class extends Parent {
+                constructor(){super({x:40}, (churn(), (()=>{throw 42;})()));}
+            }; try {new Child();} catch(e){result=e;}",
+        ] {
+            assert_eq!(
+                run_collecting_expression(source),
+                JsValue::Number(42.0),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn array_results_survive_getters_callbacks_and_species_constructors() {
         for (expression, expected) in [
             ("src().slice()", "3,4"),
@@ -1413,6 +1495,97 @@ mod tests {
             roots,
             "abrupt class evaluation must release temporary roots"
         );
+    }
+
+    #[test]
+    fn nested_generator_preserves_outer_lexical_values_during_collection() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                r"
+            function churn() { for (let i=0; i<4000; i++) { let unused={i}; } }
+            function* inner() { churn(); yield {answer: 41}; }
+            function* outer() {
+                let head = [1, 2];
+                for (const value of inner()) yield head.concat([value.answer]);
+            }
+        ",
+            )
+            .unwrap();
+        let garbage = runtime.realm.create_object(None);
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 24;
+        let roots = runtime.transient_roots.len();
+        let scopes = runtime.suspended_environments.len();
+        let value = runtime
+            .execute(&mut dom, "outer().next().value.join(',')")
+            .unwrap()
+            .value;
+        assert_eq!(value, JsValue::String("1,2,41".into()));
+        assert!(
+            runtime.realm.object(garbage).is_none(),
+            "inner generator must have caused GC"
+        );
+        assert_eq!(runtime.transient_roots.len(), roots);
+        assert_eq!(runtime.suspended_environments.len(), scopes);
+    }
+
+    #[test]
+    fn zip_keeps_new_iterator_records_and_yielded_objects_during_collection() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                r"
+            function churn() { for (let i=0; i<4000; i++) { let unused={i}; } }
+            let first = { [Symbol.iterator]() { return {
+                next() { return {done: false, value: {answer: 41}}; }
+            }; } };
+            let second = { [Symbol.iterator]() {
+                churn();
+                return { next() { churn(); return {done: false, value: {answer: 1}}; } };
+            } };
+        ",
+            )
+            .unwrap();
+        let garbage = runtime.realm.create_object(None);
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 24;
+        let roots = runtime.transient_roots.len();
+        let value = runtime
+            .execute(
+                &mut dom,
+                r"
+            let row = Iterator.zip([first, second]).next().value;
+            row[0].answer + row[1].answer
+        ",
+            )
+            .unwrap()
+            .value;
+        assert_eq!(value, JsValue::Number(42.0));
+        assert!(
+            runtime.realm.object(garbage).is_none(),
+            "zip callbacks must have caused GC"
+        );
+        assert_eq!(runtime.transient_roots.len(), roots);
+    }
+
+    #[test]
+    fn iterator_result_allocation_pins_fresh_object_value() {
+        let dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        let value = runtime.realm.create_ordinary_object();
+        let garbage = runtime.realm.create_ordinary_object();
+        runtime.gc_threshold_objects = runtime.realm.object_count();
+        let roots = runtime.transient_roots.len();
+        let result = runtime
+            .iterator_result(JsValue::Object(value), false)
+            .unwrap();
+        assert!(matches!(result, JsValue::Object(_)));
+        assert!(runtime.realm.object(value).is_some());
+        assert!(runtime.realm.object(garbage).is_none());
+        assert_eq!(runtime.transient_roots.len(), roots);
     }
 
     #[test]

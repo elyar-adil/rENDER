@@ -83,6 +83,7 @@ use crate::value::ErrorKind;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
 use crate::value::PropertyNameKey;
+use crate::value::RealmRecord;
 use crate::value::TypedKey;
 use crate::value::canonical_index;
 use crate::value::is_canonical_index;
@@ -437,7 +438,7 @@ fn expression_takes_property_name(expression: &Expr) -> bool {
 
 /// ECMA-262 6.1.6.1.3 `Number::exponentiate`. A NaN exponent gives NaN, and so
 /// does a base of ±1 raised to ±Infinity; `powf` answers 1 for both.
-fn number_exponentiate(base: f64, exponent: f64) -> f64 {
+pub(super) fn number_exponentiate(base: f64, exponent: f64) -> f64 {
     if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
         return f64::NAN;
     }
@@ -2197,39 +2198,45 @@ impl JsRuntime {
                         "super() called in a class without a parent constructor",
                     ));
                 };
-                let mut values = Vec::with_capacity(arguments.len());
-                for argument in arguments {
-                    self.evaluate_argument(dom, argument, &mut values)?;
-                }
-                // The parent runs with the derived class's `new.target`
-                // (ECMA-262 §13.3.7.1), so a plain-function or class parent
-                // can tell which constructor the instance is for.
-                let target = self
-                    .new_target_stack
-                    .last()
-                    .cloned()
-                    .unwrap_or(JsValue::Object(super_constructor));
-                let instance =
-                    self.construct_with_target(dom, super_constructor, &values, target)?;
-                let JsValue::Object(instance) = instance else {
-                    return Err(JsError::type_error(
-                        "super constructor returned a non-object",
-                    ));
-                };
-                // A built-in parent builds its instance from its own prototype;
-                // `super()` must re-parent it onto `new.target.prototype`, or a
-                // subclass of `Error`, `Map`, `Array`, `Event`… would not be an
-                // instance of itself (ECMA-262 `OrdinaryCreateFromConstructor`).
-                if let Some(JsValue::Object(new_target)) = self.new_target_stack.last().cloned()
-                    && let Some(JsValue::Object(prototype)) =
-                        self.realm.get_property(new_target, "prototype")
-                    && self.realm.get_prototype(instance) != Some(prototype)
-                {
-                    self.realm.set_prototype(instance, Some(prototype));
-                }
-                self.bind_this(JsValue::Object(instance))?;
-                self.run_instance_fields(dom, &class, instance)?;
-                Ok(JsValue::Object(instance))
+                let roots = self.transient_roots.len();
+                self.transient_roots.push(super_constructor);
+                let result = (|| {
+                    let mut values = Vec::with_capacity(arguments.len());
+                    for argument in arguments {
+                        self.evaluate_argument(dom, argument, &mut values)?;
+                    }
+                    // The parent runs with the derived class's `new.target`
+                    // (ECMA-262 §13.3.7.1), so a plain-function or class parent
+                    // can tell which constructor the instance is for.
+                    let target = self
+                        .new_target_stack
+                        .last()
+                        .cloned()
+                        .unwrap_or(JsValue::Object(super_constructor));
+                    let instance =
+                        self.construct_with_target(dom, super_constructor, &values, target)?;
+                    let JsValue::Object(instance) = instance else {
+                        return Err(JsError::type_error(
+                            "super constructor returned a non-object",
+                        ));
+                    };
+                    // A built-in parent builds its instance from its own prototype;
+                    // `super()` must re-parent it onto `new.target.prototype`, or a
+                    // subclass of `Error`, `Map`, `Array`, `Event`… would not be an
+                    // instance of itself (ECMA-262 `OrdinaryCreateFromConstructor`).
+                    if let Some(JsValue::Object(new_target)) = self.new_target_stack.last().cloned()
+                        && let Some(JsValue::Object(prototype)) =
+                            self.realm.get_property(new_target, "prototype")
+                        && self.realm.get_prototype(instance) != Some(prototype)
+                    {
+                        self.realm.set_prototype(instance, Some(prototype));
+                    }
+                    self.bind_this(JsValue::Object(instance))?;
+                    self.run_instance_fields(dom, &class, instance)?;
+                    Ok(JsValue::Object(instance))
+                })();
+                self.transient_roots.truncate(roots);
+                result
             }
             Expr::NewTarget => Ok(self
                 .new_target_stack
@@ -2384,51 +2391,58 @@ impl JsRuntime {
                 object, property, ..
             } => {
                 let evaluated = self.evaluate(dom, object)?;
-                let key_value = self.evaluate(dom, property)?;
-                if matches!(evaluated, JsValue::Null | JsValue::Undefined) {
-                    return Err(JsError::type_error(format!(
-                        "Cannot read properties of {} (reading '{}')",
-                        if matches!(evaluated, JsValue::Null) {
-                            "null"
-                        } else {
-                            "undefined"
-                        },
-                        key_value.to_js_string().to_lossy()
-                    )));
-                }
-                if let Some(index) = number_as_array_index(&key_value) {
-                    let index = index as usize;
-                    match &evaluated {
+                let roots = self.transient_roots.len();
+                self.pin_value(&evaluated);
+                let result = (|| {
+                    let key_value = self.evaluate(dom, property)?;
+                    self.pin_value(&key_value);
+                    if matches!(evaluated, JsValue::Null | JsValue::Undefined) {
+                        return Err(JsError::type_error(format!(
+                            "Cannot read properties of {} (reading '{}')",
+                            if matches!(evaluated, JsValue::Null) {
+                                "null"
+                            } else {
+                                "undefined"
+                            },
+                            key_value.to_js_string().to_lossy()
+                        )));
+                    }
+                    if let Some(index) = number_as_array_index(&key_value) {
+                        let index = index as usize;
+                        match &evaluated {
+                            JsValue::Object(object) => {
+                                if let Some(value) = self.realm.dense_array_data(*object, index) {
+                                    return Ok(value);
+                                }
+                            }
+                            JsValue::String(text) => {
+                                if let Some(unit) = text.unit_at(index) {
+                                    return Ok(JsValue::String(JsString::from_unit(unit)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let key_value = self.to_property_key_value(dom, key_value)?;
+                    let key = match key_value {
+                        JsValue::Symbol(symbol) => {
+                            let object = self.coerce_member_base(&evaluated, "[Symbol]")?;
+                            return self.get_symbol_value(dom, object, &symbol);
+                        }
+                        JsValue::String(key) => key,
+                        other => other.to_js_string(),
+                    };
+                    match evaluated {
                         JsValue::Object(object) => {
-                            if let Some(value) = self.realm.dense_array_data(*object, index) {
-                                return Ok(value);
-                            }
+                            key.with_key(|key| self.get_member(dom, object, key))
                         }
-                        JsValue::String(text) => {
-                            if let Some(unit) = text.unit_at(index) {
-                                return Ok(JsValue::String(JsString::from_unit(unit)));
-                            }
+                        primitive => {
+                            key.with_key(|key| self.get_primitive_member(dom, &primitive, key))
                         }
-                        _ => {}
                     }
-                }
-                let key_value = self.to_property_key_value(dom, key_value)?;
-                let key = match key_value {
-                    JsValue::Symbol(symbol) => {
-                        let object = self.coerce_member_base(&evaluated, "[Symbol]")?;
-                        return self.get_symbol_value(dom, object, &symbol);
-                    }
-                    JsValue::String(key) => key,
-                    other => other.to_js_string(),
-                };
-                match evaluated {
-                    JsValue::Object(object) => {
-                        key.with_key(|key| self.get_member(dom, object, key))
-                    }
-                    primitive => {
-                        key.with_key(|key| self.get_primitive_member(dom, &primitive, key))
-                    }
-                }
+                })();
+                self.transient_roots.truncate(roots);
+                result
             }
             Expr::New {
                 constructor,
@@ -3494,25 +3508,32 @@ impl JsRuntime {
                 }
                 // The `length` of a generic array-like can be an object, whose
                 // `valueOf` must run, so ToLength goes through the runtime.
-                let array_like = match self.realm.get_property(*object, "length") {
-                    Some(length) => self.to_length_value(dom, &length)?,
-                    None => 0.0,
-                };
-                if array_like > super::builtins::array::MAX_MATERIALIZED_ELEMENTS as f64 {
-                    return Err(JsError::resource(
-                        "array-like length exceeds the materialization bound",
-                    ));
-                }
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let count = array_like as usize;
-                let mut values = Vec::new();
-                values
-                    .try_reserve_exact(count)
-                    .map_err(|_| JsError::resource("array-like exceeds the available heap"))?;
-                for index in 0..count {
-                    values.push(self.get_member(dom, *object, &index.to_string())?);
-                }
-                Ok(values)
+                self.with_transient_roots(&[*object], |runtime| {
+                    let array_like = match runtime.realm.get_property(*object, "length") {
+                        Some(length) => {
+                            runtime.pin_value(&length);
+                            runtime.to_length_value(dom, &length)?
+                        }
+                        None => 0.0,
+                    };
+                    if array_like > super::builtins::array::MAX_MATERIALIZED_ELEMENTS as f64 {
+                        return Err(JsError::resource(
+                            "array-like length exceeds the materialization bound",
+                        ));
+                    }
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let count = array_like as usize;
+                    let mut values = Vec::new();
+                    values
+                        .try_reserve_exact(count)
+                        .map_err(|_| JsError::resource("array-like exceeds the available heap"))?;
+                    for index in 0..count {
+                        let element = runtime.get_member(dom, *object, &index.to_string())?;
+                        runtime.pin_value(&element);
+                        values.push(element);
+                    }
+                    Ok(values)
+                })
             }
             JsValue::Null | JsValue::Undefined | JsValue::Symbol(_) => Err(JsError::type_error(
                 format!("{} is not iterable", value.to_js_string()),
@@ -4000,6 +4021,7 @@ impl JsRuntime {
                 }
             }
             let template = self.create_template_object(quasis)?;
+            self.transient_roots.push(template);
             let mut values = Vec::with_capacity(expressions.len() + 1);
             values.push(JsValue::Object(template));
             for expression in expressions {
@@ -4191,15 +4213,8 @@ impl JsRuntime {
             return self.call_with_this(dom, callee_object, slice, receiver);
         }
         let mut values = Vec::with_capacity(arguments.len());
-        let mut pinned_values = 0;
         for argument in arguments {
             self.evaluate_argument(dom, argument, &mut values)?;
-            for value in &values[pinned_values..] {
-                if let JsValue::Object(object) = value {
-                    self.transient_roots.push(*object);
-                }
-            }
-            pinned_values = values.len();
         }
         let callee_object = Self::callable_callee(&callee_value, callee)?;
         // ECMA-262 13.3.6.1: a call of the intrinsic `eval` through a bare
@@ -4314,30 +4329,40 @@ impl JsRuntime {
                     ))
                     .at_offset(*offset));
                 }
-                let key_value = self.evaluate(dom, property)?;
-                if let Some(index) = number_as_array_index(&key_value)
-                    && let JsValue::Object(object) = &receiver
-                    && let Some(value) = self.realm.dense_array_data(*object, index as usize)
-                {
-                    return Ok(Some((value, receiver)));
-                }
-                let key_value = self.to_property_key_value(dom, key_value)?;
-                let key = match key_value {
-                    JsValue::Symbol(symbol) => {
-                        let object = self.coerce_member_base(&receiver, "[Symbol]")?;
-                        let callee = self.get_symbol_value(dom, object, &symbol)?;
-                        return Ok(Some((callee, receiver)));
+                let roots = self.transient_roots.len();
+                self.pin_value(&receiver);
+                let result = (|| {
+                    let key_value = self.evaluate(dom, property)?;
+                    self.pin_value(&key_value);
+                    if let Some(index) = number_as_array_index(&key_value)
+                        && let JsValue::Object(object) = &receiver
+                        && let Some(value) = self.realm.dense_array_data(*object, index as usize)
+                    {
+                        return Ok(Some((value, receiver)));
                     }
-                    JsValue::String(key) => key,
-                    other => other.to_js_string(),
-                };
-                let callee = match &receiver {
-                    JsValue::Object(object) => {
-                        key.with_key(|key| self.get_member(dom, *object, key))?
+                    let key_value = self.to_property_key_value(dom, key_value)?;
+                    let key = match key_value {
+                        JsValue::Symbol(symbol) => {
+                            let object = self.coerce_member_base(&receiver, "[Symbol]")?;
+                            let callee = self.get_symbol_value(dom, object, &symbol)?;
+                            return Ok(Some((callee, receiver)));
+                        }
+                        JsValue::String(key) => key,
+                        other => other.to_js_string(),
+                    };
+                    let callee = match &receiver {
+                        JsValue::Object(object) => {
+                            key.with_key(|key| self.get_member(dom, *object, key))?
+                        }
+                        _ => key.with_key(|key| self.get_primitive_member(dom, &receiver, key))?,
+                    };
+                    if optional && matches!(callee, JsValue::Undefined | JsValue::Null) {
+                        return Ok(None);
                     }
-                    _ => key.with_key(|key| self.get_primitive_member(dom, &receiver, key))?,
-                };
-                (callee, receiver)
+                    Ok(Some((callee, receiver)))
+                })();
+                self.transient_roots.truncate(roots);
+                return result;
             }
             Expr::Identifier(name) => {
                 // One pass resolves the binding and the record it lives in, so
@@ -4830,6 +4855,9 @@ impl JsRuntime {
         Ok(JsValue::Object(object))
     }
 
+    /// Evaluate an argument into a native list. The caller's transient-root
+    /// scope owns the list until the call/construct completes, including
+    /// abrupt completion; each value is pinned before later arguments run.
     pub(super) fn evaluate_argument(
         &mut self,
         dom: &mut Dom,
@@ -4837,11 +4865,20 @@ impl JsRuntime {
         output: &mut Vec<JsValue>,
     ) -> Result<(), JsError> {
         let Expr::Spread(iterable) = expression else {
-            output.push(self.evaluate(dom, expression)?);
+            let value = self.evaluate(dom, expression)?;
+            self.pin_value(&value);
+            output.push(value);
             return Ok(());
         };
         let iterable = self.evaluate(dom, iterable)?;
-        output.extend(self.iterate_values(dom, &iterable)?);
+        let values = self.with_transient_roots(&[], |runtime| {
+            runtime.pin_value(&iterable);
+            runtime.iterate_values(dom, &iterable)
+        })?;
+        for value in values {
+            self.pin_value(&value);
+            output.push(value);
+        }
         Ok(())
     }
 
@@ -7655,12 +7692,31 @@ impl JsRuntime {
         arguments: &[JsValue],
         target: JsValue,
     ) -> Result<JsValue, JsError> {
-        if let JsValue::Object(id) = target {
-            self.ensure_function_prototype(id)?;
-        }
+        // Unlike [[Call]], [[Construct]] previously only rooted new.target
+        // after resolving its lazy prototype. Constructors reached from a
+        // native list or species operation have no active JS argument frame.
+        let roots = self.transient_roots.len();
+        let target_id = match &target {
+            JsValue::Object(id) => Some(*id),
+            _ => None,
+        };
+        // The traced new-target stack already roots this identity before
+        // allocation. A distinct constructor must be kept alive separately.
         self.new_target_stack.push(target);
-        let result = self.construct_in_realm(dom, constructor, arguments);
+        if target_id != Some(constructor) {
+            self.transient_roots.push(constructor);
+        }
+        for argument in arguments {
+            self.pin_value(argument);
+        }
+        let result = (|| {
+            if let Some(id) = target_id {
+                self.ensure_function_prototype(id)?;
+            }
+            self.construct_in_realm(dom, constructor, arguments)
+        })();
         self.new_target_stack.pop();
+        self.transient_roots.truncate(roots);
         result
     }
 
@@ -7745,6 +7801,35 @@ impl JsRuntime {
         result
     }
 
+    /// ECMA-262 `GetPrototypeFromConstructor`: use the observable [[Get]]
+    /// and fall back to the original intrinsic of `GetFunctionRealm(newTarget)`,
+    /// not to a potentially replaced global constructor binding.
+    pub(in crate::runtime) fn get_constructor_prototype(
+        &mut self,
+        dom: &mut Dom,
+        target: ObjectId,
+        intrinsic: impl FnOnce(&RealmRecord) -> ObjectId,
+    ) -> Result<ObjectId, JsError> {
+        if let JsValue::Object(prototype) = self.get_member(dom, target, "prototype")? {
+            return Ok(prototype);
+        }
+        let realm = self.function_realm(target)?;
+        Ok(intrinsic(self.realm.record(realm)))
+    }
+
+    pub(in crate::runtime) fn new_target_intrinsic_prototype(
+        &mut self,
+        dom: &mut Dom,
+        constructor: ObjectId,
+        intrinsic: impl FnOnce(&RealmRecord) -> ObjectId,
+    ) -> Result<ObjectId, JsError> {
+        let target = match self.new_target_stack.last() {
+            Some(JsValue::Object(target)) => *target,
+            _ => constructor,
+        };
+        self.get_constructor_prototype(dom, target, intrinsic)
+    }
+
     fn construct_dispatch(
         &mut self,
         dom: &mut Dom,
@@ -7759,46 +7844,58 @@ impl JsRuntime {
             .last()
             .cloned()
             .unwrap_or(JsValue::Object(constructor));
-        let instance_prototype = |runtime: &mut Self| -> Option<ObjectId> {
-            let target = match &new_target {
-                JsValue::Object(target) => Some(*target),
-                _ => None,
-            }
-            .unwrap_or(constructor);
-            runtime
-                .realm
-                .get_property(target, "prototype")
-                .and_then(|value| match value {
-                    JsValue::Object(prototype) => Some(prototype),
-                    _ => None,
-                })
-        };
-        let ordinary_prototype = |runtime: &mut Self, dom: &mut Dom| -> Result<ObjectId, JsError> {
-            let target = match &new_target {
-                JsValue::Object(id) => *id,
-                _ => constructor,
-            };
-            if let JsValue::Object(prototype) = runtime.get_member(dom, target, "prototype")? {
-                return Ok(prototype);
-            }
-            let realm = runtime.realm.object_realm(target);
-            let previous = runtime.realm.enter_realm(realm);
-            let prototype = runtime.realm.object_prototype();
-            runtime.realm.enter_realm(previous);
-            Ok(prototype)
+        let target = match &new_target {
+            JsValue::Object(target) => *target,
+            _ => constructor,
         };
         match self.realm.host(constructor) {
-            Some(ObjectHost::ObjectConstructor) => self.object_constructor(arguments),
-            Some(ObjectHost::ArrayConstructor) => self.array_constructor(arguments),
+            Some(ObjectHost::ObjectConstructor) => {
+                // Object called with a distinct NewTarget creates a fresh
+                // object, ignoring the argument, even when it is an object.
+                if target == constructor {
+                    self.object_constructor(arguments)
+                } else {
+                    let prototype = self.get_constructor_prototype(
+                        dom,
+                        target,
+                        RealmRecord::ordinary_object_prototype,
+                    )?;
+                    self.with_transient_roots(&[prototype], |runtime| {
+                        runtime.ensure_heap_capacity(1)?;
+                        Ok(JsValue::Object(
+                            runtime.realm.create_object(Some(prototype)),
+                        ))
+                    })
+                }
+            }
+            Some(ObjectHost::ArrayConstructor) => {
+                let prototype = self.get_constructor_prototype(
+                    dom,
+                    target,
+                    RealmRecord::array_intrinsic_prototype,
+                )?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    let JsValue::Object(array) = runtime.array_constructor(arguments)? else {
+                        unreachable!("Array constructor returns an object")
+                    };
+                    let applied = runtime.realm.set_prototype(array, Some(prototype));
+                    debug_assert!(applied);
+                    Ok(JsValue::Object(array))
+                })
+            }
             Some(ObjectHost::StringConstructor) => {
                 let text = match arguments.first() {
-                    None => String::new(),
-                    Some(value) => (self.to_string_value(dom, value)?).to_lossy(),
+                    None => JsString::from(String::new()),
+                    Some(value) => self.to_string_value(dom, value)?,
                 };
-                self.ensure_heap_capacity(1)?;
-                Ok(JsValue::Object(
-                    self.realm.string_wrapper(JsString::from(text)),
-                ))
+                let prototype =
+                    self.get_constructor_prototype(dom, target, RealmRecord::string_prototype)?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    runtime.ensure_heap_capacity(1)?;
+                    Ok(JsValue::Object(
+                        runtime.realm.string_wrapper_with_prototype(text, prototype),
+                    ))
+                })
             }
             // ECMA-262 21.1.1.1: an absent value is +0, while an explicit
             // `undefined` converts to NaN; the prototype comes from new.target.
@@ -7807,26 +7904,53 @@ impl JsRuntime {
                     None => 0.0,
                     Some(value) => self.number_conversion(dom, value)?,
                 };
-                self.ensure_heap_capacity(1)?;
-                let prototype = instance_prototype(self);
-                Ok(JsValue::Object(
-                    self.realm.number_primitive_wrapper(number, prototype),
-                ))
+                let prototype = self.get_constructor_prototype(
+                    dom,
+                    target,
+                    RealmRecord::number_primitive_prototype,
+                )?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    runtime.ensure_heap_capacity(1)?;
+                    Ok(JsValue::Object(
+                        runtime
+                            .realm
+                            .number_primitive_wrapper(number, Some(prototype)),
+                    ))
+                })
             }
             Some(ObjectHost::BooleanConstructor) => {
                 // ECMA-262 20.3.1.1: an absent value is `undefined`, which is falsy.
                 let value = arguments.first().is_some_and(JsValue::is_truthy);
-                self.ensure_heap_capacity(1)?;
-                Ok(JsValue::Object(self.realm.boolean_primitive_wrapper(value)))
+                let prototype = self.get_constructor_prototype(
+                    dom,
+                    target,
+                    RealmRecord::boolean_primitive_prototype,
+                )?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    runtime.ensure_heap_capacity(1)?;
+                    Ok(JsValue::Object(
+                        runtime
+                            .realm
+                            .boolean_wrapper_with_prototype(value, prototype),
+                    ))
+                })
             }
             Some(ObjectHost::FunctionConstructor) => self.function_constructor(dom, arguments),
             // OrdinaryCreateFromConstructor(NewTarget, %Date.prototype%): after the
             // value is converted, the prototype comes from new.target.
             Some(ObjectHost::DateConstructor) => {
                 let ms = self.date_from_constructor_arguments(dom, arguments)?;
-                self.ensure_heap_capacity(1)?;
-                let prototype = instance_prototype(self);
-                Ok(JsValue::Object(self.realm.date_wrapper(ms, prototype)))
+                let prototype = self.get_constructor_prototype(
+                    dom,
+                    target,
+                    RealmRecord::date_intrinsic_prototype,
+                )?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    runtime.ensure_heap_capacity(1)?;
+                    Ok(JsValue::Object(
+                        runtime.realm.date_wrapper(ms, Some(prototype)),
+                    ))
+                })
             }
             Some(ObjectHost::ErrorConstructor(kind)) => {
                 self.error_constructor(dom, constructor, &new_target, kind, arguments)
@@ -7946,9 +8070,17 @@ impl JsRuntime {
                 if new_target == JsValue::Object(constructor) {
                     return Err(JsError::type_error("Iterator is abstract"));
                 }
-                self.ensure_heap_capacity(1)?;
-                let prototype = instance_prototype(self);
-                Ok(JsValue::Object(self.realm.create_object(prototype)))
+                let prototype = self.get_constructor_prototype(
+                    dom,
+                    target,
+                    RealmRecord::iterator_intrinsic_prototype,
+                )?;
+                self.with_transient_roots(&[prototype], |runtime| {
+                    runtime.ensure_heap_capacity(1)?;
+                    Ok(JsValue::Object(
+                        runtime.realm.create_object(Some(prototype)),
+                    ))
+                })
             }
             Some(ObjectHost::UserFunction(index))
                 if self
@@ -7996,10 +8128,40 @@ impl JsRuntime {
                             }
                         } else {
                             self.ensure_heap_capacity(1)?;
-                            let prototype = Some(ordinary_prototype(self, dom)?);
+                            let prototype = Some(self.get_constructor_prototype(
+                                dom,
+                                target,
+                                RealmRecord::ordinary_object_prototype,
+                            )?);
                             let instance = self.realm.create_object(prototype);
-                            self.run_instance_fields(dom, &class, instance)?;
-                            let result = self.invoke_user_body(
+                            self.with_transient_roots(&[instance], |runtime| {
+                                runtime.run_instance_fields(dom, &class, instance)?;
+                                let result = runtime.invoke_user_body(
+                                    dom,
+                                    constructor,
+                                    index,
+                                    arguments,
+                                    JsValue::Object(instance),
+                                    true,
+                                )?;
+                                if matches!(result, JsValue::Object(_)) {
+                                    Ok(result)
+                                } else {
+                                    Ok(JsValue::Object(instance))
+                                }
+                            })
+                        }
+                    }
+                    None => {
+                        self.ensure_heap_capacity(1)?;
+                        let prototype = Some(self.get_constructor_prototype(
+                            dom,
+                            target,
+                            RealmRecord::ordinary_object_prototype,
+                        )?);
+                        let instance = self.realm.create_object(prototype);
+                        self.with_transient_roots(&[instance], |runtime| {
+                            let result = runtime.invoke_user_body(
                                 dom,
                                 constructor,
                                 index,
@@ -8012,26 +8174,7 @@ impl JsRuntime {
                             } else {
                                 Ok(JsValue::Object(instance))
                             }
-                        }
-                    }
-                    None => {
-                        self.ensure_heap_capacity(1)?;
-                        let prototype = Some(ordinary_prototype(self, dom)?);
-                        let instance = self.realm.create_object(prototype);
-                        let result = self.invoke_user_body(
-                            dom,
-                            constructor,
-                            index,
-                            arguments,
-                            JsValue::Object(instance),
-                            true,
-                        );
-                        let result = result?;
-                        if matches!(result, JsValue::Object(_)) {
-                            Ok(result)
-                        } else {
-                            Ok(JsValue::Object(instance))
-                        }
+                        })
                     }
                 }
             }
@@ -8357,10 +8500,11 @@ impl JsRuntime {
                     Err(JsError::type_error("Temporal constructors require 'new'"))
                 }
                 Some(ObjectHost::IntlConstructor(
-                    crate::runtime::builtins::intl::IntlKind::Segmenter,
-                )) => Err(JsError::type_error(
-                    "Intl.Segmenter constructor requires 'new'",
-                )),
+                    crate::runtime::builtins::intl::IntlKind::Segmenter
+                    | crate::runtime::builtins::intl::IntlKind::Locale
+                    | crate::runtime::builtins::intl::IntlKind::ListFormat
+                    | crate::runtime::builtins::intl::IntlKind::DisplayNames,
+                )) => Err(JsError::type_error("Intl constructor requires 'new'")),
                 Some(ObjectHost::IntlConstructor(
                     crate::runtime::builtins::intl::IntlKind::RelativeTimeFormat,
                 )) => Err(JsError::type_error(

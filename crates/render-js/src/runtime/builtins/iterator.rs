@@ -234,10 +234,12 @@ impl JsRuntime {
 
     /// `GetIteratorDirect(iterator)`: `next` is read once and checked when called.
     fn iterator_direct(&mut self, dom: &mut Dom, iterator: ObjectId) -> Result<Record, JsError> {
-        let next = self.get_member(dom, iterator, "next")?;
-        Ok(Record {
-            iterator,
-            next: self.callable_object(&next),
+        self.with_transient_roots(&[iterator], |runtime| {
+            let next = runtime.get_member(dom, iterator, "next")?;
+            Ok(Record {
+                iterator,
+                next: runtime.callable_object(&next),
+            })
         })
     }
 
@@ -265,14 +267,16 @@ impl JsRuntime {
         let JsValue::Object(result) = result else {
             return Err(JsError::type_error("iterator result is not an object"));
         };
-        if self.get_member(dom, result, "done")?.is_truthy() {
-            return Ok(None);
-        }
-        if want_value {
-            self.get_member(dom, result, "value").map(Some)
-        } else {
-            Ok(Some(JsValue::Undefined))
-        }
+        self.with_transient_roots(&[result], |runtime| {
+            if runtime.get_member(dom, result, "done")?.is_truthy() {
+                return Ok(None);
+            }
+            if want_value {
+                runtime.get_member(dom, result, "value").map(Some)
+            } else {
+                Ok(Some(JsValue::Undefined))
+            }
+        })
     }
 
     /// `GetMethod(iterator, "return")` followed by the call. `Ok(None)` when the
@@ -366,22 +370,23 @@ impl JsRuntime {
                 ));
             }
         };
-        let method = self.get_symbol_value(dom, object, &JsSymbol::well_known("@@iterator"))?;
-        let iterator = match method {
-            JsValue::Undefined | JsValue::Null => object,
-            method => {
-                let method = self
-                    .callable_object(&method)
-                    .ok_or_else(|| JsError::type_error("Symbol.iterator is not callable"))?;
-                match self.call_with_this(dom, method, &[], JsValue::Object(object))? {
-                    JsValue::Object(iterator) => iterator,
-                    _ => {
-                        return Err(JsError::type_error("iterator is not an object"));
+        self.with_transient_roots(&[object], |runtime| {
+            let method =
+                runtime.get_symbol_value(dom, object, &JsSymbol::well_known("@@iterator"))?;
+            let iterator = match method {
+                JsValue::Undefined | JsValue::Null => object,
+                method => {
+                    let method = runtime
+                        .callable_object(&method)
+                        .ok_or_else(|| JsError::type_error("Symbol.iterator is not callable"))?;
+                    match runtime.call_with_this(dom, method, &[], JsValue::Object(object))? {
+                        JsValue::Object(iterator) => iterator,
+                        _ => return Err(JsError::type_error("iterator is not an object")),
                     }
                 }
-            }
-        };
-        self.iterator_direct(dom, iterator)
+            };
+            runtime.iterator_direct(dom, iterator)
+        })
     }
 
     // ----- Argument validation ----------------------------------------------
@@ -851,20 +856,48 @@ impl JsRuntime {
         dom: &mut Dom,
         object: ObjectId,
     ) -> Result<Record, JsError> {
-        let method = self.get_symbol_value(dom, object, &JsSymbol::well_known("@@iterator"))?;
-        let method = self
-            .callable_object(&method)
-            .ok_or_else(|| JsError::type_error("value is not iterable"))?;
-        match self.call_with_this(dom, method, &[], JsValue::Object(object))? {
-            JsValue::Object(iterator) => self.iterator_direct(dom, iterator),
-            _ => Err(JsError::type_error("iterator is not an object")),
-        }
+        self.with_transient_roots(&[object], |runtime| {
+            let method =
+                runtime.get_symbol_value(dom, object, &JsSymbol::well_known("@@iterator"))?;
+            let method = runtime
+                .callable_object(&method)
+                .ok_or_else(|| JsError::type_error("value is not iterable"))?;
+            match runtime.call_with_this(dom, method, &[], JsValue::Object(object))? {
+                JsValue::Object(iterator) => runtime.iterator_direct(dom, iterator),
+                _ => Err(JsError::type_error("iterator is not an object")),
+            }
+        })
     }
 
     /// `Iterator.zip(iterables, options)` and `Iterator.zipKeyed(iterables, options)`.
     /// Options are read first, then the inputs are opened. A failure while opening
     /// closes the inputs already opened, last first.
     fn iterator_zip(
+        &mut self,
+        dom: &mut Dom,
+        arguments: &[JsValue],
+        keyed: bool,
+    ) -> Result<JsValue, JsError> {
+        // Newly created iterators and padding can exist only in native
+        // temporaries until the helper's slots are installed. Keep each
+        // record reachable across callbacks, allocations and error closes.
+        self.with_transient_roots(&[], |runtime| {
+            runtime.iterator_zip_rooted(dom, arguments, keyed)
+        })
+    }
+
+    fn root_iterator_record(&mut self, record: Record) {
+        self.transient_roots.push(record.iterator);
+        self.transient_roots.extend(record.next);
+    }
+
+    fn root_iterator_value(&mut self, value: &JsValue) {
+        if let JsValue::Object(object) = value {
+            self.transient_roots.push(*object);
+        }
+    }
+
+    fn iterator_zip_rooted(
         &mut self,
         dom: &mut Dom,
         arguments: &[JsValue],
@@ -912,6 +945,7 @@ impl JsRuntime {
             _ => JsValue::Undefined,
         };
 
+        self.root_iterator_value(&padding_option);
         // Open the inputs, each paired with its key (`undefined` for zip).
         let mut inputs: Vec<(Record, JsValue)> = Vec::new();
         if keyed {
@@ -931,12 +965,16 @@ impl JsRuntime {
                     continue;
                 }
                 match self.get_iterator_flattenable(dom, &value, false) {
-                    Ok(record) => inputs.push((record, JsValue::String((key).into()))),
+                    Ok(record) => {
+                        self.root_iterator_record(record);
+                        inputs.push((record, JsValue::String((key).into())));
+                    }
                     Err(error) => return Err(self.close_zip_inputs(dom, None, &inputs, error)),
                 }
             }
         } else {
             let input = self.get_iterator_from_iterable(dom, iterables)?;
+            self.root_iterator_record(input);
             loop {
                 let next = match self.step_record(dom, input, true) {
                     Ok(Some(value)) => value,
@@ -944,7 +982,10 @@ impl JsRuntime {
                     Err(error) => return Err(self.close_zip_inputs(dom, None, &inputs, error)),
                 };
                 match self.get_iterator_flattenable(dom, &next, false) {
-                    Ok(record) => inputs.push((record, JsValue::Undefined)),
+                    Ok(record) => {
+                        self.root_iterator_record(record);
+                        inputs.push((record, JsValue::Undefined));
+                    }
                     Err(error) => {
                         return Err(self.close_zip_inputs(dom, Some(input), &inputs, error));
                     }
@@ -1013,11 +1054,14 @@ impl JsRuntime {
             let mut padding = Vec::with_capacity(inputs.len());
             for (_, key) in inputs {
                 let key = key.to_js_string();
-                padding.push(self.get_member(dom, *option, &(key).to_key())?);
+                let value = self.get_member(dom, *option, &(key).to_key())?;
+                self.root_iterator_value(&value);
+                padding.push(value);
             }
             return Ok(padding);
         }
         let iterator = self.get_iterator_from_iterable(dom, *option)?;
+        self.root_iterator_record(iterator);
         let mut padding = Vec::with_capacity(inputs.len());
         let mut using_iterator = true;
         for _ in 0..inputs.len() {
@@ -1028,6 +1072,7 @@ impl JsRuntime {
                     None => using_iterator = false,
                 }
             }
+            self.root_iterator_value(&value);
             padding.push(value);
         }
         if using_iterator {
@@ -1038,6 +1083,18 @@ impl JsRuntime {
 
     /// One round of `zip`/`zipKeyed`: step every unfinished input in order.
     fn zip_step(
+        &mut self,
+        dom: &mut Dom,
+        state: &mut HelperState,
+        mode: ZipMode,
+        keyed: bool,
+    ) -> Result<Option<JsValue>, JsError> {
+        self.with_transient_roots(&[], |runtime| {
+            runtime.zip_step_rooted(dom, state, mode, keyed)
+        })
+    }
+
+    fn zip_step_rooted(
         &mut self,
         dom: &mut Dom,
         state: &mut HelperState,
@@ -1114,6 +1171,7 @@ impl JsRuntime {
                     }
                 },
             };
+            self.root_iterator_value(&value);
             results.push(value);
         }
         let value = if keyed {
@@ -1248,12 +1306,20 @@ impl JsRuntime {
         value: JsValue,
         done: bool,
     ) -> Result<JsValue, JsError> {
-        self.ensure_heap_capacity(1)?;
-        let result = self.realm.create_ordinary_object();
-        self.realm.set_property(result, "value".to_owned(), value);
-        self.realm
-            .set_property(result, "done".to_owned(), JsValue::Boolean(done));
-        Ok(JsValue::Object(result))
+        // A freshly yielded object may be held only by this Rust local
+        // while allocation triggers GC.
+        self.with_transient_roots(&[], |runtime| {
+            runtime.root_iterator_value(&value);
+            runtime.ensure_heap_capacity(1)?;
+            let result = runtime.realm.create_ordinary_object();
+            runtime
+                .realm
+                .set_property(result, "value".to_owned(), value);
+            runtime
+                .realm
+                .set_property(result, "done".to_owned(), JsValue::Boolean(done));
+            Ok(JsValue::Object(result))
+        })
     }
 
     /// `%WrapForValidIteratorPrototype%.return()`: forwards to the wrapped

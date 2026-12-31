@@ -776,6 +776,7 @@ pub(crate) enum MathOp {
     Trunc,
     Cbrt,
     Fround,
+    F16round,
     Clz32,
     Imul,
     Atan2,
@@ -941,6 +942,7 @@ pub(crate) enum AtomicsOp {
     /// The timeout job of an `Atomics.waitAsync` waiter. It is scheduled as a
     /// timer and is not a property of the namespace object.
     WaitAsyncTimeout,
+    Pause,
 }
 
 /// How an `Atomics` read-modify-write combines the stored bits with its operand.
@@ -1426,6 +1428,7 @@ pub(crate) enum NativeFunction {
     MathMax,
     MathMin,
     MathPow,
+    MathSumPrecise,
     MathRandom,
     MathRound,
     MathSqrt,
@@ -1783,6 +1786,7 @@ pub(crate) enum TypedArrayKind {
     Uint16,
     Int32,
     Uint32,
+    Float16,
     Float32,
     Float64,
     /// `BigInt64Array` (ECMA-262 23.2.7): eight bytes read as a signed `BigInt`.
@@ -1792,7 +1796,7 @@ pub(crate) enum TypedArrayKind {
 }
 
 impl TypedArrayKind {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Int8,
         Self::Uint8,
         Self::Uint8Clamped,
@@ -1800,6 +1804,7 @@ impl TypedArrayKind {
         Self::Uint16,
         Self::Int32,
         Self::Uint32,
+        Self::Float16,
         Self::Float32,
         Self::Float64,
         Self::BigInt64,
@@ -1820,6 +1825,7 @@ impl TypedArrayKind {
             Self::Uint16 => "Uint16Array",
             Self::Int32 => "Int32Array",
             Self::Uint32 => "Uint32Array",
+            Self::Float16 => "Float16Array",
             Self::Float32 => "Float32Array",
             Self::Float64 => "Float64Array",
             Self::BigInt64 => "BigInt64Array",
@@ -1830,7 +1836,7 @@ impl TypedArrayKind {
     pub(crate) const fn element_size(self) -> usize {
         match self {
             Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
-            Self::Int16 | Self::Uint16 => 2,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
             Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
@@ -1859,12 +1865,12 @@ impl TypedArrayKind {
 
     /// Convert a JavaScript Number into one element of this array kind,
     /// applying the integer-indexed wrapping (`Int8` through `Uint32`),
-    /// clamping (`Uint8Clamped`), or float rounding (`Float32`) rules of
+    /// clamping (`Uint8Clamped`), or float rounding (`Float16` and `Float32`) rules of
     /// the ECMA-262 `IntegerIndexedElementSet` operation.
     fn encode(self, value: f64) -> f64 {
         match self {
             // BigInt elements convert through `ToBigInt`, never a Number.
-            Self::Float64 | Self::BigInt64 | Self::BigUint64 => value,
+            Self::Float16 | Self::Float64 | Self::BigInt64 | Self::BigUint64 => value,
             Self::Float32 => {
                 #[allow(
                     clippy::cast_possible_truncation,
@@ -1898,6 +1904,7 @@ impl TypedArrayKind {
             Self::Uint16 => f64::from(u16::from_le_bytes(le_bytes(bytes))),
             Self::Int32 => f64::from(i32::from_le_bytes(le_bytes(bytes))),
             Self::Uint32 => f64::from(u32::from_le_bytes(le_bytes(bytes))),
+            Self::Float16 => crate::float16::f16_value(u16::from_le_bytes(le_bytes(bytes))),
             Self::Float32 => f64::from(f32::from_le_bytes(le_bytes(bytes))),
             Self::Float64 => f64::from_le_bytes(le_bytes(bytes)),
             // A BigInt element has no Number value; this approximation serves
@@ -1928,6 +1935,7 @@ impl TypedArrayKind {
             Self::Int32 | Self::Uint32 => {
                 bytes.copy_from_slice(&(value as i64 as u32).to_le_bytes());
             }
+            Self::Float16 => bytes.copy_from_slice(&crate::float16::f16_bits(value).to_le_bytes()),
             Self::Float32 => bytes.copy_from_slice(&(value as f32).to_le_bytes()),
             Self::Float64 => bytes.copy_from_slice(&value.to_le_bytes()),
             // Numeric stores into a BigInt kind are approximations; BigInt
@@ -2006,12 +2014,16 @@ pub(crate) struct BufferStore {
     immutable: bool,
     /// Whether this is a `SharedArrayBuffer` (ECMA-262 25.2). It never detaches,
     /// and its `ArrayBuffer` and `SharedArrayBuffer` brands are kept apart.
-    shared: bool,
+    shared: Option<crate::SharedBufferHandle>,
 }
 
 impl PartialEq for TypedBuffer {
     fn eq(&self, other: &Self) -> bool {
         std::rc::Rc::ptr_eq(&self.0, &other.0)
+            || match (self.shared_handle(), other.shared_handle()) {
+                (Some(a), Some(b)) => a.same_block(&b),
+                _ => false,
+            }
     }
 }
 
@@ -2040,15 +2052,70 @@ impl TypedBuffer {
         })))
     }
 
-    /// A `SharedArrayBuffer` of `bytes`, growable up to `max_byte_length` when
-    /// that is given.
-    pub(crate) fn new_shared(bytes: Vec<u8>, max_byte_length: Option<usize>) -> Self {
+    /// A zero-initialized `SharedArrayBuffer`, growable up to `max_byte_length`
+    /// when that is given.
+    pub(crate) fn new_shared(length: usize, max_byte_length: Option<usize>) -> Self {
+        Self::from_shared_handle(crate::SharedBufferHandle::zeroed(length, max_byte_length))
+    }
+
+    pub(crate) fn from_shared_handle(shared: crate::SharedBufferHandle) -> Self {
         Self(std::rc::Rc::new(std::cell::RefCell::new(BufferStore {
-            bytes,
-            max_byte_length,
-            shared: true,
+            max_byte_length: shared.max_byte_length(),
+            shared: Some(shared),
             ..BufferStore::default()
         })))
+    }
+
+    pub(crate) fn shared_handle(&self) -> Option<crate::SharedBufferHandle> {
+        self.0.borrow().shared.clone()
+    }
+
+    pub(crate) fn atomic_load(&self, at: usize, size: usize) -> Result<u64, JsError> {
+        let store = self.0.borrow();
+        if let Some(shared) = &store.shared {
+            return shared
+                .load_aligned(at, size)
+                .ok_or_else(|| JsError::type_error("byte range is outside the SharedArrayBuffer"));
+        }
+        if store.detached {
+            return Err(JsError::type_error("operation on a detached ArrayBuffer"));
+        }
+        let bytes = store
+            .bytes
+            .get(at..at + size)
+            .ok_or_else(|| JsError::type_error("byte range is outside the ArrayBuffer"))?;
+        let mut bits = [0; 8];
+        bits[..size].copy_from_slice(bytes);
+        Ok(u64::from_le_bytes(bits))
+    }
+
+    pub(crate) fn atomic_update(
+        &self,
+        at: usize,
+        size: usize,
+        operation: impl Fn(u64) -> u64,
+    ) -> Result<u64, JsError> {
+        let mut store = self.0.borrow_mut();
+        if let Some(shared) = &store.shared {
+            return Ok(shared.update(at, size, operation));
+        }
+        if store.detached {
+            return Err(JsError::type_error("operation on a detached ArrayBuffer"));
+        }
+        let bytes = store
+            .bytes
+            .get_mut(at..at + size)
+            .ok_or_else(|| JsError::type_error("byte range is outside the ArrayBuffer"))?;
+        let mut bits = [0; 8];
+        bits[..size].copy_from_slice(bytes);
+        let old = u64::from_le_bytes(bits);
+        bytes.copy_from_slice(&operation(old).to_le_bytes()[..size]);
+        Ok(old)
+    }
+
+    pub(crate) fn grow_shared(&self, length: usize) -> bool {
+        self.shared_handle()
+            .is_some_and(|shared| shared.grow(length))
     }
 
     /// A fixed-length, immutable `ArrayBuffer` of `bytes` (immutable-arraybuffer
@@ -2063,7 +2130,7 @@ impl TypedBuffer {
     }
 
     pub(crate) fn is_shared(&self) -> bool {
-        self.0.borrow().shared
+        self.0.borrow().shared.is_some()
     }
 
     /// Whether this store carries `[[ArrayBufferIsImmutable]]`.
@@ -2082,7 +2149,11 @@ impl TypedBuffer {
     }
 
     pub(crate) fn byte_length(&self) -> usize {
-        self.0.borrow().bytes.len()
+        let store = self.0.borrow();
+        store
+            .shared
+            .as_ref()
+            .map_or_else(|| store.bytes.len(), crate::SharedBufferHandle::len)
     }
 
     /// `[[ArrayBufferMaxByteLength]]`, or `None` for a fixed-length buffer.
@@ -2115,7 +2186,10 @@ impl TypedBuffer {
         if store.detached {
             return None;
         }
-        let total = store.bytes.len();
+        let total = store
+            .shared
+            .as_ref()
+            .map_or_else(|| store.bytes.len(), crate::SharedBufferHandle::len);
         let begin = start * unit;
         match length {
             Some(length) => (begin + length * unit <= total).then_some(length),
@@ -2169,6 +2243,10 @@ impl TypedBuffer {
     /// ignored, as an out-of-range typed-array store is.
     pub(crate) fn write_bytes(&self, at: usize, bytes: &[u8]) {
         let mut store = self.0.borrow_mut();
+        if let Some(shared) = &store.shared {
+            shared.write(at, bytes);
+            return;
+        }
         if let Some(target) = store.bytes.get_mut(at..at + bytes.len()) {
             target.copy_from_slice(bytes);
         }
@@ -2176,9 +2254,18 @@ impl TypedBuffer {
 
     /// Copy of `length` bytes from byte offset `at`.
     pub(crate) fn read_bytes(&self, at: usize, length: usize) -> Result<Vec<u8>, JsError> {
-        self.ensure_attached()?;
-        self.0
-            .borrow()
+        let store = self.0.borrow();
+        if store.detached {
+            return Err(JsError::type_error(
+                "operation on a typed array or DataView whose ArrayBuffer is detached",
+            ));
+        }
+        if let Some(shared) = &store.shared {
+            return shared
+                .read(at, length)
+                .ok_or_else(|| JsError::type_error("byte range is outside the ArrayBuffer"));
+        }
+        store
             .bytes
             .get(at..at + length)
             .map(<[u8]>::to_vec)
@@ -2187,24 +2274,34 @@ impl TypedBuffer {
 
     /// A copy of every byte of the store.
     pub(crate) fn bytes(&self) -> Vec<u8> {
-        self.0.borrow().bytes.clone()
+        let store = self.0.borrow();
+        if let Some(shared) = &store.shared {
+            return shared
+                .read(0, shared.len())
+                .expect("shared buffer cannot shrink");
+        }
+        store.bytes.clone()
     }
 
     /// Element `index` as the JavaScript value it reads as: a Number, or a
     /// `BigInt` for the `BigInt` kinds.
     pub(crate) fn element_value(&self, kind: TypedArrayKind, index: usize) -> Option<JsValue> {
         let size = kind.element_size();
+        let owned;
         let store = self.0.borrow();
-        store
-            .bytes
-            .get(index * size..(index + 1) * size)
-            .map(|bytes| {
-                if kind.is_bigint() {
-                    JsValue::BigInt(kind.load_bigint(bytes))
-                } else {
-                    JsValue::Number(kind.load(bytes))
-                }
-            })
+        let bytes = if let Some(shared) = &store.shared {
+            owned = shared.load_aligned(index * size, size)?.to_le_bytes();
+            Some(&owned[..size])
+        } else {
+            store.bytes.get(index * size..(index + 1) * size)
+        };
+        bytes.map(|bytes| {
+            if kind.is_bigint() {
+                JsValue::BigInt(kind.load_bigint(bytes))
+            } else {
+                JsValue::Number(kind.load(bytes))
+            }
+        })
     }
 
     /// Element `first` onward, `count` of them, as the values they read as. A
@@ -2248,6 +2345,12 @@ impl TypedBuffer {
     pub(crate) fn set_bigint_element(&self, kind: TypedArrayKind, index: usize, value: &JsBigInt) {
         let size = kind.element_size();
         let mut store = self.0.borrow_mut();
+        if let Some(shared) = &store.shared {
+            let mut bytes = [0; 8];
+            TypedArrayKind::store_bigint(value, &mut bytes[..size]);
+            shared.write(index * size, &bytes[..size]);
+            return;
+        }
         if let Some(bytes) = store.bytes.get_mut(index * size..(index + 1) * size) {
             TypedArrayKind::store_bigint(value, bytes);
         }
@@ -2258,6 +2361,12 @@ impl TypedBuffer {
     pub(crate) fn set_element(&self, kind: TypedArrayKind, index: usize, value: f64) {
         let size = kind.element_size();
         let mut store = self.0.borrow_mut();
+        if let Some(shared) = &store.shared {
+            let mut bytes = [0; 8];
+            kind.store(value, &mut bytes[..size]);
+            shared.write(index * size, &bytes[..size]);
+            return;
+        }
         if let Some(bytes) = store.bytes.get_mut(index * size..(index + 1) * size) {
             kind.store(value, bytes);
         }
@@ -3763,7 +3872,11 @@ pub struct RealmRecord {
     number_primitive_prototype: ObjectId,
     boolean_primitive_prototype: ObjectId,
     regexp_prototype: ObjectId,
+    regexp_constructor: ObjectId,
     date_prototype: ObjectId,
+    array_buffer_prototype: ObjectId,
+    shared_array_buffer_prototype: ObjectId,
+    data_view_prototype: ObjectId,
     symbol_prototype: ObjectId,
     /// `%BigInt.prototype%`, the prototype of every `BigInt` wrapper.
     bigint_prototype: ObjectId,
@@ -4287,7 +4400,7 @@ impl Realm {
             Self::install_errors(objects, global, object_prototype, function_prototype);
         let string_prototype =
             Self::install_string(objects, global, object_prototype, function_prototype);
-        let regexp_prototype =
+        let (regexp_constructor, regexp_prototype) =
             Self::install_regexp(objects, global, object_prototype, function_prototype);
 
         let number_primitive_prototype =
@@ -4368,7 +4481,8 @@ impl Realm {
             function_prototype,
             array_prototype,
         );
-        Self::install_binary_data(objects, global, object_prototype, function_prototype);
+        let (array_buffer_prototype, shared_array_buffer_prototype, data_view_prototype) =
+            Self::install_binary_data(objects, global, object_prototype, function_prototype);
         Self::install_atomics(objects, global, object_prototype, function_prototype);
         Self::install_json(objects, global, object_prototype, function_prototype);
         Self::install_proxy_reflect(objects, global, object_prototype, function_prototype);
@@ -4500,7 +4614,11 @@ impl Realm {
             number_primitive_prototype,
             boolean_primitive_prototype,
             regexp_prototype,
+            regexp_constructor,
             date_prototype,
+            array_buffer_prototype,
+            shared_array_buffer_prototype,
+            data_view_prototype,
             symbol_prototype,
             promise_constructor,
             bigint_prototype,
@@ -7616,6 +7734,7 @@ impl Realm {
             ("isLockFree", AtomicsOp::IsLockFree, 1.0),
             ("load", AtomicsOp::Load, 2.0),
             ("notify", AtomicsOp::Notify, 3.0),
+            ("pause", AtomicsOp::Pause, 0.0),
             ("or", AtomicsOp::ReadModifyWrite(RmwOp::Or), 3.0),
             ("store", AtomicsOp::Store, 3.0),
             ("sub", AtomicsOp::ReadModifyWrite(RmwOp::Sub), 3.0),
@@ -7831,7 +7950,7 @@ impl Realm {
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
-    ) {
+    ) -> (ObjectId, ObjectId, ObjectId) {
         // `ArrayBuffer` comes first because it is the buffer every binary
         // format constructs a `DataView` over, and a `DataView` a script cannot
         // build is a global that exists and cannot be used.
@@ -8002,6 +8121,31 @@ impl Realm {
             ],
         );
         Self::install_length(objects, data_view_constructor, 1.0);
+        // ECMAScript constructor prototype properties are immutable (unlike
+        // the shared WebIDL installer defaults). Keep the originals as realm
+        // intrinsics even if a global constructor binding is replaced.
+        for (constructor, prototype) in [
+            (array_buffer_constructor, array_buffer_prototype),
+            (shared_constructor, shared_prototype),
+            (data_view_constructor, data_view_prototype),
+        ] {
+            objects[constructor.0].properties.insert(
+                "prototype",
+                PropertyDescriptor {
+                    getter: None,
+                    setter: None,
+                    value: JsValue::Object(prototype),
+                    writable: false,
+                    enumerable: false,
+                    configurable: false,
+                },
+            );
+        }
+        (
+            array_buffer_prototype,
+            shared_prototype,
+            data_view_prototype,
+        )
     }
 
     /// `TextEncoder` and `TextDecoder` (WHATWG Encoding). `TextEncoder` is
@@ -8838,9 +8982,9 @@ impl Realm {
             | "getOwnPropertyNames"
             // Math (ECMA-262 21.3.2): one argument.
             | "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "cbrt"
-            | "ceil" | "clz32" | "cos" | "cosh" | "exp" | "expm1" | "floor" | "fround"
+            | "ceil" | "clz32" | "cos" | "cosh" | "exp" | "expm1" | "floor" | "fround" | "f16round"
             | "log" | "log1p" | "log10" | "log2" | "round" | "sign" | "sin" | "sinh"
-            | "sqrt" | "tan" | "tanh" | "trunc" => 1,
+            | "sqrt" | "sumPrecise" | "tan" | "tanh" | "trunc" => 1,
             // DataView accessors (ECMA-262 25.2.4): a getter takes the request
             // index, and a setter takes the index and the value.
             "getInt8" | "getUint8" | "getInt16" | "getUint16" | "getInt32" | "getUint32"
@@ -8903,7 +9047,7 @@ impl Realm {
             | "URIError" | "Promise" | "ArrayBuffer" | "DataView" | "Symbol" | "Map" | "Set"
             | "WeakMap" | "WeakSet" | "Iterator" | "Uint8Array" | "Uint8ClampedArray"
             | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array"
-            | "Float32Array" | "Float64Array" => 1,
+            | "Float16Array" | "Float32Array" | "Float64Array" => 1,
             "BigInt" => 1,
             // ECMA-262 19.2.1 `eval(x)`.
             "eval" => 1,
@@ -9938,7 +10082,7 @@ impl Realm {
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
-    ) -> ObjectId {
+    ) -> (ObjectId, ObjectId) {
         let constructor = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(function_prototype),
@@ -10137,7 +10281,7 @@ impl Realm {
                 configurable: true,
             },
         );
-        prototype
+        (constructor, prototype)
     }
 
     /// Install the `Number` constructor with its well-known constants.
@@ -10276,6 +10420,7 @@ impl Realm {
         let bool_proto = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(object_prototype),
+            host: ObjectHost::BooleanPrimitive(false),
             ..JsObject::default()
         });
         for (name, function) in [
@@ -11267,6 +11412,7 @@ impl Realm {
             ("max", NativeFunction::MathMax),
             ("min", NativeFunction::MathMin),
             ("pow", NativeFunction::MathPow),
+            ("sumPrecise", NativeFunction::MathSumPrecise),
             ("random", NativeFunction::MathRandom),
             ("round", NativeFunction::MathRound),
             ("sqrt", NativeFunction::MathSqrt),
@@ -11292,6 +11438,7 @@ impl Realm {
             ("trunc", NativeFunction::MathOp(MathOp::Trunc)),
             ("cbrt", NativeFunction::MathOp(MathOp::Cbrt)),
             ("fround", NativeFunction::MathOp(MathOp::Fround)),
+            ("f16round", NativeFunction::MathOp(MathOp::F16round)),
             ("clz32", NativeFunction::MathOp(MathOp::Clz32)),
             ("imul", NativeFunction::MathOp(MathOp::Imul)),
             ("atan2", NativeFunction::MathOp(MathOp::Atan2)),
@@ -13327,6 +13474,34 @@ impl Realm {
 }
 
 impl RealmRecord {
+    pub(crate) const fn ordinary_object_prototype(&self) -> ObjectId {
+        self.object_prototype
+    }
+
+    pub(crate) const fn array_intrinsic_prototype(&self) -> ObjectId {
+        self.array_prototype
+    }
+
+    pub(crate) const fn date_intrinsic_prototype(&self) -> ObjectId {
+        self.date_prototype
+    }
+
+    pub(crate) const fn iterator_intrinsic_prototype(&self) -> ObjectId {
+        self.iterator_prototype
+    }
+
+    pub(crate) const fn buffer_intrinsic_prototype(&self, shared: bool) -> ObjectId {
+        if shared {
+            self.shared_array_buffer_prototype
+        } else {
+            self.array_buffer_prototype
+        }
+    }
+
+    pub(crate) const fn data_view_intrinsic_prototype(&self) -> ObjectId {
+        self.data_view_prototype
+    }
+
     /// `%Error.prototype%` of this realm, the home object of the `stack`
     /// accessor's setter.
     pub(crate) const fn error_prototype(&self) -> ObjectId {
@@ -13385,7 +13560,11 @@ impl RealmRecord {
             self.number_primitive_prototype,
             self.boolean_primitive_prototype,
             self.regexp_prototype,
+            self.regexp_constructor,
             self.date_prototype,
+            self.array_buffer_prototype,
+            self.shared_array_buffer_prototype,
+            self.data_view_prototype,
             self.symbol_prototype,
             self.bigint_prototype,
             self.promise_constructor,
@@ -14320,6 +14499,10 @@ impl Realm {
         self.regexp_prototype
     }
 
+    pub(crate) fn regexp_constructor(&self) -> ObjectId {
+        self.regexp_constructor
+    }
+
     #[allow(
         clippy::needless_pass_by_value,
         reason = "callers build the owned key for a new property; existing properties take the borrowed fast path"
@@ -14730,8 +14913,16 @@ impl Realm {
 
     /// Create a fresh transient wrapper exposing string prototype members.
     pub(crate) fn string_wrapper(&mut self, value: JsString) -> ObjectId {
+        self.string_wrapper_with_prototype(value, self.string_prototype)
+    }
+
+    pub(crate) fn string_wrapper_with_prototype(
+        &mut self,
+        value: JsString,
+        prototype: ObjectId,
+    ) -> ObjectId {
         self.allocate(JsObject {
-            prototype: Some(self.string_prototype),
+            prototype: Some(prototype),
             host: ObjectHost::StringPrimitive(value),
             ..JsObject::default()
         })
@@ -14752,8 +14943,16 @@ impl Realm {
 
     /// Create a transient boolean wrapper exposing Boolean.prototype members.
     pub(crate) fn boolean_primitive_wrapper(&mut self, value: bool) -> ObjectId {
+        self.boolean_wrapper_with_prototype(value, self.boolean_primitive_prototype)
+    }
+
+    pub(crate) fn boolean_wrapper_with_prototype(
+        &mut self,
+        value: bool,
+        prototype: ObjectId,
+    ) -> ObjectId {
         self.allocate(JsObject {
-            prototype: Some(self.boolean_primitive_prototype),
+            prototype: Some(prototype),
             host: ObjectHost::BooleanPrimitive(value),
             ..JsObject::default()
         })
@@ -15573,6 +15772,7 @@ mod tests {
             "Int16Array",
             "Uint32Array",
             "Int32Array",
+            "Float16Array",
             "Float32Array",
             "Float64Array",
             "Date",

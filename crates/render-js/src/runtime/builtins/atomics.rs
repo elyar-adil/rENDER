@@ -1,13 +1,8 @@
 //! The `Atomics` namespace object (ECMA-262 25.4).
 //!
-//! This engine has one agent and runs one operation at a time, so every operation
-//! on a shared store is atomic by construction. The waiting operations follow the
-//! single-agent reading of the spec: no other agent can notify a blocked `wait`,
-//! so it answers only `"not-equal"` or `"timed-out"`, and `notify` wakes only the
-//! `waitAsync` waiters of this agent. A `waitAsync` waiter times out through the
-//! runtime's timer queue and settles through a promise job, as every promise does.
-
-use std::time::Duration;
+//! Shared storage uses sequentially consistent atomic words. Wait and notify
+//! share a location-keyed FIFO across independently executing agents; promises
+//! remain local to the agent that created them.
 
 use crate::JsError;
 use crate::JsValue;
@@ -16,18 +11,12 @@ use crate::runtime::JsRuntime;
 use crate::runtime::types::{
     AtomicsWaiter, JsMicrotask, PromiseCapability, TimerKind, TimerRequest,
 };
+use crate::shared_memory::{SharedWaiter, WaitRegistration, WaitStatus};
 use crate::value::{AtomicsOp, NativeFunction, RmwOp, TypedArrayKind, TypedBuffer};
 use render_dom::Dom;
 
-/// Whether this agent can suspend in `Atomics.wait` (ECMA-262 25.4.3.1
-/// `AgentCanSuspend`, which the host decides). This engine runs on a browser's main
-/// thread, whose agent cannot block (HTML: the main thread's `[[CanBlock]]` is false),
-/// so a blocking `wait` is a `TypeError` once its arguments are checked. The
-/// `CanBlockIsTrue` tests need a blocking agent and are outside this host's profile.
-const AGENT_CAN_SUSPEND: bool = false;
-
-/// The longest delay a `waitAsync` timeout timer carries. A longer timeout fires at
-/// this bound, which is the largest delay the timer queue's `WebIDL` `long` allows.
+/// The longest delay a single `waitAsync` timeout timer carries. Longer waits
+/// re-arm at the largest delay the timer queue's `WebIDL` `long` allows.
 const MAX_WAIT_TIMER_MS: f64 = 2_147_483_647.0;
 
 /// `2^64`, the modulus of an element's bits: every operand is taken modulo it.
@@ -67,10 +56,16 @@ impl JsRuntime {
             AtomicsOp::Load => self.atomics_load(dom, arguments),
             AtomicsOp::Store => self.atomics_store(dom, arguments),
             AtomicsOp::Notify => self.atomics_notify(dom, arguments),
+            AtomicsOp::Pause => {
+                // ECMA-262 25.4.12: hint to the CPU that the current code is
+                // spin-waiting; no observable result besides timing.
+                std::hint::spin_loop();
+                Ok(JsValue::Undefined)
+            }
             AtomicsOp::Wait => self.atomics_wait(dom, arguments, false),
             AtomicsOp::WaitAsync => self.atomics_wait(dom, arguments, true),
             AtomicsOp::WaitAsyncTimeout => {
-                self.atomics_wait_async_timeout(arguments);
+                self.atomics_wait_async_timeout(arguments)?;
                 Ok(JsValue::Undefined)
             }
         }
@@ -101,7 +96,10 @@ impl JsRuntime {
         } else {
             !matches!(
                 kind,
-                TypedArrayKind::Uint8Clamped | TypedArrayKind::Float32 | TypedArrayKind::Float64
+                TypedArrayKind::Uint8Clamped
+                    | TypedArrayKind::Float16
+                    | TypedArrayKind::Float32
+                    | TypedArrayKind::Float64
             )
         };
         if !accepted {
@@ -185,9 +183,10 @@ impl JsRuntime {
         self.atomics_revalidate(&target, index)?;
         let size = target.kind.element_size();
         let byte_index = target.byte_index(index);
-        let old = read_bits(&target.buffer, byte_index, size)?;
-        let new = combine(op, old, operand_bits(&operand));
-        write_bits(&target.buffer, byte_index, size, new);
+        let bits = operand_bits(&operand);
+        let old = target
+            .buffer
+            .atomic_update(byte_index, size, |old| combine(op, old, bits))?;
         Ok(element_value(target.kind, old))
     }
 
@@ -206,16 +205,16 @@ impl JsRuntime {
         self.atomics_revalidate(&target, index)?;
         let size = target.kind.element_size();
         let byte_index = target.byte_index(index);
-        let old = read_bits(&target.buffer, byte_index, size)?;
-        if old == operand_bits(&expected) & element_mask(size) {
-            write_bits(&target.buffer, byte_index, size, operand_bits(&replacement));
-        }
+        let expected = operand_bits(&expected) & element_mask(size);
+        let replacement = operand_bits(&replacement);
+        let old = target.buffer.atomic_update(byte_index, size, |old| {
+            if old == expected { replacement } else { old }
+        })?;
         Ok(element_value(target.kind, old))
     }
 
-    /// `Atomics.isLockFree(size)` (ECMA-262 25.4.8). Every access here is a
-    /// single-threaded element access, so each size the spec names as lock-free is
-    /// lock-free: 1, 2, 4 and 8.
+    /// Naturally aligned 1/2/4/8-byte accesses use atomic u64 loads or CAS
+    /// without locks, even between agents (ECMA-262 25.4.8).
     fn atomics_is_lock_free(
         &mut self,
         dom: &mut Dom,
@@ -265,7 +264,9 @@ impl JsRuntime {
     /// valid.
     #[allow(
         clippy::cast_precision_loss,
-        reason = "waiter counts stay far below 2^53"
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "count is nonnegative, conversion saturates at usize::MAX, and waiter counts stay far below 2^53"
     )]
     fn atomics_notify(&mut self, dom: &mut Dom, arguments: &[JsValue]) -> Result<JsValue, JsError> {
         let target = self.atomics_target(arguments.first(), true, false)?;
@@ -278,7 +279,9 @@ impl JsRuntime {
         if !target.buffer.is_shared() {
             return Ok(JsValue::Number(0.0));
         }
-        let woken = self.wake_atomics_waiters(&target.buffer, target.byte_index(index), count);
+        let shared = target.buffer.shared_handle().expect("shared target");
+        let woken = shared.notify(target.byte_index(index), count as usize);
+        self.poll_atomics_waiters();
         Ok(JsValue::Number(woken as f64))
     }
 
@@ -309,7 +312,7 @@ impl JsRuntime {
             None => f64::NAN,
         };
         let timeout = wait_timeout(timeout);
-        if !asynchronous && !AGENT_CAN_SUSPEND {
+        if !asynchronous && !self.agent_can_suspend {
             return Err(JsError::type_error(
                 "Atomics.wait cannot suspend this agent",
             ));
@@ -317,22 +320,27 @@ impl JsRuntime {
         let size = target.kind.element_size();
         let byte_index = target.byte_index(index);
         let expected = operand_bits(&expected) & element_mask(size);
-        if read_bits(&target.buffer, byte_index, size)? != expected {
-            return self.atomics_wait_result(asynchronous, "not-equal");
+        let handle = target.buffer.shared_handle().expect("shared target");
+        match handle.register_wait(byte_index, size, expected, timeout) {
+            WaitRegistration::NotEqual => self.atomics_wait_result(asynchronous, "not-equal"),
+            WaitRegistration::TimedOut => self.atomics_wait_result(asynchronous, "timed-out"),
+            WaitRegistration::Waiting(waiter) if asynchronous => {
+                self.add_atomics_waiter(waiter, timeout)
+            }
+            WaitRegistration::Waiting(waiter) => {
+                let status = waiter
+                    .wait(self.agent_stop.as_deref())
+                    .ok_or_else(|| JsError::resource("embedding terminated the waiting agent"))?;
+                self.atomics_wait_result(
+                    false,
+                    if status == WaitStatus::Notified {
+                        "ok"
+                    } else {
+                        "timed-out"
+                    },
+                )
+            }
         }
-        if timeout <= 0.0 {
-            return self.atomics_wait_result(asynchronous, "timed-out");
-        }
-        if asynchronous {
-            return self.add_atomics_waiter(target.buffer, byte_index, timeout);
-        }
-        if timeout.is_infinite() {
-            return Err(JsError::type_error(
-                "Atomics.wait would block forever: no other agent can notify it",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(timeout as u64));
-        Ok(JsValue::String(("timed-out".to_owned()).into()))
     }
 
     /// The answer of a wait that does not suspend: the string for `wait`, or a
@@ -371,8 +379,7 @@ impl JsRuntime {
     )]
     fn add_atomics_waiter(
         &mut self,
-        buffer: TypedBuffer,
-        byte_index: usize,
+        shared_waiter: SharedWaiter,
         timeout: f64,
     ) -> Result<JsValue, JsError> {
         self.ensure_heap_capacity(3)?;
@@ -393,11 +400,11 @@ impl JsRuntime {
         };
         self.atomics_waiters.push(AtomicsWaiter {
             id,
-            buffer,
-            byte_index,
+            shared_waiter,
             promise,
             promise_object,
             timer,
+            timer_recheck: timeout > MAX_WAIT_TIMER_MS && timeout.is_finite(),
         });
         let result = self.atomics_result_object(true, JsValue::Object(promise_object));
         Ok(JsValue::Object(result))
@@ -411,9 +418,9 @@ impl JsRuntime {
         clippy::cast_sign_loss,
         reason = "the id was written from a waiter id, a positive integer"
     )]
-    fn atomics_wait_async_timeout(&mut self, arguments: &[JsValue]) {
+    fn atomics_wait_async_timeout(&mut self, arguments: &[JsValue]) -> Result<(), JsError> {
         let Some(JsValue::Number(id)) = arguments.first() else {
-            return;
+            return Ok(());
         };
         let id = *id as u64;
         if let Some(position) = self
@@ -421,37 +428,53 @@ impl JsRuntime {
             .iter()
             .position(|waiter| waiter.id == id)
         {
-            let waiter = self.atomics_waiters.remove(position);
-            self.finish_atomics_waiter(&waiter, "timed-out");
+            let waiter = &self.atomics_waiters[position];
+            if waiter.timer_recheck && waiter.shared_waiter.completion().is_none() {
+                let remaining = waiter.shared_waiter.remaining_timeout_ms();
+                self.ensure_heap_capacity(1)?;
+                let callback = self
+                    .realm
+                    .native_object(NativeFunction::Atomics(AtomicsOp::WaitAsyncTimeout));
+                let delay = remaining.min(MAX_WAIT_TIMER_MS);
+                let timer = self.register_timer_entry(
+                    callback,
+                    delay,
+                    TimerKind::Timeout,
+                    arguments.to_vec(),
+                );
+                let waiter = &mut self.atomics_waiters[position];
+                waiter.timer = Some(timer as u64);
+                waiter.timer_recheck = remaining > MAX_WAIT_TIMER_MS;
+            } else {
+                waiter.shared_waiter.timeout();
+            }
         }
+        self.poll_atomics_waiters();
+        Ok(())
     }
 
-    /// Wake up to `count` waiters of a location, first come first served, and return
-    /// how many woke (ECMA-262 25.4.3.15 `RemoveWaiters` and `NotifyWaiter`).
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "waiter counts stay far below 2^53"
-    )]
-    fn wake_atomics_waiters(
-        &mut self,
-        buffer: &TypedBuffer,
-        byte_index: usize,
-        count: f64,
-    ) -> usize {
-        let mut woken = 0_usize;
+    /// Harvest cross-agent notifications on this agent's event-loop checkpoint.
+    pub(in crate::runtime) fn poll_atomics_waiters(&mut self) {
+        let mut completed = Vec::new();
         let mut position = 0;
-        while position < self.atomics_waiters.len() && (woken as f64) < count {
-            let matches = self.atomics_waiters[position].byte_index == byte_index
-                && self.atomics_waiters[position].buffer == *buffer;
-            if matches {
+        while position < self.atomics_waiters.len() {
+            if let Some((status, order)) = self.atomics_waiters[position].shared_waiter.completion()
+            {
                 let waiter = self.atomics_waiters.remove(position);
-                self.finish_atomics_waiter(&waiter, "ok");
-                woken += 1;
+                completed.push((order, status, waiter));
             } else {
                 position += 1;
             }
         }
-        woken
+        completed.sort_unstable_by_key(|(order, _, _)| *order);
+        for (_, status, waiter) in completed {
+            let outcome = if status == WaitStatus::Notified {
+                "ok"
+            } else {
+                "timed-out"
+            };
+            self.finish_atomics_waiter(&waiter, outcome);
+        }
     }
 
     /// Settle a waiter's promise with `outcome` through a promise job, and cancel its
@@ -545,10 +568,7 @@ fn combine(op: RmwOp, old: u64, operand: u64) -> u64 {
 /// The `size` bytes at `byte_index` of the buffer, as the little-endian integer
 /// they spell. The caller has validated the range.
 fn read_bits(buffer: &TypedBuffer, byte_index: usize, size: usize) -> Result<u64, JsError> {
-    let bytes = buffer.read_bytes(byte_index, size)?;
-    let mut padded = [0_u8; 8];
-    padded[..size].copy_from_slice(&bytes);
-    Ok(u64::from_le_bytes(padded))
+    buffer.atomic_load(byte_index, size)
 }
 
 /// Store the low `size` bytes of `bits` at `byte_index` of the buffer.
