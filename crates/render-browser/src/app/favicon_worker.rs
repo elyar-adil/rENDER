@@ -59,7 +59,7 @@ struct DecodeJob {
 
 enum DecodeAdmission {
     Accepted(Receiver<Option<Arc<Favicon>>>),
-    Busy(FetchResponse),
+    Busy(Box<FetchResponse>),
     Failed,
 }
 
@@ -98,7 +98,7 @@ impl FaviconDecoder {
         let (reply, receiver) = mpsc::channel();
         match sender.try_send(DecodeJob { response, reply }) {
             Ok(()) => DecodeAdmission::Accepted(receiver),
-            Err(TrySendError::Full(job)) => DecodeAdmission::Busy(job.response),
+            Err(TrySendError::Full(job)) => DecodeAdmission::Busy(Box::new(job.response)),
             Err(TrySendError::Disconnected(_)) => {
                 self.sender = None;
                 DecodeAdmission::Failed
@@ -270,7 +270,7 @@ impl BrowserApp {
                 FaviconWork::DecodePending(response) => match self.favicon_decoder.submit(response)
                 {
                     DecodeAdmission::Accepted(reply) => Some(FaviconWork::Decoding(reply)),
-                    DecodeAdmission::Busy(response) => Some(FaviconWork::DecodePending(response)),
+                    DecodeAdmission::Busy(response) => Some(FaviconWork::DecodePending(*response)),
                     DecodeAdmission::Failed => None,
                 },
                 FaviconWork::Decoding(reply) => match reply.try_recv() {

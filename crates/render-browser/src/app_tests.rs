@@ -6063,11 +6063,10 @@ fn wait_for_tab_favicon(app: &mut BrowserApp, tab: TabId, color: Color) {
             .iter()
             .find(|entry| entry.id == tab)
             .and_then(|entry| entry.favicon.as_ref())
+            && icon.pixels().first() == Some(&color)
         {
-            if icon.pixels().first() == Some(&color) {
-                assert!(icon.pixels().iter().all(|pixel| *pixel == color));
-                return;
-            }
+            assert!(icon.pixels().iter().all(|pixel| *pixel == color));
+            return;
         }
         assert!(
             Instant::now() < deadline,
