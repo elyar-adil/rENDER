@@ -2401,6 +2401,7 @@ pub(crate) fn is_shorthand(name: &str) -> bool {
             | "background"
             | "margin"
             | "padding"
+            | "inset"
             | "margin-inline"
             | "margin-block"
             | "padding-inline"

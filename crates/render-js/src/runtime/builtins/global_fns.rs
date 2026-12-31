@@ -1573,6 +1573,12 @@ impl JsRuntime {
                 receiver,
                 arguments,
             ),
+            NativeFunction::StyleGetPropertyPriority => self.dispatch_style_native(
+                dom,
+                NativeFunction::StyleGetPropertyPriority,
+                receiver,
+                arguments,
+            ),
             NativeFunction::StyleItem => {
                 self.dispatch_style_native(dom, NativeFunction::StyleItem, receiver, arguments)
             }

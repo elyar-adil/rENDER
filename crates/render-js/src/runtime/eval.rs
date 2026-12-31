@@ -86,7 +86,7 @@ use crate::value::PropertyNameKey;
 use crate::value::TypedKey;
 use crate::value::canonical_index;
 use crate::value::is_canonical_index;
-use render_css::stylesheet::parse_declaration_list;
+use render_css::supports::cssom_property_name_supported;
 use render_dom::Dom;
 use render_dom::NodeKind;
 use render_html::serialize_html_fragment;
@@ -6732,7 +6732,7 @@ impl JsRuntime {
             }
             Some(ObjectHost::CssStyleDeclaration(node)) => {
                 if property == "cssText" {
-                    let declarations = Self::inline_declarations(dom, node);
+                    let declarations = self.inline_declarations_cached(dom, node);
                     let text = declarations
                         .iter()
                         .map(|(name, value, important)| {
@@ -6747,7 +6747,7 @@ impl JsRuntime {
                     return Ok(JsValue::String((text).into()));
                 }
                 if property == "length" || property.parse::<usize>().is_ok() {
-                    let declarations = Self::inline_declarations(dom, node);
+                    let declarations = self.inline_declarations_cached(dom, node);
                     if property == "length" {
                         #[allow(
                             clippy::cast_precision_loss,
@@ -6767,9 +6767,10 @@ impl JsRuntime {
                 // the interface's methods always take precedence.
                 if !STYLE_METHOD_PROPERTIES.contains(&property) {
                     let css_name = css_prop_from_member(property);
-                    if is_valid_property_name(&css_name) {
+                    if !css_name.starts_with("--") && cssom_property_name_supported(&css_name) {
                         return Ok(JsValue::String(
-                            (Self::inline_declarations(dom, node)
+                            (self
+                                .inline_declarations_cached(dom, node)
                                 .into_iter()
                                 .find(|(name, _, _)| *name == css_name)
                                 .map_or_else(String::new, |(_, value, _)| value))
@@ -7102,6 +7103,13 @@ impl JsRuntime {
             (Some(ObjectHost::CssStyleDeclaration(_)), "getPropertyValue") => {
                 Some(NativeFunction::StyleGetProperty)
             }
+            (
+                Some(
+                    ObjectHost::CssStyleDeclaration(_)
+                    | ObjectHost::ComputedStyleDeclaration { .. },
+                ),
+                "getPropertyPriority",
+            ) => Some(NativeFunction::StyleGetPropertyPriority),
             (Some(ObjectHost::CssStyleDeclaration(_)), "setProperty") => {
                 Some(NativeFunction::StyleSetProperty)
             }
@@ -7332,36 +7340,20 @@ impl JsRuntime {
         if let Some(ObjectHost::CssStyleDeclaration(node)) = self.realm.host(object) {
             if property == "cssText" {
                 let source = value.to_js_string();
-                let declarations = parse_declaration_list(&(source).to_lossy())
-                    .0
-                    .into_iter()
-                    .map(|declaration| {
-                        (
-                            declaration.name.to_ascii_lowercase(),
-                            declaration.value,
-                            declaration.important,
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                Self::write_inline_declarations(dom, node, &declarations)?;
+                self.replace_inline_css_text(dom, node, &source.to_lossy())?;
                 return Ok(());
             }
             // camelCase member assignment maps to kebab-case properties, but
             // the interface's methods always take precedence.
             if !STYLE_METHOD_PROPERTIES.contains(&property) {
                 let css_name = css_prop_from_member(property);
-                if is_valid_property_name(&css_name) {
-                    let mut declarations: Vec<(String, String, bool)> =
-                        Self::inline_declarations(dom, node)
-                            .into_iter()
-                            .filter(|(name, _, _)| *name != css_name)
-                            .collect();
-                    let css_value = value.to_js_string();
-                    let css_value = css_value.to_lossy().trim().to_owned();
-                    if !css_value.is_empty() {
-                        declarations.push((css_name.clone(), css_value, false));
-                    }
-                    Self::write_inline_declarations(dom, node, &declarations)?;
+                if !css_name.starts_with("--") && cssom_property_name_supported(&css_name) {
+                    let css_value = if matches!(value, JsValue::Null) {
+                        String::new()
+                    } else {
+                        self.to_string_value(dom, &value)?.to_lossy()
+                    };
+                    self.set_inline_property(dom, node, &css_name, &css_value, "")?;
                     return Ok(());
                 }
             }
@@ -7429,18 +7421,7 @@ impl JsRuntime {
                 // full-page strip).
                 if property == "style" {
                     let source = value.to_js_string();
-                    let declarations = parse_declaration_list(&(source).to_lossy())
-                        .0
-                        .into_iter()
-                        .map(|declaration| {
-                            (
-                                declaration.name.to_ascii_lowercase(),
-                                declaration.value,
-                                declaration.important,
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    Self::write_inline_declarations(dom, node, &declarations)?;
+                    self.replace_inline_css_text(dom, node, &source.to_lossy())?;
                     return Ok(());
                 }
                 if property == "className" {

@@ -995,6 +995,12 @@ pub(in crate::runtime) fn is_valid_property_name(name: &str) -> bool {
 pub(in crate::runtime) fn canonical_property_name(name: &str) -> String {
     if name.eq_ignore_ascii_case("word-wrap") {
         "overflow-wrap".to_owned()
+    } else if name.eq_ignore_ascii_case("grid-gap") {
+        "gap".to_owned()
+    } else if name.eq_ignore_ascii_case("grid-row-gap") {
+        "row-gap".to_owned()
+    } else if name.eq_ignore_ascii_case("grid-column-gap") {
+        "column-gap".to_owned()
     } else {
         name.to_owned()
     }

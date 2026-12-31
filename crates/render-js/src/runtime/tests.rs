@@ -2229,6 +2229,165 @@ fn style_declaration_reads_writes_and_clears_inline_declarations() {
 }
 
 #[test]
+fn cssom_setters_reject_invalid_declarations_without_erasing_valid_ones() {
+    let value = evaluate_script(
+        r"
+        var element = document.createElement('div'), s = element.style;
+        s.cssText = 'color: red; width: 42px !important; color: nonsense';
+        var before = element.getAttribute('style');
+        s.color = 'nonsense';
+        s.setProperty('width', '-10px');
+        s.setProperty('width', '20px', 'bogus');
+        s.setProperty('color', 'blue !important');
+        s.setProperty('height', '12px; width: 2px');
+        s.setProperty('invented-property', '1px');
+        var unchanged = before === element.getAttribute('style');
+        s.setProperty('WIDTH', 'var(--Width, 25px)', 'IMPORTANT');
+        s.setProperty('--Width', '30px');
+        s.setProperty('--width', '31px');
+        s.setProperty('--tokens', '{ color: red; }');
+        s.setProperty('--tokens', 'x !important');
+        var custom = [s.getPropertyValue('--Width'), s.getPropertyValue('--width'),
+                      s.getPropertyValue('--tokens')].join('|');
+        var keptOrder = s.item(0) === 'color' && s.item(1) === 'width';
+        var priority = s.getPropertyPriority('width') === 'important' &&
+                       s.cssText.indexOf('var(--Width, 25px) !important;') !== -1;
+        s.setProperty('width', 'inherit');
+        s.setProperty('width', '', 'bogus');
+        s.color = null;
+        s.setProperty('word-wrap', 'break-word');
+        s.setProperty('overflow-wrap', 'nonsense');
+        s.gridGap = '2px';
+        s.gap = 'nonsense';
+        s.inset = '3px';
+        [unchanged, keptOrder, priority, custom, s.getPropertyValue('color'),
+         s.getPropertyValue('width'), s.getPropertyValue('word-wrap'),
+         s.getPropertyValue('overflow-wrap'), s.gap, s.gridGap, s.inset].join('|')
+        ",
+    );
+    assert_eq!(
+        value,
+        JsValue::String(
+            "true|true|true|30px|31px|{ color: red; }|||break-word|break-word|2px|2px|3px".into()
+        )
+    );
+}
+
+#[test]
+fn cssom_validation_does_not_drop_legacy_raw_paint_and_layout_properties() {
+    let value = evaluate_script(
+        r"
+        var p = document.createElement('div');
+        p.style.borderRadius = '3px';
+        p.style.textShadow = '1px 1px black';
+        p.style.textOverflow = 'ellipsis';
+        p.style.listStyle = 'square inside';
+        p.style.fill = 'red';
+        p.style.font = 'italic 12px Arial';
+        p.style.width = '42px';
+        [p.style.borderRadius, p.style.textShadow, p.style.textOverflow,
+         p.style.listStyle, p.style.fill, p.style.font, p.style.width].join('|')
+        ",
+    );
+    assert_eq!(
+        value,
+        JsValue::String(
+            "3px|1px 1px black|ellipsis|square inside|red|italic 12px Arial|42px".into()
+        )
+    );
+}
+
+#[test]
+fn cssom_typed_keyword_integer_grammar_applies_to_both_setter_forms() {
+    let value = evaluate_script(
+        r"
+        var s = document.createElement('div').style;
+        s.webkitLineClamp = '6';
+        s.setProperty('-webkit-line-clamp', '0');
+        s['-webkit-line-clamp'] = '-2';
+        s.WebkitLineClamp = '1 no-ellipsis';
+        var kept = s.getPropertyValue('-webkit-line-clamp');
+        s.setProperty('-webkit-line-clamp', 'initial');
+        var wide = s.webkitLineClamp;
+        s.webkitLineClamp = 'var(--lines)';
+        var variable = s.webkitLineClamp;
+        s.setProperty('-webkit-line-clamp', null);
+        [kept, wide, variable, s.webkitLineClamp].join('|')
+        ",
+    );
+    assert_eq!(value, JsValue::String("6|initial|var(--lines)|".into()));
+}
+
+#[test]
+fn inline_cssom_cache_tracks_exact_external_attribute_and_node_changes() {
+    let value = evaluate_script(
+        r"
+        var p = document.createElement('div'), q = document.createElement('div');
+        var s = p.style, t = q.style;
+        s.width = '10px';
+        var first = s.width;
+        t.width = '20px';
+        var other = t.width;
+        p.setAttribute('style', 'width: 12px; width: -1px; color: blue; --Name: A');
+        var changed = [s.width, s.color, s.getPropertyValue('--Name')].join(',');
+        s.setProperty('--Tokens', 'x /*tail*/ ');
+        var canonical = s.getPropertyValue('--Tokens');
+        p.removeAttribute('style');
+        var removed = s.width;
+        p.setAttribute('style', 'width: 10px');
+        var restored = s.width;
+        [first, other, changed, canonical, removed, restored, t.width].join('|')
+        ",
+    );
+    assert_eq!(
+        value,
+        JsValue::String("10px|20px|12px,blue,A|x||10px|20px".into())
+    );
+}
+
+#[test]
+fn large_inline_cssom_blocks_use_uncached_path_without_losing_values() {
+    let mut parsed = parse_document("<!doctype html><p id='p'></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let result = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        var s = document.getElementById('p').style;
+        s.width = '20px';
+        s.width;
+        ",
+        )
+        .unwrap();
+    assert_eq!(result.value, JsValue::String("20px".into()));
+    assert!(runtime.inline_cssom_cache.borrow().is_some());
+    let result = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        s.setProperty('--large', 'a'.repeat(17000));
+        s.getPropertyValue('--large').length;
+        ",
+        )
+        .unwrap();
+    assert_eq!(result.value, JsValue::Number(17000.0));
+    assert!(runtime.inline_cssom_cache.borrow().is_none());
+    let result = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        var source = '';
+        for (var i=0; i<129; i++) source+='--name'+i+': 1;';
+        s.cssText = source;
+        s.length;
+        ",
+        )
+        .unwrap();
+    assert_eq!(result.value, JsValue::Number(129.0));
+    assert!(runtime.inline_cssom_cache.borrow().is_none());
+}
+
+#[test]
 fn get_rect_bounds_returns_zeroes_without_layout() {
     let mut parsed = parse_document("<!doctype html><p id='p'>x</p>");
     let mut runtime = JsRuntime::new(&parsed.dom);

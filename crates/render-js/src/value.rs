@@ -1281,6 +1281,7 @@ pub(crate) enum NativeFunction {
     ResizeDisconnect,
     ResizeTakeRecords,
     StyleGetProperty,
+    StyleGetPropertyPriority,
     StyleSetProperty,
     StyleRemoveProperty,
     StyleItem,
@@ -6374,6 +6375,10 @@ impl Realm {
                 "CSSStyleDeclaration",
                 &[
                     ("getPropertyValue", NativeFunction::StyleGetProperty),
+                    (
+                        "getPropertyPriority",
+                        NativeFunction::StyleGetPropertyPriority,
+                    ),
                     ("setProperty", NativeFunction::StyleSetProperty),
                     ("removeProperty", NativeFunction::StyleRemoveProperty),
                     ("item", NativeFunction::StyleItem),
