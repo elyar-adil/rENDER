@@ -94,15 +94,82 @@ fn intrinsic_sizing_observation_preserves_layout_and_ordered_diagnostics() {
     let off = render(false);
     let on = render(true);
     assert_eq!(off, on);
-    assert!(
-        off.diagnostics
-            .iter()
-            .filter(|diagnostic| {
-                diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented
-            })
-            .count()
-            >= 5
+    // The ordinary block preferred intrinsic width keywords are now
+    // implemented. Observation must not change layout or diagnostics; the
+    // unimplemented function and stretch width must still report refusal.
+    for id in ["#a", "#b", "#c"] {
+        let node = find(&parsed.dom, id);
+        assert!(
+            !off.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.node == Some(node)
+                    && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented)
+        );
+        assert!(fragment(&off, node).rect.size.width < 400.0);
+    }
+    for id in ["#d", "#e"] {
+        let node = find(&parsed.dom, id);
+        assert!(
+            off.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.node == Some(node)
+                    && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented)
+        );
+    }
+}
+
+#[test]
+fn fit_content_block_and_positioned_box_use_intrinsic_width_and_auto_margins() {
+    let (parsed, _, layout) = pipeline(
+        "<!doctype html><div id=host><div id=empty class=abs></div><div id=child class=abs><span class=content></span></div><div id=edges class=abs><span class=content></span></div><div id=limit class=abs></div><div id=offset class=abs><span class=content></span></div></div><div id=normal><span class=content></span></div><div id=normaledges><span class=content></span></div>",
+        "html,body,div,span{display:block;margin:0}*{box-sizing:border-box} #host{position:relative;width:640px;height:220px}.abs{position:absolute;left:0;right:0;margin-left:auto;margin-right:auto;width:fit-content;max-width:100%;height:20px}.content{display:block;width:60px;height:12px}#empty{top:0}#child{top:30px}#edges{top:60px;padding:3px 10px;border:2px solid}#limit{top:90px;min-width:100px}#normal{margin-left:auto;margin-right:auto;width:fit-content;max-width:100%;height:20px}#offset{top:120px;left:70px;right:30px}#normaledges{box-sizing:border-box;padding:3px 10px;border:2px solid;width:fit-content}",
+        800.0,
     );
+    // This neutral fixture was measured in Chrome with the same 800 CSS
+    // pixel containing width; the empty positioned box must not stretch.
+    for (id, x, y, width, height) in [
+        ("#empty", 320.0, 0.0, 0.0, 20.0),
+        ("#child", 290.0, 30.0, 60.0, 20.0),
+        ("#edges", 278.0, 60.0, 84.0, 20.0),
+        ("#limit", 270.0, 90.0, 100.0, 20.0),
+        ("#offset", 310.0, 120.0, 60.0, 20.0),
+        ("#normal", 370.0, 220.0, 60.0, 20.0),
+        ("#normaledges", 0.0, 240.0, 84.0, 22.0),
+    ] {
+        let rect = fragment(&layout, find(&parsed.dom, id)).rect;
+        assert_eq!(
+            (
+                rect.origin.x,
+                rect.origin.y,
+                rect.size.width,
+                rect.size.height
+            ),
+            (x, y, width, height),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn intrinsic_block_width_counts_adjacent_float_run_and_percentage_padding() {
+    let (parsed, _, layout) = pipeline(
+        "<!doctype html><div class=host><div id=wide class=stf><div class=flt></div><div class=flt></div></div></div><div class='host small'><div id=small class=stf><div class=flt></div><div class=flt></div></div></div><div class=host><div id=minimum class='stf minimum'><div class=flt></div><div class=flt></div></div></div><div class=host><div id=maximum class='stf maximum'><div class=flt></div><div class=flt></div></div></div><div class=host><div id=clear class=stf><div class=flt></div><div class='flt clear'></div></div></div>",
+        "html,body,div {display:block;margin:0}.host{width:400px;height:120px}.stf{width:fit-content;padding-left:20%;height:110px}.flt{float:left;width:50px;height:100px}.small{width:100px}.minimum{width:min-content}.maximum{width:max-content}.clear{clear:left}",
+        800.0,
+    );
+    for (id, width) in [
+        ("#wide", 180.0),
+        ("#small", 100.0),
+        ("#minimum", 130.0),
+        ("#maximum", 180.0),
+        ("#clear", 130.0),
+    ] {
+        assert_eq!(
+            fragment(&layout, find(&parsed.dom, id)).rect.size.width,
+            width,
+            "{id}"
+        );
+    }
 }
 
 #[test]
@@ -5997,5 +6064,56 @@ fn intrinsic_grid_tracks_contribute_to_shrink_to_fit_width() {
         let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
         assert_eq!(rect("#grid").size.width, expected, "{track}");
         assert_eq!(rect("#item").size.width, expected, "{track}");
+    }
+}
+
+#[test]
+fn nested_float_navigation_shrink_to_fit_counts_each_adjacent_outer_box() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='outer'><div id='quick'></div><div id='accounts'></div><ul id='links'><li id='a'><a><i></i></a></li><li id='b'><a><i></i></a></li><li id='c'><a><i></i></a></li><li id='d'><a><i></i></a></li></ul></div></body>",
+        "html,body,div,ul,li,a,i {display:block;margin:0;padding:0} #outer{float:right;margin-right:40px} #quick{float:right;width:69px;height:43px} #accounts{float:right;width:175px;height:42px} #links{float:right} li,a{float:left} li{height:43px} a{padding:10px 14px} i{height:23px} #a i{width:25px} #b i,#c i{width:43px} #d i{width:73px}",
+        1180.0,
+    );
+    for (selector, x, w) in [
+        ("#outer", 600., 540.),
+        ("#quick", 1071., 69.),
+        ("#accounts", 896., 175.),
+        ("#links", 600., 296.),
+        ("#a", 600., 53.),
+        ("#b", 653., 71.),
+        ("#c", 724., 71.),
+        ("#d", 795., 101.),
+    ] {
+        let f = layout
+            .fragments
+            .iter()
+            .find(|f| f.source == Some(find(&output.dom, selector)))
+            .expect("fragment");
+        assert_eq!(
+            (f.rect.origin.x, f.rect.origin.y, f.rect.size.width),
+            (x, 0., w),
+            "{selector}"
+        );
+    }
+}
+
+#[test]
+fn fit_content_flex_button_uses_children_and_padding_not_stretch() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='parent'><div><button id='button'><span id='label'></span></button></div></div></body>",
+        "html,body,div{display:block;margin:0} #parent{display:flex;flex-direction:column;width:254px;margin-left:13px} #button{display:flex;width:fit-content;box-sizing:border-box;max-width:calc(100% - 38px);min-width:0;height:36px;align-items:center;justify-content:center;padding:0 10px;border:0} #label{display:block;width:36px;height:26px;flex-shrink:0}",
+        1180.0,
+    );
+    for (selector, x, w, h) in [("#button", 13., 56., 36.), ("#label", 23., 36., 26.)] {
+        let f = layout
+            .fragments
+            .iter()
+            .find(|f| f.source == Some(find(&output.dom, selector)))
+            .expect("fragment");
+        assert_eq!(
+            (f.rect.origin.x, f.rect.size.width, f.rect.size.height),
+            (x, w, h),
+            "{selector}"
+        );
     }
 }

@@ -3351,6 +3351,17 @@ impl<'a> Solver<'a> {
                 if self.is_flex_container(node_id) {
                     return self.flex_intrinsic_size(node_id, true, basis, 0, minimum);
                 }
+                // A nested float's own max-content width includes adjacent
+                // floating children on the same line, just as the outer
+                // shrink-to-fit walk does. Taking only the widest child
+                // here loses the combined contribution (and its box edges).
+                if !minimum
+                    && children
+                        .iter()
+                        .any(|&child| self.float_side(child) != Float::None)
+                {
+                    return self.atomic_inline_intrinsic_width(node_id);
+                }
                 children
                     .into_iter()
                     .map(|child| {
