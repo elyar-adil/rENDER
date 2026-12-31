@@ -38,6 +38,19 @@ impl JsRuntime {
         }
     }
 
+    /// Temporal field string conversion requires a string primitive after
+    /// `ToPrimitive` with the string hint, not arbitrary `ToString` coercion.
+    pub(super) fn temporal_field_string(
+        &mut self,
+        dom: &mut Dom,
+        value: &JsValue,
+    ) -> Result<String, JsError> {
+        match self.to_primitive_with_hint(dom, value.clone(), PrimitiveHint::String)? {
+            JsValue::String(text) => Ok(text.to_lossy()),
+            _ => Err(JsError::type_error("Temporal field must be a string")),
+        }
+    }
+
     /// `GetOptionsObject`: `undefined` is an empty bag, an object is read,
     /// and anything else is a `TypeError`.
     pub(super) fn options_object(value: &JsValue) -> Result<Option<ObjectId>, JsError> {
@@ -228,6 +241,7 @@ impl JsRuntime {
                             | TemporalValue::PlainDateTime(_)
                             | TemporalValue::PlainMonthDay(_)
                             | TemporalValue::PlainYearMonth(_)
+                            | TemporalValue::ZonedDateTime(_)
                     )
                 ) =>
             {
@@ -240,7 +254,21 @@ impl JsRuntime {
                 let named = if text.to_lossy().eq_ignore_ascii_case("iso8601") {
                     None
                 } else {
-                    super::parse::parse_date_time(&(text).to_lossy()).map(|parsed| parsed.calendar)
+                    {
+                        let text = text.to_lossy();
+                        super::parse::parse_date_time(&text)
+                            .or_else(|| super::parse::parse_year_month(&text))
+                            .or_else(|| super::parse::parse_month_day(&text))
+                            .or_else(|| super::parse::parse_time_string(&text))
+                            .filter(|parsed| {
+                                super::iso::is_valid_date(
+                                    parsed.date.year,
+                                    i64::from(parsed.date.month),
+                                    i64::from(parsed.date.day),
+                                )
+                            })
+                            .map(|parsed| parsed.calendar)
+                    }
                 };
                 match named {
                     None if text.to_lossy().eq_ignore_ascii_case("iso8601") => Ok(()),

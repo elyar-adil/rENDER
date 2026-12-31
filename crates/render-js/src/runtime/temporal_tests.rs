@@ -1,4 +1,4 @@
-//! The `Temporal` namespace and its ISO-calendar, UTC-only classes, exercised
+//! The `Temporal` namespace and its ISO-calendar classes, exercised
 //! through script. Each assertion is a JavaScript expression whose string value
 //! is compared with the expected text.
 
@@ -297,8 +297,17 @@ fn now_reports_the_current_instant_and_the_utc_zone() {
         ),
         "bigint,UTC,iso8601"
     );
+    // Explicit named zones are now supported by the bundled IANA data.
     assert_eq!(
-        throws("Temporal.Now.plainDateISO('Europe/Paris')"),
+        ok("Temporal.Now.zonedDateTimeISO('Europe/Paris').timeZoneId"),
+        "Europe/Paris"
+    );
+    assert_eq!(
+        ok("Temporal.Now.plainDateISO('Europe/Paris').calendarId"),
+        "iso8601"
+    );
+    assert_eq!(
+        throws("Temporal.Now.plainDateISO('Invalid/Zone')"),
         "RangeError"
     );
 }
@@ -317,4 +326,133 @@ fn value_of_throws_and_getters_are_accessors_on_the_prototype() {
     );
     assert_eq!(ok("Temporal.Duration.from({ hours: 2 }).blank"), "false");
     assert_eq!(ok("new Temporal.Duration().blank"), "true");
+}
+
+#[test]
+fn zoned_date_time_fixed_offsets_preserve_full_epoch_range_and_nanoseconds() {
+    assert_eq!(
+        ok(
+            "var a=new Temporal.ZonedDateTime(-1n,'+0530');[a.toString(),a.epochMilliseconds,a.offsetNanoseconds,a.timeZoneId,a.toInstant().epochNanoseconds].join('|')"
+        ),
+        "1970-01-01T05:29:59.999999999+05:30[+05:30]|-1|19800000000000|+05:30|-1"
+    );
+    assert_eq!(
+        ok("new Temporal.ZonedDateTime(8640000000000000000000n,'UTC').toString()"),
+        "+275760-09-13T00:00:00+00:00[UTC]"
+    );
+    assert_eq!(
+        throws("new Temporal.ZonedDateTime(-(2n**127n),'UTC')"),
+        "RangeError"
+    );
+    assert_eq!(
+        throws("new Temporal.ZonedDateTime(0n,'+01:00:00')"),
+        "RangeError"
+    );
+    assert_eq!(
+        throws("new Temporal.ZonedDateTime(0n,'UTC','hebrew')"),
+        "RangeError"
+    );
+}
+
+#[test]
+fn zoned_date_time_real_iana_gap_fold_and_day_lengths() {
+    assert_eq!(
+        ok(
+            r"var b={year:2024,month:3,day:10,hour:2,minute:30,timeZone:'America/New_York'};
+            var a=Temporal.ZonedDateTime.from(b,{disambiguation:'earlier'});
+            var c=Temporal.ZonedDateTime.from(b,{disambiguation:'later'});
+            [a.toString(),c.toString(),c.hoursInDay,c.epochNanoseconds-a.epochNanoseconds].join('|')"
+        ),
+        "2024-03-10T01:30:00-05:00[America/New_York]|2024-03-10T03:30:00-04:00[America/New_York]|23|3600000000000"
+    );
+    assert_eq!(
+        ok(
+            r"var b={year:2024,month:11,day:3,hour:1,minute:30,timeZone:'America/New_York'};
+            [Temporal.ZonedDateTime.from(b,{disambiguation:'earlier'}).toString(),
+             Temporal.ZonedDateTime.from(b,{disambiguation:'later'}).toString(),
+             Temporal.ZonedDateTime.from(b).hoursInDay].join('|')"
+        ),
+        "2024-11-03T01:30:00-04:00[America/New_York]|2024-11-03T01:30:00-05:00[America/New_York]|25"
+    );
+    assert_eq!(
+        throws(
+            "Temporal.ZonedDateTime.from({year:2024,month:3,day:10,hour:2,timeZone:'America/New_York'},{disambiguation:'reject'})"
+        ),
+        "RangeError"
+    );
+    assert_eq!(
+        ok("Temporal.ZonedDateTime.from('2011-12-30[Pacific/Apia]').toString()"),
+        "2011-12-31T00:00:00+14:00[Pacific/Apia]"
+    );
+}
+
+#[test]
+fn zoned_date_time_iana_case_alias_and_calendar_vs_clock_arithmetic() {
+    assert_eq!(
+        ok(
+            r"var z=Temporal.ZonedDateTime.from('2024-03-09T12:00[america/new_york]');
+            [z.timeZoneId,z.add({days:1}).toString(),z.add({hours:24}).toString(),
+            z.until(z.add({days:1}),{largestUnit:'day'}).toString(),
+            z.until(z.add({days:1})).toString(),
+            z.getTimeZoneTransition('next').toString()].join('|')"
+        ),
+        "America/New_York|2024-03-10T12:00:00-04:00[America/New_York]|2024-03-10T13:00:00-04:00[America/New_York]|P1D|PT23H|2024-03-10T03:00:00-04:00[America/New_York]"
+    );
+    assert_eq!(
+        ok(r"var a=new Temporal.ZonedDateTime(0n,'Asia/Calcutta');
+            var b=new Temporal.ZonedDateTime(0n,'Asia/Kolkata');
+            [a.timeZoneId,b.timeZoneId,a.equals(b),a.offset,a.withTimeZone('Asia/Kathmandu').offset].join('|')"),
+        "Asia/Calcutta|Asia/Kolkata|true|+05:30|+05:30"
+    );
+}
+
+#[test]
+fn zoned_date_time_from_option_order_and_offset_behavior() {
+    assert_eq!(
+        ok(
+            r"var log=[]; var item={year:2024,month:11,day:3,timeZone:'America/New_York',
+            get hour(){log.push('hour');return 1;},get minute(){log.push('minute');return 30;},
+            get offset(){log.push('offset');return '-05:00';}};
+            var opts={get disambiguation(){log.push('disambiguation');return 'earlier';},
+            get offset(){log.push('offsetOption');return 'reject';},get overflow(){log.push('overflow');return 'constrain';}};
+            var z=Temporal.ZonedDateTime.from(item,opts);[z.offset,log.join(',')].join('|')"
+        ),
+        "-05:00|hour,minute,offset,disambiguation,offsetOption,overflow"
+    );
+    assert_eq!(
+        ok(
+            "Temporal.ZonedDateTime.from('2024-11-03T01:30-07:00[America/New_York]',{offset:'use'}).toString()"
+        ),
+        "2024-11-03T03:30:00-05:00[America/New_York]"
+    );
+    assert_eq!(
+        throws("Temporal.ZonedDateTime.from('2024-11-03T01:30-07:00[America/New_York]')"),
+        "RangeError"
+    );
+    assert_eq!(
+        throws(
+            "Object.getOwnPropertyDescriptor(Temporal.ZonedDateTime.prototype,'year').get.call({})"
+        ),
+        "TypeError"
+    );
+}
+
+#[test]
+fn zoned_date_time_cross_class_conversions_use_real_wall_time() {
+    assert_eq!(
+        ok(
+            "var i=Temporal.Instant.from('2024-03-10T07:30Z');[i.toString({timeZone:'America/New_York'}),i.toZonedDateTimeISO('America/New_York').toString(),Temporal.PlainDateTime.from(i.toZonedDateTimeISO('America/New_York')).toString()].join('|')"
+        ),
+        "2024-03-10T03:30:00-04:00|2024-03-10T03:30:00-04:00[America/New_York]|2024-03-10T03:30:00"
+    );
+    assert_eq!(
+        ok("Temporal.PlainDate.from('2011-12-30').toZonedDateTime('Pacific/Apia').toString()"),
+        "2011-12-31T00:00:00+14:00[Pacific/Apia]"
+    );
+    assert_eq!(
+        ok(
+            "Temporal.PlainDateTime.from('2024-11-03T01:30').toZonedDateTime('America/New_York',{disambiguation:'later'}).offset"
+        ),
+        "-05:00"
+    );
 }

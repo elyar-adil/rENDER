@@ -241,7 +241,7 @@ pub(crate) fn datetime_from_epoch_nanos(nanos: i128) -> IsoDateTime {
 
 /// Whether an `Instant` of `nanos` is in range (`IsValidEpochNanoseconds`).
 pub(crate) fn instant_within_limits(nanos: i128) -> bool {
-    nanos.abs() <= MAX_INSTANT_NANOS
+    (-MAX_INSTANT_NANOS..=MAX_INSTANT_NANOS).contains(&nanos)
 }
 
 /// Whether a date and time are in range for `PlainDateTime`: strictly within

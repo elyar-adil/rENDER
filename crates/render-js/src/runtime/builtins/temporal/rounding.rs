@@ -181,6 +181,20 @@ pub(crate) fn round_to_increment(value: i128, increment: i128, mode: RoundingMod
     (quotient + i128::from(up)) * increment
 }
 
+/// `RoundNumberToIncrementAsIfPositive` for absolute epoch instants.
+/// Unlike duration rounding, the direction is timeline-relative even for
+/// instants before 1970.
+pub(super) fn round_instant(value: i128, increment: i128, mode: RoundingMode) -> i128 {
+    let mode = match mode {
+        RoundingMode::Expand => RoundingMode::Ceil,
+        RoundingMode::Trunc => RoundingMode::Floor,
+        RoundingMode::HalfExpand => RoundingMode::HalfCeil,
+        RoundingMode::HalfTrunc => RoundingMode::HalfFloor,
+        other => other,
+    };
+    round_to_increment(value, increment, mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

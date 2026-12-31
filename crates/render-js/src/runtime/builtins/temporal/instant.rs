@@ -1,12 +1,12 @@
 //! `Temporal.Instant`: a point on the UTC timeline, held as epoch nanoseconds.
-//! Its text is always UTC, so no time zone is ever resolved here.
+//! Its text can be rendered with an explicit timezone offset.
 
 use super::duration::{DurationRecord, balance_time};
 use super::format::{Precision, instant_text};
 use super::iso::instant_within_limits;
 use super::options::{DifferenceSettings, UnitGroup};
 use super::parse::parse_instant;
-use super::rounding::{RoundingMode, Unit, increment_is_valid, round_to_increment};
+use super::rounding::{RoundingMode, Unit, increment_is_valid, round_instant, round_to_increment};
 use super::{Surface, TemporalKind, TemporalMethod, TemporalValue, argument, member};
 use crate::JsBigInt;
 use crate::JsError;
@@ -34,12 +34,12 @@ pub(super) fn seconds_precision(smallest: Option<Unit>, digits: Option<u8>) -> (
 
 /// The exact epoch nanoseconds of a `BigInt`, or `None` when it is too large
 /// to be any instant.
-fn nanos_of_bigint(value: &JsBigInt) -> Option<i128> {
+pub(super) fn nanos_of_bigint(value: &JsBigInt) -> Option<i128> {
     value.to_string_radix(10).parse::<i128>().ok()
 }
 
 /// A `BigInt` with the value of `nanos`, negative values included.
-fn bigint_of(nanos: i128) -> JsBigInt {
+pub(super) fn bigint_of(nanos: i128) -> JsBigInt {
     let magnitude = JsBigInt::parse_digits(&nanos.unsigned_abs().to_string(), 10)
         .unwrap_or_else(JsBigInt::zero);
     if nanos < 0 {
@@ -59,7 +59,7 @@ impl JsRuntime {
     }
 
     /// A new Instant of `nanos`, refused when outside the representable range.
-    fn instant_value(&mut self, nanos: i128) -> Result<JsValue, JsError> {
+    pub(super) fn instant_value(&mut self, nanos: i128) -> Result<JsValue, JsError> {
         if !instant_within_limits(nanos) {
             return Err(self.range_error("Temporal.Instant is outside the representable range"));
         }
@@ -94,8 +94,10 @@ impl JsRuntime {
     ) -> Result<i128, JsError> {
         match item {
             JsValue::Object(object) => {
-                if let Some(TemporalValue::Instant(nanos)) = self.temporal_host(*object) {
-                    return Ok(nanos);
+                match self.temporal_host(*object) {
+                    Some(TemporalValue::Instant(nanos)) => return Ok(nanos),
+                    Some(TemporalValue::ZonedDateTime(zoned)) => return Ok(zoned.nanos),
+                    _ => {}
                 }
                 let text = self.to_string_checked(dom, item)?;
                 self.instant_from_text(&text)
@@ -249,12 +251,12 @@ impl JsRuntime {
             return Err(self.range_error("roundingIncrement is not valid for this unit"));
         }
         let unit_nanos = unit.nanos().unwrap_or(1);
-        let rounded = round_to_increment(nanos, unit_nanos * increment, mode);
+        let rounded = round_instant(nanos, unit_nanos * increment, mode);
         self.instant_value(rounded)
     }
 
     /// `toString` and `toJSON`: the options set the precision and rounding.
-    /// `timeZone` may only name UTC, since no other zone is resolved here.
+    /// An explicit timezone uses its ISO local time and offset without annotation.
     fn instant_to_string(
         &mut self,
         dom: &mut Dom,
@@ -272,18 +274,32 @@ impl JsRuntime {
             false,
         )?;
         let zone = self.option_value(dom, options, "timeZone")?;
-        if !matches!(zone, JsValue::Undefined) {
-            let text = self.to_string_checked(dom, &zone)?;
-            if !text.eq_ignore_ascii_case("UTC") {
-                return Err(self.range_error("only the UTC time zone is supported"));
-            }
-        }
+        let zone = if matches!(zone, JsValue::Undefined) {
+            None
+        } else {
+            Some(self.to_temporal_zone(&zone)?)
+        };
         let (precision, unit_nanos) = seconds_precision(smallest, digits);
-        let rounded = round_to_increment(nanos, unit_nanos, mode);
+        let rounded = round_instant(nanos, unit_nanos, mode);
         if !instant_within_limits(rounded) {
             return Err(self.range_error("Temporal.Instant is outside the representable range"));
         }
-        Ok(instant_text(rounded, precision))
+        if let Some(zone) = zone {
+            let dt = zone
+                .local_datetime(rounded)
+                .ok_or_else(|| self.range_error("invalid time zone offset"))?;
+            let offset = zone
+                .offset_nanos(rounded)
+                .ok_or_else(|| self.range_error("invalid time zone offset"))?;
+            Ok(format!(
+                "{}T{}{}",
+                super::format::date_text(dt.date),
+                super::format::time_text(dt.time, precision),
+                super::time_zone::offset_text(offset, false)
+            ))
+        } else {
+            Ok(instant_text(rounded, precision))
+        }
     }
 
     /// `Temporal.Instant.compare`, returning -1, 0 or 1.
@@ -363,6 +379,11 @@ impl JsRuntime {
                 let text = self.instant_to_string(dom, nanos, &JsValue::Undefined)?;
                 Ok(JsValue::String((text).into()))
             }
+            TemporalMethod::ToZonedDateTimeIso => {
+                let nanos = self.instant_of(receiver)?;
+                let zone = self.to_temporal_zone(&first)?;
+                self.zoned_value(nanos, zone)
+            }
             TemporalMethod::ValueOf => Err(JsError::type_error(
                 "Temporal.Instant cannot be converted to a primitive; use compare() or toString()",
             )),
@@ -399,6 +420,7 @@ pub(super) const SURFACE: Surface = Surface {
         member("toJSON", TemporalMethod::ToJSON, 0),
         member("toLocaleString", TemporalMethod::ToLocaleString, 0),
         member("valueOf", TemporalMethod::ValueOf, 0),
+        member("toZonedDateTimeISO", TemporalMethod::ToZonedDateTimeIso, 1),
     ],
     getters: &[
         ("epochMilliseconds", TemporalMethod::EpochMilliseconds),

@@ -109,6 +109,9 @@ impl JsRuntime {
                 if let Some(value) = self.temporal_host(*object) {
                     let datetime = match value {
                         TemporalValue::PlainDateTime(datetime) => datetime,
+                        TemporalValue::ZonedDateTime(zoned) => zoned
+                            .local()
+                            .ok_or_else(|| self.range_error("invalid zoned date-time"))?,
                         TemporalValue::PlainDate(date) => IsoDateTime {
                             date,
                             time: IsoTime::default(),
@@ -497,6 +500,16 @@ impl JsRuntime {
                 self.calendar_id(&first)?;
                 self.plain_date_time_value(datetime)
             }
+            TemporalMethod::ToZonedDateTime => {
+                let datetime = self.datetime_of(receiver)?;
+                let zone = self.to_temporal_zone(&first)?;
+                let options = Self::options_object(&argument(arguments, 1))?;
+                let choice = self.zoned_disambiguation_option(dom, options)?;
+                let nanos = zone
+                    .resolve(datetime, choice)
+                    .ok_or_else(|| self.range_error("ambiguous or invalid zoned wall time"))?;
+                self.zoned_value(nanos, zone)
+            }
             TemporalMethod::ToPlainDate => {
                 let datetime = self.datetime_of(receiver)?;
                 self.temporal_instance(
@@ -626,6 +639,7 @@ pub(super) const SURFACE: Surface = Surface {
         member("toLocaleString", TemporalMethod::ToLocaleString, 0),
         member("valueOf", TemporalMethod::ValueOf, 0),
         member("toPlainDate", TemporalMethod::ToPlainDate, 0),
+        member("toZonedDateTime", TemporalMethod::ToZonedDateTime, 1),
         member("toPlainTime", TemporalMethod::ToPlainTime, 0),
     ],
     getters: &[

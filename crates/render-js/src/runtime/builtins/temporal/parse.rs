@@ -15,12 +15,14 @@ pub(crate) struct ParsedDateTime {
     pub(crate) time: Option<IsoTime>,
     /// The UTC offset in nanoseconds, from a numeric offset or a `Z`.
     pub(crate) offset: Option<i128>,
+    /// Whether the numeric offset includes a seconds component, even zero.
+    pub(crate) offset_has_subminute: bool,
     /// Whether the offset was the `Z` designator.
     pub(crate) utc: bool,
     /// The `u-ca` calendar annotation, if one was present.
     pub(crate) calendar: Option<String>,
-    /// Whether a time zone annotation (`[Zone/Name]`) was present.
-    pub(crate) time_zone: bool,
+    /// The time zone annotation, without the optional critical flag.
+    pub(crate) time_zone: Option<String>,
 }
 
 /// The components of a duration string. A component that carries a fraction
@@ -189,9 +191,9 @@ fn parse_time(cursor: &mut Cursor<'_>) -> Option<IsoTime> {
 
 /// `Z`, or `±HH[[:]MM[[:]SS[.fraction]]]`, as nanoseconds. Returns the offset
 /// and whether it was the `Z` designator.
-fn parse_offset(cursor: &mut Cursor<'_>) -> Option<(i128, bool)> {
+fn parse_offset(cursor: &mut Cursor<'_>) -> Option<(i128, bool, bool)> {
     if cursor.eat_one_of(b"Zz") {
-        return Some((0, true));
+        return Some((0, true, false));
     }
     let sign: i128 = match cursor.peek()? {
         b'+' => 1,
@@ -203,6 +205,7 @@ fn parse_offset(cursor: &mut Cursor<'_>) -> Option<(i128, bool)> {
     let mut minutes = 0;
     let mut seconds = 0;
     let mut nanos = 0;
+    let mut subminute = false;
     if hours > 23 {
         return None;
     }
@@ -218,6 +221,7 @@ fn parse_offset(cursor: &mut Cursor<'_>) -> Option<(i128, bool)> {
             cursor.peek().is_some_and(|byte| byte.is_ascii_digit())
         };
         if has_seconds {
+            subminute = true;
             seconds = cursor.digits(2)?;
             if cursor.eat_one_of(b".,") {
                 let digits = cursor.fraction_digits()?;
@@ -232,16 +236,24 @@ fn parse_offset(cursor: &mut Cursor<'_>) -> Option<(i128, bool)> {
         + i128::from(minutes) * 60_000_000_000
         + i128::from(seconds) * 1_000_000_000
         + i128::from(nanos);
-    Some((sign * total, false))
+    Some((sign * total, false, subminute))
+}
+
+/// A complete numeric UTC offset and whether its grammar contains seconds.
+/// Unlike the date-time grammar, this does not accept the Z designator.
+pub(super) fn parse_offset_string(text: &str) -> Option<(i128, bool)> {
+    let mut cursor = Cursor::new(text);
+    let (nanos, utc, subminute) = parse_offset(&mut cursor)?;
+    (!utc && cursor.at_end()).then_some((nanos, subminute))
 }
 
 /// The bracketed annotations that follow a date or time. Returns the calendar
-/// annotation and whether a time zone annotation was seen. A critical
+/// annotation and the optional time zone identifier. A critical
 /// annotation the grammar does not know is a refusal.
-fn parse_annotations(cursor: &mut Cursor<'_>) -> Option<(Option<String>, bool)> {
+fn parse_annotations(cursor: &mut Cursor<'_>) -> Option<(Option<String>, Option<String>)> {
     // Each calendar annotation with its criticality, in the order written.
     let mut calendars: Vec<(String, bool)> = Vec::new();
-    let mut time_zone = false;
+    let mut time_zone = None;
     while cursor.eat_one_of(b"[") {
         let critical = cursor.eat_one_of(b"!");
         let start = cursor.position;
@@ -269,24 +281,19 @@ fn parse_annotations(cursor: &mut Cursor<'_>) -> Option<(Option<String>, bool)> 
         } else {
             // A bare annotation names the time zone: at most one, and a numeric
             // offset in it may carry no seconds.
-            if time_zone || !is_time_zone_annotation(body) {
+            if time_zone.is_some() || !is_time_zone_annotation(body) {
                 return None;
             }
-            time_zone = true;
+            time_zone = Some(body.to_owned());
         }
         if !cursor.eat_one_of(b"]") {
             return None;
         }
     }
-    // Repeated calendars must agree, and may not repeat at all if any is critical.
-    if let Some((first, _)) = calendars.first() {
-        let any_critical = calendars.iter().any(|(_, critical)| *critical);
-        if any_critical && calendars.len() > 1 {
-            return None;
-        }
-        if calendars.iter().any(|(value, _)| value != first) {
-            return None;
-        }
+    // First noncritical calendar wins. Repeated annotations with any
+    // critical calendar flag are rejected.
+    if calendars.len() > 1 && calendars.iter().any(|(_, critical)| *critical) {
+        return None;
     }
     Some((
         calendars.into_iter().next().map(|(value, _)| value),
@@ -327,19 +334,7 @@ fn is_annotation_value(value: &str) -> bool {
 /// name that starts with a letter.
 fn is_time_zone_annotation(body: &str) -> bool {
     match body.as_bytes().first() {
-        Some(b'+' | b'-') => {
-            let digits: String = body[1..]
-                .chars()
-                .filter(|character| *character != ':')
-                .collect();
-            digits.len() == 4
-                && digits.bytes().all(|byte| byte.is_ascii_digit())
-                && digits[..2].parse::<u32>().is_ok_and(|hours| hours <= 23)
-                && digits[2..]
-                    .parse::<u32>()
-                    .is_ok_and(|minutes| minutes <= 59)
-                && (body.len() == 5 || (body.len() == 6 && body.as_bytes()[3] == b':'))
-        }
+        Some(b'+' | b'-') => parse_offset_string(body).is_some_and(|(_, subminute)| !subminute),
         Some(byte) if byte.is_ascii_alphabetic() => body.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'_' | b'-' | b'+' | b'.')
         }),
@@ -356,15 +351,17 @@ pub(crate) fn parse_date_time(text: &str) -> Option<ParsedDateTime> {
         date,
         time: None,
         offset: None,
+        offset_has_subminute: false,
         utc: false,
         calendar: None,
-        time_zone: false,
+        time_zone: None,
     };
     if cursor.eat_one_of(b"Tt ") {
         parsed.time = Some(parse_time(&mut cursor)?);
         if !matches!(cursor.peek(), None | Some(b'[')) {
-            let (offset, utc) = parse_offset(&mut cursor)?;
+            let (offset, utc, subminute) = parse_offset(&mut cursor)?;
             parsed.offset = Some(offset);
+            parsed.offset_has_subminute = subminute;
             parsed.utc = utc;
         }
     }
@@ -386,11 +383,18 @@ pub(crate) fn parse_time_string(text: &str) -> Option<ParsedDateTime> {
     if let Some(parsed) = parse_date_time(text) {
         return parsed.time.is_some().then_some(parsed);
     }
-    // Without a `T`, an hour and minute in basic form (`HHMM`) reads as the
-    // start of a year-month or date, so it is ambiguous and refused.
-    let head = text.split('[').next().unwrap_or_default();
-    let basic_digits = head.bytes().take_while(u8::is_ascii_digit).count();
-    if !head.contains(':') && basic_digits < 6 {
+    // An otherwise valid year-month or month-day representation is
+    // ambiguous without a time designator. A date-like sequence whose
+    // month/day is invalid is unambiguous and may still be a valid time.
+    if parse_year_month(text).is_some()
+        || parse_month_day(text).is_some_and(|parsed| {
+            super::iso::is_valid_date(
+                1972,
+                i64::from(parsed.date.month),
+                i64::from(parsed.date.day),
+            )
+        })
+    {
         return None;
     }
     let time = parse_time(&mut cursor)?;
@@ -406,13 +410,15 @@ fn finish_time(mut cursor: Cursor<'_>, time: IsoTime) -> Option<ParsedDateTime> 
         },
         time: Some(time),
         offset: None,
+        offset_has_subminute: false,
         utc: false,
         calendar: None,
-        time_zone: false,
+        time_zone: None,
     };
     if !matches!(cursor.peek(), None | Some(b'[')) {
-        let (offset, utc) = parse_offset(&mut cursor)?;
+        let (offset, utc, subminute) = parse_offset(&mut cursor)?;
         parsed.offset = Some(offset);
+        parsed.offset_has_subminute = subminute;
         parsed.utc = utc;
     }
     let (calendar, time_zone) = parse_annotations(&mut cursor)?;
@@ -445,6 +451,7 @@ pub(crate) fn parse_year_month(text: &str) -> Option<ParsedDateTime> {
             },
             time: None,
             offset: None,
+            offset_has_subminute: false,
             utc: false,
             calendar,
             time_zone,
@@ -482,6 +489,7 @@ pub(crate) fn parse_month_day(text: &str) -> Option<ParsedDateTime> {
             },
             time: None,
             offset: None,
+            offset_has_subminute: false,
             utc: false,
             calendar,
             time_zone,
@@ -492,6 +500,7 @@ pub(crate) fn parse_month_day(text: &str) -> Option<ParsedDateTime> {
         return Some(parsed);
     }
     let month = cursor.digits(2)?;
+    cursor.eat_one_of(b"-");
     let day = cursor.digits(2)?;
     if has_unknown_annotation(&cursor.bytes[cursor.position..]) {
         return None;
@@ -507,6 +516,7 @@ pub(crate) fn parse_month_day(text: &str) -> Option<ParsedDateTime> {
             },
             time: None,
             offset: None,
+            offset_has_subminute: false,
             utc: false,
             calendar,
             time_zone,
@@ -610,7 +620,7 @@ mod tests {
         assert_eq!(parsed.time.map(|t| t.millisecond), Some(500));
         assert_eq!(parsed.offset, Some(3_600_000_000_000));
         assert_eq!(parsed.calendar.as_deref(), Some("iso8601"));
-        assert!(parsed.time_zone);
+        assert!(parsed.time_zone.is_some());
         assert!(parse_date_time("20200102T030405").is_some());
         assert!(parse_date_time("+002020-01-02").is_some());
     }
@@ -621,7 +631,13 @@ mod tests {
         assert!(parse_date_time("2020-1-02").is_none());
         assert!(parse_date_time("2020-01-02T24:00").is_none());
         assert!(parse_date_time("2020-01-02[!foo=bar]").is_none());
-        assert!(parse_date_time("2020-01-02[u-ca=iso8601][u-ca=gregory]").is_none());
+        assert_eq!(
+            parse_date_time("2020-01-02[u-ca=iso8601][u-ca=gregory]")
+                .and_then(|parsed| parsed.calendar)
+                .as_deref(),
+            Some("iso8601")
+        );
+        assert!(parse_date_time("2020-01-02[u-ca=iso8601][!u-ca=gregory]").is_none());
         let leap = parse_date_time("2020-01-02T23:59:60").expect("leap second");
         assert_eq!(leap.time.map(|t| t.second), Some(59));
     }
