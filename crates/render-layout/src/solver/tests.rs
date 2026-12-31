@@ -5796,3 +5796,139 @@ fn fixed_grid_cyclic_gaps_preserve_auto_height_with_spanning_item() {
         (50., 110.)
     );
 }
+
+#[test]
+fn auto_grid_intrinsic_tracks_and_cyclic_gutters_match_used_geometry() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div><span id=absolute></span></div>",
+        "html,body,div{display:block;margin:0}#grid{display:grid;float:left;grid:auto auto / auto auto;position:relative;gap:15% 10%;padding:5px;border:5px solid teal}#grid>div{width:70px;height:30px;margin:5px 10px;border:5px solid aqua}#absolute{position:absolute;width:300px;height:200px}",
+        800.,
+    );
+    let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+    let grid = rect("#grid");
+    assert_eq!((grid.size.width, grid.size.height), (220., 120.));
+    for (id, x, y) in [
+        ("#a", 20., 15.),
+        ("#b", 140., 15.),
+        ("#c", 20., 80.),
+        ("#d", 140., 80.),
+    ] {
+        let item = rect(id);
+        assert_eq!(
+            (
+                item.origin.x - grid.origin.x,
+                item.origin.y - grid.origin.y,
+                item.size.width,
+                item.size.height
+            ),
+            (x, y, 80., 40.)
+        );
+    }
+}
+
+#[test]
+fn grid_template_shorthand_sizes_inline_auto_and_mixed_columns() {
+    for (columns, sizes, expected) in [
+        ("auto auto", [40., 60., 100., 20.], (170., 110.)),
+        ("40px auto", [50., 60., 20., 30.], (110., 50.)),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:inline-grid;--tracks:auto auto / {columns};grid-template:var(--tracks);gap:10px}}#grid>div{{height:20px}}#a{{width:{}px}}#b{{width:{}px}}#c{{width:{}px}}#d{{width:{}px}}",
+                sizes[0], sizes[1], sizes[2], sizes[3]
+            ),
+            800.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        let grid = rect("#grid");
+        assert_eq!((grid.size.width, grid.size.height), (expected.0, 50.));
+        assert_eq!(rect("#b").origin.x - grid.origin.x, expected.1, "{columns}");
+        assert_eq!(rect("#c").origin.y - grid.origin.y, 30.);
+    }
+}
+
+#[test]
+fn cyclic_auto_row_gaps_resolve_after_used_min_max_height_and_stretch() {
+    for (height_limit, expected_height, y) in [
+        ("min-height:140px", 140., 84.),
+        ("max-height:60px", 60., 52.),
+        ("", 80., 56.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:100px;grid-template:auto auto / 50px 50px;gap:20% 0;{height_limit}}}#grid>div{{height:40px}}"
+            ),
+            300.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        let grid = rect("#grid");
+        assert_eq!(grid.size.height, expected_height, "{height_limit}");
+        assert_eq!(rect("#c").origin.y - grid.origin.y, y, "{height_limit}");
+        assert_eq!(rect("#c").size.height, 40.);
+    }
+}
+
+#[test]
+fn grid_auto_flow_shorthand_cycles_implicit_rows_and_columns_and_resets_subproperties() {
+    for (grid_css, width, height, expected) in [
+        (
+            "grid:auto-flow 30px 50px / 50px 50px;gap:10px 0",
+            100.,
+            130.,
+            [
+                (0., 0., 50., 30.),
+                (50., 0., 50., 30.),
+                (0., 40., 50., 50.),
+                (50., 40., 50., 50.),
+                (0., 100., 50., 30.),
+                (50., 100., 50., 30.),
+            ],
+        ),
+        (
+            "grid:20px 40px / auto-flow 30px 50px;gap:0 10px",
+            150.,
+            60.,
+            [
+                (0., 0., 30., 20.),
+                (0., 20., 30., 40.),
+                (40., 0., 50., 20.),
+                (40., 20., 50., 40.),
+                (100., 0., 30., 20.),
+                (100., 20., 30., 40.),
+            ],
+        ),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div><div id=f></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:{width}px;grid-auto-rows:90px;grid-auto-columns:80px;grid-auto-flow:column dense;{grid_css}}}"
+            ),
+            300.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        let grid = rect("#grid");
+        assert_eq!(
+            (grid.size.width, grid.size.height),
+            (width, height),
+            "{grid_css}"
+        );
+        for (id, (x, y, w, h)) in ["#a", "#b", "#c", "#d", "#e", "#f"]
+            .into_iter()
+            .zip(expected)
+        {
+            let item = rect(id);
+            assert_eq!(
+                (
+                    item.origin.x - grid.origin.x,
+                    item.origin.y - grid.origin.y,
+                    item.size.width,
+                    item.size.height
+                ),
+                (x, y, w, h),
+                "{grid_css} {id}"
+            );
+        }
+    }
+}

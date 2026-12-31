@@ -495,6 +495,7 @@ fn run_reference_layout(
         inline_text_styles: HashMap::new(),
         min_content_widths: HashMap::new(),
         max_content_widths: HashMap::new(),
+        grid_intrinsic_widths: HashMap::new(),
         inline_advances: RefCell::new(HashMap::new()),
         sticky_boxes: Vec::new(),
         clipping_boxes: Vec::new(),
@@ -649,6 +650,7 @@ struct Solver<'a> {
     /// each miss recursively measures the cell's whole subtree.
     min_content_widths: HashMap<FormattingNodeId, f32>,
     max_content_widths: HashMap<FormattingNodeId, f32>,
+    grid_intrinsic_widths: HashMap<(FormattingNodeId, bool), Option<f32>>,
     /// The advance of one character under one typography, measured once per
     /// layout pass. Line breaking, intrinsic sizing and line filling all ask
     /// the measurer for the same characters, and a list of cards repeats a

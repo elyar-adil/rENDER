@@ -2724,7 +2724,7 @@ impl<'a> Solver<'a> {
     /// in-flow child measured by its min-content width instead of its
     /// max-content one.
     pub(super) fn atomic_inline_min_content_width(&mut self, node_id: FormattingNodeId) -> f32 {
-        if let Some(width) = self.grid_fixed_intrinsic_width(node_id) {
+        if let Some(width) = self.grid_intrinsic_width(node_id, true) {
             return width;
         }
         if self.is_flex_container(node_id) {
@@ -2784,7 +2784,7 @@ impl<'a> Solver<'a> {
             .unwrap_or_default();
         // Rows sum contributions. Columns take the widest contribution,
         // including each item's min/max constraints and box edges.
-        if let Some(width) = self.grid_fixed_intrinsic_width(node_id) {
+        if let Some(width) = self.grid_intrinsic_width(node_id, false) {
             return width;
         }
         if self.is_flex_container(node_id) {
@@ -2906,7 +2906,7 @@ impl<'a> Solver<'a> {
         {
             return width.max(0.0);
         }
-        if let Some(width) = self.grid_fixed_intrinsic_width(node_id) {
+        if let Some(width) = self.grid_intrinsic_width(node_id, false) {
             return width;
         }
         self.block_intrinsic_width(&node.children, false, 0)
@@ -3005,7 +3005,7 @@ impl<'a> Solver<'a> {
             // the `<b>` and the answer is all nine characters wide.
             return self.inline_sequence_min_content_width(&node.children, depth);
         }
-        if let Some(width) = self.grid_fixed_intrinsic_width(node_id) {
+        if let Some(width) = self.grid_intrinsic_width(node_id, true) {
             return width;
         }
         self.block_intrinsic_width(&node.children, true, depth)
@@ -3345,7 +3345,7 @@ impl<'a> Solver<'a> {
                 if contained {
                     return 0.0;
                 }
-                if let Some(width) = self.grid_fixed_intrinsic_width(node_id) {
+                if let Some(width) = self.grid_intrinsic_width(node_id, minimum) {
                     return width;
                 }
                 if self.is_flex_container(node_id) {

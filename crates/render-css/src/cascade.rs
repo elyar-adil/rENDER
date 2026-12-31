@@ -15,7 +15,8 @@ use super::container::{NoStyleQueries, StyleQueryEnvironment};
 use super::length::{LengthContext, resolve_length_expr};
 use super::properties::{
     expand_columns_shorthand, expand_flex_shorthand, expand_gap_shorthand,
-    expand_grid_area_shorthand, expand_grid_axis_shorthand, parse_typed_property, physical_size,
+    expand_grid_area_shorthand, expand_grid_axis_shorthand, expand_grid_template_shorthand,
+    parse_typed_property, physical_size,
 };
 use super::selector::{
     ColorGamut, ColorScheme, ContrastPreference, DisplayMode, DynamicRange, Hover, MatchContext,
@@ -2459,6 +2460,8 @@ pub(crate) fn is_shorthand(name: &str) -> bool {
             | "grid-column"
             | "grid-row"
             | "grid-area"
+            | "grid"
+            | "grid-template"
             | "grid-row-gap"
             | "grid-column-gap"
             | "list-style"
@@ -2614,6 +2617,26 @@ fn expanded_declaration(name: &str, value: &str) -> Vec<(String, String)> {
         "font" => expand_font_shorthand(value)
             .unwrap_or_else(|| vec![(name.to_owned(), value.to_owned())]),
         "text-decoration" => expand_text_decoration_shorthand(value),
+        "grid" | "grid-template" => {
+            let grid = name == "grid";
+            if css_wide_keyword(value).is_some() {
+                let mut names = vec![
+                    "grid-template-rows",
+                    "grid-template-columns",
+                    "grid-template-areas",
+                ];
+                if grid {
+                    names.extend(["grid-auto-flow", "grid-auto-rows", "grid-auto-columns"]);
+                }
+                names
+                    .into_iter()
+                    .map(|property| (property.to_owned(), value.to_owned()))
+                    .collect()
+            } else {
+                expand_grid_template_shorthand(value, grid)
+                    .unwrap_or_else(|| vec![(name.to_owned(), value.to_owned())])
+            }
+        }
         "grid-area" => {
             let names = [
                 "grid-row-start",
