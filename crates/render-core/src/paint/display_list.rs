@@ -14,9 +14,9 @@ use crate::dom::{Dom, DomRevision, Namespace, NodeId, NodeKind};
 use crate::image::svg::parse_css_path_contours;
 use crate::image::{ImageResources, background_layers};
 use crate::layout::{
-    EdgeSizes, FontRequest, FormattingNodeId, FormattingTree, Fragment, FragmentId, FragmentKind,
-    FragmentTree, PhysicalPoint, PhysicalRect, PhysicalSize, StickyConstraint, TextSpacing,
-    is_word_separator, nominal_face,
+    EdgeSizes, FontRequest, FormattingNodeId, FormattingNodeKind, FormattingTree, Fragment,
+    FragmentId, FragmentKind, FragmentTree, PhysicalPoint, PhysicalRect, PhysicalSize,
+    StickyConstraint, TextSpacing, is_word_separator, nominal_face,
 };
 
 use super::checkbox::CheckboxVisual;
@@ -1372,7 +1372,7 @@ impl<'a> Builder<'a> {
         // Text and anonymous line boxes borrow a style for typography. An
         // ancestor box with the same style source already groups their pixels.
         // Keep the effect on inline text when there is no such painted box.
-        let owns_box = matches!(fragment.kind, FragmentKind::Box(_)) && fragment.source.is_some();
+        let owns_box = self.owns_principal_box(fragment);
         let effect_style = style.filter(|_| owns_box || !self.grouped_by_parent(fragment));
         let opacity = fragment_opacity(effect_style);
         // Transforms are anchored to the border box: percentages in the
@@ -1485,7 +1485,7 @@ impl<'a> Builder<'a> {
                     // inline-block's anonymous inline box would otherwise paint
                     // the same background and border a second time at the
                     // padding box, over the element's top border.
-                    if fragment.source.is_some() {
+                    if owns_box {
                         self.paint_box(fragment, geometry, style, current_color, coordinate_space);
                         self.paint_image(fragment, geometry, style, coordinate_space);
                     }
@@ -1511,7 +1511,7 @@ impl<'a> Builder<'a> {
             .scrollport(id)
             .is_some_and(|port| port.overflow_propagated);
         let overflow_clip = match (&fragment.kind, style) {
-            (FragmentKind::Box(geometry), Some(style)) if fragment.source.is_some() => {
+            (FragmentKind::Box(geometry), Some(style)) if owns_box => {
                 let mut clip_geometry = (*geometry).clone();
                 clip_geometry.content_rect =
                     self.recovered_content_rect(fragment, geometry, Some(style));
@@ -1837,7 +1837,7 @@ impl<'a> Builder<'a> {
                 }),
             );
         }
-        if fragment.source != self.canvas_body
+        if !(fragment.source.is_some() && fragment.source == self.canvas_body)
             && let Some(background) = style
                 .and_then(|style| typed_color(style, "background-color"))
                 .map(|color| palette.resolve(color, current_color))
@@ -2832,6 +2832,26 @@ impl<'a> Builder<'a> {
         fixed_is_viewport(self.dom, self.styles, source)
     }
 
+    /// An empty generated pseudo-element has a real principal CSS box, even
+    /// though layout deliberately gives it no DOM node. Do not confuse that
+    /// box with an anonymous line wrapper that merely borrows its style.
+    fn owns_principal_box(&self, fragment: &Fragment) -> bool {
+        matches!(fragment.kind, FragmentKind::Box(_))
+            && (fragment.source.is_some()
+                || self
+                    .formatting
+                    .get(fragment.formatting_node)
+                    .is_some_and(|node| {
+                        node.style_source
+                            .is_some_and(crate::css::pseudo::is_generated_style_source)
+                            && matches!(
+                                node.kind,
+                                FormattingNodeKind::BlockContainer { .. }
+                                    | FormattingNodeKind::AtomicInline { .. }
+                            )
+                    }))
+    }
+
     fn grouped_by_parent(&self, fragment: &Fragment) -> bool {
         let Some(source) = self
             .formatting
@@ -2844,6 +2864,13 @@ impl<'a> Builder<'a> {
         while let Some(ancestor) = parent {
             if let Some(owner) = ancestor.source {
                 return owner == source;
+            }
+            if self.owns_principal_box(ancestor) {
+                return self
+                    .formatting
+                    .get(ancestor.formatting_node)
+                    .and_then(|node| node.style_source)
+                    == Some(source);
             }
             parent = self.parent_box(ancestor.id);
         }
@@ -6471,6 +6498,77 @@ mod tests {
             )),
             "{:?}",
             clips("calc")
+        );
+    }
+
+    #[test]
+    fn empty_positioned_after_paints_its_background_over_in_flow_content() {
+        let (_, display) = paint_body(
+            "<div id=parent><div id=mark></div></div>",
+            "html,body{display:block;margin:0;background:white}
+             #parent{display:block;position:relative;background:lime;
+                     width:160px;height:100px;margin:20px}
+             #mark{display:block;background:red;width:80px;height:60px}
+             #parent::after{content:'';position:absolute;left:5px;top:5px;
+                        width:100px;height:70px;background:white}",
+        );
+        let items = display.list.items();
+        let mark = items
+            .iter()
+            .position(|item| {
+                matches!(
+                    item.command, DisplayCommand::SolidRect { color, .. }
+                        if color == Color::rgba(255,0,0,255)
+                )
+            })
+            .expect("the in-flow red rectangle paints");
+        let cover = items
+            .iter()
+            .position(|item| {
+                matches!(
+                    item.command, DisplayCommand::SolidRect { rect, color }
+                        if color == Color::rgba(255,255,255,255)
+                            && rect.size.width.to_bits() == 100.0_f32.to_bits()
+                            && rect.size.height.to_bits() == 70.0_f32.to_bits()
+                )
+            })
+            .expect("empty ::after must paint its own background");
+        assert!(mark < cover);
+        assert_eq!(items[cover].source, None, "generated boxes have no DOM id");
+    }
+
+    #[test]
+    fn generated_principal_box_groups_its_own_text_effect_once() {
+        let (_, display) = paint_body(
+            "<div id=host></div>",
+            "html,body,div{display:block}
+             #host::before{content:'Text';display:block;width:100px;height:30px;
+                           background:red;opacity:.5}",
+        );
+        let items = display.list.items();
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(item.command, DisplayCommand::PushStackingContext(_)))
+                .count(),
+            1,
+            "the generated text must not get a second opacity group"
+        );
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| matches!(
+                    item.command, DisplayCommand::SolidRect { color, .. }
+                        if color == Color::rgba(255,0,0,255)
+                ))
+                .count(),
+            1,
+            "borrowed styles must not paint a generated background twice"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| matches!(item.command, DisplayCommand::GlyphRun(_)))
         );
     }
 
