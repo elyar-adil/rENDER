@@ -66,6 +66,7 @@ use duration_format::{
     BaseStyle as DurationBaseStyle, DurationOptions, UnitOption as DurationUnitOption,
     UnitStyle as DurationUnitStyle,
 };
+mod number_patterns;
 mod number_rounding;
 use number_rounding::{Digits as NumberDigits, Mode as RoundingMode, Priority as RoundingPriority};
 mod unit_format;
@@ -154,6 +155,7 @@ pub(crate) enum IntlOp {
     LocaleMaximize,
     LocaleMinimize,
     SupportedLocalesOf,
+    NumberSupportedLocalesOf,
     RelativeSupportedLocalesOf,
     RelativeResolvedOptions,
     RelativeFormat,
@@ -217,6 +219,8 @@ pub(crate) struct NumberFormatOptions {
     pub(crate) use_grouping: Grouping,
     pub(crate) digits: NumberDigits,
     pub(crate) currency_display: CurrencyDisplay,
+    pub(crate) currency_accounting: bool,
+    pub(crate) long_compact: bool,
     pub(crate) sign_display: SignDisplay,
 }
 
@@ -224,6 +228,8 @@ pub(crate) struct NumberFormatOptions {
 pub(crate) enum NumberNotation {
     Standard,
     Compact,
+    Scientific,
+    Engineering,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -238,6 +244,8 @@ pub(crate) enum NumberStyle {
 pub(crate) enum CurrencyDisplay {
     Symbol,
     Code,
+    NarrowSymbol,
+    Name,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -604,6 +612,17 @@ impl JsRuntime {
                     .collect();
                 let array = self.create_array_from_values(&values)?;
                 Ok(JsValue::Object(array))
+            }
+            IntlOp::NumberSupportedLocalesOf => {
+                let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
+                let options = self.intl_relative_options_object(arguments.get(1))?;
+                self.intl_relative_validate_matcher(dom, &options)?;
+                let values: Vec<_> = locales
+                    .into_iter()
+                    .filter(|locale| unit_format::match_locale(locale).is_some())
+                    .map(|locale| JsValue::String(locale.into()))
+                    .collect();
+                Ok(JsValue::Object(self.create_array_from_values(&values)?))
             }
             IntlOp::RelativeSupportedLocalesOf => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
@@ -1834,31 +1853,14 @@ impl JsRuntime {
         let currency_display = match currency_display_name.as_str() {
             "code" => CurrencyDisplay::Code,
             "symbol" => CurrencyDisplay::Symbol,
-            _ if !matches!(style, NumberStyle::Currency(_)) => CurrencyDisplay::Symbol,
-            _ => {
-                return Err(
-                    self.range_error("Only symbol and code currencyDisplay are implemented")
-                );
-            }
+            "name" => CurrencyDisplay::Name,
+            "narrowSymbol" => CurrencyDisplay::NarrowSymbol,
+            _ => unreachable!(),
         };
-        if matches!(style, NumberStyle::Currency(_)) && currency_sign != "standard" {
-            return Err(self.range_error("Accounting currencySign is not implemented"));
-        }
-        let has_unit = matches!(style, NumberStyle::Unit(..));
-        let request = requested.iter().find_map(|request| {
-            if has_unit {
-                unit_format::match_locale(request).map(|base| (request, base))
-            } else if request == "en" || request.starts_with("en-") {
-                let base = if request == "en" || request.starts_with("en-u-") {
-                    "en"
-                } else {
-                    "en-US"
-                };
-                Some((request, base.to_owned()))
-            } else {
-                None
-            }
-        });
+        let currency_accounting = currency_sign == "accounting";
+        let request = requested
+            .iter()
+            .find_map(|request| unit_format::match_locale(request).map(|base| (request, base)));
         let mut locale = request
             .as_ref()
             .map_or_else(|| "en-US".to_owned(), |(_, base)| base.clone());
@@ -1870,13 +1872,7 @@ impl JsRuntime {
             .as_deref()
             .filter(|n| relative_time::numbering_digits(n).is_some())
             .or(extension)
-            .unwrap_or_else(|| {
-                if has_unit {
-                    unit_format::default_numbering(&locale)
-                } else {
-                    "latn"
-                }
-            })
+            .unwrap_or_else(|| unit_format::default_numbering(&locale))
             .to_owned();
         if extension.is_some_and(|n| n == numbering) {
             locale.push_str("-u-nu-");
@@ -1889,11 +1885,9 @@ impl JsRuntime {
         {
             None | Some("standard") => NumberNotation::Standard,
             Some("compact") => NumberNotation::Compact,
-            _ => {
-                return Err(self.range_error(
-                    "Only standard and compact notation are implemented by Intl.NumberFormat",
-                ));
-            }
+            Some("scientific") => NumberNotation::Scientific,
+            Some("engineering") => NumberNotation::Engineering,
+            _ => return Err(self.range_error("Invalid NumberFormat notation")),
         };
         let (min_default, max_default) = match (&style, notation) {
             (NumberStyle::Currency(code), NumberNotation::Standard) => {
@@ -1911,10 +1905,7 @@ impl JsRuntime {
         if !matches!(compact_display.as_str(), "short" | "long") {
             return Err(self.range_error("Invalid compactDisplay"));
         }
-        if notation == NumberNotation::Compact && (compact_display != "short" || has_unit) {
-            return Err(self.range_error("Long or unit compact notation is not implemented"));
-        }
-
+        let long_compact = compact_display == "long";
         let default_grouping = if notation == NumberNotation::Compact {
             Grouping::Min2
         } else {
@@ -1951,6 +1942,8 @@ impl JsRuntime {
             use_grouping,
             digits,
             currency_display,
+            currency_accounting,
+            long_compact,
             sign_display,
         })
     }
@@ -2489,9 +2482,21 @@ impl JsRuntime {
                         JsValue::String(match options.currency_display {
                             CurrencyDisplay::Symbol => "symbol".into(),
                             CurrencyDisplay::Code => "code".into(),
+                            CurrencyDisplay::Name => "name".into(),
+                            CurrencyDisplay::NarrowSymbol => "narrowSymbol".into(),
                         }),
                     );
-                    set!("currencySign", JsValue::String("standard".into()));
+                    set!(
+                        "currencySign",
+                        JsValue::String(
+                            if options.currency_accounting {
+                                "accounting"
+                            } else {
+                                "standard"
+                            }
+                            .into()
+                        )
+                    );
                 }
                 if let NumberStyle::Unit(unit, width) = &options.style {
                     set!("unit", JsValue::String(unit.clone().into()));
@@ -2522,12 +2527,24 @@ impl JsRuntime {
                         match options.notation {
                             NumberNotation::Standard => "standard",
                             NumberNotation::Compact => "compact",
+                            NumberNotation::Scientific => "scientific",
+                            NumberNotation::Engineering => "engineering",
                         }
                         .into(),
                     ),
                 );
                 if options.notation == NumberNotation::Compact {
-                    set!("compactDisplay", JsValue::String("short".into()));
+                    set!(
+                        "compactDisplay",
+                        JsValue::String(
+                            if options.long_compact {
+                                "long"
+                            } else {
+                                "short"
+                            }
+                            .into()
+                        )
+                    );
                 }
                 let sign_display = match options.sign_display {
                     SignDisplay::Auto => "auto",
@@ -3049,6 +3066,8 @@ impl Realm {
                         IntlOp::ListSupportedLocalesOf
                     } else if kind == IntlKind::Collator {
                         IntlOp::CollatorSupportedLocalesOf
+                    } else if kind == IntlKind::NumberFormat {
+                        IntlOp::NumberSupportedLocalesOf
                     } else {
                         IntlOp::SupportedLocalesOf
                     },
@@ -3440,74 +3459,311 @@ fn currency_digits(code: &str) -> u8 {
     unit_format::currency_digits(code)
 }
 
-fn currency_symbol(code: &str) -> &'static str {
-    unit_format::currency_symbol(code)
+fn compact_width(options: &NumberFormatOptions) -> &'static str {
+    if matches!(options.style, NumberStyle::Currency(_))
+        && options.currency_display != CurrencyDisplay::Name
+    {
+        "currency"
+    } else if options.long_compact {
+        "long"
+    } else {
+        "short"
+    }
+}
+
+fn rounding_notation(
+    options: &NumberFormatOptions,
+    data: &number_patterns::LocaleData,
+    number: &UnitDecimal,
+) -> (UnitDecimal, i32, Option<number_patterns::Compact>) {
+    let magnitude = number_rounding::decimal_exponent(number);
+    match options.notation {
+        NumberNotation::Standard => (options.digits.round(number), 0, None),
+        NumberNotation::Scientific | NumberNotation::Engineering => {
+            let step = if options.notation == NumberNotation::Scientific {
+                1
+            } else {
+                3
+            };
+            let mut exponent = magnitude.div_euclid(step) * step;
+            loop {
+                let scaled = number_rounding::shift(number, -exponent);
+                let rounded = options.digits.round(&scaled);
+                if !rounded.zero() && number_rounding::decimal_exponent(&rounded) >= step {
+                    exponent += step;
+                } else {
+                    return (rounded, exponent, None);
+                }
+            }
+        }
+        NumberNotation::Compact => {
+            let width = compact_width(options);
+            let mut magnitude = magnitude;
+            let mut pattern = data.compact_pattern(
+                &options.locale,
+                &options.numbering,
+                width,
+                magnitude,
+                "other",
+            );
+            // Rounding can cross a CLDR magnitude boundary (999.5K→1M).
+            // Always re-round the original value at the new divisor.
+            loop {
+                let divisor = pattern.map_or(0, |p| p.divisor);
+                let scaled = number_rounding::shift(number, -divisor);
+                let rounded = options.digits.round(&scaled);
+                let rounded_magnitude = if rounded.zero() {
+                    0
+                } else {
+                    number_rounding::decimal_exponent(&rounded) + divisor
+                };
+                if rounded_magnitude > magnitude {
+                    magnitude = rounded_magnitude;
+                    let next = data.compact_pattern(
+                        &options.locale,
+                        &options.numbering,
+                        width,
+                        magnitude,
+                        "other",
+                    );
+                    if next.map_or(0, |p| p.divisor) != divisor {
+                        pattern = next;
+                        continue;
+                    }
+                    pattern = next;
+                }
+                let category = number_patterns::plural(&options.locale, &rounded, divisor);
+                let selected = data
+                    .compact_pattern(
+                        &options.locale,
+                        &options.numbering,
+                        width,
+                        magnitude,
+                        category,
+                    )
+                    .filter(|p| p.divisor == divisor)
+                    .or(pattern);
+                return (rounded, divisor, selected);
+            }
+        }
+    }
+}
+
+fn pattern_sign(
+    options: &NumberFormatOptions,
+    parts: &mut Vec<(String, String)>,
+    sign: number_patterns::VisibleSign,
+) {
+    if sign != number_patterns::VisibleSign::None {
+        unit_format::append_sign(
+            parts,
+            &options.locale,
+            &options.numbering,
+            sign == number_patterns::VisibleSign::Minus,
+        );
+    }
+}
+
+fn pattern_options<'a>(
+    options: &'a NumberFormatOptions,
+    symbols: number_patterns::Symbols,
+    sign: number_patterns::VisibleSign,
+    compact: bool,
+    currency: Option<&'a str>,
+) -> number_patterns::Affix<'a> {
+    number_patterns::Affix {
+        locale: &options.locale,
+        numbering: &options.numbering,
+        currency,
+        percent: symbols.percent,
+        sign,
+        compact,
+    }
+}
+
+fn currency_pattern<'a>(
+    options: &NumberFormatOptions,
+    data: &'a number_patterns::LocaleData,
+    currency: &str,
+) -> &'a str {
+    let kind = if options.currency_accounting {
+        "accounting"
+    } else {
+        "standard"
+    };
+    let raw = data
+        .pattern(&options.locale, &options.numbering, kind)
+        .unwrap_or("¤#,##0.00");
+    if number_patterns::alpha_spacing(raw, currency) {
+        let alt = if options.currency_accounting {
+            "accounting-alphaNextToNumber"
+        } else {
+            "standard-alphaNextToNumber"
+        };
+        data.pattern(&options.locale, &options.numbering, alt)
+            .unwrap_or(raw)
+    } else {
+        raw
+    }
 }
 
 fn decorate_number_style(
     options: &NumberFormatOptions,
-    mut parts: Vec<(String, String)>,
+    data: &number_patterns::LocaleData,
+    symbols: number_patterns::Symbols,
+    number_body: Vec<(String, String)>,
+    sign: number_patterns::VisibleSign,
+    category: &str,
+    compact_notation: (Option<number_patterns::Compact>, i32),
 ) -> Vec<(String, String)> {
-    if let NumberStyle::Currency(code) = &options.style {
-        // The existing currency renderer has English prefix patterns only.
-        // Number digit selection and rounding nevertheless apply exactly to
-        // all finite currency values, including BigInt and decimal strings.
-        let symbol = match options.currency_display {
-            CurrencyDisplay::Symbol => {
-                let symbol = currency_symbol(code);
-                if symbol.is_empty() {
-                    format!("{code} ")
+    use number_patterns::VisibleSign;
+    let (compact, magnitude) = compact_notation;
+    match &options.style {
+        NumberStyle::Currency(code) => {
+            let text = data.currency_text(code, options.currency_display, category);
+            if options.currency_display == CurrencyDisplay::Name {
+                let signed = if let Some(pattern) = compact {
+                    number_patterns::apply(
+                        pattern.raw,
+                        number_body,
+                        pattern_options(options, symbols, sign, true, None),
+                    )
                 } else {
-                    symbol.to_owned()
-                }
+                    let mut prefix = Vec::new();
+                    pattern_sign(options, &mut prefix, sign);
+                    prefix.extend(number_body);
+                    prefix
+                };
+                number_patterns::apply_currency_name(
+                    data.currency_unit_pattern(&options.locale, &options.numbering, category),
+                    signed,
+                    text,
+                )
+            } else if let Some(pattern) = compact {
+                let raw = if number_patterns::alpha_spacing(pattern.raw, text) {
+                    data.compact_pattern(
+                        &options.locale,
+                        &options.numbering,
+                        "currency-alpha",
+                        magnitude,
+                        category,
+                    )
+                    .filter(|p| p.divisor == pattern.divisor)
+                    .map_or(pattern.raw, |p| p.raw)
+                } else {
+                    pattern.raw
+                };
+                number_patterns::apply(
+                    raw,
+                    number_body,
+                    pattern_options(options, symbols, sign, true, Some(text)),
+                )
+            } else {
+                let raw = currency_pattern(options, data, text);
+                number_patterns::apply(
+                    raw,
+                    number_body,
+                    pattern_options(options, symbols, sign, false, Some(text)),
+                )
             }
-            CurrencyDisplay::Code => format!("{code} "),
-        };
-        let index = parts
-            .iter()
-            .position(|(kind, _)| matches!(kind.as_str(), "integer" | "nan" | "infinity"))
-            .unwrap_or(parts.len());
-        parts.insert(index, ("currency".to_owned(), symbol));
+        }
+        NumberStyle::Percent => {
+            let number = if let Some(pattern) = compact {
+                number_patterns::apply(
+                    pattern.raw,
+                    number_body,
+                    pattern_options(options, symbols, VisibleSign::None, true, None),
+                )
+            } else {
+                number_body
+            };
+            let raw = data
+                .pattern(&options.locale, &options.numbering, "percent")
+                .unwrap_or("#,##0%");
+            number_patterns::apply(
+                raw,
+                number,
+                pattern_options(options, symbols, sign, false, None),
+            )
+        }
+        NumberStyle::Decimal | NumberStyle::Unit(..) => {
+            let mut body = if let Some(pattern) = compact {
+                number_patterns::apply(
+                    pattern.raw,
+                    number_body,
+                    pattern_options(options, symbols, sign, true, None),
+                )
+            } else {
+                let mut prefix = Vec::new();
+                pattern_sign(options, &mut prefix, sign);
+                prefix.extend(number_body);
+                prefix
+            };
+            if let NumberStyle::Unit(unit, width) = &options.style {
+                body = unit_format::decorate_unit(&options.locale, unit, *width, category, body);
+            }
+            body
+        }
     }
-    if matches!(options.style, NumberStyle::Percent) {
-        parts.push(("percentSign".to_owned(), "%".to_owned()));
-    }
-    parts
 }
 
 fn localized_number_parts(
     options: &NumberFormatOptions,
     number: UnitDecimal,
 ) -> Vec<(String, String)> {
-    // All supported notations and styles use the same exact rounding
-    // arithmetic. Scaling for percent / compact only moves the decimal point.
+    // The overwhelmingly common standard decimal/unit path does not need
+    // currency/compact pattern tables, so avoid even touching their lazy
+    // per-locale cache. Preserve the exact rounding and direct unit renderer.
+    if options.notation == NumberNotation::Standard
+        && matches!(options.style, NumberStyle::Decimal | NumberStyle::Unit(..))
+    {
+        let rounded = options.digits.round(&number);
+        return unit_format::rounded_decimal_parts(
+            &NumberPartsOptions {
+                locale: &options.locale,
+                numbering: &options.numbering,
+                grouping: options.use_grouping,
+                min_integer: options.digits.minimum_integer,
+                min_fraction: 0,
+                max_fraction: 0,
+                trunc: false,
+                sign: options.sign_display,
+                unit: if let NumberStyle::Unit(unit, width) = &options.style {
+                    Some((unit, *width))
+                } else {
+                    None
+                },
+            },
+            &rounded,
+            None,
+        );
+    }
+    let data = number_patterns::data(&options.locale);
+    let symbols = data.symbols(&options.locale, &options.numbering);
     let number = if matches!(options.style, NumberStyle::Percent) {
         number_rounding::shift(&number, 2)
     } else {
         number
     };
-    let mut divisor = if options.notation == NumberNotation::Compact {
-        (number_rounding::decimal_exponent(&number) / 3).clamp(0, 4)
+    let (rounded, exponent, compact) = rounding_notation(options, &data, &number);
+    let sign = number_patterns::sign(
+        options.sign_display,
+        rounded.negative,
+        rounded.zero(),
+        false,
+    );
+    let category =
+        number_patterns::plural(&options.locale, &rounded, compact.map_or(0, |p| p.divisor));
+    let grouping_override = if let NumberStyle::Currency(code) = &options.style
+        && options.currency_display != CurrencyDisplay::Name
+        && compact.is_none()
+    {
+        let currency = data.currency_text(code, options.currency_display, category);
+        number_patterns::group_sizes(currency_pattern(options, &data, currency))
     } else {
-        0
+        None
     };
-    let rounded = loop {
-        let scaled = if divisor == 0 {
-            number.clone()
-        } else {
-            number_rounding::shift(&number, -divisor * 3)
-        };
-        let rounded = options.digits.round(&scaled);
-        // A rounded mantissa can reach the next magnitude; re-round the
-        // original number at that magnitude, not the already-rounded value.
-        if options.notation == NumberNotation::Compact && rounded.integer.len() >= 4 && divisor < 4
-        {
-            divisor += 1;
-        } else {
-            break rounded;
-        }
-    };
-    let mut parts = unit_format::rounded_decimal_parts(
+    let mut body = unit_format::rounded_decimal_parts(
         &NumberPartsOptions {
             locale: &options.locale,
             numbering: &options.numbering,
@@ -3516,47 +3772,75 @@ fn localized_number_parts(
             min_fraction: 0,
             max_fraction: 0,
             trunc: false,
-            sign: options.sign_display,
-            unit: if let NumberStyle::Unit(unit, width) = &options.style {
-                Some((unit, *width))
-            } else {
-                None
-            },
+            sign: SignDisplay::Never,
+            unit: None,
         },
         &rounded,
+        grouping_override,
     );
-    if divisor > 0 {
-        parts.push((
-            "compact".to_owned(),
-            ["", "K", "M", "B", "T"][divisor as usize].to_owned(),
-        ));
+    if matches!(options.style, NumberStyle::Currency(_)) {
+        for (kind, value) in &mut body {
+            if kind == "decimal" && !symbols.currency_decimal.is_empty() {
+                symbols.currency_decimal.clone_into(value);
+            }
+            if kind == "group" && !symbols.currency_group.is_empty() {
+                symbols.currency_group.clone_into(value);
+            }
+        }
     }
-    decorate_number_style(options, parts)
+    if matches!(
+        options.notation,
+        NumberNotation::Scientific | NumberNotation::Engineering
+    ) {
+        body.push(("exponentSeparator".to_owned(), symbols.exponent.to_owned()));
+        if exponent < 0 {
+            let mut minus = Vec::new();
+            unit_format::append_sign(&mut minus, &options.locale, &options.numbering, true);
+            for (kind, value) in minus {
+                body.push((
+                    if kind == "minusSign" {
+                        "exponentMinusSign".to_owned()
+                    } else {
+                        kind
+                    },
+                    value,
+                ));
+            }
+        }
+        unit_format::push_number(
+            &mut body,
+            "exponentInteger",
+            &exponent.unsigned_abs().to_string(),
+            &options.numbering,
+        );
+    }
+    let magnitude = number_rounding::decimal_exponent(&rounded) + compact.map_or(0, |p| p.divisor);
+    decorate_number_style(
+        options,
+        &data,
+        symbols,
+        body,
+        sign,
+        category,
+        (compact, magnitude),
+    )
 }
 
 fn number_format_parts(options: &NumberFormatOptions, value: f64) -> Vec<(String, String)> {
     if let Some(number) = UnitDecimal::from_number(value) {
         return localized_number_parts(options, number);
     }
-    let is_nan = value.is_nan();
-    let negative = !is_nan && value.is_sign_negative();
-    let sign_visible = match options.sign_display {
-        SignDisplay::Auto | SignDisplay::Negative => negative,
-        SignDisplay::Never => false,
-        SignDisplay::Always => true,
-        SignDisplay::ExceptZero => !is_nan,
+    let data = number_patterns::data(&options.locale);
+    let symbols = data.symbols(&options.locale, &options.numbering);
+    let nan = value.is_nan();
+    let negative = !nan && value.is_sign_negative();
+    let sign = number_patterns::sign(options.sign_display, negative, false, nan);
+    let body = if nan {
+        vec![("nan".to_owned(), symbols.nan.to_owned())]
+    } else {
+        vec![("infinity".to_owned(), symbols.infinity.to_owned())]
     };
-    let mut parts = unit_format::nonfinite_parts(
-        &options.locale,
-        &options.numbering,
-        is_nan,
-        negative,
-        sign_visible,
-    );
-    if let NumberStyle::Unit(unit, width) = &options.style {
-        parts = unit_format::decorate_unit(&options.locale, unit, *width, "other", parts);
-    }
-    decorate_number_style(options, parts)
+    decorate_number_style(options, &data, symbols, body, sign, "other", (None, 0))
 }
 
 fn plural_category(options: &PluralRulesOptions, value: f64) -> &'static str {
@@ -4181,7 +4465,7 @@ mod tests {
             ok(
                 "new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',currencyDisplay:'code'}).format(1)"
             ),
-            "USD 1.00"
+            "USD\u{00a0}1.00"
         );
         assert_eq!(
             ok(
@@ -4253,14 +4537,64 @@ mod tests {
     }
 
     #[test]
-    fn number_format_validates_currency_and_rejects_unsupported_notation() {
+    fn number_format_uses_actual_localized_patterns_and_notation() {
+        assert_eq!(
+            ok(
+                "let p=new Intl.NumberFormat('ar',{style:'currency',currency:'USD'}).formatToParts('-1234.56'); [p[0].type,p[0].value,p[1].type,p[1].value].join('|')"
+            ),
+            "literal|\u{200f}\u{200e}|minusSign|-"
+        );
+        assert_eq!(
+            ok("new Intl.NumberFormat('en-IN').format(1234567.25)"),
+            "12,34,567.25"
+        );
+        assert_eq!(
+            ok("new Intl.NumberFormat('de-DE',{style:'currency',currency:'EUR'}).format(-1234.5)"),
+            "-1.234,50\u{00a0}€"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',currencySign:'accounting'}).format(-1.5)"
+            ),
+            "($1.50)"
+        );
+        assert_eq!(
+            ok("new Intl.NumberFormat('zh-TW',{notation:'compact'}).format(987654321)"),
+            "9.9億"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('de-DE',{notation:'compact',compactDisplay:'long'}).format(1234567)"
+            ),
+            "1,2 Millionen"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('ja-JP',{notation:'engineering',maximumFractionDigits:2}).format('0.000159')"
+            ),
+            "159E-6"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',currencyDisplay:'name'}).format(2)"
+            ),
+            "2.00 US dollars"
+        );
+        assert_eq!(
+            ok("Intl.NumberFormat.supportedLocalesOf(['en-IN','de-DE','th','xx-YY']).join(',')"),
+            "en-IN,de-DE,th"
+        );
+    }
+
+    #[test]
+    fn number_format_validates_currency_and_formats_scientific_notation() {
         assert_eq!(
             error_name("new Intl.NumberFormat('en-US',{style:'currency'})"),
             "TypeError"
         );
         assert_eq!(
-            error_name("new Intl.NumberFormat('en-US',{notation:'scientific'})"),
-            "RangeError"
+            ok("new Intl.NumberFormat('en-US',{notation:'scientific'}).format(12345)"),
+            "1.235E4"
         );
         assert_eq!(
             ok("new Intl.NumberFormat('en-US',{style:'percent',currency:'USD'}).format(0.5)"),
@@ -4406,7 +4740,7 @@ mod tests {
     }
 
     #[test]
-    fn collator_and_canonical_locales_are_real_but_locale_limited() {
+    fn collator_canonical_and_number_locales_use_real_data() {
         assert_eq!(
             ok(
                 "[new Intl.Collator('en').compare('a','b'), new Intl.Collator('en').compare('b','a'), new Intl.Collator('en').compare('a','a')].join(',')"
@@ -4422,8 +4756,12 @@ mod tests {
             "en-US,zh-Hant-TW"
         );
         assert_eq!(
-            ok("Intl.NumberFormat.supportedLocalesOf(['en-GB','fr','en-US']).join(',')"),
-            "en-GB,en-US"
+            ok("Intl.NumberFormat.supportedLocalesOf(['en-GB','fr','en-US','xx-YY']).join(',')"),
+            "en-GB,fr,en-US"
+        );
+        assert_eq!(
+            ok("new Intl.NumberFormat('fr').format(1234.5)"),
+            "1\u{202f}234,5"
         );
         assert_eq!(
             error_name("Intl.getCanonicalLocales('not a locale')"),

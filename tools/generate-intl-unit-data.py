@@ -12,7 +12,7 @@ The accompanying Unicode data license applies to generated TSV.
 """
 import argparse, json, pathlib, re
 import xml.etree.ElementTree as ET
-LOCALES = "en en-GB es de zh zh-Hant sr sr-Latn ja ko fr ru ar hi id pt it".split()
+LOCALES = "en en-GB es de zh zh-Hant sr sr-Latn ja ko fr ru ar hi id pt it en-IN pt-PT th".split()
 UNITS = "acre bit byte celsius centimeter day degree fahrenheit fluid-ounce foot gallon gigabit gigabyte gram hectare hour inch kilobit kilobyte kilogram kilometer liter megabit megabyte meter microsecond mile mile-scandinavian milliliter millimeter millisecond minute month nanosecond ounce percent petabyte pound second stone terabit terabyte week yard year".split()
 def load(root, name):
     return json.loads((root / (name + ".json")).read_text(encoding="utf-8"))

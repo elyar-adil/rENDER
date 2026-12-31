@@ -9003,3 +9003,1325 @@ U	it	narrow	liter	other	{0}l
 N	it	narrow	milliliter	ml
 U	it	narrow	milliliter	one	{0}ml
 U	it	narrow	milliliter	other	{0}ml
+L	en-IN	latn	1	:	:	0
+S	en-IN	latn	.	,	-	+	:	3	2
+P	en-IN	one	i = 1 and v = 0
+C	en-IN	long	{0} per {1}
+N	en-IN	long	degree	degrees
+U	en-IN	long	degree	one	{0} degree
+U	en-IN	long	degree	other	{0} degrees
+N	en-IN	long	acre	acres
+U	en-IN	long	acre	one	{0} acre
+U	en-IN	long	acre	other	{0} acres
+N	en-IN	long	hectare	hectares
+U	en-IN	long	hectare	one	{0} hectare
+U	en-IN	long	hectare	other	{0} hectares
+N	en-IN	long	percent	per cent
+U	en-IN	long	percent	one	{0} per cent
+U	en-IN	long	percent	other	{0} per cent
+N	en-IN	long	liter-per-kilometer	litres per kilometre
+U	en-IN	long	liter-per-kilometer	one	{0} litre per kilometre
+U	en-IN	long	liter-per-kilometer	other	{0} litres per kilometre
+N	en-IN	long	mile-per-gallon	miles per US gallon
+U	en-IN	long	mile-per-gallon	one	{0} mile per US gallon
+U	en-IN	long	mile-per-gallon	other	{0} miles per US gallon
+N	en-IN	long	bit	bits
+U	en-IN	long	bit	one	{0} bit
+U	en-IN	long	bit	other	{0} bits
+N	en-IN	long	byte	bytes
+U	en-IN	long	byte	one	{0} byte
+U	en-IN	long	byte	other	{0} bytes
+N	en-IN	long	gigabit	gigabits
+U	en-IN	long	gigabit	one	{0} gigabit
+U	en-IN	long	gigabit	other	{0} gigabits
+N	en-IN	long	gigabyte	gigabytes
+U	en-IN	long	gigabyte	one	{0} gigabyte
+U	en-IN	long	gigabyte	other	{0} gigabytes
+N	en-IN	long	kilobit	kilobits
+U	en-IN	long	kilobit	one	{0} kilobit
+U	en-IN	long	kilobit	other	{0} kilobits
+N	en-IN	long	kilobyte	kilobytes
+U	en-IN	long	kilobyte	one	{0} kilobyte
+U	en-IN	long	kilobyte	other	{0} kilobytes
+N	en-IN	long	megabit	megabits
+U	en-IN	long	megabit	one	{0} megabit
+U	en-IN	long	megabit	other	{0} megabits
+N	en-IN	long	megabyte	megabytes
+U	en-IN	long	megabyte	one	{0} megabyte
+U	en-IN	long	megabyte	other	{0} megabytes
+N	en-IN	long	petabyte	petabytes
+U	en-IN	long	petabyte	one	{0} petabyte
+U	en-IN	long	petabyte	other	{0} petabytes
+N	en-IN	long	terabit	terabits
+U	en-IN	long	terabit	one	{0} terabit
+U	en-IN	long	terabit	other	{0} terabits
+N	en-IN	long	terabyte	terabytes
+U	en-IN	long	terabyte	one	{0} terabyte
+U	en-IN	long	terabyte	other	{0} terabytes
+N	en-IN	long	day	days
+R	en-IN	long	day	{0} per day
+U	en-IN	long	day	one	{0} day
+U	en-IN	long	day	other	{0} days
+N	en-IN	long	hour	hours
+R	en-IN	long	hour	{0} per hour
+U	en-IN	long	hour	one	{0} hour
+U	en-IN	long	hour	other	{0} hours
+N	en-IN	long	microsecond	microseconds
+U	en-IN	long	microsecond	one	{0} microsecond
+U	en-IN	long	microsecond	other	{0} microseconds
+N	en-IN	long	millisecond	milliseconds
+U	en-IN	long	millisecond	one	{0} millisecond
+U	en-IN	long	millisecond	other	{0} milliseconds
+N	en-IN	long	minute	minutes
+R	en-IN	long	minute	{0} per minute
+U	en-IN	long	minute	one	{0} minute
+U	en-IN	long	minute	other	{0} minutes
+N	en-IN	long	month	months
+R	en-IN	long	month	{0} per month
+U	en-IN	long	month	one	{0} month
+U	en-IN	long	month	other	{0} months
+N	en-IN	long	nanosecond	nanoseconds
+U	en-IN	long	nanosecond	one	{0} nanosecond
+U	en-IN	long	nanosecond	other	{0} nanoseconds
+N	en-IN	long	second	seconds
+R	en-IN	long	second	{0} per second
+U	en-IN	long	second	one	{0} second
+U	en-IN	long	second	other	{0} seconds
+N	en-IN	long	week	weeks
+R	en-IN	long	week	{0} per week
+U	en-IN	long	week	one	{0} week
+U	en-IN	long	week	other	{0} weeks
+N	en-IN	long	year	years
+R	en-IN	long	year	{0} per year
+U	en-IN	long	year	one	{0} year
+U	en-IN	long	year	other	{0} years
+N	en-IN	long	centimeter	centimetres
+R	en-IN	long	centimeter	{0} per centimetre
+U	en-IN	long	centimeter	one	{0} centimetre
+U	en-IN	long	centimeter	other	{0} centimetres
+N	en-IN	long	foot	feet
+R	en-IN	long	foot	{0} per foot
+U	en-IN	long	foot	one	{0} foot
+U	en-IN	long	foot	other	{0} feet
+N	en-IN	long	inch	inches
+R	en-IN	long	inch	{0} per inch
+U	en-IN	long	inch	one	{0} inch
+U	en-IN	long	inch	other	{0} inches
+N	en-IN	long	kilometer	kilometres
+R	en-IN	long	kilometer	{0} per kilometre
+U	en-IN	long	kilometer	one	{0} kilometre
+U	en-IN	long	kilometer	other	{0} kilometres
+N	en-IN	long	meter	metres
+R	en-IN	long	meter	{0} per metre
+U	en-IN	long	meter	one	{0} metre
+U	en-IN	long	meter	other	{0} metres
+N	en-IN	long	mile	miles
+U	en-IN	long	mile	one	{0} mile
+U	en-IN	long	mile	other	{0} miles
+N	en-IN	long	mile-scandinavian	Scandinavian mile
+U	en-IN	long	mile-scandinavian	one	{0} Scandinavian mile
+U	en-IN	long	mile-scandinavian	other	{0} Scandinavian miles
+N	en-IN	long	millimeter	millimetres
+U	en-IN	long	millimeter	one	{0} millimetre
+U	en-IN	long	millimeter	other	{0} millimetres
+N	en-IN	long	yard	yards
+U	en-IN	long	yard	one	{0} yard
+U	en-IN	long	yard	other	{0} yards
+N	en-IN	long	gram	grams
+R	en-IN	long	gram	{0} per gram
+U	en-IN	long	gram	one	{0} gram
+U	en-IN	long	gram	other	{0} grams
+N	en-IN	long	kilogram	kilograms
+R	en-IN	long	kilogram	{0} per kilogram
+U	en-IN	long	kilogram	one	{0} kilogram
+U	en-IN	long	kilogram	other	{0} kilograms
+N	en-IN	long	ounce	ounces
+R	en-IN	long	ounce	{0} per ounce
+U	en-IN	long	ounce	one	{0} ounce
+U	en-IN	long	ounce	other	{0} ounces
+N	en-IN	long	pound	pounds
+R	en-IN	long	pound	{0} per pound
+U	en-IN	long	pound	one	{0} pound
+U	en-IN	long	pound	other	{0} pounds
+N	en-IN	long	stone	stone
+U	en-IN	long	stone	one	{0} stone
+U	en-IN	long	stone	other	{0} stone
+N	en-IN	long	kilometer-per-hour	kilometres per hour
+U	en-IN	long	kilometer-per-hour	one	{0} kilometre per hour
+U	en-IN	long	kilometer-per-hour	other	{0} kilometres per hour
+N	en-IN	long	meter-per-second	metres per second
+U	en-IN	long	meter-per-second	one	{0} metre per second
+U	en-IN	long	meter-per-second	other	{0} metres per second
+N	en-IN	long	mile-per-hour	miles per hour
+U	en-IN	long	mile-per-hour	one	{0} mile per hour
+U	en-IN	long	mile-per-hour	other	{0} miles per hour
+N	en-IN	long	celsius	degrees Celsius
+U	en-IN	long	celsius	one	{0} degree Celsius
+U	en-IN	long	celsius	other	{0} degrees Celsius
+N	en-IN	long	fahrenheit	degrees Fahrenheit
+U	en-IN	long	fahrenheit	one	{0} degree Fahrenheit
+U	en-IN	long	fahrenheit	other	{0} degrees Fahrenheit
+N	en-IN	long	fluid-ounce	US fluid ounces
+U	en-IN	long	fluid-ounce	one	{0} US fluid ounce
+U	en-IN	long	fluid-ounce	other	{0} US fluid ounces
+N	en-IN	long	gallon	US gallons
+R	en-IN	long	gallon	{0} per US gallon
+U	en-IN	long	gallon	one	{0} US gallon
+U	en-IN	long	gallon	other	{0} US gallons
+N	en-IN	long	liter	litres
+R	en-IN	long	liter	{0} per litre
+U	en-IN	long	liter	one	{0} litre
+U	en-IN	long	liter	other	{0} litres
+N	en-IN	long	milliliter	millilitres
+U	en-IN	long	milliliter	one	{0} millilitre
+U	en-IN	long	milliliter	other	{0} millilitres
+C	en-IN	short	{0}/{1}
+N	en-IN	short	degree	degrees
+U	en-IN	short	degree	one	{0} deg
+U	en-IN	short	degree	other	{0} deg
+N	en-IN	short	acre	acres
+U	en-IN	short	acre	one	{0} ac
+U	en-IN	short	acre	other	{0} ac
+N	en-IN	short	hectare	hectares
+U	en-IN	short	hectare	one	{0} ha
+U	en-IN	short	hectare	other	{0} ha
+N	en-IN	short	percent	per cent
+U	en-IN	short	percent	one	{0}%
+U	en-IN	short	percent	other	{0}%
+N	en-IN	short	liter-per-kilometer	litres/km
+U	en-IN	short	liter-per-kilometer	one	{0} l/km
+U	en-IN	short	liter-per-kilometer	other	{0} l/km
+N	en-IN	short	mile-per-gallon	miles/US gal
+U	en-IN	short	mile-per-gallon	one	{0} mpg US
+U	en-IN	short	mile-per-gallon	other	{0} mpg US
+N	en-IN	short	bit	bit
+U	en-IN	short	bit	one	{0} bit
+U	en-IN	short	bit	other	{0} bit
+N	en-IN	short	byte	byte
+U	en-IN	short	byte	one	{0} byte
+U	en-IN	short	byte	other	{0} byte
+N	en-IN	short	gigabit	Gbit
+U	en-IN	short	gigabit	one	{0} Gb
+U	en-IN	short	gigabit	other	{0} Gb
+N	en-IN	short	gigabyte	GByte
+U	en-IN	short	gigabyte	one	{0} GB
+U	en-IN	short	gigabyte	other	{0} GB
+N	en-IN	short	kilobit	kbit
+U	en-IN	short	kilobit	one	{0} kb
+U	en-IN	short	kilobit	other	{0} kb
+N	en-IN	short	kilobyte	kByte
+U	en-IN	short	kilobyte	one	{0} kB
+U	en-IN	short	kilobyte	other	{0} kB
+N	en-IN	short	megabit	Mbit
+U	en-IN	short	megabit	one	{0} Mb
+U	en-IN	short	megabit	other	{0} Mb
+N	en-IN	short	megabyte	MByte
+U	en-IN	short	megabyte	one	{0} MB
+U	en-IN	short	megabyte	other	{0} MB
+N	en-IN	short	petabyte	PByte
+U	en-IN	short	petabyte	one	{0} PB
+U	en-IN	short	petabyte	other	{0} PB
+N	en-IN	short	terabit	Tbit
+U	en-IN	short	terabit	one	{0} Tb
+U	en-IN	short	terabit	other	{0} Tb
+N	en-IN	short	terabyte	TByte
+U	en-IN	short	terabyte	one	{0} TB
+U	en-IN	short	terabyte	other	{0} TB
+N	en-IN	short	day	days
+R	en-IN	short	day	{0}/d
+U	en-IN	short	day	one	{0} day
+U	en-IN	short	day	other	{0} days
+N	en-IN	short	hour	hours
+R	en-IN	short	hour	{0}/h
+U	en-IN	short	hour	one	{0} hr
+U	en-IN	short	hour	other	{0} hrs
+N	en-IN	short	microsecond	μsecs
+U	en-IN	short	microsecond	one	{0} μs
+U	en-IN	short	microsecond	other	{0} μs
+N	en-IN	short	millisecond	millisecs
+U	en-IN	short	millisecond	one	{0} ms
+U	en-IN	short	millisecond	other	{0} ms
+N	en-IN	short	minute	mins
+R	en-IN	short	minute	{0}/min
+U	en-IN	short	minute	one	{0} min
+U	en-IN	short	minute	other	{0} mins
+N	en-IN	short	month	months
+R	en-IN	short	month	{0}/m
+U	en-IN	short	month	one	{0} mth
+U	en-IN	short	month	other	{0} mths
+N	en-IN	short	nanosecond	nanosecs
+U	en-IN	short	nanosecond	one	{0} ns
+U	en-IN	short	nanosecond	other	{0} ns
+N	en-IN	short	second	secs
+R	en-IN	short	second	{0}/s
+U	en-IN	short	second	one	{0} sec
+U	en-IN	short	second	other	{0} secs
+N	en-IN	short	week	weeks
+R	en-IN	short	week	{0}/w
+U	en-IN	short	week	one	{0} wk
+U	en-IN	short	week	other	{0} wks
+N	en-IN	short	year	years
+R	en-IN	short	year	{0}/y
+U	en-IN	short	year	one	{0} yr
+U	en-IN	short	year	other	{0} yrs
+N	en-IN	short	centimeter	cm
+R	en-IN	short	centimeter	{0}/cm
+U	en-IN	short	centimeter	one	{0} cm
+U	en-IN	short	centimeter	other	{0} cm
+N	en-IN	short	foot	feet
+R	en-IN	short	foot	{0}/ft
+U	en-IN	short	foot	one	{0} ft
+U	en-IN	short	foot	other	{0} ft
+N	en-IN	short	inch	inches
+R	en-IN	short	inch	{0}/in
+U	en-IN	short	inch	one	{0} in
+U	en-IN	short	inch	other	{0} in
+N	en-IN	short	kilometer	km
+R	en-IN	short	kilometer	{0}/km
+U	en-IN	short	kilometer	one	{0} km
+U	en-IN	short	kilometer	other	{0} km
+N	en-IN	short	meter	m
+R	en-IN	short	meter	{0}/m
+U	en-IN	short	meter	one	{0} m
+U	en-IN	short	meter	other	{0} m
+N	en-IN	short	mile	miles
+U	en-IN	short	mile	one	{0} mi
+U	en-IN	short	mile	other	{0} mi
+N	en-IN	short	mile-scandinavian	smi
+U	en-IN	short	mile-scandinavian	one	{0} smi
+U	en-IN	short	mile-scandinavian	other	{0} smi
+N	en-IN	short	millimeter	mm
+U	en-IN	short	millimeter	one	{0} mm
+U	en-IN	short	millimeter	other	{0} mm
+N	en-IN	short	yard	yards
+U	en-IN	short	yard	one	{0} yd
+U	en-IN	short	yard	other	{0} yd
+N	en-IN	short	gram	grams
+R	en-IN	short	gram	{0}/g
+U	en-IN	short	gram	one	{0} g
+U	en-IN	short	gram	other	{0} g
+N	en-IN	short	kilogram	kg
+R	en-IN	short	kilogram	{0}/kg
+U	en-IN	short	kilogram	one	{0} kg
+U	en-IN	short	kilogram	other	{0} kg
+N	en-IN	short	ounce	oz
+R	en-IN	short	ounce	{0}/oz
+U	en-IN	short	ounce	one	{0} oz
+U	en-IN	short	ounce	other	{0} oz
+N	en-IN	short	pound	pounds
+R	en-IN	short	pound	{0}/lb
+U	en-IN	short	pound	one	{0} lb
+U	en-IN	short	pound	other	{0} lb
+N	en-IN	short	stone	stone
+U	en-IN	short	stone	one	{0} st
+U	en-IN	short	stone	other	{0} st
+N	en-IN	short	kilometer-per-hour	km/hour
+U	en-IN	short	kilometer-per-hour	one	{0} kph
+U	en-IN	short	kilometer-per-hour	other	{0} kph
+N	en-IN	short	meter-per-second	metres/sec
+U	en-IN	short	meter-per-second	one	{0} m/s
+U	en-IN	short	meter-per-second	other	{0} m/s
+N	en-IN	short	mile-per-hour	miles/hour
+U	en-IN	short	mile-per-hour	one	{0} mph
+U	en-IN	short	mile-per-hour	other	{0} mph
+N	en-IN	short	celsius	deg. C
+U	en-IN	short	celsius	one	{0}°C
+U	en-IN	short	celsius	other	{0}°C
+N	en-IN	short	fahrenheit	deg. F
+U	en-IN	short	fahrenheit	one	{0}°F
+U	en-IN	short	fahrenheit	other	{0}°F
+N	en-IN	short	fluid-ounce	US fl oz
+U	en-IN	short	fluid-ounce	one	{0} US fl oz
+U	en-IN	short	fluid-ounce	other	{0} US fl oz
+N	en-IN	short	gallon	US gal
+R	en-IN	short	gallon	{0}/US gal
+U	en-IN	short	gallon	one	{0} US gal
+U	en-IN	short	gallon	other	{0} US gal
+N	en-IN	short	liter	litres
+R	en-IN	short	liter	{0}/l
+U	en-IN	short	liter	one	{0} l
+U	en-IN	short	liter	other	{0} l
+N	en-IN	short	milliliter	ml
+U	en-IN	short	milliliter	one	{0} ml
+U	en-IN	short	milliliter	other	{0} ml
+C	en-IN	narrow	{0}/{1}
+N	en-IN	narrow	degree	deg
+U	en-IN	narrow	degree	one	{0}°
+U	en-IN	narrow	degree	other	{0}°
+N	en-IN	narrow	acre	acre
+U	en-IN	narrow	acre	one	{0}ac
+U	en-IN	narrow	acre	other	{0}ac
+N	en-IN	narrow	hectare	hectare
+U	en-IN	narrow	hectare	one	{0}ha
+U	en-IN	narrow	hectare	other	{0}ha
+N	en-IN	narrow	percent	%
+U	en-IN	narrow	percent	one	{0}%
+U	en-IN	narrow	percent	other	{0}%
+N	en-IN	narrow	liter-per-kilometer	l/km
+U	en-IN	narrow	liter-per-kilometer	one	{0}l/km
+U	en-IN	narrow	liter-per-kilometer	other	{0}l/km
+N	en-IN	narrow	mile-per-gallon	mpg US
+U	en-IN	narrow	mile-per-gallon	one	{0}mpgUS
+U	en-IN	narrow	mile-per-gallon	other	{0}mpgUS
+N	en-IN	narrow	bit	bit
+U	en-IN	narrow	bit	one	{0}bit
+U	en-IN	narrow	bit	other	{0}bit
+N	en-IN	narrow	byte	B
+U	en-IN	narrow	byte	one	{0}B
+U	en-IN	narrow	byte	other	{0}B
+N	en-IN	narrow	gigabit	Gb
+U	en-IN	narrow	gigabit	one	{0}Gb
+U	en-IN	narrow	gigabit	other	{0}Gb
+N	en-IN	narrow	gigabyte	GB
+U	en-IN	narrow	gigabyte	one	{0}GB
+U	en-IN	narrow	gigabyte	other	{0}GB
+N	en-IN	narrow	kilobit	kb
+U	en-IN	narrow	kilobit	one	{0}kb
+U	en-IN	narrow	kilobit	other	{0}kb
+N	en-IN	narrow	kilobyte	kB
+U	en-IN	narrow	kilobyte	one	{0}kB
+U	en-IN	narrow	kilobyte	other	{0}kB
+N	en-IN	narrow	megabit	Mb
+U	en-IN	narrow	megabit	one	{0}Mb
+U	en-IN	narrow	megabit	other	{0}Mb
+N	en-IN	narrow	megabyte	MB
+U	en-IN	narrow	megabyte	one	{0}MB
+U	en-IN	narrow	megabyte	other	{0}MB
+N	en-IN	narrow	petabyte	PB
+U	en-IN	narrow	petabyte	one	{0}PB
+U	en-IN	narrow	petabyte	other	{0}PB
+N	en-IN	narrow	terabit	Tb
+U	en-IN	narrow	terabit	one	{0}Tb
+U	en-IN	narrow	terabit	other	{0}Tb
+N	en-IN	narrow	terabyte	TB
+U	en-IN	narrow	terabyte	one	{0}TB
+U	en-IN	narrow	terabyte	other	{0}TB
+N	en-IN	narrow	day	day
+R	en-IN	narrow	day	{0}/d
+U	en-IN	narrow	day	one	{0}d
+U	en-IN	narrow	day	other	{0}d
+N	en-IN	narrow	hour	hour
+R	en-IN	narrow	hour	{0}/h
+U	en-IN	narrow	hour	one	{0}h
+U	en-IN	narrow	hour	other	{0}h
+N	en-IN	narrow	microsecond	μsec
+U	en-IN	narrow	microsecond	one	{0}μs
+U	en-IN	narrow	microsecond	other	{0}μs
+N	en-IN	narrow	millisecond	msec
+U	en-IN	narrow	millisecond	one	{0}ms
+U	en-IN	narrow	millisecond	other	{0}ms
+N	en-IN	narrow	minute	min
+R	en-IN	narrow	minute	{0}/min
+U	en-IN	narrow	minute	one	{0}m
+U	en-IN	narrow	minute	other	{0}m
+N	en-IN	narrow	month	month
+R	en-IN	narrow	month	{0}/m
+U	en-IN	narrow	month	one	{0}m
+U	en-IN	narrow	month	other	{0}m
+N	en-IN	narrow	nanosecond	ns
+U	en-IN	narrow	nanosecond	one	{0}ns
+U	en-IN	narrow	nanosecond	other	{0}ns
+N	en-IN	narrow	second	sec
+R	en-IN	narrow	second	{0}/s
+U	en-IN	narrow	second	one	{0}s
+U	en-IN	narrow	second	other	{0}s
+N	en-IN	narrow	week	wk
+R	en-IN	narrow	week	{0}/w
+U	en-IN	narrow	week	one	{0}w
+U	en-IN	narrow	week	other	{0}w
+N	en-IN	narrow	year	yr
+R	en-IN	narrow	year	{0}/y
+U	en-IN	narrow	year	one	{0}y
+U	en-IN	narrow	year	other	{0}y
+N	en-IN	narrow	centimeter	cm
+R	en-IN	narrow	centimeter	{0}/cm
+U	en-IN	narrow	centimeter	one	{0}cm
+U	en-IN	narrow	centimeter	other	{0}cm
+N	en-IN	narrow	foot	ft
+R	en-IN	narrow	foot	{0}/ft
+U	en-IN	narrow	foot	one	{0}′
+U	en-IN	narrow	foot	other	{0}′
+N	en-IN	narrow	inch	in
+R	en-IN	narrow	inch	{0}/in
+U	en-IN	narrow	inch	one	{0}″
+U	en-IN	narrow	inch	other	{0}″
+N	en-IN	narrow	kilometer	km
+R	en-IN	narrow	kilometer	{0}/km
+U	en-IN	narrow	kilometer	one	{0}km
+U	en-IN	narrow	kilometer	other	{0}km
+N	en-IN	narrow	meter	m
+R	en-IN	narrow	meter	{0}/m
+U	en-IN	narrow	meter	one	{0}m
+U	en-IN	narrow	meter	other	{0}m
+N	en-IN	narrow	mile	mi
+U	en-IN	narrow	mile	one	{0}mi
+U	en-IN	narrow	mile	other	{0}mi
+N	en-IN	narrow	mile-scandinavian	smi
+U	en-IN	narrow	mile-scandinavian	one	{0}smi
+U	en-IN	narrow	mile-scandinavian	other	{0}smi
+N	en-IN	narrow	millimeter	mm
+U	en-IN	narrow	millimeter	one	{0}mm
+U	en-IN	narrow	millimeter	other	{0}mm
+N	en-IN	narrow	yard	yd
+U	en-IN	narrow	yard	one	{0}yd
+U	en-IN	narrow	yard	other	{0}yd
+N	en-IN	narrow	gram	gram
+R	en-IN	narrow	gram	{0}/g
+U	en-IN	narrow	gram	one	{0}g
+U	en-IN	narrow	gram	other	{0}g
+N	en-IN	narrow	kilogram	kg
+R	en-IN	narrow	kilogram	{0}/kg
+U	en-IN	narrow	kilogram	one	{0}kg
+U	en-IN	narrow	kilogram	other	{0}kg
+N	en-IN	narrow	ounce	oz
+R	en-IN	narrow	ounce	{0}/oz
+U	en-IN	narrow	ounce	one	{0}oz
+U	en-IN	narrow	ounce	other	{0}oz
+N	en-IN	narrow	pound	lb
+R	en-IN	narrow	pound	{0}/lb
+U	en-IN	narrow	pound	one	{0}lb
+U	en-IN	narrow	pound	other	{0}lb
+N	en-IN	narrow	stone	stone
+U	en-IN	narrow	stone	one	{0}st
+U	en-IN	narrow	stone	other	{0}st
+N	en-IN	narrow	kilometer-per-hour	km/h
+U	en-IN	narrow	kilometer-per-hour	one	{0}kph
+U	en-IN	narrow	kilometer-per-hour	other	{0}kph
+N	en-IN	narrow	meter-per-second	m/s
+U	en-IN	narrow	meter-per-second	one	{0}m/s
+U	en-IN	narrow	meter-per-second	other	{0}m/s
+N	en-IN	narrow	mile-per-hour	mph
+U	en-IN	narrow	mile-per-hour	one	{0}mph
+U	en-IN	narrow	mile-per-hour	other	{0}mph
+N	en-IN	narrow	celsius	°C
+U	en-IN	narrow	celsius	one	{0}°C
+U	en-IN	narrow	celsius	other	{0}°C
+N	en-IN	narrow	fahrenheit	°F
+U	en-IN	narrow	fahrenheit	one	{0}°F
+U	en-IN	narrow	fahrenheit	other	{0}°F
+N	en-IN	narrow	fluid-ounce	US fl oz
+U	en-IN	narrow	fluid-ounce	one	{0}US fl oz
+U	en-IN	narrow	fluid-ounce	other	{0}US fl oz
+N	en-IN	narrow	gallon	US gal
+R	en-IN	narrow	gallon	{0}/USgal
+U	en-IN	narrow	gallon	one	{0}USgal
+U	en-IN	narrow	gallon	other	{0}USgal
+N	en-IN	narrow	liter	litre
+R	en-IN	narrow	liter	{0}/l
+U	en-IN	narrow	liter	one	{0}l
+U	en-IN	narrow	liter	other	{0}l
+N	en-IN	narrow	milliliter	ml
+U	en-IN	narrow	milliliter	one	{0}ml
+U	en-IN	narrow	milliliter	other	{0}ml
+L	pt-PT	latn	2	:	:	0
+S	pt-PT	latn	,	 	-	+	:	3	3
+P	pt-PT	many	e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+P	pt-PT	one	i = 1 and v = 0
+C	pt-PT	long	{0} por {1}
+N	pt-PT	long	degree	graus
+U	pt-PT	long	degree	one	{0} grau
+U	pt-PT	long	degree	other	{0} graus
+N	pt-PT	long	acre	acres
+U	pt-PT	long	acre	one	{0} acre
+U	pt-PT	long	acre	other	{0} acres
+N	pt-PT	long	hectare	hectares
+U	pt-PT	long	hectare	one	{0} hectare
+U	pt-PT	long	hectare	other	{0} hectares
+N	pt-PT	long	percent	por cento
+U	pt-PT	long	percent	one	{0} por cento
+U	pt-PT	long	percent	other	{0} por cento
+N	pt-PT	long	liter-per-kilometer	litros por quilómetro
+U	pt-PT	long	liter-per-kilometer	one	{0} litro por quilómetro
+U	pt-PT	long	liter-per-kilometer	other	{0} litros por quilómetro
+N	pt-PT	long	mile-per-gallon	milhas por galão
+U	pt-PT	long	mile-per-gallon	one	{0} milha por galão
+U	pt-PT	long	mile-per-gallon	other	{0} milhas por galão
+N	pt-PT	long	bit	bits
+U	pt-PT	long	bit	one	{0} bit
+U	pt-PT	long	bit	other	{0} bits
+N	pt-PT	long	byte	bytes
+U	pt-PT	long	byte	one	{0} byte
+U	pt-PT	long	byte	other	{0} bytes
+N	pt-PT	long	gigabit	gigabits
+U	pt-PT	long	gigabit	one	{0} gigabit
+U	pt-PT	long	gigabit	other	{0} gigabits
+N	pt-PT	long	gigabyte	gigabytes
+U	pt-PT	long	gigabyte	one	{0} gigabyte
+U	pt-PT	long	gigabyte	other	{0} gigabytes
+N	pt-PT	long	kilobit	kilobits
+U	pt-PT	long	kilobit	one	{0} kilobit
+U	pt-PT	long	kilobit	other	{0} kilobits
+N	pt-PT	long	kilobyte	kilobytes
+U	pt-PT	long	kilobyte	one	{0} kilobyte
+U	pt-PT	long	kilobyte	other	{0} kilobytes
+N	pt-PT	long	megabit	megabits
+U	pt-PT	long	megabit	one	{0} megabit
+U	pt-PT	long	megabit	other	{0} megabits
+N	pt-PT	long	megabyte	megabytes
+U	pt-PT	long	megabyte	one	{0} megabyte
+U	pt-PT	long	megabyte	other	{0} megabytes
+N	pt-PT	long	petabyte	petabytes
+U	pt-PT	long	petabyte	one	{0} petabyte
+U	pt-PT	long	petabyte	other	{0} petabytes
+N	pt-PT	long	terabit	terabits
+U	pt-PT	long	terabit	one	{0} terabit
+U	pt-PT	long	terabit	other	{0} terabits
+N	pt-PT	long	terabyte	terabytes
+U	pt-PT	long	terabyte	one	{0} terabyte
+U	pt-PT	long	terabyte	other	{0} terabytes
+N	pt-PT	long	day	dias
+R	pt-PT	long	day	{0} por dia
+U	pt-PT	long	day	one	{0} dia
+U	pt-PT	long	day	other	{0} dias
+N	pt-PT	long	hour	horas
+R	pt-PT	long	hour	{0}/h
+U	pt-PT	long	hour	one	{0} hora
+U	pt-PT	long	hour	other	{0} horas
+N	pt-PT	long	microsecond	microssegundos
+U	pt-PT	long	microsecond	one	{0} microssegundo
+U	pt-PT	long	microsecond	other	{0} microssegundos
+N	pt-PT	long	millisecond	milissegundos
+U	pt-PT	long	millisecond	one	{0} milissegundo
+U	pt-PT	long	millisecond	other	{0} milissegundos
+N	pt-PT	long	minute	minutos
+R	pt-PT	long	minute	{0} por minuto
+U	pt-PT	long	minute	one	{0} minuto
+U	pt-PT	long	minute	other	{0} minutos
+N	pt-PT	long	month	meses
+R	pt-PT	long	month	{0} por mês
+U	pt-PT	long	month	one	{0} mês
+U	pt-PT	long	month	other	{0} meses
+N	pt-PT	long	nanosecond	nanossegundos
+U	pt-PT	long	nanosecond	one	{0} nanossegundo
+U	pt-PT	long	nanosecond	other	{0} nanossegundos
+N	pt-PT	long	second	segundos
+R	pt-PT	long	second	{0}/s
+U	pt-PT	long	second	one	{0} segundo
+U	pt-PT	long	second	other	{0} segundos
+N	pt-PT	long	week	semanas
+R	pt-PT	long	week	{0} por semana
+U	pt-PT	long	week	one	{0} semana
+U	pt-PT	long	week	other	{0} semanas
+N	pt-PT	long	year	anos
+R	pt-PT	long	year	{0} por ano
+U	pt-PT	long	year	one	{0} ano
+U	pt-PT	long	year	other	{0} anos
+N	pt-PT	long	centimeter	centímetros
+R	pt-PT	long	centimeter	{0} por centímetro
+U	pt-PT	long	centimeter	one	{0} centímetro
+U	pt-PT	long	centimeter	other	{0} centímetros
+N	pt-PT	long	foot	pés
+R	pt-PT	long	foot	{0} por pé
+U	pt-PT	long	foot	one	{0} pé
+U	pt-PT	long	foot	other	{0} pés
+N	pt-PT	long	inch	polegadas
+R	pt-PT	long	inch	{0} por polegada
+U	pt-PT	long	inch	one	{0} polegada
+U	pt-PT	long	inch	other	{0} polegadas
+N	pt-PT	long	kilometer	quilómetros
+R	pt-PT	long	kilometer	{0} por quilómetro
+U	pt-PT	long	kilometer	one	{0} quilómetro
+U	pt-PT	long	kilometer	other	{0} quilómetros
+N	pt-PT	long	meter	metros
+R	pt-PT	long	meter	{0} por metro
+U	pt-PT	long	meter	one	{0} metro
+U	pt-PT	long	meter	other	{0} metros
+N	pt-PT	long	mile	milhas
+U	pt-PT	long	mile	one	{0} milha
+U	pt-PT	long	mile	other	{0} milhas
+N	pt-PT	long	mile-scandinavian	milha escandinava
+U	pt-PT	long	mile-scandinavian	one	{0} milha escandinava
+U	pt-PT	long	mile-scandinavian	other	{0} milhas escandinavas
+N	pt-PT	long	millimeter	milímetros
+U	pt-PT	long	millimeter	one	{0} milímetro
+U	pt-PT	long	millimeter	other	{0} milímetros
+N	pt-PT	long	yard	jardas
+U	pt-PT	long	yard	one	{0} jarda
+U	pt-PT	long	yard	other	{0} jardas
+N	pt-PT	long	gram	gramas
+R	pt-PT	long	gram	{0} por grama
+U	pt-PT	long	gram	one	{0} grama
+U	pt-PT	long	gram	other	{0} gramas
+N	pt-PT	long	kilogram	quilogramas
+R	pt-PT	long	kilogram	{0} por quilograma
+U	pt-PT	long	kilogram	one	{0} quilograma
+U	pt-PT	long	kilogram	other	{0} quilogramas
+N	pt-PT	long	ounce	onças
+R	pt-PT	long	ounce	{0} por onça
+U	pt-PT	long	ounce	one	{0} onça
+U	pt-PT	long	ounce	other	{0} onças
+N	pt-PT	long	pound	libras
+R	pt-PT	long	pound	{0} por libra
+U	pt-PT	long	pound	one	{0} libra
+U	pt-PT	long	pound	other	{0} libras
+N	pt-PT	long	stone	stones
+U	pt-PT	long	stone	one	{0} stone
+U	pt-PT	long	stone	other	{0} stones
+N	pt-PT	long	kilometer-per-hour	quilómetros por hora
+U	pt-PT	long	kilometer-per-hour	one	{0} quilómetro por hora
+U	pt-PT	long	kilometer-per-hour	other	{0} quilómetros por hora
+N	pt-PT	long	meter-per-second	metros por segundo
+U	pt-PT	long	meter-per-second	one	{0} metro por segundo
+U	pt-PT	long	meter-per-second	other	{0} metros por segundo
+N	pt-PT	long	mile-per-hour	milhas por hora
+U	pt-PT	long	mile-per-hour	one	{0} milha por hora
+U	pt-PT	long	mile-per-hour	other	{0} milhas por hora
+N	pt-PT	long	celsius	graus Celsius
+U	pt-PT	long	celsius	one	{0} grau Celsius
+U	pt-PT	long	celsius	other	{0} graus Celsius
+N	pt-PT	long	fahrenheit	graus Fahrenheit
+U	pt-PT	long	fahrenheit	one	{0} grau Fahrenheit
+U	pt-PT	long	fahrenheit	other	{0} graus Fahrenheit
+N	pt-PT	long	fluid-ounce	onças fluidas
+U	pt-PT	long	fluid-ounce	one	{0} onça fluida
+U	pt-PT	long	fluid-ounce	other	{0} onças fluidas
+N	pt-PT	long	gallon	galões
+R	pt-PT	long	gallon	{0} por galão
+U	pt-PT	long	gallon	one	{0} galão
+U	pt-PT	long	gallon	other	{0} galões
+N	pt-PT	long	liter	litros
+R	pt-PT	long	liter	{0} por litro
+U	pt-PT	long	liter	one	{0} litro
+U	pt-PT	long	liter	other	{0} litros
+N	pt-PT	long	milliliter	mililitros
+U	pt-PT	long	milliliter	one	{0} mililitro
+U	pt-PT	long	milliliter	other	{0} mililitros
+C	pt-PT	short	{0}/{1}
+N	pt-PT	short	degree	graus
+U	pt-PT	short	degree	one	{0}°
+U	pt-PT	short	degree	other	{0} °
+N	pt-PT	short	acre	acres
+U	pt-PT	short	acre	one	{0} acre
+U	pt-PT	short	acre	other	{0} acres
+N	pt-PT	short	hectare	hectares
+U	pt-PT	short	hectare	other	{0} ha
+N	pt-PT	short	percent	por cento
+U	pt-PT	short	percent	other	{0}%
+N	pt-PT	short	liter-per-kilometer	litros/km
+U	pt-PT	short	liter-per-kilometer	one	{0} l/km
+U	pt-PT	short	liter-per-kilometer	other	{0} l/km
+N	pt-PT	short	mile-per-gallon	milhas/galão
+U	pt-PT	short	mile-per-gallon	one	{0} mpg
+U	pt-PT	short	mile-per-gallon	other	{0} mpg
+N	pt-PT	short	bit	bit
+U	pt-PT	short	bit	one	{0} bit
+U	pt-PT	short	bit	other	{0} bit
+N	pt-PT	short	byte	byte
+U	pt-PT	short	byte	one	{0} byte
+U	pt-PT	short	byte	other	{0} byte
+N	pt-PT	short	gigabit	Gbit
+U	pt-PT	short	gigabit	other	{0} Gb
+N	pt-PT	short	gigabyte	GByte
+U	pt-PT	short	gigabyte	other	{0} GB
+N	pt-PT	short	kilobit	kbit
+U	pt-PT	short	kilobit	other	{0} kb
+N	pt-PT	short	kilobyte	kByte
+U	pt-PT	short	kilobyte	other	{0} kB
+N	pt-PT	short	megabit	Mbit
+U	pt-PT	short	megabit	other	{0} Mb
+N	pt-PT	short	megabyte	MByte
+U	pt-PT	short	megabyte	other	{0} MB
+N	pt-PT	short	petabyte	PByte
+U	pt-PT	short	petabyte	other	{0} PB
+N	pt-PT	short	terabit	Tbit
+U	pt-PT	short	terabit	other	{0} Tb
+N	pt-PT	short	terabyte	TByte
+U	pt-PT	short	terabyte	other	{0} TB
+N	pt-PT	short	day	dias
+R	pt-PT	short	day	{0}/dia
+U	pt-PT	short	day	one	{0} dia
+U	pt-PT	short	day	other	{0} dias
+N	pt-PT	short	hour	horas
+R	pt-PT	short	hour	{0}/h
+U	pt-PT	short	hour	other	{0} h
+N	pt-PT	short	microsecond	μs
+U	pt-PT	short	microsecond	other	{0} μs
+N	pt-PT	short	millisecond	milissegundos
+U	pt-PT	short	millisecond	other	{0} ms
+N	pt-PT	short	minute	minutos
+R	pt-PT	short	minute	{0}/min
+U	pt-PT	short	minute	other	{0} min
+N	pt-PT	short	month	meses
+R	pt-PT	short	month	{0}/mês
+U	pt-PT	short	month	one	{0} mês
+U	pt-PT	short	month	other	{0} meses
+N	pt-PT	short	nanosecond	ns
+U	pt-PT	short	nanosecond	other	{0} ns
+N	pt-PT	short	second	s
+R	pt-PT	short	second	{0}/s
+U	pt-PT	short	second	other	{0} s
+N	pt-PT	short	week	semanas
+R	pt-PT	short	week	{0}/sem.
+U	pt-PT	short	week	one	{0} sem.
+U	pt-PT	short	week	other	{0} sem.
+N	pt-PT	short	year	anos
+R	pt-PT	short	year	{0}/ano
+U	pt-PT	short	year	one	{0} ano
+U	pt-PT	short	year	other	{0} anos
+N	pt-PT	short	centimeter	cm
+R	pt-PT	short	centimeter	{0}/cm
+U	pt-PT	short	centimeter	other	{0} cm
+N	pt-PT	short	foot	pés
+R	pt-PT	short	foot	{0}/ft
+U	pt-PT	short	foot	other	{0} ft
+N	pt-PT	short	inch	polegadas
+R	pt-PT	short	inch	{0}/pol.
+U	pt-PT	short	inch	one	{0} pol.
+U	pt-PT	short	inch	other	{0} pol.
+N	pt-PT	short	kilometer	km
+R	pt-PT	short	kilometer	{0}/km
+U	pt-PT	short	kilometer	other	{0} km
+N	pt-PT	short	meter	metros
+R	pt-PT	short	meter	{0}/m
+U	pt-PT	short	meter	other	{0} m
+N	pt-PT	short	mile	milhas
+U	pt-PT	short	mile	one	{0} mi
+U	pt-PT	short	mile	other	{0} mi
+N	pt-PT	short	mile-scandinavian	smi
+U	pt-PT	short	mile-scandinavian	other	{0} smi
+N	pt-PT	short	millimeter	mm
+U	pt-PT	short	millimeter	other	{0} mm
+N	pt-PT	short	yard	jardas
+U	pt-PT	short	yard	other	{0} yd
+N	pt-PT	short	gram	gramas
+R	pt-PT	short	gram	{0}/g
+U	pt-PT	short	gram	other	{0} g
+N	pt-PT	short	kilogram	kg
+R	pt-PT	short	kilogram	{0}/kg
+U	pt-PT	short	kilogram	other	{0} kg
+N	pt-PT	short	ounce	oz
+R	pt-PT	short	ounce	{0}/oz
+U	pt-PT	short	ounce	other	{0} oz
+N	pt-PT	short	pound	libras
+R	pt-PT	short	pound	{0}/lb
+U	pt-PT	short	pound	other	{0} lb
+N	pt-PT	short	stone	stones
+U	pt-PT	short	stone	other	{0} st
+N	pt-PT	short	kilometer-per-hour	km/h
+U	pt-PT	short	kilometer-per-hour	other	{0} km/h
+N	pt-PT	short	meter-per-second	m/s
+U	pt-PT	short	meter-per-second	other	{0} m/s
+N	pt-PT	short	mile-per-hour	mi/h
+U	pt-PT	short	mile-per-hour	one	{0} mi/h
+U	pt-PT	short	mile-per-hour	other	{0} mi/h
+N	pt-PT	short	celsius	graus Celsius
+U	pt-PT	short	celsius	one	{0} °C
+U	pt-PT	short	celsius	other	{0} °C
+N	pt-PT	short	fahrenheit	graus Fahrenheit
+U	pt-PT	short	fahrenheit	one	{0} °F
+U	pt-PT	short	fahrenheit	other	{0} °F
+N	pt-PT	short	fluid-ounce	fl oz
+U	pt-PT	short	fluid-ounce	one	{0} fl oz
+U	pt-PT	short	fluid-ounce	other	{0} fl oz
+N	pt-PT	short	gallon	gal
+R	pt-PT	short	gallon	{0}/gal
+U	pt-PT	short	gallon	one	{0} gal
+U	pt-PT	short	gallon	other	{0} gal
+N	pt-PT	short	liter	litros
+R	pt-PT	short	liter	{0}/l
+U	pt-PT	short	liter	other	{0} l
+N	pt-PT	short	milliliter	ml
+U	pt-PT	short	milliliter	one	{0} ml
+U	pt-PT	short	milliliter	other	{0} ml
+C	pt-PT	narrow	{0}/{1}
+N	pt-PT	narrow	degree	graus
+U	pt-PT	narrow	degree	one	{0}°
+U	pt-PT	narrow	degree	other	{0}°
+N	pt-PT	narrow	acre	acre
+U	pt-PT	narrow	acre	one	{0} acre
+U	pt-PT	narrow	acre	other	{0} acres
+N	pt-PT	narrow	hectare	hectare
+U	pt-PT	narrow	hectare	other	{0} ha
+N	pt-PT	narrow	percent	%
+U	pt-PT	narrow	percent	other	{0}%
+N	pt-PT	narrow	liter-per-kilometer	l/km
+U	pt-PT	narrow	liter-per-kilometer	one	{0} l/km
+U	pt-PT	narrow	liter-per-kilometer	other	{0} l/km
+N	pt-PT	narrow	mile-per-gallon	mpg
+U	pt-PT	narrow	mile-per-gallon	one	{0} mpg
+U	pt-PT	narrow	mile-per-gallon	other	{0} mpg
+N	pt-PT	narrow	bit	bit
+U	pt-PT	narrow	bit	one	{0} bit
+U	pt-PT	narrow	bit	other	{0} bits
+N	pt-PT	narrow	byte	B
+U	pt-PT	narrow	byte	one	{0} B
+U	pt-PT	narrow	byte	other	{0} B
+N	pt-PT	narrow	gigabit	Gb
+U	pt-PT	narrow	gigabit	other	{0} Gb
+N	pt-PT	narrow	gigabyte	GB
+U	pt-PT	narrow	gigabyte	other	{0} GB
+N	pt-PT	narrow	kilobit	kb
+U	pt-PT	narrow	kilobit	other	{0} kb
+N	pt-PT	narrow	kilobyte	kB
+U	pt-PT	narrow	kilobyte	other	{0} kB
+N	pt-PT	narrow	megabit	Mb
+U	pt-PT	narrow	megabit	other	{0} Mb
+N	pt-PT	narrow	megabyte	MB
+U	pt-PT	narrow	megabyte	other	{0} MB
+N	pt-PT	narrow	petabyte	PB
+U	pt-PT	narrow	petabyte	other	{0} PB
+N	pt-PT	narrow	terabit	Tb
+U	pt-PT	narrow	terabit	other	{0} Tb
+N	pt-PT	narrow	terabyte	TB
+U	pt-PT	narrow	terabyte	other	{0} TB
+N	pt-PT	narrow	day	dia
+R	pt-PT	narrow	day	{0}/d
+U	pt-PT	narrow	day	one	{0} dia
+U	pt-PT	narrow	day	other	{0} dias
+N	pt-PT	narrow	hour	hora
+R	pt-PT	narrow	hour	{0}/h
+U	pt-PT	narrow	hour	other	{0} h
+N	pt-PT	narrow	microsecond	μs
+U	pt-PT	narrow	microsecond	other	{0} μs
+N	pt-PT	narrow	millisecond	ms
+U	pt-PT	narrow	millisecond	other	{0} ms
+N	pt-PT	narrow	minute	min
+R	pt-PT	narrow	minute	{0}/min
+U	pt-PT	narrow	minute	other	{0} min
+N	pt-PT	narrow	month	mês
+R	pt-PT	narrow	month	{0}/mês
+U	pt-PT	narrow	month	one	{0} mês
+U	pt-PT	narrow	month	other	{0} meses
+N	pt-PT	narrow	nanosecond	ns
+U	pt-PT	narrow	nanosecond	other	{0} ns
+N	pt-PT	narrow	second	s
+R	pt-PT	narrow	second	{0}/s
+U	pt-PT	narrow	second	other	{0} s
+N	pt-PT	narrow	week	sem.
+R	pt-PT	narrow	week	{0}/sem.
+U	pt-PT	narrow	week	one	{0} sem.
+U	pt-PT	narrow	week	other	{0} sem.
+N	pt-PT	narrow	year	ano
+R	pt-PT	narrow	year	{0}/ano
+U	pt-PT	narrow	year	one	{0} ano
+U	pt-PT	narrow	year	other	{0} anos
+N	pt-PT	narrow	centimeter	cm
+R	pt-PT	narrow	centimeter	{0}/cm
+U	pt-PT	narrow	centimeter	other	{0} cm
+N	pt-PT	narrow	foot	pés
+R	pt-PT	narrow	foot	{0}/pé
+U	pt-PT	narrow	foot	one	{0}′
+U	pt-PT	narrow	foot	other	{0}′
+N	pt-PT	narrow	inch	pol.
+R	pt-PT	narrow	inch	{0}/pol.
+U	pt-PT	narrow	inch	one	{0}″
+U	pt-PT	narrow	inch	other	{0}″
+N	pt-PT	narrow	kilometer	km
+R	pt-PT	narrow	kilometer	{0}/km
+U	pt-PT	narrow	kilometer	other	{0} km
+N	pt-PT	narrow	meter	metro
+R	pt-PT	narrow	meter	{0}/m
+U	pt-PT	narrow	meter	other	{0} m
+N	pt-PT	narrow	mile	mi
+U	pt-PT	narrow	mile	one	{0} mi
+U	pt-PT	narrow	mile	other	{0} mi
+N	pt-PT	narrow	mile-scandinavian	smi
+U	pt-PT	narrow	mile-scandinavian	other	{0} smi
+N	pt-PT	narrow	millimeter	mm
+U	pt-PT	narrow	millimeter	other	{0} mm
+N	pt-PT	narrow	yard	yd
+U	pt-PT	narrow	yard	other	{0} yd
+N	pt-PT	narrow	gram	grama
+R	pt-PT	narrow	gram	{0}/g
+U	pt-PT	narrow	gram	one	{0} g
+U	pt-PT	narrow	gram	other	{0} g
+N	pt-PT	narrow	kilogram	kg
+R	pt-PT	narrow	kilogram	{0}/kg
+U	pt-PT	narrow	kilogram	one	{0} kg
+U	pt-PT	narrow	kilogram	other	{0} kg
+N	pt-PT	narrow	ounce	oz
+R	pt-PT	narrow	ounce	{0}/oz
+U	pt-PT	narrow	ounce	other	{0} oz
+N	pt-PT	narrow	pound	lb
+R	pt-PT	narrow	pound	{0}/lb
+U	pt-PT	narrow	pound	other	{0} lb
+N	pt-PT	narrow	stone	stone
+U	pt-PT	narrow	stone	other	{0} st
+N	pt-PT	narrow	kilometer-per-hour	km/h
+U	pt-PT	narrow	kilometer-per-hour	one	{0} km/h
+U	pt-PT	narrow	kilometer-per-hour	other	{0} km/h
+N	pt-PT	narrow	meter-per-second	m/s
+U	pt-PT	narrow	meter-per-second	other	{0} m/s
+N	pt-PT	narrow	mile-per-hour	mi/h
+U	pt-PT	narrow	mile-per-hour	one	{0} mi/h
+U	pt-PT	narrow	mile-per-hour	other	{0} mi/h
+N	pt-PT	narrow	celsius	°C
+U	pt-PT	narrow	celsius	one	{0}°C
+U	pt-PT	narrow	celsius	other	{0}°C
+N	pt-PT	narrow	fahrenheit	°F
+U	pt-PT	narrow	fahrenheit	one	{0} °F
+U	pt-PT	narrow	fahrenheit	other	{0} °F
+N	pt-PT	narrow	fluid-ounce	fl oz
+U	pt-PT	narrow	fluid-ounce	one	{0} fl oz
+U	pt-PT	narrow	fluid-ounce	other	{0} fl oz
+N	pt-PT	narrow	gallon	gal
+R	pt-PT	narrow	gallon	{0}/gal
+U	pt-PT	narrow	gallon	one	{0} gal
+U	pt-PT	narrow	gallon	other	{0} gal
+N	pt-PT	narrow	liter	litro
+R	pt-PT	narrow	liter	{0}/l
+U	pt-PT	narrow	liter	one	{0} l
+U	pt-PT	narrow	liter	other	{0} l
+N	pt-PT	narrow	milliliter	ml
+U	pt-PT	narrow	milliliter	one	{0} ml
+U	pt-PT	narrow	milliliter	other	{0} ml
+L	th	latn	1	:	:	0
+S	th	latn	.	,	-	+	:	3	3
+S	th	thai	.	,	-	+	:	3	3
+C	th	long	{0}ต่อ{1}
+N	th	long	degree	องศา
+U	th	long	degree	other	{0} องศา
+N	th	long	acre	เอเคอร์
+U	th	long	acre	other	{0} เอเคอร์
+N	th	long	hectare	เฮกตาร์
+U	th	long	hectare	other	{0} เฮกตาร์
+N	th	long	percent	เปอร์เซ็นต์
+U	th	long	percent	other	{0} เปอร์เซ็นต์
+N	th	long	liter-per-kilometer	ลิตรต่อกิโลเมตร
+U	th	long	liter-per-kilometer	other	{0} ลิตรต่อกิโลเมตร
+N	th	long	mile-per-gallon	ไมล์ต่อแกลลอน
+U	th	long	mile-per-gallon	other	{0} ไมล์ต่อแกลลอน
+N	th	long	bit	บิต
+U	th	long	bit	other	{0} บิต
+N	th	long	byte	ไบต์
+U	th	long	byte	other	{0} ไบต์
+N	th	long	gigabit	กิกะบิต
+U	th	long	gigabit	other	{0} กิกะบิต
+N	th	long	gigabyte	กิกะไบต์
+U	th	long	gigabyte	other	{0} กิกะไบต์
+N	th	long	kilobit	กิโลบิต
+U	th	long	kilobit	other	{0} กิโลบิต
+N	th	long	kilobyte	กิโลไบต์
+U	th	long	kilobyte	other	{0} กิโลไบต์
+N	th	long	megabit	เมกะบิต
+U	th	long	megabit	other	{0} เมกะบิต
+N	th	long	megabyte	เมกะไบต์
+U	th	long	megabyte	other	{0} เมกะไบต์
+N	th	long	petabyte	เพตะไบต์
+U	th	long	petabyte	other	{0} เพตะไบต์
+N	th	long	terabit	เทราบิต
+U	th	long	terabit	other	{0} เทราบิต
+N	th	long	terabyte	เทราไบต์
+U	th	long	terabyte	other	{0} เทราไบต์
+N	th	long	day	วัน
+R	th	long	day	{0} ต่อวัน
+U	th	long	day	other	{0} วัน
+N	th	long	hour	ชั่วโมง
+R	th	long	hour	{0} ต่อชั่วโมง
+U	th	long	hour	other	{0} ชั่วโมง
+N	th	long	microsecond	ไมโครวินาที
+U	th	long	microsecond	other	{0} ไมโครวินาที
+N	th	long	millisecond	มิลลิวินาที
+U	th	long	millisecond	other	{0} มิลลิวินาที
+N	th	long	minute	นาที
+R	th	long	minute	{0} ต่อนาที
+U	th	long	minute	other	{0} นาที
+N	th	long	month	เดือน
+R	th	long	month	{0} ต่อเดือน
+U	th	long	month	other	{0} เดือน
+N	th	long	nanosecond	นาโนวินาที
+U	th	long	nanosecond	other	{0} นาโนวินาที
+N	th	long	second	วินาที
+R	th	long	second	{0} ต่อวินาที
+U	th	long	second	other	{0} วินาที
+N	th	long	week	สัปดาห์
+R	th	long	week	{0} ต่อสัปดาห์
+U	th	long	week	other	{0} สัปดาห์
+N	th	long	year	ปี
+R	th	long	year	{0} ต่อปี
+U	th	long	year	other	{0} ปี
+N	th	long	centimeter	เซนติเมตร
+R	th	long	centimeter	{0} ต่อเซนติเมตร
+U	th	long	centimeter	other	{0} เซนติเมตร
+N	th	long	foot	ฟุต
+R	th	long	foot	{0} ต่อฟุต
+U	th	long	foot	other	{0} ฟุต
+N	th	long	inch	นิ้ว
+R	th	long	inch	{0} ต่อนิ้ว
+U	th	long	inch	other	{0} นิ้ว
+N	th	long	kilometer	กิโลเมตร
+R	th	long	kilometer	{0} ต่อกิโลเมตร
+U	th	long	kilometer	other	{0} กิโลเมตร
+N	th	long	meter	เมตร
+R	th	long	meter	{0} ต่อเมตร
+U	th	long	meter	other	{0} เมตร
+N	th	long	mile	ไมล์
+U	th	long	mile	other	{0} ไมล์
+N	th	long	mile-scandinavian	ไมล์สแกนดิเนเวีย
+U	th	long	mile-scandinavian	other	{0} ไมล์สแกนดิเนเวีย
+N	th	long	millimeter	มิลลิเมตร
+U	th	long	millimeter	other	{0} มิลลิเมตร
+N	th	long	yard	หลา
+U	th	long	yard	other	{0} หลา
+N	th	long	gram	กรัม
+R	th	long	gram	{0} ต่อกรัม
+U	th	long	gram	other	{0} กรัม
+N	th	long	kilogram	กิโลกรัม
+R	th	long	kilogram	{0} ต่อกิโลกรัม
+U	th	long	kilogram	other	{0} กิโลกรัม
+N	th	long	ounce	ออนซ์
+R	th	long	ounce	{0} ต่อออนซ์
+U	th	long	ounce	other	{0} ออนซ์
+N	th	long	pound	ปอนด์
+R	th	long	pound	{0} ต่อปอนด์
+U	th	long	pound	other	{0} ปอนด์
+N	th	long	stone	สโตน
+U	th	long	stone	other	{0} สโตน
+N	th	long	kilometer-per-hour	กิโลเมตรต่อชั่วโมง
+U	th	long	kilometer-per-hour	other	{0} กิโลเมตรต่อชั่วโมง
+N	th	long	meter-per-second	เมตรต่อวินาที
+U	th	long	meter-per-second	other	{0} เมตรต่อวินาที
+N	th	long	mile-per-hour	ไมล์ต่อชั่วโมง
+U	th	long	mile-per-hour	other	{0} ไมล์ต่อชั่วโมง
+N	th	long	celsius	องศาเซลเซียส
+U	th	long	celsius	other	{0} องศาเซลเซียส
+N	th	long	fahrenheit	องศาฟาเรนไฮต์
+U	th	long	fahrenheit	other	{0} องศาฟาเรนไฮต์
+N	th	long	fluid-ounce	ฟลูอิดออนซ์
+U	th	long	fluid-ounce	other	{0} ฟลูอิดออนซ์
+N	th	long	gallon	แกลลอน
+R	th	long	gallon	{0} ต่อแกลลอน
+U	th	long	gallon	other	{0} แกลลอน
+N	th	long	liter	ลิตร
+R	th	long	liter	{0} ต่อลิตร
+U	th	long	liter	other	{0} ลิตร
+N	th	long	milliliter	มิลลิลิตร
+U	th	long	milliliter	other	{0} มิลลิลิตร
+C	th	short	{0}/{1}
+N	th	short	degree	องศา
+U	th	short	degree	other	{0}°
+N	th	short	acre	เอเคอร์
+U	th	short	acre	other	{0} เอเคอร์
+N	th	short	hectare	เฮกตาร์
+U	th	short	hectare	other	{0} เฮกตาร์
+N	th	short	percent	เปอร์เซ็นต์
+U	th	short	percent	other	{0}%
+N	th	short	liter-per-kilometer	ลิตร/กม.
+U	th	short	liter-per-kilometer	other	{0} ล./กม.
+N	th	short	mile-per-gallon	ไมล์/แกลลอน
+U	th	short	mile-per-gallon	other	{0} ไมล์/แกลลอน
+N	th	short	bit	บิต
+U	th	short	bit	other	{0} บิต
+N	th	short	byte	ไบต์
+U	th	short	byte	other	{0} ไบต์
+N	th	short	gigabit	Gb
+U	th	short	gigabit	other	{0} Gb
+N	th	short	gigabyte	GB
+U	th	short	gigabyte	other	{0} GB
+N	th	short	kilobit	kb
+U	th	short	kilobit	other	{0} kb
+N	th	short	kilobyte	kB
+U	th	short	kilobyte	other	{0} kB
+N	th	short	megabit	Mb
+U	th	short	megabit	other	{0} Mb
+N	th	short	megabyte	MB
+U	th	short	megabyte	other	{0} MB
+N	th	short	petabyte	PB
+U	th	short	petabyte	other	{0} PB
+N	th	short	terabit	Tb
+U	th	short	terabit	other	{0} Tb
+N	th	short	terabyte	TB
+U	th	short	terabyte	other	{0} TB
+N	th	short	day	วัน
+R	th	short	day	{0}/วัน
+U	th	short	day	other	{0} วัน
+N	th	short	hour	ชั่วโมง
+R	th	short	hour	{0}/ชม.
+U	th	short	hour	other	{0} ชม.
+N	th	short	microsecond	ไมโครวินาที
+U	th	short	microsecond	other	{0} ไมโครวิ
+N	th	short	millisecond	มิลลิวินาที
+U	th	short	millisecond	other	{0} มิลลิวินาที
+N	th	short	minute	นาที
+R	th	short	minute	{0}/นาที
+U	th	short	minute	other	{0} นาที
+N	th	short	month	เดือน
+R	th	short	month	{0}/เดือน
+U	th	short	month	other	{0} เดือน
+N	th	short	nanosecond	นาโนวินาที
+U	th	short	nanosecond	other	{0} นาโนวิ
+N	th	short	second	วินาที
+R	th	short	second	{0}/วิ
+U	th	short	second	other	{0} วิ
+N	th	short	week	สัปดาห์
+R	th	short	week	{0}/สัปดาห์
+U	th	short	week	other	{0} สัปดาห์
+N	th	short	year	ปี
+R	th	short	year	{0}/ปี
+U	th	short	year	other	{0} ปี
+N	th	short	centimeter	ซม.
+R	th	short	centimeter	{0}/ซม.
+U	th	short	centimeter	other	{0} ซม.
+N	th	short	foot	ฟุต
+R	th	short	foot	{0}/ฟุต
+U	th	short	foot	other	{0} ฟุต
+N	th	short	inch	นิ้ว
+R	th	short	inch	{0}/นิ้ว
+U	th	short	inch	other	{0} นิ้ว
+N	th	short	kilometer	กม.
+R	th	short	kilometer	{0}/กม.
+U	th	short	kilometer	other	{0} กม.
+N	th	short	meter	เมตร
+R	th	short	meter	{0}/ม.
+U	th	short	meter	other	{0} ม.
+N	th	short	mile	ไมล์
+U	th	short	mile	other	{0} ไมล์
+N	th	short	mile-scandinavian	ไมล์สแกนดิเนเวีย
+U	th	short	mile-scandinavian	other	{0} smi
+N	th	short	millimeter	มม.
+U	th	short	millimeter	other	{0} มม.
+N	th	short	yard	หลา
+U	th	short	yard	other	{0} หลา
+N	th	short	gram	กรัม
+R	th	short	gram	{0}/ก.
+U	th	short	gram	other	{0} ก.
+N	th	short	kilogram	กก.
+R	th	short	kilogram	{0}/กก.
+U	th	short	kilogram	other	{0} กก.
+N	th	short	ounce	ออนซ์
+R	th	short	ounce	{0}/ออนซ์
+U	th	short	ounce	other	{0} ออนซ์
+N	th	short	pound	ปอนด์
+R	th	short	pound	{0}/ปอนด์
+U	th	short	pound	other	{0} ปอนด์
+N	th	short	stone	สโตน
+U	th	short	stone	other	{0} st
+N	th	short	kilometer-per-hour	กม./ชั่วโมง
+U	th	short	kilometer-per-hour	other	{0} กม./ชม.
+N	th	short	meter-per-second	เมตรต่อวินาที
+U	th	short	meter-per-second	other	{0} ม./วิ
+N	th	short	mile-per-hour	ไมล์/ชั่วโมง
+U	th	short	mile-per-hour	other	{0} ไมล์/ชม.
+N	th	short	celsius	องศาเซลเซียส
+U	th	short	celsius	other	{0}°C
+N	th	short	fahrenheit	องศาฟาเรนไฮต์
+U	th	short	fahrenheit	other	{0}°F
+N	th	short	fluid-ounce	ฟลูอิดออนซ์
+U	th	short	fluid-ounce	other	{0} ฟลูอิดออนซ์
+N	th	short	gallon	แกลลอน
+R	th	short	gallon	{0}/แกลลอน
+U	th	short	gallon	other	{0} แกลลอน
+N	th	short	liter	ลิตร
+R	th	short	liter	{0}/ล.
+U	th	short	liter	other	{0} ล.
+N	th	short	milliliter	มล.
+U	th	short	milliliter	other	{0} มล.
+C	th	narrow	{0}/{1}
+N	th	narrow	degree	องศา
+U	th	narrow	degree	other	{0}°
+N	th	narrow	acre	เอเคอร์
+U	th	narrow	acre	other	{0}เอเคอร์
+N	th	narrow	hectare	เฮกตาร์
+U	th	narrow	hectare	other	{0}เฮกตาร์
+N	th	narrow	percent	เปอร์เซ็นต์
+U	th	narrow	percent	other	{0}%
+N	th	narrow	liter-per-kilometer	ล./กม.
+U	th	narrow	liter-per-kilometer	other	{0}ล./กม.
+N	th	narrow	mile-per-gallon	mpg
+U	th	narrow	mile-per-gallon	other	{0}mpg
+N	th	narrow	bit	บิต
+U	th	narrow	bit	other	{0}บิต
+N	th	narrow	byte	ไบต์
+U	th	narrow	byte	other	{0}ไบต์
+N	th	narrow	gigabit	Gb
+U	th	narrow	gigabit	other	{0}Gb
+N	th	narrow	gigabyte	GB
+U	th	narrow	gigabyte	other	{0}GB
+N	th	narrow	kilobit	kb
+U	th	narrow	kilobit	other	{0}kb
+N	th	narrow	kilobyte	kB
+U	th	narrow	kilobyte	other	{0}kB
+N	th	narrow	megabit	Mb
+U	th	narrow	megabit	other	{0}Mb
+N	th	narrow	megabyte	MB
+U	th	narrow	megabyte	other	{0}MB
+N	th	narrow	petabyte	PB
+U	th	narrow	petabyte	other	{0}PB
+N	th	narrow	terabit	Tb
+U	th	narrow	terabit	other	{0}Tb
+N	th	narrow	terabyte	TB
+U	th	narrow	terabyte	other	{0}TB
+N	th	narrow	day	วัน
+R	th	narrow	day	{0}/วัน
+U	th	narrow	day	other	{0}วัน
+N	th	narrow	hour	ชั่วโมง
+R	th	narrow	hour	{0}/ชม.
+U	th	narrow	hour	other	{0}ชม.
+N	th	narrow	microsecond	ไมโครวินาที
+U	th	narrow	microsecond	other	{0}ไมโครวิ
+N	th	narrow	millisecond	มิลลิวินาที
+U	th	narrow	millisecond	other	{0} มิลลิวิ
+N	th	narrow	minute	นาที
+R	th	narrow	minute	{0}/นาที
+U	th	narrow	minute	other	{0}นาที
+N	th	narrow	month	เดือน
+R	th	narrow	month	{0}/เดือน
+U	th	narrow	month	other	{0}เดือน
+N	th	narrow	nanosecond	นาโนวิ
+U	th	narrow	nanosecond	other	{0}นาโนวิ
+N	th	narrow	second	วิ
+R	th	narrow	second	{0}/วิ
+U	th	narrow	second	other	{0}วิ
+N	th	narrow	week	สัปดาห์
+R	th	narrow	week	{0}/สัปดาห์
+U	th	narrow	week	other	{0}สัปดาห์
+N	th	narrow	year	ปี
+R	th	narrow	year	{0}/ปี
+U	th	narrow	year	other	{0}ปี
+N	th	narrow	centimeter	ซม.
+R	th	narrow	centimeter	{0}/ซม.
+U	th	narrow	centimeter	other	{0}ซม.
+N	th	narrow	foot	ฟุต
+R	th	narrow	foot	{0}/ฟุต
+U	th	narrow	foot	other	{0}′
+N	th	narrow	inch	นิ้ว
+R	th	narrow	inch	{0}/นิ้ว
+U	th	narrow	inch	other	{0}″
+N	th	narrow	kilometer	กม.
+R	th	narrow	kilometer	{0}/กม.
+U	th	narrow	kilometer	other	{0}กม.
+N	th	narrow	meter	เมตร
+R	th	narrow	meter	{0}/ม.
+U	th	narrow	meter	other	{0}ม.
+N	th	narrow	mile	ไมล์
+U	th	narrow	mile	other	{0}ไมล์
+N	th	narrow	mile-scandinavian	smi
+U	th	narrow	mile-scandinavian	other	{0}smi
+N	th	narrow	millimeter	มม.
+U	th	narrow	millimeter	other	{0}มม.
+N	th	narrow	yard	หลา
+U	th	narrow	yard	other	{0}หลา
+N	th	narrow	gram	กรัม
+R	th	narrow	gram	{0}/ก.
+U	th	narrow	gram	other	{0}ก.
+N	th	narrow	kilogram	กก.
+R	th	narrow	kilogram	{0}/กก.
+U	th	narrow	kilogram	other	{0}กก.
+N	th	narrow	ounce	ออนซ์
+R	th	narrow	ounce	{0}/ออนซ์
+U	th	narrow	ounce	other	{0}ออนซ์
+N	th	narrow	pound	ปอนด์
+R	th	narrow	pound	{0}/ปอนด์
+U	th	narrow	pound	other	{0}#
+N	th	narrow	stone	สโตน
+U	th	narrow	stone	other	{0}st
+N	th	narrow	kilometer-per-hour	กม./ชม.
+U	th	narrow	kilometer-per-hour	other	{0}กม./ชม.
+N	th	narrow	meter-per-second	ม./วิ
+U	th	narrow	meter-per-second	other	{0}ม./วิ
+N	th	narrow	mile-per-hour	ไมล์/ชม.
+U	th	narrow	mile-per-hour	other	{0}ไมล์/ชม.
+N	th	narrow	celsius	°C
+U	th	narrow	celsius	other	{0}°C
+N	th	narrow	fahrenheit	°F
+U	th	narrow	fahrenheit	other	{0}°F
+N	th	narrow	fluid-ounce	fl oz
+U	th	narrow	fluid-ounce	other	{0}fl oz
+N	th	narrow	gallon	แกลลอน
+R	th	narrow	gallon	{0}/แกลลอน
+U	th	narrow	gallon	other	{0}แกลลอน
+N	th	narrow	liter	ลิตร
+R	th	narrow	liter	{0}/ล.
+U	th	narrow	liter	other	{0}ล.
+N	th	narrow	milliliter	มล.
+U	th	narrow	milliliter	other	{0}มล.

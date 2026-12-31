@@ -316,6 +316,8 @@ pub(super) fn parts(
         use_grouping: super::Grouping::Auto,
         digits: super::NumberDigits::fraction_only(0, if value.abs() >= 1e15 { 0 } else { 3 }),
         currency_display: CurrencyDisplay::Symbol,
+        currency_accounting: false,
+        long_compact: false,
         sign_display: SignDisplay::Never,
     };
     let mut parts = number_format_parts(&num, value.abs());

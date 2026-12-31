@@ -224,7 +224,7 @@ pub(super) fn match_locale(requested: &str) -> Option<String> {
     }
 }
 
-fn data_locale(locale: &str) -> Option<&'static str> {
+pub(super) fn data_locale(locale: &str) -> Option<&'static str> {
     let tag = LocaleTag::parse(locale)?;
     let mut base = tag.base_name();
     if base.starts_with("zh-") {
@@ -303,12 +303,6 @@ pub(super) fn currency_codes() -> Vec<&'static str> {
 
 pub(super) fn currency_digits(code: &str) -> u8 {
     currency_data().get(code).map_or(2, |(digits, _)| *digits)
-}
-
-pub(super) fn currency_symbol(code: &str) -> &'static str {
-    currency_data()
-        .get(code)
-        .map_or("", |(_, symbol)| if *symbol == code { "" } else { *symbol })
 }
 
 /// The default is the actual CLDR data locale's default positional system,
@@ -443,7 +437,7 @@ impl Decimal {
             .and_then(|text| Self::parse(&text))
     }
 
-    fn zero(&self) -> bool {
+    pub(super) fn zero(&self) -> bool {
         self.integer.bytes().all(|x| x == b'0') && self.fraction.bytes().all(|x| x == b'0')
     }
 
@@ -482,7 +476,7 @@ impl Decimal {
         self
     }
 
-    fn operand(&self, operand: &str, modulo: Option<u64>) -> Option<u64> {
+    fn operand(&self, operand: &str, modulo: Option<u64>, compact_exponent: i32) -> Option<u64> {
         // Exact decimal operands. For CLDR '=' / 'in', a fractional n is
         // not a member of an integer range. Modulo is computed directly
         // over digit strings, including values beyond binary64 precision.
@@ -495,7 +489,11 @@ impl Decimal {
             "w" => return Some(trimmed.len() as u64),
             "f" => &self.fraction,
             "t" => trimmed,
-            "c" | "e" => return Some(0),
+            "c" | "e" => {
+                return Some(
+                    u64::try_from(compact_exponent.max(0)).expect("nonnegative compact exponent"),
+                );
+            }
             _ => return None,
         };
         if let Some(m) = modulo {
@@ -514,7 +512,7 @@ impl Decimal {
     }
 }
 
-fn relation(decimal: &Decimal, test: &str) -> bool {
+fn relation(decimal: &Decimal, test: &str, compact_exponent: i32) -> bool {
     let (left, right, not) = if let Some((a, b)) = test.split_once(" != ") {
         (a, b, true)
     } else if let Some((a, b)) = test.split_once(" = ") {
@@ -525,21 +523,23 @@ fn relation(decimal: &Decimal, test: &str) -> bool {
     let (operand, modulo) = left.split_once(" % ").map_or((left, None), |(op, modulo)| {
         (op, modulo.parse::<u64>().ok())
     });
-    let matched = decimal.operand(operand, modulo).is_some_and(|value| {
-        right.split(',').any(|range| {
-            let range = range.trim();
-            if let Some((min, max)) = range.split_once("..") {
-                min.parse::<u64>().is_ok_and(|min| value >= min)
-                    && max.parse::<u64>().is_ok_and(|max| value <= max)
-            } else {
-                range.parse::<u64>().is_ok_and(|n| n == value)
-            }
-        })
-    });
+    let matched = decimal
+        .operand(operand, modulo, compact_exponent)
+        .is_some_and(|value| {
+            right.split(',').any(|range| {
+                let range = range.trim();
+                if let Some((min, max)) = range.split_once("..") {
+                    min.parse::<u64>().is_ok_and(|min| value >= min)
+                        && max.parse::<u64>().is_ok_and(|max| value <= max)
+                } else {
+                    range.parse::<u64>().is_ok_and(|n| n == value)
+                }
+            })
+        });
     matched != not
 }
 
-fn plural(locale: &str, decimal: &Decimal) -> &'static str {
+pub(super) fn plural(locale: &str, decimal: &Decimal, compact_exponent: i32) -> &'static str {
     let locale = data_locale(locale).unwrap_or("en");
     data()
         .plurals
@@ -548,8 +548,11 @@ fn plural(locale: &str, decimal: &Decimal) -> &'static str {
             rules
                 .iter()
                 .find(|(_, rule)| {
-                    rule.split(" or ")
-                        .any(|group| group.split(" and ").all(|test| relation(decimal, test)))
+                    rule.split(" or ").any(|group| {
+                        group
+                            .split(" and ")
+                            .all(|test| relation(decimal, test, compact_exponent))
+                    })
                 })
                 .map(|(category, _)| *category)
         })
@@ -653,7 +656,7 @@ pub(super) struct NumberPartsOptions<'a> {
     pub(super) unit: Option<(&'a str, UnitWidth)>,
 }
 
-fn push_number(parts: &mut Parts, kind: &str, text: &str, numbering: &str) {
+pub(super) fn push_number(parts: &mut Parts, kind: &str, text: &str, numbering: &str) {
     let digits = numbering_digits(numbering).unwrap_or("0123456789");
     let digits: Vec<char> = digits.chars().collect();
     parts.push((
@@ -671,7 +674,15 @@ fn push_sign(parts: &mut Parts, key: &str, text: &str) {
             .trim_start_matches(['\u{061c}', '\u{200e}', '\u{200f}'])
             .len();
     if leading > 0 {
-        parts.push(("literal".to_owned(), text[..leading].to_owned()));
+        // The affix and the localized sign may both contribute directional
+        // marks. Consecutive literal text belongs to one formatted part.
+        if let Some((kind, value)) = parts.last_mut()
+            && kind == "literal"
+        {
+            value.push_str(&text[..leading]);
+        } else {
+            parts.push(("literal".to_owned(), text[..leading].to_owned()));
+        }
     }
     parts.push((key.to_owned(), sign.to_owned()));
     let end = leading + sign.len();
@@ -680,30 +691,13 @@ fn push_sign(parts: &mut Parts, key: &str, text: &str) {
     }
 }
 
-/// Sign and non-finite number parts use the same CLDR symbol lookup as
-/// finite decimal formatting. NaN itself is unsigned except for always.
-pub(super) fn nonfinite_parts(
-    locale: &str,
-    numbering: &str,
-    is_nan: bool,
-    negative: bool,
-    sign_visible: bool,
-) -> Parts {
-    let mut parts = Vec::new();
+pub(super) fn append_sign(parts: &mut Parts, locale: &str, numbering: &str, negative: bool) {
     let symbols = symbols(locale, numbering);
-    if sign_visible {
-        if negative {
-            push_sign(&mut parts, "minusSign", symbols.minus);
-        } else {
-            push_sign(&mut parts, "plusSign", symbols.plus);
-        }
-    }
-    parts.push(if is_nan {
-        ("nan".to_owned(), "NaN".to_owned())
+    if negative {
+        push_sign(parts, "minusSign", symbols.minus);
     } else {
-        ("infinity".to_owned(), "∞".to_owned())
-    });
-    parts
+        push_sign(parts, "plusSign", symbols.plus);
+    }
 }
 
 pub(super) fn decimal_parts(options: &NumberPartsOptions<'_>, value: Decimal) -> Parts {
@@ -712,13 +706,21 @@ pub(super) fn decimal_parts(options: &NumberPartsOptions<'_>, value: Decimal) ->
         usize::from(options.max_fraction),
         options.trunc,
     );
-    rounded_decimal_parts(options, &number)
+    rounded_decimal_parts(options, &number, None)
 }
 
 /// Format a number whose exact rounding has already been selected by
 /// `FormatNumericToString`. `DurationFormat` still uses its fixed-scale wrapper.
-pub(super) fn rounded_decimal_parts(options: &NumberPartsOptions<'_>, number: &Decimal) -> Parts {
-    let symbols = symbols(options.locale, options.numbering);
+pub(super) fn rounded_decimal_parts(
+    options: &NumberPartsOptions<'_>,
+    number: &Decimal,
+    grouping_override: Option<(usize, usize)>,
+) -> Parts {
+    let mut symbols = symbols(options.locale, options.numbering);
+    if let Some((primary, secondary)) = grouping_override {
+        symbols.primary = primary;
+        symbols.secondary = secondary;
+    }
     let zero = number.zero();
     let show_sign = match options.sign {
         SignDisplay::Auto => number.negative,
@@ -773,7 +775,7 @@ pub(super) fn rounded_decimal_parts(options: &NumberPartsOptions<'_>, number: &D
             options.locale,
             unit,
             width,
-            plural(options.locale, number),
+            plural(options.locale, number, 0),
             parts,
         )
     } else {
