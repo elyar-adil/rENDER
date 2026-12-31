@@ -1492,12 +1492,16 @@ impl Solver<'_> {
             containing.size.width
         };
         let used_main = items.iter().map(|item| item.target_outer).sum::<f32>() + gaps;
-        let free_main = (available_main - used_main).max(0.0);
+        // Positional alignment applies to negative free space too: an
+        // overflowing flex-end group keeps its end edge anchored, and
+        // center overflows equally. Only auto margins and distributed gaps
+        // require positive free space.
+        let free_main = available_main - used_main;
         let auto_main_margin_count = items
             .iter()
             .map(|item| usize::from(item.auto_main_before) + usize::from(item.auto_main_after))
             .sum::<usize>();
-        let auto_main_margin = if auto_main_margin_count > 0 {
+        let auto_main_margin = if auto_main_margin_count > 0 && free_main > 0.0 {
             free_main / count_as_f32(auto_main_margin_count)
         } else {
             0.0
@@ -1505,6 +1509,18 @@ impl Solver<'_> {
         let justify = match container_style.and_then(|style| style.typed("justify-content")) {
             Some(TypedPropertyValue::JustifyContent(value)) => *value,
             _ => JustifyContent::Normal,
+        };
+        // The distributed alignments have safe fallbacks under overflow.
+        // space-between falls back to flex-start; space-around/evenly to
+        // safe center, which resolves to logical start when items overflow.
+        let justify = if free_main < 0.0 {
+            match justify {
+                JustifyContent::SpaceBetween => JustifyContent::FlexStart,
+                JustifyContent::SpaceAround | JustifyContent::SpaceEvenly => JustifyContent::Start,
+                other => other,
+            }
+        } else {
+            justify
         };
         // CSS Box Alignment §5.1: `start` and `end` name the container's
         // writing-mode edges, not the flex main-start/main-end sides, so they
@@ -1515,7 +1531,7 @@ impl Solver<'_> {
             JustifyContent::End if main_reverse => JustifyContent::FlexStart,
             other => other,
         };
-        let (main_offset, distributed_gap) = if auto_main_margin_count > 0 {
+        let (main_offset, distributed_gap) = if auto_main_margin_count > 0 && free_main > 0.0 {
             (0.0, gap)
         } else {
             justify_offsets(justify, free_main, items.len(), gap)
@@ -2213,6 +2229,14 @@ impl Solver<'_> {
                 .formatting
                 .get(child)
                 .is_some_and(|node| matches!(node.kind, FormattingNodeKind::AtomicInline { .. }));
+            let child_is_block = self
+                .formatting
+                .get(child)
+                .is_some_and(|node| matches!(node.kind, FormattingNodeKind::BlockContainer { .. }));
+            let child_is_flow_block = horizontal
+                && !is_flex
+                && child_is_block
+                && self.float_side(child) == render_css::properties::Float::None;
             // An atomic inline in an inline sequence contributes its *margin
             // box*, not just its content width. The recursive walk below only
             // adds outer extras for flex items, so a row of inline-blocks with
@@ -2242,6 +2266,31 @@ impl Solver<'_> {
                         .and_then(|node| node.style_source)
                         .and_then(|source| self.styles.get(&source))
                         .cloned();
+                    // A row's intrinsic contribution includes a flex
+                    // item's preferred ratio width, not merely its content.
+                    let child_size = if horizontal
+                        && style
+                            .as_ref()
+                            .and_then(|style| style.typed("flex-direction"))
+                            .is_none_or(|value| {
+                                matches!(
+                                    value,
+                                    TypedPropertyValue::FlexDirection(
+                                        FlexDirection::Row | FlexDirection::RowReverse
+                                    )
+                                )
+                            }) {
+                        self.flex_intrinsic_ratio_item_width(
+                            child,
+                            child_style.as_ref(),
+                            basis,
+                            depth,
+                            minimum,
+                            child_size,
+                        )
+                    } else {
+                        child_size
+                    };
                     child_size
                         + self.flex_outer_extras(
                             child_style.as_ref(),
@@ -2258,6 +2307,18 @@ impl Solver<'_> {
                 // occupies its entire margin box, not just its content width.
                 // Atomic inlines already returned an outer contribution.
                 // Direct flex items ignore float and take the is_flex path.
+                let child_node = self.formatting.get(child);
+                let child_source = child_node.and_then(|node| node.source);
+                let child_style = child_node
+                    .and_then(|node| node.style_source)
+                    .and_then(|source| self.styles.get(&source))
+                    .cloned();
+                child_size + self.flex_outer_extras(child_style.as_ref(), true, basis, child_source)
+            } else if child_is_flow_block {
+                // A normal-flow block's outer max/min-content contribution
+                // includes its padding, border and margins. Its measured
+                // content width alone collapses nested display:flex controls
+                // whose padding then consumes the available inner width.
                 let child_node = self.formatting.get(child);
                 let child_source = child_node.and_then(|node| node.source);
                 let child_style = child_node
@@ -2297,7 +2358,15 @@ impl Solver<'_> {
                 child_size
             };
             broadest = broadest.max(child_size);
-            line += child_size;
+            if child_is_flow_block {
+                // In normal block flow a block starts its own line. Do not
+                // sum the widths of stacked descendants as if they were
+                // contiguous inline text.
+                widest = widest.max(line).max(child_size);
+                line = 0.0;
+            } else {
+                line += child_size;
+            }
             total += child_size;
         }
         // A row flex container's intrinsic *height* is its tallest item, not
@@ -2453,6 +2522,101 @@ impl Solver<'_> {
             }
             None => content,
         }
+    }
+
+    /// A definite cross size transfers through the preferred aspect ratio
+    /// of a flex item (CSS Sizing 4 §4.2 and Flexbox §9.2). Keep the
+    /// automatic minimum when non-scrollable content needs more room.
+    fn flex_intrinsic_ratio_item_width(
+        &mut self,
+        node: FormattingNodeId,
+        style: Option<&ComputedStyle>,
+        basis: f32,
+        depth: usize,
+        minimum: bool,
+        content: f32,
+    ) -> f32 {
+        let Some(style) = style else { return content };
+        if !self.flex_cross_is_auto(node, "width")
+            || !matches!(
+                style.typed("aspect-ratio"),
+                Some(TypedPropertyValue::AspectRatio(AspectRatio::Ratio(_)))
+            )
+            || !matches!(
+                style.typed("flex-basis"),
+                None | Some(TypedPropertyValue::FlexBasis(
+                    FlexBasis::Auto | FlexBasis::Content
+                ))
+            )
+            || matches!(
+                style.typed("min-height"),
+                Some(TypedPropertyValue::Size(
+                    Size::MinContent | Size::MaxContent
+                ))
+            )
+            || matches!(
+                style.typed("max-height"),
+                Some(TypedPropertyValue::MaxSize(MaxSize::Size(
+                    Size::MinContent | Size::MaxContent
+                )))
+            )
+        {
+            return content;
+        }
+        let source = self.formatting.get(node).and_then(|entry| entry.source);
+        let Some(height) = self.resolve_size_against(Some(style), "height", None, source) else {
+            // A cyclic percent height remains auto in intrinsic sizing.
+            return content;
+        };
+        let Some(ratio) = self.flex_ratio(Some(style), basis, source) else {
+            return content;
+        };
+        let block_edges = self.flex_non_margin_extras(Some(style), false, basis, source);
+        let sizing = match style.typed("box-sizing") {
+            Some(TypedPropertyValue::BoxSizing(sizing)) => *sizing,
+            _ => BoxSizing::ContentBox,
+        };
+        let height = self.flex_basis_content_box(Some(style), height, false, basis, source);
+        let height = self.apply_min_max_height(
+            Some(style),
+            height,
+            height,
+            0.0,
+            false,
+            source,
+            block_edges,
+            sizing,
+        );
+        let preferred = ratio.transfer(height, true);
+        if !preferred.is_finite() {
+            return content;
+        }
+        let (x, y) = super::block::overflow_axes(Some(style));
+        let automatic_minimum = style
+            .typed("min-width")
+            .is_none_or(|value| matches!(value, TypedPropertyValue::Size(Size::Auto)))
+            && matches!(x, Overflow::Visible | Overflow::Clip)
+            && matches!(y, Overflow::Visible | Overflow::Clip);
+        let preferred = if automatic_minimum && content > preferred {
+            let minimum_content = if minimum {
+                content
+            } else {
+                self.flex_intrinsic_size(node, true, basis, depth.saturating_add(1), true)
+            };
+            preferred.max(minimum_content)
+        } else {
+            preferred
+        };
+        let inline_edges = self.flex_non_margin_extras(Some(style), true, basis, source);
+        self.apply_min_max_width(
+            Some(style),
+            preferred,
+            Some(basis),
+            source,
+            inline_edges,
+            sizing,
+            None,
+        )
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]

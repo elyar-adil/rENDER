@@ -501,3 +501,54 @@ fn compact_shadow_composites_clipped_ranges_exactly() {
         }
     }
 }
+
+#[test]
+fn zero_padded_kernel_matches_legacy_reciprocal_for_every_sum() {
+    // Complete range for the common radii and several extreme kernels;
+    // the mathematical bound covers the intermediate radii too.
+    for radius in (1..=64).chain([128, 256, 512, 1023, 1024]) {
+        let kernel = ZeroPaddedKernel::new(radius);
+        let window = 2 * radius + 1;
+        let reciprocal = ((1_u64 << 32) / u64::try_from(window).unwrap()) + 1;
+        for sum in 0..=255 * u32::try_from(window).unwrap() {
+            assert_eq!(
+                kernel.average(sum),
+                average_channel(u64::from(sum), window, Some(reciprocal))
+            );
+        }
+    }
+}
+
+#[test]
+fn vectorizable_zero_padded_blur_matches_original_three_separable_passes() {
+    for (width, height) in [(1, 1025), (7, 3), (31, 511), (513, 67), (2360, 137)] {
+        let seed: Vec<u8> = (0..width * height)
+            .map(|i| u8::try_from((i * 37 + i / 7) % 256).unwrap())
+            .collect();
+        for radius in [1, 3, 17, 128, 1024] {
+            let mut original = seed.clone();
+            let mut line = vec![0; seed.len()];
+            let reciprocal = ((1_u64 << 32) / u64::try_from(2 * radius + 1).unwrap()) + 1;
+            for _ in 0..3 {
+                for (src, dst) in original
+                    .chunks_exact(width)
+                    .zip(line.chunks_exact_mut(width))
+                {
+                    blur_alpha_row(src, dst, radius, Some(reciprocal));
+                }
+                assert!(blur_alpha_columns(
+                    &line,
+                    &mut original,
+                    width,
+                    height,
+                    radius,
+                    Some(reciprocal),
+                    None
+                ));
+            }
+            let mut actual = seed.clone();
+            assert!(blur_zero_padded(&mut actual, width, height, radius, None));
+            assert_eq!(actual, original, "{width}x{height} radius {radius}");
+        }
+    }
+}

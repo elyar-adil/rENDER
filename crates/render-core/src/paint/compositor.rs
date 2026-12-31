@@ -819,14 +819,14 @@ impl CompositorCache {
         if bounds.size.width <= 0.0 || bounds.size.height <= 0.0 {
             return 0;
         }
-        // The complete raster paints a top-level context into a viewport-sized
-        // offscreen surface whose paint offset is `-viewport_origin` in both
-        // coordinate spaces. Its pop warps that surface through
-        // `T(offset) * transform * T(-offset)`, so a fixed transformed layer is
-        // conjugated by the scroll offset even though its items never scroll.
-        // The retained source is anchored differently, but the same conjugation
-        // reproduces the reference pixels.
-        let scroll = viewport_origin;
+        // Rebase only document-space layers by the document scroll offset.
+        // The complete raster transforms viewport-space pixels around their
+        // own fixed origin, not a moving imaginary document origin.
+        let scroll = if space == PaintCoordinateSpace::Document {
+            viewport_origin
+        } else {
+            PhysicalPoint::default()
+        };
         let sticky_offset = sticky.map_or_else(PhysicalPoint::default, |constraint| {
             sticky_displacement(&constraint, PhysicalPoint::default(), viewport_origin)
         });
@@ -895,11 +895,8 @@ impl CompositorCache {
             translate_y: -scroll.y,
             ..Transform2D::default()
         };
-        // Source pixels are document coordinates for document layers and
-        // viewport coordinates for fixed layers. The reference surface is
-        // anchored at `-scroll` in both cases, so a viewport source contributes
-        // `T(scroll)` before the transform and `T(-scroll)` after it; the two
-        // cancel for the identity matrix and leave fixed content in place.
+        // The fixed source already lives in viewport coordinates. Its
+        // transform must stay fixed even for a non-identity affine matrix.
         let to_band = Transform2D {
             translate_x: if space == PaintCoordinateSpace::Viewport {
                 scroll.x
@@ -1002,7 +999,7 @@ impl CompositorCache {
                     source_width,
                     band_height,
                     clips,
-                    scroll,
+                    viewport_origin,
                     glyphs,
                     images,
                     control,
@@ -1108,7 +1105,7 @@ impl CompositorCache {
                         source_width,
                         band_height,
                         clips,
-                        scroll,
+                        viewport_origin,
                         glyphs,
                         images,
                         control,
@@ -1297,13 +1294,11 @@ impl CompositorCache {
         }
         .then(&layer.transform);
         let viewport_rect = viewport_rect(self.viewport);
-        // Document source pixels are anchored at the surface origin; viewport
-        // source pixels use the reference offscreen surface's imaginary
-        // `-scroll` anchor, which the two scroll translations cancel around
-        // the identity transform.
-        let source_anchor = match layer.space {
-            PaintCoordinateSpace::Document => surface_bounds.origin,
-            PaintCoordinateSpace::Viewport => viewport_origin,
+        // Filtered document sources follow the document; viewport sources
+        // use their physical viewport origin for the entire effect and warp.
+        let (source_anchor, scroll) = match layer.space {
+            PaintCoordinateSpace::Document => (surface_bounds.origin, viewport_origin),
+            PaintCoordinateSpace::Viewport => (PhysicalPoint::default(), PhysicalPoint::default()),
         };
         let to_source = Transform2D {
             translate_x: source_anchor.x,
@@ -1311,8 +1306,8 @@ impl CompositorCache {
             ..Transform2D::default()
         };
         let to_viewport = Transform2D {
-            translate_x: -viewport_origin.x,
-            translate_y: -viewport_origin.y,
+            translate_x: -scroll.x,
+            translate_y: -scroll.y,
             ..Transform2D::default()
         };
         let base_mapped = to_viewport.then(&transform.then(&to_source));
@@ -2529,6 +2524,72 @@ mod tests {
         let composited = compositor.render(PhysicalPoint::default(), &NoGlyphMasks, None, None);
         let full = CpuRasterizer.rasterize(display.as_ref(), Color::BLACK, &NoGlyphMasks);
         assert_eq!(composited.surface, full.surface);
+    }
+
+    #[test]
+    fn viewport_affine_transform_stays_stationary_at_every_document_scroll() {
+        let viewport = PhysicalSize {
+            width: 100.0,
+            height: 100.0,
+        };
+        let rect = PhysicalRect::new(25.0, 20.0, 40.0, 25.0);
+        // Rotate/skew and scale about a viewport-local origin; a non-zero
+        // scroll must never be injected into this matrix.
+        let transform = Transform2D {
+            scale_x: 0.9,
+            scale_y: 0.9,
+            skew_x: -0.3,
+            skew_y: 0.3,
+            translate_x: 12.0,
+            translate_y: -5.0,
+        };
+        let mut items = vec![
+            item(
+                0,
+                rect,
+                DisplayCommand::PushStackingContext(context(transform, 1.0)),
+            ),
+            item(
+                1,
+                rect,
+                DisplayCommand::SolidRect {
+                    rect,
+                    color: Color::rgb(255, 0, 0),
+                },
+            ),
+            item(2, rect, DisplayCommand::PopStackingContext),
+        ];
+        for item in &mut items {
+            item.coordinate_space = PaintCoordinateSpace::Viewport;
+        }
+        let display = Arc::new(list(viewport, items));
+        let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+            .expect("fixed transformed layer");
+        let initial = CpuRasterizer.rasterize(display.as_ref(), Color::WHITE, &NoGlyphMasks);
+        for origin in [
+            PhysicalPoint::default(),
+            PhysicalPoint { x: 0.0, y: 200.0 },
+            PhysicalPoint { x: 0.0, y: 600.0 },
+            PhysicalPoint { x: 31.25, y: 401.5 },
+        ] {
+            let full = CpuRasterizer.rasterize_viewport(
+                display.as_ref(),
+                Color::WHITE,
+                &NoGlyphMasks,
+                origin,
+            );
+            assert_eq!(
+                full.surface, initial.surface,
+                "fixed affine matrix drifted at {origin:?}"
+            );
+            assert_matches_complete_raster(
+                &cache,
+                &display,
+                Color::WHITE,
+                origin,
+                "fixed affine transform",
+            );
+        }
     }
 
     #[test]

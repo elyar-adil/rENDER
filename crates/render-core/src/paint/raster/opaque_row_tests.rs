@@ -218,3 +218,179 @@ fn full_coverage_rows_clips_and_cancellation_match_legacy_path() {
         "OPAQUE_ROW_CLIP_CANCEL_PASS exact legacy pixels and cancellation for mixed destinations, clipped/fractional/rounded geometry and repeated paint"
     );
 }
+
+#[test]
+fn translated_mixed_alpha_rows_match_original_float_reference() {
+    let mut original = Vec::new();
+    let mut source = Vec::new();
+    for i in 0..131_072usize {
+        let v = u8::try_from(i % 256).unwrap();
+        let a = u8::try_from((i / 256) % 256).unwrap();
+        original.push(Color::rgba(v, a, v ^ a, if i < 65_536 { 255 } else { a }));
+        source.push(Color::rgba(a, v, 255 - a, a ^ v));
+    }
+    for opacity in [0.0, 0.125, 0.5, 0.999, 1.0, 1.25] {
+        let expected = original
+            .iter()
+            .zip(&source)
+            .map(|(&d, &s)| {
+                if s.alpha == 0 {
+                    d
+                } else {
+                    blend(d, s, opacity)
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut actual = original.clone();
+        blend_translated_row(&mut actual, &source, opacity);
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn independent_blit_rows_match_serial_clip_and_alpha() {
+    #[derive(Default)]
+    struct Control(std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>);
+    impl RasterControl for Control {
+        fn is_cancelled(&self) -> bool {
+            self.0.lock().unwrap().insert(std::thread::current().id());
+            false
+        }
+        fn allow_parallel_rows(&self) -> bool {
+            true
+        }
+    }
+    let mut source = Surface::new(1250, 850, Color::TRANSPARENT);
+    for (i, pixel) in source.pixels_mut().iter_mut().enumerate() {
+        let v = u8::try_from(i % 256).unwrap();
+        *pixel = Color::rgba(v, 255 - v, v.rotate_left(3), v);
+    }
+    let mut dest = Surface::new(1210, 800, Color::WHITE);
+    for (i, pixel) in dest.pixels_mut().iter_mut().enumerate() {
+        let v = u8::try_from(i % 256).unwrap();
+        *pixel = Color::rgba(
+            v,
+            255 - v,
+            v.rotate_left(4),
+            if i % 3 == 0 { v } else { 255 },
+        );
+    }
+    for opacity in [0.4, 1.0] {
+        let mut serial = dest.clone();
+        let mut parallel = dest.clone();
+        let clip = Some(PhysicalRect::new(21.25, 17.5, 1150.5, 755.25));
+        let control = Control::default();
+        let bounds = (8, 14, 1230, 830);
+        assert!(blit_translated(
+            &mut serial,
+            &source,
+            bounds,
+            false,
+            -7,
+            -4,
+            opacity,
+            clip,
+            None
+        ));
+        assert!(blit_translated(
+            &mut parallel,
+            &source,
+            bounds,
+            false,
+            -7,
+            -4,
+            opacity,
+            clip,
+            Some(&control)
+        ));
+        assert_eq!(serial.pixels(), parallel.pixels());
+        assert_eq!(
+            control.0.lock().unwrap().len(),
+            2,
+            "actual helper participated"
+        );
+    }
+}
+
+#[test]
+fn parallel_gradient_rows_match_original_pixel_order() {
+    #[derive(Default)]
+    struct Control(std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>);
+    impl RasterControl for Control {
+        fn is_cancelled(&self) -> bool {
+            self.0.lock().unwrap().insert(std::thread::current().id());
+            false
+        }
+        fn allow_parallel_rows(&self) -> bool {
+            true
+        }
+    }
+    let rect = PhysicalRect::new(4.25, 6.875, 1180.75, 690.25);
+    let gradient = LinearGradient {
+        rect,
+        start: PhysicalPoint {
+            x: 101.25,
+            y: -17.5,
+        },
+        end: PhysicalPoint {
+            x: 1191.75,
+            y: 673.625,
+        },
+        stops: vec![
+            super::super::display_list::GradientStop {
+                offset: 0.0,
+                color: Color::rgba(133, 22, 89, 85),
+            },
+            super::super::display_list::GradientStop {
+                offset: 0.33,
+                color: Color::rgba(5, 155, 210, 217),
+            },
+            super::super::display_list::GradientStop {
+                offset: 1.0,
+                color: Color::WHITE,
+            },
+        ],
+        repeating: false,
+    };
+    let clip = ClipRegion::rect(PhysicalRect::new(14.125, 23.375, 1094.875, 644.5));
+    let mut reference = Surface::new(1240, 720, Color::WHITE);
+    let mut parallel = reference.clone();
+    let visible = intersection(Some(rect), clip.rect).unwrap();
+    let left = floor_to_u32(visible.origin.x);
+    let top = floor_to_u32(visible.origin.y);
+    let right = ceil_to_u32(visible.right());
+    let bottom = ceil_to_u32(visible.bottom());
+    let start = gradient.start;
+    let dx = gradient.end.x - start.x;
+    let dy = gradient.end.y - start.y;
+    let squared = dx * dx + dy * dy;
+    let rect_clip = RectCellClip::of(&clip);
+    for y in top..bottom {
+        for x in left..right {
+            let coverage = pixel_coverage(Some(&clip), rect_clip, x, y);
+            if coverage <= 0.0 {
+                continue;
+            }
+            let px = u32_to_f32(x) + 0.5 - start.x;
+            let py = u32_to_f32(y) + 0.5 - start.y;
+            let progress = (px * dx + py * dy) / squared;
+            let color = gradient_color_at(&gradient.stops, progress, gradient.repeating);
+            let index = reference.index(x, y).unwrap();
+            reference.pixels[index] = blend(reference.pixels[index], color, coverage);
+        }
+    }
+    let control = Control::default();
+    assert!(paint_linear_gradient(
+        &mut parallel,
+        &gradient,
+        PhysicalPoint::default(),
+        Some(&clip),
+        Some(&control)
+    ));
+    assert_eq!(reference.pixels(), parallel.pixels());
+    assert_eq!(
+        control.0.lock().unwrap().len(),
+        2,
+        "actual helper participated"
+    );
+}

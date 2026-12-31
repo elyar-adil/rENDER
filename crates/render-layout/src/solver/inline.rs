@@ -91,7 +91,12 @@ pub(super) fn parse_font_size(value: &str, basis: f32) -> Option<f32> {
         .or_else(|| parse_text_length(&value, basis))
 }
 
-pub(super) fn parse_line_height(value: &str, font_size: f32) -> Option<f32> {
+pub(super) fn parse_line_height(
+    value: &str,
+    font_size: f32,
+    root_font_size: f32,
+    viewport: PhysicalSize,
+) -> Option<f32> {
     let value = value.trim().to_ascii_lowercase();
     if value == "normal" {
         return Some(font_size * 1.2);
@@ -100,7 +105,20 @@ pub(super) fn parse_line_height(value: &str, font_size: f32) -> Option<f32> {
         .parse::<f32>()
         .ok()
         .map(|factor| factor * font_size)
-        .or_else(|| parse_text_length(&value, font_size))
+        .or_else(|| {
+            // Keep the common simple lengths on their existing path;
+            // math functions use the shared dimension-aware resolver.
+            if value.contains('(') {
+                render_css::length::resolve_line_height_expr(
+                    &value,
+                    &text_length_context(font_size, Some(font_size), root_font_size, viewport),
+                )
+                .ok()
+                .map(length_to_f32)
+            } else {
+                parse_text_length(&value, font_size)
+            }
+        })
 }
 
 pub(super) fn parse_text_length(value: &str, basis: f32) -> Option<f32> {
@@ -1804,8 +1822,13 @@ impl<'a> Solver<'a> {
             Some(value) if value.css_text().trim().eq_ignore_ascii_case("normal") => {
                 self.text_measurer.normal_line_height(font_size, &font)
             }
-            Some(value) => parse_line_height(value.css_text(), css_font_size)
-                .map_or(font_size * 1.2, |height| height * zoom),
+            Some(value) => parse_line_height(
+                value.css_text(),
+                css_font_size,
+                self.options.root_font_size,
+                self.options.viewport,
+            )
+            .map_or(font_size * 1.2, |height| height * zoom),
             None => self.text_measurer.normal_line_height(font_size, &font),
         }
         .clamp(font_size, 1_024.0);

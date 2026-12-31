@@ -2871,8 +2871,24 @@ fn prepare_cascade(
         let entering: BTreeSet<NodeId> = starting_candidates
             .iter()
             .copied()
-            .filter(|node| rendered.contains(node))
+            .filter(|node| {
+                rendered.contains(node)
+                    && styles
+                        .get(node)
+                        .is_some_and(crate::css::transition::may_start_transition)
+            })
             .collect();
+        if stage_timing {
+            eprintln!(
+                "stage starting-style-candidates: entering={} eligible={}",
+                starting_candidates.len(),
+                entering.len()
+            );
+        }
+        // Starting styles are only origins for new entry transitions. The
+        // sampler cancels old transitions independently, and consults the
+        // after-change duration before starting a new one. Do not run another
+        // full cascade on elements that cannot start a transition.
         compute_starting_styles(
             dom,
             &cascade_inputs,
@@ -8795,6 +8811,30 @@ mod tests {
         );
         assert_eq!(end.transition_events[0].property, "opacity");
         assert!((end.transition_events[0].elapsed_time - 1.0).abs() < 1.0e-6);
+        assert!(!transitions.has_active());
+    }
+
+    #[test]
+    fn starting_duration_does_not_animate_zero_after_change_duration() {
+        let document = Document::parse(
+            r"<!doctype html><style>
+            #a {opacity:1;transition:opacity 0s}
+            #b {opacity:1;transition:opacity 1s linear}
+            @starting-style {
+                #a,#b {opacity:0;transition-duration:2s}
+            }
+            </style><div id=a></div><div id=b></div>",
+        );
+        let mut transitions = TransitionState::default();
+        let output = render_with_transitions(&document, &mut transitions, 0.0);
+        let a = target_id(document.dom(), "#a");
+        let b = target_id(document.dom(), "#b");
+        assert_eq!(output.styles[&a].get("opacity").unwrap().css_text(), "1");
+        assert_eq!(output.styles[&b].get("opacity").unwrap().css_text(), "0");
+        assert_eq!(output.transition_events.len(), 2);
+        assert!(output.transition_events.iter().all(|event| event.node == b));
+        let end = render_with_transitions(&document, &mut transitions, 1.0);
+        assert_eq!(end.styles[&b].get("opacity").unwrap().css_text(), "1");
         assert!(!transitions.has_active());
     }
 

@@ -342,6 +342,52 @@ fn absolute_box_with_top_and_bottom_stretches_to_the_containing_block() {
 }
 
 #[test]
+fn inset_anchored_inline_absolute_uses_final_auto_height_padding_box() {
+    for display in ["inline", "inline-block", "inline-flex"] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><body><div id=profile><button id=hit></button><div id=content></div></div></body>",
+            &format!(
+                "html,body,div{{display:block;margin:0}} *{{box-sizing:border-box}} \
+                 #profile{{position:relative;width:284px;min-height:36px;padding:6px}} \
+                 #hit{{display:{display};position:absolute;inset:0;border:0;padding:0}} #content{{height:40px}}"
+            ),
+            400.0,
+        );
+        let profile = fragment(&layout, find(&output.dom, "#profile")).rect;
+        let hit = fragment(&layout, find(&output.dom, "#hit")).rect;
+        assert_eq!(profile.size.height, 52.0, "{display}");
+        assert_eq!(hit, profile, "{display}");
+    }
+}
+
+#[test]
+fn fully_inset_absolute_inline_does_not_split_the_surrounding_line() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=host><span id=before>A</span><span id=overlay></span><span id=after>B</span></div></body>",
+        "html,body,div{display:block;margin:0} span{display:inline} #host{position:relative;width:180px;padding:5px} \
+         #overlay{display:inline-flex;position:absolute;inset:0}",
+        400.0,
+    );
+    let host = fragment(&layout, find(&output.dom, "#host")).rect;
+    let overlay = fragment(&layout, find(&output.dom, "#overlay")).rect;
+    assert_eq!(overlay, host);
+    let text_rect = |expected| {
+        layout
+            .fragments
+            .iter()
+            .find_map(|fragment| match &fragment.kind {
+                FragmentKind::Text(text) if text.text == expected => Some(fragment.rect),
+                _ => None,
+            })
+            .expect("surrounding text remains in the line")
+    };
+    let before = text_rect("A");
+    let after = text_rect("B");
+    assert_eq!(before.origin.y, after.origin.y);
+    assert!(after.origin.x > before.origin.x);
+}
+
+#[test]
 fn growing_column_item_gives_absolute_children_its_final_height() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='form'><div id='main'><div id='abs'></div></div></div></body>",
@@ -2956,6 +3002,40 @@ fn a_shrink_to_fit_flex_row_sums_its_items() {
 }
 
 #[test]
+fn nested_block_flex_controls_include_outer_intrinsic_width() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=outer><div id=right><div id=row><div id=wrap><div id=control><div id=label></div></div></div></div></div></div></body>",
+        "html,body,div{display:block;margin:0} #outer{display:flex;justify-content:end;width:300px} \
+         #right,#row{display:flex;min-width:0;flex-shrink:0} #wrap{min-width:0} \
+         #control{display:flex;min-width:0;max-width:100%;box-sizing:border-box;padding:0 14px;height:36px} \
+         #label{width:46px;height:18px;flex-shrink:0}",
+        400.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#right").size.width, 74.0);
+    assert_eq!(rect("#control").size.width, 74.0);
+    assert_eq!(rect("#label").size.width, 46.0);
+    assert_eq!(rect("#label").origin.x, 240.0);
+}
+
+#[test]
+fn stacked_normal_flow_blocks_use_widest_outer_intrinsic_contribution() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=outer><div id=wrap><div id=a></div><div id=b></div></div></div></body>",
+        "html,body,div{display:block;margin:0} #outer{display:flex;width:300px} #wrap{flex-shrink:0} \
+         #a{width:20px;padding:0 5px;height:10px} #b{width:40px;padding:0 10px;height:10px}",
+        400.0,
+    );
+    assert_eq!(
+        fragment(&layout, find(&output.dom, "#wrap"))
+            .rect
+            .size
+            .width,
+        60.0
+    );
+}
+
+#[test]
 fn a_percentage_width_flex_item_caps_its_content_based_minimum() {
     // A carousel track is `width:100%` inside a flex column and holds eleven
     // `width:100%` slides whose images are wider than the column. The automatic
@@ -5311,6 +5391,73 @@ fn grid_equal_natural_stretch_still_defines_percentage_descendants() {
 }
 
 #[test]
+fn nested_flex_ratio_contributes_definite_height_to_auto_grid_track() {
+    for (extra, icon_width, expected) in [
+        ("", 20, 36.0),
+        ("aspect-ratio:2", 20, 72.0),
+        ("aspect-ratio:1/2", 20, 22.0),
+        ("max-width:24px", 20, 24.0),
+        ("max-height:25px", 20, 25.0),
+        ("box-sizing:content-box;padding:0 3px", 20, 44.0),
+        ("", 80, 82.0),
+        ("min-width:0", 80, 36.0),
+        ("overflow:hidden", 80, 36.0),
+        ("min-height:50px", 20, 50.0),
+        ("height:100%", 20, 22.0),
+        ("width:48px", 20, 48.0),
+        ("aspect-ratio:1/2;min-width:0", 20, 18.0),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=track><div class=row><div class=row><button id=button><span id=icon></span></button></div></div></div><div id=main></div><div id=end></div></div>",
+            &format!(
+                "*{{box-sizing:border-box}}body{{margin:0}}#grid{{display:grid;grid-template-columns:auto minmax(0,1fr) auto;column-gap:8px;width:640px;padding:8px}}#track{{min-width:0;justify-self:start}}.row{{display:flex;min-width:0;align-items:center}}#button{{display:flex;align-items:center;justify-content:center;height:36px;aspect-ratio:1;flex-shrink:0;border:1px solid transparent;padding:0;{extra}}}#icon{{display:block;width:{icon_width}px;height:20px;flex-shrink:0}}#end{{width:110px}}"
+            ),
+            700.0,
+        );
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert_eq!(
+            rect("#track").size.width,
+            expected,
+            "{extra} icon={icon_width}"
+        );
+        assert_eq!(
+            rect("#button").size.width,
+            expected,
+            "{extra} icon={icon_width}"
+        );
+        assert_eq!(rect("#main").size.width, 498.0 - expected, "{extra}");
+    }
+}
+
+#[test]
+fn line_height_math_resolves_in_actual_line_layout() {
+    for (leading, expected) in [
+        ("calc(var(--size) * var(--relaxed))", 26.0),
+        ("calc(1.5 / 1)", 24.0),
+        ("calc(125% + 3px)", 23.0),
+        ("clamp(20px,calc(1em + 8px),28px)", 24.0),
+        ("calc(1rem + 4px)", 20.0),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><p id=p>One line</p><div id=next>Next</div>",
+            &format!(
+                "html,body,p,div{{display:block;margin:0}}html,body{{font-size:16px}}p{{margin:0;--size:16px;--relaxed:1.625;line-height:{leading}}}"
+            ),
+            500.0,
+        );
+        let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+        assert!(
+            (rect("#p").size.height - expected).abs() < 0.01,
+            "{leading}"
+        );
+        assert!(
+            (rect("#next").origin.y - expected).abs() < 0.01,
+            "{leading}"
+        );
+    }
+}
+
+#[test]
 fn grid_auto_track_can_shrink_to_explicit_minimum_while_inner_flex_ellipsizes() {
     for (minimum, justify, expected) in [
         ("0", "normal", 320.0),
@@ -5403,5 +5550,41 @@ fn cyclic_atomic_width_does_not_expand_a_max_content_grid_flex_item() {
             (x, width),
             "{selector}"
         );
+    }
+}
+
+#[test]
+fn overflowing_flex_groups_preserve_positional_alignment_and_safe_distribution() {
+    // Chrome reference: two fixed 80px items and a 10px gap in a 100px
+    // container. Auto margins consume no negative space; explicit center/end
+    // still determine alignment. Distributed alignment keeps the base gap.
+    for (justify, row, reverse) in [
+        ("flex-start", (0.0, 90.0), (20.0, -70.0)),
+        ("flex-end", (-70.0, 20.0), (90.0, 0.0)),
+        ("center", (-35.0, 55.0), (55.0, -35.0)),
+        ("space-between", (0.0, 90.0), (20.0, -70.0)),
+        ("space-around", (0.0, 90.0), (90.0, 0.0)),
+        ("space-evenly", (0.0, 90.0), (90.0, 0.0)),
+        ("start", (0.0, 90.0), (90.0, 0.0)),
+        ("end", (-70.0, 20.0), (20.0, -70.0)),
+    ] {
+        for (direction, expected) in [("row", row), ("row-reverse", reverse)] {
+            for margin in ["", "#a{margin-left:auto}"] {
+                let (output, _, layout) = pipeline(
+                    "<!doctype html><body><div id='flex'><div id='a'></div><div id='b'></div></div></body>",
+                    &format!(
+                        "html,body,div{{display:block;margin:0}} #flex{{display:flex;margin-left:100px;width:100px;height:30px;flex-direction:{direction};justify-content:{justify};gap:10px}} #flex>div{{width:80px;height:20px;flex:none}} {margin}"
+                    ),
+                    400.0,
+                );
+                let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+                let origin = rect("#flex").origin.x;
+                assert_eq!(
+                    (rect("#a").origin.x - origin, rect("#b").origin.x - origin),
+                    expected,
+                    "{justify} {direction} {margin}"
+                );
+            }
+        }
     }
 }

@@ -914,6 +914,14 @@ pub struct CpuRasterOutput {
 pub trait RasterControl: Sync {
     #[must_use]
     fn is_cancelled(&self) -> bool;
+
+    /// A scheduler with an independent compositor may admit one bounded
+    /// helper for a large independent row paint. General raster jobs and probes
+    /// remain serial to avoid nested oversubscription.
+    #[must_use]
+    fn allow_parallel_rows(&self) -> bool {
+        false
+    }
 }
 
 /// The default control used by the legacy, infallible raster APIs.
@@ -2592,11 +2600,12 @@ impl<'a> RasterState<'a> {
         }
         // Offscreen pass: the layer stores `document point + offset` pixels,
         // so the pop can warp them back through the rebased transform. The
-        // frame anchors on the document-space offset at push time; nested
+        // frame anchors on the actual item's coordinate space at push time.
+        // Fixed viewport content has no document scroll displacement; nested
         // fast-path translations keep composing through item_offset.
         self.frames.push(StackingFrame::Layer {
             transform: context.transform,
-            offset: self.item_offset(PaintCoordinateSpace::Document),
+            offset,
             coordinate_space,
             opacity: context.opacity,
             filter: context.filter,
@@ -5192,6 +5201,36 @@ impl GradientClipInterior {
     }
 }
 
+/// Paint disjoint complete destination rows on one optional helper.
+/// The source state and clip are read-only; the mutable slices never alias.
+/// Failure to start a helper leaves both halves untouched, so the same
+/// original-order serial path remains available.
+fn paint_independent_rows(
+    rows: &mut [Color],
+    stride: usize,
+    first: usize,
+    parallel: bool,
+    paint: impl Fn(&mut [Color], usize) -> bool + Sync,
+) -> bool {
+    if parallel {
+        let upper_count = rows.len() / stride / 2;
+        let (upper, lower) = rows.split_at_mut(upper_count * stride);
+        let result = std::thread::scope(|scope| {
+            let result = std::thread::Builder::new()
+                .name("render-rows".into())
+                .spawn_scoped(scope, || paint(upper, first));
+            result.map(|helper| {
+                let bottom = paint(lower, first + upper_count);
+                helper.join().expect("raster row helper") && bottom
+            })
+        });
+        if let Ok(completed) = result {
+            return completed;
+        }
+    }
+    paint(rows, first)
+}
+
 fn paint_linear_gradient(
     surface: &mut Surface,
     gradient: &LinearGradient,
@@ -5226,23 +5265,46 @@ fn paint_linear_gradient(
             control,
         );
     }
-    for y in top..bottom {
-        if control.is_some_and(RasterControl::is_cancelled) {
-            return false;
-        }
-        for x in left..right {
-            let coverage = pixel_coverage(clip, rect_clip, x, y);
-            if coverage <= 0.0 {
-                continue;
+    if left >= right || top >= bottom {
+        return true;
+    }
+    let stride = usize::try_from(surface.width).expect("surface width fits usize");
+    let first = usize::try_from(top).expect("row fits usize");
+    let count = usize::try_from(bottom - top).expect("height fits usize");
+    let rows = &mut surface.pixels[first * stride..(first + count) * stride];
+    let range = usize::try_from(left).expect("column fits usize")
+        ..usize::try_from(right).expect("column fits usize");
+    let paint = |rows: &mut [Color], first: usize| {
+        for (y, row) in (first..).zip(rows.chunks_exact_mut(stride)) {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
             }
-            let point_x = u32_to_f32(x) + 0.5 - start.x;
+            let y = u32::try_from(y).expect("surface row fits u32");
             let point_y = u32_to_f32(y) + 0.5 - start.y;
-            let progress = (point_x * direction_x + point_y * direction_y) / length_squared;
-            let color = gradient_color_at(&gradient.stops, progress, gradient.repeating);
-            if let Some(index) = surface.index(x, y) {
-                surface.pixels[index] = blend(surface.pixels[index], color, coverage);
+            for (x, pixel) in (left..right).zip(&mut row[range.clone()]) {
+                let coverage = pixel_coverage(clip, rect_clip, x, y);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                // Preserve the original operation order, including division
+                // and rounding at every stop; only independent rows move.
+                let point_x = u32_to_f32(x) + 0.5 - start.x;
+                let progress = (point_x * direction_x + point_y * direction_y) / length_squared;
+                let color = gradient_color_at(&gradient.stops, progress, gradient.repeating);
+                *pixel = blend(*pixel, color, coverage);
             }
         }
+        true
+    };
+    let parallel = count >= 64
+        && usize::try_from(right - left)
+            .unwrap_or(0)
+            .saturating_mul(count)
+            >= 262_144
+        && control.is_some_and(RasterControl::allow_parallel_rows);
+    let done = paint_independent_rows(rows, stride, first, parallel, paint);
+    if !done {
+        return false;
     }
     if raster_profile_enabled() {
         eprintln!("render-raster gradient-interior eligible=false proven_cells=0");
@@ -5491,6 +5553,9 @@ fn blur_alpha_channel(
         return !control.is_some_and(RasterControl::is_cancelled);
     }
     let window = radius.saturating_mul(2).saturating_add(1);
+    if zero_padding && radius <= 1024 {
+        return blur_zero_padded(alpha, width, height, radius, control);
+    }
     // A fixed full-window denominator can be applied with a reciprocal, which
     // keeps the box-shadow hot path off the integer divider. The approximate
     // quotient can differ from exact division by one alpha step, well below
@@ -5518,6 +5583,136 @@ fn blur_alpha_channel(
         }
     }
     !control.is_some_and(RasterControl::is_cancelled)
+}
+
+/// Fixed zero-padded kernels have at most 2049 samples of an 8-bit channel.
+/// The legacy 32-bit reciprocal rounded up cannot cross an integer quotient:
+/// its error is < 255*w/2^32, less than 1/w for w<=2049. Thus it is exactly
+/// floor(sum/w). Use a 24-bit reciprocal rounded DOWN and a single correction.
+/// Its product is <=255*2^24, which fits u32, and its error is <1. The
+/// contiguous u32 column operations can vectorize on common CPUs, without
+/// target-specific instructions or changing the filter/rounding.
+#[derive(Clone, Copy)]
+struct ZeroPaddedKernel {
+    window: u32,
+    reciprocal: u32,
+}
+
+impl ZeroPaddedKernel {
+    fn new(radius: usize) -> Self {
+        debug_assert!((1..=1024).contains(&radius));
+        let window = u32::try_from(2 * radius + 1).expect("bounded radius");
+        Self {
+            window,
+            reciprocal: (1_u32 << 24) / window,
+        }
+    }
+
+    #[inline]
+    fn average(self, sum: u32) -> u8 {
+        let q = (sum * self.reciprocal) >> 24;
+        let exact = q + u32::from((q + 1) * self.window <= sum);
+        exact.to_le_bytes()[0]
+    }
+}
+
+fn blur_zero_padded(
+    alpha: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+    control: Option<&dyn RasterControl>,
+) -> bool {
+    let kernel = ZeroPaddedKernel::new(radius);
+    let mut line = vec![0_u8; alpha.len()];
+    for _ in 0..3 {
+        for (source, target) in alpha
+            .chunks_exact(width)
+            .zip(line.chunks_exact_mut(width))
+            .take(height)
+        {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
+            blur_zero_row(source, target, radius, kernel);
+        }
+        if !blur_zero_columns(&line, alpha, width, height, radius, kernel, control) {
+            return false;
+        }
+    }
+    !control.is_some_and(RasterControl::is_cancelled)
+}
+
+fn blur_zero_row(source: &[u8], target: &mut [u8], radius: usize, kernel: ZeroPaddedKernel) {
+    let width = source.len();
+    let first_high = radius.min(width - 1);
+    let mut sum = source[..=first_high]
+        .iter()
+        .map(|&value| u32::from(value))
+        .sum::<u32>();
+    for (x, slot) in target.iter_mut().enumerate() {
+        *slot = kernel.average(sum);
+        if x + radius + 1 < width {
+            sum += u32::from(source[x + radius + 1]);
+        }
+        if x >= radius {
+            sum -= u32::from(source[x - radius]);
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "carry the fixed kernel and independent mask bounds"
+)]
+fn blur_zero_columns(
+    source: &[u8],
+    target: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: usize,
+    kernel: ZeroPaddedKernel,
+    control: Option<&dyn RasterControl>,
+) -> bool {
+    const COLUMNS: usize = 512;
+    let mut workspace = [0_u32; COLUMNS];
+    let first_high = radius.min(height - 1);
+    for left in (0..width).step_by(COLUMNS) {
+        let count = (width - left).min(COLUMNS);
+        let sums = &mut workspace[..count];
+        sums.fill(0);
+        for row in 0..=first_high {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
+            let base = row * width + left;
+            for (sum, &alpha) in sums.iter_mut().zip(&source[base..base + count]) {
+                *sum += u32::from(alpha);
+            }
+        }
+        for y in 0..height {
+            if control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
+            let base = y * width + left;
+            for (slot, &sum) in target[base..base + count].iter_mut().zip(sums.iter()) {
+                *slot = kernel.average(sum);
+            }
+            if y + radius + 1 < height {
+                let row = (y + radius + 1) * width + left;
+                for (sum, &alpha) in sums.iter_mut().zip(&source[row..row + count]) {
+                    *sum += u32::from(alpha);
+                }
+            }
+            if y >= radius {
+                let row = (y - radius) * width + left;
+                for (sum, &alpha) in sums.iter_mut().zip(&source[row..row + count]) {
+                    *sum -= u32::from(alpha);
+                }
+            }
+        }
+    }
+    true
 }
 
 /// The vertical box pass uses a bounded block of rolling column sums. The
@@ -7157,36 +7352,114 @@ fn blit_translated(
         usize::try_from(destination_width).expect("destination width fits usize");
     let source_width = usize::try_from(source_width).expect("source width fits usize");
     let copy_width = usize::try_from(column_end - column_start).expect("blit width fits usize");
-    for source_y in row_start..row_end {
-        if source_y % 64 == 0 && control.is_some_and(RasterControl::is_cancelled) {
-            return false;
+    let row_count = usize::try_from(row_end - row_start).expect("blit height fits usize");
+    let source_col = usize::try_from(column_start).expect("source column fits usize");
+    let source_row = usize::try_from(row_start).expect("source row fits usize");
+    let dest_row = usize::try_from(row_start + translate_y).expect("destination row fits usize");
+    // Borrow disjoint complete destination rows; each row retains the exact
+    // same source samples, clipping and source-over order as the serial path.
+    let destination_rows = &mut destination.pixels_mut()
+        [dest_row * destination_width..(dest_row + row_count) * destination_width];
+    let config = BlitRows {
+        source: source.pixels(),
+        source_width,
+        destination_width,
+        source_col,
+        destination_left,
+        copy_width,
+        opacity,
+        known_opaque,
+        control,
+    };
+    let parallel = row_count >= 128
+        && copy_width.saturating_mul(row_count) >= 524_288
+        && !(known_opaque && opacity >= 1.0)
+        && control.is_some_and(RasterControl::allow_parallel_rows)
+        && config.has_mixed_work(source_row, row_count);
+    paint_independent_rows(
+        destination_rows,
+        destination_width,
+        source_row,
+        parallel,
+        |rows, first| config.paint(rows, first),
+    )
+}
+
+struct BlitRows<'a> {
+    source: &'a [Color],
+    source_width: usize,
+    destination_width: usize,
+    source_col: usize,
+    destination_left: usize,
+    copy_width: usize,
+    opacity: f32,
+    known_opaque: bool,
+    control: Option<&'a dyn RasterControl>,
+}
+
+impl BlitRows<'_> {
+    // Sampling affects only scheduling: every pixel is always replayed.
+    // Avoid spawning for the usual mostly-opaque memcpy/sparse bands.
+    fn has_mixed_work(&self, first: usize, rows: usize) -> bool {
+        let mut blended = 0;
+        for y in 0..8 {
+            let base = (first + (rows - 1) * y / 7) * self.source_width + self.source_col;
+            for x in 0..16 {
+                let alpha = self.source[base + (self.copy_width - 1) * x / 15].alpha;
+                if alpha != 0 && (alpha != u8::MAX || self.opacity < 1.0) {
+                    blended += 1;
+                }
+            }
         }
-        let destination_y = source_y + translate_y;
-        let source_start = usize::try_from(source_y)
-            .expect("source row fits usize")
-            .saturating_mul(source_width)
-            + usize::try_from(column_start).expect("source column fits usize");
-        let destination_start = usize::try_from(destination_y)
-            .expect("destination row fits usize")
-            .saturating_mul(destination_width)
-            + destination_left;
-        let source_row = &source.pixels()[source_start..source_start + copy_width];
-        let destination_row =
-            &mut destination.pixels_mut()[destination_start..destination_start + copy_width];
-        if opacity >= 1.0 && (known_opaque || source_row.iter().all(|color| color.alpha == u8::MAX))
+        blended >= 16
+    }
+
+    fn paint(&self, destination_rows: &mut [Color], first: usize) -> bool {
+        for (source_y, dest) in
+            (first..).zip(destination_rows.chunks_exact_mut(self.destination_width))
         {
-            destination_row.copy_from_slice(source_row);
-            continue;
+            if source_y % 64 == 0 && self.control.is_some_and(RasterControl::is_cancelled) {
+                return false;
+            }
+            let source_start = source_y * self.source_width + self.source_col;
+            let source = &self.source[source_start..source_start + self.copy_width];
+            let destination =
+                &mut dest[self.destination_left..self.destination_left + self.copy_width];
+            if self.opacity >= 1.0
+                && (self.known_opaque || source.iter().all(|color| color.alpha == u8::MAX))
+            {
+                destination.copy_from_slice(source);
+            } else {
+                blend_translated_row(destination, source, self.opacity);
+            }
         }
-        for (destination, source) in destination_row.iter_mut().zip(source_row) {
+        true
+    }
+}
+
+// A retained layer's destination is commonly the opaque document backdrop.
+// At full layer opacity, source-over onto that backdrop is exactly the
+// exhaustively verified 8-bit weighted sum by 255. Keep float blending
+// unchanged for non-opaque destinations or partial layer opacity.
+fn blend_translated_row(destination: &mut [Color], source: &[Color], opacity: f32) {
+    if opacity >= 1.0 {
+        for (destination, source) in destination.iter_mut().zip(source) {
             match source.alpha {
                 0 => {}
-                u8::MAX if opacity >= 1.0 => *destination = *source,
+                u8::MAX => *destination = *source,
+                _ if destination.alpha == u8::MAX => {
+                    *destination = FullCoverageAlpha::new(*source).over_opaque(*destination);
+                }
                 _ => *destination = blend(*destination, *source, opacity),
             }
         }
+    } else {
+        for (destination, source) in destination.iter_mut().zip(source) {
+            if source.alpha != 0 {
+                *destination = blend(*destination, *source, opacity);
+            }
+        }
     }
-    true
 }
 
 /// Integer half-open destination bounds for the reference blit clip test.

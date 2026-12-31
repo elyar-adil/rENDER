@@ -162,9 +162,9 @@ where
         },
         move |job: RenderJob<CompositorScroll>, cancellation: &RenderCancellation| {
             let started = Instant::now();
-            // Dispatch the actual cancellation token directly in hot raster
-            // loops. Only the two deterministic cancellation probes need
-            // an extra callback; select that control once per frame.
+            // Select one actual cancellation-aware raster control per frame.
+            // The independent compositor may share large disjoint blit rows.
+            let parallel_control = CompositorRasterControl { cancellation };
             #[cfg(test)]
             let probe_control = WorkerRasterControl {
                 cancellation,
@@ -175,10 +175,10 @@ where
                 if fractional_tests::has_raster_cancel_probe(job.identity.tab_id) {
                     &probe_control
                 } else {
-                    cancellation
+                    &parallel_control
                 };
             #[cfg(not(test))]
-            let control: &dyn RasterControl = cancellation;
+            let control: &dyn RasterControl = &parallel_control;
             let CompositorScroll {
                 compositor,
                 exact_scene,
@@ -268,6 +268,26 @@ impl RasterControl for RenderCancellation {
     #[inline]
     fn is_cancelled(&self) -> bool {
         RenderCancellation::is_cancelled(self)
+    }
+}
+
+/// Only the dedicated scroll worker lends a CPU to independent blit rows.
+/// Keep normal multi-worker raster tasks serial within each job.
+struct CompositorRasterControl<'a> {
+    cancellation: &'a RenderCancellation,
+}
+
+impl RasterControl for CompositorRasterControl<'_> {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+    }
+
+    fn allow_parallel_rows(&self) -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::thread::available_parallelism().is_ok_and(|count| count.get() >= 4)
+        })
     }
 }
 
