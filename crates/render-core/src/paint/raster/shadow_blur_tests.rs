@@ -14,7 +14,7 @@ fn dense_shadow_reference(
         dimensions,
         radius,
         inset,
-        ShadowRowPlan::default(),
+        ShadowMaskPlan::default(),
         control,
     )
     .map(|mask| mask.pixels)
@@ -22,7 +22,11 @@ fn dense_shadow_reference(
 
 fn expanded_shadow(mask: &BoxShadowCoverageMask, height: usize) -> Vec<u8> {
     (0..height)
-        .flat_map(|row| mask.row(row).unwrap().iter().copied())
+        .flat_map(|y| {
+            let row = mask.row(y).unwrap();
+            (0..mask.width + mask.plan.columns.omitted)
+                .map(move |x| row[mask.plan.columns.retained_index(x)])
+        })
         .collect()
 }
 
@@ -208,7 +212,7 @@ fn shadow_cache_is_bounded_and_never_caches_cancelled_masks() {
             Arc::new(BoxShadowCoverageMask {
                 pixels: vec![0_u8; 256 * 1024],
                 width: 1,
-                rows: ShadowRowPlan::default(),
+                plan: ShadowMaskPlan::default(),
             }),
         );
     }
@@ -226,7 +230,7 @@ fn shadow_cache_is_bounded_and_never_caches_cancelled_masks() {
         Arc::new(BoxShadowCoverageMask {
             pixels: vec![0_u8; BOX_SHADOW_CACHE_MASK_BYTES + 1],
             width: 1,
-            rows: ShadowRowPlan::default(),
+            plan: ShadowMaskPlan::default(),
         }),
     );
     assert!(!cache.entries.contains_key(&oversized));
@@ -393,5 +397,107 @@ fn full_shadow_row_matches_original_opacity_and_blend() {
         }
         paint_full_shadow_row(&mut actual, &source, &table);
         assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn wide_and_two_axis_shadow_masks_match_dense_pixels() {
+    for (rect, origin, dimensions, radius) in [
+        (
+            PhysicalRect::new(14.25, 23.75, 1200.5, 78.25),
+            (-16, -12),
+            (1260, 150),
+            12,
+        ),
+        (
+            PhysicalRect::new(-115.5, 9.25, 1920.75, 1200.5),
+            (11, 103),
+            (1150, 713),
+            31,
+        ),
+        (
+            PhysicalRect::new(-23.3125, -17.875, 801.5, 903.75),
+            (-50, -43),
+            (870, 965),
+            20,
+        ),
+        (
+            PhysicalRect::new(4.5, 10.125, 55.25, 90.0),
+            (0, 0),
+            (80, 110),
+            22,
+        ),
+        (
+            PhysicalRect::new(-400.25, -15.5, 840.5, 125.25),
+            (100, -30),
+            (390, 170),
+            4,
+        ),
+        (
+            PhysicalRect::new(64_000.125, -64_000.25, 920.0, 200.75),
+            (63_988, -64_010),
+            (944, 225),
+            3,
+        ),
+    ] {
+        let shape = PreparedRoundedShape::new(
+            rect,
+            CornerRadii {
+                top_left: 13.75,
+                top_right: 12.5,
+                bottom_left: 17.0,
+                bottom_right: 1.25,
+            },
+        );
+        let plan = ShadowMaskPlan::for_shape(&shape, origin, dimensions, radius);
+        if rect.size.width > 500.0 {
+            assert!(plan.columns.omitted > 0);
+        }
+        if rect.size.height > 600.0 {
+            assert!(plan.rows.omitted > 0);
+        }
+        for inset in [false, true] {
+            let dense =
+                dense_shadow_reference(&shape, origin, dimensions, radius, inset, None).unwrap();
+            let compact =
+                build_box_shadow_mask(&shape, origin, dimensions, radius, inset, plan, None)
+                    .unwrap();
+            assert_eq!(
+                expanded_shadow(&compact, dimensions.1),
+                dense,
+                "{rect:?} {origin:?} {inset}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compact_shadow_composites_clipped_ranges_exactly() {
+    let columns = ShadowAxisPlan {
+        pivot: 9,
+        omitted: 47,
+    };
+    let row: Vec<u8> = (0..24)
+        .map(|x| u8::try_from((x * 39) % 256).unwrap())
+        .collect();
+    let full: Vec<u8> = (0..71).map(|x| row[columns.retained_index(x)]).collect();
+    let color = Color::rgba(91, 32, 147, 177);
+    let table = std::array::from_fn(|a| {
+        FullCoverageAlpha::new(color.with_opacity(f32::from(u8::try_from(a).unwrap()) / 255.0))
+    });
+    let dest: Vec<Color> = (0..71)
+        .map(|x| {
+            let v = u8::try_from(x * 3).unwrap();
+            Color::rgba(v, 255 - v, v / 2, if x % 3 == 0 { v } else { 255 })
+        })
+        .collect();
+    for start in 0..dest.len() {
+        for end in start..=dest.len() {
+            let mut expected = dest[start..end].to_vec();
+            let mut actual = expected.clone();
+            paint_full_shadow_row(&mut expected, &full[start..end], &table);
+            paint_compact_shadow_row(&mut actual, &row, start, columns, &table);
+            assert_eq!(actual, expected, "{start}..{end}");
+        }
     }
 }

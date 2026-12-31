@@ -4116,19 +4116,106 @@ impl BoxShadowMaskKey {
     }
 }
 
-/// A straight central span of the rounded rectangle has identical input
-/// coverage on every row. Three vertical box passes have support 3*radius:
-/// keep that many identical rows on either side of one middle row and omit
-/// any redundant middle rows. No convolution sample crosses the omitted
-/// span; its output is exactly the retained middle row.
+/// The straight portion between a rounded rectangle's corners has repeated
+/// coverage along an axis. The three separable passes have support 3*radius
+/// on each axis: retain that much identical input on either side of a single
+/// representative cell and omit redundant cells in the middle. Every
+/// intermediate convolution retains the same input and rounding, including
+/// when both axes are compressed.
 #[derive(Clone, Copy, Debug, Default)]
-struct ShadowRowPlan {
+struct ShadowAxisPlan {
     pivot: usize,
     omitted: usize,
 }
 
-impl ShadowRowPlan {
-    fn for_shape(shape: &PreparedRoundedShape, top: i64, height: usize, radius: usize) -> Self {
+impl ShadowAxisPlan {
+    fn for_rows(shape: &PreparedRoundedShape, top: i64, height: usize, radius: usize) -> Self {
+        let rect = shape.rect;
+        let radii = shape.radii;
+        Self::for_span(
+            rect.origin.y + radii.top_left.max(radii.top_right) + 2.0,
+            rect.bottom() - radii.bottom_left.max(radii.bottom_right) - 2.0,
+            top,
+            height,
+            radius,
+        )
+    }
+
+    fn for_columns(shape: &PreparedRoundedShape, left: i64, width: usize, radius: usize) -> Self {
+        let rect = shape.rect;
+        let radii = shape.radii;
+        Self::for_span(
+            rect.origin.x + radii.top_left.max(radii.bottom_left) + 2.0,
+            rect.right() - radii.top_right.max(radii.bottom_right) - 2.0,
+            left,
+            width,
+            radius,
+        )
+    }
+
+    fn for_span(first: f32, last: f32, origin: i64, length: usize, radius: usize) -> Self {
+        if ![first, last]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 65_536.0)
+        {
+            return Self::default();
+        }
+        // Stay two physical pixels inside the straight edge, preserving AA
+        // samples and the signed-distance fast path.
+        let begin = usize::try_from(floor_to_i64(first.ceil()).saturating_sub(origin).max(0))
+            .unwrap_or(usize::MAX)
+            .min(length);
+        let end = usize::try_from(floor_to_i64(last.floor()).saturating_sub(origin).max(0))
+            .unwrap_or(usize::MAX)
+            .min(length);
+        let support = radius.saturating_mul(3);
+        let keep = support.saturating_mul(2).saturating_add(1);
+        let omit = end.saturating_sub(begin).saturating_sub(keep);
+        if omit < 32 {
+            return Self::default();
+        }
+        Self {
+            pivot: begin + support,
+            omitted: omit,
+        }
+    }
+
+    fn retained_length(self, original_length: usize) -> usize {
+        original_length - self.omitted
+    }
+
+    fn original_index(self, retained: usize) -> usize {
+        if retained > self.pivot {
+            retained + self.omitted
+        } else {
+            retained
+        }
+    }
+
+    fn retained_index(self, original: usize) -> usize {
+        if original <= self.pivot {
+            original
+        } else if original <= self.pivot + self.omitted {
+            self.pivot
+        } else {
+            original - self.omitted
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ShadowMaskPlan {
+    rows: ShadowAxisPlan,
+    columns: ShadowAxisPlan,
+}
+
+impl ShadowMaskPlan {
+    fn for_shape(
+        shape: &PreparedRoundedShape,
+        origin: (i64, i64),
+        dimensions: (usize, usize),
+        radius: usize,
+    ) -> Self {
         let rect = shape.rect;
         let radii = shape.radii;
         let values = [
@@ -4147,50 +4234,17 @@ impl ShadowRowPlan {
         {
             return Self::default();
         }
-        // Stay two physical pixels inside both straight vertical edges.
-        // Every AA sample and the +/-0.75 signed-distance fast path then
-        // have identical horizontal-only inputs at all eligible rows.
-        let first = (rect.origin.y + radii.top_left.max(radii.top_right) + 2.0).ceil();
-        let last = (rect.bottom() - radii.bottom_left.max(radii.bottom_right) - 2.0).floor();
-        let begin = usize::try_from(floor_to_i64(first).saturating_sub(top).max(0))
-            .unwrap_or(usize::MAX)
-            .min(height);
-        let end = usize::try_from(floor_to_i64(last).saturating_sub(top).max(0))
-            .unwrap_or(usize::MAX)
-            .min(height);
-        let support = radius.saturating_mul(3);
-        let keep = support.saturating_mul(2).saturating_add(1);
-        let omit = end.saturating_sub(begin).saturating_sub(keep);
-        // Avoid an extra mapping for tiny savings.
-        if omit < 32 {
-            return Self::default();
-        }
         Self {
-            pivot: begin + support,
-            omitted: omit,
+            rows: ShadowAxisPlan::for_rows(shape, origin.1, dimensions.1, radius),
+            columns: ShadowAxisPlan::for_columns(shape, origin.0, dimensions.0, radius),
         }
     }
 
-    fn retained_height(self, original_height: usize) -> usize {
-        original_height - self.omitted
-    }
-
-    fn original_row(self, retained_row: usize) -> usize {
-        if retained_row > self.pivot {
-            retained_row + self.omitted
-        } else {
-            retained_row
-        }
-    }
-
-    fn retained_row(self, original_row: usize) -> usize {
-        if original_row <= self.pivot {
-            original_row
-        } else if original_row <= self.pivot + self.omitted {
-            self.pivot
-        } else {
-            original_row - self.omitted
-        }
+    fn dimensions(self, (width, height): (usize, usize)) -> (usize, usize) {
+        (
+            self.columns.retained_length(width),
+            self.rows.retained_length(height),
+        )
     }
 }
 
@@ -4198,7 +4252,7 @@ impl ShadowRowPlan {
 struct BoxShadowCoverageMask {
     pixels: Vec<u8>,
     width: usize,
-    rows: ShadowRowPlan,
+    plan: ShadowMaskPlan,
 }
 
 impl BoxShadowCoverageMask {
@@ -4206,8 +4260,49 @@ impl BoxShadowCoverageMask {
         self.pixels.len()
     }
     fn row(&self, y: usize) -> Option<&[u8]> {
-        let start = self.rows.retained_row(y).checked_mul(self.width)?;
+        let start = self.plan.rows.retained_index(y).checked_mul(self.width)?;
         self.pixels.get(start..start.checked_add(self.width)?)
+    }
+}
+
+/// Paint a range of a compact row as contiguous edge slices plus the
+/// representative middle alpha. The uncompressed path is a single slice.
+fn paint_compact_shadow_row(
+    destination: &mut [Color],
+    row: &[u8],
+    start: usize,
+    columns: ShadowAxisPlan,
+    table: &[FullCoverageAlpha; 256],
+) {
+    let end = start + destination.len();
+    if columns.omitted == 0 || end <= columns.pivot {
+        paint_full_shadow_row(destination, &row[start..end], table);
+        return;
+    }
+    let before = columns.pivot.saturating_sub(start);
+    let middle_end = columns.pivot + columns.omitted + 1;
+    let middle = end.min(middle_end).saturating_sub(start + before);
+    let (left, rest) = destination.split_at_mut(before);
+    let (center, right) = rest.split_at_mut(middle);
+    if !left.is_empty() {
+        paint_full_shadow_row(left, &row[start..start + before], table);
+    }
+    if !center.is_empty() {
+        let mask_alpha = row[columns.pivot];
+        if mask_alpha != 0 {
+            let alpha = &table[usize::from(mask_alpha)];
+            for pixel in center {
+                *pixel = if pixel.alpha == u8::MAX {
+                    alpha.over_opaque(*pixel)
+                } else {
+                    blend(*pixel, alpha.source, 1.0)
+                };
+            }
+        }
+    }
+    if !right.is_empty() {
+        let first = columns.retained_index(start + before + middle);
+        paint_full_shadow_row(right, &row[first..first + right.len()], table);
     }
 }
 
@@ -4261,8 +4356,9 @@ fn make_box_shadow_mask(
         return None;
     }
     let (width, height) = key.dimensions;
-    let plan = ShadowRowPlan::for_shape(shape, origin.1, height, key.radius);
-    let area = width.checked_mul(plan.retained_height(height))?;
+    let plan = ShadowMaskPlan::for_shape(shape, origin, key.dimensions, key.radius);
+    let (retained_width, retained_height) = plan.dimensions((width, height));
+    let area = retained_width.checked_mul(retained_height)?;
     let cache = (area <= BOX_SHADOW_CACHE_MASK_BYTES)
         .then(|| BOX_SHADOW_MASK_CACHE.get_or_init(|| Mutex::new(BoxShadowMaskCache::default())));
     if let Some(cache) = cache
@@ -4300,7 +4396,7 @@ fn make_box_shadow_mask(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "same shadow inputs, with a row-reuse plan"
+    reason = "same shadow inputs, with a two-axis reuse plan"
 )]
 fn build_box_shadow_mask(
     shape: &PreparedRoundedShape,
@@ -4308,19 +4404,19 @@ fn build_box_shadow_mask(
     (width, height): (usize, usize),
     radius: usize,
     inset: bool,
-    plan: ShadowRowPlan,
+    plan: ShadowMaskPlan,
     control: Option<&dyn RasterControl>,
 ) -> Option<BoxShadowCoverageMask> {
-    let height = plan.retained_height(height);
+    let (width, height) = plan.dimensions((width, height));
     let mut mask = vec![0_u8; width.checked_mul(height)?];
     for y in 0..height {
         if control.is_some_and(RasterControl::is_cancelled) {
             return None;
         }
-        let world_y = top + i64::try_from(plan.original_row(y)).unwrap_or(i64::MAX);
+        let world_y = top + i64::try_from(plan.rows.original_index(y)).unwrap_or(i64::MAX);
         let row = y * width;
         for x in 0..width {
-            let world_x = left + i64::try_from(x).unwrap_or(i64::MAX);
+            let world_x = left + i64::try_from(plan.columns.original_index(x)).unwrap_or(i64::MAX);
             let coverage = shape.coverage(world_x, world_y);
             let coverage = if inset { 1.0 - coverage } else { coverage };
             mask[row + x] = clamped_rounded_u8(coverage * 255.0);
@@ -4332,7 +4428,7 @@ fn build_box_shadow_mask(
     Some(BoxShadowCoverageMask {
         pixels: mask,
         width,
-        rows: plan,
+        plan,
     })
 }
 
@@ -4522,13 +4618,19 @@ fn paint_box_shadow(
                         usize::try_from(i64::from(first) - mask_left).ok(),
                         usize::try_from(i64::from(last) - mask_left).ok(),
                     )
-                    && let Some(source) = row.get(mask_start..mask_end)
+                    && mask_end <= mask_width
                     && let Some(dest_start) = surface.index(first, y)
                     && let Some(destination) = surface
                         .pixels
-                        .get_mut(dest_start..dest_start + source.len())
+                        .get_mut(dest_start..dest_start + mask_end - mask_start)
                 {
-                    paint_full_shadow_row(destination, source, table);
+                    paint_compact_shadow_row(
+                        destination,
+                        row,
+                        mask_start,
+                        mask.plan.columns,
+                        table,
+                    );
                     fast_range = (first, last);
                 }
             }
@@ -4539,7 +4641,7 @@ fn paint_box_shadow(
                 }
                 let Some(mask_alpha) = usize::try_from(mask_x)
                     .ok()
-                    .and_then(|mask_x| row.get(mask_x))
+                    .and_then(|mask_x| row.get(mask.plan.columns.retained_index(mask_x)))
                     .copied()
                 else {
                     continue;
@@ -9243,7 +9345,7 @@ mod tests {
 
     #[test]
     fn tall_shadow_compacted_rows_match_every_dense_blur_pixel() {
-        use super::{PreparedRoundedShape, ShadowRowPlan, build_box_shadow_mask};
+        use super::{PreparedRoundedShape, ShadowAxisPlan, ShadowMaskPlan, build_box_shadow_mask};
         for (x, y, w, h, top, bottom, radius) in [
             (10.25, 5.5, 85.75, 560.5, -8, 600, 1),
             (10.25, -115.25, 85.75, 560.5, -12, 310, 9),
@@ -9262,7 +9364,7 @@ mod tests {
             );
             let width = 150;
             let height = usize::try_from(bottom - top).unwrap();
-            let plan = ShadowRowPlan::for_shape(&shape, top, height, radius);
+            let plan = ShadowAxisPlan::for_rows(&shape, top, height, radius);
             if h > 110.0 {
                 assert!(plan.omitted > 0);
             }
@@ -9273,7 +9375,7 @@ mod tests {
                     (width, height),
                     radius,
                     inset,
-                    ShadowRowPlan::default(),
+                    ShadowMaskPlan::default(),
                     None,
                 )
                 .unwrap();
@@ -9283,11 +9385,14 @@ mod tests {
                     (width, height),
                     radius,
                     inset,
-                    plan,
+                    ShadowMaskPlan {
+                        rows: plan,
+                        columns: ShadowAxisPlan::default(),
+                    },
                     None,
                 )
                 .unwrap();
-                assert_eq!(compact.len(), width * plan.retained_height(height));
+                assert_eq!(compact.len(), width * plan.retained_length(height));
                 for row in 0..height {
                     assert_eq!(
                         compact.row(row),
