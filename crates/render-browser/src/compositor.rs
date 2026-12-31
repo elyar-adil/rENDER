@@ -110,9 +110,10 @@ pub fn shared_presenter() -> SharedPresenter {
 /// state that already belongs to the page.
 #[derive(Clone, Debug)]
 pub struct CompositorScroll {
-    pub compositor: Arc<CompositorCache>,
-    /// The same accepted physical paint scene and background as these bands.
-    /// Only needed when a fractional physical scroll cannot replay bands exactly.
+    /// Retained bands, when the accepted scene permits independent layering.
+    pub compositor: Option<Arc<CompositorCache>>,
+    /// Accepted physical scene and background. Required for fractional
+    /// scrolls and for complex scenes with no safe retained layer extraction.
     pub exact_scene: Option<(Arc<PaintScene>, Color)>,
     pub images: ImageResources,
     pub content_height: f32,
@@ -203,13 +204,23 @@ where
                     "non-finite physical scroll offset".to_owned(),
                 ));
             }
-            let output = if origin.x.fract() != 0.0 || origin.y.fract() != 0.0 {
-                // Bands are anchored to whole physical pixels. Resampling them
-                // at a fractional offset changes glyph, clip and edge coverage.
-                // Replay the already accepted physical scene on the exact CPU
-                // grid, on this same dedicated worker, without revisiting layout.
+            let output = if let Some(compositor) = compositor.as_ref()
+                && origin.x.fract() == 0.0
+                && origin.y.fract() == 0.0
+            {
+                compositor.render(
+                    origin,
+                    fonts.as_ref() as &dyn GlyphMaskProvider,
+                    Some(&images),
+                    Some(control),
+                )
+            } else {
+                // Fractional offsets and complex scenes without extractable
+                // bands both replay the exact accepted physical scene. The
+                // scroll worker stays independent of any pending restyle or
+                // layout; never substitute stale/incomplete pixels.
                 let (scene, background) = exact_scene.as_ref().ok_or_else(|| {
-                    RenderFailure::Task("fractional scroll has no accepted paint scene".to_owned())
+                    RenderFailure::Task("exact scroll has no accepted paint scene".to_owned())
                 })?;
                 CpuRasterizer
                     .rasterize_request(
@@ -219,13 +230,6 @@ where
                         control,
                     )
                     .map_err(|_| RenderFailure::Cancelled)?
-            } else {
-                compositor.render(
-                    origin,
-                    fonts.as_ref() as &dyn GlyphMaskProvider,
-                    Some(&images),
-                    Some(control),
-                )
             };
             cancellation.check()?;
             #[cfg(test)]
@@ -499,7 +503,7 @@ mod tests {
                     identity: identity(generation, scroll_y),
                     source_snapshot: Arc::from("fixture"),
                     payload: CompositorScroll {
-                        compositor: Arc::clone(&cache),
+                        compositor: Some(Arc::clone(&cache)),
                         exact_scene: None,
                         images: ImageResources::default(),
                         content_height: 160.0,
@@ -596,7 +600,7 @@ mod tests {
                 identity: job_identity,
                 source_snapshot: Arc::from("neutral-cancel-probe"),
                 payload: CompositorScroll {
-                    compositor: compositor(),
+                    compositor: Some(compositor()),
                     exact_scene: None,
                     images: ImageResources::default(),
                     content_height: 160.0,

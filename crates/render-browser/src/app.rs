@@ -936,7 +936,7 @@ impl BrowserApp {
             && prefer_retained_raster
             && page.viewport == viewport
             && page.style_batch.is_none()
-            && page.compositor.is_some()
+            && (page.compositor.is_some() || page.paint_scene.is_some())
             // The selection overlay is painted by `compose_frame`, after the
             // page surface. A compositor frame presents the page surface
             // alone, so selecting text while scrolling must fall back to the
@@ -998,11 +998,7 @@ impl BrowserApp {
         };
         if can_composite {
             let payload = CompositorScroll {
-                compositor: Arc::clone(
-                    page.compositor
-                        .as_ref()
-                        .expect("retained compositor was checked"),
-                ),
+                compositor: page.compositor.clone(),
                 exact_scene: page
                     .paint_scene
                     .as_ref()
@@ -7444,7 +7440,9 @@ impl BrowserApp {
         true
     }
 
-    /// Whether a scroll frame for `id` can be composed from retained layers.
+    /// Whether a scroll frame for `id` can use the independent scroll worker.
+    /// Complex scenes may replay their exact accepted display list instead
+    /// of waiting behind the concurrent styled frame.
     ///
     /// This mirrors the compositor branch of [`Self::schedule_page_render`]
     /// so scroll handling can decide between composing and a full restyle
@@ -7454,7 +7452,7 @@ impl BrowserApp {
             && self.pages.get(&id).is_some_and(|page| {
                 page.viewport == viewport
                     && page.style_batch.is_none()
-                    && page.compositor.is_some()
+                    && (page.compositor.is_some() || page.paint_scene.is_some())
                     && !page.has_page_selection()
             })
     }
