@@ -1529,12 +1529,37 @@ fn cascade_element_with_origins_impl(
         }
     }
 
-    CascadedStyle {
-        properties: candidates
-            .into_iter()
-            .filter_map(|(property, candidates)| select_cascaded_candidate(property, candidates))
-            .collect(),
+    let mut properties: BTreeMap<_, _> = candidates
+        .into_iter()
+        .filter_map(|(property, candidates)| select_cascaded_candidate(property, candidates))
+        .collect();
+    // The built-in button's inline-flex and centering rules simulate its
+    // native anonymous content box. If a document selects its own display,
+    // that native alignment must not leak into the author's flex/grid
+    // container (where unspecified alignment means the ordinary initial
+    // value). Preserve explicit author alignment, including CSS-wide
+    // keywords and revert, and do not change untouched native controls.
+    if context.pseudo_element.is_none()
+        && properties
+            .get("display")
+            .is_some_and(CascadedValue::is_authored)
+        && matches!(
+            dom.node(element).map(Node::kind),
+            Some(NodeKind::Element(data))
+                if data.namespace == render_dom::Namespace::Html && data.local_name == "button"
+        )
+    {
+        for name in ["align-items", "justify-content"] {
+            if properties.get(name).is_some_and(|value| {
+                value.origin == CascadeOrigin::UserAgent
+                    && !value.is_authored()
+                    && value.value == "center"
+            }) {
+                properties.remove(name);
+            }
+        }
     }
+    CascadedStyle { properties }
 }
 
 pub fn media_query_list_matches(query: &str, context: &MatchContext) -> bool {
@@ -3918,6 +3943,59 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn author_button_display_does_not_inherit_native_alignment() {
+        let mut dom = render_dom::Dom::new();
+        let button = dom.create_element("button");
+        dom.append_child(dom.document(), button).unwrap();
+        let ua = parse_stylesheet(
+            "button{display:inline-flex;align-items:center;justify-content:center}",
+        );
+        for (css, expected_justify, expected_align) in [
+            ("", Some("center"), Some("center")),
+            ("button{display:flex}", None, None),
+            (
+                "button{display:inline-flex;align-items:center}",
+                None,
+                Some("center"),
+            ),
+            (
+                "button{display:var(--mode);--mode:flex;justify-content:end}",
+                Some("end"),
+                None,
+            ),
+            (
+                "button{display:grid;justify-content:initial}",
+                Some("initial"),
+                None,
+            ),
+            ("button{display:revert}", Some("center"), Some("center")),
+        ] {
+            let author = parse_stylesheet(css);
+            let sources = [
+                CascadeInput {
+                    sheet: &ua,
+                    origin: CascadeOrigin::UserAgent,
+                },
+                CascadeInput {
+                    sheet: &author,
+                    origin: CascadeOrigin::Author,
+                },
+            ];
+            let style = cascade_element(&dom, button, &sources, &MatchContext::default());
+            assert_eq!(
+                style.get("justify-content").map(|v| v.value.as_str()),
+                expected_justify,
+                "{css}"
+            );
+            assert_eq!(
+                style.get("align-items").map(|v| v.value.as_str()),
+                expected_align,
+                "{css}"
+            );
         }
     }
 

@@ -11,7 +11,7 @@ use super::display_list::{
 use super::sticky::sticky_geometry_displacement;
 use crate::css::computed::ComputedStyle;
 use crate::css::container::{ContainerContext, container_geometry_for_style};
-use crate::css::properties::{IndividualTranslate, Position, TypedPropertyValue};
+use crate::css::properties::{IndividualTranslate, Position, TransformList, TypedPropertyValue};
 use crate::dom::{Dom, NodeId};
 use crate::layout::{
     FormattingTree, FragmentId, FragmentKind, FragmentTree, PhysicalPoint, StickyConstraint,
@@ -29,13 +29,13 @@ struct Placement {
     sticky: Option<usize>,
     scroll: Option<usize>,
     transform: Option<usize>,
-    individual: bool,
+    affine: bool,
 }
 
 /// Geometry scopes are composed in paint order. In particular, ancestor
 /// transforms precede child transforms and an element's scroll translation
-/// is inside its own transform. Only individually translated subtrees use
-/// this projection; legacy unrelated geometry remains unchanged.
+/// is inside its own transform. Transformed subtrees share this projection
+/// with paint; unrelated geometry remains on the ordinary fast path.
 #[derive(Clone, Copy, Debug)]
 enum GeometryTransform {
     Affine(Transform2D),
@@ -188,7 +188,7 @@ impl ViewportGeometryProjection for Projection {
             .filter_map(|(&node, boxes)| {
                 let mut rects = boxes.iter().map(|item| {
                     let mut rect = item.border;
-                    if item.placement.individual {
+                    if item.placement.affine {
                         if let Some(index) = item.placement.transform {
                             rect = transformed_rect(rect, matrices[index]);
                         }
@@ -213,7 +213,7 @@ impl ViewportGeometryProjection for Projection {
                     border,
                     hit_clip: boxes.first().and_then(|item| {
                         item.placement.scroll.map(|index| {
-                            if item.placement.individual {
+                            if item.placement.affine {
                                 transformed_scroll_clips[index]
                             } else {
                                 scroll_clips[index]
@@ -260,6 +260,18 @@ fn push_transform(
     index
 }
 
+fn has_affine_transform(style: &ComputedStyle) -> bool {
+    matches!(
+        style.typed("translate"),
+        Some(TypedPropertyValue::Translate(IndividualTranslate::Offset(
+            ..
+        )))
+    ) || matches!(
+        style.typed("transform"),
+        Some(TypedPropertyValue::Transform(TransformList(functions))) if !functions.is_empty()
+    )
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "the build pass maps fragment ancestry, transform scopes, and scroll ownership as one consistent projection"
@@ -270,15 +282,8 @@ pub(crate) fn build(
     styles: &BTreeMap<NodeId, ComputedStyle>,
     fragments: &FragmentTree,
 ) -> Option<Arc<dyn ViewportGeometryProjection>> {
-    let uses_translate = styles.values().any(|style| {
-        matches!(
-            style.typed("translate"),
-            Some(TypedPropertyValue::Translate(IndividualTranslate::Offset(
-                ..
-            )))
-        )
-    });
-    if !uses_translate
+    let uses_affine = styles.values().any(has_affine_transform);
+    if !uses_affine
         && fragments.sticky_fragments().next().is_none()
         && fragments.scrollports().all(|(_, p)| !p.clips_content)
         && !styles.values().any(|style| {
@@ -293,7 +298,7 @@ pub(crate) fn build(
     let mut sticky = Vec::new();
     let mut scroll = Vec::new();
     let mut transforms = Vec::new();
-    let containers = uses_translate.then(|| {
+    let containers = uses_affine.then(|| {
         let mut containers = BTreeMap::new();
         for fragment in fragments.iter() {
             if let (Some(source), FragmentKind::Box(geometry)) = (fragment.source, &fragment.kind)
@@ -336,14 +341,14 @@ pub(crate) fn build(
         } else {
             inherited.transform
         };
-        let mut individual = !fixed_viewport && inherited.individual;
+        let mut affine = !fixed_viewport && inherited.affine;
         let sticky_index = if let Some(constraint) = fragments.sticky_constraint(id) {
             let index = sticky.len();
             sticky.push(StickyStep {
                 parent: inherited.sticky,
                 constraint: *constraint,
             });
-            if uses_translate {
+            if uses_affine {
                 chain = Some(push_transform(
                     &mut transforms,
                     chain,
@@ -359,16 +364,11 @@ pub(crate) fn build(
         } else {
             inherited.scroll
         };
-        if uses_translate
+        if uses_affine
             && let (FragmentKind::Box(geometry), Some(source), Some(style)) =
                 (&fragment.kind, fragment.source, style)
         {
-            individual |= matches!(
-                style.typed("translate"),
-                Some(TypedPropertyValue::Translate(IndividualTranslate::Offset(
-                    ..
-                )))
-            );
+            affine |= has_affine_transform(style);
             if let Some(matrix) = used_fragment_transform(
                 style,
                 geometry.border_rect(),
@@ -389,13 +389,13 @@ pub(crate) fn build(
             sticky: sticky_index,
             scroll: scroll_index,
             transform: chain,
-            individual,
+            affine,
         };
         if matches!(fragment.kind, FragmentKind::Box(_))
             && (space == PaintCoordinateSpace::Viewport
                 || sticky_index.is_some()
                 || scroll_index.is_some()
-                || individual)
+                || affine)
             && let Some(source) = fragment.source
         {
             affected.insert(source.as_u64());
@@ -420,7 +420,7 @@ pub(crate) fn build(
                     space,
                     transform: chain,
                 });
-                if uses_translate {
+                if uses_affine {
                     child_placement.transform = Some(push_transform(
                         &mut transforms,
                         chain,
@@ -485,6 +485,71 @@ mod tests {
     use crate::document::{Document, DocumentBackends, DocumentRenderOptions};
     use crate::layout::SimpleTextMeasurer;
     use crate::paint::{NoGlyphMasks, ReferenceTextShaper};
+
+    #[test]
+    fn ordinary_transform_projects_client_rects_and_descendants() {
+        let document = Document::parse(
+            r"<!doctype html><style>
+html,body{margin:0}body{height:1600px}
+#host{position:absolute;left:200px;top:100px;width:100px;height:60px;
+      transform:translate(-50%,10px) scale(2);transform-origin:0 0}
+#child{position:absolute;left:20px;top:10px;width:20px;height:10px}
+#contained-fixed{position:fixed;left:5px;top:7px;width:10px;height:10px}
+#viewport-fixed{position:fixed;left:12px;top:8px;width:10px;height:10px}
+</style><div id=host><div id=child></div><div id=contained-fixed></div></div>
+<div id=viewport-fixed></div>",
+        );
+        let output = document.render(
+            DocumentRenderOptions::default(),
+            DocumentBackends {
+                text_measurer: &SimpleTextMeasurer,
+                text_shaper: &ReferenceTextShaper,
+                glyph_masks: &NoGlyphMasks,
+                font_face_installer: None,
+            },
+        );
+        let projection = build(
+            document.dom(),
+            &output.formatting,
+            &output.styles,
+            &output.layout.fragments,
+        )
+        .expect("ordinary transform needs viewport geometry");
+        let by_id = |name: &str| -> u64 {
+            output
+                .layout
+                .fragments
+                .reachable_fragments()
+                .filter_map(|fragment| fragment.source)
+                .find(|node| document.dom().attribute(*node, "id").ok().flatten() == Some(name))
+                .unwrap()
+                .as_u64()
+        };
+        for y in [0.0, 80.0] {
+            let projected = projection.project(ElementRect {
+                y,
+                width: 800.0,
+                height: 600.0,
+                ..ElementRect::default()
+            });
+            for (name, expected) in [
+                ("host", [150.0, 110.0 - y, 200.0, 120.0]),
+                ("child", [190.0, 130.0 - y, 40.0, 20.0]),
+                ("contained-fixed", [160.0, 124.0 - y, 20.0, 20.0]),
+                ("viewport-fixed", [12.0, 8.0, 10.0, 10.0]),
+            ] {
+                let rect = projected[&by_id(name)].border;
+                assert_eq!(
+                    [rect.x, rect.y, rect.width, rect.height],
+                    expected,
+                    "{name}"
+                );
+            }
+        }
+        let raw = crate::document::element_metrics_from_layout(&output.layout.fragments);
+        assert_eq!(raw[&by_id("host")].border.x, 200.0);
+        assert_eq!(raw[&by_id("host")].border.width, 100.0);
+    }
 
     #[test]
     fn individual_translate_projects_border_box_and_nested_transform_order() {

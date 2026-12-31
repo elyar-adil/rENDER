@@ -115,6 +115,7 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Option<Cli
     let mut out = None;
     let mut dump_dom = None;
     let mut print_health = false;
+    let mut client_geometry = false;
     let mut health_out = None;
     let mut fail_on_timeout = false;
     let mut positional = None;
@@ -145,6 +146,7 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Option<Cli
                 dump_dom = Some(PathBuf::from(next_value(&mut arguments, "--dump-dom")?));
             }
             "--print-health" => print_health = true,
+            "--client-geometry" => client_geometry = true,
             "--health" => {
                 health_out = Some(PathBuf::from(next_value(&mut arguments, "--health")?));
             }
@@ -188,6 +190,7 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Option<Cli
             wait,
             proxy,
             dump_dom: dump_dom.is_some(),
+            client_geometry,
         },
         out,
         dump_dom,
@@ -249,7 +252,7 @@ fn print_usage() {
     println!(
         "Usage: render-headless --url URL [--out PATH] [--width N] [--height N] [--dpr N] \
 [--wait-ms N] [--proxy ADDR] [--dump-dom PATH] [--print-health] [--health PATH]\n\
-[--fail-on-timeout]\n\n\
+[--fail-on-timeout] [--client-geometry]\n\n\
 Loads an http, https or file page without opening any window or graphics surface,\n\
 runs its scripts and external resources, and renders at width*dpr by height*dpr.\n\
 Choose at least one of --out, --dump-dom, --print-health or --health.\n\
@@ -264,6 +267,7 @@ Choose at least one of --out, --dump-dom, --print-health or --health.\n\
   --dump-dom PATH    write the final serialized DOM\n\
   --print-health     print one JSON object with counters and element geometry\n\
   --health PATH      write the health JSON object to PATH\n\
+  --client-geometry  report viewport CSSOM client rectangles instead of raw layout boxes\n\
   --fail-on-timeout  return a non-zero status when settlement times out\n\
 \n\
 No window is created. Output is entirely offscreen."

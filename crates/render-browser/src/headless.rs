@@ -116,6 +116,8 @@ pub struct HeadlessOptions {
     pub proxy: Option<String>,
     /// Retain the serialized DOM in the report.
     pub dump_dom: bool,
+    /// Report viewport-projected CSSOM client rectangles instead of raw layout boxes.
+    pub client_geometry: bool,
 }
 
 impl Default for HeadlessOptions {
@@ -128,6 +130,7 @@ impl Default for HeadlessOptions {
             wait: Duration::from_secs(10),
             proxy: None,
             dump_dom: false,
+            client_geometry: false,
         }
     }
 }
@@ -139,6 +142,8 @@ pub struct HeadlessGeometry {
     pub tag: String,
     pub id: Option<String>,
     pub class: Option<String>,
+    /// Zero-based element-only ordinal path; included in client diagnostics.
+    pub dom_path: Option<Vec<usize>>,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -183,6 +188,8 @@ pub struct HeadlessReport {
     /// Final composited raster, already scaled by the device pixel ratio.
     pub surface: Surface,
     pub geometry: Vec<HeadlessGeometry>,
+    /// Whether geometry is viewport-relative, including CSS transforms.
+    pub client_geometry: bool,
     /// Serialized DOM when [`HeadlessOptions::dump_dom`] was set.
     pub dom_html: Option<String>,
 }
@@ -239,7 +246,7 @@ impl HeadlessReport {
             let _ = write!(
                 json,
                 "{{\"node\":{},\"tag\":{},\"id\":{},\"class\":{},\
-                 \"x\":{:.3},\"y\":{:.3},\"width\":{:.3},\"height\":{:.3}}}",
+                 \"x\":{:.3},\"y\":{:.3},\"width\":{:.3},\"height\":{:.3}",
                 item.node,
                 json_string(&item.tag),
                 item.id
@@ -253,8 +260,23 @@ impl HeadlessReport {
                 item.width,
                 item.height,
             );
+            if let Some(path) = &item.dom_path {
+                json.push_str(",\"dom_path\":[");
+                for (index, ordinal) in path.iter().enumerate() {
+                    if index > 0 {
+                        json.push(',');
+                    }
+                    let _ = write!(json, "{ordinal}");
+                }
+                json.push(']');
+            }
+            json.push('}');
         }
-        json.push_str("]}");
+        json.push(']');
+        if self.client_geometry {
+            json.push_str(",\"geometry_space\":\"client\"");
+        }
+        json.push('}');
         json
     }
 }
@@ -651,10 +673,12 @@ impl HeadlessSession {
             let dom = self.page.document().dom();
             render_core::html::serialize_html_node(dom, dom.document())
         });
+        let geometry = self.geometry_json(&output);
         Ok(HeadlessReport {
             health,
             surface: output.raster.surface,
-            geometry: self.geometry_json(),
+            geometry,
+            client_geometry: self.options.client_geometry,
             dom_html,
         })
     }
@@ -2297,13 +2321,51 @@ impl HeadlessSession {
         }
     }
 
-    fn geometry_json(&self) -> Vec<HeadlessGeometry> {
+    fn geometry_json(
+        &self,
+        output: &render_core::document::DocumentRenderOutput,
+    ) -> Vec<HeadlessGeometry> {
         const MAX_GEOMETRY_ENTRIES: usize = 2_000;
         let dom = self.page.document().dom();
+        // Use precisely the projection installed in CSSOM View. Raw layout
+        // coordinates are intentionally still the default health format, but
+        // are not equivalent to getBoundingClientRect on a transformed,
+        // fixed, sticky or scrolled element.
+        let origin = output.paint_viewport_origin;
+        let viewport = ElementRect {
+            x: origin.x,
+            y: origin.y,
+            width: self.options.viewport_width as f32,
+            height: self.options.viewport_height as f32,
+        };
+        let projected = self.options.client_geometry.then(|| {
+            render_core::document::viewport_geometry_projection(
+                dom,
+                &output.formatting,
+                &output.styles,
+                &output.layout.fragments,
+            )
+            .map(|projection| {
+                projection
+                    .project_with_scroll(viewport, self.page.runtime().element_scroll_offsets())
+            })
+            .unwrap_or_default()
+        });
         self.last_geometry
             .iter()
             .take(MAX_GEOMETRY_ENTRIES)
-            .filter_map(|(node, rect)| {
+            .filter_map(|(node, raw)| {
+                let mut rect = *raw;
+                if let Some(projected) = &projected {
+                    rect = projected.get(node).map_or_else(
+                        || ElementRect {
+                            x: raw.x - origin.x,
+                            y: raw.y - origin.y,
+                            ..*raw
+                        },
+                        |metrics| metrics.border,
+                    );
+                }
                 let node_id = NodeId::from_u64(*node);
                 let candidate = dom.node(node_id)?;
                 let NodeKind::Element(element) = candidate.kind() else {
@@ -2322,6 +2384,11 @@ impl HeadlessSession {
                         .ok()
                         .flatten()
                         .map(str::to_owned),
+                    dom_path: self
+                        .options
+                        .client_geometry
+                        .then(|| element_ordinal_path(dom, node_id))
+                        .flatten(),
                     x: rect.x,
                     y: rect.y,
                     width: rect.width,
@@ -2330,6 +2397,31 @@ impl HeadlessSession {
             })
             .collect()
     }
+}
+
+/// The browser oracle can construct this same path using element.children.
+/// Keep this optional: unlike class/id matching, it distinguishes repeated
+/// list items and does not require changing the test document.
+fn element_ordinal_path(dom: &render_core::dom::Dom, node: NodeId) -> Option<Vec<usize>> {
+    let mut path = Vec::new();
+    let mut current = node;
+    while let Some(parent) = dom.parent(current) {
+        let ordinal = dom
+            .children(parent)?
+            .iter()
+            .filter(|&&child| {
+                dom.node(child)
+                    .is_some_and(|n| matches!(n.kind(), NodeKind::Element(_)))
+            })
+            .position(|&child| child == current)?;
+        path.push(ordinal);
+        current = parent;
+    }
+    if current != dom.document() {
+        return None;
+    }
+    path.reverse();
+    Some(path)
 }
 
 type ScriptOrigin = (NodeId, usize, Option<Url>);
