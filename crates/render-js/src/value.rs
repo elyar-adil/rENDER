@@ -15412,8 +15412,10 @@ impl Realm {
         let length = length as f64;
         let [length, name] = Self::callable_slots(name, length);
         let target = &mut self.objects[object.0].properties;
-        target.insert("name", name);
+        // CreateBuiltinFunction sets the length before the name. Preserve
+        // that insertion order for ordinary own-key enumeration.
         target.insert("length", length);
+        target.insert("name", name);
     }
 
     /// A standalone native function object (used to build callables that

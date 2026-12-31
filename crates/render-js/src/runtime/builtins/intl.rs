@@ -4746,6 +4746,20 @@ mod tests {
     }
 
     #[test]
+    fn builtin_formatter_metadata_has_standard_own_key_order() {
+        assert_eq!(
+            ok(
+                "let functions=[new Intl.NumberFormat().format,new Intl.DateTimeFormat().format,new Intl.Collator().compare,Object.getOwnPropertyDescriptor(Intl.NumberFormat.prototype,'format').get,Temporal.PlainDate.prototype.add];functions.map(f=>Reflect.ownKeys(f).join(',')).join('|')"
+            ),
+            "length,name|length,name|length,name|length,name|length,name"
+        );
+        assert_eq!(
+            ok("Object.getOwnPropertyNames(Intl.NumberFormat).slice(0,2).join(',')"),
+            "length,name"
+        );
+    }
+
+    #[test]
     fn number_range_exact_endpoints_and_localized_shared_affixes() {
         assert_eq!(
             ok(
