@@ -124,3 +124,82 @@ fn prepared_clip_matches_frozen_subpixel_samples() {
     }
     eprintln!("PREPARED_CLIP_EXACT {count} cells");
 }
+
+fn prior_rounded_rect_cell_coverage(rect: PhysicalRect, radii: CornerRadii, x: u32, y: u32) -> f32 {
+    if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+        return 0.0;
+    }
+    let radius = max_corner_radius(radii);
+    if radius <= 0.0 {
+        return rect_cell_coverage(rect, x, y);
+    }
+    if cell_inside_inset(rect, radius, x, y) {
+        return 1.0;
+    }
+    if cell_outside(rect, x, y) {
+        return 0.0;
+    }
+    let radii = normalize_radii(radii, rect);
+    let x_origin = u32_to_f32(x);
+    let y_origin = u32_to_f32(y);
+    let mut covered = 0_u32;
+    for sample_y in CELL_SAMPLES {
+        for sample_x in CELL_SAMPLES {
+            if point_in_normalized_rounded_rect(
+                rect,
+                radii,
+                PhysicalPoint {
+                    x: x_origin + sample_x,
+                    y: y_origin + sample_y,
+                },
+            ) {
+                covered += 1;
+            }
+        }
+    }
+    u32_to_f32(covered) / 16.0
+}
+
+#[test]
+fn cached_rounded_cell_matches_prior_fractional_and_straight_edges() {
+    let mut checked = 0;
+    for base in [0, 101, 2_097_149, 4_194_301, 8_388_603] {
+        for offset in [0.0, 0.125, 0.375, 0.75] {
+            let rect = PhysicalRect::new(base as f32 + offset, base as f32 + 0.375, 67.5, 31.25);
+            let outer_rect = PhysicalRect::new(base as f32 + 1.25, base as f32 + 2.5, 65.5, 31.0);
+            for radius in [0.0, 0.25, 5.0, 13.0, 70.0] {
+                let radii = CornerRadii {
+                    top_left: radius,
+                    top_right: radius * 0.5,
+                    bottom_right: radius * 0.25,
+                    bottom_left: radius * 2.0,
+                };
+                let rounded = ClipShape::RoundedRect { rect, radii };
+                let clip = composite_clip_region(&[ClipShape::Rect(outer_rect), rounded]).unwrap();
+                let prepared = PreparedRoundedCell::new(rect, radii);
+                let rect_clip = RectCellClip {
+                    left: outer_rect.origin.x,
+                    top: outer_rect.origin.y,
+                    right: outer_rect.right(),
+                    bottom: outer_rect.bottom(),
+                };
+                for y in base..base + 34 {
+                    for x in base..base + 70 {
+                        let old = prior_rounded_rect_cell_coverage(rect, radii, x, y);
+                        assert_eq!(prepared.coverage(x, y), old);
+                        let prior_mixed = match rect_clip.relation(x, y) {
+                            CellRelation::Outside => 0.0,
+                            CellRelation::Inside => old,
+                            CellRelation::Partial => {
+                                frozen_clip_coverage(&clip, x as f32 + 0.5, y as f32 + 0.5)
+                            }
+                        };
+                        assert_eq!(pixel_coverage(Some(&clip), None, x, y), prior_mixed);
+                        checked += 1;
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("CACHED_ROUNDED_EXACT {checked} cells");
+}

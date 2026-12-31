@@ -1701,6 +1701,7 @@ struct ClipRegion {
     shapes: [ClipShape; MAX_CLIP_SHAPES],
     normalized_radii: [CornerRadii; MAX_CLIP_SHAPES],
     shape_count: usize,
+    reduction: Option<ClipCellReduction>,
 }
 
 const MAX_CLIP_SHAPES: usize = 16;
@@ -1709,7 +1710,7 @@ const MAX_CLIP_SHAPES: usize = 16;
 const MAX_POOLED_LAYERS: usize = 4;
 
 impl ClipRegion {
-    const fn rect(rect: PhysicalRect) -> Self {
+    fn rect(rect: PhysicalRect) -> Self {
         Self {
             rect,
             shapes: [ClipShape::Rect(rect); MAX_CLIP_SHAPES],
@@ -1720,7 +1721,20 @@ impl ClipRegion {
                 bottom_left: 0.0,
             }; MAX_CLIP_SHAPES],
             shape_count: 1,
+            reduction: Some(ClipCellReduction {
+                rects: RectCellClip {
+                    left: f32::MIN.max(rect.origin.x),
+                    top: f32::MIN.max(rect.origin.y),
+                    right: f32::MAX.min(rect.right()),
+                    bottom: f32::MAX.min(rect.bottom()),
+                },
+                rounded: None,
+            }),
         }
+    }
+
+    fn update_reduction(&mut self) {
+        self.reduction = ClipCellReduction::from_shapes(self);
     }
 
     fn set_shape(&mut self, index: usize, shape: ClipShape) {
@@ -1728,6 +1742,8 @@ impl ClipRegion {
         if let ClipShape::RoundedRect { rect, radii } = shape {
             self.normalized_radii[index] = normalize_radii(radii, rect);
         }
+        self.shape_count = self.shape_count.max(index + 1);
+        self.update_reduction();
     }
 }
 
@@ -3030,13 +3046,9 @@ fn combine_clip(first: Option<&ClipRegion>, second: &ClipRegion) -> Option<ClipR
         .copied()
         .unwrap_or_else(|| ClipRegion::rect(second.rect));
     if first.is_none() {
-        combined.shapes[0] = second.shapes[0];
-        combined.normalized_radii[0] = second.normalized_radii[0];
-        combined.shape_count = 1;
+        combined.set_shape(0, second.shapes[0]);
     } else if combined.shape_count < MAX_CLIP_SHAPES {
-        combined.shapes[combined.shape_count] = second.shapes[0];
-        combined.normalized_radii[combined.shape_count] = second.normalized_radii[0];
-        combined.shape_count += 1;
+        combined.set_shape(combined.shape_count, second.shapes[0]);
     }
     combined.rect = rect;
     Some(combined)
@@ -3289,7 +3301,7 @@ fn point_in_clip_polygon(
 /// tests of [`clip_coverage`] into four comparisons. Paint loops reduce the
 /// clip once per call and answer every pixel from these bounds, so the
 /// reduction is not repeated for each of a surface's pixels.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct RectCellClip {
     left: f32,
     top: f32,
@@ -3300,29 +3312,8 @@ struct RectCellClip {
 impl RectCellClip {
     /// The reduction of `clip`, or `None` when a rounded shape needs sampling.
     fn of(clip: &ClipRegion) -> Option<Self> {
-        let shapes = &clip.shapes[..clip.shape_count];
-        if !shapes
-            .iter()
-            .all(|shape| matches!(shape, ClipShape::Rect(_)))
-        {
-            return None;
-        }
-        let mut bounds = Self {
-            left: f32::MIN,
-            top: f32::MIN,
-            right: f32::MAX,
-            bottom: f32::MAX,
-        };
-        for shape in shapes {
-            let ClipShape::Rect(rect) = *shape else {
-                unreachable!("the all-rect guard was just checked");
-            };
-            bounds.left = bounds.left.max(rect.origin.x);
-            bounds.right = bounds.right.min(rect.right());
-            bounds.top = bounds.top.max(rect.origin.y);
-            bounds.bottom = bounds.bottom.min(rect.bottom());
-        }
-        Some(bounds)
+        let reduced = clip.reduction?;
+        reduced.rounded.is_none().then_some(reduced.rects)
     }
 
     /// The coverage [`clip_coverage`] gives the centre of pixel `(x, y)`.
@@ -3379,35 +3370,47 @@ fn clip_shapes_are_rects_or_rounded(clip: &ClipRegion) -> bool {
         .all(|shape| matches!(shape, ClipShape::Rect(_) | ClipShape::RoundedRect { .. }))
 }
 
-fn mixed_clip_reduction(
-    clip: &ClipRegion,
-) -> Option<(RectCellClip, Option<(PhysicalRect, CornerRadii)>)> {
-    let shapes = &clip.shapes[..clip.shape_count];
-    let mut bounds = RectCellClip {
-        left: f32::MIN,
-        top: f32::MIN,
-        right: f32::MAX,
-        bottom: f32::MAX,
-    };
-    let mut rounded = None;
-    for shape in shapes {
-        match shape {
-            ClipShape::Rect(rect) => {
-                bounds.left = bounds.left.max(rect.origin.x);
-                bounds.right = bounds.right.min(rect.right());
-                bounds.top = bounds.top.max(rect.origin.y);
-                bounds.bottom = bounds.bottom.min(rect.bottom());
-            }
-            ClipShape::RoundedRect { rect, radii } => {
-                if rounded.is_some() {
-                    return None;
+/// Precompute the common clip conjunction once, at the clip-stack boundary,
+/// rather than walking the clip shapes and normalizing radii for each pixel.
+#[derive(Clone, Copy, Debug)]
+struct ClipCellReduction {
+    rects: RectCellClip,
+    rounded: Option<PreparedRoundedCell>,
+}
+
+impl ClipCellReduction {
+    fn from_shapes(clip: &ClipRegion) -> Option<Self> {
+        let mut rects = RectCellClip {
+            left: f32::MIN,
+            top: f32::MIN,
+            right: f32::MAX,
+            bottom: f32::MAX,
+        };
+        let mut rounded = None;
+        for (index, shape) in clip.shapes[..clip.shape_count].iter().enumerate() {
+            match *shape {
+                ClipShape::Rect(rect) => {
+                    rects.left = rects.left.max(rect.origin.x);
+                    rects.right = rects.right.min(rect.right());
+                    rects.top = rects.top.max(rect.origin.y);
+                    rects.bottom = rects.bottom.min(rect.bottom());
                 }
-                rounded = Some((*rect, *radii));
+                ClipShape::RoundedRect { rect, radii } => {
+                    if rounded.is_some() {
+                        return None;
+                    }
+                    rounded = Some(PreparedRoundedCell {
+                        rect,
+                        radii: clip.normalized_radii[index],
+                        radius: max_corner_radius(clip.normalized_radii[index]),
+                        original_radius: max_corner_radius(radii),
+                    });
+                }
+                _ => return None,
             }
-            _ => return None,
         }
+        Some(Self { rects, rounded })
     }
-    Some((bounds, rounded))
 }
 
 /// The pixel cell the centre sample `index + 0.5` floors into, as a float.
@@ -3433,11 +3436,15 @@ fn pixel_coverage(clip: Option<&ClipRegion>, rect: Option<RectCellClip>, x: u32,
             // common clip for a card or a carousel slide inside the viewport.
             // Cells wholly inside the rectangles take the rounded rectangle's
             // own reduction; only its edge band is sampled.
-            if let Some((bounds, Some((rounded, radii)))) = mixed_clip_reduction(clip) {
-                match bounds.relation(x, y) {
+            if let Some(ClipCellReduction {
+                rects,
+                rounded: Some(rounded),
+            }) = clip.reduction
+            {
+                match rects.relation(x, y) {
                     CellRelation::Outside => return 0.0,
                     CellRelation::Inside => {
-                        return rounded_rect_cell_coverage(rounded, radii, x, y);
+                        return rounded.coverage(x, y);
                     }
                     CellRelation::Partial => {}
                 }
@@ -3608,39 +3615,82 @@ fn cell_outside(rect: PhysicalRect, x: u32, y: u32) -> bool {
 /// A cell outside the corner bands is an axis-aligned rectangle test, which
 /// factors into eight comparisons. Only the few cells that straddle a corner
 /// arc pay for point sampling.
-fn rounded_rect_cell_coverage(rect: PhysicalRect, radii: CornerRadii, x: u32, y: u32) -> f32 {
-    if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
-        return 0.0;
-    }
-    let radius = max_corner_radius(radii);
-    if radius <= 0.0 {
-        return rect_cell_coverage(rect, x, y);
-    }
-    if cell_inside_inset(rect, radius, x, y) {
-        return 1.0;
-    }
-    if cell_outside(rect, x, y) {
-        return 0.0;
-    }
-    let radii = normalize_radii(radii, rect);
-    let x_origin = u32_to_f32(x);
-    let y_origin = u32_to_f32(y);
-    let mut covered = 0_u32;
-    for sample_y in CELL_SAMPLES {
-        for sample_x in CELL_SAMPLES {
-            if point_in_normalized_rounded_rect(
-                rect,
-                radii,
-                PhysicalPoint {
-                    x: x_origin + sample_x,
-                    y: y_origin + sample_y,
-                },
-            ) {
-                covered += 1;
-            }
+#[derive(Clone, Copy, Debug)]
+struct PreparedRoundedCell {
+    rect: PhysicalRect,
+    radii: CornerRadii,
+    radius: f32,
+    original_radius: f32,
+}
+
+impl PreparedRoundedCell {
+    fn new(rect: PhysicalRect, radii: CornerRadii) -> Self {
+        let normalized = normalize_radii(radii, rect);
+        Self {
+            rect,
+            radii: normalized,
+            radius: max_corner_radius(normalized),
+            original_radius: max_corner_radius(radii),
         }
     }
-    u32_to_f32(covered) / 16.0
+
+    fn coverage(self, x: u32, y: u32) -> f32 {
+        let rect = self.rect;
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            return 0.0;
+        }
+        if self.original_radius <= 0.0 {
+            return rect_cell_coverage(rect, x, y);
+        }
+        if cell_inside_inset(rect, self.original_radius, x, y) {
+            return 1.0;
+        }
+        if cell_outside(rect, x, y) {
+            return 0.0;
+        }
+        let x_origin = u32_to_f32(x);
+        let y_origin = u32_to_f32(y);
+        // The four corner tests depend on both axes. If all four sample
+        // columns OR all four sample rows lie between the corner bands,
+        // none can reach a corner, including a partially covered long edge.
+        // Use the same representable sample positions as the point oracle.
+        let lo_x = x_origin + CELL_SAMPLES[0];
+        let hi_x = x_origin + CELL_SAMPLES[3];
+        let lo_y = y_origin + CELL_SAMPLES[0];
+        let hi_y = y_origin + CELL_SAMPLES[3];
+        if (lo_x >= rect.origin.x + self.radius && hi_x < rect.right() - self.radius)
+            || (lo_y >= rect.origin.y + self.radius && hi_y < rect.bottom() - self.radius)
+        {
+            if lo_x >= rect.origin.x
+                && hi_x < rect.right()
+                && lo_y >= rect.origin.y
+                && hi_y < rect.bottom()
+            {
+                return 1.0;
+            }
+            return rect_cell_coverage(rect, x, y);
+        }
+        let mut covered = 0_u32;
+        for sample_y in CELL_SAMPLES {
+            for sample_x in CELL_SAMPLES {
+                if point_in_normalized_rounded_rect(
+                    rect,
+                    self.radii,
+                    PhysicalPoint {
+                        x: x_origin + sample_x,
+                        y: y_origin + sample_y,
+                    },
+                ) {
+                    covered += 1;
+                }
+            }
+        }
+        u32_to_f32(covered) / 16.0
+    }
+}
+
+fn rounded_rect_cell_coverage(rect: PhysicalRect, radii: CornerRadii, x: u32, y: u32) -> f32 {
+    PreparedRoundedCell::new(rect, radii).coverage(x, y)
 }
 
 /// The 16-sample coverage of the ring between `outer` and `inner`.
@@ -4891,7 +4941,6 @@ fn translated_clip_region(shape: ClipShape, offset: PhysicalPoint) -> ClipRegion
     let bounds = translate_rect(clip_shape_bounds(shape), offset);
     let mut clip = ClipRegion::rect(bounds);
     clip.set_shape(0, translate_clip_shape(shape, offset));
-    clip.shape_count = 1;
     clip
 }
 
@@ -6937,7 +6986,6 @@ fn composite_clip_region(shapes: &[ClipShape]) -> Option<ClipRegion> {
     for (index, shape) in shapes[..count].iter().copied().enumerate() {
         clip.set_shape(index, shape);
     }
-    clip.shape_count = count;
     Some(clip)
 }
 

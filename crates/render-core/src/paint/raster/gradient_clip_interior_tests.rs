@@ -222,29 +222,38 @@ fn further_clips(rounded: &ClipRegion) -> (ClipRegion, ClipRegion, ClipRegion, C
     );
     let multi_rounded = combine_clip(Some(rounded), &second_rounded).unwrap();
     let mut polygon = ClipRegion::rect(inner);
-    polygon.shapes[0] = ClipShape::polygon(
-        [
-            point(5.5, 4.0),
-            point(74.0, 6.0),
-            point(61.0, 39.5),
-            point(9.0, 33.5),
-        ],
-        super::super::display_list::ClipFillRule::EvenOdd,
+    polygon.set_shape(
+        0,
+        ClipShape::polygon(
+            [
+                point(5.5, 4.0),
+                point(74.0, 6.0),
+                point(61.0, 39.5),
+                point(9.0, 33.5),
+            ],
+            super::super::display_list::ClipFillRule::EvenOdd,
+        ),
     );
     let polygon = combine_clip(Some(rounded), &polygon).unwrap();
     let mut circle = ClipRegion::rect(inner);
-    circle.shapes[0] = ClipShape::Circle {
-        center: point(39.0, 21.5),
-        radius: 19.25,
-    };
-    let mut ellipse = ClipRegion::rect(inner);
-    ellipse.shapes[0] = ClipShape::Ellipse {
-        center: point(39.0, 21.5),
-        radii: crate::layout::PhysicalSize {
-            width: 32.5,
-            height: 17.25,
+    circle.set_shape(
+        0,
+        ClipShape::Circle {
+            center: point(39.0, 21.5),
+            radius: 19.25,
         },
-    };
+    );
+    let mut ellipse = ClipRegion::rect(inner);
+    ellipse.set_shape(
+        0,
+        ClipShape::Ellipse {
+            center: point(39.0, 21.5),
+            radii: crate::layout::PhysicalSize {
+                width: 32.5,
+                height: 17.25,
+            },
+        },
+    );
     (multi_rounded, polygon, circle, ellipse)
 }
 
@@ -284,7 +293,6 @@ fn make_pair(rect: PhysicalRect, radius: f32, two_rounded: bool) -> ClipRegion {
             ClipShape::Rect(second)
         },
     );
-    clip.shape_count = 2;
     clip
 }
 
@@ -336,7 +344,6 @@ fn gradient_interior_rejects_every_unsupported_or_unsafe_clip() {
     assert!(GradientClipInterior::new(None, None).is_none());
     assert!(GradientClipInterior::new(Some(&rect_clip), RectCellClip::of(&rect_clip)).is_none());
     let mut rounded = make_pair(rect, 4.0, true);
-    rounded.shape_count = 1;
     assert!(GradientClipInterior::new(Some(&rounded), None).is_none());
     let (multi, polygon, circle, ellipse) = further_clips(&rounded);
     assert!(GradientClipInterior::new(Some(&multi), None).is_some());
