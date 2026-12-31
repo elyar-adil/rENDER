@@ -101,7 +101,10 @@ impl JsRuntime {
         } else {
             !matches!(
                 kind,
-                TypedArrayKind::Uint8Clamped | TypedArrayKind::Float32 | TypedArrayKind::Float64
+                TypedArrayKind::Uint8Clamped
+                    | TypedArrayKind::Float16
+                    | TypedArrayKind::Float32
+                    | TypedArrayKind::Float64
             )
         };
         if !accepted {
