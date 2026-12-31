@@ -135,6 +135,10 @@ pub(super) struct PageState {
     pub(super) computed_styles: BTreeMap<render_core::dom::NodeId, ComputedStyle>,
     /// CSS transition targets and active transitions for this document.
     pub(super) transition_state: TransitionState,
+    /// An active timeline on the last application pump needs one final
+    /// sample when it becomes inactive, even if the clock crossed its end
+    /// between two render requests.
+    timeline_was_active: bool,
     /// The host's current `:hover`, `:active`, `:focus` and `:target` nodes.
     /// Every change schedules a full render, because these states participate
     /// in selector matching and cannot be applied by repainting an old frame.
@@ -513,6 +517,7 @@ impl PageState {
             deferred_lazy_styles_generation: 0,
             computed_styles: BTreeMap::new(),
             transition_state: TransitionState::default(),
+            timeline_was_active: false,
             interaction,
             keyboard_focus: false,
             script_load_errors: 0,
@@ -689,6 +694,7 @@ impl PageState {
         self.deferred_lazy_styles_generation = 0;
         self.computed_styles.clear();
         self.transition_state = TransitionState::default();
+        self.timeline_was_active = false;
         self.geometry_host = None;
         self.interaction = interaction_state::initial_state(
             self.page.document().dom(),
@@ -1801,6 +1807,24 @@ impl PageState {
             || self.page.has_active_web_animations()
     }
 
+    /// Remember the sample time of a committed frame as well as pump time.
+    /// A long script may span the whole remaining animation before the
+    /// event loop gets another chance to observe it as active.
+    pub(super) fn note_rendered_timeline(&mut self, sampled_at: Duration) {
+        let active = self.has_active_timeline(sampled_at);
+        self.timeline_was_active |= active;
+    }
+
+    /// Continue active timelines and guarantee a terminal render on the
+    /// first pump at or beyond their end. Otherwise stopping the clock can
+    /// leave a near-final interpolation displayed indefinitely; changing
+    /// raster speed alone would then change a finite animation's last pixel.
+    pub(super) fn timeline_frame_due(&mut self, now: Duration) -> (bool, bool) {
+        let active = self.has_active_timeline(now);
+        let was_active = std::mem::replace(&mut self.timeline_was_active, active);
+        (active, active || was_active)
+    }
+
     /// Releases module loaders that wait on a `<link rel=modulepreload>` load
     /// event. The loader's `import()` performs the transfer; the event only
     /// lifts the preload barrier, so no second fetch is issued here.
@@ -1876,6 +1900,46 @@ mod tests {
         }
         state.queue_script_batch(batch);
         state
+    }
+
+    #[test]
+    fn finite_css_timeline_requests_one_final_sample_after_crossing_end() {
+        let mut state = PageState::new(home_source());
+        let mut style = render_core::css::computed::ComputedStyle::default();
+        style.set_animated_property("animation-name", "shadow");
+        style.set_animated_property("animation-duration", "1s");
+        style.set_animated_property("animation-fill-mode", "forwards");
+        let owner = state.page.document().dom().document();
+        state.computed_styles.insert(owner, style);
+        assert_eq!(
+            state.timeline_frame_due(Duration::from_millis(990)),
+            (true, true)
+        );
+        // The next event-loop turn is after the animation has ended. This
+        // render must still sample the terminal value rather than freeze .99.
+        assert_eq!(
+            state.timeline_frame_due(Duration::from_millis(1017)),
+            (false, true)
+        );
+        assert_eq!(
+            state.timeline_frame_due(Duration::from_millis(1033)),
+            (false, false)
+        );
+        assert_eq!(
+            state.timeline_frame_due(Duration::from_secs(2)),
+            (false, false)
+        );
+        // Even if a long JS task prevents *any* active pump, an already
+        // presented intermediate frame still owes the terminal sample.
+        state.note_rendered_timeline(Duration::from_millis(500));
+        assert_eq!(
+            state.timeline_frame_due(Duration::from_secs(2)),
+            (false, true)
+        );
+        assert_eq!(
+            state.timeline_frame_due(Duration::from_secs(3)),
+            (false, false)
+        );
     }
 
     #[test]

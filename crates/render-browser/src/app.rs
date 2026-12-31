@@ -1702,6 +1702,9 @@ impl BrowserApp {
                     .publish_computed_styles(frame.document_revision, &styles);
                 page.computed_styles = styles;
             }
+            page.note_rendered_timeline(Duration::from_millis(u64::from(
+                completed.identity.animation_time_millis,
+            )));
             // Full renders already publish metrics to the runtime. Move
             // their border map into the hit-test cache without cloning it.
             if let Some(geometry) = frame.geometry {
@@ -8384,14 +8387,15 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
             return;
         }
         let active = self.tabs.active_id();
-        let animating = self
-            .pages
-            .get(&active)
-            .is_some_and(|page| page.has_active_timeline(page.created_at.elapsed()));
-        if animating {
+        let (animating, timeline_frame_due) =
+            self.pages.get_mut(&active).map_or((false, false), |page| {
+                page.timeline_frame_due(page.created_at.elapsed())
+            });
+        if timeline_frame_due {
             // CSS animations need a clock even when nothing mutates the DOM.
-            // Wake at the current display cadence below; a busy renderer
-            // coalesces this into `render_dirty` instead of queuing frames.
+            // The first inactive pump also requests a terminal sample. A
+            // busy renderer coalesces it into render_dirty, so sampling the
+            // exact filled end does not depend on its frame rate.
             self.schedule_page_render_for_tab(active);
         }
         let pending_work = self.has_pending_network()
