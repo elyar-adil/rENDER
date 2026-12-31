@@ -443,6 +443,56 @@ fn headless_supports_reports_without_a_png_and_preserves_timeout_artifacts() {
 }
 
 #[test]
+fn headless_client_geometry_matches_runtime_transformed_rect() {
+    let directory = scratch_directory("client-geometry");
+    let input = directory.join("input.html");
+    let report = directory.join("health.json");
+    let dom = directory.join("dom.html");
+    fs::write(
+        &input,
+        r"<!doctype html><style>
+html,body{margin:0}
+#transformed{position:absolute;left:200px;top:100px;width:100px;height:60px;
+             transform:translate(-50%,10px) scale(2);transform-origin:0 0}
+</style><div id=transformed></div>
+<script>
+var r=document.getElementById('transformed').getBoundingClientRect();
+document.body.setAttribute('data-client',[r.x,r.y,r.width,r.height].join(','));
+</script>",
+    )
+    .unwrap();
+    let execute = |client: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_render-headless"));
+        command
+            .arg(&input)
+            .arg("--health")
+            .arg(&report)
+            .arg("--dump-dom")
+            .arg(&dom);
+        if client {
+            command.arg("--client-geometry");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        fs::read_to_string(&report).unwrap()
+    };
+    let raw = execute(false);
+    assert!(!raw.contains("\"geometry_space\""));
+    assert!(!raw.contains("\"dom_path\""));
+    assert!(raw.contains("\"id\":\"transformed\",\"class\":null,\"x\":200.000,\"y\":100.000,\"width\":100.000,\"height\":60.000"), "{raw}");
+    let client = execute(true);
+    assert!(client.contains("\"geometry_space\":\"client\""));
+    assert!(client.contains("\"dom_path\":[0,1,0]"));
+    assert!(client.contains("\"id\":\"transformed\",\"class\":null,\"x\":150.000,\"y\":110.000,\"width\":200.000,\"height\":120.000"), "{client}");
+    assert!(
+        fs::read_to_string(dom)
+            .unwrap()
+            .contains("data-client=\"150,110,200,120\"")
+    );
+    let _ = fs::remove_dir_all(directory);
+}
+
+#[test]
 fn headless_rejects_missing_and_conflicting_outputs_before_loading() {
     for (args, diagnostic) in [
         (&[][..], "specify --out"),

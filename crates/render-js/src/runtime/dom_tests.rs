@@ -1242,3 +1242,49 @@ fn clone_node_copies_a_document_with_its_doctype_and_children() {
         "false,true,text/html,2,html,t,true,true,0"
     );
 }
+
+#[test]
+fn child_node_mutations_keep_viable_adjacent_sibling_and_self_arguments() {
+    assert_eq!(
+        eval(
+            "var p=document.createElement('div'); var a=document.createElement('a'); \
+             var b=document.createElement('b'); var c=document.createElement('i'); \
+             var d=document.createElement('em'); p.append(a,b,c,d); b.before(c,b,a); \
+             var first=p.innerHTML; b.after(d,a,b); var second=p.innerHTML; \
+             a.replaceWith(c,a); var third=p.innerHTML; a.replaceWith(a); \
+             [first,second,third,p.innerHTML].join('|')"
+        ),
+        "<i></i><b></b><a></a><em></em>|<i></i><em></em><a></a><b></b>|<em></em><i></i><a></a><b></b>|<em></em><i></i><a></a><b></b>"
+    );
+}
+
+#[test]
+fn character_data_and_nullable_node_strings_apply_web_idl_conversion() {
+    assert_eq!(
+        eval(
+            "var calls=0; var o={toString:function(){calls++;return 'converted'}}; \
+             var t=new Text(o), c=new Comment(o), pi=document.createProcessingInstruction('p','abc'); \
+             var out=[t.data,c.data,calls,pi.nodeName,pi.textContent]; \
+             t.data=null; out.push(t.data.length); t.data=undefined; out.push(t.data); \
+             c.nodeValue=undefined; out.push(c.data.length); pi.textContent=o; out.push(pi.data,calls); \
+             var e=document.createElement('b'); e.textContent=o; e.textContent=null; \
+             out.push(e.firstChild===null,document.textContent===null,document.doctype.nodeName); out.join('|')"
+        ),
+        "converted|converted|2|p|abc|0|undefined|0|converted|3|true|true|html"
+    );
+}
+
+#[test]
+fn parent_node_single_argument_does_not_detach_before_hierarchy_validation() {
+    assert_eq!(
+        eval(
+            "var p=document.createElement('div'); var a=document.createElement('a'); \
+             var b=document.createElement('b'); p.append(a,b); var out=[]; \
+             try { a.append(p); } catch(e) {out.push(e.name)} \
+             out.push(p.firstChild===a, a.parentNode===p); \
+             try { p.prepend(p); } catch(e) {out.push(e.name)} \
+             out.push(p.firstChild===a,p.lastChild===b); out.join('|')"
+        ),
+        "HierarchyRequestError|true|true|HierarchyRequestError|true|true"
+    );
+}

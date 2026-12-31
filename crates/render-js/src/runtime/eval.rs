@@ -6114,6 +6114,8 @@ impl JsRuntime {
                                 qualified
                             }
                         }
+                        Some(NodeKind::DocumentType(doctype)) => doctype.name.clone(),
+                        Some(NodeKind::ProcessingInstruction { target, .. }) => target.clone(),
                         Some(other) => other.name().to_owned(),
                         None => String::new(),
                     };
@@ -6176,6 +6178,14 @@ impl JsRuntime {
                         )]
                         return Ok(JsValue::Number(length as f64));
                     }
+                }
+                "textContent"
+                    if matches!(
+                        dom.node(node_id).map(render_dom::Node::kind),
+                        Some(NodeKind::Document | NodeKind::DocumentType(_))
+                    ) =>
+                {
+                    return Ok(JsValue::Null);
                 }
                 "nodeValue" | "data" => {
                     if let Some(data) =
@@ -7292,22 +7302,42 @@ impl JsRuntime {
                 "Location property {property:?} is read-only; navigation is owned by the embedding browser"
             )));
         }
-        if let (Some(ObjectHost::Node(node)), "nodeValue" | "data") =
+        if let (Some(ObjectHost::Node(node) | ObjectHost::Document(node)), "nodeValue" | "data") =
             (self.realm.host(object), property)
-            && crate::runtime::builtins::dom_character_data::character_data(dom, node).is_some()
+            && (property == "nodeValue"
+                || crate::runtime::builtins::dom_character_data::character_data(dom, node)
+                    .is_some())
         {
-            dom.set_character_data(node, (value.to_js_string()).to_lossy())?;
+            // CharacterData.data is LegacyNullToEmptyString; Node.nodeValue
+            // is a nullable DOMString, for which undefined also means null.
+            let data = if matches!(value, JsValue::Null)
+                || (property == "nodeValue" && matches!(value, JsValue::Undefined))
+            {
+                String::new()
+            } else {
+                self.to_string_value(dom, &value)?.to_lossy()
+            };
+            if crate::runtime::builtins::dom_character_data::character_data(dom, node).is_some() {
+                dom.set_character_data(node, data)?;
+            }
             return Ok(());
         }
         if let (Some(ObjectHost::ClassList(node)), "value") = (self.realm.host(object), property) {
             dom.set_attribute(node, "class", (value.to_js_string()).to_lossy())?;
             return Ok(());
         }
-        if let Some(ObjectHost::Node(node)) = self.realm.host(object)
+        if let Some(ObjectHost::Node(node) | ObjectHost::Document(node)) = self.realm.host(object)
             && (property == "textContent"
                 || (property == "text" && Self::is_script_element(dom, node)))
         {
-            return self.set_text_content(dom, node, (value.to_js_string()).to_lossy());
+            let text = if property == "textContent"
+                && matches!(value, JsValue::Null | JsValue::Undefined)
+            {
+                String::new()
+            } else {
+                self.to_string_value(dom, &value)?.to_lossy()
+            };
+            return self.set_text_content(dom, node, text);
         }
         if let (Some(ObjectHost::Node(node)), "innerHTML" | "outerHTML") =
             (self.realm.host(object), property)

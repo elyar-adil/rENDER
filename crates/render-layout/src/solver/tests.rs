@@ -5641,3 +5641,158 @@ fn overflowing_flex_groups_preserve_positional_alignment_and_safe_distribution()
         }
     }
 }
+
+#[test]
+fn grid_place_items_centres_intrinsic_width_and_height_inside_margin_box() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=grid><div id=item><div id=child></div></div></div>",
+        "html,body,div{display:block;margin:0}#grid{display:grid;width:200px;height:100px;place-items:center} #item{padding:5px;border:1px solid;margin-left:6px;margin-right:2px} #child{width:60px;height:20px}",
+        300.,
+    );
+    let rect = |s| fragment(&layout, find(&output.dom, s)).rect;
+    assert_eq!(rect("#item"), PhysicalRect::new(66., 34., 72., 32.));
+    assert_eq!(rect("#child"), PhysicalRect::new(72., 40., 60., 20.));
+}
+
+#[test]
+fn grid_place_items_variable_respects_later_longhands_and_rtl() {
+    for (direction, alignment, expected) in [
+        ("ltr", "start", 6.),
+        ("rtl", "start", 126.),
+        ("ltr", "right", 126.),
+        ("rtl", "left", 6.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=item><div id=child></div></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:200px;height:100px;direction:{direction};--a:center;place-items:var(--a);justify-items:{alignment}}}#item{{padding:5px;border:1px solid;margin-left:6px;margin-right:2px}}#child{{width:60px;height:20px}}"
+            ),
+            300.,
+        );
+        assert_eq!(
+            fragment(&layout, find(&output.dom, "#item")).rect,
+            PhysicalRect::new(expected, 34., 72., 32.),
+            "{direction} {alignment}"
+        );
+    }
+}
+
+#[test]
+fn grid_auto_margin_absorbs_free_space_before_inline_self_alignment() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=grid><div id=item></div></div>",
+        "html,body,div{display:block;margin:0}#grid{display:grid;width:200px;height:100px;place-items:center}#item{width:50px;height:20px;margin-left:auto;margin-right:5px;justify-self:left}",
+        300.,
+    );
+    assert_eq!(
+        fragment(&layout, find(&output.dom, "#item")).rect,
+        PhysicalRect::new(145., 40., 50., 20.)
+    );
+}
+
+#[test]
+fn grid_inline_alignment_safe_overflow_and_orthogonal_baseline_fallback() {
+    for (align, writing, width, expected) in [
+        ("safe center", "horizontal-tb", 160., 0.),
+        ("unsafe center", "horizontal-tb", 160., -30.),
+        ("baseline", "vertical-rl", 30., 70.),
+        ("first baseline", "vertical-lr", 30., 0.),
+        ("last baseline", "vertical-rl", 30., 0.),
+        ("last baseline", "vertical-lr", 30., 70.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=item></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:100px;height:100px;grid-template-columns:100px;place-items:center {align}}}#item{{width:{width}px;height:20px;writing-mode:{writing}}}"
+            ),
+            300.,
+        );
+        let item = fragment(&layout, find(&output.dom, "#item")).rect;
+        assert_eq!(
+            item,
+            PhysicalRect::new(expected, 40., width, 20.),
+            "{align} {writing}"
+        );
+    }
+}
+
+#[test]
+fn grid_legacy_justify_items_propagates_only_legacy_alignment() {
+    for (outer, override_css, expect) in [
+        ("legacy center", "", 35.),
+        ("center legacy", "justify-items:legacy", 35.),
+        ("legacy right", "justify-items:initial", 70.),
+        ("right", "", 0.),
+        ("legacy right", "justify-items:normal", 0.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=outer><div id=middle><div id=grid><div id=item></div></div></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#outer{{justify-items:{outer}}}#middle{{{override_css}}} #grid{{display:grid;width:100px;height:100px;}}#item{{width:30px;height:20px}}"
+            ),
+            300.,
+        );
+        let grid = fragment(&layout, find(&output.dom, "#grid")).rect;
+        let item = fragment(&layout, find(&output.dom, "#item")).rect;
+        assert_eq!(
+            item.origin.x - grid.origin.x,
+            expect,
+            "{outer} {override_css}"
+        );
+    }
+}
+
+#[test]
+fn fixed_grid_intrinsic_width_ignores_cyclic_gutters_then_lays_them_out() {
+    for (display, dimensions, gap, expected_box, expected_step) in [
+        ("inline-grid", "", "20%", 80., 56.),
+        (
+            "inline-grid",
+            "min-width:140px;min-height:140px",
+            "20%",
+            140.,
+            68.,
+        ),
+        ("inline-grid", "", "calc(20px + 5%)", 100., 65.),
+        ("grid", "width:80px", "20%", 80., 56.),
+        ("grid", "width:80px;height:120px", "20%", 120., 64.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:{display};grid-template-columns:40px 40px;grid-template-rows:40px 40px;gap:{gap};{dimensions}}}"
+            ),
+            300.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        let grid = rect("#grid");
+        assert_eq!(
+            grid.size.height, expected_box,
+            "{display} {dimensions} {gap}"
+        );
+        if display == "inline-grid" {
+            assert_eq!(grid.size.width, expected_box, "{dimensions} {gap}");
+            assert_eq!(rect("#b").origin.x - rect("#a").origin.x, expected_step);
+        }
+        assert_eq!(rect("#c").origin.y - rect("#a").origin.y, expected_step);
+        assert_eq!((rect("#a").size.width, rect("#a").size.height), (40., 40.));
+    }
+}
+
+#[test]
+fn fixed_grid_cyclic_gaps_preserve_auto_height_with_spanning_item() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=grid><div id=span></div></div>",
+        "html,body,div{display:block;margin:0}#grid{display:inline-grid;width:50px;grid-template-columns:50px;grid-template-rows:40px 60px;row-gap:10%}#span{grid-row:1 / 3}",
+        300.,
+    );
+    let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+    assert_eq!(
+        (rect("#grid").size.width, rect("#grid").size.height),
+        (50., 100.)
+    );
+    assert_eq!(
+        (rect("#span").size.width, rect("#span").size.height),
+        (50., 110.)
+    );
+}
