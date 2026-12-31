@@ -3,7 +3,7 @@
 use icu_locale::{Direction, LocaleDirectionality};
 
 use super::locale::{LocaleTag, valid_region};
-use super::locale_info_data::*;
+use super::locale_info_data::{CALENDARS, HOUR_CYCLES, TIME_ZONES, WEEK_DATA};
 
 type Table = &'static [(&'static str, &'static [&'static str])];
 
@@ -37,7 +37,7 @@ fn subdivision_region(tag: &LocaleTag, key: &str) -> Option<String> {
     locale.region
 }
 
-/// RegionPreference: override, explicit region (or subdivision/likely region),
+/// `RegionPreference`: override, explicit region (or subdivision/likely region),
 /// then world fallback. A valid but unavailable override does not mask a
 /// lower-priority region for which a given category has data.
 fn regions(tag: &LocaleTag) -> Vec<String> {
