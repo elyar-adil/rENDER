@@ -1281,20 +1281,26 @@ impl JsRuntime {
         key: &PropertyName,
         value: JsValue,
     ) -> Result<(), JsError> {
-        let partial = PartialDescriptor {
-            value: Some(value),
-            writable: Some(true),
-            enumerable: Some(true),
-            configurable: Some(true),
-            ..PartialDescriptor::default()
-        };
-        if self.define_own_property(dom, object, key, partial)? {
-            Ok(())
-        } else {
-            Err(JsError::type_error(
-                "class field cannot be defined on its target",
-            ))
-        }
+        // A freshly evaluated field initializer may only be held by this
+        // native frame when a derived constructor returned a Proxy whose
+        // defineProperty getter can allocate before receiving the descriptor.
+        self.with_transient_roots(&[object], |runtime| {
+            runtime.pin_value(&value);
+            let partial = PartialDescriptor {
+                value: Some(value),
+                writable: Some(true),
+                enumerable: Some(true),
+                configurable: Some(true),
+                ..PartialDescriptor::default()
+            };
+            if runtime.define_own_property(dom, object, key, partial)? {
+                Ok(())
+            } else {
+                Err(JsError::type_error(
+                    "class field cannot be defined on its target",
+                ))
+            }
+        })
     }
 
     /// ECMA-262 10.1.6 `[[DefineOwnProperty]]`, dispatched on the exotic kind

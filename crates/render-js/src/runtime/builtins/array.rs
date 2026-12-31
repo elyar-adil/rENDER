@@ -296,36 +296,23 @@ impl JsRuntime {
         self.ensure_heap_capacity(1)?;
         let array = self.realm.create_array();
         match arguments {
-            [] => {}
             [JsValue::Number(length)] => {
                 if !length.is_finite()
                     || *length < 0.0
                     || length.fract() != 0.0
                     || *length > f64::from(u32::MAX)
                 {
-                    return Err(JsError::type_error("invalid array length"));
+                    return Err(self.range_error("Invalid array length"));
                 }
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 self.set_array_length(array, *length as u32)?;
             }
-            [value] => {
-                if !self
-                    .realm
-                    .set_property(array, "0".to_owned(), value.clone())
-                {
-                    return Err(JsError::type_error("could not define array element"));
-                }
-                self.set_array_length(array, 1)?;
-            }
             values => {
-                for (index, value) in values.iter().enumerate() {
-                    self.realm
-                        .set_property(array, index.to_string(), value.clone());
-                }
-                let length = u32::try_from(values.len()).map_err(|_| {
+                u32::try_from(values.len()).map_err(|_| {
                     JsError::resource("array constructor exceeds the supported u32 range")
                 })?;
-                self.set_array_length(array, length)?;
+                self.realm
+                    .store_array_elements(array, values.iter().cloned().map(Some));
             }
         }
         Ok(JsValue::Object(array))

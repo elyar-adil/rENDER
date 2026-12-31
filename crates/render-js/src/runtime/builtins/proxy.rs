@@ -1199,24 +1199,32 @@ impl JsRuntime {
     ) -> Result<Vec<JsValue>, JsError> {
         let object = Self::require_object(value)
             .map_err(|_| JsError::type_error("CreateListFromArrayLike called on a non-object"))?;
-        // LengthOfArrayLike: `Get(obj, "length")`, so getters and proxies run.
-        let length_value = self.get_member(dom, object, "length")?;
-        let length = self.to_length_value(dom, &length_value)?;
-        if length > MAX_MATERIALIZED_ELEMENTS as f64 {
-            return Err(JsError::resource(
-                "argument list exceeds the materialization bound",
-            ));
-        }
-        let mut elements = Vec::new();
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let count = length as usize;
-        elements
-            .try_reserve_exact(count)
-            .map_err(|_| JsError::resource("argument list allocation refused"))?;
-        for index in 0..count {
-            elements.push(self.get_member(dom, object, &index.to_string())?);
-        }
-        Ok(elements)
+        // Each getter may allocate or trigger GC. Until the native list is
+        // passed directly to [[Call]]/[[Construct]], earlier getter results
+        // are only Rust locals, not necessarily properties of the list object.
+        self.with_transient_roots(&[object], |runtime| {
+            // LengthOfArrayLike: `Get(obj, "length")`, so getters and proxies run.
+            let length_value = runtime.get_member(dom, object, "length")?;
+            runtime.pin_value(&length_value);
+            let length = runtime.to_length_value(dom, &length_value)?;
+            if length > MAX_MATERIALIZED_ELEMENTS as f64 {
+                return Err(JsError::resource(
+                    "argument list exceeds the materialization bound",
+                ));
+            }
+            let mut elements = Vec::new();
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let count = length as usize;
+            elements
+                .try_reserve_exact(count)
+                .map_err(|_| JsError::resource("argument list allocation refused"))?;
+            for index in 0..count {
+                let element = runtime.get_member(dom, object, &index.to_string())?;
+                runtime.pin_value(&element);
+                elements.push(element);
+            }
+            Ok(elements)
+        })
     }
 
     /// `[[Delete]]` for a string key, as the `delete` operator performs it.
