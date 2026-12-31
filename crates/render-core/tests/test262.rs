@@ -22,6 +22,9 @@ use render_core::js::{
 };
 use url::Url;
 
+#[path = "test262_agent/mod.rs"]
+mod test262_agent;
+
 const TEST262_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/test262");
 const REVISION: &str = "5ef1e5723be95296f36afb0386676fed0205869c";
 const PINNED_FILES: usize = 53_869;
@@ -1041,10 +1044,8 @@ fn shard_manifest(index: usize, count: usize, files: usize) -> String {
     format!("{REVISION}\t{source}\t{index}\t{count}\t{files}\n")
 }
 
-/// Unlike the legacy synthetic crash/timeout labels, a completed async test
-/// runs script variants and a blocking-agent test is unsupported. Preserve
-/// the historical synthetic accounting and the full runner's judgment, but
-/// validate complete records against the appropriate exact variant set.
+/// Validate complete records against the appropriate actual variant set;
+/// the shell supports blocking agents, including `CanBlockIsTrue` tests.
 fn completed_variants(path: &str) -> Vec<String> {
     let source_path = Path::new(TEST262_ROOT).join("test").join(path);
     let Ok(source) = fs::read_to_string(source_path) else {
@@ -1055,8 +1056,6 @@ fn completed_variants(path: &str) -> Vec<String> {
     };
     if path.contains("_FIXTURE") {
         vec!["fixture".to_owned()]
-    } else if metadata.flags.iter().any(|flag| flag == "CanBlockIsTrue") {
-        vec!["unsupported".to_owned()]
     } else if metadata.flags.iter().any(|flag| flag == "module") {
         vec!["module".to_owned()]
     } else {
@@ -1280,16 +1279,13 @@ fn run_source_case(relative_path: &str, source: &str) -> Vec<ResultRecord> {
             detail: "module fixture is not a standalone test".to_owned(),
         }];
     }
-    // The host is a browser main thread, which cannot block (AgentCanSuspend is
-    // false), so a test that needs a blocking agent is outside this host's profile.
-    if metadata.flags.iter().any(|flag| flag == "CanBlockIsTrue") {
-        return unsupported(
-            relative_path,
-            "the host main thread cannot block (AgentCanSuspend is false)",
-        );
-    }
     if metadata.flags.iter().any(|flag| flag == "module") {
-        return run_module_test(relative_path, source, &metadata);
+        let scope = test262_agent::Scope::enter();
+        let mut records = run_module_test(relative_path, source, &metadata);
+        for record in &mut records {
+            finish_agent_case(&scope, record);
+        }
+        return records;
     }
 
     script_variants(&metadata)
@@ -1317,6 +1313,31 @@ fn run_variant(
     variant: &str,
     strict: bool,
 ) -> ResultRecord {
+    let scope = test262_agent::Scope::enter();
+    let mut record = run_variant_inner(relative_path, source, metadata, variant, strict);
+    finish_agent_case(&scope, &mut record);
+    record
+}
+
+fn finish_agent_case(scope: &test262_agent::Scope, record: &mut ResultRecord) {
+    if let Err(error) = scope.finish(record.status == Status::Pass) {
+        if record.status == Status::Pass {
+            record.status = Status::Fail;
+            error.message().clone_into(&mut record.detail);
+        } else {
+            record.detail.push_str("; ");
+            record.detail.push_str(error.message());
+        }
+    }
+}
+
+fn run_variant_inner(
+    relative_path: &str,
+    source: &str,
+    metadata: &Metadata,
+    variant: &str,
+    strict: bool,
+) -> ResultRecord {
     if metadata.flags.iter().any(|flag| flag == "async") {
         return run_async_variant(relative_path, source, metadata, variant, strict);
     }
@@ -1335,6 +1356,7 @@ fn run_variant(
 
     let mut document = parse_document("<!doctype html><p>test262</p>");
     let mut runtime = test_runtime(&document.dom, relative_path);
+    runtime.set_agent_can_suspend(!metadata.flags.iter().any(|flag| flag == "CanBlockIsFalse"));
     if !raw
         && let Err(detail) = install_harness(&mut runtime, &mut document.dom, &metadata.includes)
     {
@@ -1393,6 +1415,7 @@ fn run_async_variant(
 
     let mut document = parse_document("<!doctype html><p>test262</p>");
     let mut runtime = test_runtime(&document.dom, relative_path);
+    runtime.set_agent_can_suspend(!metadata.flags.iter().any(|flag| flag == "CanBlockIsFalse"));
     let shim = CompiledScript::compile(PRINT_SHIM, &RuntimeLimits::default())
         .expect("print shim compiles");
     if let Err(error) = runtime.execute_compiled(&mut document.dom, &shim) {
@@ -1417,7 +1440,9 @@ fn run_async_variant(
             error.message()
         ));
     }
-    if let Err(error) = drain_microtasks(&mut runtime, &mut document.dom) {
+    if let Err(error) =
+        test262_agent::pump_jobs(&mut runtime, &mut document.dom, printed_async_completion)
+    {
         return fail(format!(
             "unexpected {:?} in a queued job: {}",
             error.kind(),
@@ -1425,6 +1450,15 @@ fn run_async_variant(
         ));
     }
     async_completion(&mut runtime, &mut document.dom, relative_path, variant)
+}
+
+fn printed_async_completion(runtime: &JsRuntime) -> bool {
+    runtime.realm().global(PRINTED_LOG).is_some_and(|value| {
+        let printed = value.to_js_string().to_lossy();
+        printed.lines().any(|line| {
+            line == "Test262:AsyncTestComplete" || line.starts_with("Test262:AsyncTestFailure")
+        })
+    })
 }
 
 /// Judge an async test by what `$DONE` printed: the test passes only when the
@@ -1497,17 +1531,24 @@ fn install_test262_host(
     runtime: &mut JsRuntime,
     dom: &mut render_core::dom::Dom,
 ) -> Result<(), String> {
-    let script = CompiledScript::compile("var $262 = { global: this };", &RuntimeLimits::default())
-        .map_err(|error| error.message().to_owned())?;
-    runtime
+    let script = CompiledScript::compile(
+        "var $262 = { global: this, agent: {} }; $262.agent;",
+        &RuntimeLimits::default(),
+    )
+    .map_err(|error| error.message().to_owned())?;
+    let result = runtime
         .execute_nested(dom, &script)
         .map_err(|error| error.message().to_owned())?;
+    let JsValue::Object(agent) = result.value else {
+        return Err("the $262.agent host object is not defined".to_owned());
+    };
     let Some(JsValue::Object(host)) = runtime.realm().global("$262") else {
         return Err("the $262 host object is not defined".to_owned());
     };
     runtime.define_host_function(host, "detachArrayBuffer", detach_array_buffer_host);
     runtime.define_host_function(host, "createRealm", create_realm_host);
     runtime.define_host_function(host, "evalScript", eval_script_host);
+    test262_agent::install_functions(runtime, agent);
     Ok(())
 }
 
@@ -1819,6 +1860,7 @@ fn run_module_variant(relative_path: &str, source: &str, metadata: &Metadata) ->
     };
     let mut document = parse_document("<!doctype html><p>test262</p>");
     let mut runtime = JsRuntime::with_url(&document.dom, &url);
+    runtime.set_agent_can_suspend(!metadata.flags.iter().any(|flag| flag == "CanBlockIsFalse"));
     runtime.set_module_loader(Box::new(Test262ModuleLoader));
     let asynchronous = metadata.flags.iter().any(|flag| flag == "async");
     let mut includes = metadata.includes.clone();
@@ -1898,6 +1940,15 @@ fn run_module_variant(relative_path: &str, source: &str, metadata: &Metadata) ->
         ));
     }
     if asynchronous {
+        if let Err(error) =
+            test262_agent::pump_jobs(&mut runtime, &mut document.dom, printed_async_completion)
+        {
+            return fail(format!(
+                "unexpected {:?} in a queued job: {}",
+                error.kind(),
+                error.message()
+            ));
+        }
         return async_completion(&mut runtime, &mut document.dom, relative_path, variant);
     }
     ResultRecord {
@@ -1906,15 +1957,6 @@ fn run_module_variant(relative_path: &str, source: &str, metadata: &Metadata) ->
         status: Status::Pass,
         detail: "module completed without an uncaught exception".to_owned(),
     }
-}
-
-fn unsupported(path: &str, detail: &str) -> Vec<ResultRecord> {
-    vec![ResultRecord {
-        path: path.to_owned(),
-        variant: "unsupported".to_owned(),
-        status: Status::Unsupported,
-        detail: detail.to_owned(),
-    }]
 }
 
 fn parse_metadata(source: &str) -> Result<Metadata, String> {
@@ -2212,7 +2254,9 @@ mod runner_tests {
             variant_counts.push(count);
         }
         let canonical_variants: usize = variant_counts.iter().sum();
-        assert_eq!(canonical_variants, 103_199);
+        // Seven formerly unsupported CanBlockIsTrue files now execute both
+        // sloppy and strict variants, adding seven actual records.
+        assert_eq!(canonical_variants, 103_206);
         assert_eq!(shard_buckets.len(), 264);
         assert_eq!(shard_buckets, baseline_buckets);
         println!(
@@ -2243,6 +2287,7 @@ mod runner_tests {
         let mut sample = paths[..8].to_vec();
         let mut labels = BTreeSet::new();
         let mut async_case = false;
+        let mut blocking_case = None;
         for path in &paths {
             let file = std::path::Path::new(super::TEST262_ROOT)
                 .join("test")
@@ -2254,30 +2299,40 @@ mod runner_tests {
             if variants.len() == 1
                 && matches!(
                     variants[0].as_str(),
-                    "module" | "unsupported" | "raw" | "fixture" | "strict" | "sloppy"
+                    "module" | "raw" | "fixture" | "strict" | "sloppy"
                 )
                 && labels.insert(variants[0].clone())
             {
                 sample.push(path.clone());
             }
-            if !async_case {
+            if !async_case || blocking_case.is_none() {
                 let source = std::fs::read_to_string(&file).unwrap();
-                if super::parse_metadata(&source)
-                    .is_ok_and(|metadata| metadata.flags.iter().any(|flag| flag == "async"))
-                    && variants
-                        .iter()
-                        .any(|variant| variant == "sloppy" || variant == "strict")
-                {
-                    sample.push(path.clone());
-                    async_case = true;
+                if let Ok(metadata) = super::parse_metadata(&source) {
+                    if !async_case
+                        && metadata.flags.iter().any(|flag| flag == "async")
+                        && variants
+                            .iter()
+                            .any(|variant| variant == "sloppy" || variant == "strict")
+                    {
+                        sample.push(path.clone());
+                        async_case = true;
+                    }
+                    if blocking_case.is_none()
+                        && metadata.flags.iter().any(|flag| flag == "CanBlockIsTrue")
+                    {
+                        assert_eq!(variants, ["sloppy", "strict"]);
+                        sample.push(path.clone());
+                        blocking_case = Some(path.clone());
+                    }
                 }
             }
-            if labels.len() == 6 && async_case {
+            if labels.len() == 5 && async_case && blocking_case.is_some() {
                 break;
             }
         }
-        assert_eq!(labels.len(), 6);
+        assert_eq!(labels.len(), 5);
         assert!(async_case);
+        let blocking_case = blocking_case.expect("official CanBlockIsTrue coverage");
         sample.sort();
         sample.dedup();
         let output = TestOutput::new();
@@ -2289,6 +2344,13 @@ mod runner_tests {
             let records = super::validated_shard_records(&directory, &assigned).unwrap();
             assert_eq!(measured.variants, records.len());
             for result in records {
+                if result.path == blocking_case {
+                    assert_eq!(
+                        result.status,
+                        super::Status::Pass,
+                        "real blocking test must execute and pass"
+                    );
+                }
                 direct.add(result);
             }
             std::fs::write(
@@ -2433,14 +2495,30 @@ language	88	2	0	1	200
     }
 
     #[test]
-    fn classifies_blocking_agent_tests_as_unsupported_on_a_browser_main_thread() {
-        // The classification reads the `CanBlockIsTrue` flag, so a synthetic
-        // source exercises it without requiring the pinned test262 checkout.
-        let records = super::run_source_case(
-            "synthetic/blocking-agent.js",
-            "/*---\nflags: [CanBlockIsTrue]\n---*/\n0;",
+    fn shell_can_block_while_browser_agent_default_cannot() {
+        let mut document = render_core::html::parse_document("<!doctype html>");
+        let mut runtime =
+            render_core::js::JsRuntime::with_limits(&document.dom, RuntimeLimits::default());
+        let program = CompiledScript::compile(
+            "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);",
+            &RuntimeLimits::default(),
+        )
+        .unwrap();
+        assert!(
+            runtime
+                .execute_compiled(&mut document.dom, &program)
+                .is_err()
         );
-        assert_eq!(records[0].status, super::Status::Unsupported);
+        runtime.set_agent_can_suspend(true);
+        assert_eq!(
+            runtime
+                .execute_compiled(&mut document.dom, &program)
+                .unwrap()
+                .value
+                .to_js_string()
+                .to_lossy(),
+            "timed-out"
+        );
     }
 
     #[test]

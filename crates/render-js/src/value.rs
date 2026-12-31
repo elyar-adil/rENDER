@@ -942,6 +942,7 @@ pub(crate) enum AtomicsOp {
     /// The timeout job of an `Atomics.waitAsync` waiter. It is scheduled as a
     /// timer and is not a property of the namespace object.
     WaitAsyncTimeout,
+    Pause,
 }
 
 /// How an `Atomics` read-modify-write combines the stored bits with its operand.
@@ -2012,12 +2013,16 @@ pub(crate) struct BufferStore {
     immutable: bool,
     /// Whether this is a `SharedArrayBuffer` (ECMA-262 25.2). It never detaches,
     /// and its `ArrayBuffer` and `SharedArrayBuffer` brands are kept apart.
-    shared: bool,
+    shared: Option<crate::SharedBufferHandle>,
 }
 
 impl PartialEq for TypedBuffer {
     fn eq(&self, other: &Self) -> bool {
         std::rc::Rc::ptr_eq(&self.0, &other.0)
+            || match (self.shared_handle(), other.shared_handle()) {
+                (Some(a), Some(b)) => a.same_block(&b),
+                _ => false,
+            }
     }
 }
 
@@ -2046,15 +2051,70 @@ impl TypedBuffer {
         })))
     }
 
-    /// A `SharedArrayBuffer` of `bytes`, growable up to `max_byte_length` when
-    /// that is given.
-    pub(crate) fn new_shared(bytes: Vec<u8>, max_byte_length: Option<usize>) -> Self {
+    /// A zero-initialized `SharedArrayBuffer`, growable up to `max_byte_length`
+    /// when that is given.
+    pub(crate) fn new_shared(length: usize, max_byte_length: Option<usize>) -> Self {
+        Self::from_shared_handle(crate::SharedBufferHandle::zeroed(length, max_byte_length))
+    }
+
+    pub(crate) fn from_shared_handle(shared: crate::SharedBufferHandle) -> Self {
         Self(std::rc::Rc::new(std::cell::RefCell::new(BufferStore {
-            bytes,
-            max_byte_length,
-            shared: true,
+            max_byte_length: shared.max_byte_length(),
+            shared: Some(shared),
             ..BufferStore::default()
         })))
+    }
+
+    pub(crate) fn shared_handle(&self) -> Option<crate::SharedBufferHandle> {
+        self.0.borrow().shared.clone()
+    }
+
+    pub(crate) fn atomic_load(&self, at: usize, size: usize) -> Result<u64, JsError> {
+        let store = self.0.borrow();
+        if let Some(shared) = &store.shared {
+            return shared
+                .load_aligned(at, size)
+                .ok_or_else(|| JsError::type_error("byte range is outside the SharedArrayBuffer"));
+        }
+        if store.detached {
+            return Err(JsError::type_error("operation on a detached ArrayBuffer"));
+        }
+        let bytes = store
+            .bytes
+            .get(at..at + size)
+            .ok_or_else(|| JsError::type_error("byte range is outside the ArrayBuffer"))?;
+        let mut bits = [0; 8];
+        bits[..size].copy_from_slice(bytes);
+        Ok(u64::from_le_bytes(bits))
+    }
+
+    pub(crate) fn atomic_update(
+        &self,
+        at: usize,
+        size: usize,
+        operation: impl Fn(u64) -> u64,
+    ) -> Result<u64, JsError> {
+        let mut store = self.0.borrow_mut();
+        if let Some(shared) = &store.shared {
+            return Ok(shared.update(at, size, operation));
+        }
+        if store.detached {
+            return Err(JsError::type_error("operation on a detached ArrayBuffer"));
+        }
+        let bytes = store
+            .bytes
+            .get_mut(at..at + size)
+            .ok_or_else(|| JsError::type_error("byte range is outside the ArrayBuffer"))?;
+        let mut bits = [0; 8];
+        bits[..size].copy_from_slice(bytes);
+        let old = u64::from_le_bytes(bits);
+        bytes.copy_from_slice(&operation(old).to_le_bytes()[..size]);
+        Ok(old)
+    }
+
+    pub(crate) fn grow_shared(&self, length: usize) -> bool {
+        self.shared_handle()
+            .is_some_and(|shared| shared.grow(length))
     }
 
     /// A fixed-length, immutable `ArrayBuffer` of `bytes` (immutable-arraybuffer
@@ -2069,7 +2129,7 @@ impl TypedBuffer {
     }
 
     pub(crate) fn is_shared(&self) -> bool {
-        self.0.borrow().shared
+        self.0.borrow().shared.is_some()
     }
 
     /// Whether this store carries `[[ArrayBufferIsImmutable]]`.
@@ -2088,7 +2148,11 @@ impl TypedBuffer {
     }
 
     pub(crate) fn byte_length(&self) -> usize {
-        self.0.borrow().bytes.len()
+        let store = self.0.borrow();
+        store
+            .shared
+            .as_ref()
+            .map_or_else(|| store.bytes.len(), crate::SharedBufferHandle::len)
     }
 
     /// `[[ArrayBufferMaxByteLength]]`, or `None` for a fixed-length buffer.
@@ -2121,7 +2185,10 @@ impl TypedBuffer {
         if store.detached {
             return None;
         }
-        let total = store.bytes.len();
+        let total = store
+            .shared
+            .as_ref()
+            .map_or_else(|| store.bytes.len(), crate::SharedBufferHandle::len);
         let begin = start * unit;
         match length {
             Some(length) => (begin + length * unit <= total).then_some(length),
@@ -2175,6 +2242,10 @@ impl TypedBuffer {
     /// ignored, as an out-of-range typed-array store is.
     pub(crate) fn write_bytes(&self, at: usize, bytes: &[u8]) {
         let mut store = self.0.borrow_mut();
+        if let Some(shared) = &store.shared {
+            shared.write(at, bytes);
+            return;
+        }
         if let Some(target) = store.bytes.get_mut(at..at + bytes.len()) {
             target.copy_from_slice(bytes);
         }
@@ -2182,9 +2253,18 @@ impl TypedBuffer {
 
     /// Copy of `length` bytes from byte offset `at`.
     pub(crate) fn read_bytes(&self, at: usize, length: usize) -> Result<Vec<u8>, JsError> {
-        self.ensure_attached()?;
-        self.0
-            .borrow()
+        let store = self.0.borrow();
+        if store.detached {
+            return Err(JsError::type_error(
+                "operation on a typed array or DataView whose ArrayBuffer is detached",
+            ));
+        }
+        if let Some(shared) = &store.shared {
+            return shared
+                .read(at, length)
+                .ok_or_else(|| JsError::type_error("byte range is outside the ArrayBuffer"));
+        }
+        store
             .bytes
             .get(at..at + length)
             .map(<[u8]>::to_vec)
@@ -2193,24 +2273,34 @@ impl TypedBuffer {
 
     /// A copy of every byte of the store.
     pub(crate) fn bytes(&self) -> Vec<u8> {
-        self.0.borrow().bytes.clone()
+        let store = self.0.borrow();
+        if let Some(shared) = &store.shared {
+            return shared
+                .read(0, shared.len())
+                .expect("shared buffer cannot shrink");
+        }
+        store.bytes.clone()
     }
 
     /// Element `index` as the JavaScript value it reads as: a Number, or a
     /// `BigInt` for the `BigInt` kinds.
     pub(crate) fn element_value(&self, kind: TypedArrayKind, index: usize) -> Option<JsValue> {
         let size = kind.element_size();
+        let owned;
         let store = self.0.borrow();
-        store
-            .bytes
-            .get(index * size..(index + 1) * size)
-            .map(|bytes| {
-                if kind.is_bigint() {
-                    JsValue::BigInt(kind.load_bigint(bytes))
-                } else {
-                    JsValue::Number(kind.load(bytes))
-                }
-            })
+        let bytes = if let Some(shared) = &store.shared {
+            owned = shared.load_aligned(index * size, size)?.to_le_bytes();
+            Some(&owned[..size])
+        } else {
+            store.bytes.get(index * size..(index + 1) * size)
+        };
+        bytes.map(|bytes| {
+            if kind.is_bigint() {
+                JsValue::BigInt(kind.load_bigint(bytes))
+            } else {
+                JsValue::Number(kind.load(bytes))
+            }
+        })
     }
 
     /// Element `first` onward, `count` of them, as the values they read as. A
@@ -2254,6 +2344,12 @@ impl TypedBuffer {
     pub(crate) fn set_bigint_element(&self, kind: TypedArrayKind, index: usize, value: &JsBigInt) {
         let size = kind.element_size();
         let mut store = self.0.borrow_mut();
+        if let Some(shared) = &store.shared {
+            let mut bytes = [0; 8];
+            TypedArrayKind::store_bigint(value, &mut bytes[..size]);
+            shared.write(index * size, &bytes[..size]);
+            return;
+        }
         if let Some(bytes) = store.bytes.get_mut(index * size..(index + 1) * size) {
             TypedArrayKind::store_bigint(value, bytes);
         }
@@ -2264,6 +2360,12 @@ impl TypedBuffer {
     pub(crate) fn set_element(&self, kind: TypedArrayKind, index: usize, value: f64) {
         let size = kind.element_size();
         let mut store = self.0.borrow_mut();
+        if let Some(shared) = &store.shared {
+            let mut bytes = [0; 8];
+            kind.store(value, &mut bytes[..size]);
+            shared.write(index * size, &bytes[..size]);
+            return;
+        }
         if let Some(bytes) = store.bytes.get_mut(index * size..(index + 1) * size) {
             kind.store(value, bytes);
         }
@@ -7624,6 +7726,7 @@ impl Realm {
             ("isLockFree", AtomicsOp::IsLockFree, 1.0),
             ("load", AtomicsOp::Load, 2.0),
             ("notify", AtomicsOp::Notify, 3.0),
+            ("pause", AtomicsOp::Pause, 0.0),
             ("or", AtomicsOp::ReadModifyWrite(RmwOp::Or), 3.0),
             ("store", AtomicsOp::Store, 3.0),
             ("sub", AtomicsOp::ReadModifyWrite(RmwOp::Sub), 3.0),
