@@ -3347,7 +3347,15 @@ mod tests {
             ok("new Intl.Locale('ar').getNumberingSystems().join(',')"),
             "latn"
         );
-        assert_eq!(ok("new Intl.Locale('en').getCollations().length"), "0");
+        // Collator now implements the locale's actual ICU-backed sort
+        // collations. Match the pinned provider, and verify every advertised
+        // value is genuinely accepted by Collator rather than merely listed.
+        assert_eq!(
+            ok(
+                "let l = new Intl.Locale('en'); let a = l.getCollations(); let resolved = a.map(c => new Intl.Collator('en', { collation: c }).resolvedOptions().collation); a.push('invalid'); [l.getCollations().join(','), resolved.join(',')].join('|')"
+            ),
+            "emoji,eor|emoji,eor"
+        );
         assert_eq!(
             ok("new Intl.Locale('qqqqq').maximize().toString()"),
             "qqqqq"
