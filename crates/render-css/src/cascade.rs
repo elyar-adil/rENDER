@@ -14,9 +14,9 @@ use render_dom::{Dom, Node, NodeId, NodeKind};
 use super::container::{NoStyleQueries, StyleQueryEnvironment};
 use super::length::{LengthContext, resolve_length_expr};
 use super::properties::{
-    expand_columns_shorthand, expand_flex_shorthand, expand_gap_shorthand,
-    expand_grid_area_shorthand, expand_grid_axis_shorthand, expand_grid_template_shorthand,
-    parse_typed_property, physical_size,
+    expand_columns_shorthand, expand_contain_intrinsic_size, expand_flex_shorthand,
+    expand_gap_shorthand, expand_grid_area_shorthand, expand_grid_axis_shorthand,
+    expand_grid_template_shorthand, parse_typed_property, physical_size,
 };
 use super::selector::{
     ColorGamut, ColorScheme, ContrastPreference, DisplayMode, DynamicRange, Hover, MatchContext,
@@ -2422,6 +2422,7 @@ pub(crate) fn is_shorthand(name: &str) -> bool {
         name,
         "all"
             | "container"
+            | "contain-intrinsic-size"
             | "place-items"
             | "place-self"
             | "background"
@@ -2535,6 +2536,19 @@ fn expanded_declaration(name: &str, value: &str) -> Vec<(String, String)> {
     }
     if name.eq_ignore_ascii_case("container") {
         return expand_container_shorthand(value);
+    }
+    if name == "contain-intrinsic-size" {
+        let pair = if css_wide_keyword(value).is_some() {
+            Some((value.to_owned(), value.to_owned()))
+        } else {
+            expand_contain_intrinsic_size(value)
+        };
+        return pair.map_or_else(Vec::new, |(width, height)| {
+            vec![
+                ("contain-intrinsic-width".to_owned(), width),
+                ("contain-intrinsic-height".to_owned(), height),
+            ]
+        });
     }
     if matches!(name, "place-items" | "place-self") {
         let (block, inline) = if name == "place-items" {

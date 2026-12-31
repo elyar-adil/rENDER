@@ -2173,6 +2173,23 @@ impl Solver<'_> {
                 style.style.line_height
             };
         }
+        if matches!(
+            entry.kind,
+            FormattingNodeKind::BlockContainer { .. } | FormattingNodeKind::AtomicInline { .. }
+        ) {
+            let source = entry.style_source;
+            let style = source.and_then(|source| self.styles.get(&source));
+            if (horizontal && super::block::has_inline_size_containment(style))
+                || (!horizontal && super::block::has_size_containment(style))
+            {
+                let style = style.cloned();
+                if let Some(size) =
+                    self.contained_intrinsic_size(style.as_ref(), source, horizontal)
+                {
+                    return size;
+                }
+            }
+        }
         // A replaced flex item (an image, video or canvas) takes its main-axis
         // intrinsic size from the replaced element's used size. Walking its
         // (empty) children would report zero, which collapsed Bing's QR image

@@ -282,6 +282,38 @@ pub(super) fn float_line_band(
 }
 
 impl Solver<'_> {
+    /// CSS Sizing 4 §5.2: when size containment applies, the explicit
+    /// intrinsic fallback substitutes for the box's contents on that axis.
+    /// The remembered-size branch of `auto` requires the separate viewport
+    /// lifecycle observer; until a remembered size exists the fallback is used.
+    pub(super) fn contained_intrinsic_size(
+        &mut self,
+        style: Option<&ComputedStyle>,
+        source: Option<NodeId>,
+        horizontal: bool,
+    ) -> Option<f32> {
+        let contained = if horizontal {
+            has_inline_size_containment(style)
+        } else {
+            has_size_containment(style)
+        };
+        if !contained {
+            return None;
+        }
+        let property = if horizontal {
+            "contain-intrinsic-width"
+        } else {
+            "contain-intrinsic-height"
+        };
+        let value = match style.and_then(|style| style.typed(property)) {
+            Some(TypedPropertyValue::ContainIntrinsicSize(size)) => size.length.as_ref(),
+            _ => None,
+        };
+        Some(value.map_or(0.0, |value| {
+            self.resolve_length(value, 0.0, source, property).max(0.0)
+        }))
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "containing-block rectangles and their directions are independent geometry inputs"
@@ -1610,11 +1642,9 @@ impl Solver<'_> {
         // zero, so an `auto` height is determined as if the box had no
         // contents. A specified height, aspect ratio, and min/max constraints
         // still apply, and the laid-out children may overflow the box.
-        let auto_height = if has_size_containment(style) {
-            0.0
-        } else {
-            auto_height
-        };
+        let auto_height = self
+            .contained_intrinsic_size(style, node.style_source, false)
+            .unwrap_or(auto_height);
         // Replaced content has no in-flow child fragments to measure.
         // Its natural dimensions supply intrinsic limits independently
         // of a preferred size that the limits may override.

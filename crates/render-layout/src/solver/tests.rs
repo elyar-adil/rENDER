@@ -4492,6 +4492,40 @@ fn size_containment_zeroes_content_determined_height() {
 }
 
 #[test]
+fn explicit_containment_fallback_sizes_content_without_forcing_normal_elements() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='parent'><div id='intrinsic'><div class='child'></div></div></div><div id='fixed'><div class='child'></div></div><div id='normal'><div class='child'></div></div><div id='inline'><div class='child'></div></div><div id='hidden'><div class='child'></div></div></body>",
+        "html, body, div { display:block; margin:0 } .child { width: 200px; height: 40px }
+         #parent { width:max-content }
+         #intrinsic { contain:size; contain-intrinsic-size: 55px 66px; border: 2px solid }
+         #fixed { contain:size; contain-intrinsic-size: 55px 66px; width:30px; height:25px }
+         #normal { contain-intrinsic-size: 55px 66px; width:max-content }
+         #inline { contain:inline-size; contain-intrinsic-size: 60px 100px; width:min-content }
+         #hidden { content-visibility:hidden; contain-intrinsic-size: 40px 50px; width:max-content }",
+        300.0,
+    );
+    let size = |selector| fragment(&layout, find(&output.dom, selector)).rect.size;
+    assert_eq!(size("#parent").width, 59.0);
+    assert_eq!(
+        (size("#intrinsic").width, size("#intrinsic").height),
+        (59.0, 70.0)
+    );
+    assert_eq!((size("#fixed").width, size("#fixed").height), (30.0, 25.0));
+    assert_eq!(
+        (size("#normal").width, size("#normal").height),
+        (200.0, 40.0)
+    );
+    assert_eq!(
+        (size("#inline").width, size("#inline").height),
+        (60.0, 40.0)
+    );
+    assert_eq!(
+        (size("#hidden").width, size("#hidden").height),
+        (40.0, 50.0)
+    );
+}
+
+#[test]
 fn size_containment_keeps_specified_height_aspect_ratio_and_min_height() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body>\

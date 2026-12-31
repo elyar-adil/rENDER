@@ -1844,6 +1844,7 @@ pub enum TypedPropertyValue {
     Overflow(Overflow),
     Visibility(Visibility),
     Contain(Containment),
+    ContainIntrinsicSize(ContainIntrinsicSize),
     ObjectFit(ObjectFit),
     ObjectPosition(ObjectPosition),
     Opacity(f32),
@@ -1920,6 +1921,7 @@ impl TypedPropertyValue {
             Self::Overflow(_) => "overflow",
             Self::Visibility(_) => "visibility",
             Self::Contain(_) => "contain",
+            Self::ContainIntrinsicSize(_) => "contain-intrinsic-size",
             Self::ObjectFit(_) => "object-fit",
             Self::ObjectPosition(_) => "object-position",
             Self::Opacity(_) => "opacity",
@@ -1996,6 +1998,7 @@ impl TypedPropertyValue {
             Self::Overflow(value) => value.as_str().to_owned(),
             Self::Visibility(value) => value.as_str().to_owned(),
             Self::Contain(value) => value.to_css(),
+            Self::ContainIntrinsicSize(value) => value.to_css(),
             Self::ObjectFit(value) => value.as_str().to_owned(),
             Self::ObjectPosition(value) => value.to_css(),
             Self::Opacity(value)
@@ -2323,6 +2326,8 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "box-sizing",
     "margin-trim",
     "contain",
+    "contain-intrinsic-width",
+    "contain-intrinsic-height",
     "overflow-x",
     "overflow-y",
     "visibility",
@@ -2638,6 +2643,9 @@ fn parse_property<'i>(
         "overflow-x" | "overflow-y" => parse_overflow(input).map(TypedPropertyValue::Overflow),
         "visibility" => parse_keyword(input, Visibility::parse).map(TypedPropertyValue::Visibility),
         "contain" => parse_containment(input).map(TypedPropertyValue::Contain),
+        "contain-intrinsic-width" | "contain-intrinsic-height" => {
+            parse_contain_intrinsic_dimension(input).map(TypedPropertyValue::ContainIntrinsicSize)
+        }
         "object-fit" => parse_keyword(input, ObjectFit::parse).map(TypedPropertyValue::ObjectFit),
         "object-position" => parse_object_position(input).map(TypedPropertyValue::ObjectPosition),
         "zoom" => parse_zoom(input).map(TypedPropertyValue::Zoom),
@@ -2851,6 +2859,63 @@ fn parse_overflow<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, Overflow> {
     } else {
         Overflow::parse(&ident).ok_or_else(|| location.new_custom_error(()))
     }
+}
+
+/// The fallback intrinsic dimension in CSS Sizing 4 §5.2.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContainIntrinsicSize {
+    /// Whether the last remembered size is preferred when available.
+    pub auto: bool,
+    /// The explicit fallback; None is the initial `none` dimension.
+    pub length: Option<LengthPercentage>,
+}
+
+impl ContainIntrinsicSize {
+    #[must_use]
+    pub fn to_css(&self) -> String {
+        let fallback = self
+            .length
+            .as_ref()
+            .map_or_else(|| "none".to_owned(), LengthPercentage::to_css);
+        if self.auto {
+            format!("auto {fallback}")
+        } else {
+            fallback
+        }
+    }
+}
+
+fn parse_contain_intrinsic_dimension<'i>(
+    input: &mut Parser<'i, '_>,
+) -> CssResult<'i, ContainIntrinsicSize> {
+    let auto = input.try_parse(|p| p.expect_ident_matching("auto")).is_ok();
+    let length = if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        None
+    } else {
+        let value = parse_length_percentage(input, true)?;
+        if !value.is_length_only() {
+            return Err(input.new_custom_error(()));
+        }
+        Some(value)
+    };
+    Ok(ContainIntrinsicSize { auto, length })
+}
+
+/// Expand the physical shorthand without splitting CSS math functions or
+/// treating the optional auto keyword as a separate dimension.
+pub(crate) fn expand_contain_intrinsic_size(css: &str) -> Option<(String, String)> {
+    let mut input = ParserInput::new(css);
+    Parser::new(&mut input)
+        .parse_entirely(|p| {
+            let first = parse_contain_intrinsic_dimension(p)?;
+            let second = if p.is_exhausted() {
+                first.clone()
+            } else {
+                parse_contain_intrinsic_dimension(p)?
+            };
+            Ok((first.to_css(), second.to_css()))
+        })
+        .ok()
 }
 
 /// Parse `contain` (CSS Containment 2 §2).
@@ -5850,6 +5915,32 @@ mod tests {
         parse_typed_property(name, css)
             .expect("supported property")
             .expect("valid value")
+    }
+
+    #[test]
+    fn contain_intrinsic_size_expands_real_dimensions_and_rejects_invalid_values() {
+        let expand = super::expand_contain_intrinsic_size;
+        assert_eq!(expand("55px 66px"), Some(("55px".into(), "66px".into())));
+        assert_eq!(
+            expand("auto 2em"),
+            Some(("auto 2em".into(), "auto 2em".into()))
+        );
+        assert_eq!(
+            expand("auto none 4px"),
+            Some(("auto none".into(), "4px".into()))
+        );
+        for invalid in [
+            "auto",
+            "-1px",
+            "23%",
+            "auto auto 1px",
+            "1px 2px 3px",
+            "calc(10% + 1px)",
+        ] {
+            assert!(expand(invalid).is_none(), "invalid shorthand: {invalid}");
+        }
+        assert_eq!(parse("contain-intrinsic-width", "0").to_css(), "0px");
+        assert!(expand("calc(10px + 2em) none").is_some());
     }
 
     #[test]
