@@ -10362,6 +10362,40 @@ fn get_computed_style_reads_the_installed_cascade_snapshot() {
 }
 
 #[test]
+fn computed_legacy_line_clamp_serializes_the_derived_display_without_aliasing_flex() {
+    use render_css::cascade::{CascadeInput, CascadeOrigin};
+    use render_css::computed::{ComputationLimits, PropertyRegistry, compute_document_styles};
+    use render_css::selector::MatchContext;
+    use render_css::stylesheet::parse_stylesheet;
+
+    let mut parsed = parse_document(
+        "<!doctype html><div id=a>text</div><div id=b>text</div><div id=c>text</div>",
+    );
+    let sheet = parse_stylesheet(
+        "div {-webkit-line-clamp:2;-webkit-box-orient:vertical} #a{display:-webkit-box} #b{display:-webkit-inline-box} #c{display:flex}",
+    );
+    let styles = compute_document_styles(
+        &parsed.dom,
+        &[CascadeInput {
+            sheet: &sheet,
+            origin: CascadeOrigin::Author,
+        }],
+        &PropertyRegistry::standard_baseline(),
+        &ComputationLimits::default(),
+        &MatchContext::default(),
+    );
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime.install_computed_styles(parsed.dom.revision(), &styles);
+    let outcome = runtime.execute(&mut parsed.dom,
+        "['a','b','c'].map(function(id) { var s=getComputedStyle(document.getElementById(id)); return s.display + ':' + s.getPropertyValue('-webkit-line-clamp'); }).join('|')")
+        .expect("legacy clamp CSSOM executes");
+    assert_eq!(
+        outcome.value.to_js_string().to_lossy(),
+        "flow-root:2|inline-block:2|flex:2"
+    );
+}
+
+#[test]
 fn cssom_viewport_projection_is_cached_by_exact_origin_and_revision() {
     use std::sync::{
         Arc,

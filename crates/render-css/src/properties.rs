@@ -816,6 +816,12 @@ macro_rules! keyword_enum {
     };
 }
 
+keyword_enum!(LegacyBoxOrient {
+    Horizontal => "horizontal",
+    Vertical => "vertical",
+    InlineAxis => "inline-axis",
+    BlockAxis => "block-axis",
+});
 keyword_enum!(Position {
     Static => "static",
     Relative => "relative",
@@ -1783,6 +1789,8 @@ pub enum TypedPropertyValue {
     LineBreak(LineBreak),
     OverflowWrap(OverflowWrap),
     Order(i32),
+    LegacyBoxOrient(LegacyBoxOrient),
+    LegacyLineClamp(Option<i32>),
     Gap(Gap),
     ColumnCount(ColumnCount),
     ColumnWidth(ColumnWidth),
@@ -1855,6 +1863,8 @@ impl TypedPropertyValue {
             Self::LineBreak(_) => "line-break",
             Self::OverflowWrap(_) => "overflow-wrap",
             Self::Order(_) => "order",
+            Self::LegacyBoxOrient(_) => "-webkit-box-orient",
+            Self::LegacyLineClamp(_) => "-webkit-line-clamp",
             Self::Gap(_) => "gap",
             Self::ColumnCount(_) => "column-count",
             Self::ColumnWidth(_) => "column-width",
@@ -1926,6 +1936,10 @@ impl TypedPropertyValue {
             Self::LineBreak(value) => value.as_str().to_owned(),
             Self::OverflowWrap(value) => value.as_str().to_owned(),
             Self::Order(value) => value.to_string(),
+            Self::LegacyBoxOrient(value) => value.as_str().to_owned(),
+            Self::LegacyLineClamp(value) => {
+                value.map_or_else(|| "none".to_owned(), |n| n.to_string())
+            }
             Self::Gap(value) => value.to_css(),
             Self::ColumnCount(value) => value.to_css(),
             Self::ColumnWidth(value) => value.to_css(),
@@ -2297,6 +2311,8 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "line-break",
     "overflow-wrap",
     "order",
+    "-webkit-box-orient",
+    "-webkit-line-clamp",
     "row-gap",
     "column-gap",
     "column-count",
@@ -2545,6 +2561,29 @@ fn parse_property<'i>(
             parse_keyword(input, OverflowWrap::parse).map(TypedPropertyValue::OverflowWrap)
         }
         "order" => parse_integer(input).map(TypedPropertyValue::Order),
+        "-webkit-box-orient" => {
+            let location = input.current_source_location();
+            let ident = input.expect_ident_cloned()?;
+            LegacyBoxOrient::parse(&ident)
+                .map(TypedPropertyValue::LegacyBoxOrient)
+                .ok_or_else(|| location.new_custom_error(()))
+        }
+        "-webkit-line-clamp" => {
+            let location = input.current_source_location();
+            if input
+                .try_parse(|candidate| candidate.expect_ident_matching("none"))
+                .is_ok()
+            {
+                Ok(TypedPropertyValue::LegacyLineClamp(None))
+            } else {
+                let lines = parse_integer(input)?;
+                if lines <= 0 {
+                    Err(location.new_custom_error(()))
+                } else {
+                    Ok(TypedPropertyValue::LegacyLineClamp(Some(lines)))
+                }
+            }
+        }
         "row-gap" | "column-gap" => parse_gap(input).map(TypedPropertyValue::Gap),
         "column-count" => parse_column_count(input).map(TypedPropertyValue::ColumnCount),
         "column-width" => parse_column_width(input).map(TypedPropertyValue::ColumnWidth),
@@ -4095,7 +4134,9 @@ fn parse_single_display(value: &str) -> Option<Display> {
         "list-item" => normal(DisplayOutside::Block, DisplayInside::Flow, true),
         "inline-block" => normal(DisplayOutside::Inline, DisplayInside::FlowRoot, false),
         "inline-table" => normal(DisplayOutside::Inline, DisplayInside::Table, false),
-        "inline-flex" => normal(DisplayOutside::Inline, DisplayInside::Flex, false),
+        "inline-flex" | "-webkit-inline-box" => {
+            normal(DisplayOutside::Inline, DisplayInside::Flex, false)
+        }
         "inline-grid" => normal(DisplayOutside::Inline, DisplayInside::Grid, false),
         "table-row-group" => Display::Internal(DisplayInternal::TableRowGroup),
         "table-header-group" => Display::Internal(DisplayInternal::TableHeaderGroup),

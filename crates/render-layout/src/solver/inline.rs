@@ -715,6 +715,17 @@ impl<'a> Solver<'a> {
             .is_some_and(|atom| atom.forced_break);
 
         let mut text = self.inline_text_context(source, containing.size.width);
+        let legacy_clamp = source
+            .style_source
+            .and_then(|source| self.styles.get(&source))
+            .and_then(ComputedStyle::legacy_line_clamp);
+        // Block-axis clamping operates on already wrapped lines. The
+        // horizontal ellipsis mechanism reserves room on every line and
+        // can drop wrapping content, so do not use it for this combination.
+        if legacy_clamp.is_some() {
+            text.ellipsis = false;
+        }
+        let mut clamped_line_end = None;
         let default_style = InlineTextStyle {
             style: TextStyle {
                 font_size: self.options.root_font_size,
@@ -779,6 +790,9 @@ impl<'a> Solver<'a> {
                 line_y += self.align_inline_line(&line_items, line_top, strut, current_line_height);
                 line_items.clear();
                 line_index += 1;
+                if legacy_clamp == Some(line_index) {
+                    clamped_line_end = Some(line_y);
+                }
                 after_forced_break = true;
                 current_line_height = atom.style.line_height;
                 line_indent = text.indent.for_line(line_index, after_forced_break);
@@ -879,6 +893,9 @@ impl<'a> Solver<'a> {
                         );
                         line_items.clear();
                         line_index += 1;
+                        if legacy_clamp == Some(line_index) {
+                            clamped_line_end = Some(line_y);
+                        }
                         after_forced_break = false;
                         current_line_height = atom.style.line_height;
                         line_indent = text.indent.for_line(line_index, after_forced_break);
@@ -993,6 +1010,9 @@ impl<'a> Solver<'a> {
                 line_y += self.align_inline_line(&line_items, line_top, strut, current_line_height);
                 line_items.clear();
                 line_index += 1;
+                if legacy_clamp == Some(line_index) {
+                    clamped_line_end = Some(line_y);
+                }
                 after_forced_break = false;
                 current_line_height = segment[0].style.line_height;
                 line_indent = text.indent.for_line(line_index, after_forced_break);
@@ -1095,6 +1115,9 @@ impl<'a> Solver<'a> {
                         self.align_inline_line(&line_items, line_top, strut, current_line_height);
                     line_items.clear();
                     line_index += 1;
+                    if legacy_clamp == Some(line_index) {
+                        clamped_line_end = Some(line_y);
+                    }
                     after_forced_break = false;
                     current_line_height = atom.style.line_height;
                     line_indent = text.indent.for_line(line_index, after_forced_break);
@@ -1145,6 +1168,9 @@ impl<'a> Solver<'a> {
                         );
                         line_items.clear();
                         line_index += 1;
+                        if legacy_clamp == Some(line_index) {
+                            clamped_line_end = Some(line_y);
+                        }
                         after_forced_break = false;
                         current_line_height = atom.style.line_height;
                         line_indent = text.indent.for_line(line_index, after_forced_break);
@@ -1211,7 +1237,20 @@ impl<'a> Solver<'a> {
             } else {
                 self.align_inline_line(&line_items, line_top, strut, current_line_height)
             };
-        let height = line_y - containing.origin.y + trailing_line_height;
+        let full_height = line_y - containing.origin.y + trailing_line_height;
+        let actual_lines = line_index + usize::from(trailing_line_height > 0.0);
+        let height = match (legacy_clamp, clamped_line_end) {
+            (Some(limit), Some(end)) if actual_lines > limit => {
+                // Retain following lines as overflow (the legacy behavior
+                // under overflow:visible/hidden), but use only the first
+                // N aligned line boxes to determine the block's auto height.
+                if !rtl {
+                    self.ellipsize_legacy_clamp_line(&fragments, limit - 1, &line_bands);
+                }
+                end - containing.origin.y
+            }
+            _ => full_height,
+        };
         let text_align = match (self.text_align(source.style_source), rtl) {
             // `start` is the right edge in RTL; `end` is the right edge in
             // LTR; and `justify` has no justification pass yet, so it falls
@@ -1224,6 +1263,127 @@ impl<'a> Solver<'a> {
         };
         self.finish_inline_lines(&fragments, containing, text_align, &line_bands);
         (fragments, height)
+    }
+
+    /// CSS Overflow 4 block ellipsis for an LTR text-only last visible
+    /// line. Use its real font metrics; never add the ellipsis width to the
+    /// available line width or truncate earlier lines. Mixed bidi and
+    /// atomic-inline ellipsis placement remain separate layout work.
+    fn ellipsize_legacy_clamp_line(
+        &mut self,
+        fragments: &[FragmentId],
+        last: usize,
+        line_bands: &[(f32, f32)],
+    ) {
+        let Some((_, right)) = line_bands.get(last).copied() else {
+            return;
+        };
+        let line = fragments
+            .iter()
+            .filter(|id| {
+                self.inline_bidi
+                    .get(id)
+                    .is_some_and(|position| position.line == last)
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        // No visual-order guess for bidirectional or replaced inline units.
+        if line.iter().any(|id| {
+            self.inline_bidi
+                .get(id)
+                .is_none_or(|position| position.level % 2 != 0)
+                || !matches!(
+                    self.fragments[id.as_u32() as usize].kind,
+                    FragmentKind::Text(_)
+                )
+        }) {
+            return;
+        }
+        // The block ellipsis replaces overflowing content, including any
+        // trailing text runs whose font metrics don't leave sufficient room.
+        // Preserve all geometry on the *subsequent* lines.
+        for (index, id) in line.iter().copied().enumerate().rev() {
+            let fragment = &self.fragments[id.as_u32() as usize];
+            let FragmentKind::Text(data) = &fragment.kind else {
+                return;
+            };
+            let candidate = data.text.trim_end();
+            let style = TextStyle {
+                font_size: data.font_size,
+                line_height: fragment.rect.size.height,
+                font: data.font.request(),
+            };
+            let available = (right - fragment.rect.origin.x).max(0.0);
+            let measure = |prefix: &str| {
+                let mut replacement = prefix.to_owned();
+                replacement.push(ELLIPSIS);
+                let width = self
+                    .text_measurer
+                    .measure_spaced(&replacement, style, data.spacing)
+                    .advance
+                    + data.leading_spacing;
+                (replacement, width)
+            };
+            let complete = measure(candidate);
+            let replacement = if complete.1 <= available + 0.001 {
+                Some(complete)
+            } else {
+                // A single unbreakable token can contain thousands of
+                // characters. Do not repeatedly measure a shrinking full
+                // run (quadratic on such pages). The reference scalar
+                // advances are nonnegative, except for negative tracking;
+                // opt out of trimming that unsupported edge case.
+                let empty = measure("");
+                if empty.1 > available + 0.001
+                    || data.spacing.letter_spacing < 0.0
+                    || data.spacing.word_spacing < 0.0
+                {
+                    None
+                } else {
+                    let boundaries = candidate
+                        .char_indices()
+                        .map(|(index, _)| index)
+                        .chain(std::iter::once(candidate.len()))
+                        .collect::<Vec<_>>();
+                    let mut low = 0;
+                    let mut high = boundaries.len() - 1;
+                    let mut best = empty;
+                    while low < high {
+                        let mid = low + (high - low).div_ceil(2);
+                        let attempt = measure(&candidate[..boundaries[mid]]);
+                        if attempt.1 <= available + 0.001 {
+                            best = attempt;
+                            low = mid;
+                        } else {
+                            high = mid - 1;
+                        }
+                    }
+                    Some(best)
+                }
+            };
+            if let Some((replacement, width)) = replacement {
+                if let Some(fragment) = self.fragment_mut(id) {
+                    if let FragmentKind::Text(data) = &mut fragment.kind {
+                        data.text = replacement;
+                        data.trailing_spacing = 0.0;
+                    }
+                    fragment.rect.size.width = width.max(0.0);
+                }
+                // Runs after the insertion point are visually discarded.
+                // Empty text fragments retain their line's vertical metrics.
+                for id in &line[index + 1..] {
+                    if let Some(fragment) = self.fragment_mut(*id) {
+                        if let FragmentKind::Text(data) = &mut fragment.kind {
+                            data.text.clear();
+                            data.leading_spacing = 0.0;
+                            data.trailing_spacing = 0.0;
+                        }
+                        fragment.rect.size.width = 0.0;
+                    }
+                }
+                return;
+            }
+        }
     }
 
     /// The metrics every line box starts with: a zero-width inline box with

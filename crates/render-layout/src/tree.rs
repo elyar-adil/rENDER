@@ -1508,6 +1508,11 @@ impl Builder<'_> {
 }
 
 fn display(style: &ComputedStyle) -> Display {
+    if let Some(display) = style.legacy_clamp_display() {
+        // The legacy combination establishes an independent block
+        // formatting context, not modern flex item wrapping.
+        return display;
+    }
     match style.typed("display") {
         Some(TypedPropertyValue::Display(display)) => display.clone(),
         _ => Display::Normal {

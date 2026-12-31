@@ -745,6 +745,59 @@ fn block_height_applies_min_max_and_border_box_constraints() {
 }
 
 #[test]
+fn vertical_legacy_line_clamp_keeps_inline_content_in_flow_and_clamps_used_height() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=short>one <span>two</span></div><div id=long>one two three four five six seven eight nine ten</div><div id=next>next</div><div id=inline>one two three four five</div><div id=ordinary>one two three four</div>",
+        "html,body {display:block;margin:0;font:20px/20px monospace; font-size:20px; line-height:20px} div {width:120px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;text-overflow:ellipsis} #inline {display:-webkit-inline-box} #ordinary {display:block;overflow:visible}",
+        800.0,
+    );
+    let rect_for = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect_for("#short").size.height, 20.0);
+    assert_eq!(rect_for("#long").size.height, 40.0);
+    assert_eq!(rect_for("#next").origin.y, 60.0);
+    assert_eq!(rect_for("#inline").size.height, 40.0);
+    assert!(rect_for("#ordinary").size.height > 20.0);
+    fn text_in_subtree(
+        layout: &crate::solver::LayoutOutput,
+        root: crate::FragmentId,
+        texts: &mut Vec<(String, f32)>,
+    ) {
+        let Some(fragment) = layout.fragments.get(root) else {
+            return;
+        };
+        if let FragmentKind::Text(text) = &fragment.kind {
+            texts.push((text.text.clone(), fragment.rect.origin.y));
+        }
+        for child in &fragment.children {
+            text_in_subtree(layout, *child, texts);
+        }
+    }
+    let mut long_texts = Vec::new();
+    text_in_subtree(
+        &layout,
+        fragment(&layout, find(&output.dom, "#long")).id,
+        &mut long_texts,
+    );
+    assert!(
+        long_texts.iter().any(|(text, _)| text.ends_with('…')),
+        "{long_texts:?}"
+    );
+    assert!(
+        long_texts
+            .iter()
+            .any(|(text, y)| !text.is_empty() && *y >= rect_for("#long").bottom()),
+        "overflow text was lost: {long_texts:?}"
+    );
+    let mut short_texts = Vec::new();
+    text_in_subtree(
+        &layout,
+        fragment(&layout, find(&output.dom, "#short")).id,
+        &mut short_texts,
+    );
+    assert!(short_texts.iter().all(|(text, _)| !text.contains('…')));
+}
+
+#[test]
 fn legacy_163_news_display_values_keep_rows_in_normal_flow() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><ul id=news><li id=first><a>first</a></li><li id=second><a>second</a></li></ul></body>",

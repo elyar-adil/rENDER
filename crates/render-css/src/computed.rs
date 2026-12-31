@@ -182,6 +182,8 @@ impl PropertyRegistry {
             ("object-fit", "fill"),
             ("object-position", "50% 50%"),
             ("display", "inline"),
+            ("-webkit-box-orient", "horizontal"),
+            ("-webkit-line-clamp", "none"),
             ("position", "static"),
             ("float", "none"),
             ("clear", "none"),
@@ -650,9 +652,69 @@ impl ComputedStyle {
         self.property_names().count()
     }
 
-    /// Layout-facing values whose property grammars are implemented by this
-    /// migration slice. Unsupported properties remain available only through
-    /// the token-level map and are never mistaken for typed values.
+    /// CSS Overflow 4's legacy line-clamp combination. Derive it from the
+    /// three *current* winning values, rather than from the declaration that
+    /// happened to set one of them. The raw display spelling distinguishes
+    /// the legacy box from ordinary modern flex, which shares its typed
+    /// representation. No site-dependent conditions enter this decision.
+    #[must_use]
+    pub fn legacy_line_clamp(&self) -> Option<usize> {
+        use crate::properties::{Display, DisplayInside, LegacyBoxOrient};
+        // The initial clamp is 'none'. Most elements have no authored
+        // clamp at all, and need not read the other two properties.
+        let Some(TypedPropertyValue::LegacyLineClamp(Some(lines))) = self
+            .typed_properties
+            .get("-webkit-line-clamp")
+            .map(AsRef::as_ref)
+        else {
+            return None;
+        };
+        if !matches!(
+            self.typed("display"),
+            Some(TypedPropertyValue::Display(Display::Normal {
+                inside: DisplayInside::Flex,
+                ..
+            }))
+        ) {
+            return None;
+        }
+        if !matches!(
+            self.typed("-webkit-box-orient"),
+            Some(TypedPropertyValue::LegacyBoxOrient(
+                LegacyBoxOrient::Vertical | LegacyBoxOrient::BlockAxis
+            ))
+        ) {
+            return None;
+        }
+        let display = self.get("display")?.css_text();
+        if display.eq_ignore_ascii_case("-webkit-box")
+            || display.eq_ignore_ascii_case("-webkit-inline-box")
+        {
+            usize::try_from(*lines).ok().filter(|lines| *lines > 0)
+        } else {
+            None
+        }
+    }
+
+    /// Used display of the legacy combination, preserving its outer
+    /// block/inline role. Its independent block formatting context is also
+    /// what the computed display serializes to for CSSOM.
+    #[must_use]
+    pub fn legacy_clamp_display(&self) -> Option<crate::properties::Display> {
+        use crate::properties::{Display, DisplayInside};
+        self.legacy_line_clamp()?;
+        let Some(TypedPropertyValue::Display(Display::Normal { outside, .. })) =
+            self.typed("display")
+        else {
+            return None;
+        };
+        Some(Display::Normal {
+            outside: *outside,
+            inside: DisplayInside::FlowRoot,
+            list_item: false,
+        })
+    }
+
     /// Replace one property with an animated value.
     ///
     /// The animation sampler works in CSS text because keyframes may name any
@@ -737,6 +799,9 @@ impl ComputedStyle {
         &self.typed_properties
     }
 
+    /// Layout-facing values whose property grammars are implemented by this
+    /// migration slice. Unsupported properties remain available only through
+    /// the token-level map and are never mistaken for typed values.
     #[must_use]
     pub fn typed(&self, property: &str) -> Option<&TypedPropertyValue> {
         let property = physical_size(property);
@@ -3423,6 +3488,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn legacy_clamp_display_is_derived_from_all_three_current_values() {
+        let output = parse_document("<!doctype html><div id='a'></div>");
+        let sheet = parse_stylesheet(
+            "#a { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3 }",
+        );
+        let styles = compute_document_styles(
+            &output.dom,
+            &[CascadeInput {
+                sheet: &sheet,
+                origin: CascadeOrigin::Author,
+            }],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let mut style = styles[&target_id(&output.dom, "#a")].clone();
+        assert_eq!(style.legacy_line_clamp(), Some(3));
+        assert_eq!(style.get("display").unwrap().css_text(), "-webkit-box");
+        style.set_animated_property("-webkit-line-clamp", "none");
+        assert_eq!(style.legacy_line_clamp(), None);
+        style.set_animated_property("-webkit-line-clamp", "2");
+        assert_eq!(style.legacy_line_clamp(), Some(2));
+        style.set_animated_property("display", "flex");
+        assert_eq!(style.legacy_line_clamp(), None);
+        style.set_animated_property("display", "-webkit-inline-box");
+        assert_eq!(style.legacy_line_clamp(), Some(2));
+        style.set_animated_property("-webkit-box-orient", "horizontal");
+        assert_eq!(style.legacy_line_clamp(), None);
+        style.set_animated_property("-webkit-box-orient", "block-axis");
+        assert_eq!(style.legacy_line_clamp(), Some(2));
+        style.set_animated_property("-webkit-line-clamp", "0");
+        assert_eq!(style.legacy_line_clamp(), None);
+        style.set_animated_property("-webkit-line-clamp", "1.5");
+        assert_eq!(style.legacy_line_clamp(), None);
+    }
+
     /// `ComputedStyle::get` cannot answer the support question, and this is the
     /// shape of the failure rather than an assertion about it.
     ///
@@ -3433,7 +3535,7 @@ mod tests {
     /// | `display` | grammar | `Some("inline")` |
     /// | `text-indent` | metadata only, no grammar | `Some("0px")` |
     /// | `backdrop-filter` | unknown | `None` |
-    /// | `-webkit-line-clamp` | unknown, and a real page asks about it | `None` |
+    /// | `-webkit-line-clamp` | positive integer legacy grammar | `Some("none")` |
     ///
     /// So `get(p).is_some()` is **true** for a fully implemented property and
     /// for one this engine can only hold the initial value of, and is false for

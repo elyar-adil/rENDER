@@ -1010,7 +1010,8 @@ impl Solver<'_> {
                 inside: DisplayInside::FlowRoot,
                 ..
             }))
-        ) || establishes_block_formatting_context(style)
+        ) || style.is_some_and(|style| style.legacy_line_clamp().is_some())
+            || establishes_block_formatting_context(style)
         {
             establishes_bfc = true;
         }
