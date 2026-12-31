@@ -112,10 +112,19 @@ impl JsRuntime {
                         TemporalValue::ZonedDateTime(zoned) => zoned
                             .local()
                             .ok_or_else(|| self.range_error("invalid zoned date-time"))?,
-                        TemporalValue::PlainDate(date) => IsoDateTime {
-                            date,
-                            time: IsoTime::default(),
-                        },
+                        TemporalValue::PlainDate(date)
+                            if date.calendar == super::calendar::CalendarId::Iso =>
+                        {
+                            IsoDateTime {
+                                date: date.iso,
+                                time: IsoTime::default(),
+                            }
+                        }
+                        TemporalValue::PlainDate(_) => {
+                            return Err(self.range_error(
+                                "non-ISO calendar is not supported by PlainDateTime yet",
+                            ));
+                        }
                         _ => {
                             return Err(JsError::type_error("expected a Temporal date-time value"));
                         }
@@ -514,7 +523,7 @@ impl JsRuntime {
                 let datetime = self.datetime_of(receiver)?;
                 self.temporal_instance(
                     TemporalKind::PlainDate,
-                    TemporalValue::PlainDate(datetime.date),
+                    TemporalValue::PlainDate(super::calendar::CalendarDate::iso(datetime.date)),
                 )
             }
             TemporalMethod::ToPlainTime => {

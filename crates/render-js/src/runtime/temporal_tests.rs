@@ -456,3 +456,69 @@ fn zoned_date_time_cross_class_conversions_use_real_wall_time() {
         "-05:00"
     );
 }
+
+#[test]
+fn plain_date_real_calendar_projection_and_civil_roundtrip() {
+    assert_eq!(
+        ok(r"
+        const ids=['buddhist','chinese','coptic','dangi','ethioaa','ethiopic','gregory',
+            'hebrew','indian','islamic-civil','islamic-tbla','islamic-umalqura','japanese','persian','roc'];
+        ids.map(calendar=>{
+            const d=new Temporal.PlainDate(2024,2,29,calendar);
+            const e=Temporal.PlainDate.from({calendar,year:d.year,monthCode:d.monthCode,day:d.day});
+            return [d.year,d.monthCode,d.day,d.era,e.equals(d)].join(':');
+        }).join('|')
+        "),
+        "2567:M02:29:be:true|2024:M01:20::true|1740:M06:21:am:true|2024:M01:20::true|7516:M06:21:aa:true|2016:M06:21:am:true|2024:M02:29:ce:true|5784:M05L:20:am:true|1945:M12:10:shaka:true|1445:M08:19:ah:true|1445:M08:20:ah:true|1445:M08:19:ah:true|2024:M02:29:reiwa:true|1402:M12:10:ap:true|113:M02:29:roc:true"
+    );
+}
+
+#[test]
+fn plain_date_real_leap_month_arithmetic_and_calendar_identity() {
+    assert_eq!(
+        ok(r"
+        const chinese=new Temporal.PlainDate(2023,3,23,'chinese');
+        const next=chinese.add({years:1});
+        const hebrew=Temporal.PlainDate.from({calendar:'hebrew',year:5784,monthCode:'M05L',day:12});
+        const h=hebrew.add({years:1});
+        const japanese=new Temporal.PlainDate(2019,4,30,'japanese').add({days:1});
+        [chinese.monthCode,next.monthCode,hebrew.toString(),h.toString(),
+          japanese.era,japanese.eraYear,Temporal.PlainDate.compare(chinese,chinese.withCalendar('iso8601')),
+          chinese.equals(chinese.withCalendar('iso8601')),chinese.toString({calendarName:'critical'})].join('|')
+        "),
+        "M02L|M02|2024-02-21[u-ca=hebrew]|2025-03-12[u-ca=hebrew]|reiwa|1|0|false|2023-03-23[!u-ca=chinese]"
+    );
+    assert_eq!(
+        throws("new Temporal.PlainDate(2023,3,23,'chinese').add({years:1},{overflow:'reject'})"),
+        "RangeError"
+    );
+    assert_eq!(
+        throws("new Temporal.PlainDate(2024,2,29,'islamic-rgsa')"),
+        "RangeError"
+    );
+}
+
+#[test]
+fn plain_date_calendar_bag_field_order_and_missing_type_priority() {
+    assert_eq!(
+        ok(r"
+        let reads=[];
+        const f=new Proxy({calendar:'gregory',year:2024,month:2,day:29},{
+          get(t,k,r){reads.push(k);return Reflect.get(t,k,r)}
+        });
+        let d=Temporal.PlainDate.from(f);
+        reads.join('|')+';'+d.toString()
+        "),
+        "calendar|day|era|eraYear|month|monthCode|year;2024-02-29[u-ca=gregory]"
+    );
+    assert_eq!(
+        throws("Temporal.PlainDate.from({calendar:'gregory',month:6,monthCode:'M05',day:1})"),
+        "TypeError"
+    );
+    assert_eq!(
+        throws(
+            "Temporal.PlainDate.from({calendar:'gregory',year:2024,month:6,monthCode:'M05',day:1})"
+        ),
+        "RangeError"
+    );
+}

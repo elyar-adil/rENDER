@@ -47,10 +47,19 @@ impl JsRuntime {
                 if let Some(value) = self.temporal_host(*object) {
                     let date = match value {
                         TemporalValue::PlainMonthDay(date) => date,
-                        TemporalValue::PlainDate(date) => IsoDate {
-                            year: DEFAULT_REFERENCE_YEAR,
-                            ..date
-                        },
+                        TemporalValue::PlainDate(date)
+                            if date.calendar == super::calendar::CalendarId::Iso =>
+                        {
+                            IsoDate {
+                                year: DEFAULT_REFERENCE_YEAR,
+                                ..date.iso
+                            }
+                        }
+                        TemporalValue::PlainDate(_) => {
+                            return Err(self.range_error(
+                                "non-ISO calendar is not supported by PlainMonthDay yet",
+                            ));
+                        }
                         TemporalValue::PlainDateTime(datetime) => IsoDate {
                             year: DEFAULT_REFERENCE_YEAR,
                             ..datetime.date

@@ -226,60 +226,66 @@ impl JsRuntime {
         )
     }
 
-    /// `ToTemporalCalendarIdentifier` for the ISO calendar: `undefined` is
-    /// the default, a Temporal object carries its own, and a string names
-    /// `iso8601` or is an ISO string whose calendar annotation does. Any other
-    /// calendar, and any other value, is refused.
-    pub(super) fn calendar_id(&mut self, value: &JsValue) -> Result<(), JsError> {
+    /// Resolve a genuine supported calendar identifier from a string or the
+    /// intrinsic slots of a Temporal object. An annotated ISO date string
+    /// names its calendar, while unannotated ISO strings default to ISO.
+    pub(super) fn temporal_calendar_identifier(
+        &mut self,
+        value: &JsValue,
+    ) -> Result<super::calendar::CalendarId, JsError> {
+        use super::calendar::CalendarId;
         match value {
-            JsValue::Undefined => Ok(()),
-            JsValue::Object(object)
-                if matches!(
-                    self.temporal_host(*object),
-                    Some(
-                        TemporalValue::PlainDate(_)
-                            | TemporalValue::PlainDateTime(_)
-                            | TemporalValue::PlainMonthDay(_)
-                            | TemporalValue::PlainYearMonth(_)
-                            | TemporalValue::ZonedDateTime(_)
-                    )
-                ) =>
-            {
-                Ok(())
-            }
-            JsValue::Object(_) => Err(JsError::type_error(
-                "calendar must be a string or a Temporal object",
-            )),
+            JsValue::Undefined => Ok(CalendarId::Iso),
+            JsValue::Object(object) => match self.temporal_host(*object) {
+                Some(TemporalValue::PlainDate(date)) => Ok(date.calendar),
+                Some(
+                    TemporalValue::PlainDateTime(_)
+                    | TemporalValue::PlainMonthDay(_)
+                    | TemporalValue::PlainYearMonth(_)
+                    | TemporalValue::ZonedDateTime(_),
+                ) => Ok(CalendarId::Iso),
+                _ => Err(JsError::type_error(
+                    "calendar must be a string or a Temporal object",
+                )),
+            },
             JsValue::String(text) => {
-                let named = if text.to_lossy().eq_ignore_ascii_case("iso8601") {
-                    None
-                } else {
-                    {
-                        let text = text.to_lossy();
-                        super::parse::parse_date_time(&text)
-                            .or_else(|| super::parse::parse_year_month(&text))
-                            .or_else(|| super::parse::parse_month_day(&text))
-                            .or_else(|| super::parse::parse_time_string(&text))
-                            .filter(|parsed| {
-                                super::iso::is_valid_date(
-                                    parsed.date.year,
-                                    i64::from(parsed.date.month),
-                                    i64::from(parsed.date.day),
-                                )
-                            })
-                            .map(|parsed| parsed.calendar)
-                    }
-                };
-                match named {
-                    None if text.to_lossy().eq_ignore_ascii_case("iso8601") => Ok(()),
-                    Some(None) => Ok(()),
-                    Some(Some(calendar)) if calendar.eq_ignore_ascii_case("iso8601") => Ok(()),
-                    _ => Err(self.range_error("unsupported calendar; only iso8601 is available")),
+                let text = text.to_lossy();
+                if let Some(id) = CalendarId::parse(&text) {
+                    return Ok(id);
+                }
+                let parsed = super::parse::parse_date_time(&text)
+                    .or_else(|| super::parse::parse_year_month(&text))
+                    .or_else(|| super::parse::parse_month_day(&text))
+                    .or_else(|| super::parse::parse_time_string(&text))
+                    .filter(|parsed| {
+                        super::iso::is_valid_date(
+                            parsed.date.year,
+                            i64::from(parsed.date.month),
+                            i64::from(parsed.date.day),
+                        )
+                    });
+                match parsed {
+                    Some(parsed) => match parsed.calendar.as_deref() {
+                        None => Ok(CalendarId::Iso),
+                        Some(id) => CalendarId::parse(id)
+                            .ok_or_else(|| self.range_error("unsupported calendar identifier")),
+                    },
+                    None => Err(self.range_error("unsupported calendar identifier")),
                 }
             }
             _ => Err(JsError::type_error(
                 "calendar must be a string or a Temporal object",
             )),
+        }
+    }
+
+    /// The currently ISO-only Temporal classes must not accept a calendar
+    /// object and silently drop its real identity.
+    pub(super) fn calendar_id(&mut self, value: &JsValue) -> Result<(), JsError> {
+        if self.temporal_calendar_identifier(value)? == super::calendar::CalendarId::Iso {
+            Ok(())
+        } else {
+            Err(self.range_error("non-ISO calendar not yet supported for this Temporal type"))
         }
     }
 

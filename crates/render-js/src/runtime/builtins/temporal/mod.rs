@@ -1,6 +1,6 @@
-//! The `Temporal` namespace (TC39 Temporal proposal), restricted to the ISO
-//! 8601 calendar. `ZonedDateTime` uses a bundled IANA timezone provider;
-//! calendars other than `"iso8601"` remain outside this implementation.
+//! The `Temporal` namespace (TC39 Temporal proposal). `PlainDate` supports
+//! calendar-bearing dates via the shared calendar provider; other date-time
+//! values currently remain ISO-only. `ZonedDateTime` uses bundled IANA data.
 //!
 //! Each class is one file that owns its constructor, static functions,
 //! getters and prototype methods, described by a [`Surface`] table. Instances
@@ -9,6 +9,7 @@
 //! pieces are the value types, the argument conversions in [`options`] and
 //! the ISO arithmetic in [`iso`].
 
+pub(crate) mod calendar;
 pub(crate) mod duration;
 pub(crate) mod iso;
 
@@ -186,7 +187,7 @@ pub(crate) enum TemporalValue {
     /// Epoch nanoseconds, always within [`iso::MAX_INSTANT_NANOS`].
     Instant(i128),
     ZonedDateTime(zoned_date_time::ZonedDateTime),
-    PlainDate(IsoDate),
+    PlainDate(calendar::CalendarDate),
     PlainDateTime(IsoDateTime),
     PlainTime(IsoTime),
     /// The ISO year and month, with the reference day the spec keeps for it.

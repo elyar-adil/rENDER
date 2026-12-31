@@ -54,7 +54,16 @@ impl JsRuntime {
                 if let Some(value) = self.temporal_host(*object) {
                     let date = match value {
                         TemporalValue::PlainYearMonth(date) => date,
-                        TemporalValue::PlainDate(date) => date,
+                        TemporalValue::PlainDate(date)
+                            if date.calendar == super::calendar::CalendarId::Iso =>
+                        {
+                            date.iso
+                        }
+                        TemporalValue::PlainDate(_) => {
+                            return Err(self.range_error(
+                                "non-ISO calendar is not supported by PlainYearMonth yet",
+                            ));
+                        }
                         TemporalValue::PlainDateTime(datetime) => datetime.date,
                         _ => {
                             return Err(JsError::type_error("expected a Temporal date-like value"));
@@ -376,7 +385,10 @@ impl JsRuntime {
                 else {
                     return Err(self.range_error("day is out of range"));
                 };
-                self.temporal_instance(TemporalKind::PlainDate, TemporalValue::PlainDate(full))
+                self.temporal_instance(
+                    TemporalKind::PlainDate,
+                    TemporalValue::PlainDate(super::calendar::CalendarDate::iso(full)),
+                )
             }
             other => {
                 let date = self.year_month_of(receiver)?;
