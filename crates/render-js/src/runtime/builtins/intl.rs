@@ -60,6 +60,8 @@ use render_dom::Dom;
 use super::object::PropertyName;
 mod locale;
 mod locale_aliases;
+mod locale_info;
+mod locale_info_data;
 mod relative_time;
 use locale::LocaleTag;
 use relative_time::{RelativeLocale, RelativeOptions, RelativeStyle, RelativeUnit};
@@ -112,6 +114,7 @@ impl IntlKind {
 pub(crate) enum IntlOp {
     GetCanonicalLocales,
     LocaleGetter(&'static str),
+    LocaleInfo(&'static str),
     LocaleToString,
     LocaleMaximize,
     LocaleMinimize,
@@ -324,6 +327,7 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         match operation {
             IntlOp::LocaleGetter(name) => self.intl_locale_getter(receiver, name),
+            IntlOp::LocaleInfo(name) => self.intl_locale_info(receiver, name),
             IntlOp::LocaleToString | IntlOp::LocaleMaximize | IntlOp::LocaleMinimize => {
                 let IntlValue::Locale(mut tag) = self.intl_receiver(receiver)? else {
                     return Err(JsError::type_error("Illegal invocation"));
@@ -948,6 +952,58 @@ impl JsRuntime {
             _ => None,
         };
         Ok(value.map_or(JsValue::Undefined, |text| JsValue::String(text.into())))
+    }
+
+    fn intl_locale_info(&mut self, receiver: ObjectId, name: &str) -> Result<JsValue, JsError> {
+        let IntlValue::Locale(tag) = self.intl_receiver(receiver)? else {
+            return Err(JsError::type_error("Illegal invocation"));
+        };
+        let list = match name {
+            "getCalendars" => locale_info::calendars(&tag),
+            "getCollations" => locale_info::collations(&tag),
+            "getHourCycles" => locale_info::hour_cycles(&tag),
+            "getNumberingSystems" => locale_info::numbering_systems(&tag),
+            "getTimeZones" => {
+                let Some(zones) = locale_info::time_zones(&tag) else {
+                    return Ok(JsValue::Undefined);
+                };
+                zones
+            }
+            "getTextInfo" => {
+                self.ensure_heap_capacity(1)?;
+                let object = self.realm.create_ordinary_object();
+                self.realm.set_property(
+                    object,
+                    "direction".into(),
+                    JsValue::String(locale_info::text_direction(&tag).into()),
+                );
+                return Ok(JsValue::Object(object));
+            }
+            "getWeekInfo" => {
+                let (first_day, weekend) = locale_info::week_info(&tag);
+                let values = weekend
+                    .into_iter()
+                    .map(|day| JsValue::Number(f64::from(day)))
+                    .collect::<Vec<_>>();
+                self.ensure_heap_capacity(2)?;
+                let array = self.create_array_from_values(&values)?;
+                let object = self.realm.create_ordinary_object();
+                self.realm.set_property(
+                    object,
+                    "firstDay".into(),
+                    JsValue::Number(f64::from(first_day)),
+                );
+                self.realm
+                    .set_property(object, "weekend".into(), JsValue::Object(array));
+                return Ok(JsValue::Object(object));
+            }
+            _ => unreachable!("internal Intl.Locale info method"),
+        };
+        let values = list
+            .into_iter()
+            .map(|v| JsValue::String(v.into()))
+            .collect::<Vec<_>>();
+        Ok(JsValue::Object(self.create_array_from_values(&values)?))
     }
 
     fn intl_options_object(value: Option<&JsValue>) -> Result<Option<JsValue>, JsError> {
@@ -2150,6 +2206,17 @@ impl Realm {
                 ] {
                     self.install_intl_getter(prototype, IntlOp::LocaleGetter(name), name);
                 }
+                for name in [
+                    "getCalendars",
+                    "getCollations",
+                    "getHourCycles",
+                    "getNumberingSystems",
+                    "getTextInfo",
+                    "getTimeZones",
+                    "getWeekInfo",
+                ] {
+                    self.install_intl_method(prototype, IntlOp::LocaleInfo(name), name, 0);
+                }
                 self.install_intl_method(prototype, IntlOp::LocaleToString, "toString", 0);
                 self.install_intl_method(prototype, IntlOp::LocaleMaximize, "maximize", 0);
                 self.install_intl_method(prototype, IntlOp::LocaleMinimize, "minimize", 0);
@@ -2756,6 +2823,51 @@ mod tests {
         assert_eq!(
             ok("Intl.getCanonicalLocales(new Intl.Locale('en-gb'))[0]"),
             "en-GB"
+        );
+    }
+
+    #[test]
+    fn locale_info_returns_independent_data_and_obeys_branding() {
+        assert_eq!(
+            ok(
+                "let l = new Intl.Locale('fa-JP-u-rg-irzzzz-fw-tue'); let a = l.getWeekInfo(); a.weekend.push(1); a.firstDay = 7; let b = l.getWeekInfo(); [b.firstDay,b.weekend.join('-'),Reflect.ownKeys(b).join('-')].join(',')"
+            ),
+            "2,5,firstDay-weekend"
+        );
+        assert_eq!(
+            ok("new Intl.Locale('fr-CA').getHourCycles().join(',')"),
+            "h23,h12"
+        );
+        assert_eq!(
+            ok("new Intl.Locale('en-Arab').getTextInfo().direction"),
+            "rtl"
+        );
+        assert_eq!(
+            ok("new Intl.Locale('en-u-rg-jpzzzz').getTimeZones() === undefined"),
+            "true"
+        );
+        assert_eq!(
+            ok("new Intl.Locale('ja-JP').getTimeZones().join(',')"),
+            "Asia/Tokyo"
+        );
+        assert_eq!(
+            error_name("Intl.Locale.prototype.getWeekInfo.call({})"),
+            "TypeError"
+        );
+        // No unsupported formatter features are advertised by a default
+        // Locale preference lookup.
+        assert_eq!(
+            ok("new Intl.Locale('th').getCalendars().join(',')"),
+            "gregory"
+        );
+        assert_eq!(
+            ok("new Intl.Locale('ar').getNumberingSystems().join(',')"),
+            "latn"
+        );
+        assert_eq!(ok("new Intl.Locale('en').getCollations().length"), "0");
+        assert_eq!(
+            ok("new Intl.Locale('qqqqq').maximize().toString()"),
+            "qqqqq"
         );
     }
 

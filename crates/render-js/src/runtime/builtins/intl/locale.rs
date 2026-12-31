@@ -124,7 +124,7 @@ impl LocaleTag {
         base
     }
 
-    fn icu_base(&self) -> Option<Locale> {
+    pub(super) fn icu_base(&self) -> Option<Locale> {
         // ICU4X 2.1 supports registered ISO language codes of 2 or 3
         // characters only. UTS35 additionally permits 5–8 letters. Preserve
         // these syntactically valid unknown languages while canonicalizing
@@ -154,6 +154,13 @@ impl LocaleTag {
     }
 
     pub(super) fn maximize(&mut self) {
+        // CLDR 48 likelySubtags has no entries with a 5–8 letter language
+        // subtag. TR35 Add Likely Subtags signals no match for an unknown
+        // language; Intl.Locale then keeps the original locale. Replacing
+        // that language with und would incorrectly infer a different region.
+        if self.language.len() > 3 {
+            return;
+        }
         if let Some(mut loc) = self.icu_base() {
             LocaleExpander::new_extended().maximize(&mut loc.id);
             self.apply_icu_base(&loc);
@@ -161,6 +168,11 @@ impl LocaleTag {
     }
 
     pub(super) fn minimize(&mut self) {
+        // Removing likely subtags requires a successful maximization of
+        // the original locale; there is no CLDR match for these languages.
+        if self.language.len() > 3 {
+            return;
+        }
         if let Some(mut loc) = self.icu_base() {
             LocaleExpander::new_extended().minimize(&mut loc.id);
             self.apply_icu_base(&loc);
