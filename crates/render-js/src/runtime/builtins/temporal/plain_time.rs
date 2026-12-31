@@ -105,6 +105,12 @@ impl JsRuntime {
                     let time = match value {
                         TemporalValue::PlainTime(time) => time,
                         TemporalValue::PlainDateTime(datetime) => datetime.time,
+                        TemporalValue::ZonedDateTime(zoned) => {
+                            zoned
+                                .local()
+                                .ok_or_else(|| self.range_error("invalid zoned date-time"))?
+                                .time
+                        }
                         _ => {
                             return Err(JsError::type_error("expected a Temporal time-like value"));
                         }
@@ -112,8 +118,6 @@ impl JsRuntime {
                     self.overflow_option(dom, options)?;
                     return Ok(time);
                 }
-                let calendar = self.get_member(dom, *object, "calendar")?;
-                self.calendar_id(&calendar)?;
                 let values = self.read_time_bag(dom, *object)?;
                 if values.iter().all(Option::is_none) {
                     return Err(JsError::type_error(
@@ -136,13 +140,6 @@ impl JsRuntime {
                 };
                 if parsed.utc {
                     return Err(self.range_error("a time string may not have a UTC designator"));
-                }
-                if parsed
-                    .calendar
-                    .as_deref()
-                    .is_some_and(|calendar| calendar != "iso8601")
-                {
-                    return Err(self.range_error("only the iso8601 calendar is supported"));
                 }
                 let Some(time) = parsed.time else {
                     return Err(self.range_error("invalid ISO time string"));

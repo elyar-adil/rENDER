@@ -1,7 +1,6 @@
 //! The `Temporal` namespace (TC39 Temporal proposal), restricted to the ISO
-//! 8601 calendar and to UTC. A `Temporal.ZonedDateTime` and every operation
-//! that names a time zone are outside this module, and so is every calendar
-//! other than `"iso8601"`.
+//! 8601 calendar. `ZonedDateTime` uses a bundled IANA timezone provider;
+//! calendars other than `"iso8601"` remain outside this implementation.
 //!
 //! Each class is one file that owns its constructor, static functions,
 //! getters and prototype methods, described by a [`Surface`] table. Instances
@@ -24,6 +23,8 @@ mod plain_month_day;
 mod plain_time;
 mod plain_year_month;
 mod rounding;
+mod time_zone;
+mod zoned_date_time;
 
 use crate::JsError;
 use crate::JsValue;
@@ -47,12 +48,13 @@ pub(crate) enum TemporalKind {
     PlainTime,
     PlainYearMonth,
     PlainMonthDay,
+    ZonedDateTime,
     Now,
 }
 
 impl TemporalKind {
     /// The classes that have instances, and so a prototype.
-    pub(crate) const CLASSES: [Self; 7] = [
+    pub(crate) const CLASSES: [Self; 8] = [
         Self::Duration,
         Self::Instant,
         Self::PlainDate,
@@ -60,6 +62,7 @@ impl TemporalKind {
         Self::PlainTime,
         Self::PlainYearMonth,
         Self::PlainMonthDay,
+        Self::ZonedDateTime,
     ];
 
     /// The name the class is installed under on the `Temporal` namespace.
@@ -72,6 +75,7 @@ impl TemporalKind {
             Self::PlainTime => "PlainTime",
             Self::PlainYearMonth => "PlainYearMonth",
             Self::PlainMonthDay => "PlainMonthDay",
+            Self::ZonedDateTime => "ZonedDateTime",
             Self::Now => "Now",
         }
     }
@@ -85,6 +89,7 @@ impl TemporalKind {
             Self::PlainTime => plain_time::SURFACE,
             Self::PlainYearMonth => plain_year_month::SURFACE,
             Self::PlainMonthDay => plain_month_day::SURFACE,
+            Self::ZonedDateTime => zoned_date_time::SURFACE,
             Self::Now => now::SURFACE,
         }
     }
@@ -104,6 +109,17 @@ pub(crate) enum TemporalMethod {
     NowPlainDateTimeIso,
     NowPlainTimeIso,
     NowTimeZoneId,
+    NowZonedDateTimeIso,
+    ToZonedDateTime,
+    ToZonedDateTimeIso,
+    TimeZoneId,
+    Offset,
+    OffsetNanoseconds,
+    HoursInDay,
+    WithTimeZone,
+    ToInstant,
+    StartOfDay,
+    GetTimeZoneTransition,
     Years,
     Months,
     Weeks,
@@ -169,6 +185,7 @@ pub(crate) enum TemporalValue {
     Duration(DurationRecord),
     /// Epoch nanoseconds, always within [`iso::MAX_INSTANT_NANOS`].
     Instant(i128),
+    ZonedDateTime(zoned_date_time::ZonedDateTime),
     PlainDate(IsoDate),
     PlainDateTime(IsoDateTime),
     PlainTime(IsoTime),
@@ -239,6 +256,9 @@ impl JsRuntime {
             TemporalKind::PlainMonthDay => {
                 runtime.plain_month_day_native(dom, method, receiver, arguments)
             }
+            TemporalKind::ZonedDateTime => {
+                runtime.zoned_date_time_native(dom, method, receiver, arguments)
+            }
             TemporalKind::Now => runtime.now_native(dom, method, arguments),
         })
     }
@@ -265,6 +285,9 @@ impl JsRuntime {
             }
             TemporalKind::PlainMonthDay => {
                 runtime.plain_month_day_construct(dom, new_target, arguments)
+            }
+            TemporalKind::ZonedDateTime => {
+                runtime.zoned_date_time_construct(dom, new_target, arguments)
             }
             TemporalKind::Now => Err(JsError::type_error("Temporal.Now is not a constructor")),
         })

@@ -1,7 +1,7 @@
-//! `Temporal.Now`: the current instant, and the current date and time in UTC.
-//! This engine resolves no other zone, so a zone argument must name UTC.
+//! `Temporal.Now`: current instant and ISO wall time in an explicit timezone.
+//! The embedding currently chooses UTC as the default timezone.
 
-use super::iso::{IsoDateTime, datetime_from_epoch_nanos};
+use super::time_zone::ZoneId;
 use super::{Surface, TemporalKind, TemporalMethod, TemporalValue, argument, member};
 use crate::JsError;
 use crate::JsValue;
@@ -16,23 +16,21 @@ fn now_nanos() -> i128 {
 }
 
 impl JsRuntime {
-    /// The zone argument of a `Now` function: absent or `UTC` is accepted.
-    fn check_utc_argument(&mut self, dom: &mut Dom, value: &JsValue) -> Result<(), JsError> {
+    /// Absent zone uses the embedding's existing UTC default. Explicit
+    /// timezone identifiers and `ZonedDateTime` objects use real timezone rules.
+    fn now_zone(&mut self, value: &JsValue) -> Result<ZoneId, JsError> {
         if matches!(value, JsValue::Undefined) {
-            return Ok(());
-        }
-        let text = self.to_string_checked(dom, value)?;
-        if text.eq_ignore_ascii_case("UTC") {
-            Ok(())
+            ZoneId::parse_identifier("UTC")
+                .ok_or_else(|| self.range_error("UTC timezone unavailable"))
         } else {
-            Err(self.range_error("only the UTC time zone is supported"))
+            self.to_temporal_zone(value)
         }
     }
 
     /// The `Temporal.Now` functions, dispatched by name.
     pub(super) fn now_native(
         &mut self,
-        dom: &mut Dom,
+        _dom: &mut Dom,
         method: TemporalMethod,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
@@ -43,23 +41,25 @@ impl JsRuntime {
                 self.temporal_instance(TemporalKind::Instant, TemporalValue::Instant(nanos))
             }
             TemporalMethod::NowTimeZoneId => Ok(JsValue::String(("UTC".to_owned()).into())),
-            TemporalMethod::NowPlainDateIso => {
-                self.check_utc_argument(dom, &zone)?;
-                let date = datetime_from_epoch_nanos(nanos).date;
-                self.temporal_instance(TemporalKind::PlainDate, TemporalValue::PlainDate(date))
+            TemporalMethod::NowZonedDateTimeIso => {
+                let zone = self.now_zone(&zone)?;
+                self.zoned_value(nanos, zone)
             }
-            TemporalMethod::NowPlainTimeIso => {
-                self.check_utc_argument(dom, &zone)?;
-                let time = datetime_from_epoch_nanos(nanos).time;
-                self.temporal_instance(TemporalKind::PlainTime, TemporalValue::PlainTime(time))
-            }
-            TemporalMethod::NowPlainDateTimeIso => {
-                self.check_utc_argument(dom, &zone)?;
-                let datetime: IsoDateTime = datetime_from_epoch_nanos(nanos);
-                self.temporal_instance(
-                    TemporalKind::PlainDateTime,
-                    TemporalValue::PlainDateTime(datetime),
-                )
+            TemporalMethod::NowPlainDateIso
+            | TemporalMethod::NowPlainTimeIso
+            | TemporalMethod::NowPlainDateTimeIso => {
+                let zone = self.now_zone(&zone)?;
+                let datetime = zone
+                    .local_datetime(nanos)
+                    .ok_or_else(|| self.range_error("cannot resolve current timezone"))?;
+                match method {
+                    TemporalMethod::NowPlainDateIso => self.plain_date_value(datetime.date),
+                    TemporalMethod::NowPlainTimeIso => self.temporal_instance(
+                        TemporalKind::PlainTime,
+                        TemporalValue::PlainTime(datetime.time),
+                    ),
+                    _ => self.plain_date_time_value(datetime),
+                }
             }
             _ => Err(JsError::type_error("unsupported Temporal.Now member")),
         }
@@ -76,6 +76,7 @@ pub(super) const SURFACE: Surface = Surface {
         member("plainDateTimeISO", TemporalMethod::NowPlainDateTimeIso, 0),
         member("plainTimeISO", TemporalMethod::NowPlainTimeIso, 0),
         member("timeZoneId", TemporalMethod::NowTimeZoneId, 0),
+        member("zonedDateTimeISO", TemporalMethod::NowZonedDateTimeIso, 0),
     ],
     getters: &[],
 };

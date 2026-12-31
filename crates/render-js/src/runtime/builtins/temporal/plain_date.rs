@@ -184,6 +184,12 @@ impl JsRuntime {
                     let date = match value {
                         TemporalValue::PlainDate(date) => date,
                         TemporalValue::PlainDateTime(datetime) => datetime.date,
+                        TemporalValue::ZonedDateTime(zoned) => {
+                            zoned
+                                .local()
+                                .ok_or_else(|| self.range_error("invalid zoned date-time"))?
+                                .date
+                        }
                         _ => {
                             return Err(JsError::type_error("expected a Temporal date-like value"));
                         }
@@ -454,6 +460,32 @@ impl JsRuntime {
             TemporalMethod::ValueOf => Err(JsError::type_error(
                 "Temporal.PlainDate cannot be converted to a primitive; use compare() or toString()",
             )),
+            TemporalMethod::ToZonedDateTime => {
+                let date = self.date_of(receiver)?;
+                let (zone, time) = if let JsValue::Object(object) = &first {
+                    let time_zone = self.get_member(dom, *object, "timeZone")?;
+                    if matches!(time_zone, JsValue::Undefined) {
+                        (self.to_temporal_zone(&first)?, JsValue::Undefined)
+                    } else {
+                        let zone = self.to_temporal_zone(&time_zone)?;
+                        let time = self.get_member(dom, *object, "plainTime")?;
+                        (zone, time)
+                    }
+                } else {
+                    (self.to_temporal_zone(&first)?, JsValue::Undefined)
+                };
+                let nanos = if matches!(time, JsValue::Undefined) {
+                    zone.start_of_day(date)
+                } else {
+                    let time = self.to_temporal_plain_time(dom, &time, None)?;
+                    zone.resolve(
+                        IsoDateTime { date, time },
+                        super::time_zone::Disambiguation::Compatible,
+                    )
+                }
+                .ok_or_else(|| self.range_error("invalid zoned wall time"))?;
+                self.zoned_value(nanos, zone)
+            }
             TemporalMethod::ToPlainDateTime => {
                 let date = self.date_of(receiver)?;
                 let time = if matches!(first, JsValue::Undefined) {
@@ -551,6 +583,7 @@ pub(super) const SURFACE: Surface = Surface {
         member("toLocaleString", TemporalMethod::ToLocaleString, 0),
         member("valueOf", TemporalMethod::ValueOf, 0),
         member("toPlainDateTime", TemporalMethod::ToPlainDateTime, 0),
+        member("toZonedDateTime", TemporalMethod::ToZonedDateTime, 1),
         member("toPlainYearMonth", TemporalMethod::ToPlainYearMonth, 0),
         member("toPlainMonthDay", TemporalMethod::ToPlainMonthDay, 0),
     ],
