@@ -7473,9 +7473,7 @@ impl BlitRows<'_> {
             let source = &self.source[source_start..source_start + self.copy_width];
             let destination =
                 &mut dest[self.destination_left..self.destination_left + self.copy_width];
-            if self.opacity >= 1.0
-                && (self.known_opaque || source.iter().all(|color| color.alpha == u8::MAX))
-            {
+            if self.opacity >= 1.0 && self.known_opaque {
                 destination.copy_from_slice(source);
             } else {
                 blend_translated_row(destination, source, self.opacity);
@@ -7491,21 +7489,54 @@ impl BlitRows<'_> {
 // unchanged for non-opaque destinations or partial layer opacity.
 fn blend_translated_row(destination: &mut [Color], source: &[Color], opacity: f32) {
     if opacity >= 1.0 {
-        for (destination, source) in destination.iter_mut().zip(source) {
-            match source.alpha {
-                0 => {}
-                u8::MAX => *destination = *source,
-                _ if destination.alpha == u8::MAX => {
-                    *destination = FullCoverageAlpha::new(*source).over_opaque(*destination);
+        // Moving a retained layer usually encounters large spans of opaque
+        // background and transparent padding, with small mixed-alpha edges.
+        // Classify fixed blocks rather than probing each row once and then
+        // branching on every pixel when one edge is translucent. Both
+        // reductions are exact for all alpha byte values; RGB bytes of
+        // transparent pixels are never copied to the destination.
+        let (sources, source_tail) = source.as_chunks::<16>();
+        let (destinations, destination_tail) = destination.as_chunks_mut::<16>();
+        for (dest, src) in destinations.iter_mut().zip(sources) {
+            let (any, all) = src.iter().fold((0, u8::MAX), |(any, all), pixel| {
+                (any | pixel.alpha, all & pixel.alpha)
+            });
+            if all == u8::MAX {
+                *dest = *src;
+            } else if any != 0 {
+                if dest.iter().fold(u8::MAX, |all, pixel| all & pixel.alpha) == u8::MAX {
+                    // Every destination alpha is 255, so the exact integer
+                    // source-over formula also covers alpha 0 (unchanged
+                    // destination) and 255 (source). Avoid data-dependent
+                    // per-pixel branches across fully opaque backdrops.
+                    for (dest, src) in dest.iter_mut().zip(src) {
+                        *dest = FullCoverageAlpha::new(*src).over_opaque(*dest);
+                    }
+                } else {
+                    blend_full_opacity_row(dest, src);
                 }
-                _ => *destination = blend(*destination, *source, opacity),
             }
         }
+        blend_full_opacity_row(destination_tail, source_tail);
     } else {
         for (destination, source) in destination.iter_mut().zip(source) {
             if source.alpha != 0 {
                 *destination = blend(*destination, *source, opacity);
             }
+        }
+    }
+}
+
+#[inline]
+fn blend_full_opacity_row(destination: &mut [Color], source: &[Color]) {
+    for (destination, source) in destination.iter_mut().zip(source) {
+        match source.alpha {
+            0 => {}
+            u8::MAX => *destination = *source,
+            _ if destination.alpha == u8::MAX => {
+                *destination = FullCoverageAlpha::new(*source).over_opaque(*destination);
+            }
+            _ => *destination = blend(*destination, *source, 1.0),
         }
     }
 }
@@ -8026,6 +8057,55 @@ mod tests {
         RasterCancelled, Surface, paint_box_shadow, paint_box_shadow_analytic,
         sample_image_bilinear,
     };
+
+    #[test]
+    fn translated_alpha_blocks_match_scalar_source_over() {
+        // Nonzero RGB on transparent pixels, opaque and mixed blocks,
+        // unaligned tails and varying destination alpha all matter.
+        let source: Vec<_> = (0_u8..95)
+            .map(|i| {
+                Color::rgba(
+                    i,
+                    173,
+                    54,
+                    match i / 16 {
+                        0 => 0,
+                        1 => u8::MAX,
+                        2 => i.wrapping_mul(31),
+                        3 => 0,
+                        4 => u8::MAX,
+                        _ => i.wrapping_mul(19),
+                    },
+                )
+            })
+            .collect();
+        let destination: Vec<_> = (0_u8..95)
+            .map(|i| Color::rgba(41, i, 97, if i % 3 == 0 { 255 } else { i.wrapping_mul(13) }))
+            .collect();
+        for opaque_backdrop in [false, true] {
+            for len in 0..=source.len() {
+                for opacity in [0.0, 0.125, 0.5, 0.999, 1.0] {
+                    let mut actual = destination[..len].to_vec();
+                    if opaque_backdrop {
+                        for color in &mut actual {
+                            color.alpha = u8::MAX;
+                        }
+                    }
+                    let mut expected = actual.clone();
+                    super::blend_translated_row(&mut actual, &source[..len], opacity);
+                    for (dest, src) in expected.iter_mut().zip(&source[..len]) {
+                        if src.alpha != 0 {
+                            *dest = super::blend(*dest, *src, opacity);
+                        }
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "{len} pixels, alpha={opacity}, opaque={opaque_backdrop}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn transparent_surface_initialization_preserves_rgb_and_zero_dimensions() {

@@ -2188,7 +2188,10 @@ impl JsRuntime {
         let Some(root) = dom.node(node) else {
             return Err(JsError::dom("DOM wrapper refers to an unknown node"));
         };
-        if let NodeKind::Text(data) | NodeKind::Comment(data) = root.kind() {
+        if let NodeKind::Text(data)
+        | NodeKind::Comment(data)
+        | NodeKind::ProcessingInstruction { data, .. } = root.kind()
+        {
             return Ok(data.clone());
         }
         let mut result = String::new();
@@ -2388,11 +2391,14 @@ impl JsRuntime {
             return Err(JsError::resource("DOM node creation limit exceeded"));
         }
         self.dom_nodes_created = self.dom_nodes_created.saturating_add(1);
-        let data = arguments
-            .first()
-            .filter(|value| !matches!(value, JsValue::Undefined))
-            .map(JsValue::to_js_string)
-            .unwrap_or_default();
+        let data = match (kind, arguments.first()) {
+            (DomNodeKind::Text | DomNodeKind::Comment, Some(value))
+                if !matches!(value, JsValue::Undefined) =>
+            {
+                self.to_string_value(dom, value)?
+            }
+            _ => Default::default(),
+        };
         let node = match kind {
             DomNodeKind::Text => dom.create_text(data.to_lossy()),
             DomNodeKind::Comment => dom.create_comment(data.to_lossy()),
