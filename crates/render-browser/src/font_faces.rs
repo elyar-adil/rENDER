@@ -717,6 +717,7 @@ impl FontClock for MonotonicFontClock {
 pub struct DocumentFontLoader {
     state: Mutex<DocumentFontState>,
     clock: Arc<dyn FontClock>,
+    allow_file_sources: bool,
 }
 
 impl Default for DocumentFontLoader {
@@ -724,6 +725,7 @@ impl Default for DocumentFontLoader {
         Self {
             state: Mutex::new(DocumentFontState::default()),
             clock: Arc::new(MonotonicFontClock::new()),
+            allow_file_sources: true,
         }
     }
 }
@@ -732,6 +734,32 @@ impl DocumentFontLoader {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Restrict an audit document to its network/data font resources, never
+    /// arbitrary host files named by a stylesheet.
+    #[must_use]
+    pub fn network_only() -> Self {
+        Self {
+            allow_file_sources: false,
+            ..Self::default()
+        }
+    }
+
+    /// Count unresolved or attempted local file resources blocked by this
+    /// loader, so an audit cannot award a pass for missing local fonts.
+    #[must_use]
+    pub fn blocked_file_sources(&self) -> usize {
+        if self.allow_file_sources {
+            return 0;
+        }
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .document
+            .outstanding_urls()
+            .iter()
+            .filter(|url| url.scheme() == "file")
+            .count()
     }
 
     /// Clone the decoded font resource state and timeline for a separate
@@ -748,6 +776,7 @@ impl DocumentFontLoader {
         Self {
             state: Mutex::new(state),
             clock: Arc::clone(&self.clock),
+            allow_file_sources: self.allow_file_sources,
         }
     }
 
@@ -762,6 +791,7 @@ impl DocumentFontLoader {
         Self {
             state: Mutex::new(DocumentFontState::default()),
             clock,
+            allow_file_sources: true,
         }
     }
 
@@ -836,7 +866,11 @@ impl DocumentFontLoader {
                 .cloned()
                 .or_else(|| state.document.resource(&url))
                 .or_else(|| {
-                    local_resource_bytes(&url).and_then(|bytes| load_font_bytes(&bytes).ok())
+                    if !self.allow_file_sources && url.scheme() == "file" {
+                        None
+                    } else {
+                        local_resource_bytes(&url).and_then(|bytes| load_font_bytes(&bytes).ok())
+                    }
                 });
             if let Some(font) = font {
                 next.insert_resource(url.clone(), Arc::clone(&font));

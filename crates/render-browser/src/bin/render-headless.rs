@@ -118,6 +118,8 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Option<Cli
     let mut client_geometry = false;
     let mut health_out = None;
     let mut fail_on_timeout = false;
+    let mut wpt_reftest = false;
+    let mut wpt_harness_report = None;
     let mut positional = None;
     let mut arguments = arguments;
 
@@ -151,6 +153,10 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Option<Cli
                 health_out = Some(PathBuf::from(next_value(&mut arguments, "--health")?));
             }
             "--fail-on-timeout" => fail_on_timeout = true,
+            "--wpt-reftest" => wpt_reftest = true,
+            "--wpt-harness-report" => {
+                wpt_harness_report = Some(next_value(&mut arguments, "--wpt-harness-report")?);
+            }
             _ if argument.starts_with('-') => {
                 return Err(format!(
                     "unknown argument {argument:?}; pass --help for usage"
@@ -191,6 +197,8 @@ fn parse_arguments(arguments: impl Iterator<Item = String>) -> Result<Option<Cli
             proxy,
             dump_dom: dump_dom.is_some(),
             client_geometry,
+            wpt_reftest,
+            wpt_harness_report,
         },
         out,
         dump_dom,
@@ -252,7 +260,7 @@ fn print_usage() {
     println!(
         "Usage: render-headless --url URL [--out PATH] [--width N] [--height N] [--dpr N] \
 [--wait-ms N] [--proxy ADDR] [--dump-dom PATH] [--print-health] [--health PATH]\n\
-[--fail-on-timeout] [--client-geometry]\n\n\
+[--fail-on-timeout] [--client-geometry] [--wpt-reftest | --wpt-harness-report ID]\n\n\
 Loads an http, https or file page without opening any window or graphics surface,\n\
 runs its scripts and external resources, and renders at width*dpr by height*dpr.\n\
 Choose at least one of --out, --dump-dom, --print-health or --health.\n\
