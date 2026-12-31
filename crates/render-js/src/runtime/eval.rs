@@ -9787,6 +9787,7 @@ fn uses_primitive_receiver_native(function: NativeFunction) -> bool {
             | NativeFunction::BoolToString
             | NativeFunction::BoolValueOf
             | NativeFunction::BigIntToString
+            | NativeFunction::BigIntToLocaleString
             | NativeFunction::BigIntValueOf
     )
 }

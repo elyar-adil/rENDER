@@ -1789,6 +1789,7 @@ impl JsRuntime {
             NativeFunction::BigIntAsIntN
             | NativeFunction::BigIntAsUintN
             | NativeFunction::BigIntToString
+            | NativeFunction::BigIntToLocaleString
             | NativeFunction::BigIntValueOf => {
                 self.dispatch_bigint_native(dom, function, receiver, arguments)
             }

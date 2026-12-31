@@ -1217,6 +1217,21 @@ impl JsRuntime {
         ))
     }
 
+    /// ECMA-402 locale numeric formatting for a validated `BigInt` receiver.
+    /// Keep the full mathematical integer through the same resolved options
+    /// and decimal formatting pipeline as `NumberFormat`.
+    pub(super) fn intl_bigint_to_locale_string(
+        &mut self,
+        dom: &mut Dom,
+        number: &crate::JsBigInt,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let options = self.intl_number_format_options(dom, arguments.first(), arguments.get(1))?;
+        let exact = UnitDecimal::from_bigint_text(number.to_string_radix(10));
+        let parts = localized_number_parts(&options, exact);
+        Ok(JsValue::String(number_range::text(&parts).into()))
+    }
+
     fn intl_to_number(&mut self, dom: &mut Dom, value: Option<&JsValue>) -> Result<f64, JsError> {
         let value = value.cloned().unwrap_or(JsValue::Undefined);
         self.to_number_value(dom, &value)
@@ -4910,6 +4925,29 @@ mod tests {
             error_name("new Intl.NumberFormat('en',{roundingIncrement:5,maximumFractionDigits:2})"),
             "RangeError"
         );
+    }
+
+    #[test]
+    fn bigint_locale_string_uses_exact_number_format_options_and_brand() {
+        assert_eq!(
+            ok("88776655n.toLocaleString('de-DE',{maximumSignificantDigits:4})"),
+            "88.780.000"
+        );
+        assert_eq!(
+            ok("Object(9007199254740993123456790n).toLocaleString('en-US',{useGrouping:false})"),
+            "9007199254740993123456790"
+        );
+        assert_eq!(
+            ok(
+                "let n=-987654321987654321n;let opts={style:'currency',currency:'EUR'};n.toLocaleString('fr-FR',opts)===new Intl.NumberFormat('fr-FR',opts).format(n)"
+            ),
+            "true"
+        );
+        assert_eq!(
+            error_name("BigInt.prototype.toLocaleString.call(false)"),
+            "TypeError"
+        );
+        assert_eq!(error_name("123n.toLocaleString(null)"), "TypeError");
     }
 
     #[test]

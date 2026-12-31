@@ -1044,6 +1044,7 @@ pub(crate) enum NativeFunction {
     BigIntAsIntN,
     BigIntAsUintN,
     BigIntToString,
+    BigIntToLocaleString,
     BigIntValueOf,
     NumToExponential,
     NumToFixed,
@@ -10983,6 +10984,7 @@ impl Realm {
         }
         for (name, function) in [
             ("toString", NativeFunction::BigIntToString),
+            ("toLocaleString", NativeFunction::BigIntToLocaleString),
             ("valueOf", NativeFunction::BigIntValueOf),
         ] {
             let method = ObjectId(objects.len());

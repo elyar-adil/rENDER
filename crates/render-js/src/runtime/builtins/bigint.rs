@@ -224,6 +224,10 @@ impl JsRuntime {
             NativeFunction::BigIntValueOf => self
                 .this_bigint_value(receiver, "valueOf")
                 .map(JsValue::BigInt),
+            NativeFunction::BigIntToLocaleString => {
+                let value = self.this_bigint_value(receiver, "toLocaleString")?;
+                self.intl_bigint_to_locale_string(dom, &value, arguments)
+            }
             // ECMA-262 21.2.3.3: the radix is ToIntegerOrInfinity'd and must lie
             // in 2..=36; an absent radix means 10.
             NativeFunction::BigIntToString => {
