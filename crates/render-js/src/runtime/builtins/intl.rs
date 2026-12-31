@@ -822,12 +822,11 @@ impl JsRuntime {
             JsValue::Undefined => {}
             JsValue::String(text) => self.intl_append_locale(&mut result, &text.to_lossy())?,
             other => {
-                if let JsValue::Object(object) = other {
-                    if let Some(ObjectHost::Intl(value)) = self.realm.host(*object) {
-                        if let IntlValue::Locale(tag) = value.as_ref() {
-                            return Ok(vec![tag.to_string()]);
-                        }
-                    }
+                if let JsValue::Object(object) = other
+                    && let Some(ObjectHost::Intl(value)) = self.realm.host(*object)
+                    && let IntlValue::Locale(tag) = value.as_ref()
+                {
+                    return Ok(vec![tag.to_string()]);
                 }
                 let object = self.to_object(other)?;
                 let length_value = self.get_member(dom, object, "length")?;
@@ -990,15 +989,14 @@ impl JsRuntime {
         } else {
             None
         };
-        let mut tag = match internal_tag {
-            Some(tag) => tag,
-            None => {
-                let text = self.to_string_value(dom, input)?.to_lossy();
-                let mut tag = LocaleTag::parse(&text)
-                    .ok_or_else(|| self.range_error("Invalid locale identifier"))?;
-                tag.canonicalize_base();
-                tag
-            }
+        let mut tag = if let Some(tag) = internal_tag {
+            tag
+        } else {
+            let text = self.to_string_value(dom, input)?.to_lossy();
+            let mut tag = LocaleTag::parse(&text)
+                .ok_or_else(|| self.range_error("Invalid locale identifier"))?;
+            tag.canonicalize_base();
+            tag
         };
         let options = self.intl_relative_options_object(options)?;
         if let Some(language) = self.intl_string_option(dom, &options, "language")? {

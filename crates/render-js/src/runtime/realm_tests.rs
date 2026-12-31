@@ -257,7 +257,7 @@ fn regexp_legacy_accessors_require_their_own_intrinsic_and_do_not_share_state() 
         run(
             &mut dom,
             &mut runtime,
-            r#"
+            r"
         const original = RegExp;
         const d = Object.getOwnPropertyDescriptor(original, 'input');
         let ok = true;
@@ -268,7 +268,7 @@ fn regexp_legacy_accessors_require_their_own_intrinsic_and_do_not_share_state() 
         globalThis.RegExp = {};
         d.set.call(original, 'still-valid');
         ok && d.get.call(original) === 'still-valid'
-    "#
+    "
         ),
         "true"
     );

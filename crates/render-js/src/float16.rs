@@ -1,4 +1,4 @@
-//! Shared ECMAScript IEEE-754 binary16 conversion for Math, DataView and typed arrays.
+//! Shared ECMAScript IEEE-754 binary16 conversion for Math, `DataView` and typed arrays.
 
 /// Round a number to the nearest IEEE 754 binary16 value, ties to even, and
 /// return its 16-bit pattern (ECMA-262 `Float16Round`). A magnitude from 65520

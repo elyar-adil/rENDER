@@ -10549,7 +10549,7 @@ fn synthetic_event_listener_exception_preserves_the_callers_lexical_scope_and_er
 #[test]
 fn float16_typed_array_uses_binary16_rounding_and_shared_buffer_bytes() {
     let value = evaluate_script(
-        r#"
+        r"
         const a = new Float16Array([2049, 2051, -0, 2 ** -24, 2 ** -25, 65520, NaN]);
         const raw = new Uint16Array(a.buffer);
         const view = new DataView(a.buffer);
@@ -10567,7 +10567,7 @@ fn float16_typed_array_uses_binary16_rounding_and_shared_buffer_bytes() {
         ok = ok && copied[0] === 0x7e01;
         try { Atomics.load(a, 0); ok = false; } catch (e) { ok = ok && e instanceof TypeError; }
         ok
-        "#,
+        ",
     );
     assert_eq!(value, JsValue::Boolean(true));
 }
@@ -10575,7 +10575,7 @@ fn float16_typed_array_uses_binary16_rounding_and_shared_buffer_bytes() {
 #[test]
 fn math_f16round_preserves_signed_zero_and_rounds_ties_to_even() {
     let value = evaluate_script(
-        r#"
+        r"
         Math.f16round.length === 1 &&
         Math.f16round.name === 'f16round' &&
         Math.f16round({valueOf: () => 2049}) === 2048 &&
@@ -10584,7 +10584,7 @@ fn math_f16round_preserves_signed_zero_and_rounds_ties_to_even() {
         Math.f16round(65520) === Infinity &&
         Object.is(Math.f16round(-(2 ** -25)), -0) &&
         Number.isNaN(Math.f16round(NaN))
-        "#,
+        ",
     );
     assert_eq!(value, JsValue::Boolean(true));
 }

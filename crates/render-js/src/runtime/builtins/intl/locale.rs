@@ -220,14 +220,15 @@ fn canonical_type(key: &str, value: &str, unicode: bool) -> String {
         return String::new();
     }
     // Apply the real CLDR region and subdivision alias tables via ICU.
-    if unicode && matches!(key, "rg" | "sd") {
-        if let Ok(mut loc) = format!("und-u-{key}-{aliased}").parse::<Locale>() {
-            LocaleCanonicalizer::new_extended().canonicalize(&mut loc);
-            if let Ok(key) = key.parse() {
-                if let Some(value) = loc.extensions.unicode.keywords.get(&key) {
-                    return value.to_string();
-                }
-            }
+    if unicode
+        && matches!(key, "rg" | "sd")
+        && let Ok(mut loc) = format!("und-u-{key}-{aliased}").parse::<Locale>()
+    {
+        LocaleCanonicalizer::new_extended().canonicalize(&mut loc);
+        if let Ok(key) = key.parse()
+            && let Some(value) = loc.extensions.unicode.keywords.get(&key)
+        {
+            return value.to_string();
         }
     }
     aliased.to_owned()

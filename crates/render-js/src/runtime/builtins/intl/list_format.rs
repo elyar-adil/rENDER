@@ -1,4 +1,4 @@
-//! ECMA-402 ListFormat, backed by ICU4X CLDR list patterns, including
+//! ECMA-402 `ListFormat`, backed by ICU4X CLDR list patterns, including
 //! contextual Spanish/Hebrew conjunctions and annotated literal/element parts.
 use std::fmt::{self, Write};
 
@@ -95,7 +95,7 @@ pub(super) fn match_locale(raw: &str) -> Option<String> {
             .metadata
             .locale
             .as_ref()
-            .is_some_and(|l| l.is_unknown())
+            .is_some_and(icu_provider::DataLocale::is_unknown)
     {
         return None;
     }
