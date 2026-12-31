@@ -25,6 +25,8 @@ use super::display_list::{
 use super::scene::{PaintDamage, PaintScene, PaintTile, RetainedFrame};
 use super::sticky::sticky_displacement;
 
+mod fractional_image;
+
 /// A scaled copy of one decoded image at one destination size.
 ///
 /// A photo-heavy page asks the rasterizer to rescale the same image on every
@@ -88,6 +90,7 @@ pub fn prune_unused_scaled_images() {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .prune_unused();
     }
+    fractional_image::prune_unused();
 }
 
 /// Video frames change on every display tick. Unlike still-image caching,
@@ -6030,6 +6033,22 @@ fn paint_image(
             }
             return true;
         }
+    } else if let Some(result) = fractional_image::try_paint(
+        surface,
+        image,
+        destination,
+        source,
+        fractional_image::PixelRect {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        clip,
+        rect_clip,
+        control,
+    ) {
+        return result;
     }
     for y in top..bottom {
         if control.is_some_and(RasterControl::is_cancelled) {
