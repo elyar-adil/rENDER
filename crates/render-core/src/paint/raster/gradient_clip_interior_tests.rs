@@ -344,6 +344,8 @@ fn gradient_interior_rejects_every_unsupported_or_unsafe_clip() {
     assert!(GradientClipInterior::new(None, None).is_none());
     assert!(GradientClipInterior::new(Some(&rect_clip), RectCellClip::of(&rect_clip)).is_none());
     let mut rounded = make_pair(rect, 4.0, true);
+    rounded.shape_count = 1;
+    rounded.update_reduction();
     assert!(GradientClipInterior::new(Some(&rounded), None).is_none());
     let (multi, polygon, circle, ellipse) = further_clips(&rounded);
     assert!(GradientClipInterior::new(Some(&multi), None).is_some());
