@@ -442,6 +442,11 @@ pub struct ComputedStyle {
     presentational_size_hints: u8,
     // Zero is the default style's identity sentinel.
     effective_zoom: f32,
+    /// The document root's unzoomed computed font size, propagated with the
+    /// inherited style. Root font-size itself resolves rem against medium.
+    /// An initial-value table distinguishes a real computed zero from a
+    /// synthetic `Default` style.
+    root_font_size: f32,
     /// Initial values shared by every style built from one registry. An
     /// unspecified non-inherited property is not copied into `properties`; the
     /// accessors fall back to this table. That avoids hundreds of `BTreeMap`
@@ -536,6 +541,7 @@ impl ComputedStyle {
                 .eq(right.iter().filter(|(name, _)| !paint_only(name)))
         }
         self.effective_zoom.to_bits() == previous.effective_zoom.to_bits()
+            && self.root_font_size().to_bits() == previous.root_font_size().to_bits()
             && self.presentational_size_hints == previous.presentational_size_hints
             && self.initial == previous.initial
             && self.custom_properties == previous.custom_properties
@@ -563,6 +569,17 @@ impl ComputedStyle {
             1.0
         } else {
             self.effective_zoom
+        }
+    }
+
+    /// Unzoomed rem basis of this style's document. A default synthetic
+    /// style retains the engine's initial medium value.
+    #[must_use]
+    pub fn root_font_size(&self) -> f32 {
+        if self.initial.is_some() {
+            self.root_font_size
+        } else {
+            DEFAULT_ROOT_FONT_SIZE
         }
     }
 
@@ -2507,6 +2524,11 @@ fn compute_style_with_initials(
     // parse. Re-tokenizing an unchanged `px` value for every element was pure
     // per-element work.
     let needs_font_absolutization = parent.is_none() || cascaded.get("font-size").is_some();
+    // The root resolves its own rem font-size against medium (CSS Values 4);
+    // every descendant, including generated and shadow content, uses the
+    // real root basis carried by its inherited parent style.
+    let inherited_root_font_size =
+        parent.map_or(DEFAULT_ROOT_FONT_SIZE, ComputedStyle::root_font_size);
     let parent_font_size = parent
         .and_then(|style| style.get("font-size"))
         .and_then(|value| {
@@ -2522,11 +2544,69 @@ fn compute_style_with_initials(
         && let Some(pixels) = super::properties::computed_font_size_px(
             value.css_text(),
             parent_font_size,
-            DEFAULT_ROOT_FONT_SIZE,
+            inherited_root_font_size,
         )
         && let Some(tokens) = tokenize(&format!("{pixels}px"), limits).ok()
     {
         properties.insert("font-size".to_owned(), Arc::new(ComputedValue::new(tokens)));
+    }
+    let root_font_size = if parent.is_none() {
+        properties
+            .get("font-size")
+            .and_then(|value| {
+                super::properties::computed_font_size_px(
+                    value.css_text(),
+                    DEFAULT_ROOT_FONT_SIZE,
+                    DEFAULT_ROOT_FONT_SIZE,
+                )
+            })
+            .unwrap_or(DEFAULT_ROOT_FONT_SIZE)
+    } else {
+        inherited_root_font_size
+    };
+    // A declared root-relative line-height length computes to pixels, and
+    // is inherited as that length. Leave unitless factors and normal alone.
+    // This also prevents re-evaluating a parent's rem line height against a
+    // descendant's own font size.
+    if cascaded.get("line-height").is_some()
+        && let Some(value) = properties.get("line-height")
+        && {
+            let text = value.css_text().to_ascii_lowercase();
+            // Viewport-dependent expressions need the actual layout viewport.
+            // Do not canonicalize them using LengthContext's zero default.
+            text.contains("rem")
+                && !["vw", "vh", "vmin", "vmax"]
+                    .iter()
+                    .any(|unit| text.contains(unit))
+        }
+    {
+        let font_size = properties
+            .get("font-size")
+            .map(AsRef::as_ref)
+            .or_else(|| parent.and_then(|style| style.get("font-size")))
+            .and_then(|value| {
+                super::properties::computed_font_size_px(
+                    value.css_text(),
+                    parent_font_size,
+                    root_font_size,
+                )
+            })
+            .unwrap_or(parent_font_size);
+        if let Ok(pixels) = crate::length::resolve_length_expr(
+            value.css_text(),
+            &crate::length::LengthContext {
+                percentage_base: Some(f64::from(font_size)),
+                em_base: f64::from(font_size),
+                rem_base: f64::from(root_font_size),
+                ..crate::length::LengthContext::default()
+            },
+        ) && let Ok(tokens) = tokenize(&format!("{}px", pixels.max(0.0)), limits)
+        {
+            properties.insert(
+                "line-height".to_owned(),
+                Arc::new(ComputedValue::new(tokens)),
+            );
+        }
     }
     if let Some(started) = diag_mark.take() {
         diag_add(&DIAG_T_FONT_SIZE, started);
@@ -2654,6 +2734,7 @@ fn compute_style_with_initials(
     };
     ComputedStyle {
         effective_zoom,
+        root_font_size,
         properties: Arc::new(properties),
         typed_properties: Arc::new(typed_properties),
         inherited_properties,
@@ -3026,7 +3107,8 @@ impl StyleEntry {
         // Explicit inherit can read even non-inherited properties. Retain the
         // Arc handles for the lifetime of this entry so addresses cannot be
         // recycled. Full equality includes origin, priority and source order.
-        Arc::ptr_eq(&self.parent.properties, &parent.properties)
+        self.parent.root_font_size().to_bits() == parent.root_font_size().to_bits()
+            && Arc::ptr_eq(&self.parent.properties, &parent.properties)
             && Arc::ptr_eq(&self.parent.typed_properties, &parent.typed_properties)
             && Arc::ptr_eq(
                 &self.parent.inherited_properties,
@@ -3057,6 +3139,7 @@ fn style_slot(parent: &ComputedStyle, cascade: &CascadedStyle) -> Option<usize> 
     let mut budget = 4096_usize;
     let mut hash = DefaultHasher::new();
     Arc::as_ptr(&parent.properties).hash(&mut hash);
+    parent.root_font_size().to_bits().hash(&mut hash);
     for (name, declaration) in properties {
         budget = budget.checked_sub(name.len() + declaration.value.len())?;
         name.hash(&mut hash);
@@ -3397,6 +3480,168 @@ mod tests {
     use render_html::parse_document;
     use std::collections::BTreeSet;
     use std::sync::Arc;
+
+    #[test]
+    fn rem_font_size_and_line_height_use_document_root_and_update_incrementally() {
+        let mut output = parse_document(
+            "<!doctype html><html style='font-size:62.5%'><body><div id='a'><span id='b'>a</span></div><div id='c'>b</div></body>",
+        );
+        let sheet = parse_stylesheet(
+            "#a {font-size:1.4rem;line-height:2rem} #b {font-size:2em} #c {font-size:120%} @media (min-width:800px){html{font-size:20px!important}}",
+        );
+        let sources = [CascadeInput {
+            sheet: &sheet,
+            origin: CascadeOrigin::Author,
+        }];
+        let registry = PropertyRegistry::standard_baseline();
+        let limits = ComputationLimits::default();
+        let root = target_id(&output.dom, "html");
+        let a = target_id(&output.dom, "#a");
+        let b = target_id(&output.dom, "#b");
+        let c = target_id(&output.dom, "#c");
+        let narrow = MatchContext {
+            viewport_width: Some(600.0),
+            ..MatchContext::default()
+        };
+        let wide = MatchContext {
+            viewport_width: Some(900.0),
+            ..MatchContext::default()
+        };
+        let mut styles =
+            compute_document_styles(&output.dom, &sources, &registry, &limits, &narrow);
+        let check =
+            |styles: &std::collections::BTreeMap<render_dom::NodeId, super::ComputedStyle>,
+             id,
+             property,
+             value| {
+                assert_eq!(
+                    styles[&id]
+                        .get(property)
+                        .map(super::ComputedValue::css_text),
+                    Some(value)
+                );
+            };
+        check(&styles, root, "font-size", "10px");
+        check(&styles, a, "font-size", "14px");
+        check(&styles, a, "line-height", "20px");
+        check(&styles, b, "font-size", "28px");
+        check(&styles, b, "line-height", "20px");
+        check(&styles, c, "font-size", "12px");
+        output
+            .dom
+            .set_attribute(root, "style", "font-size:1.25rem")
+            .unwrap();
+        recompute_document_styles_with_hints_from_roots(
+            &output.dom,
+            &sources,
+            &registry,
+            &limits,
+            &narrow,
+            &|_| Vec::new(),
+            &mut styles,
+            &BTreeSet::from([root]),
+        );
+        check(&styles, root, "font-size", "20px");
+        check(&styles, a, "font-size", "28px");
+        check(&styles, a, "line-height", "40px");
+        check(&styles, b, "line-height", "40px");
+        output
+            .dom
+            .set_attribute(root, "style", "font-size:1.25em")
+            .unwrap();
+        recompute_document_styles_with_hints_from_roots(
+            &output.dom,
+            &sources,
+            &registry,
+            &limits,
+            &narrow,
+            &|_| Vec::new(),
+            &mut styles,
+            &BTreeSet::from([root]),
+        );
+        check(&styles, root, "font-size", "20px");
+        output
+            .dom
+            .set_attribute(root, "style", "font-size:62.5%")
+            .unwrap();
+        recompute_document_styles_with_hints_from_roots(
+            &output.dom,
+            &sources,
+            &registry,
+            &limits,
+            &wide,
+            &|_| Vec::new(),
+            &mut styles,
+            &BTreeSet::from([root]),
+        );
+        let full = compute_document_styles(&output.dom, &sources, &registry, &limits, &wide);
+        check(&styles, root, "font-size", "20px");
+        check(&styles, a, "font-size", "28px");
+        check(&styles, b, "font-size", "56px");
+        check(&styles, b, "line-height", "40px");
+        assert_eq!(styles, full);
+        // Zero is a valid root font size, not the initial medium sentinel.
+        output
+            .dom
+            .set_attribute(root, "style", "font-size:0")
+            .unwrap();
+        recompute_document_styles_with_hints_from_roots(
+            &output.dom,
+            &sources,
+            &registry,
+            &limits,
+            &narrow,
+            &|_| Vec::new(),
+            &mut styles,
+            &BTreeSet::from([root]),
+        );
+        assert_eq!(styles[&root].root_font_size().to_bits(), 0.0_f32.to_bits());
+        assert_eq!(styles[&a].root_font_size().to_bits(), 0.0_f32.to_bits());
+        check(&styles, root, "font-size", "0px");
+        check(&styles, a, "font-size", "0px");
+        check(&styles, a, "line-height", "0px");
+        check(&styles, b, "font-size", "0px");
+        check(&styles, c, "font-size", "0px");
+        output
+            .dom
+            .set_attribute(root, "style", "font-size:62.5%")
+            .unwrap();
+        recompute_document_styles_with_hints_from_roots(
+            &output.dom,
+            &sources,
+            &registry,
+            &limits,
+            &narrow,
+            &|_| Vec::new(),
+            &mut styles,
+            &BTreeSet::from([root]),
+        );
+        assert_eq!(
+            styles,
+            compute_document_styles(&output.dom, &sources, &registry, &limits, &narrow)
+        );
+        check(&styles, a, "font-size", "14px");
+        check(&styles, a, "line-height", "20px");
+    }
+
+    #[test]
+    fn line_height_with_rem_and_viewport_units_keeps_dependent_expression() {
+        let output = parse_document(
+            "<!doctype html><html style='font-size:10px'><body><div id='x' style='line-height:calc(2rem + 1vw)'>a</div></body>",
+        );
+        let styles = compute_document_styles(
+            &output.dom,
+            &[],
+            &PropertyRegistry::standard_baseline(),
+            &ComputationLimits::default(),
+            &MatchContext::default(),
+        );
+        let x = target_id(&output.dom, "#x");
+        assert_eq!(
+            styles[&x].get("line-height").unwrap().css_text(),
+            "calc(2rem + 1vw)"
+        );
+    }
 
     fn target_id(dom: &render_dom::Dom, selector: &str) -> render_dom::NodeId {
         let selector = parse_selector_list(selector).expect("valid test selector");

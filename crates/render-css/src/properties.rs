@@ -4537,7 +4537,7 @@ pub(crate) fn computed_font_size_px(
     )
     .ok()
     .map(|pixels| pixels as f32)
-    .filter(|pixels| pixels.is_finite() && *pixels > 0.0)
+    .filter(|pixels| pixels.is_finite() && *pixels >= 0.0)
 }
 
 fn parse_length_percentage<'i>(

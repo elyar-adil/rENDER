@@ -3986,9 +3986,9 @@ fn root_layout_options(
     styles: &BTreeMap<NodeId, ComputedStyle>,
     mut options: LayoutOptions,
 ) -> LayoutOptions {
-    if root != dom.document() {
-        options.root_font_size = root_font_size(dom, root, styles);
-    }
+    // Both the outer document and nested documents resolve root-relative
+    // lengths against their own computed root, not the default LayoutOptions.
+    options.root_font_size = root_font_size(dom, root, styles);
     options
 }
 

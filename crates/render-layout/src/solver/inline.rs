@@ -115,6 +115,8 @@ pub(super) fn parse_line_height(
                 )
                 .ok()
                 .map(length_to_f32)
+            } else if value.ends_with("rem") {
+                parse_text_length(&value, root_font_size)
             } else {
                 parse_text_length(&value, font_size)
             }

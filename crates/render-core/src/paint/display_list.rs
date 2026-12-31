@@ -5276,7 +5276,7 @@ fn resolve_transform_length(
         percentage_basis: Some(basis),
         zoom: style.effective_zoom(),
         font_size: style_font_size(style) * style.effective_zoom(),
-        root_font_size: 16.0 * style.effective_zoom(),
+        root_font_size: style.root_font_size() * style.effective_zoom(),
         viewport_width: viewport.width,
         viewport_height: viewport.height,
         ..LengthResolutionContext::default()
