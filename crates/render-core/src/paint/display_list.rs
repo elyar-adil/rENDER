@@ -1,14 +1,15 @@
 //! Immutable retained display-list model and incremental diffing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::css::computed::{ComputedStyle, ComputedValue};
 use crate::css::container::ContainerContext;
 use crate::css::length::{LengthContext, resolve_length_expr};
 use crate::css::properties::{
-    BorderStyle, CssColor, Display, IndividualTranslate, LengthPercentage, LengthResolutionContext,
-    ObjectFit, Overflow, Position, Size, TransformFunction, TransformList, TransformOrigin,
-    TypedPropertyValue, Visibility, parse_typed_property,
+    BorderStyle, CssColor, Display, DisplayInside, DisplayOutside, Float, IndividualTranslate,
+    LengthPercentage, LengthResolutionContext, ObjectFit, Overflow, Position, Size,
+    TransformFunction, TransformList, TransformOrigin, TypedPropertyValue, Visibility,
+    parse_typed_property,
 };
 use crate::dom::{Dom, DomRevision, Namespace, NodeId, NodeKind};
 use crate::image::svg::parse_css_path_contours;
@@ -1288,6 +1289,7 @@ pub fn build_display_list_with_nested_scroll(
         limit_reported: false,
         deferred_positioned: Vec::new(),
         deferred_sequence: 0,
+        float_prepainted_backgrounds: BTreeSet::new(),
         debug_stacking: std::env::var_os("RENDER_DEBUG_STACKING").is_some(),
         canvas_body: None,
     };
@@ -1330,6 +1332,10 @@ struct Builder<'a> {
     /// all in-flow content, in z-index order (CSS 2.1 Appendix E step 8/9).
     deferred_positioned: Vec<(i32, usize, FragmentId, PaintCoordinateSpace)>,
     deferred_sequence: usize,
+    /// Ordinary block backgrounds already emitted before enclosing floats,
+    /// as required by CSS 2.1 Appendix E steps 4 and 5. A separate line pass
+    /// still visits the box content in source order.
+    float_prepainted_backgrounds: BTreeSet<FragmentId>,
     debug_stacking: bool,
 }
 
@@ -1486,7 +1492,15 @@ impl<'a> Builder<'a> {
                     // the same background and border a second time at the
                     // padding box, over the element's top border.
                     if fragment.source.is_some() {
-                        self.paint_box(fragment, geometry, style, current_color, coordinate_space);
+                        if !self.float_prepainted_backgrounds.remove(&id) {
+                            self.paint_box(
+                                fragment,
+                                geometry,
+                                style,
+                                current_color,
+                                coordinate_space,
+                            );
+                        }
                         self.paint_image(fragment, geometry, style, coordinate_space);
                     }
                 }
@@ -1585,6 +1599,23 @@ impl<'a> Builder<'a> {
         for (_, child) in negative_positioned {
             self.paint_fragment(child, coordinate_space, false);
         }
+        // CSS 2.1 Appendix E paints normal block backgrounds before
+        // non-positioned floats; their inline content paints afterwards.
+        // With full-width ordinary boxes beside a float, traversing each
+        // subtree atomically in source order covers that float with a
+        // following block's background. Prepaint the plain shared-context
+        // backgrounds inside the current clip and keep content in tree order.
+        // Effect/clip/positioning boundaries are never split here.
+        if fragment
+            .children
+            .iter()
+            .copied()
+            .any(|child| self.is_static_float(child))
+        {
+            for child in fragment.children.iter().copied() {
+                self.prepaint_plain_float_context_backgrounds(child, coordinate_space);
+            }
+        }
         let mut local_positioned: Vec<(i32, FragmentId)> = Vec::new();
         let mut positioned = positioned_children.into_iter().peekable();
         for child in fragment.children.iter().copied() {
@@ -1643,6 +1674,103 @@ impl<'a> Builder<'a> {
         }
         if sticky.is_some() {
             self.push_scope(fragment, coordinate_space, DisplayCommand::PopSticky);
+        }
+    }
+
+    fn is_static_float(&self, id: FragmentId) -> bool {
+        let Some(fragment) = self.fragments.get(id) else {
+            return false;
+        };
+        if fragment.source.is_none() || !matches!(fragment.kind, FragmentKind::Box(_)) {
+            return false;
+        }
+        let style = self
+            .formatting
+            .get(fragment.formatting_node)
+            .and_then(|node| node.style_source)
+            .and_then(|source| self.styles.get(&source));
+        matches!(
+            style.and_then(|style| style.typed("float")),
+            Some(TypedPropertyValue::Float(
+                Float::Left | Float::Right | Float::InlineStart | Float::InlineEnd
+            ))
+        ) && !matches!(style.and_then(|style| style.typed("position")),
+                Some(TypedPropertyValue::Position(value)) if *value != Position::Static)
+    }
+
+    fn prepaint_plain_float_context_backgrounds(
+        &mut self,
+        root: FragmentId,
+        coordinate_space: PaintCoordinateSpace,
+    ) {
+        // Iterative traversal does not add another unbounded recursion level
+        // to deep ordinary block wrappers. Stop at independent paint scope
+        // boundaries: they must be painted atomically by the regular pass.
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            let Some(fragment) = self.fragments.get(id) else {
+                continue;
+            };
+            let FragmentKind::Box(geometry) = &fragment.kind else {
+                continue;
+            };
+            if fragment.source.is_none() || self.is_static_float(id) {
+                continue;
+            }
+            let Some(style) = self.style_for(fragment) else {
+                continue;
+            };
+            let plain_block = matches!(
+                style.typed("display"),
+                Some(TypedPropertyValue::Display(Display::Normal {
+                    outside: DisplayOutside::Block,
+                    inside: DisplayInside::Flow,
+                    ..
+                }))
+            );
+            let independently_grouped = matches!(style.typed("position"), Some(TypedPropertyValue::Position(value))
+                    if *value != Position::Static)
+                || fragment_opacity(Some(style)) < 1.0
+                || containment_stacking_context(Some(style))
+                || self.fragments.scrollport(id).is_some()
+                || self.fragments.sticky_constraint(id).is_some()
+                || [
+                    "transform",
+                    "translate",
+                    "rotate",
+                    "scale",
+                    "filter",
+                    "backdrop-filter",
+                    "clip-path",
+                    "mask-image",
+                    "mix-blend-mode",
+                ]
+                .into_iter()
+                .any(|name| {
+                    style.get(name).is_some_and(|value| {
+                        let css = value.css_text();
+                        !matches!(css, "none" | "normal")
+                    })
+                });
+            if !plain_block || independently_grouped {
+                continue;
+            }
+            let hidden = matches!(
+                style.typed("visibility"),
+                Some(TypedPropertyValue::Visibility(
+                    Visibility::Hidden | Visibility::Collapse
+                ))
+            );
+            if !hidden && self.float_prepainted_backgrounds.insert(id) {
+                self.paint_box(
+                    fragment,
+                    geometry,
+                    Some(style),
+                    self.current_color(Some(style)),
+                    coordinate_space,
+                );
+            }
+            pending.extend(fragment.children.iter().rev().copied());
         }
     }
 
@@ -6472,6 +6600,31 @@ mod tests {
             "{:?}",
             clips("calc")
         );
+    }
+
+    #[test]
+    fn ordinary_block_backgrounds_paint_below_floats_without_losing_nested_content() {
+        let (_, display) = paint_body(
+            "<div id=root><div id=left></div><div id=right></div><div id=box><div id=nested><span id=marker></span></div></div><div id=after></div></div>",
+            "html,body,div{display:block;margin:0;padding:0} #root{width:240px;overflow:hidden} #left{float:left;width:60px;height:40px;background:orange} #right{float:right;width:50px;height:30px;background:purple} #box{height:24px;background:red;border-bottom:2px solid #112233} #nested{background:yellow;font:10px/20px sans-serif} #marker{display:inline-block;vertical-align:top;width:60px;height:20px;background:green} #after{height:20px;background:aqua}",
+        );
+        let raster =
+            CpuRasterizer.rasterize(&display.list, Color::WHITE, &crate::paint::NoGlyphMasks);
+        // Chrome 159 actual pixels: block backgrounds and border occupy
+        // the full normal box, while the floats cover them. A nested line
+        // occupies only the available band, and aqua resumes below them.
+        for (x, y, color) in [
+            (30, 10, Color::rgb(255, 165, 0)),
+            (210, 10, Color::rgb(128, 0, 128)),
+            (70, 10, Color::rgb(0, 128, 0)),
+            (140, 10, Color::rgb(255, 255, 0)),
+            (140, 24, Color::rgb(17, 34, 51)),
+            (210, 35, Color::rgb(0, 255, 255)),
+            (30, 35, Color::rgb(255, 165, 0)),
+            (30, 43, Color::rgb(0, 255, 255)),
+        ] {
+            assert_eq!(raster.surface.pixel(x, y), Some(color), "pixel {x},{y}");
+        }
     }
 
     #[test]

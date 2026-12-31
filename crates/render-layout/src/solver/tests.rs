@@ -1266,7 +1266,7 @@ fn inline_icon_title_and_badge_share_one_line() {
 }
 
 #[test]
-fn left_and_right_floats_share_a_row_and_following_block_uses_the_remaining_band() {
+fn left_and_right_floats_share_a_row_but_following_normal_block_retains_its_box() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id=left></div><div id=right></div><div id=middle></div></body>",
         "html, body, div { display:block; margin:0 } #left { float:left; width:60px; height:40px } #right { float:right; width:50px; height:30px } #middle { height:20px; background-color:red }",
@@ -1283,7 +1283,7 @@ fn left_and_right_floats_share_a_row_and_following_block_uses_the_remaining_band
 
     assert_eq!(rect("#left"), PhysicalRect::new(0.0, 0.0, 60.0, 40.0));
     assert_eq!(rect("#right"), PhysicalRect::new(190.0, 0.0, 50.0, 30.0));
-    assert_eq!(rect("#middle"), PhysicalRect::new(60.0, 0.0, 130.0, 20.0));
+    assert_eq!(rect("#middle"), PhysicalRect::new(0.0, 0.0, 240.0, 20.0));
 }
 
 #[test]
@@ -6115,5 +6115,30 @@ fn fit_content_flex_button_uses_children_and_padding_not_stretch() {
             (x, w, h),
             "{selector}"
         );
+    }
+}
+
+#[test]
+fn nested_normal_blocks_keep_their_box_while_lines_wrap_around_external_floats() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=root><div id=left></div><div id=right></div><div id=normal><div id=nested><span id=a class=marker></span><span id=b class=marker></span><span id=c class=marker></span></div></div><div id=bfc></div><div id=clear></div></div></body>",
+        "html,body,div,p{display:block;margin:0;padding:0} #root{width:240px;overflow:hidden} #left{float:left;width:60px;height:40px} #right{float:right;width:50px;height:30px} #normal{height:20px;background:red} #nested{font:10px/20px sans-serif} .marker{display:inline-block;width:60px;height:20px;vertical-align:top;background:green} #bfc{overflow:hidden;height:10px;background:blue} #clear{clear:both;height:10px}",
+        240.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    // Independently verified with Chrome 159. Ordinary boxes have the
+    // containing width and only line boxes shorten; the BFC itself avoids
+    // the floats. A subsequent clear resumes the full width.
+    for (selector, expected) in [
+        ("#root", PhysicalRect::new(0.0, 0.0, 240.0, 50.0)),
+        ("#normal", PhysicalRect::new(0.0, 0.0, 240.0, 20.0)),
+        ("#nested", PhysicalRect::new(0.0, 0.0, 240.0, 40.0)),
+        ("#a", PhysicalRect::new(60.0, 0.0, 60.0, 20.0)),
+        ("#b", PhysicalRect::new(120.0, 0.0, 60.0, 20.0)),
+        ("#c", PhysicalRect::new(60.0, 20.0, 60.0, 20.0)),
+        ("#bfc", PhysicalRect::new(60.0, 20.0, 130.0, 10.0)),
+        ("#clear", PhysicalRect::new(0.0, 40.0, 240.0, 10.0)),
+    ] {
+        assert_eq!(rect(selector), expected, "{selector}");
     }
 }
