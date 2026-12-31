@@ -1711,6 +1711,26 @@ impl BrowserApp {
         self.count_stylesheet_diagnostics(&frame.style_diagnostics);
         report_stylesheet_diagnostics(&frame.style_diagnostics);
 
+        if id == self.tabs.active_id() {
+            if let Some(size) = self.window.as_ref().map(|window| window.inner_size()) {
+                self.mark_page_damage(size);
+                self.compose_frame(size);
+            }
+            // A styled frame accepted during loading should not wait behind
+            // the next parser/defer script or load listener. Present the
+            // already composed, identity-checked buffer at this safe task
+            // boundary. A later RedrawRequested sees no duplicate damage.
+            if self.pages.get(&id).is_some_and(|page| {
+                page.page.runtime().document_ready_state()
+                    == render_core::js::DocumentReadyState::Loading
+                    && !page.page.has_suspended_checkpoint()
+            }) {
+                self.present_before_script_work();
+            }
+            self.request_redraw();
+        } else {
+            self.repaint_chrome();
+        }
         if let Some(plan) = font_plan {
             self.start_font_fetches(id, plan);
         }
@@ -1719,15 +1739,6 @@ impl BrowserApp {
         } else {
             self.start_images(id);
             self.start_classic_scripts(id);
-        }
-        if id == self.tabs.active_id() {
-            if let Some(size) = self.window.as_ref().map(|window| window.inner_size()) {
-                self.mark_page_damage(size);
-                self.compose_frame(size);
-            }
-            self.request_redraw();
-        } else {
-            self.repaint_chrome();
         }
         // A DOM mutation arrived while this render was running: the commit
         // just landed, so the worker is free and the page can resubmit to
@@ -2618,6 +2629,22 @@ impl BrowserApp {
             size.width,
             size.height,
         );
+    }
+
+    /// Publish a complete, already composed frame before entering a potentially
+    /// long page task. Retry through the ordinary redraw route on failure.
+    fn present_before_script_work(&mut self) {
+        if self.window.is_none()
+            || self.cpu_frame_stale
+            || (!self.frame_damage.full && self.frame_damage.rects.is_empty())
+        {
+            return;
+        }
+        if let Err(error) = self.present() {
+            self.frame_damage.mark_full();
+            self.request_redraw();
+            eprintln!("render-browser early page presentation failed: {error}");
+        }
     }
 
     pub(super) fn present(&mut self) -> Result<(), Box<dyn Error>> {
@@ -8176,7 +8203,15 @@ impl ApplicationHandler<UserEvent> for BrowserApp {
         // `drain_latest` drop the frame that was ready to present.
         self.poll_render_worker();
         self.poll_compositor_worker();
+        if self.has_pending_script_work() {
+            self.present_before_script_work();
+        }
         self.poll_network();
+        self.poll_render_worker();
+        self.poll_compositor_worker();
+        if self.has_pending_script_work() {
+            self.present_before_script_work();
+        }
         self.recover_unresolved_render_requests();
         self.poll_disk_cache();
         self.cookies.flush_if_dirty();
