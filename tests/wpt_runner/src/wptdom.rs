@@ -1628,6 +1628,13 @@ pub const TEST_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// parsing per test and is paid deliberately: a realm that outlives a test is a
 /// realm carrying that test's mutated DOM into the next one, and a run where
 /// test N's state reaches test N+1 measures the harness.
+/// Run exactly one canonical manifest entry through the real offline harness.
+/// The caller must supply a normalized local source path, not a generated URL.
+pub fn execute_manifest_path(path:&str,suite_root:&Path)->FileResult {
+    let area=path.split('/').next().unwrap_or("");
+    run_isolated(path,area,suite_root,Adapter::Real)
+}
+
 fn run_isolated(path: &str, area: &str, suite_root: &Path, adapter: Adapter) -> FileResult {
     let full = suite_root.join(path);
     let source = match std::fs::read_to_string(&full) {
