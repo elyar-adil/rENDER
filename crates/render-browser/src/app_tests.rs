@@ -2632,7 +2632,7 @@ fn newer_compositor_offset_does_not_lose_an_inflight_style_frame() {
     assert!(!app.pages[&tab].render_dirty);
 }
 
-fn simple_compositor() -> Arc<CompositorCache> {
+fn simple_scroll_list() -> DisplayList {
     let viewport = render_core::layout::PhysicalSize {
         width: RENDER_TEST_VIEWPORT.width as f32,
         height: RENDER_TEST_VIEWPORT.height as f32,
@@ -2654,13 +2654,16 @@ fn simple_compositor() -> Arc<CompositorCache> {
             color: Color::WHITE,
         },
     };
-    let display = DisplayList::from_items(
+    DisplayList::from_items(
         render_core::dom::DomRevision::default(),
         viewport,
         vec![item],
-    );
+    )
+}
+
+fn simple_compositor() -> Arc<CompositorCache> {
     Arc::new(
-        CompositorCache::from_display_list(Arc::new(display), Color::WHITE)
+        CompositorCache::from_display_list(Arc::new(simple_scroll_list()), Color::WHITE)
             .expect("the simple scene is compositable"),
     )
 }
@@ -6780,6 +6783,15 @@ fn wheel_events_coalesce_until_the_next_redraw() {
 /// the styled frame builds in the background.
 #[test]
 fn a_hover_change_during_scroll_keeps_the_composited_frame() {
+    hover_change_during_scroll_uses_independent_worker(true);
+}
+
+#[test]
+fn a_hover_change_during_scroll_without_bands_replays_the_exact_accepted_scene() {
+    hover_change_during_scroll_uses_independent_worker(false);
+}
+
+fn hover_change_during_scroll_uses_independent_worker(with_bands: bool) {
     let fonts = Arc::new(SystemFontBackend::load().expect("system fonts load"));
     let submissions = Arc::new(AtomicUsize::new(0));
     let worker = crate::render_worker::PageRenderWorker::start(
@@ -6820,7 +6832,11 @@ fn a_hover_change_during_scroll_keeps_the_composited_frame() {
     {
         let page = app.pages.get_mut(&tab).expect("page");
         page.viewport = viewport;
-        page.compositor = Some(simple_compositor());
+        page.compositor = with_bands.then(simple_compositor);
+        page.paint_scene = Some(Arc::new(render_core::paint::PaintScene::from_display_list(
+            simple_scroll_list(),
+        )));
+        page.raster_background = Color::WHITE;
         page.scroll.update_metrics(4_000.0, viewport.height as f32);
         // A non-empty chain that the pointer no longer hits: the first scroll
         // reports a hover change, which used to force a full render instead of
@@ -6837,7 +6853,7 @@ fn a_hover_change_during_scroll_keeps_the_composited_frame() {
     );
     assert!(
         app.pages[&tab].expected_compositor.is_some(),
-        "the scroll frame is composed from retained layers, not displaced by the restyle"
+        "the exact scroll frame is independent, not displaced by the restyle"
     );
     wait_for_renders(&submissions, 1);
 

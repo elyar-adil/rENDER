@@ -241,24 +241,43 @@ fn actual_full_scene_pair_replacement_is_atomic() {
     );
     let old_frames = c1.stats().frames;
     let present_before = fixture.presents.lock().expect("present log").len();
-    scroll(&mut fixture, 140.0);
+    let full_observations_before = fixture.observations.lock().expect("observations").len();
+    let page = fixture.app.pages.get_mut(&fixture.tab).expect("page");
+    assert!(page.scroll.scroll_by(140.0));
+    fixture
+        .app
+        .schedule_page_render(fixture.tab, fixture.viewport, true);
+    let submitted = fixture.app.pages[&fixture.tab]
+        .expected_compositor
+        .expect("complex scroll must use the independent exact worker");
+    assert_eq!(submitted.dom_revision, unsupported.identity.dom_revision);
+    assert_eq!(submitted.scroll_offset.y.to_bits(), 140.0_f32.to_bits());
+    assert!(fixture.app.pages[&fixture.tab].expected_render.is_none());
+    settle(&mut fixture.app, fixture.tab);
     let old_frames_delta = c1.stats().frames - old_frames;
     let present_delta = fixture.presents.lock().expect("present log").len() - present_before;
     let (mismatch, actual, expected) = reference_mismatch(&fixture);
-    let fallback = committed_observation(&fixture);
-    assert!(!fallback.full && !fallback.scene && !fallback.bands);
+    // The scroll worker presents accepted pixels without replacing the
+    // accepted scene identity or submitting another full render.
     assert_eq!(
-        fallback.identity.dom_revision,
-        unsupported.identity.dom_revision
+        committed_observation(&fixture).identity,
+        unsupported.identity
+    );
+    assert_eq!(
+        fixture.observations.lock().expect("observations").len(),
+        full_observations_before
     );
     assert!(Arc::ptr_eq(&s2, &scene(&fixture)));
     assert!(fixture.app.pages[&fixture.tab].compositor.is_none());
     assert!(!old_cache_retained, "old bands must not remain reachable");
     assert_eq!(old_frames_delta, 0, "old bands must not be rasterized");
-    assert_eq!(present_delta, 0, "old bands must not be presented");
+    assert_eq!(
+        present_delta, 1,
+        "only the exact accepted-scene scroll is presented"
+    );
     assert_eq!(mismatch, 0, "current scene fallback pixels must be exact");
     eprintln!(
-        "SCENE_PAIR_FIXED old_revision={} new_revision={} old_cache_retained={old_cache_retained} old_frames_delta={old_frames_delta} present_delta={present_delta} fallback_retained_raster=true mismatch={mismatch} actual={actual:06x} expected={expected:06x}",
+        "SCENE_PAIR_FIXED old_revision={} new_revision={} old_cache_retained={old_cache_retained} old_frames_delta={old_frames_delta} present_delta={present_delta} fallback_independent_exact=true mismatch={mismatch} actual={actual:06x} expected={expected:06x}",
         first.identity.dom_revision, unsupported.identity.dom_revision
     );
 

@@ -82,7 +82,7 @@ use render_browser::compositor::CompositorScroll;
 use render_browser::compositor::CompositorWorker;
 use render_browser::compositor::PlatformPresenter;
 use render_browser::compositor::SharedPresenter;
-use render_browser::compositor::present_page;
+use render_browser::compositor::present_packed_page;
 use render_browser::cors;
 use render_browser::editor::AddressCommand;
 use render_browser::editor::AddressEditor;
@@ -936,7 +936,7 @@ impl BrowserApp {
             && prefer_retained_raster
             && page.viewport == viewport
             && page.style_batch.is_none()
-            && page.compositor.is_some()
+            && (page.compositor.is_some() || page.paint_scene.is_some())
             // The selection overlay is painted by `compose_frame`, after the
             // page surface. A compositor frame presents the page surface
             // alone, so selecting text while scrolling must fall back to the
@@ -998,11 +998,7 @@ impl BrowserApp {
         };
         if can_composite {
             let payload = CompositorScroll {
-                compositor: Arc::clone(
-                    page.compositor
-                        .as_ref()
-                        .expect("retained compositor was checked"),
-                ),
+                compositor: page.compositor.clone(),
                 exact_scene: page
                     .paint_scene
                     .as_ref()
@@ -1387,7 +1383,12 @@ impl BrowserApp {
             && self.address_menu.is_none();
         let present_time = if can_present {
             self.layout.as_ref().and_then(|layout| {
-                present_page(&self.presenter, &frame.surface, (0, layout.chrome_height))
+                present_packed_page(
+                    &self.presenter,
+                    &frame.surface,
+                    &page.frame,
+                    (0, layout.chrome_height),
+                )
             })
         } else {
             None
@@ -7444,7 +7445,9 @@ impl BrowserApp {
         true
     }
 
-    /// Whether a scroll frame for `id` can be composed from retained layers.
+    /// Whether a scroll frame for `id` can use the independent scroll worker.
+    /// Complex scenes may replay their exact accepted display list instead
+    /// of waiting behind the concurrent styled frame.
     ///
     /// This mirrors the compositor branch of [`Self::schedule_page_render`]
     /// so scroll handling can decide between composing and a full restyle
@@ -7454,7 +7457,7 @@ impl BrowserApp {
             && self.pages.get(&id).is_some_and(|page| {
                 page.viewport == viewport
                     && page.style_batch.is_none()
-                    && page.compositor.is_some()
+                    && (page.compositor.is_some() || page.paint_scene.is_some())
                     && !page.has_page_selection()
             })
     }

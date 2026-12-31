@@ -89,6 +89,23 @@ pub trait PlatformPresenter: Send {
         origin_x: u32,
         origin_y: u32,
     ) -> Result<Duration, String>;
+
+    /// Present a page whose packed RGB representation is already available.
+    /// GPU presenters may keep using the original RGBA surface; CPU presenters
+    /// can reuse the shell's canonical packed pixels without converting twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns the platform's failure text if presentation fails.
+    fn present_packed_page(
+        &mut self,
+        page: &Surface,
+        _packed_rgb: &[u32],
+        origin_x: u32,
+        origin_y: u32,
+    ) -> Result<Duration, String> {
+        self.present_page(page, origin_x, origin_y)
+    }
 }
 
 /// The platform presenter slot owned by the browser shell.
@@ -110,9 +127,10 @@ pub fn shared_presenter() -> SharedPresenter {
 /// state that already belongs to the page.
 #[derive(Clone, Debug)]
 pub struct CompositorScroll {
-    pub compositor: Arc<CompositorCache>,
-    /// The same accepted physical paint scene and background as these bands.
-    /// Only needed when a fractional physical scroll cannot replay bands exactly.
+    /// Retained bands, when the accepted scene permits independent layering.
+    pub compositor: Option<Arc<CompositorCache>>,
+    /// Accepted physical scene and background. Required for fractional
+    /// scrolls and for complex scenes with no safe retained layer extraction.
     pub exact_scene: Option<(Arc<PaintScene>, Color)>,
     pub images: ImageResources,
     pub content_height: f32,
@@ -203,13 +221,23 @@ where
                     "non-finite physical scroll offset".to_owned(),
                 ));
             }
-            let output = if origin.x.fract() != 0.0 || origin.y.fract() != 0.0 {
-                // Bands are anchored to whole physical pixels. Resampling them
-                // at a fractional offset changes glyph, clip and edge coverage.
-                // Replay the already accepted physical scene on the exact CPU
-                // grid, on this same dedicated worker, without revisiting layout.
+            let output = if let Some(compositor) = compositor.as_ref()
+                && origin.x.fract() == 0.0
+                && origin.y.fract() == 0.0
+            {
+                compositor.render(
+                    origin,
+                    fonts.as_ref() as &dyn GlyphMaskProvider,
+                    Some(&images),
+                    Some(control),
+                )
+            } else {
+                // Fractional offsets and complex scenes without extractable
+                // bands both replay the exact accepted physical scene. The
+                // scroll worker stays independent of any pending restyle or
+                // layout; never substitute stale/incomplete pixels.
                 let (scene, background) = exact_scene.as_ref().ok_or_else(|| {
-                    RenderFailure::Task("fractional scroll has no accepted paint scene".to_owned())
+                    RenderFailure::Task("exact scroll has no accepted paint scene".to_owned())
                 })?;
                 CpuRasterizer
                     .rasterize_request(
@@ -219,13 +247,6 @@ where
                         control,
                     )
                     .map_err(|_| RenderFailure::Cancelled)?
-            } else {
-                compositor.render(
-                    origin,
-                    fonts.as_ref() as &dyn GlyphMaskProvider,
-                    Some(&images),
-                    Some(control),
-                )
             };
             cancellation.check()?;
             #[cfg(test)]
@@ -261,6 +282,23 @@ pub fn present_page(
     let elapsed = sink.present_page(page, origin.0, origin.1).ok()?;
     // Do not mark the retained scroll frame as actually on-screen when the
     // swapchain only accepted its upload but could not provide a drawable.
+    (!sink.needs_present_retry()).then_some(elapsed)
+}
+
+/// Reuse the already packed page pixels when the installed native presenter
+/// supports them. The same drawable retry gate applies as for RGBA.
+#[must_use]
+pub fn present_packed_page(
+    presenter: &SharedPresenter,
+    page: &Surface,
+    packed_rgb: &[u32],
+    origin: (u32, u32),
+) -> Option<Duration> {
+    let mut presenter = presenter.lock().unwrap_or_else(PoisonError::into_inner);
+    let sink = presenter.as_mut()?;
+    let elapsed = sink
+        .present_packed_page(page, packed_rgb, origin.0, origin.1)
+        .ok()?;
     (!sink.needs_present_retry()).then_some(elapsed)
 }
 
@@ -499,7 +537,7 @@ mod tests {
                     identity: identity(generation, scroll_y),
                     source_snapshot: Arc::from("fixture"),
                     payload: CompositorScroll {
-                        compositor: Arc::clone(&cache),
+                        compositor: Some(Arc::clone(&cache)),
                         exact_scene: None,
                         images: ImageResources::default(),
                         content_height: 160.0,
@@ -596,7 +634,7 @@ mod tests {
                 identity: job_identity,
                 source_snapshot: Arc::from("neutral-cancel-probe"),
                 payload: CompositorScroll {
-                    compositor: compositor(),
+                    compositor: Some(compositor()),
                     exact_scene: None,
                     images: ImageResources::default(),
                     content_height: 160.0,

@@ -3,9 +3,8 @@
 //! The shell prefers the wgpu swapchain presenter. When no adapter, surface or
 //! device is available, this sink writes the CPU buffer to the window's
 //! platform surface instead. The important architectural property is the
-//! thread, not the raster API: the compositor worker calls the installed sink
-//! directly, so a scroll frame reaches the window without returning through the
-//! render worker or waiting for the event-loop thread.
+//! worker: rasterization is separate from the full render queue, and the app
+//! accepts the current identity before the installed native sink presents it.
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -22,7 +21,7 @@ use crate::frame::surface_to_softbuffer;
 ///
 /// `base` is the last complete window frame, including chrome. A scroll frame
 /// replaces only its page rectangle and presents the whole base, so the
-/// compositor worker never has to know how the chrome was painted.
+/// scroll worker never has to know how the chrome was painted.
 pub(super) struct SoftbufferPresenter {
     surface: WindowSurface<Arc<Window>, Arc<Window>>,
     base: Vec<u32>,
@@ -149,23 +148,106 @@ impl PlatformPresenter for SoftbufferPresenter {
         origin_x: u32,
         origin_y: u32,
     ) -> Result<Duration, String> {
+        // Preserve the legacy timing contract for callers which do not
+        // already own packed pixels (including the standalone presenter bench).
+        let started = Instant::now();
+        let page_pixels = surface_to_softbuffer(page);
+        self.present_packed_page(page, &page_pixels, origin_x, origin_y)?;
+        Ok(started.elapsed())
+    }
+
+    fn present_packed_page(
+        &mut self,
+        page: &Surface,
+        packed_rgb: &[u32],
+        origin_x: u32,
+        origin_y: u32,
+    ) -> Result<Duration, String> {
         let started = Instant::now();
         if self.width == 0 || self.height == 0 || self.base.is_empty() {
             return Err("no full window frame has been presented yet".to_owned());
         }
-        let page_pixels = surface_to_softbuffer(page);
-        let page_width = page.width() as usize;
-        let copy_width = page_width.min((self.width.saturating_sub(origin_x)) as usize);
-        let copy_height =
-            (page.height() as usize).min((self.height.saturating_sub(origin_y)) as usize);
-        for row in 0..copy_height {
-            let source_start = row * page_width;
-            let destination_start =
-                (origin_y as usize + row) * self.width as usize + origin_x as usize;
-            self.base[destination_start..destination_start + copy_width]
-                .copy_from_slice(&page_pixels[source_start..source_start + copy_width]);
+        let damage = replace_page_pixels(
+            &mut self.base,
+            (self.width, self.height),
+            packed_rgb,
+            (page.width(), page.height()),
+            (origin_x, origin_y),
+        )?;
+        if let Some(damage) = damage {
+            self.write_base_damage(&[damage])?;
+        } else {
+            self.write_base()?;
         }
-        self.write_base()?;
         Ok(started.elapsed())
+    }
+}
+
+/// Copy only the accepted page rectangle into the canonical window buffer.
+/// Untouched chrome and pixels outside a clipped page retain their old value.
+fn replace_page_pixels(
+    base: &mut [u32],
+    window: (u32, u32),
+    page: &[u32],
+    page_size: (u32, u32),
+    origin: (u32, u32),
+) -> Result<Option<softbuffer::Rect>, String> {
+    let (width, height) = window;
+    let (page_width, page_height) = page_size;
+    let (origin_x, origin_y) = origin;
+    if (width as usize).checked_mul(height as usize) != Some(base.len())
+        || (page_width as usize).checked_mul(page_height as usize) != Some(page.len())
+    {
+        return Err("native page and base frame sizes differ".to_owned());
+    }
+    let copy_width = page_width.min(width.saturating_sub(origin_x));
+    let copy_height = page_height.min(height.saturating_sub(origin_y));
+    let (Some(copy_width), Some(copy_height)) =
+        (NonZeroU32::new(copy_width), NonZeroU32::new(copy_height))
+    else {
+        return Ok(None);
+    };
+    let count = copy_width.get() as usize;
+    for row in 0..copy_height.get() as usize {
+        let source_start = row * page_width as usize;
+        let destination_start = (origin_y as usize + row) * width as usize + origin_x as usize;
+        base[destination_start..destination_start + count]
+            .copy_from_slice(&page[source_start..source_start + count]);
+    }
+    Ok(Some(softbuffer::Rect {
+        x: origin_x,
+        y: origin_y,
+        width: copy_width,
+        height: copy_height,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepted_packed_page_only_replaces_the_clipped_page_rectangle() {
+        let mut window = vec![0x00ab_cdef; 30];
+        let page = (0..12).collect::<Vec<_>>();
+        let damage = replace_page_pixels(&mut window, (6, 5), &page, (4, 3), (3, 3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (damage.x, damage.y, damage.width.get(), damage.height.get()),
+            (3, 3, 3, 2)
+        );
+        assert_eq!(&window[..21], &[0x00ab_cdef; 21]);
+        assert_eq!(&window[21..24], &[0, 1, 2]);
+        assert_eq!(&window[24..27], &[0x00ab_cdef; 3]);
+        assert_eq!(&window[27..30], &[4, 5, 6]);
+        let unchanged = window.clone();
+        assert!(
+            replace_page_pixels(&mut window, (6, 5), &page, (4, 3), (6, 0))
+                .unwrap()
+                .is_none()
+        );
+        assert!(replace_page_pixels(&mut window, (6, 5), &page[..11], (4, 3), (0, 0)).is_err());
+        assert_eq!(window, unchanged);
     }
 }
