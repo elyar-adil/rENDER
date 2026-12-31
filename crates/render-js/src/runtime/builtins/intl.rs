@@ -67,6 +67,7 @@ use duration_format::{
     UnitStyle as DurationUnitStyle,
 };
 mod number_patterns;
+mod number_range;
 mod number_rounding;
 use number_rounding::{Digits as NumberDigits, Mode as RoundingMode, Priority as RoundingPriority};
 mod unit_format;
@@ -165,6 +166,8 @@ pub(crate) enum IntlOp {
     NumberFormatFormat,
     NumberFormatBoundFormat,
     NumberFormatFormatToParts,
+    NumberFormatRange,
+    NumberFormatRangeToParts,
     DateTimeFormatFormat,
     DateTimeFormatBoundFormat,
     DateTimeFormatFormatToParts,
@@ -719,6 +722,42 @@ impl JsRuntime {
                     self.intl_number_parts_from_argument(dom, &options, arguments.first())?;
                 self.intl_parts_array(parts)
             }
+            IntlOp::NumberFormatRange | IntlOp::NumberFormatRangeToParts => {
+                let parts = self.intl_number_range(dom, receiver, arguments)?;
+                if operation == IntlOp::NumberFormatRange {
+                    Ok(JsValue::String(
+                        parts
+                            .into_iter()
+                            .map(|(_, value, _)| value)
+                            .collect::<String>()
+                            .into(),
+                    ))
+                } else {
+                    // All part records are ordinary own data properties. Pin
+                    // them across possible GC during array creation.
+                    self.ensure_heap_capacity(parts.len().saturating_add(1))?;
+                    self.with_transient_roots(&[], |runtime| {
+                        let mut values = Vec::with_capacity(parts.len());
+                        for (kind, value, source) in parts {
+                            let object = runtime.realm.create_ordinary_object();
+                            runtime.transient_roots.push(object);
+                            for (key, text) in [
+                                ("type", kind),
+                                ("value", value),
+                                ("source", source.to_owned()),
+                            ] {
+                                runtime.realm.set_property(
+                                    object,
+                                    key.to_owned(),
+                                    JsValue::String(text.into()),
+                                );
+                            }
+                            values.push(JsValue::Object(object));
+                        }
+                        Ok(JsValue::Object(runtime.create_array_from_values(&values)?))
+                    })
+                }
+            }
             IntlOp::DateTimeFormatFormat => {
                 self.intl_date_time_format_receiver(receiver)?;
                 self.intl_bound_function(receiver, IntlOp::DateTimeFormatBoundFormat, "format", 1)
@@ -922,27 +961,89 @@ impl JsRuntime {
         }
     }
 
+    fn intl_mathematical_value(
+        &mut self,
+        dom: &mut Dom,
+        value: Option<&JsValue>,
+    ) -> Result<IntlMathematicalValue, JsError> {
+        let primitive = self.to_primitive_with_hint(
+            dom,
+            value.cloned().unwrap_or(JsValue::Undefined),
+            crate::runtime::eval::PrimitiveHint::Number,
+        )?;
+        if let JsValue::BigInt(value) = &primitive {
+            return Ok(IntlMathematicalValue::Exact(UnitDecimal::from_bigint_text(
+                value.to_string_radix(10),
+            )));
+        }
+        // ToIntlMathematicalValue classifies string overflow and underflow
+        // using RoundMVResult, but retains the original exact finite value.
+        // ToNumber here is used only for classification of a primitive,
+        // never to replace a valid finite decimal or radix-string value.
+        let number = self.to_number_value(dom, &primitive)?;
+        if let JsValue::String(value) = &primitive
+            && number.is_finite()
+            && number != 0.0
+        {
+            let text = value.to_lossy();
+            let text = text.trim_matches(super::string::is_js_whitespace);
+            let radix = match text.get(..2) {
+                Some("0x" | "0X") => Some(16),
+                Some("0o" | "0O") => Some(8),
+                Some("0b" | "0B") => Some(2),
+                _ => None,
+            };
+            let exact = if let Some(radix) = radix {
+                let digits = text[2..].trim_start_matches('0');
+                crate::JsBigInt::parse_digits(digits, radix)
+                    .map(|n| UnitDecimal::from_bigint_text(n.to_string_radix(10)))
+            } else {
+                UnitDecimal::parse(text)
+            }
+            .ok_or_else(|| {
+                JsError::resource("Intl decimal coefficient exceeds the numeric resource budget")
+            })?;
+            return Ok(IntlMathematicalValue::Exact(exact));
+        }
+        Ok(IntlMathematicalValue::Number(number))
+    }
+
     fn intl_number_parts_from_argument(
         &mut self,
         dom: &mut Dom,
         options: &NumberFormatOptions,
         value: Option<&JsValue>,
     ) -> Result<Vec<(String, String)>, JsError> {
-        let primitive = self.to_primitive_with_hint(
-            dom,
-            value.cloned().unwrap_or(JsValue::Undefined),
-            crate::runtime::eval::PrimitiveHint::Number,
-        )?;
-        let exact = match &primitive {
-            JsValue::String(value) => UnitDecimal::parse(&value.to_lossy()),
-            JsValue::BigInt(value) => UnitDecimal::parse(&value.to_string_radix(10)),
-            _ => None,
-        };
-        if let Some(exact) = exact {
-            return Ok(localized_number_parts(options, exact));
+        Ok(self.intl_mathematical_value(dom, value)?.parts(options))
+    }
+
+    fn intl_number_range(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        arguments: &[JsValue],
+    ) -> Result<Vec<number_range::RangePart>, JsError> {
+        let options = self.intl_number_format_receiver(receiver)?;
+        let start = arguments
+            .first()
+            .filter(|v| !matches!(v, JsValue::Undefined))
+            .ok_or_else(|| {
+                JsError::type_error("Intl.NumberFormat range requires both endpoints")
+            })?;
+        let end = arguments
+            .get(1)
+            .filter(|v| !matches!(v, JsValue::Undefined))
+            .ok_or_else(|| {
+                JsError::type_error("Intl.NumberFormat range requires both endpoints")
+            })?;
+        // Both conversions occur before rejecting NaN, including observable
+        // ToPrimitive on the second endpoint if the first evaluates to NaN.
+        let start = self.intl_mathematical_value(dom, Some(start))?;
+        let end = self.intl_mathematical_value(dom, Some(end))?;
+        if start.is_nan() || end.is_nan() {
+            return Err(self.range_error("Intl.NumberFormat range endpoint is NaN"));
         }
-        let number = self.to_number_value(dom, &primitive)?;
-        Ok(number_format_parts(options, number))
+        Ok(format_number_range(&options, &start, &end))
     }
 
     pub(super) fn intl_number_to_locale_string(
@@ -3194,6 +3295,13 @@ impl Realm {
                     "formatToParts",
                     1,
                 );
+                self.install_intl_method(prototype, IntlOp::NumberFormatRange, "formatRange", 2);
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::NumberFormatRangeToParts,
+                    "formatRangeToParts",
+                    2,
+                );
                 self.install_intl_method(prototype, IntlOp::ResolvedOptions, "resolvedOptions", 0);
             }
             IntlKind::PluralRules => {
@@ -3841,6 +3949,107 @@ fn number_format_parts(options: &NumberFormatOptions, value: f64) -> Vec<(String
         vec![("infinity".to_owned(), symbols.infinity.to_owned())]
     };
     decorate_number_style(options, &data, symbols, body, sign, "other", (None, 0))
+}
+
+/// A mathematical input retains an exact decimal for all valid finite strings
+/// and `BigInt` values. Numeric primitives retain their f64 only until converted to
+/// the same exact shortest decimal used by `NumberFormat`.
+enum IntlMathematicalValue {
+    Exact(UnitDecimal),
+    Number(f64),
+}
+
+impl IntlMathematicalValue {
+    fn parts(&self, options: &NumberFormatOptions) -> Vec<(String, String)> {
+        match self {
+            Self::Exact(value) => localized_number_parts(options, value.clone()),
+            Self::Number(value) => number_format_parts(options, *value),
+        }
+    }
+
+    fn is_nan(&self) -> bool {
+        matches!(self,Self::Number(value) if value.is_nan())
+    }
+
+    fn category(
+        &self,
+        options: &NumberFormatOptions,
+        data: &number_patterns::LocaleData,
+    ) -> &'static str {
+        let value = match self {
+            Self::Exact(value) => Some(value.clone()),
+            Self::Number(number) => UnitDecimal::from_number(*number),
+        };
+        if let Some(value) = value {
+            let (rounded, _, compact) = rounding_notation(options, data, &value);
+            number_patterns::plural(&options.locale, &rounded, compact.map_or(0, |p| p.divisor))
+        } else {
+            "other"
+        }
+    }
+}
+
+fn format_number_range(
+    options: &NumberFormatOptions,
+    start: &IntlMathematicalValue,
+    end: &IntlMathematicalValue,
+) -> Vec<number_range::RangePart> {
+    let start_parts = start.parts(options);
+    let end_parts = end.parts(options);
+    let data = number_patterns::data(&options.locale);
+    let range = data.range_pattern(&options.locale, &options.numbering);
+    let approximately = data
+        .symbols(&options.locale, &options.numbering)
+        .approximately;
+    if number_range::text(&start_parts) == number_range::text(&end_parts) {
+        return number_range::partition(&start_parts, &end_parts, range, approximately);
+    }
+
+    // For a shared unit/currency name, pluralize the WHOLE range according to
+    // the actual CLDR endpoint-category table. In particular, standalone
+    // grammatical singular/dual unit patterns may omit the numeral; the range
+    // must express both actual numeric endpoints before attaching one unit.
+    if matches!(options.style, NumberStyle::Unit(..))
+        || matches!(options.style, NumberStyle::Currency(_))
+            && options.currency_display == CurrencyDisplay::Name
+    {
+        let category =
+            data.range_category(start.category(options, &data), end.category(options, &data));
+        let marker = vec![("rangeNumber".to_owned(), String::new())];
+        let template = match &options.style {
+            NumberStyle::Unit(unit, width) => {
+                let template = unit_format::decorate_unit(
+                    &options.locale,
+                    unit,
+                    *width,
+                    category,
+                    marker.clone(),
+                );
+                if template.iter().any(|(kind, _)| kind == "rangeNumber") {
+                    template
+                } else {
+                    unit_format::decorate_unit(&options.locale, unit, *width, "other", marker)
+                }
+            }
+            NumberStyle::Currency(code) => {
+                let name = data.currency_text(code, CurrencyDisplay::Name, category);
+                number_patterns::apply_currency_name(
+                    data.currency_unit_pattern(&options.locale, &options.numbering, category),
+                    marker,
+                    name,
+                )
+            }
+            _ => unreachable!(),
+        };
+        let mut bare = options.clone();
+        bare.style = NumberStyle::Decimal;
+        let body =
+            number_range::partition(&start.parts(&bare), &end.parts(&bare), range, approximately);
+        if let Some(parts) = number_range::wrap_shared(&template, body) {
+            return parts;
+        }
+    }
+    number_range::partition(&start_parts, &end_parts, range, approximately)
 }
 
 fn plural_category(options: &PluralRulesOptions, value: f64) -> &'static str {
@@ -4533,6 +4742,86 @@ mod tests {
         assert_eq!(
             error_name("new Intl.NumberFormat('en',{roundingIncrement:5,maximumFractionDigits:2})"),
             "RangeError"
+        );
+    }
+
+    #[test]
+    fn number_range_exact_endpoints_and_localized_shared_affixes() {
+        assert_eq!(
+            ok(
+                "let n=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:0}); [n.formatRange(3,5),n.formatRange(2.9,3.1)].join('|')"
+            ),
+            "$3 – $5|~$3"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',signDisplay:'always'}).formatRange(2.9,3.1)"
+            ),
+            "+$2.90–3.10"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('pt-PT',{style:'currency',currency:'EUR',maximumFractionDigits:0}).formatRange(3,5)"
+            ),
+            "3 - 5\u{a0}€"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('en-US').formatRange('987654321987654321','987654321987654322')"
+            ),
+            "987,654,321,987,654,321–987,654,321,987,654,322"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('en-US',{style:'currency',currency:'USD',maximumFractionDigits:0}).formatRangeToParts(3,5).map(p=>p.type+':'+p.value+':'+p.source).join('|')"
+            ),
+            "currency:$:startRange|integer:3:startRange|literal: – :shared|currency:$:endRange|integer:5:endRange"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('en-US',{style:'unit',unit:'meter',unitDisplay:'long'}).formatRange(1,2)"
+            ),
+            "1–2 meters"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('ar',{style:'unit',unit:'meter',unitDisplay:'long'}).formatRange(1,2)"
+            ),
+            "1–2 متر"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('en-US',{useGrouping:false}).formatRange('0x20000000000001','0x20000000000002')"
+            ),
+            "9007199254740993–9007199254740994"
+        );
+        assert_eq!(
+            ok(
+                "let n=new Intl.NumberFormat('en-US',{useGrouping:false}); [n.formatRange(0,-0),n.formatRange(-0,0)].join('|')"
+            ),
+            "0–-0|-0 – 0"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('en-US',{style:'unit',unit:'meter',unitDisplay:'long',notation:'scientific'}).formatRange(1000,2000)"
+            ),
+            "1E3 – 2E3 meters"
+        );
+        assert_eq!(ok("new Intl.NumberFormat('en-US').format('1e309')"), "∞");
+        assert_eq!(ok("new Intl.NumberFormat('en-US').format('-1e-500')"), "-0");
+        assert_eq!(
+            error_name("new Intl.NumberFormat().formatRange(undefined,1)"),
+            "TypeError"
+        );
+        assert_eq!(
+            error_name("new Intl.NumberFormat().formatRange(NaN,1)"),
+            "RangeError"
+        );
+        assert_eq!(
+            ok(
+                "let a=[];try{new Intl.NumberFormat().formatRange({valueOf(){a.push('start');return NaN}},{valueOf(){a.push('end');throw 'end'}})}catch(e){a.push(e)} a.join(',')"
+            ),
+            "start,end,end"
         );
     }
 

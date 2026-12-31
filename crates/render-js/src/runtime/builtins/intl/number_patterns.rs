@@ -17,6 +17,7 @@ pub(super) struct Symbols {
     pub(super) percent: &'static str,
     pub(super) currency_decimal: &'static str,
     pub(super) currency_group: &'static str,
+    pub(super) approximately: &'static str,
 }
 
 #[derive(Clone, Copy)]
@@ -34,6 +35,8 @@ pub(super) struct LocaleData {
     currency: HashMap<&'static str, Currency>,
     currency_names: HashMap<(&'static str, &'static str), &'static str>,
     currency_units: HashMap<(&'static str, &'static str), &'static str>,
+    ranges: HashMap<&'static str, &'static str>,
+    plural_ranges: HashMap<(&'static str, &'static str), &'static str>,
 }
 
 static SECTIONS: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
@@ -63,6 +66,7 @@ fn parse_locale(text: &'static str) -> LocaleData {
                 percent,
                 currency_decimal,
                 currency_group,
+                approximately,
             ] => {
                 data.symbols.insert(
                     system,
@@ -73,8 +77,15 @@ fn parse_locale(text: &'static str) -> LocaleData {
                         percent,
                         currency_decimal,
                         currency_group,
+                        approximately,
                     },
                 );
+            }
+            ["R", system, pattern] => {
+                data.ranges.insert(system, pattern);
+            }
+            ["G", start, end, result] => {
+                data.plural_ranges.insert((start, end), result);
             }
             ["F", system, name, pattern] => {
                 data.formats.insert((system, name), pattern);
@@ -145,14 +156,35 @@ impl LocaleData {
                 percent: "%",
                 currency_decimal: "",
                 currency_group: "",
+                approximately: "~",
             });
         if numbering != "latn"
             && let Some(root) = data_for("root").symbols.get(numbering)
         {
             fallback.percent = root.percent;
             fallback.exponent = root.exponent;
+            if !root.approximately.is_empty() {
+                fallback.approximately = root.approximately;
+            }
         }
         fallback
+    }
+
+    pub(super) fn range_pattern(&self, locale: &str, numbering: &str) -> &'static str {
+        self.ranges
+            .get(numbering)
+            .or_else(|| self.ranges.get(unit_format::default_numbering(locale)))
+            .or_else(|| self.ranges.get("latn"))
+            .copied()
+            .unwrap_or("{0}–{1}")
+    }
+
+    /// LDML pluralRanges defaults to the end category when a pair is absent.
+    pub(super) fn range_category(&self, start: &'static str, end: &'static str) -> &'static str {
+        self.plural_ranges
+            .get(&(start, end))
+            .copied()
+            .unwrap_or(end)
     }
 
     pub(super) fn pattern(

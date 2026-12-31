@@ -1,9 +1,12 @@
 # CLDR JSON 48.0.0 and root.xml release-48; see unit_data.LICENSE and tools/generate-intl-number-data.py.
 L	root
-S	arab	NaN	∞	اس	٪؜		
-S	arabext	NaN	∞	×۱۰^	٪		
-S	latn	NaN	∞	E	%		
+S	arab	NaN	∞	اس	٪؜			~
+S	arabext	NaN	∞	×۱۰^	٪			~
+S	latn	NaN	∞	E	%			~
 L	en
+G	one	other	other
+G	other	one	other
+G	other	other	other
 F	latn	standard	¤#,##0.00
 F	latn	standard-alphaNextToNumber	¤ #,##0.00
 F	latn	accounting	¤#,##0.00;(¤#,##0.00)
@@ -106,9 +109,10 @@ Q	latn	long	13	one	00 trillion
 Q	latn	long	13	other	00 trillion
 Q	latn	long	14	one	000 trillion
 Q	latn	long	14	other	000 trillion
+R	latn	{0}–{1}
 F	latn	percent	#,##0%
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	Andorran Peseta
 M	ADP	one	Andorran peseta
 M	ADP	other	Andorran pesetas
@@ -1031,6 +1035,9 @@ K	ZWR	ZWR	ZWR	Zimbabwean Dollar (2008)
 M	ZWR	one	Zimbabwean dollar (2008)
 M	ZWR	other	Zimbabwean dollars (2008)
 L	en-GB
+G	one	other	other
+G	other	one	other
+G	other	other	other
 F	latn	standard	¤#,##0.00
 F	latn	standard-alphaNextToNumber	¤ #,##0.00
 F	latn	accounting	¤#,##0.00;(¤#,##0.00)
@@ -1133,9 +1140,10 @@ Q	latn	long	13	one	00 trillion
 Q	latn	long	13	other	00 trillion
 Q	latn	long	14	one	000 trillion
 Q	latn	long	14	other	000 trillion
+R	latn	{0}–{1}
 F	latn	percent	#,##0%
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	Andorran Peseta
 M	ADP	one	Andorran peseta
 M	ADP	other	Andorran pesetas
@@ -2058,6 +2066,9 @@ K	ZWR	ZWR	ZWR	Zimbabwean Dollar (2008)
 M	ZWR	one	Zimbabwean dollar (2008)
 M	ZWR	other	Zimbabwean dollars (2008)
 L	es
+G	one	other	other
+G	other	one	other
+G	other	other	other
 F	latn	standard	#,##0.00 ¤
 F	latn	standard-alphaNextToNumber	#,##0.00 ¤
 F	latn	accounting	#,##0.00 ¤
@@ -2135,9 +2146,10 @@ Q	latn	long	13	one	00 billones
 Q	latn	long	13	other	00 billones
 Q	latn	long	14	one	000 billones
 Q	latn	long	14	other	000 billones
+R	latn	{0}-{1}
 F	latn	percent	#,##0 %
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	peseta andorrana
 M	ADP	one	peseta andorrana
 M	ADP	other	pesetas andorranas
@@ -2955,6 +2967,9 @@ M	ZWG	other	oro zimbabuense
 K	ZWL	ZWL	ZWL	dólar zimbabuense
 M	ZWL	other	dólar zimbabuense
 L	de
+G	one	other	other
+G	other	one	one
+G	other	other	other
 F	latn	standard	#,##0.00 ¤
 F	latn	standard-alphaNextToNumber	#,##0.00 ¤
 F	latn	accounting	#,##0.00 ¤
@@ -3032,9 +3047,10 @@ Q	latn	long	13	one	00 Billionen
 Q	latn	long	13	other	00 Billionen
 Q	latn	long	14	one	000 Billionen
 Q	latn	long	14	other	000 Billionen
+R	latn	{0}–{1}
 F	latn	percent	#,##0 %
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			≈
 K	ADP	ADP	ADP	Andorranische Pesete
 M	ADP	one	Andorranische Pesete
 M	ADP	other	Andorranische Peseten
@@ -3857,6 +3873,7 @@ M	ZWL	other	Simbabwe-Dollar (2009)
 K	ZWR	ZWR	ZWR	Simbabwe-Dollar (2008)
 M	ZWR	other	Simbabwe-Dollar (2008)
 L	zh
+G	other	other	other
 F	hanidec	standard	¤#,##0.00
 F	hanidec	standard-alphaNextToNumber	¤ #,##0.00
 F	hanidec	accounting	¤#,##0.00;(¤#,##0.00)
@@ -3961,12 +3978,14 @@ Q	latn	long	11	other	0000亿
 Q	latn	long	12	other	0万亿
 Q	latn	long	13	other	00万亿
 Q	latn	long	14	other	000万亿
+R	hanidec	{0}-{1}
+R	latn	{0}-{1}
 F	hanidec	percent	#,##0%
 F	latn	percent	#,##0%
 F	hanidec	scientific	#E0
 F	latn	scientific	#E0
-S	hanidec	NaN	∞	E	%		
-S	latn	NaN	∞	E	%		
+S	hanidec	NaN	∞	E	%			~
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	安道尔比塞塔
 M	ADP	other	安道尔比塞塔
 K	AED	AED	AED	阿联酋迪拉姆
@@ -4582,6 +4601,7 @@ M	ZWL	other	津巴布韦元 (2009)
 K	ZWR	ZWR	ZWR	津巴布韦元 (2008)
 M	ZWR	other	津巴布韦元 (2008)
 L	zh-Hant
+G	other	other	other
 F	hanidec	standard	¤#,##0.00
 F	hanidec	standard-alphaNextToNumber	¤ #,##0.00
 F	hanidec	accounting	¤#,##0.00;(¤#,##0.00)
@@ -4686,12 +4706,14 @@ Q	latn	long	11	other	0000億
 Q	latn	long	12	other	0兆
 Q	latn	long	13	other	00兆
 Q	latn	long	14	other	000兆
+R	hanidec	{0}-{1}
+R	latn	{0}-{1}
 F	hanidec	percent	#,##0%
 F	latn	percent	#,##0%
 F	hanidec	scientific	#E0
 F	latn	scientific	#E0
-S	hanidec	非數值	∞	E	%		
-S	latn	非數值	∞	E	%		
+S	hanidec	非數值	∞	E	%			~
+S	latn	非數值	∞	E	%			~
 K	ADP	ADP	ADP	安道爾陪士特
 M	ADP	other	安道爾陪士特
 K	AED	AED	AED	阿拉伯聯合大公國迪爾汗
@@ -5301,6 +5323,15 @@ M	ZWL	other	辛巴威元 (2009)
 K	ZWR	ZWR	ZWR	辛巴威元 (2008)
 M	ZWR	other	辛巴威元 (2008)
 L	sr
+G	few	few	few
+G	few	one	one
+G	few	other	other
+G	one	few	few
+G	one	one	one
+G	one	other	other
+G	other	few	few
+G	other	one	one
+G	other	other	other
 F	latn	standard	#,##0.00 ¤
 F	latn	standard-alphaNextToNumber	#,##0.00 ¤
 F	latn	accounting	#,##0.00 ¤;(#,##0.00 ¤)
@@ -5402,9 +5433,10 @@ Q	latn	long	13	other	00 билиона
 Q	latn	long	14	few	000 билиона
 Q	latn	long	14	one	000 билион
 Q	latn	long	14	other	000 билиона
+R	latn	{0}–{1}
 F	latn	percent	#,##0%
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	Андорска пезета
 M	ADP	few	андорске пезете
 M	ADP	one	андорска пезета
@@ -6550,6 +6582,15 @@ M	ZWR	few	зимбабвејска долара (2008)
 M	ZWR	one	зимбабвејски долар (2008)
 M	ZWR	other	зимбабвејских долара (2008)
 L	sr-Latn
+G	few	few	few
+G	few	one	one
+G	few	other	other
+G	one	few	few
+G	one	one	one
+G	one	other	other
+G	other	few	few
+G	other	one	one
+G	other	other	other
 F	latn	standard	#,##0.00 ¤
 F	latn	standard-alphaNextToNumber	#,##0.00 ¤
 F	latn	accounting	#,##0.00 ¤;(#,##0.00 ¤)
@@ -6651,9 +6692,10 @@ Q	latn	long	13	other	00 biliona
 Q	latn	long	14	few	000 biliona
 Q	latn	long	14	one	000 bilion
 Q	latn	long	14	other	000 biliona
+R	latn	{0}–{1}
 F	latn	percent	#,##0%
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	Andorska pezeta
 M	ADP	few	andorske pezete
 M	ADP	one	andorska pezeta
@@ -7799,6 +7841,7 @@ M	ZWR	few	zimbabvejska dolara (2008)
 M	ZWR	one	zimbabvejski dolar (2008)
 M	ZWR	other	zimbabvejskih dolara (2008)
 L	ja
+G	other	other	other
 F	latn	standard	¤#,##0.00
 F	latn	standard-alphaNextToNumber	¤ #,##0.00
 F	latn	accounting	¤#,##0.00;(¤#,##0.00)
@@ -7871,9 +7914,10 @@ Q	latn	long	16	other	0京
 Q	latn	long	17	other	00京
 Q	latn	long	18	other	000京
 Q	latn	long	19	other	0000京
+R	latn	{0}～{1}
 F	latn	percent	#,##0%
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			約
 K	ADP	ADP	ADP	アンドラ ペセタ
 M	ADP	other	アンドラ ペセタ
 K	AED	AED	AED	アラブ首長国連邦ディルハム
@@ -8485,6 +8529,7 @@ M	ZWL	other	ジンバブエ ドル (2009)
 K	ZWR	ZWR	ZWR	シンバブエ ドル（2008）
 M	ZWR	other	シンバブエ ドル（2008）
 L	ko
+G	other	other	other
 F	latn	standard	¤#,##0.00
 F	latn	standard-alphaNextToNumber	¤ #,##0.00
 F	latn	accounting	¤#,##0.00;(¤#,##0.00)
@@ -8538,9 +8583,10 @@ Q	latn	long	11	other	0000억
 Q	latn	long	12	other	0조
 Q	latn	long	13	other	00조
 Q	latn	long	14	other	000조
+R	latn	{0}~{1}
 F	latn	percent	#,##0%
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	안도라 페세타
 M	ADP	other	안도라 페세타
 K	AED	AED	AED	아랍에미리트 디르함
@@ -9132,6 +9178,9 @@ M	ZWL	other	짐바브웨 달러 (2009)
 K	ZWR	ZWR	ZWR	짐바브웨 달러 (2008)
 M	ZWR	other	짐바브웨 달러 (2008)
 L	fr
+G	one	one	one
+G	one	other	other
+G	other	other	other
 F	latn	standard	#,##0.00 ¤
 F	latn	standard-alphaNextToNumber	#,##0.00 ¤
 F	latn	accounting	#,##0.00 ¤;(#,##0.00 ¤)
@@ -9209,9 +9258,10 @@ Q	latn	long	13	one	00 billion
 Q	latn	long	13	other	00 billions
 Q	latn	long	14	one	000 billion
 Q	latn	long	14	other	000 billions
+R	latn	{0}–{1}
 F	latn	percent	#,##0 %
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			≃
 K	ADP	ADP	ADP	peseta andorrane
 M	ADP	one	peseta andorrane
 M	ADP	other	pesetas andorranes
@@ -10063,6 +10113,22 @@ K	ZWR	ZWR	ZWR	dollar zimbabwéen (2008)
 M	ZWR	one	dollar zimbabwéen (2008)
 M	ZWR	other	dollars zimbabwéens (2008)
 L	ru
+G	few	few	few
+G	few	many	many
+G	few	one	one
+G	few	other	other
+G	many	few	few
+G	many	many	many
+G	many	one	one
+G	many	other	other
+G	one	few	few
+G	one	many	many
+G	one	one	one
+G	one	other	other
+G	other	few	few
+G	other	many	many
+G	other	one	one
+G	other	other	other
 F	latn	standard	#,##0.00 ¤
 F	latn	standard-alphaNextToNumber	#,##0.00 ¤
 F	latn	accounting	#,##0.00 ¤
@@ -10188,9 +10254,10 @@ Q	latn	long	14	few	000 триллиона
 Q	latn	long	14	many	000 триллионов
 Q	latn	long	14	one	000 триллион
 Q	latn	long	14	other	000 триллиона
+R	latn	{0}–{1}
 F	latn	percent	#,##0 %
 F	latn	scientific	#E0
-S	latn	не число	∞	E	%		
+S	latn	не число	∞	E	%			≈
 K	ADP	ADP	ADP	Андоррская песета
 M	ADP	few	андоррские песеты
 M	ADP	many	андоррских песет
@@ -11251,6 +11318,29 @@ M	ZWG	other	зимбабвийского золотого
 K	ZWL	ZWL	ZWL	Доллар Зимбабве (2009)
 M	ZWL	other	Доллар Зимбабве (2009)
 L	ar
+G	few	few	few
+G	few	many	many
+G	few	other	other
+G	many	few	few
+G	many	many	many
+G	many	other	other
+G	one	few	few
+G	one	many	many
+G	one	other	other
+G	one	two	other
+G	other	few	few
+G	other	many	many
+G	other	one	other
+G	other	other	other
+G	other	two	other
+G	two	few	few
+G	two	many	many
+G	two	other	other
+G	zero	few	few
+G	zero	many	many
+G	zero	one	zero
+G	zero	other	other
+G	zero	two	zero
 F	arab	standard	‏#,##0.00 ¤
 F	arab	accounting	‏#,##0.00 ¤
 U	arab	few	{0} {1}
@@ -11552,12 +11642,14 @@ Q	latn	long	14	one	000 ترليون
 Q	latn	long	14	other	000 ترليون
 Q	latn	long	14	two	000 ترليون
 Q	latn	long	14	zero	000 ترليون
+R	arab	{0}–{1}
+R	latn	{0}–{1}
 F	arab	percent	#,##0%
 F	latn	percent	#,##0%
 F	arab	scientific	#E0
 F	latn	scientific	#E0
-S	arab	ليس رقمًا	∞	أس	٪؜		
-S	latn	ليس رقمًا	∞	E	‎%‎		
+S	arab	ليس رقمًا	∞	أس	٪؜			~
+S	latn	ليس رقمًا	∞	E	‎%‎			~
 K	ADP	ADP	ADP	بيستا أندوري
 M	ADP	other	بيستا أندوري
 K	AED	د.إ.‏	د.إ.‏	درهم إماراتي
@@ -12178,6 +12270,9 @@ M	ZWG	zero	ذهب زيمبابوي
 K	ZWL	ZWL	ZWL	دولار زمبابوي 2009
 M	ZWL	other	دولار زمبابوي 2009
 L	hi
+G	one	one	one
+G	one	other	other
+G	other	other	other
 F	deva	standard	¤#,##,##0.00
 F	deva	standard-alphaNextToNumber	¤ #,##,##0.00
 F	deva	accounting	¤#,##,##0.00
@@ -12380,12 +12475,14 @@ Q	latn	long	13	one	000 खरब
 Q	latn	long	13	other	000 खरब
 Q	latn	long	14	one	0000 खरब
 Q	latn	long	14	other	0000 खरब
+R	deva	{0}–{1}
+R	latn	{0}–{1}
 F	deva	percent	#,##,##0%
 F	latn	percent	#,##,##0%
 F	deva	scientific	[#E0]
 F	latn	scientific	[#E0]
-S	deva	NaN	∞	E	%		
-S	latn	NaN	∞	E	%		
+S	deva	NaN	∞	E	%			~
+S	latn	NaN	∞	E	%			~
 K	AED	AED	AED	संयुक्त अरब अमीरात दिरहाम
 M	AED	other	संयुक्त अरब अमीरात दिरहाम
 K	AFA	AFA	AFA	अफगानी (1927–2002)
@@ -12780,6 +12877,7 @@ K	ZWG	ZWG	ZWG	ज़िंबाब्वियन गोल्ड
 M	ZWG	one	ज़िंबाब्वियन गोल्ड
 M	ZWG	other	ज़िंबाब्वियन गोल्ड
 L	id
+G	other	other	other
 F	latn	standard	¤#,##0.00
 F	latn	standard-alphaNextToNumber	¤ #,##0.00
 F	latn	accounting	¤#,##0.00
@@ -12833,9 +12931,10 @@ Q	latn	long	11	other	000 miliar
 Q	latn	long	12	other	0 triliun
 Q	latn	long	13	other	00 triliun
 Q	latn	long	14	other	000 triliun
+R	latn	{0}–{1}
 F	latn	percent	#,##0%
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	Peseta Andorra
 M	ADP	other	Peseta Andorra
 K	AED	AED	AED	Dirham Uni Emirat Arab
@@ -13439,6 +13538,9 @@ M	ZWL	other	Dolar Zimbabwe (2009)
 K	ZWR	ZWR	ZWR	Dolar Zimbabwe (2008)
 M	ZWR	other	Dolar Zimbabwe (2008)
 L	pt
+G	one	one	one
+G	one	other	other
+G	other	other	other
 F	latn	standard	¤ #,##0.00
 F	latn	standard-alphaNextToNumber	¤ #,##0.00
 F	latn	accounting	¤ #,##0.00
@@ -13516,9 +13618,10 @@ Q	latn	long	13	one	00 trilhão
 Q	latn	long	13	other	00 trilhões
 Q	latn	long	14	one	000 trilhão
 Q	latn	long	14	other	000 trilhões
+R	latn	{0}–{1}
 F	latn	percent	#,##0%
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	Peseta de Andorra
 M	ADP	one	Peseta de Andorra
 M	ADP	other	Pesetas de Andorra
@@ -14423,6 +14526,9 @@ K	ZWR	ZWR	ZWR	Dólar do Zimbábue (2008)
 M	ZWR	one	Dólar do Zimbábue (2008)
 M	ZWR	other	Dólares do Zimbábue (2008)
 L	it
+G	one	other	other
+G	other	one	one
+G	other	other	other
 F	latn	standard	#,##0.00 ¤
 F	latn	standard-alphaNextToNumber	#,##0.00 ¤
 F	latn	accounting	#,##0.00 ¤
@@ -14500,9 +14606,10 @@ Q	latn	long	13	one	00 mila miliardi
 Q	latn	long	13	other	00 mila miliardi
 Q	latn	long	14	one	000 mila miliardi
 Q	latn	long	14	other	000 mila miliardi
+R	latn	{0}-{1}
 F	latn	percent	#,##0%
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	peseta andorrana
 M	ADP	other	peseta andorrana
 K	AED	AED	AED	dirham degli Emirati Arabi Uniti
@@ -15221,6 +15328,9 @@ M	ZWG	other	Zimbabwe Gold
 K	ZWL	ZWL	ZWL	dollaro zimbabwiano (2009)
 M	ZWL	other	dollaro zimbabwiano (2009)
 L	en-IN
+G	one	other	other
+G	other	one	other
+G	other	other	other
 F	latn	standard	¤#,##,##0.00
 F	latn	standard-alphaNextToNumber	¤ #,##,##0.00
 F	latn	accounting	¤#,##0.00;(¤#,##0.00)
@@ -15323,9 +15433,10 @@ Q	latn	long	13	one	00 lakh crore
 Q	latn	long	13	other	00 lakh crore
 Q	latn	long	14	one	000 lakh crore
 Q	latn	long	14	other	000 lakh crore
+R	latn	{0}–{1}
 F	latn	percent	#,##,##0%
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	Andorran Peseta
 M	ADP	one	Andorran peseta
 M	ADP	other	Andorran pesetas
@@ -16248,6 +16359,9 @@ K	ZWR	ZWR	ZWR	Zimbabwean Dollar (2008)
 M	ZWR	one	Zimbabwean dollar (2008)
 M	ZWR	other	Zimbabwean dollars (2008)
 L	pt-PT
+G	one	one	one
+G	one	other	other
+G	other	other	other
 F	latn	standard	#,##0.00 ¤
 F	latn	standard-alphaNextToNumber	#,##0.00 ¤
 F	latn	accounting	#,##0.00 ¤;(#,##0.00 ¤)
@@ -16325,9 +16439,10 @@ Q	latn	long	13	one	00 biliões
 Q	latn	long	13	other	00 biliões
 Q	latn	long	14	one	000 biliões
 Q	latn	long	14	other	000 biliões
+R	latn	{0} - {1}
 F	latn	percent	#,##0%
 F	latn	scientific	#E0
-S	latn	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
 K	ADP	ADP	ADP	Peseta de Andorra
 M	ADP	one	Peseta de Andorra
 M	ADP	other	Pesetas de Andorra
@@ -17232,6 +17347,7 @@ K	ZWR	ZWR	ZWR	Dólar do Zimbábue (2008)
 M	ZWR	one	Dólar do Zimbábue (2008)
 M	ZWR	other	Dólares do Zimbábue (2008)
 L	th
+G	other	other	other
 F	latn	standard	¤#,##0.00
 F	latn	standard-alphaNextToNumber	¤ #,##0.00
 F	latn	accounting	¤#,##0.00;(¤#,##0.00)
@@ -17338,12 +17454,14 @@ Q	thai	long	11	other	0 แสนล้าน
 Q	thai	long	12	other	0 ล้านล้าน
 Q	thai	long	13	other	00 ล้านล้าน
 Q	thai	long	14	other	000 ล้านล้าน
+R	latn	{0}-{1}
+R	thai	{0}-{1}
 F	latn	percent	#,##0%
 F	thai	percent	#,##0%
 F	latn	scientific	#E0
 F	thai	scientific	#E0
-S	latn	NaN	∞	E	%		
-S	thai	NaN	∞	E	%		
+S	latn	NaN	∞	E	%			~
+S	thai	NaN	∞	E	%			~
 K	ADP	ADP	ADP	เปเซตาอันดอร์รา
 M	ADP	other	เปเซตาอันดอร์รา
 K	AED	AED	AED	เดอร์แฮมสหรัฐอาหรับเอมิเรตส์

@@ -379,7 +379,7 @@ impl Decimal {
     /// Parse an exact base-10 mathematical value, including decimal strings
     /// passed to Intl.NumberFormat. Never materialize unbounded exponents.
     pub(super) fn parse(text: &str) -> Option<Self> {
-        let text = text.trim();
+        let text = text.trim_matches(crate::runtime::builtins::string::is_js_whitespace);
         let (negative, text) = if let Some(rest) = text.strip_prefix('-') {
             (true, rest)
         } else {
@@ -394,13 +394,16 @@ impl Decimal {
         let (int, frac) = coefficient.split_once('.').unwrap_or((coefficient, ""));
         if int.is_empty() && frac.is_empty()
             || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
-            || int.len() + frac.len() > 512
-            || exponent.unsigned_abs() > 512
+            // Bound memory use by the engine's explicit BigInt-size budget.
+            // Exponents that cannot plausibly describe a finite Number are
+            // classified before parsing by ToIntlMathematicalValue.
+            || int.len().saturating_add(frac.len()) > crate::bigint::MAX_BITS as usize
+            || exponent.unsigned_abs() as usize > int.len().saturating_add(frac.len()).saturating_add(1024)
         {
             return None;
         }
         let digits = format!("{int}{frac}");
-        let point = i32::try_from(int.len()).ok()? + exponent;
+        let point = i32::try_from(int.len()).ok()?.checked_add(exponent)?;
         let (integer, fraction) = if point <= 0 {
             (
                 "0".to_owned(),
@@ -428,6 +431,21 @@ impl Decimal {
             fraction,
             negative,
         })
+    }
+
+    /// An existing `BigInt` already satisfies the engine's exact integer
+    /// size bound. Its decimal representation needs no binary64 conversion.
+    pub(super) fn from_bigint_text(text: String) -> Self {
+        let (negative, integer) = if let Some(rest) = text.strip_prefix('-') {
+            (true, rest.to_owned())
+        } else {
+            (false, text)
+        };
+        Self {
+            integer,
+            fraction: String::new(),
+            negative,
+        }
     }
 
     pub(super) fn from_number(value: f64) -> Option<Self> {

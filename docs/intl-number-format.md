@@ -5,8 +5,11 @@ binary floating-point magnitude by a power of ten. It supports the ECMA-402
 rounding modes, increments, significant/fraction digit selection, rounding
 priority, and trailing zero display. Percent, scientific, engineering, and
 compact notation shift the decimal point before rounding. The currently
-implemented decimal string parser has bounded coefficient/exponent sizes;
-there is no claim of unbounded string input.
+decimal string parser classifies overflow and underflow as specified by
+`ToIntlMathematicalValue`; finite decimal and radix-string coefficients are
+kept exact. Existing BigInt values retain their full exact digits. Input
+coefficient size remains bounded by the engine's explicit numeric-resource
+budget; no unbounded memory claim is made.
 
 Locale decimal, unit, and number-pattern data come from Unicode CLDR JSON
 48.0.0 and CLDR release-48 root.xml. Twenty locales with real data are included:
@@ -28,8 +31,17 @@ https://github.com/unicode-org/cldr/tree/release-48/common/main/root.xml.
 Normative rounding reference: https://tc39.es/ecma402/#sec-setnumberformatdigitoptions
 and https://tc39.es/ecma402/#sec-formatnumerictostring.
 
+Number ranges use the locale's actual CLDR range separator and approximate
+symbol, exact mathematical endpoints, and ordinary range parts with explicit
+startRange/endRange/shared source attribution. Identical formatted endpoints
+produce an approximate result; shared unit and currency-name grammar uses
+actual CLDR pluralRanges rules, so grammatical number elision in a standalone
+unit does not erase an endpoint of a range. The affix-collapse strategy is
+conservative and implementation-defined in ECMA-402; ICU-specific part source
+classification is not treated as normative. The added data is from
+cldr-core/supplemental/pluralRanges.json in CLDR JSON 48.0.0.
+
 The implementation is not claimed to provide every ECMA-402 capability:
-formatRange/formatRangeToParts and legacy optional constructor chaining are not
-part of this change. Remaining locale and pattern differences should be
-reported from actual official and independent-browser tests, not hidden by
-test exclusions.
+legacy optional constructor chaining is handled separately. Remaining locale
+and pattern differences should be reported from actual official and
+independent-browser tests, not hidden by test exclusions.
