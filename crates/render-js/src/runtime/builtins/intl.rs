@@ -58,6 +58,8 @@ use crate::{JsError, JsValue, ObjectId, PropertyDescriptor, Realm};
 use render_dom::Dom;
 
 use super::object::PropertyName;
+mod display_names;
+use display_names::{DisplayKind, DisplayOptions, DisplayStyle};
 mod list_format;
 mod locale;
 use list_format::{ListOptions, ListStyle, ListType};
@@ -75,6 +77,7 @@ pub(crate) enum IntlKind {
     Collator,
     Locale,
     ListFormat,
+    DisplayNames,
     DateTimeFormat,
     NumberFormat,
     PluralRules,
@@ -87,10 +90,11 @@ pub(crate) enum IntlKind {
 }
 
 impl IntlKind {
-    pub(crate) const CLASSES: [Self; 8] = [
+    pub(crate) const CLASSES: [Self; 9] = [
         Self::Collator,
         Self::Locale,
         Self::ListFormat,
+        Self::DisplayNames,
         Self::DateTimeFormat,
         Self::NumberFormat,
         Self::PluralRules,
@@ -103,6 +107,7 @@ impl IntlKind {
             Self::Collator => "Collator",
             Self::Locale => "Locale",
             Self::ListFormat => "ListFormat",
+            Self::DisplayNames => "DisplayNames",
             Self::DateTimeFormat => "DateTimeFormat",
             Self::NumberFormat => "NumberFormat",
             Self::PluralRules => "PluralRules",
@@ -125,6 +130,9 @@ pub(crate) enum IntlOp {
     ListFormat,
     ListFormatToParts,
     ListResolvedOptions,
+    DisplaySupportedLocalesOf,
+    DisplayOf,
+    DisplayResolvedOptions,
     LocaleMaximize,
     LocaleMinimize,
     SupportedLocalesOf,
@@ -161,6 +169,7 @@ pub(crate) enum IntlValue {
     },
     Locale(LocaleTag),
     ListFormat(ListOptions),
+    DisplayNames(DisplayOptions),
     NumberFormat(NumberFormatOptions),
     DateTimeFormat(DateTimeFormatOptions),
     PluralRules(PluralRulesOptions),
@@ -386,6 +395,33 @@ impl JsRuntime {
             IntlOp::ListResolvedOptions => {
                 let value = self.intl_receiver(receiver)?;
                 if !matches!(value, IntlValue::ListFormat(_)) {
+                    return Err(JsError::type_error("Illegal invocation"));
+                }
+                self.intl_resolved_options(&value)
+            }
+            IntlOp::DisplaySupportedLocalesOf => {
+                let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
+                let options = Self::intl_options_object(arguments.get(1))?;
+                self.intl_relative_validate_matcher(dom, &options)?;
+                let values: Vec<_> = locales
+                    .into_iter()
+                    .filter(|locale| display_names::match_locale(locale).is_some())
+                    .map(|locale| JsValue::String(locale.into()))
+                    .collect();
+                Ok(JsValue::Object(self.create_array_from_values(&values)?))
+            }
+            IntlOp::DisplayOf => {
+                let IntlValue::DisplayNames(options) = self.intl_receiver(receiver)? else {
+                    return Err(JsError::type_error("Illegal invocation"));
+                };
+                let code = self.intl_to_string(dom, arguments.first())?.to_lossy();
+                let result = display_names::display_name(&options, &code)
+                    .map_err(|()| self.range_error("Invalid display name code"))?;
+                Ok(result.map_or(JsValue::Undefined, |name| JsValue::String(name.into())))
+            }
+            IntlOp::DisplayResolvedOptions => {
+                let value = self.intl_receiver(receiver)?;
+                if !matches!(&value, IntlValue::DisplayNames(_)) {
                     return Err(JsError::type_error("Illegal invocation"));
                 }
                 self.intl_resolved_options(&value)
@@ -622,6 +658,9 @@ impl JsRuntime {
             let value = match kind {
                 IntlKind::ListFormat => {
                     IntlValue::ListFormat(runtime.intl_list_options(dom, locales, options)?)
+                }
+                IntlKind::DisplayNames => {
+                    IntlValue::DisplayNames(runtime.intl_display_options(dom, locales, options)?)
                 }
                 IntlKind::Locale => {
                     IntlValue::Locale(runtime.intl_locale_tag(dom, locales, options)?)
@@ -884,6 +923,54 @@ impl JsRuntime {
             locales.push(canonical);
         }
         Ok(())
+    }
+
+    fn intl_display_options(
+        &mut self,
+        dom: &mut Dom,
+        locales: Option<&JsValue>,
+        options: Option<&JsValue>,
+    ) -> Result<DisplayOptions, JsError> {
+        let locales = self.intl_canonicalize_locale_list(dom, locales)?;
+        let options = Self::intl_options_object(options)?;
+        self.intl_relative_validate_matcher(dom, &options)?;
+        let style = match self.intl_string_option(dom, &options, "style")? {
+            None => DisplayStyle::Long,
+            Some(v) => DisplayStyle::parse(&v)
+                .ok_or_else(|| self.range_error("Invalid DisplayNames style"))?,
+        };
+        let kind = match self.intl_string_option(dom, &options, "type")? {
+            None => return Err(JsError::type_error("DisplayNames type is required")),
+            Some(v) => DisplayKind::parse(&v)
+                .ok_or_else(|| self.range_error("Invalid DisplayNames type"))?,
+        };
+        let fallback_code = match self
+            .intl_string_option(dom, &options, "fallback")?
+            .as_deref()
+        {
+            None | Some("code") => true,
+            Some("none") => false,
+            _ => return Err(self.range_error("Invalid DisplayNames fallback")),
+        };
+        let dialect = match self
+            .intl_string_option(dom, &options, "languageDisplay")?
+            .as_deref()
+        {
+            None | Some("dialect") => true,
+            Some("standard") => false,
+            _ => return Err(self.range_error("Invalid DisplayNames languageDisplay")),
+        };
+        let locale = locales
+            .iter()
+            .find_map(|locale| display_names::match_locale(locale))
+            .unwrap_or_else(|| "en-US".to_owned());
+        Ok(DisplayOptions {
+            locale,
+            style,
+            kind,
+            fallback_code,
+            dialect,
+        })
     }
 
     fn intl_list_options(
@@ -1792,6 +1879,35 @@ impl JsRuntime {
                 set!("type", JsValue::String(options.kind.name().into()));
                 set!("style", JsValue::String(options.style.name().into()));
             }
+            IntlValue::DisplayNames(options) => {
+                set!("locale", JsValue::String(options.locale.clone().into()));
+                set!("style", JsValue::String(options.style.name().into()));
+                set!("type", JsValue::String(options.kind.name().into()));
+                set!(
+                    "fallback",
+                    JsValue::String(
+                        if options.fallback_code {
+                            "code"
+                        } else {
+                            "none"
+                        }
+                        .into()
+                    )
+                );
+                if options.kind == DisplayKind::Language {
+                    set!(
+                        "languageDisplay",
+                        JsValue::String(
+                            if options.dialect {
+                                "dialect"
+                            } else {
+                                "standard"
+                            }
+                            .into()
+                        )
+                    );
+                }
+            }
             IntlValue::Collator { locale } => {
                 set!("locale", JsValue::String(locale.clone().into()));
                 set!("usage", JsValue::String("sort".into()));
@@ -2295,7 +2411,11 @@ impl Realm {
             self.install_function_metadata(
                 constructor,
                 kind.name(),
-                usize::from(kind == IntlKind::Locale),
+                match kind {
+                    IntlKind::Locale => 1,
+                    IntlKind::DisplayNames => 2,
+                    _ => 0,
+                },
             );
             self.define_property(
                 constructor,
@@ -2314,6 +2434,8 @@ impl Realm {
                     constructor,
                     if kind == IntlKind::RelativeTimeFormat {
                         IntlOp::RelativeSupportedLocalesOf
+                    } else if kind == IntlKind::DisplayNames {
+                        IntlOp::DisplaySupportedLocalesOf
                     } else if kind == IntlKind::ListFormat {
                         IntlOp::ListSupportedLocalesOf
                     } else {
@@ -2348,6 +2470,15 @@ impl Realm {
 
     fn install_intl_members(&mut self, kind: IntlKind, prototype: ObjectId) {
         match kind {
+            IntlKind::DisplayNames => {
+                self.install_intl_method(prototype, IntlOp::DisplayOf, "of", 1);
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::DisplayResolvedOptions,
+                    "resolvedOptions",
+                    0,
+                );
+            }
             IntlKind::ListFormat => {
                 self.install_intl_method(prototype, IntlOp::ListFormat, "format", 1);
                 self.install_intl_method(prototype, IntlOp::ListFormatToParts, "formatToParts", 1);
@@ -2985,6 +3116,52 @@ mod tests {
         assert_eq!(
             ok("Intl.ListFormat.supportedLocalesOf(['en','es','zh'], 7).join(',')"),
             "en,es,zh"
+        );
+    }
+
+    #[test]
+    fn display_names_real_locale_data_and_option_semantics() {
+        assert_eq!(
+            ok("new Intl.DisplayNames('zh-CN',{type:'region'}).of('US')"),
+            "美国"
+        );
+        assert_eq!(
+            ok("new Intl.DisplayNames('en',{type:'language'}).of('en-GB')"),
+            "British English"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.DisplayNames('en',{type:'language',languageDisplay:'standard'}).of('en-GB')"
+            ),
+            "English (United Kingdom)"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.DisplayNames('fr',{type:'currency',fallback:'none'}).of('ZZZ') === undefined"
+            ),
+            "true"
+        );
+        assert_eq!(
+            error_name("new Intl.DisplayNames('en',{type:'script'}).of('zz')"),
+            "RangeError"
+        );
+        assert_eq!(
+            error_name("Intl.DisplayNames('en',{type:'region'})"),
+            "TypeError"
+        );
+        assert_eq!(
+            error_name("Intl.DisplayNames.prototype.of.call({},'US')"),
+            "TypeError"
+        );
+        assert_eq!(
+            ok(
+                "Reflect.ownKeys(new Intl.DisplayNames('en',{type:'region'}).resolvedOptions()).join(',')"
+            ),
+            "locale,style,type,fallback"
+        );
+        assert_eq!(
+            ok("Intl.DisplayNames.supportedLocalesOf(['en-GB','zh-TW','zzzzz']).join(',')"),
+            "en-GB,zh-TW"
         );
     }
 
