@@ -116,6 +116,18 @@ pub struct HeadlessOptions {
     pub proxy: Option<String>,
     /// Retain the serialized DOM in the report.
     pub dump_dom: bool,
+    /// Offscreen WPT comparison capture, using an explicit loopback-only proxy.
+    /// Ordinary headless settlement and health format are unchanged.
+    pub wpt_reftest: bool,
+    /// Optional unique DOM result node written by the standard WPT vendor
+    /// reporter after the real harness completion callback.
+    pub wpt_harness_report: Option<String>,
+}
+
+impl HeadlessOptions {
+    fn wpt_audit(&self) -> bool {
+        self.wpt_reftest || self.wpt_harness_report.is_some()
+    }
 }
 
 impl Default for HeadlessOptions {
@@ -128,6 +140,8 @@ impl Default for HeadlessOptions {
             wait: Duration::from_secs(10),
             proxy: None,
             dump_dom: false,
+            wpt_reftest: false,
+            wpt_harness_report: None,
         }
     }
 }
@@ -185,6 +199,19 @@ pub struct HeadlessReport {
     pub geometry: Vec<HeadlessGeometry>,
     /// Serialized DOM when [`HeadlessOptions::dump_dom`] was set.
     pub dom_html: Option<String>,
+    /// Strict audit-only evidence. An ordinary headless health object retains
+    /// exactly its existing fields.
+    pub reftest_evidence: Option<ReftestEvidence>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReftestEvidence {
+    pub harness: bool,
+    pub rendered_event_dispatched: bool,
+    pub waiting: bool,
+    pub diagnostics: usize,
+    pub document_errors: usize,
+    pub blocked_file_fonts: usize,
 }
 
 impl HeadlessReport {
@@ -254,7 +281,24 @@ impl HeadlessReport {
                 item.height,
             );
         }
-        json.push_str("]}");
+        json.push(']');
+        if let Some(evidence) = &self.reftest_evidence {
+            let _ = write!(
+                json,
+                ",\"{}\":{{\"rendered_event_dispatched\":{},\"waiting\":{},\"diagnostics\":{},\"document_errors\":{},\"blocked_file_fonts\":{}}}",
+                if evidence.harness {
+                    "testharness_evidence"
+                } else {
+                    "reftest_evidence"
+                },
+                evidence.rendered_event_dispatched,
+                evidence.waiting,
+                evidence.diagnostics,
+                evidence.document_errors,
+                evidence.blocked_file_fonts
+            );
+        }
+        json.push('}');
         json
     }
 }
@@ -393,6 +437,7 @@ struct HeadlessSession {
     initial_script_scan_done: bool,
     dom_content_loaded: bool,
     load_fired: bool,
+    reftest_rendered_event_dispatched: bool,
     styles_pending: bool,
     scripts_pending: bool,
     images_pending: bool,
@@ -430,6 +475,32 @@ impl HeadlessSession {
         }
         if !options.device_scale.is_finite() || options.device_scale <= 0.0 {
             return Err("device scale must be a positive finite number".to_owned());
+        }
+        if options.wpt_audit() {
+            if let Some(id) = options.wpt_harness_report.as_deref()
+                && (options.wpt_reftest
+                    || id.is_empty()
+                    || id.len() > 96
+                    || !id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'))
+            {
+                return Err("invalid audit reporter id or incompatible capture mode".to_owned());
+            }
+            // All page requests (including redirected requests) traverse the
+            // explicit local audit server rather than the host network.
+            // The server rejects absolute requests to every other origin.
+            let port = options
+                .url
+                .port()
+                .ok_or("reftest requires a loopback port")?;
+            let proxy = format!("http://127.0.0.1:{port}");
+            if options.url.scheme() != "http"
+                || options.url.host_str() != Some("127.0.0.1")
+                || options.proxy.as_deref() != Some(proxy.as_str())
+            {
+                return Err("reftest requires the explicit same-origin loopback proxy".to_owned());
+            }
         }
         let transport = build_transport(options.proxy.as_deref())?;
         let mut cookies = CookieJar::default();
@@ -478,7 +549,11 @@ impl HeadlessSession {
             .install_device_pixel_ratio(f64::from(options.device_scale));
         let now = Instant::now();
         let wait = options.wait;
-        let font_loader = Arc::new(DocumentFontLoader::new());
+        let font_loader = Arc::new(if options.wpt_audit() {
+            DocumentFontLoader::network_only()
+        } else {
+            DocumentFontLoader::new()
+        });
         let geometry_host = crate::geometry::GeometryHandle::new(
             Arc::clone(&fonts),
             crate::geometry::GeometryContext {
@@ -527,6 +602,7 @@ impl HeadlessSession {
             initial_script_scan_done: false,
             dom_content_loaded: false,
             load_fired: false,
+            reftest_rendered_event_dispatched: false,
             styles_pending: true,
             scripts_pending: true,
             images_pending: true,
@@ -604,6 +680,14 @@ impl HeadlessSession {
             }
             self.last_render = output;
             activity |= self.advance_ready_state();
+            match self.audit_checkpoint()? {
+                Some(true) => {
+                    timed_out = false;
+                    break;
+                }
+                Some(false) => continue,
+                None => {}
+            }
             if activity {
                 continue;
             }
@@ -612,34 +696,77 @@ impl HeadlessSession {
             if now >= self.deadline {
                 break;
             }
-            let remaining = self.deadline.saturating_duration_since(now);
-            let elapsed = self.document_started_at.elapsed();
-            let mut wake: Option<Duration> = None;
-            if let Some(next) = self.page.next_wake_deadline() {
-                let delay = next.saturating_sub(elapsed);
-                if delay <= remaining {
-                    wake = Some(delay);
-                }
-            }
-            if let Some(delay) = self.meta_refresh_wait()
-                && delay <= remaining
-            {
-                wake = Some(wake.map_or(delay, |current| current.min(delay)));
-            }
-            if !self.fetch_queue.active.is_empty() {
-                self.service_page_fetches(wake.unwrap_or(remaining));
+            if self.wait_for_settle_work(now) {
                 continue;
             }
-            if let Some(delay) = wake {
-                std::thread::sleep(delay.min(MAX_TIMER_SLEEP));
-                continue;
+            // A wait class with no runnable work is an incomplete reftest,
+            // not a settled blank page. Leave timed_out true in that case.
+            if !self.options.wpt_audit() {
+                timed_out = false;
             }
-            timed_out = false;
             break;
         }
 
+        self.finish_report(timed_out)
+    }
+
+    /// True means resources or timers provided another settle turn.
+    fn wait_for_settle_work(&mut self, now: Instant) -> bool {
+        let remaining = self.deadline.saturating_duration_since(now);
+        let elapsed = self.document_started_at.elapsed();
+        let mut wake: Option<Duration> = None;
+        if let Some(next) = self.page.next_wake_deadline() {
+            let delay = next.saturating_sub(elapsed);
+            if delay <= remaining {
+                wake = Some(delay);
+            }
+        }
+        if let Some(delay) = self.meta_refresh_wait()
+            && delay <= remaining
+        {
+            wake = Some(wake.map_or(delay, |current| current.min(delay)));
+        }
+        if !self.fetch_queue.active.is_empty() {
+            self.service_page_fetches(wake.unwrap_or(remaining));
+            return true;
+        }
+        if let Some(delay) = wake {
+            std::thread::sleep(delay.min(MAX_TIMER_SLEEP));
+            return true;
+        }
+        false
+    }
+
+    /// Some(true) is a complete audit checkpoint; Some(false) means that
+    /// the `TestRendered` event was enqueued and needs another page turn.
+    fn audit_checkpoint(&mut self) -> Result<Option<bool>, String> {
+        if !self.options.wpt_audit() || !self.reftest_painted_and_loaded() {
+            return Ok(None);
+        }
+        if self.options.wpt_harness_report.is_some() {
+            return Ok(self.wpt_harness_report_present().then_some(true));
+        }
+        if !self.reftest_waiting() {
+            return Ok(Some(true));
+        }
+        if !self.reftest_rendered_event_dispatched {
+            let root = self.reftest_root().ok_or("missing reftest document root")?;
+            self.page
+                .queue_dom_event(PageDomEvent::new(root, "TestRendered").bubbles(true))
+                .map_err(|error| format!("could not dispatch TestRendered: {error}"))?;
+            self.reftest_rendered_event_dispatched = true;
+            return Ok(Some(false));
+        }
+        Ok(None)
+    }
+
+    fn finish_report(mut self, mut timed_out: bool) -> Result<HeadlessReport, String> {
         self.fetch_queue = PageFetchQueue::default();
         self.finish_rendering(timed_out)?;
+        if self.options.wpt_audit() && (!self.reftest_painted_and_loaded() || self.audit_waiting())
+        {
+            timed_out = true;
+        }
         let output = self
             .last_render
             .take()
@@ -647,6 +774,24 @@ impl HeadlessSession {
         let elapsed = self.created_at.elapsed();
         self.debug_final_replay(&output, timed_out);
         let health = self.health(&output, elapsed, timed_out);
+        let reftest_evidence = self.options.wpt_audit().then(|| {
+            let d = &output.diagnostics;
+            ReftestEvidence {
+                harness: self.options.wpt_harness_report.is_some(),
+                rendered_event_dispatched: self.reftest_rendered_event_dispatched,
+                waiting: self.audit_waiting(),
+                diagnostics: d.document.len()
+                    + d.style_sheets.len()
+                    + d.computed_styles.len()
+                    + d.formatting.len()
+                    + d.layout.len()
+                    + d.display_list.len()
+                    + d.raster.len()
+                    + d.inline_svg.len(),
+                document_errors: self.page.document().html_errors().len(),
+                blocked_file_fonts: self.font_loader.blocked_file_sources(),
+            }
+        });
         let dom_html = self.options.dump_dom.then(|| {
             let dom = self.page.document().dom();
             render_core::html::serialize_html_node(dom, dom.document())
@@ -656,7 +801,74 @@ impl HeadlessSession {
             surface: output.raster.surface,
             geometry: self.geometry_json(),
             dom_html,
+            reftest_evidence,
         })
+    }
+
+    fn reftest_root(&self) -> Option<NodeId> {
+        let dom = self.page.document().dom();
+        dom.children(dom.document())?.iter().copied().find(|node| {
+            matches!(dom.node(*node).map(render_core::dom::Node::kind),
+                Some(NodeKind::Element(element)) if element.local_name == "html")
+        })
+    }
+
+    fn reftest_waiting(&self) -> bool {
+        self.reftest_root().is_some_and(|root| {
+            self.page
+                .document()
+                .dom()
+                .attribute(root, "class")
+                .ok()
+                .flatten()
+                .is_some_and(|classes| {
+                    classes
+                        .split_ascii_whitespace()
+                        .any(|c| c == "reftest-wait")
+                })
+        })
+    }
+
+    fn audit_waiting(&self) -> bool {
+        if self.options.wpt_reftest {
+            self.reftest_waiting()
+        } else {
+            !self.wpt_harness_report_present()
+        }
+    }
+
+    fn wpt_harness_report_present(&self) -> bool {
+        let Some(id) = self.options.wpt_harness_report.as_deref() else {
+            return false;
+        };
+        let dom = self.page.document().dom();
+        let mut nodes = vec![dom.document()];
+        while let Some(node) = nodes.pop() {
+            if dom.attribute(node, "id").ok().flatten() == Some(id) {
+                return true;
+            }
+            if let Some(children) = dom.children(node) {
+                nodes.extend(children.iter().copied());
+            }
+        }
+        false
+    }
+
+    fn reftest_painted_and_loaded(&self) -> bool {
+        self.reftest_root().is_some()
+            && self.page.runtime().document_ready_state() == DocumentReadyState::Complete
+            && self.load_fired
+            && !self.styles_pending
+            && !self.scripts_pending
+            && !self.images_pending
+            && !self.fonts_pending
+            && !self.page.has_pending_immediate_work()
+            && self.page.pending_module_load_queue_empty()
+            && self.fetch_queue.active.is_empty()
+            && self.fetch_queue.waiting.is_empty()
+            && !self.needs_render
+            && self.last_render.is_some()
+            && self.rendered_revision == Some(self.page.document().dom().revision().as_u64())
     }
 
     /// Apply the resources the last frame discovered and re-render until a
@@ -684,7 +896,7 @@ impl HeadlessSession {
             }
             self.last_render = output;
             let mut page_activity = false;
-            if !timed_out {
+            if !timed_out && !self.options.wpt_audit() {
                 page_activity |= self.advance_ready_state();
                 page_activity |= self.run_page_turns(8);
                 self.sync_cookies();
@@ -851,6 +1063,11 @@ impl HeadlessSession {
     }
 
     fn navigate(&mut self, load: &DocumentLoad) -> Result<(), String> {
+        if self.options.wpt_audit() {
+            // Reftest and harness documents are compared at their own URLs, not after
+            // script navigates elsewhere; file navigation is never permitted.
+            return Err("WPT audit requested another document navigation".to_owned());
+        }
         if self.navigations >= MAX_NAVIGATIONS {
             if !self.navigation_limit_reached {
                 eprintln!("render-headless: navigation limit {MAX_NAVIGATIONS} reached");

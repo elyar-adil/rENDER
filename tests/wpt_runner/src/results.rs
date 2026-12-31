@@ -635,7 +635,7 @@ impl FileResult {
         })
     }
 
-    fn to_json(&self) -> Json {
+    pub fn to_json(&self) -> Json {
         Json::Object(vec![
             ("path".into(), Json::Str(self.path.clone())),
             ("area".into(), Json::Str(self.area.clone())),

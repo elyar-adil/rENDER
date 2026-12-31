@@ -33,6 +33,12 @@ path = "src/lib.rs"
 name = "wpt-runner"
 path = "src/bin/wpt_runner.rs"
 
+[[bin]]
+name = "wpt-manifest-case"
+path = "src/bin/wpt_manifest_case.rs"
+required-features = ["engine"]
+
+
 # Intentionally zero dependencies. Every requirement here - walking a
 # directory tree, reading UTF-8 text, tokenising HTML and JavaScript closely
 # enough to classify a test, and emitting JSON - is met by `std`. A JSON
