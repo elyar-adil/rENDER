@@ -8617,6 +8617,114 @@ fn object_set_prototype_of_changes_lookup_and_rejects_cycles() {
 }
 
 #[test]
+fn for_of_arrays_are_live_and_observe_accessor_mutation_and_errors() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime.execute(&mut parsed.dom, r"
+        let added=[1], grown=[];
+        for (let x of added) { grown.push(x); if(x===1) added.push(2); }
+        let short=[1,2,3], truncated=[];
+        for (let x of short) { truncated.push(x); short.length=1; }
+        let observed=[1,2], gets=[];
+        Object.defineProperty(observed,'0',{get(){observed.length=1; return 7;}});
+        for(let x of observed) gets.push(x);
+        let thrown=[1,2], errors=[];
+        Object.defineProperty(thrown,'1',{get(){throw new RangeError('x')}});
+        try {for(let x of thrown) errors.push(x)} catch(e){errors.push(e.name)}
+        let changed=[1,2,3], latest=[];
+        for(let x of changed) {latest.push(String(x)); if(x===1){changed[1]=9; delete changed[2]}}
+        [grown.join('|'),truncated.join('|'),gets.join('|'),errors.join('|'),latest.join('|')].join(';')
+    ").expect("live array iteration");
+    assert_eq!(
+        outcome.value,
+        JsValue::String("1|2;1;7;1|RangeError;1|9|undefined".into())
+    );
+}
+
+#[test]
+fn for_of_observes_actual_iterator_and_close_and_rejects_missing_method() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        let a=[1,2], calls=[];
+        a[Symbol.iterator]=function(){
+            calls.push('iterator');
+            return {
+                next(){calls.push('next');return {value:9,done:false}},
+                return(){calls.push('return');return {done:true}}
+            };
+        };
+        for(let x of a){calls.push(x);break}
+        a[Symbol.iterator]=undefined;
+        try {for(let x of a){};calls.push('bad')} catch(e){calls.push(e.name)}
+        a[Symbol.iterator]=3;
+        try {for(let x of a){};calls.push('bad')} catch(e){calls.push(e.name)}
+        calls.join('|')
+    ",
+        )
+        .expect("iterator contract and close");
+    assert_eq!(
+        outcome.value,
+        JsValue::String("iterator|next|9|return|TypeError|TypeError".into())
+    );
+}
+
+#[test]
+fn string_iteration_and_spread_destructuring_use_real_iterator_protocol() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime.execute(&mut parsed.dom, r"
+        let astral=[];for(let x of 'a😀b') astral.push(x.length);
+        let original=String.prototype[Symbol.iterator];
+        let receiver, calls=[];
+        Object.defineProperty(String.prototype,Symbol.iterator,{
+            get:function(){'use strict';receiver=typeof this;return function(){'use strict';
+                let i=0;return {next(){return i<2 ? {value:9-i++,done:false}:{done:true}},
+                    return(){calls.push('close');return {done:true}}};
+            }}, configurable:true
+        });
+        let values=[];for(let x of 'ab')values.push(x);
+        let spread=[...'ab'];let [first]='ab';
+        let collected=[...new Set('ab')];
+        function* g(){yield* 'ab'}
+        let delegated=[...g()];
+        Object.defineProperty(String.prototype,Symbol.iterator,{value:original,writable:true,configurable:true});
+        [astral.join('|'),receiver,values.join('|'),spread.join('|'),first,collected.join('|'),delegated.join('|'),calls.join('|')].join(';')
+    ").expect("String iterator override across consumers");
+    assert_eq!(
+        outcome.value,
+        JsValue::String("1|2|1;string;9|8;9|8;9;9|8;9|8;close".into())
+    );
+}
+
+#[test]
+fn live_array_iterator_advances_before_reentrant_get_and_needs_no_huge_snapshot() {
+    let mut parsed = parse_document("<!doctype html><p></p>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+        let a=[1,2], it=a.values(), nested;
+        Object.defineProperty(a,'0',{get(){nested=it.next().value;return 7;}});
+        let first=it.next().value;let done=it.next().done;
+        let big=Array.prototype.values.call({length:1000000000000,0:'first'}), seen;
+        for(let x of big){seen=x;break}
+        let b=[1,2],proto=Object.getPrototypeOf(b.values()),original=proto.next, next;
+        proto.next=function(){return {value:11,done:false}};
+        for(let x of b){next=x;break}
+        proto.next=original;
+        [first,nested,done,seen,next].join('|')
+    ",
+        )
+        .expect("live intrinsic iterator");
+    assert_eq!(outcome.value, JsValue::String("7|2|true|first|11".into()));
+}
+
+#[test]
 fn intrinsic_callable_metadata_precedes_remaining_own_properties() {
     let mut parsed = parse_document("<!doctype html><p></p>");
     let mut runtime = JsRuntime::new(&parsed.dom);
@@ -11132,4 +11240,38 @@ fn math_f16round_preserves_signed_zero_and_rounds_ties_to_even() {
         ",
     );
     assert_eq!(value, JsValue::Boolean(true));
+}
+
+/// Nested top-level blocks must not discard their outer iterator's transient
+/// GC roots: a real collection runs while neither the `ArrayIterator` nor its
+/// target has a binding available to the mark phase.
+#[test]
+fn top_level_nested_for_of_preserves_iterator_across_collection() {
+    let mut parsed = parse_document("<body>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime
+        .execute(&mut parsed.dom, "var seen = [];")
+        .expect("initialize");
+    let garbage = runtime.realm.create_object(None);
+    runtime.gc_threshold_objects = runtime.realm.object_count() + 12;
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r"
+            for (const x of [11,22,33]) {
+                for (let i = 0; i < 200; ++i) {
+                    let tmp = {i};
+                    tmp.i;
+                }
+                seen.push(x);
+            }
+            seen.join('|');
+            ",
+        )
+        .expect("outer iterator survives collection");
+    assert_eq!(outcome.value, JsValue::String("11|22|33".into()));
+    assert!(
+        runtime.realm.object(garbage).is_none(),
+        "collection occurred"
+    );
 }

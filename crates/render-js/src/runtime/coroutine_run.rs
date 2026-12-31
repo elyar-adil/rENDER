@@ -1450,21 +1450,14 @@ impl JsRuntime {
 
     // ------------------------------------------------------------------ yield*
 
-    /// The iterator `yield*`/`for…of` steps through. Strings are iterated as
-    /// code points by materialising them first.
+    /// The actual iterator record for yield* and coroutine for-of, including
+    /// the intrinsic lazy code-point String iterator or a user override.
     pub(super) fn delegate_iterator(
         &mut self,
         dom: &mut Dom,
         value: &JsValue,
     ) -> Result<(ObjectId, ObjectId), JsError> {
-        let source = match value {
-            JsValue::String(_) => {
-                let items = self.iterate_values(dom, value)?;
-                JsValue::Object(self.create_array_from_values(&items)?)
-            }
-            other => other.clone(),
-        };
-        match self.get_iterator(dom, &source)? {
+        match self.get_iterator(dom, value)? {
             Some(pair) => Ok(pair),
             None => Err(JsError::type_error(format!(
                 "{} is not iterable",

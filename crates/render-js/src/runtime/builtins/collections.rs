@@ -289,14 +289,6 @@ impl JsRuntime {
         adder: ObjectId,
         iterable: &JsValue,
     ) -> Result<(), JsError> {
-        if let JsValue::String(_) = iterable {
-            // A string's code points come from its built-in iterator, which nothing
-            // else can observe, so they are gathered before the adder runs.
-            for item in self.iterate_values(dom, iterable)? {
-                self.add_entry(dom, collection, kind, adder, item)?;
-            }
-            return Ok(());
-        }
         let Some((iterator, next)) = self.get_iterator(dom, iterable)? else {
             return Err(JsError::type_error(format!(
                 "{} is not iterable",
@@ -398,18 +390,6 @@ impl JsRuntime {
         callback: ObjectId,
     ) -> Result<Groups, JsError> {
         let mut groups: Groups = Vec::new();
-        if let JsValue::String(_) = items {
-            for (index, value) in self.iterate_values(dom, items)?.into_iter().enumerate() {
-                let key = self.call_with_this(
-                    dom,
-                    callback,
-                    &[value.clone(), JsValue::Number(index as f64)],
-                    JsValue::Undefined,
-                )?;
-                self.add_to_group(&mut groups, key, value);
-            }
-            return Ok(groups);
-        }
         let Some((iterator, next)) = self.get_iterator(dom, items)? else {
             return Err(JsError::type_error(format!(
                 "{} is not iterable",

@@ -931,6 +931,19 @@ impl JsRuntime {
         dom: &mut Dom,
         receiver: ObjectId,
     ) -> Result<JsValue, JsError> {
+        match self.advance_array_iterator(dom, receiver)? {
+            Some(value) => self.iterator_result(value, false),
+            None => self.iterator_result(JsValue::Undefined, true),
+        }
+    }
+
+    /// The exact intrinsic step, also used by the internal iterator record
+    /// path when the actual next method remains ArrayIteratorPrototype.next.
+    pub(in crate::runtime) fn advance_array_iterator(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+    ) -> Result<Option<JsValue>, JsError> {
         let Some(ObjectHost::ArrayIterator {
             target,
             index,
@@ -940,38 +953,75 @@ impl JsRuntime {
             return Err(JsError::type_error("incompatible array iterator receiver"));
         };
         let Some(target) = target else {
-            return self.iterator_result(JsValue::Undefined, true);
+            return Ok(None);
         };
-        let length = if matches!(
-            self.realm.host_ref(target),
-            Some(ObjectHost::TypedArray { .. })
-        ) {
-            let (_, _, _, current) = self.typed_array_parts(target)?;
-            current.ok_or_else(|| {
-                JsError::type_error("typed array is out of bounds of its resized ArrayBuffer")
-            })?
-        } else {
-            self.array_like_length(dom, target)?
-        };
-        if index >= length {
-            if let Some(ObjectHost::ArrayIterator { target, .. }) = self.realm.host_mut(receiver) {
-                *target = None;
+        // Actual Array hosts always have their own non-accessor numeric
+        // length. An own dense data element also answers [[Get]] outright.
+        // Re-read both on *every* step, since the body can mutate either.
+        // Holes, sparse elements, accessors, and Proxy receivers use the
+        // ordinary path below; never assume that a prototype is unchanged.
+        if matches!(self.realm.host_ref(target), Some(ObjectHost::Array))
+            && view == ArrayView::Values
+        {
+            let length = self.array_length(target)? as usize;
+            if index >= length {
+                self.consume_step()?; // length [[Get]]
+                if let Some(ObjectHost::ArrayIterator { target, .. }) =
+                    self.realm.host_mut(receiver)
+                {
+                    *target = None;
+                }
+                return Ok(None);
             }
-            return self.iterator_result(JsValue::Undefined, true);
-        }
-        let value = match view {
-            ArrayView::Keys => index_number(index),
-            ArrayView::Values => self.array_iterator_element(dom, target, index)?,
-            ArrayView::Entries => {
-                let element = self.array_iterator_element(dom, target, index)?;
-                let pair = self.create_array_from_values(&[index_number(index), element])?;
-                JsValue::Object(pair)
+            if let Some(value) = self.realm.dense_array_data(target, index) {
+                self.consume_step()?; // length [[Get]]
+                if let Some(ObjectHost::ArrayIterator { index: next, .. }) =
+                    self.realm.host_mut(receiver)
+                {
+                    *next = index + 1;
+                }
+                self.consume_step()?; // element [[Get]]
+                return Ok(Some(value));
             }
-        };
-        if let Some(ObjectHost::ArrayIterator { index: next, .. }) = self.realm.host_mut(receiver) {
-            *next = index + 1;
         }
-        self.iterator_result(value, false)
+        self.with_transient_roots(&[receiver, target], |runtime| {
+            let length = if matches!(runtime.realm.host_ref(target), Some(ObjectHost::TypedArray { .. })) {
+                let (_, _, _, current) = runtime.typed_array_parts(target)?;
+                current.ok_or_else(|| JsError::type_error("typed array is out of bounds of its resized ArrayBuffer"))?
+            } else {
+                // LengthOfArrayLike, not a materialization limit: a large sparse
+                // array-like can be iterated and broken out of after one item.
+                let value = runtime.get_member(dom, target, "length")?;
+                runtime.pin_value(&value);
+                let length = runtime.to_length_value(dom, &value)?;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss,
+                    reason = "ToLength produces a nonnegative safe integer; iteration itself does not allocate by length")]
+                { length as usize }
+            };
+            if index >= length {
+                if let Some(ObjectHost::ArrayIterator { target, .. }) = runtime.realm.host_mut(receiver) {
+                    *target = None;
+                }
+                return Ok(None);
+            }
+            // ECMA-262 23.1.5.2.1 advances the index before the observable
+            // element Get; a reentrant next() inside an accessor sees the next
+            // index, not the one currently being read.
+            if let Some(ObjectHost::ArrayIterator { index: next, .. }) = runtime.realm.host_mut(receiver) {
+                *next = index + 1;
+            }
+            let value = match view {
+                ArrayView::Keys => index_number(index),
+                ArrayView::Values => runtime.array_iterator_element(dom, target, index)?,
+                ArrayView::Entries => {
+                    let element = runtime.array_iterator_element(dom, target, index)?;
+                    runtime.pin_value(&element);
+                    let pair = runtime.create_array_from_values(&[index_number(index), element])?;
+                    JsValue::Object(pair)
+                }
+            };
+            Ok(Some(value))
+        })
     }
 
     /// The element an array iterator reads at `index`: [[Get]] for a typed array
