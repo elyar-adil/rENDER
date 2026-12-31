@@ -883,7 +883,13 @@ impl<'a> Solver<'a> {
                             line_y - outer.origin.y,
                         );
                     }
-                    if line_x > line_left && line_x + outer.size.width > line_right {
+                    // Atomic boxes offer a normal soft wrap opportunity
+                    // before themselves, except where the surrounding inline
+                    // context disables wrapping (e.g. horizontal chip strips).
+                    if atom.line_breaking.wrap
+                        && line_x > line_left
+                        && line_x + outer.size.width > line_right
+                    {
                         self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
                         line_y += self.align_inline_line(
                             &line_items,
@@ -1572,6 +1578,19 @@ impl<'a> Solver<'a> {
     /// line-break settings other than anywhere", and §5.2's `anywhere`
     /// disregards what `word-break` mandates. Returning one value keeps that
     /// relationship in one place instead of in the line filler.
+    /// An atomic inline is one item in its parent's line; its own
+    /// white-space controls its contents, not breaks around the outer box.
+    fn atomic_line_break_options(
+        &self,
+        source: Option<NodeId>,
+        style_source: Option<NodeId>,
+    ) -> LineBreakOptions {
+        let parent_style = source
+            .and_then(|node| self.dom.parent(node))
+            .filter(|parent| self.styles.contains_key(parent));
+        self.line_break_options(parent_style.or(style_source))
+    }
+
     pub(super) fn line_break_options(&self, source: Option<NodeId>) -> LineBreakOptions {
         let Some(style) = source.and_then(|source| self.styles.get(&source)) else {
             return LineBreakOptions::default();
@@ -2335,7 +2354,7 @@ impl<'a> Solver<'a> {
                 forced_break: false,
                 break_before: InlineBreak::Normal,
                 atomic: Some(node_id),
-                line_breaking,
+                line_breaking: self.atomic_line_break_options(node.source, node.style_source),
                 style: typography.style,
                 spacing: typography.spacing,
                 vertical_align,
@@ -3083,14 +3102,14 @@ impl<'a> Solver<'a> {
             atoms.push(InlineAtom {
                 formatting_node: node_id,
                 source: node.source,
-                // The placeholder character takes the atomic box's own width,
-                // so its class never decides an opportunity that matters: an
-                // atomic inline ends every run it is in and starts the next.
+                // A placeholder takes the atomic box's outer width. Normal
+                // atomic wrap opportunities are added separately, respecting
+                // the surrounding white-space wrapping mode.
                 character: '\0',
                 forced_break: false,
                 break_before: InlineBreak::Normal,
                 atomic: Some(node_id),
-                line_breaking,
+                line_breaking: self.atomic_line_break_options(node.source, node.style_source),
                 style: typography.style,
                 spacing: typography.spacing,
                 vertical_align: VerticalAlignContext::default(),
@@ -3125,8 +3144,8 @@ impl<'a> Solver<'a> {
     ///
     /// §10.3.5 describes the preferred minimum width as what "trying all
     /// possible line breaks" leaves behind, which is exactly this: the runs
-    /// between consecutive opportunities, plus a forced break and an atomic
-    /// inline boundary, both of which end a run whatever UAX #14 says.
+    /// between consecutive opportunities. Forced breaks always terminate a
+    /// run; atomic inline boundaries do so only when wrapping is permitted.
     fn atoms_min_content_width(&mut self, atoms: &[InlineAtom<'a>]) -> f32 {
         if atoms.is_empty() {
             return 0.0;
@@ -3137,8 +3156,8 @@ impl<'a> Solver<'a> {
         for at in 1..atoms.len() {
             if context.opportunity(at, true).is_break()
                 || atoms[at].forced_break
-                || atoms[at].atomic.is_some()
-                || atoms[at - 1].atomic.is_some()
+                || (atoms[at].line_breaking.wrap
+                    && (atoms[at].atomic.is_some() || atoms[at - 1].atomic.is_some()))
             {
                 widest = widest.max(self.unbreakable_run_width(atoms, start, at));
                 start = at;
