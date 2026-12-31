@@ -331,6 +331,8 @@ impl PropertyRegistry {
             ("contain", "none"),
             ("contain-intrinsic-width", "none"),
             ("contain-intrinsic-height", "none"),
+            ("contain-intrinsic-inline-size", "none"),
+            ("contain-intrinsic-block-size", "none"),
             ("content-visibility", "visible"),
         ] {
             registry.define(name, false, initial);

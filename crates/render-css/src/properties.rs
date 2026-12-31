@@ -2328,6 +2328,8 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "contain",
     "contain-intrinsic-width",
     "contain-intrinsic-height",
+    "contain-intrinsic-inline-size",
+    "contain-intrinsic-block-size",
     "overflow-x",
     "overflow-y",
     "visibility",
@@ -2546,6 +2548,8 @@ pub(crate) fn physical_size(property: &str) -> &str {
         "min-block-size" => "min-height",
         "max-inline-size" => "max-width",
         "max-block-size" => "max-height",
+        "contain-intrinsic-inline-size" => "contain-intrinsic-width",
+        "contain-intrinsic-block-size" => "contain-intrinsic-height",
         _ => property,
     }
 }
@@ -2643,7 +2647,10 @@ fn parse_property<'i>(
         "overflow-x" | "overflow-y" => parse_overflow(input).map(TypedPropertyValue::Overflow),
         "visibility" => parse_keyword(input, Visibility::parse).map(TypedPropertyValue::Visibility),
         "contain" => parse_containment(input).map(TypedPropertyValue::Contain),
-        "contain-intrinsic-width" | "contain-intrinsic-height" => {
+        "contain-intrinsic-width"
+        | "contain-intrinsic-height"
+        | "contain-intrinsic-inline-size"
+        | "contain-intrinsic-block-size" => {
             parse_contain_intrinsic_dimension(input).map(TypedPropertyValue::ContainIntrinsicSize)
         }
         "object-fit" => parse_keyword(input, ObjectFit::parse).map(TypedPropertyValue::ObjectFit),

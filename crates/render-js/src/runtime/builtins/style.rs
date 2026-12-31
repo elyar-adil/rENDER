@@ -75,29 +75,143 @@ fn normalize_declarations(
         if !cssom_value_supported(&name, &value) {
             continue;
         }
-        if let Some(existing) = normalized
-            .iter_mut()
-            .find(|(existing, _, _)| *existing == name)
-        {
-            if existing.2 && !important {
+        if name == "contain-intrinsic-size" {
+            let expanded = expand_shorthand(&name, &value);
+            if !expanded.is_empty() {
+                for (longhand, value) in expanded {
+                    insert_normalized_declaration(&mut normalized, longhand, value, important);
+                }
                 continue;
             }
-            existing.1 = value;
-            existing.2 = important;
-        } else {
-            normalized.push((name, value, important));
+            // Keep pending substitution as a shorthand until the cascade can
+            // resolve its custom property, rather than expanding invalid text.
         }
+        let value = if is_intrinsic_size_member(&name) {
+            canonical_intrinsic_declaration(&name, &value)
+        } else {
+            value
+        };
+        insert_normalized_declaration(&mut normalized, name, value, important);
     }
     normalized
 }
 
+fn insert_normalized_declaration(
+    normalized: &mut Vec<(String, String, bool)>,
+    name: String,
+    value: String,
+    important: bool,
+) {
+    if let Some(existing) = normalized
+        .iter_mut()
+        .find(|(existing, _, _)| *existing == name)
+    {
+        if !existing.2 || important {
+            existing.1 = value;
+            existing.2 = important;
+        }
+    } else {
+        normalized.push((name, value, important));
+    }
+}
+
 /// Ordinary property names are ASCII case-insensitive; custom properties
 /// retain their precise spelling, including case.
+fn is_intrinsic_size_member(property: &str) -> bool {
+    matches!(
+        property,
+        "contain-intrinsic-size"
+            | "contain-intrinsic-width"
+            | "contain-intrinsic-height"
+            | "contain-intrinsic-inline-size"
+            | "contain-intrinsic-block-size"
+    )
+}
+
+fn canonical_intrinsic_declaration(property: &str, text: &str) -> String {
+    if !is_intrinsic_size_member(property) {
+        return text.to_owned();
+    }
+    if property == "contain-intrinsic-size" {
+        let values = expand_shorthand(property, text)
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>();
+        return serialize_shorthand(property, &values).unwrap_or_else(|| text.to_owned());
+    }
+    render_css::properties::parse_typed_property(property, text)
+        .and_then(Result::ok)
+        .map_or_else(|| text.to_owned(), |typed| typed.to_css())
+}
+
 fn cssom_property_name(name: &str) -> String {
     if name.starts_with("--") {
         name.to_owned()
     } else {
         canonical_property_name(&name.to_ascii_lowercase())
+    }
+}
+
+/// Only resolve units whose bases are actually available to the CSSOM
+/// style snapshot. In particular, `cqw` is not automatically the viewport
+/// size when the actual page may have a query container.
+fn length_has_independent_cssom_metrics(length: &render_css::properties::LengthPercentage) -> bool {
+    use render_css::properties::{CalcNode, CalcValue, LengthPercentage, LengthUnit};
+    fn known_unit(unit: LengthUnit) -> bool {
+        matches!(
+            unit,
+            LengthUnit::Px
+                | LengthUnit::Cm
+                | LengthUnit::Mm
+                | LengthUnit::Q
+                | LengthUnit::In
+                | LengthUnit::Pt
+                | LengthUnit::Pc
+                | LengthUnit::Em
+                | LengthUnit::Rem
+                | LengthUnit::Vw
+                | LengthUnit::Vh
+                | LengthUnit::Vmin
+                | LengthUnit::Vmax
+                | LengthUnit::Svw
+                | LengthUnit::Svh
+                | LengthUnit::Svmin
+                | LengthUnit::Svmax
+                | LengthUnit::Lvw
+                | LengthUnit::Lvh
+                | LengthUnit::Lvmin
+                | LengthUnit::Lvmax
+                | LengthUnit::Dvw
+                | LengthUnit::Dvh
+                | LengthUnit::Dvmin
+                | LengthUnit::Dvmax
+        )
+    }
+    fn known_calc(node: &CalcNode) -> bool {
+        match node {
+            CalcNode::Value(CalcValue::Number(_)) => true,
+            CalcNode::Value(CalcValue::Length(length)) => known_unit(length.unit),
+            CalcNode::Value(CalcValue::Percentage(_)) => false,
+            CalcNode::Parentheses(node) => known_calc(node),
+            CalcNode::Sum { first, rest } => {
+                known_calc(first) && rest.iter().all(|(_, n)| known_calc(n))
+            }
+            CalcNode::Product { first, rest } => {
+                known_calc(first) && rest.iter().all(|(_, n)| known_calc(n))
+            }
+            CalcNode::Min(nodes) | CalcNode::Max(nodes) => nodes.iter().all(known_calc),
+            CalcNode::Clamp {
+                minimum,
+                preferred,
+                maximum,
+            } => known_calc(minimum) && known_calc(preferred) && known_calc(maximum),
+        }
+    }
+    match length {
+        LengthPercentage::Zero => true,
+        LengthPercentage::Length(length) => known_unit(length.unit),
+        LengthPercentage::Percentage(_) => false,
+        LengthPercentage::Calculation(calc) => known_calc(&calc.expression),
     }
 }
 
@@ -239,6 +353,7 @@ fn shorthand_longhands(property: &str) -> Option<&'static [&'static str]> {
         ]),
         "inset" => Some(&["top", "right", "bottom", "left"]),
         "overflow" => Some(&["overflow-x", "overflow-y"]),
+        "contain-intrinsic-size" => Some(&["contain-intrinsic-width", "contain-intrinsic-height"]),
         "gap" => Some(&["row-gap", "column-gap"]),
         "grid-gap" => Some(&["row-gap", "column-gap"]),
         "flex-flow" => Some(&["flex-direction", "flex-wrap"]),
@@ -264,7 +379,7 @@ fn serialize_shorthand(property: &str, values: &[String]) -> Option<String> {
         return None;
     }
     match property {
-        "overflow" | "gap" | "grid-gap" | "flex-flow" => {
+        "overflow" | "gap" | "grid-gap" | "flex-flow" | "contain-intrinsic-size" => {
             let [first, second] = values else {
                 return None;
             };
@@ -459,7 +574,14 @@ impl JsRuntime {
         if value.is_empty() {
             let mut declarations = self.inline_declarations_cached(dom, node);
             let count = declarations.len();
-            declarations.retain(|(existing, _, _)| *existing != name);
+            declarations.retain(|(existing, _, _)| {
+                *existing != name
+                    && !(name == "contain-intrinsic-size"
+                        && matches!(
+                            existing.as_str(),
+                            "contain-intrinsic-width" | "contain-intrinsic-height"
+                        ))
+            });
             if declarations.len() != count {
                 self.write_inline_declarations(dom, node, &declarations)?;
             }
@@ -471,6 +593,33 @@ impl JsRuntime {
             return Ok(());
         }
         let mut declarations = self.inline_declarations_cached(dom, node);
+        if name == "contain-intrinsic-size" {
+            let expanded = expand_shorthand(&name, value);
+            declarations.retain(|(existing, _, _)| {
+                !matches!(
+                    existing.as_str(),
+                    "contain-intrinsic-size"
+                        | "contain-intrinsic-width"
+                        | "contain-intrinsic-height"
+                )
+            });
+            if expanded.is_empty() {
+                declarations.push((name, value.to_owned(), important));
+            } else {
+                declarations.extend(
+                    expanded
+                        .into_iter()
+                        .map(|(longhand, value)| (longhand, value, important)),
+                );
+            }
+            return self.write_inline_declarations(dom, node, &declarations);
+        }
+        if is_intrinsic_size_member(&name) {
+            let value = canonical_intrinsic_declaration(&name, value);
+            declarations.retain(|(existing, _, _)| *existing != name);
+            declarations.push((name, value, important));
+            return self.write_inline_declarations(dom, node, &declarations);
+        }
         if let Some(existing) = declarations
             .iter_mut()
             .find(|(existing, _, _)| *existing == name)
@@ -630,12 +779,150 @@ impl JsRuntime {
         {
             return String::new();
         }
-        Self::lookup_computed_property(dom, node, pseudo, style, &property)
+        if is_intrinsic_size_member(&property) {
+            if property == "contain-intrinsic-size" {
+                let dimensions = ["contain-intrinsic-width", "contain-intrinsic-height"]
+                    .into_iter()
+                    .map(|name| self.computed_intrinsic_dimension(dom, style, name))
+                    .collect::<Option<Vec<_>>>();
+                if let Some(dimensions) = dimensions
+                    && let Some(value) = serialize_shorthand(&property, &dimensions)
+                {
+                    return value;
+                }
+            } else if let Some(value) = self.computed_intrinsic_dimension(dom, style, &property) {
+                return value;
+            }
+        }
+        self.lookup_computed_property(dom, node, pseudo, style, &property)
             .or_else(|| property_initial_values().get(&property).cloned())
             .unwrap_or_default()
     }
 
+    fn computed_intrinsic_dimension(
+        &self,
+        dom: &Dom,
+        style: Option<&ComputedStyle>,
+        property: &str,
+    ) -> Option<String> {
+        use render_css::properties::{Length, LengthPercentage, LengthUnit, TypedPropertyValue};
+        let Some(TypedPropertyValue::ContainIntrinsicSize(size)) =
+            style.and_then(|style| style.typed(property))
+        else {
+            // A standalone runtime can have no committed computed style yet;
+            // use the ordinary inline/initial fallback, not fabricated none.
+            return None;
+        };
+        let context = self.computed_length_context(dom, style);
+        let mut resolved = size.clone();
+        if let Some(length) = &size.length {
+            resolved.length = length
+                .resolve(&context)
+                .ok()
+                .map(|value| {
+                    LengthPercentage::Length(Length {
+                        value: value.max(0.0),
+                        unit: LengthUnit::Px,
+                    })
+                })
+                .or_else(|| Some(length.clone()));
+        }
+        Some(resolved.to_css())
+    }
+
+    /// CSS-facing length metrics are in unzoomed CSS pixels. Do not force
+    /// geometry for values that depend only on computed font/viewport data.
+    fn computed_length_context(
+        &self,
+        dom: &Dom,
+        style: Option<&ComputedStyle>,
+    ) -> render_css::properties::LengthResolutionContext {
+        let pixels = |style: Option<&ComputedStyle>| {
+            style
+                .and_then(|style| style.get("font-size"))
+                .and_then(|value| value.css_text().trim().strip_suffix("px"))
+                .and_then(|digits| digits.parse::<f32>().ok())
+                .unwrap_or(16.0)
+        };
+        let root = dom
+            .children(dom.document())
+            .unwrap_or_default()
+            .iter()
+            .find(|node| {
+                matches!(
+                    dom.node(**node).map(render_dom::Node::kind),
+                    Some(render_dom::NodeKind::Element(_))
+                )
+            });
+        let root_font_size = pixels(root.and_then(|node| self.computed_styles.get(node)));
+        let font_size = pixels(style);
+        render_css::properties::LengthResolutionContext {
+            viewport_width: self.viewport.width,
+            viewport_height: self.viewport.height,
+            root_font_size,
+            font_size,
+            root_line_height: root_font_size * 1.2,
+            line_height: font_size * 1.2,
+            ..render_css::properties::LengthResolutionContext::default()
+        }
+    }
+
+    /// Canonicalize independent absolute lengths from the typed cascade.
+    /// Percentages, container units and unavailable font metrics need a
+    /// containing box or measurement: keep those computed tokens for now.
+    /// This does not pretend to resolve auto sizing, min/max constraints or
+    /// other CSSOM used-value cases merely by reading the stylesheet.
+    fn computed_absolute_length(
+        &self,
+        dom: &Dom,
+        style: Option<&ComputedStyle>,
+        property: &str,
+    ) -> Option<String> {
+        use render_css::properties::{
+            AutoLengthPercentage, FlexBasis, Gap, Length, LengthPercentage, LengthUnit, MaxSize,
+            Size, TypedPropertyValue,
+        };
+        let (length, nonnegative) = match style?.typed(property)? {
+            TypedPropertyValue::Size(Size::LengthPercentage(length))
+            | TypedPropertyValue::MaxSize(MaxSize::Size(Size::LengthPercentage(length)))
+            | TypedPropertyValue::Padding(length)
+            | TypedPropertyValue::FlexBasis(FlexBasis::LengthPercentage(length))
+            | TypedPropertyValue::Gap(Gap::LengthPercentage(length)) => (length, true),
+            TypedPropertyValue::Margin(AutoLengthPercentage::LengthPercentage(length))
+            | TypedPropertyValue::Inset(AutoLengthPercentage::LengthPercentage(length)) => {
+                (length, false)
+            }
+            _ => return None,
+        };
+        // Common pixel/zero values need neither root traversal nor arithmetic.
+        match length {
+            LengthPercentage::Zero
+            | LengthPercentage::Length(Length {
+                unit: LengthUnit::Px,
+                ..
+            }) => {
+                return Some(length.to_css());
+            }
+            LengthPercentage::Percentage(_) => return None,
+            _ => {}
+        }
+        if !length_has_independent_cssom_metrics(length) {
+            return None;
+        }
+        let value = length
+            .resolve(&self.computed_length_context(dom, style))
+            .ok()?;
+        Some(
+            LengthPercentage::Length(Length {
+                value: if nonnegative { value.max(0.0) } else { value },
+                unit: LengthUnit::Px,
+            })
+            .to_css(),
+        )
+    }
+
     fn lookup_computed_property(
+        &self,
         dom: &Dom,
         node: NodeId,
         pseudo: ComputedPseudo,
@@ -682,6 +969,9 @@ impl JsRuntime {
         {
             return Some(value.to_css());
         }
+        if let Some(value) = self.computed_absolute_length(dom, style, property) {
+            return Some(value);
+        }
         if let Some(value) = style.and_then(|style| style.get(property)) {
             let text = value.css_text().trim();
             if !text.is_empty() {
@@ -692,7 +982,7 @@ impl JsRuntime {
             let values = longhands
                 .iter()
                 .map(|longhand| {
-                    Self::lookup_computed_property(dom, node, pseudo, style, longhand)
+                    self.lookup_computed_property(dom, node, pseudo, style, longhand)
                         .or_else(|| property_initial_values().get(*longhand).cloned())
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -727,6 +1017,55 @@ impl JsRuntime {
         selected.map(|(value, _)| value)
     }
 
+    pub(in crate::runtime) fn declared_property_value(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+        property: &str,
+    ) -> String {
+        let declarations = self.inline_declarations_cached(dom, node);
+        if !is_intrinsic_size_member(property) {
+            return declarations
+                .into_iter()
+                .find(|(name, _, _)| name == property)
+                .map_or_else(String::new, |(_, value, _)| value);
+        }
+        // The concrete shorthand distributes to its two physical dimensions.
+        // Compare declarations in source order without accidentally resetting
+        // the opposite dimension. Keep unresolved var() text as authored.
+        let pick = |longhand: &str| {
+            let mut selected: Option<(String, bool)> = None;
+            for (name, value, important) in &declarations {
+                for (expanded, value) in expand_shorthand(name, value) {
+                    if expanded == longhand
+                        && selected
+                            .as_ref()
+                            .is_none_or(|(_, previous)| *important || !*previous)
+                    {
+                        selected = Some((value, *important));
+                    }
+                }
+            }
+            selected
+        };
+        if property == "contain-intrinsic-size" {
+            return match (
+                pick("contain-intrinsic-width"),
+                pick("contain-intrinsic-height"),
+            ) {
+                (Some((width, first)), Some((height, second))) if first == second => {
+                    serialize_shorthand(property, &[width, height]).unwrap_or_default()
+                }
+                _ => declarations
+                    .into_iter()
+                    .rev()
+                    .find(|(name, value, _)| name == property && value.contains("var("))
+                    .map_or_else(String::new, |(_, value, _)| value),
+            };
+        }
+        pick(property).map_or_else(String::new, |(value, _)| value)
+    }
+
     pub(in crate::runtime) fn style_get_property(
         &mut self,
         dom: &Dom,
@@ -737,12 +1076,7 @@ impl JsRuntime {
         let requested = cssom_property_name(&requested.to_lossy());
         match self.realm.host(receiver) {
             Some(ObjectHost::CssStyleDeclaration(node)) => Ok(JsValue::String(
-                (self
-                    .inline_declarations_cached(dom, node)
-                    .into_iter()
-                    .find(|(name, _, _)| *name == requested)
-                    .map_or_else(String::new, |(_, value, _)| value))
-                .into(),
+                self.declared_property_value(dom, node, &requested).into(),
             )),
             Some(ObjectHost::ComputedStyleDeclaration { node, pseudo }) => Ok(JsValue::String(
                 (self.computed_property_value(dom, node, pseudo, &requested)).into(),
@@ -765,10 +1099,22 @@ impl JsRuntime {
                 .to_lossy(),
         );
         let important = match self.realm.host(receiver) {
-            Some(ObjectHost::CssStyleDeclaration(node)) => self
-                .inline_declarations_cached(dom, node)
-                .iter()
-                .any(|(existing, _, important)| *existing == name && *important),
+            Some(ObjectHost::CssStyleDeclaration(node)) => {
+                let declarations = self.inline_declarations_cached(dom, node);
+                if name == "contain-intrinsic-size" {
+                    let has = |property: &str| {
+                        declarations
+                            .iter()
+                            .any(|(existing, _, important)| existing == property && *important)
+                    };
+                    has("contain-intrinsic-size")
+                        || (has("contain-intrinsic-width") && has("contain-intrinsic-height"))
+                } else {
+                    declarations
+                        .iter()
+                        .any(|(existing, _, important)| *existing == name && *important)
+                }
+            }
             Some(ObjectHost::ComputedStyleDeclaration { .. }) => false,
             _ => {
                 return Err(JsError::type_error(
@@ -830,6 +1176,22 @@ impl JsRuntime {
                 .to_lossy(),
         );
         let mut declarations = self.inline_declarations_cached(dom, node);
+        if name == "contain-intrinsic-size" {
+            let previous = self.declared_property_value(dom, node, &name);
+            let count = declarations.len();
+            declarations.retain(|(existing, _, _)| {
+                !matches!(
+                    existing.as_str(),
+                    "contain-intrinsic-size"
+                        | "contain-intrinsic-width"
+                        | "contain-intrinsic-height"
+                )
+            });
+            if declarations.len() != count {
+                self.write_inline_declarations(dom, node, &declarations)?;
+            }
+            return Ok(JsValue::String(previous.into()));
+        }
         let previous = if let Some(index) = declarations
             .iter()
             .position(|(existing, _, _)| *existing == name)

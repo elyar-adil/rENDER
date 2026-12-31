@@ -107,6 +107,23 @@ fn auto_still_lays_out_its_contents() {
 }
 
 #[test]
+fn nonempty_intrinsic_size_substitute_does_not_collapse_empty_box_through() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='parent'><div id='target'></div></div><div id='after'></div></body>",
+        &format!(
+            "{RESET} #parent {{ width:max-content; border:1px solid }} #target {{ contain:size; contain-intrinsic-size:111px 222px }} #after {{ height:10px }}"
+        ),
+        400.0,
+    );
+    let parent = rect(&layout, find(&output.dom, "#parent"));
+    let target = rect(&layout, find(&output.dom, "#target"));
+    let after = rect(&layout, find(&output.dom, "#after"));
+    assert_eq!(target.size.height, 222.0);
+    assert_eq!((parent.size.width, parent.size.height), (113.0, 224.0));
+    assert_eq!(after.origin.y, 224.0);
+}
+
+#[test]
 fn an_inline_hidden_element_contributes_no_text() {
     let (_, _, layout) = pipeline(
         "<!doctype html><body><p id='p'>aa<span id='hidden'>bb</span>cc</p></body>",

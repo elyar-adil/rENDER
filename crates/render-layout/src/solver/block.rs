@@ -1108,6 +1108,7 @@ impl Solver<'_> {
                 self_rtl
             };
         let content_hidden = content_visibility_hidden(style);
+        let contained_block_size = self.contained_intrinsic_size(style, node.style_source, false);
         // Preserve each positioned child's original place between flow
         // children, without adding it to in-flow sizing or margin collapse.
         // The optional block-axis coordinate is filled by the ordinary block
@@ -1552,6 +1553,10 @@ impl Solver<'_> {
                     && zero_vertical_edges
                     && empty_content
                     && min_height <= 0.0
+                    // A positive intrinsic-size substitute behaves like a
+                    // nonempty content box for sizing. Do not pass its two
+                    // margins through each other and lose its flow extent.
+                    && contained_block_size.is_none_or(|size| size <= 0.0)
                     && (auto_content_height || specified_content_height == Some(0.0));
                 if through {
                     // §8.3.1: the top and bottom margins of an empty box
@@ -1642,9 +1647,7 @@ impl Solver<'_> {
         // zero, so an `auto` height is determined as if the box had no
         // contents. A specified height, aspect ratio, and min/max constraints
         // still apply, and the laid-out children may overflow the box.
-        let auto_height = self
-            .contained_intrinsic_size(style, node.style_source, false)
-            .unwrap_or(auto_height);
+        let auto_height = contained_block_size.unwrap_or(auto_height);
         // Replaced content has no in-flow child fragments to measure.
         // Its natural dimensions supply intrinsic limits independently
         // of a preferred size that the limits may override.

@@ -2356,6 +2356,87 @@ fn style_declaration_reads_writes_and_clears_inline_declarations() {
 }
 
 #[test]
+fn contain_intrinsic_size_cssom_shorthand_and_computed_lengths_are_real() {
+    use render_css::computed::{ComputationLimits, PropertyRegistry, compute_document_styles};
+    use render_css::selector::MatchContext;
+
+    #[derive(Debug)]
+    struct Host;
+    impl crate::GeometryHost for Host {
+        fn styles(
+            &mut self,
+            dom: &render_dom::Dom,
+            _viewport: ElementRect,
+            _dpr: f64,
+        ) -> Option<BTreeMap<render_dom::NodeId, render_css::computed::ComputedStyle>> {
+            Some(compute_document_styles(
+                dom,
+                &[],
+                &PropertyRegistry::standard_baseline(),
+                &ComputationLimits::default(),
+                &MatchContext::default(),
+            ))
+        }
+        fn layout(
+            &mut self,
+            _: &render_dom::Dom,
+            _: ElementRect,
+            _: f64,
+        ) -> crate::GeometrySnapshot {
+            panic!("computed declaration should not force layout")
+        }
+    }
+    let mut parsed = parse_document("<!doctype html><div id='target'></div>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime.install_geometry_host(Box::new(Host));
+    runtime.install_viewport(500.0, 300.0, 0.0, 0.0);
+    let outcome = runtime
+        .execute(
+            &mut parsed.dom,
+            r#"
+        const p = document.getElementById("target");
+        p.style.containIntrinsicSize = "auto 5px auto 5px";
+        const a = p.style.getPropertyValue("contain-intrinsic-size");
+        const b = p.style.containIntrinsicWidth;
+        p.style.containIntrinsicHeight = "2vw";
+        const c = p.style.containIntrinsicSize;
+        const d = getComputedStyle(p).getPropertyValue("contain-intrinsic-size");
+        p.style.setProperty("contain-intrinsic-size", "none 3vh", "important");
+        const e = p.style.getPropertyPriority("contain-intrinsic-size");
+        const f = getComputedStyle(p).containIntrinsicSize;
+        p.style.removeProperty("contain-intrinsic-width");
+        const g = p.style.containIntrinsicSize;
+        const h = p.style.containIntrinsicHeight;
+        p.style.removeProperty("contain-intrinsic-size");
+        [a,b,c,d,e,f,g,h,p.style.containIntrinsicHeight].join("|")
+    "#,
+        )
+        .expect("computed and inline declarations");
+    assert_eq!(
+        outcome.value,
+        JsValue::String(
+            "auto 5px|auto 5px|auto 5px 2vw|auto 5px 10px|important|none 9px||3vh|".into()
+        )
+    );
+    // The same typed computed-length conversion must apply to ordinary box
+    // properties. Hidden boxes intentionally have no used layout dimension.
+    let lengths = runtime.execute(&mut parsed.dom, r#"
+        document.documentElement.style.fontSize = "20px";
+        p.style.cssText = "display:none; font-size:10px; width:calc(2rem + 1vw); height:3vh; margin-left:-2em; padding-top:4vw; min-height:1in; max-width:50%; left:calc(4px + 25%); gap:2vw";
+        const computed = getComputedStyle(p);
+        [computed.width, computed.height, computed.marginLeft, computed.paddingTop,
+         computed.minHeight, computed.maxWidth, computed.left, computed.rowGap,
+         p.style.width].join("|")
+    "#).expect("independent CSSOM lengths");
+    assert_eq!(
+        lengths.value,
+        JsValue::String(
+            "45px|9px|-20px|20px|96px|50%|calc(4px + 25%)|10px|calc(2rem + 1vw)".into()
+        )
+    );
+}
+
+#[test]
 fn cssom_setters_reject_invalid_declarations_without_erasing_valid_ones() {
     let value = evaluate_script(
         r"

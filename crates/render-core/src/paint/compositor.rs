@@ -355,11 +355,12 @@ impl CompositorCache {
                     index += 1;
                 }
                 DisplayCommand::PushSticky(constraint) => {
-                    // A sticky scope is a retained layer with a displacement
-                    // resolved from the current scroll offset. Nested sticky or
-                    // a stacking context inside it would need the outer
-                    // displacement when rebasing the inner transform pivot, so
-                    // keep those on the complete-raster path for now.
+                    // A sticky scope is retained with a displacement resolved
+                    // from the current scroll offset. Pixel-neutral nested
+                    // stacking scopes are the rasterizer's zero-offset fast
+                    // path, so they can remain in the cached item slice.
+                    // Real transforms, effects or another independently
+                    // positioned scope still require the complete raster.
                     // A document clip opened outside the sticky scope follows
                     // the page, not the displaced box. Pixel-aligned rectangles
                     // can be intersected at composite time without changing
@@ -373,20 +374,11 @@ impl CompositorCache {
                     let Some(end) = matching_sticky_pop(items, index) else {
                         compositor_refuse!("sticky scope has no matching pop");
                     };
-                    if items[index + 1..end].iter().any(|item| {
-                        item.coordinate_space != PaintCoordinateSpace::Document
-                            || matches!(
-                                &item.command,
-                                DisplayCommand::PushSticky(_)
-                                    | DisplayCommand::PopSticky
-                                    | DisplayCommand::PushStackingContext(_)
-                                    | DisplayCommand::PopStackingContext
-                                    | DisplayCommand::PushTransform(_)
-                                    | DisplayCommand::PopTransform
-                            )
-                    }) {
-                        compositor_refuse!("sticky scope contains a nested scope or viewport item");
-                    }
+                    let Some(bounds) = sticky_inner_slice_bounds(&items[index + 1..end]) else {
+                        compositor_refuse!(
+                            "sticky scope contains state that needs complete-raster coordinates"
+                        );
+                    };
                     push_segment(
                         items,
                         viewport,
@@ -397,9 +389,6 @@ impl CompositorCache {
                         &mut segments,
                         &mut ops,
                     )?;
-                    let Some(bounds) = item_bounds(&items[index + 1..end]) else {
-                        compositor_refuse!("sticky scope has no item bounds");
-                    };
                     let bounds = pixel_aligned_rect(bounds);
                     if bounds.size.width > MAX_EFFECT_SURFACE_WIDTH {
                         compositor_refuse!("sticky layer is wider than {MAX_EFFECT_SURFACE_WIDTH}");
@@ -1522,6 +1511,103 @@ fn matching_pop(items: &[DisplayItem], push: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Fully opaque, normal-blend, effect-less *integral translations* use the
+/// reference rasterizer's offset stack, not an offscreen layer. Fold the
+/// same translation into the bounds of their cached sticky-local pixels;
+/// the outer sticky displacement remains independently scroll-dependent.
+/// Refuse real filtering, opacity, fractional translations, viewport
+/// content and separately sticky children, whose sampling differs.
+#[allow(clippy::float_cmp)]
+fn sticky_inner_slice_bounds(items: &[DisplayItem]) -> Option<PhysicalRect> {
+    let mut offsets = Vec::new();
+    let mut offset = PhysicalPoint::default();
+    let mut bounds: Option<PhysicalRect> = None;
+    for item in items {
+        if item.coordinate_space != PaintCoordinateSpace::Document {
+            if std::env::var_os("RENDER_DEBUG_COMPOSITOR").is_some() {
+                eprintln!("sticky inner rejection: viewport-space item");
+            }
+            return None;
+        }
+        match &item.command {
+            DisplayCommand::PushStackingContext(context) => {
+                let (x, y) = context.transform.translation();
+                if !context.transform.is_translation()
+                    || !x.is_finite()
+                    || !y.is_finite()
+                    || x.fract() != 0.0
+                    || y.fract() != 0.0
+                    || context.opacity != 1.0
+                    || context.blend_mode != BlendMode::Normal
+                    || context.filter.is_some()
+                    || context.mask.is_some()
+                {
+                    if std::env::var_os("RENDER_DEBUG_COMPOSITOR").is_some() {
+                        eprintln!(
+                            "sticky inner rejection: nontrivial context reason={:?} transform={:?} opacity={} blend={:?} filter={} mask={}",
+                            context.reason,
+                            context.transform,
+                            context.opacity,
+                            context.blend_mode,
+                            context.filter.is_some(),
+                            context.mask.is_some()
+                        );
+                    }
+                    return None;
+                }
+                offsets.push(offset);
+                offset.x += x;
+                offset.y += y;
+                if !offset.x.is_finite() || !offset.y.is_finite() {
+                    return None;
+                }
+                continue;
+            }
+            DisplayCommand::PopStackingContext => {
+                offset = offsets.pop()?;
+                continue;
+            }
+            DisplayCommand::PushSticky(_) | DisplayCommand::PopSticky => {
+                if std::env::var_os("RENDER_DEBUG_COMPOSITOR").is_some() {
+                    eprintln!("sticky inner rejection: nested independently sticky scope");
+                }
+                return None;
+            }
+            DisplayCommand::PushTransform(_) | DisplayCommand::PopTransform => {
+                if std::env::var_os("RENDER_DEBUG_COMPOSITOR").is_some() {
+                    eprintln!("sticky inner rejection: transform command");
+                }
+                return None;
+            }
+            _ => {}
+        }
+        let mut rect = item.bounds;
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            continue;
+        }
+        rect.origin.x += offset.x;
+        rect.origin.y += offset.y;
+        if !rect.origin.x.is_finite()
+            || !rect.origin.y.is_finite()
+            || !rect.size.width.is_finite()
+            || !rect.size.height.is_finite()
+        {
+            return None;
+        }
+        bounds = Some(bounds.map_or(rect, |previous| {
+            let left = previous.origin.x.min(rect.origin.x);
+            let top = previous.origin.y.min(rect.origin.y);
+            let right = previous.right().max(rect.right());
+            let bottom = previous.bottom().max(rect.bottom());
+            PhysicalRect::new(left, top, right - left, bottom - top)
+        }));
+    }
+    if !offsets.is_empty() {
+        return None;
+    }
+    bounds
 }
 
 fn matching_sticky_pop(items: &[DisplayItem], push: usize) -> Option<usize> {
@@ -3039,6 +3125,123 @@ mod tests {
         let composited = cache.render(PhysicalPoint { x: 0.0, y: 50.0 }, &NoGlyphMasks, None, None);
         assert_eq!(composited.surface.pixel(5, 5), Some(Color::rgb(255, 0, 0)));
         assert_eq!(composited.surface.pixel(5, 55), Some(Color::rgb(0, 0, 255)));
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one shared display-list fixture compares multiple scroll sequences and refusals"
+    )]
+    fn effectless_nested_stacking_contexts_are_replayable_inside_sticky() {
+        let viewport = PhysicalSize {
+            width: 80.0,
+            height: 60.0,
+        };
+        let bounds = PhysicalRect::new(0.0, 10.0, 80.0, 20.0);
+        let constraint = crate::layout::StickyConstraint {
+            margin_rect: bounds,
+            containing_block: PhysicalRect::new(0.0, 0.0, 80.0, 200.0),
+            insets: crate::layout::StickyInsets {
+                top: Some(0.0),
+                ..Default::default()
+            },
+            scrollport: viewport,
+            scrollport_origin: PhysicalPoint::default(),
+            scroll_container: None,
+        };
+        let mut items = vec![
+            item(
+                0,
+                PhysicalRect::new(0.0, 0.0, 80.0, 200.0),
+                rect(0.0, 0.0, 80.0, 200.0, Color::WHITE),
+            ),
+            item(1, bounds, DisplayCommand::PushSticky(Box::new(constraint))),
+            item(
+                2,
+                bounds,
+                DisplayCommand::PushStackingContext(context(Transform2D::default(), 1.0)),
+            ),
+            item(
+                3,
+                bounds,
+                rect(0.0, 10.0, 80.0, 20.0, Color::rgb(255, 0, 0)),
+            ),
+            item(
+                4,
+                bounds,
+                DisplayCommand::PushStackingContext(context(Transform2D::default(), 1.0)),
+            ),
+            item(
+                5,
+                PhysicalRect::new(3.0, 11.0, 7.0, 8.0),
+                rect(3.0, 11.0, 7.0, 8.0, Color::rgba(0, 0, 255, 128)),
+            ),
+            item(6, bounds, DisplayCommand::PopStackingContext),
+            item(7, bounds, DisplayCommand::PopStackingContext),
+            item(8, bounds, DisplayCommand::PopSticky),
+            item(
+                9,
+                PhysicalRect::new(0.0, 100.0, 80.0, 5.0),
+                rect(0.0, 100.0, 80.0, 5.0, Color::BLACK),
+            ),
+        ];
+        let display = Arc::new(list(viewport, items.clone()));
+        let cache = CompositorCache::from_display_list(Arc::clone(&display), Color::WHITE)
+            .expect("zero-offset scopes should replay inside the sticky surface");
+        for y in [0.0, 9.0, 10.0, 42.0, 97.0, 188.0, 0.0] {
+            assert_matches_complete_raster(
+                &cache,
+                &display,
+                Color::WHITE,
+                PhysicalPoint { x: 0.0, y },
+                "nested neutral sticky",
+            );
+        }
+        // A nonzero integral source translation is also an offset-only
+        // scope. The translated leaf bounds must fit the cached surface,
+        // not the union of the original unshifted display-item bounds.
+        items[4].command = DisplayCommand::PushStackingContext(context(
+            Transform2D {
+                translate_x: 11.0,
+                translate_y: -9.0,
+                ..Default::default()
+            },
+            1.0,
+        ));
+        let translated = Arc::new(list(viewport, items.clone()));
+        let cache = CompositorCache::from_display_list(Arc::clone(&translated), Color::WHITE)
+            .expect("integer nested translation");
+        for y in [0.0, 12.0, 42.0, 188.0, 0.0] {
+            assert_matches_complete_raster(
+                &cache,
+                &translated,
+                Color::WHITE,
+                PhysicalPoint { x: 0.0, y },
+                "nested integral sticky",
+            );
+        }
+        items[4].command = DisplayCommand::PushStackingContext(context(
+            Transform2D {
+                translate_x: 0.25,
+                ..Default::default()
+            },
+            1.0,
+        ));
+        assert!(
+            CompositorCache::from_display_list(
+                Arc::new(list(viewport, items.clone())),
+                Color::WHITE
+            )
+            .is_none(),
+            "fractional inner translations remain on the complete raster"
+        );
+        items[4].command =
+            DisplayCommand::PushStackingContext(context(Transform2D::default(), 0.5));
+        assert!(
+            CompositorCache::from_display_list(Arc::new(list(viewport, items)), Color::WHITE)
+                .is_none(),
+            "a genuine nested offscreen opacity scope is still refused"
+        );
     }
 
     #[test]

@@ -6828,12 +6828,7 @@ impl JsRuntime {
                     let css_name = css_prop_from_member(property);
                     if !css_name.starts_with("--") && cssom_property_name_supported(&css_name) {
                         return Ok(JsValue::String(
-                            (self
-                                .inline_declarations_cached(dom, node)
-                                .into_iter()
-                                .find(|(name, _, _)| *name == css_name)
-                                .map_or_else(String::new, |(_, value, _)| value))
-                            .into(),
+                            self.declared_property_value(dom, node, &css_name).into(),
                         ));
                     }
                 }
