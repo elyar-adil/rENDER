@@ -371,6 +371,41 @@ impl Solver<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    pub(super) fn layout_block_with_containing_height(
+        &mut self,
+        node_id: FormattingNodeId,
+        containing: PhysicalRect,
+        containing_rtl: bool,
+        positioning_containing: PhysicalRect,
+        positioning_containing_rtl: bool,
+        margin_box_y: f32,
+        depth: usize,
+        forced_content_width: Option<f32>,
+        containing_height_definite: bool,
+        collapse_children: bool,
+        forced_height: Option<FlexHeight>,
+        flex_static_alignment: Option<FlexStaticAlignment>,
+        trim: MarginTrim,
+    ) -> Option<BlockResult> {
+        self.layout_block_with_inherited_floats(
+            node_id,
+            containing,
+            containing_rtl,
+            positioning_containing,
+            positioning_containing_rtl,
+            margin_box_y,
+            depth,
+            forced_content_width,
+            containing_height_definite,
+            collapse_children,
+            forced_height,
+            flex_static_alignment,
+            trim,
+            &[],
+        )
+    }
+
     // Keep the CSS block constraint algorithm in specification order so each
     // sizing and auto-margin step remains directly auditable against CSS 2.
     #[allow(
@@ -379,7 +414,7 @@ impl Solver<'_> {
         clippy::fn_params_excessive_bools,
         reason = "the bools are independent direction, height-definiteness and margin-collapsing inputs"
     )]
-    pub(super) fn layout_block_with_containing_height(
+    fn layout_block_with_inherited_floats(
         &mut self,
         node_id: FormattingNodeId,
         containing: PhysicalRect,
@@ -400,7 +435,16 @@ impl Solver<'_> {
         // alignment for auto insets, not the ancestor positioning CB.
         flex_static_alignment: Option<FlexStaticAlignment>,
         trim: MarginTrim,
+        inherited_floats: &[FloatArea],
     ) -> Option<BlockResult> {
+        if depth > self.options.limits.max_depth {
+            self.diagnostics.push(LayoutDiagnostic {
+                node: self.source(node_id),
+                code: LayoutDiagnosticCode::DepthLimit,
+                message: "layout depth limit exceeded".to_owned(),
+            });
+            return None;
+        }
         let node = self.formatting.get(node_id)?.clone();
         let style = node
             .style_source
@@ -1169,7 +1213,15 @@ impl Solver<'_> {
                 let trim_end = child_trim.contains(MarginTrim::BLOCK_END);
                 let mut trailing_group = 0;
                 let mut children = Vec::new();
-                let mut floats = Vec::new();
+                // Ordinary block boxes share the enclosing formatting
+                // context. Its floats constrain descendant LINE boxes, not
+                // the normal block's border/background/percentage basis.
+                // An independent formatting context starts a fresh list.
+                let mut floats = if establishes_bfc {
+                    Vec::new()
+                } else {
+                    inherited_floats.to_vec()
+                };
                 let mut last_in_flow: Option<BlockResult> = None;
                 // The margin group that reaches the first non-empty content
                 // box. Empty boxes that collapse through contribute their
@@ -1257,6 +1309,34 @@ impl Solver<'_> {
                                 cursor_y,
                                 depth.saturating_add(1),
                                 specified_content_height,
+                                &floats,
+                            )
+                        } else if !floats.is_empty()
+                            && self.normal_block_shares_float_context(child)
+                        {
+                            // CSS 2.1 §9.5: non-positioned block boxes flow
+                            // vertically as if floats did not exist. Their
+                            // line boxes, including nested ordinary blocks,
+                            // must shorten or move past the intrusion.
+                            self.layout_block_with_inherited_floats(
+                                child,
+                                PhysicalRect::new(
+                                    content_x,
+                                    content_y,
+                                    child_width,
+                                    child_containing_height,
+                                ),
+                                self_rtl,
+                                positioned_child_containing,
+                                positioned_child_containing_rtl,
+                                cursor_y,
+                                depth.saturating_add(1),
+                                None,
+                                child_containing_height_definite,
+                                true,
+                                None,
+                                None,
+                                MarginTrim::default(),
                                 &floats,
                             )
                         } else {
@@ -1888,6 +1968,44 @@ impl Solver<'_> {
             flow_height: height,
             intrinsic_height: height,
         })
+    }
+
+    fn normal_block_shares_float_context(&self, child: FormattingNodeId) -> bool {
+        let Some(node) = self.formatting.get(child) else {
+            return false;
+        };
+        let style = node
+            .style_source
+            .and_then(|source| self.styles.get(&source));
+        matches!(
+            node.kind,
+            FormattingNodeKind::BlockContainer {
+                context: FormattingContextKind::Block
+            }
+        ) && !establishes_block_formatting_context(style)
+            && !matches!(
+                style.and_then(|style| style.typed("display")),
+                Some(TypedPropertyValue::Display(Display::Normal {
+                    inside: DisplayInside::FlowRoot,
+                    ..
+                }))
+            )
+            && !style.is_some_and(|style| {
+                style.legacy_line_clamp().is_some()
+                    || matches!(
+                        style.typed("column-count"),
+                        Some(TypedPropertyValue::ColumnCount(
+                            render_css::properties::ColumnCount::Count(_)
+                        ))
+                    )
+                    || matches!(
+                        style.typed("column-width"),
+                        Some(TypedPropertyValue::ColumnWidth(
+                            render_css::properties::ColumnWidth::Length(_)
+                        ))
+                    )
+            })
+            && self.replaced_size(node.source, None, None).is_none()
     }
 
     fn trim_block_edges(&mut self, id: FragmentId, top: bool, bottom: bool) {
