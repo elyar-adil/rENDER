@@ -297,8 +297,8 @@ mod tests {
     fn fallback_is_not_created_for_internal_or_non_network_documents() {
         let doc = Document::parse("<title>test</title>");
         let url = Url::parse("file:///tmp/example.html").unwrap();
-        assert!(discover_favicons(doc.dom(), &url, true).is_empty());
+        assert_eq!(discover_favicons(doc.dom(), &url, true), Vec::<Url>::new());
         let url = Url::parse("https://page.example/path").unwrap();
-        assert!(discover_favicons(doc.dom(), &url, false).is_empty());
+        assert_eq!(discover_favicons(doc.dom(), &url, false), Vec::<Url>::new());
     }
 }
