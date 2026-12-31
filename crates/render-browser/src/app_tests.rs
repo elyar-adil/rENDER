@@ -3352,6 +3352,9 @@ fn headless_app_with_render_worker_and_network(
         image_decoder: crate::app::image_decoder::ImageDecoder::new(
             render_net::CompletionWake::default(),
         ),
+        favicon_decoder: crate::app::favicon_worker::FaviconDecoder::new(
+            render_net::CompletionWake::default(),
+        ),
         last_image_decode_tab: None,
         disk_cache: None,
         pending_disk_clear: None,
@@ -5936,6 +5939,281 @@ fn serve_requests(
     }
 }
 
+fn favicon_fixture_png(color: Color) -> Vec<u8> {
+    use image_codec::ImageEncoder as _;
+    let pixel = [color.red, color.green, color.blue, color.alpha];
+    let mut png = Vec::new();
+    image_codec::codecs::png::PngEncoder::new(&mut png)
+        .write_image(
+            &pixel.repeat(4),
+            2,
+            2,
+            image_codec::ExtendedColorType::Rgba8,
+        )
+        .expect("encode fixture png");
+    png
+}
+
+fn favicon_fixture_ico(png: &[u8]) -> Vec<u8> {
+    // One real PNG-backed 2x2 ICO directory entry.
+    let mut ico = vec![0, 0, 1, 0, 1, 0, 2, 2, 0, 0, 1, 0, 32, 0];
+    ico.extend(u32::try_from(png.len()).unwrap().to_le_bytes());
+    ico.extend(22_u32.to_le_bytes());
+    ico.extend(png);
+    ico
+}
+
+struct FaviconPeerResponse {
+    path: &'static str,
+    status: &'static str,
+    mime: &'static str,
+    body: Vec<u8>,
+    gate: Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>,
+}
+
+fn favicon_peer(responses: Vec<FaviconPeerResponse>) -> (Url, std::thread::JoinHandle<()>) {
+    use std::io::Write as _;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let peer = std::thread::spawn(move || {
+        for response in responses {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "favicon peer request missing: {}",
+                            response.path
+                        );
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("favicon fixture accept: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let request = read_http_request(&mut stream);
+            assert!(
+                request
+                    .request_line
+                    .starts_with(&format!("GET {} ", response.path)),
+                "{:?}",
+                request.request_line
+            );
+            if let Some((arrived, release)) = response.gate {
+                arrived.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(20)).unwrap();
+                // A superseded favicon can legitimately close its socket.
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    response.status,
+                    response.mime,
+                    response.body.len()
+                );
+                let _ = stream.write_all(&response.body);
+            } else {
+                write!(stream, "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", response.status, response.mime, response.body.len()).unwrap();
+                stream.write_all(&response.body).unwrap();
+            }
+        }
+    });
+    (base, peer)
+}
+
+fn favicon_response(
+    path: &'static str,
+    mime: &'static str,
+    body: impl Into<Vec<u8>>,
+) -> FaviconPeerResponse {
+    FaviconPeerResponse {
+        path,
+        status: "200 OK",
+        mime,
+        body: body.into(),
+        gate: None,
+    }
+}
+
+fn drive_favicon_test(app: &mut BrowserApp, tab: TabId) {
+    app.poll_network();
+    if app.pages[&tab].navigation.pending.is_none()
+        && app.pages[&tab].committed_render.is_none()
+        && app.pages[&tab].expected_render.is_none()
+    {
+        app.schedule_page_render_for_tab(tab);
+    }
+    app.poll_render_worker();
+    app.recover_unresolved_render_requests();
+    app.start_images(tab);
+}
+
+fn wait_for_tab_favicon(app: &mut BrowserApp, tab: TabId, color: Color) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        drive_favicon_test(app, tab);
+        if let Some(icon) = app
+            .tabs
+            .tabs()
+            .iter()
+            .find(|entry| entry.id == tab)
+            .and_then(|entry| entry.favicon.as_ref())
+            && icon.pixels().first() == Some(&color)
+        {
+            assert!(icon.pixels().iter().all(|pixel| *pixel == color));
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "favicon did not install for tab {tab:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn favicon_real_png_and_ico_fallback_keep_independent_tab_pixels() {
+    let red = Color::rgb(230, 20, 30);
+    let green = Color::rgb(10, 200, 70);
+    let (base, peer) = favicon_peer(vec![
+        favicon_response("/a", "text/html", b"<!doctype html><title>A</title><link rel='shortcut ICON' href='/a.png' sizes='32x32'>".to_vec()),
+        favicon_response("/a.png", "image/png", favicon_fixture_png(red)),
+        favicon_response("/b", "text/html", b"<!doctype html><title>B</title>".to_vec()),
+        favicon_response("/favicon.ico", "image/x-icon", favicon_fixture_ico(&favicon_fixture_png(green))),
+    ]);
+    let (mut app, first, _render_started) = first_paint_app();
+    app.navigate_target(
+        first,
+        NavigationTarget::Url(base.join("a").unwrap()),
+        HistoryMode::Push,
+    );
+    wait_for_tab_favicon(&mut app, first, red);
+    app.handle_tab_intent(render_browser::model::TabIntent::New);
+    let second = app.tabs.active_id();
+    app.navigate_target(
+        second,
+        NavigationTarget::Url(base.join("b").unwrap()),
+        HistoryMode::Push,
+    );
+    wait_for_tab_favicon(&mut app, second, green);
+    assert_eq!(
+        app.tabs
+            .tabs()
+            .iter()
+            .find(|entry| entry.id == first)
+            .unwrap()
+            .favicon
+            .as_ref()
+            .unwrap()
+            .pixels()[0],
+        red
+    );
+    peer.join().unwrap();
+}
+
+#[test]
+fn favicon_stale_navigation_response_cannot_replace_current_icon() {
+    let red = Color::rgb(220, 10, 10);
+    let blue = Color::rgb(20, 30, 230);
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let (old_base, old_peer) = favicon_peer(vec![
+        favicon_response(
+            "/old",
+            "text/html",
+            b"<!doctype html><title>Old</title><link rel='icon' href='/slow.png'>".to_vec(),
+        ),
+        FaviconPeerResponse {
+            path: "/slow.png",
+            status: "200 OK",
+            mime: "image/png",
+            body: favicon_fixture_png(red),
+            gate: Some((arrived_tx, release_rx)),
+        },
+    ]);
+    let (new_base, new_peer) = favicon_peer(vec![
+        favicon_response(
+            "/new",
+            "text/html",
+            b"<!doctype html><title>New</title><link rel='icon' href='/new.png'>".to_vec(),
+        ),
+        favicon_response("/new.png", "image/png", favicon_fixture_png(blue)),
+    ]);
+    let (mut app, tab, _render_started) = first_paint_app();
+    app.navigate_target(
+        tab,
+        NavigationTarget::Url(old_base.join("old").unwrap()),
+        HistoryMode::Push,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while arrived_rx.try_recv().is_err() {
+        app.poll_network();
+        assert!(
+            Instant::now() < deadline,
+            "slow favicon request never arrived"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.navigate_target(
+        tab,
+        NavigationTarget::Url(new_base.join("new").unwrap()),
+        HistoryMode::Push,
+    );
+    wait_for_tab_favicon(&mut app, tab, blue);
+    release_tx.send(()).unwrap();
+    old_peer.join().unwrap();
+    new_peer.join().unwrap();
+    for _ in 0..20 {
+        app.poll_network();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        app.tabs.active().favicon.as_ref().unwrap().pixels()[0],
+        blue
+    );
+}
+
+#[test]
+fn favicon_missing_or_non_image_response_leaves_placeholder() {
+    let (base, peer) = favicon_peer(vec![
+        favicon_response(
+            "/missing",
+            "text/html",
+            b"<!doctype html><title>Missing</title><link rel='icon' href='/bad.png'>".to_vec(),
+        ),
+        favicon_response("/bad.png", "text/html", b"<p>not an image</p>".to_vec()),
+        FaviconPeerResponse {
+            path: "/favicon.ico",
+            status: "404 Not Found",
+            mime: "text/html",
+            body: b"missing".to_vec(),
+            gate: None,
+        },
+    ]);
+    let (mut app, tab, _render_started) = first_paint_app();
+    app.navigate_target(
+        tab,
+        NavigationTarget::Url(base.join("missing").unwrap()),
+        HistoryMode::Push,
+    );
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        drive_favicon_test(&mut app, tab);
+        if app.pages[&tab].navigation.pending.is_none() && !app.pages[&tab].favicon.pending() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing favicon did not settle");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(app.tabs.active().favicon.is_none());
+    peer.join().unwrap();
+}
+
 /// Runs the shell until no page transfer is in flight, or fails at the deadline.
 fn drain_page_fetches(app: &mut BrowserApp) {
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -7427,13 +7705,25 @@ fn static_stream_peer(
         // can be detected rather than looking like a transient network failure.
         server.set_nonblocking(true).unwrap();
         let until = Instant::now() + Duration::from_secs(2);
+        let mut seen_favicon = false;
         while Instant::now() < until {
             if let Ok((mut socket, _)) = server.accept() {
                 socket.set_nonblocking(false).unwrap();
-                panic!(
-                    "unexpected duplicate request: {:?}",
-                    read_http_request(&mut socket).request_line
+                let request = read_http_request(&mut socket).request_line;
+                // This is a newly supported browser-chrome request, not a
+                // duplicate stylesheet/script/image transfer.
+                assert_eq!(
+                    request.split_whitespace().nth(1),
+                    Some("/favicon.ico"),
+                    "unexpected duplicate content request {request:?}"
                 );
+                assert!(!seen_favicon, "duplicate favicon request");
+                seen_favicon = true;
+                write!(
+                    socket,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -8371,15 +8661,27 @@ fn progressive_stream_peer(
         doc.write_all(tail.as_bytes()).unwrap();
         server.set_nonblocking(true).unwrap();
         let until = Instant::now() + Duration::from_secs(2);
+        let mut seen_favicon = false;
         while Instant::now() < until {
             if let Ok((mut socket, _)) = server.accept() {
                 socket.set_nonblocking(false).unwrap();
-                panic!(
-                    "duplicate request {:?}",
-                    read_http_request(&mut socket).request_line
+                let request = read_http_request(&mut socket).request_line;
+                // This is a newly supported browser-chrome request, not a
+                // duplicate stylesheet/script/image transfer.
+                assert_eq!(
+                    request.split_whitespace().nth(1),
+                    Some("/favicon.ico"),
+                    "unexpected duplicate content request {request:?}"
                 );
+                assert!(!seen_favicon, "duplicate favicon request");
+                seen_favicon = true;
+                write!(
+                    socket,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(5));
         }
     })
 }

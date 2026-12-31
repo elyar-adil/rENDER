@@ -320,7 +320,11 @@ pub fn decode_animation_with_limits(
     match format {
         ImageFormat::Gif => gif::decode(bytes, limits, animation_limits).map(Some),
         ImageFormat::WebP => webp::decode(bytes, limits, animation_limits).map(Some),
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Avif | ImageFormat::Svg => Ok(None),
+        ImageFormat::Png
+        | ImageFormat::Jpeg
+        | ImageFormat::Avif
+        | ImageFormat::Ico
+        | ImageFormat::Svg => Ok(None),
     }
 }
 

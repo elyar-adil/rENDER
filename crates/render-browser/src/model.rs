@@ -1,4 +1,6 @@
 //! Browser tab state independent of rendering and networking.
+use crate::favicon::Favicon;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TabId(u64);
@@ -16,6 +18,7 @@ pub struct Tab {
     pub title: String,
     pub address: String,
     pub loading: bool,
+    pub favicon: Option<Arc<Favicon>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -147,6 +150,7 @@ impl TabModel {
             title: title.into(),
             address: address.into(),
             loading: false,
+            favicon: None,
         };
         Self {
             tabs: vec![first],
@@ -216,6 +220,16 @@ impl TabModel {
         }
     }
 
+    pub fn set_favicon(&mut self, id: TabId, favicon: Option<Arc<Favicon>>) -> bool {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+            && tab.favicon != favicon
+        {
+            tab.favicon = favicon;
+            return true;
+        }
+        false
+    }
+
     pub fn set_loading(&mut self, id: TabId, loading: bool) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.loading = loading;
@@ -230,6 +244,7 @@ impl TabModel {
             title: crate::home::HOME_TITLE.to_owned(),
             address: crate::navigation::NavigationTarget::Home.display_address(),
             loading: false,
+            favicon: None,
         });
         self.active = id;
         id

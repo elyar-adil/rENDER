@@ -980,6 +980,58 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Composite a small browser-chrome icon into the clipped framebuffer.
+    /// Sample at physical pixel centers, preserving its straight alpha.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "icon geometry and source indices are clipped to their finite bounds"
+    )]
+    fn favicon(&mut self, icon: &crate::favicon::Favicon, rect: Rect) {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let left = rect
+            .x
+            .max(self.clip.x)
+            .floor()
+            .clamp(0.0, self.width as f32) as u32;
+        let top = rect
+            .y
+            .max(self.clip.y)
+            .floor()
+            .clamp(0.0, self.height as f32) as u32;
+        let right = (rect.x + rect.width)
+            .min(self.clip.x + self.clip.width)
+            .ceil()
+            .clamp(0.0, self.width as f32) as u32;
+        let bottom = (rect.y + rect.height)
+            .min(self.clip.y + self.clip.height)
+            .ceil()
+            .clamp(0.0, self.height as f32) as u32;
+        let (width, height) = icon.dimensions();
+        for y in top..bottom {
+            let v = (y as f32 + 0.5 - rect.y) / rect.height;
+            if !(0.0..1.0).contains(&v) {
+                continue;
+            }
+            let sy = (v * height as f32).min((height - 1) as f32) as u32;
+            for x in left..right {
+                let u = (x as f32 + 0.5 - rect.x) / rect.width;
+                if !(0.0..1.0).contains(&u) {
+                    continue;
+                }
+                let sx = (u * width as f32).min((width - 1) as f32) as u32;
+                let color = icon.pixels()[(sy * width + sx) as usize];
+                let rgb = (u32::from(color.red) << 16)
+                    | (u32::from(color.green) << 8)
+                    | u32::from(color.blue);
+                let index = y as usize * self.width as usize + x as usize;
+                self.pixels[index] = blend(self.pixels[index], rgb, color.alpha);
+            }
+        }
+    }
+
     /// Fill a clipped rectangle with a translucent color while preserving the
     /// pixels underneath. Used by focused page-control selection overlays.
     #[allow(
@@ -1464,6 +1516,23 @@ fn paint_tab_icon(
     color: u32,
     background: u32,
 ) {
+    if let Some(icon) = &tab.favicon {
+        let (image_width, image_height) = icon.dimensions();
+        let slot = 16.0 * scale;
+        let fit = (slot / image_width as f32).min(slot / image_height as f32);
+        let width = image_width as f32 * fit;
+        let height = image_height as f32 * fit;
+        canvas.favicon(
+            icon,
+            Rect {
+                x: text_x + (slot - width) * 0.5,
+                y: y - height * 0.5,
+                width,
+                height,
+            },
+        );
+        return;
+    }
     // Small overlapping page outlines reserve a stable slot for the
     // loading indicator and distinguish internal pages from web tabs.
     if tab.address.starts_with("render://") {
@@ -2578,6 +2647,32 @@ mod tests {
         clippy::float_cmp,
         reason = "test window and chrome coordinates are small finite physical pixels"
     )]
+
+    #[test]
+    fn tab_favicon_paints_real_pixels_with_alpha_and_clip() {
+        let mut tabs = crate::model::TabModel::new("Icon", "https://example.test/");
+        let id = tabs.active_id();
+        let icon = crate::favicon::Favicon::from_pixels(
+            2,
+            2,
+            vec![
+                render_core::paint::Color::rgb(255, 0, 0),
+                render_core::paint::Color::TRANSPARENT,
+                render_core::paint::Color::rgba(0, 255, 0, 128),
+                render_core::paint::Color::rgb(0, 0, 255),
+            ],
+        )
+        .expect("valid icon");
+        tabs.set_favicon(id, Some(std::sync::Arc::new(icon)));
+        let mut pixels = vec![0x00ff_ffff; 32 * 32];
+        let mut canvas = super::Canvas::new(&mut pixels, 32, 32);
+        super::paint_tab_icon(&mut canvas, tabs.active(), 8.0, 16.0, 1.0, 0, 0x00ff_ffff);
+        assert_eq!(pixels[9 * 32 + 9], 0x00ff_0000);
+        assert_eq!(pixels[9 * 32 + 21], 0x00ff_ffff);
+        assert_eq!(pixels[21 * 32 + 9], 0x007f_ff7f);
+        assert_eq!(pixels[21 * 32 + 21], 0x0000_00ff);
+        assert_eq!(pixels[2 * 32 + 2], 0x00ff_ffff);
+    }
 
     use std::time::Duration;
 
