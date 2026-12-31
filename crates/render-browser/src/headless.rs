@@ -2357,8 +2357,8 @@ impl HeadlessSession {
             .filter_map(|(node, raw)| {
                 let mut rect = *raw;
                 if let Some(projected) = &projected {
-                    rect = projected.get(node).map_or_else(
-                        || ElementRect {
+                    rect = projected.get(node).map_or(
+                        ElementRect {
                             x: raw.x - origin.x,
                             y: raw.y - origin.y,
                             ..*raw
