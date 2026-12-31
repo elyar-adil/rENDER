@@ -313,14 +313,10 @@ pub(super) fn parts(
         numbering: "latn".to_owned(),
         style: NumberStyle::Decimal,
         notation: NumberNotation::Standard,
-        use_grouping: true,
-        minimum_integer_digits: 1,
-        minimum_fraction_digits: 0,
-        maximum_fraction_digits: if value.abs() >= 1e15 { 0 } else { 3 },
-        compact_default_rounding: false,
+        use_grouping: super::Grouping::Auto,
+        digits: super::NumberDigits::fraction_only(0, if value.abs() >= 1e15 { 0 } else { 3 }),
         currency_display: CurrencyDisplay::Symbol,
         sign_display: SignDisplay::Never,
-        truncate: false,
     };
     let mut parts = number_format_parts(&num, value.abs());
     let one = parts.len() == 1 && parts[0].0 == "integer" && parts[0].1 == "1";

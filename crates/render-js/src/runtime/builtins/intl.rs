@@ -66,8 +66,10 @@ use duration_format::{
     BaseStyle as DurationBaseStyle, DurationOptions, UnitOption as DurationUnitOption,
     UnitStyle as DurationUnitStyle,
 };
+mod number_rounding;
+use number_rounding::{Digits as NumberDigits, Mode as RoundingMode, Priority as RoundingPriority};
 mod unit_format;
-use unit_format::{Decimal as UnitDecimal, NumberPartsOptions, UnitWidth};
+use unit_format::{Decimal as UnitDecimal, Grouping, NumberPartsOptions, UnitWidth};
 mod list_format;
 mod locale;
 use list_format::{ListOptions, ListStyle, ListType};
@@ -212,16 +214,10 @@ pub(crate) struct NumberFormatOptions {
     pub(crate) numbering: String,
     pub(crate) style: NumberStyle,
     pub(crate) notation: NumberNotation,
-    pub(crate) use_grouping: bool,
-    pub(crate) minimum_integer_digits: u8,
-    pub(crate) minimum_fraction_digits: u8,
-    pub(crate) maximum_fraction_digits: u8,
-    /// Compact notation with no explicit fraction-digit option uses CLDR's
-    /// "more precision of 0 fraction digits or 2 significant digits" rule.
-    pub(crate) compact_default_rounding: bool,
+    pub(crate) use_grouping: Grouping,
+    pub(crate) digits: NumberDigits,
     pub(crate) currency_display: CurrencyDisplay,
     pub(crate) sign_display: SignDisplay,
-    pub(crate) truncate: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -684,7 +680,7 @@ impl JsRuntime {
             }
             IntlOp::NumberFormatFormat => {
                 self.intl_number_format_receiver(receiver)?;
-                self.intl_bound_function(receiver, IntlOp::NumberFormatBoundFormat, "format", 1)
+                self.intl_bound_function(receiver, IntlOp::NumberFormatBoundFormat, "", 1)
             }
             IntlOp::NumberFormatBoundFormat => {
                 let options = self.intl_number_format_receiver(receiver)?;
@@ -918,17 +914,13 @@ impl JsRuntime {
             value.cloned().unwrap_or(JsValue::Undefined),
             crate::runtime::eval::PrimitiveHint::Number,
         )?;
-        if options.notation == NumberNotation::Standard
-            && matches!(options.style, NumberStyle::Decimal | NumberStyle::Unit(..))
-        {
-            let exact = match &primitive {
-                JsValue::String(value) => UnitDecimal::parse(&value.to_lossy()),
-                JsValue::BigInt(value) => UnitDecimal::parse(&value.to_string_radix(10)),
-                _ => None,
-            };
-            if let Some(exact) = exact {
-                return Ok(localized_number_parts(options, exact));
-            }
+        let exact = match &primitive {
+            JsValue::String(value) => UnitDecimal::parse(&value.to_lossy()),
+            JsValue::BigInt(value) => UnitDecimal::parse(&value.to_string_radix(10)),
+            _ => None,
+        };
+        if let Some(exact) = exact {
+            return Ok(localized_number_parts(options, exact));
         }
         let number = self.to_number_value(dom, &primitive)?;
         Ok(number_format_parts(options, number))
@@ -1749,65 +1741,109 @@ impl JsRuntime {
         options: Option<&JsValue>,
     ) -> Result<NumberFormatOptions, JsError> {
         let requested = self.intl_canonicalize_locale_list(dom, locales)?;
-        let options = Self::intl_options_object(options)?;
-        self.intl_relative_validate_matcher(dom, &options)?;
-        let numbering_option = self.intl_string_option(dom, &options, "numberingSystem")?;
+        let options = self.intl_relative_options_object(options)?;
+        let roots: Vec<_> = options
+            .iter()
+            .filter_map(|value| match value {
+                JsValue::Object(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        self.with_transient_roots(&roots, |runtime| {
+            runtime.intl_number_format_options_inner(dom, &requested, &options)
+        })
+    }
+
+    fn intl_number_format_options_inner(
+        &mut self,
+        dom: &mut Dom,
+        requested: &[String],
+        options: &Option<JsValue>,
+    ) -> Result<NumberFormatOptions, JsError> {
+        self.intl_relative_validate_matcher(dom, options)?;
+        let numbering_option = self.intl_string_option(dom, options, "numberingSystem")?;
         if numbering_option
             .as_ref()
             .is_some_and(|numbering| !locale::valid_type(numbering))
         {
             return Err(self.range_error("Invalid numberingSystem"));
         }
+        // SetNumberFormatUnitOptions: validate and read each property in the
+        // specified order, including options not applicable to the chosen style.
         let style_name = self
-            .intl_string_option(dom, &options, "style")?
+            .intl_string_option(dom, options, "style")?
             .unwrap_or_else(|| "decimal".to_owned());
-        let currency = self.intl_string_option(dom, &options, "currency")?;
-        let unit = self.intl_string_option(dom, &options, "unit")?;
+        if !matches!(
+            style_name.as_str(),
+            "decimal" | "percent" | "currency" | "unit"
+        ) {
+            return Err(self.range_error("Invalid number format style"));
+        }
+        let currency = self.intl_string_option(dom, options, "currency")?;
+        if currency.is_none() && style_name == "currency" {
+            return Err(JsError::type_error(
+                "currency is required with style 'currency'",
+            ));
+        }
+        if currency
+            .as_ref()
+            .is_some_and(|code| code.len() != 3 || !code.bytes().all(|b| b.is_ascii_alphabetic()))
+        {
+            return Err(self.range_error("Invalid currency code"));
+        }
+        let currency_display_name = self
+            .intl_string_option(dom, options, "currencyDisplay")?
+            .unwrap_or_else(|| "symbol".to_owned());
+        if !matches!(
+            currency_display_name.as_str(),
+            "symbol" | "code" | "name" | "narrowSymbol"
+        ) {
+            return Err(self.range_error("Invalid currencyDisplay"));
+        }
+        let currency_sign = self
+            .intl_string_option(dom, options, "currencySign")?
+            .unwrap_or_else(|| "standard".to_owned());
+        if !matches!(currency_sign.as_str(), "standard" | "accounting") {
+            return Err(self.range_error("Invalid currencySign"));
+        }
+        let unit = self.intl_string_option(dom, options, "unit")?;
+        if unit.is_none() && style_name == "unit" {
+            return Err(JsError::type_error("unit is required with style 'unit'"));
+        }
         if unit
             .as_deref()
             .is_some_and(|unit| !unit_format::valid_unit(unit))
         {
             return Err(self.range_error("Invalid unit identifier"));
         }
-        let unit_width = match self.intl_string_option(dom, &options, "unitDisplay")? {
+        let unit_width = match self.intl_string_option(dom, options, "unitDisplay")? {
             None => UnitWidth::Short,
             Some(value) => {
                 UnitWidth::parse(&value).ok_or_else(|| self.range_error("Invalid unitDisplay"))?
             }
         };
         let style = match style_name.as_str() {
-            "decimal" => {
-                if currency.is_some() {
-                    return Err(JsError::type_error(
-                        "currency is only valid with style 'currency'",
-                    ));
-                }
-                NumberStyle::Decimal
-            }
-            "percent" => {
-                if currency.is_some() {
-                    return Err(JsError::type_error(
-                        "currency is only valid with style 'currency'",
-                    ));
-                }
-                NumberStyle::Percent
-            }
+            "decimal" => NumberStyle::Decimal,
+            "percent" => NumberStyle::Percent,
             "currency" => {
-                let Some(code) = currency else {
-                    return Err(self.range_error("currency is required with style 'currency'"));
-                };
-                if code.len() != 3 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
-                    return Err(self.range_error("Invalid currency code"));
-                }
-                NumberStyle::Currency(code.to_ascii_uppercase())
+                NumberStyle::Currency(currency.expect("required currency").to_ascii_uppercase())
             }
-            "unit" => {
-                let unit =
-                    unit.ok_or_else(|| JsError::type_error("unit is required with style 'unit'"))?;
-                NumberStyle::Unit(unit, unit_width)
-            }
-            _ => return Err(self.range_error("Invalid number format style")),
+            "unit" => NumberStyle::Unit(unit.expect("required unit"), unit_width),
+            _ => unreachable!(),
         };
+        let currency_display = match currency_display_name.as_str() {
+            "code" => CurrencyDisplay::Code,
+            "symbol" => CurrencyDisplay::Symbol,
+            _ if !matches!(style, NumberStyle::Currency(_)) => CurrencyDisplay::Symbol,
+            _ => {
+                return Err(
+                    self.range_error("Only symbol and code currencyDisplay are implemented")
+                );
+            }
+        };
+        if matches!(style, NumberStyle::Currency(_)) && currency_sign != "standard" {
+            return Err(self.range_error("Accounting currencySign is not implemented"));
+        }
         let has_unit = matches!(style, NumberStyle::Unit(..));
         let request = requested.iter().find_map(|request| {
             if has_unit {
@@ -1846,72 +1882,58 @@ impl JsRuntime {
             locale.push_str("-u-nu-");
             locale.push_str(&numbering);
         }
+
         let notation = match self
-            .intl_string_option(dom, &options, "notation")?
+            .intl_string_option(dom, options, "notation")?
             .as_deref()
         {
             None | Some("standard") => NumberNotation::Standard,
             Some("compact") => NumberNotation::Compact,
-            Some(_) => {
+            _ => {
                 return Err(self.range_error(
                     "Only standard and compact notation are implemented by Intl.NumberFormat",
                 ));
             }
         };
-        if has_unit && notation != NumberNotation::Standard {
-            return Err(self.range_error("Compact unit notation is not implemented"));
-        }
-        let compact_display = self
-            .intl_string_option(dom, &options, "compactDisplay")?
-            .unwrap_or_else(|| "short".to_owned());
-        if compact_display != "short" {
-            return Err(
-                self.range_error("Only short compactDisplay is implemented by Intl.NumberFormat")
-            );
-        }
-        if self
-            .intl_get_option(dom, &options, "maximumSignificantDigits")?
-            .is_some()
-        {
-            return Err(self
-                .range_error("maximumSignificantDigits is not implemented by Intl.NumberFormat"));
-        }
-        if self
-            .intl_get_option(dom, &options, "minimumSignificantDigits")?
-            .is_some()
-        {
-            return Err(self
-                .range_error("minimumSignificantDigits is not implemented by Intl.NumberFormat"));
-        }
-        let truncate = match self
-            .intl_string_option(dom, &options, "roundingMode")?
-            .as_deref()
-        {
-            None | Some("halfExpand") => false,
-            Some("trunc") => true,
-            _ => return Err(self.range_error("Unsupported Intl.NumberFormat roundingMode")),
-        };
-        if let Some(sign) = self.intl_string_option(dom, &options, "currencySign")?
-            && sign != "standard"
-        {
-            return Err(
-                self.range_error("Intl.NumberFormat currencySign 'accounting' is not implemented")
-            );
-        }
-        let currency_display = match self
-            .intl_string_option(dom, &options, "currencyDisplay")?
-            .as_deref()
-        {
-            None | Some("symbol") => CurrencyDisplay::Symbol,
-            Some("code") => CurrencyDisplay::Code,
-            Some(_) => {
-                return Err(
-                    self.range_error("Only symbol and code currencyDisplay are implemented")
-                );
+        let (min_default, max_default) = match (&style, notation) {
+            (NumberStyle::Currency(code), NumberNotation::Standard) => {
+                let digits = currency_digits(code);
+                (digits, digits)
             }
+            (NumberStyle::Percent, _) => (0, 0),
+            _ => (0, 3),
+        };
+        let digits =
+            self.intl_number_digit_options(dom, options, min_default, max_default, notation)?;
+        let compact_display = self
+            .intl_string_option(dom, options, "compactDisplay")?
+            .unwrap_or_else(|| "short".to_owned());
+        if !matches!(compact_display.as_str(), "short" | "long") {
+            return Err(self.range_error("Invalid compactDisplay"));
+        }
+        if notation == NumberNotation::Compact && (compact_display != "short" || has_unit) {
+            return Err(self.range_error("Long or unit compact notation is not implemented"));
+        }
+
+        let default_grouping = if notation == NumberNotation::Compact {
+            Grouping::Min2
+        } else {
+            Grouping::Auto
+        };
+        let use_grouping = match self.intl_get_option(dom, options, "useGrouping")? {
+            None => default_grouping,
+            Some(JsValue::Boolean(true)) => Grouping::Always,
+            Some(value) if !value.is_truthy() => Grouping::Never,
+            Some(value) => match self.to_string_value(dom, &value)?.to_lossy().as_str() {
+                "true" | "false" => default_grouping,
+                "auto" => Grouping::Auto,
+                "always" => Grouping::Always,
+                "min2" => Grouping::Min2,
+                _ => return Err(self.range_error("Invalid useGrouping value")),
+            },
         };
         let sign_display = match self
-            .intl_string_option(dom, &options, "signDisplay")?
+            .intl_string_option(dom, options, "signDisplay")?
             .as_deref()
         {
             None | Some("auto") => SignDisplay::Auto,
@@ -1919,69 +1941,174 @@ impl JsRuntime {
             Some("always") => SignDisplay::Always,
             Some("exceptZero") => SignDisplay::ExceptZero,
             Some("negative") => SignDisplay::Negative,
-            Some(_) => return Err(self.range_error("Invalid signDisplay")),
+            _ => return Err(self.range_error("Invalid signDisplay")),
         };
-        let use_grouping = match self.intl_get_option(dom, &options, "useGrouping")? {
-            None => true,
-            Some(JsValue::String(text)) => match text.to_lossy().as_str() {
-                "false" => false,
-                "true" | "always" | "auto" => true,
-                "min2" => true,
-                _ => return Err(self.range_error("Invalid useGrouping value")),
-            },
-            Some(value) => value.is_truthy(),
-        };
-        let minimum_integer_digits = self
-            .intl_integer_option(dom, &options, "minimumIntegerDigits", 1, 21)?
-            .unwrap_or(1);
-        let minimum_fraction_digits =
-            self.intl_integer_option(dom, &options, "minimumFractionDigits", 0, 100)?;
-        let maximum_fraction_digits =
-            self.intl_integer_option(dom, &options, "maximumFractionDigits", 0, 100)?;
-        let compact_default_rounding = notation == NumberNotation::Compact
-            && minimum_fraction_digits.is_none()
-            && maximum_fraction_digits.is_none();
-        let default_maximum = match (&style, notation) {
-            (NumberStyle::Decimal, NumberNotation::Compact) => 0,
-            (NumberStyle::Decimal, NumberNotation::Standard) | (NumberStyle::Unit(..), _) => 3,
-            (NumberStyle::Percent, _) => 0,
-            (NumberStyle::Currency(code), _) => currency_digits(code),
-        };
-        let default_minimum = match (&style, notation) {
-            (_, NumberNotation::Compact) => 0,
-            (NumberStyle::Currency(code), NumberNotation::Standard) => currency_digits(code),
-            (
-                NumberStyle::Decimal | NumberStyle::Percent | NumberStyle::Unit(..),
-                NumberNotation::Standard,
-            ) => 0,
-        };
-        let (minimum_fraction_digits, maximum_fraction_digits) =
-            match (minimum_fraction_digits, maximum_fraction_digits) {
-                (None, None) => (default_minimum, default_maximum),
-                (Some(minimum), None) => (minimum, default_maximum.max(minimum)),
-                (None, Some(maximum)) => (maximum.min(default_minimum), maximum),
-                (Some(minimum), Some(maximum)) => {
-                    if minimum > maximum {
-                        return Err(
-                            self.range_error("minimumFractionDigits exceeds maximumFractionDigits")
-                        );
-                    }
-                    (minimum, maximum)
-                }
-            };
         Ok(NumberFormatOptions {
             locale,
             numbering,
             style,
             notation,
             use_grouping,
-            minimum_integer_digits,
-            minimum_fraction_digits,
-            maximum_fraction_digits,
-            compact_default_rounding,
+            digits,
             currency_display,
             sign_display,
-            truncate,
+        })
+    }
+
+    fn intl_raw_number_option(
+        &mut self,
+        dom: &mut Dom,
+        name: &str,
+        value: &Option<JsValue>,
+        minimum: u16,
+        maximum: u16,
+    ) -> Result<Option<u16>, JsError> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let number = self.to_number_value(dom, value)?;
+        if !number.is_finite() || number < f64::from(minimum) || number > f64::from(maximum) {
+            return Err(self.range_error(&format!("{name} is out of range")));
+        }
+        Ok(Some(number.floor() as u16))
+    }
+
+    /// ECMA-402 `SetNumberFormatDigitOptions`. Raw fraction/significant values
+    /// are obtained before the remaining getters and converted only when
+    /// needed by the selected rounding strategy. Their objects are pinned
+    /// until the outer constructor's transient-root scope exits.
+    fn intl_number_digit_options(
+        &mut self,
+        dom: &mut Dom,
+        options: &Option<JsValue>,
+        min_default: u8,
+        mut max_default: u8,
+        notation: NumberNotation,
+    ) -> Result<NumberDigits, JsError> {
+        let minimum_integer = self
+            .intl_integer_option(dom, options, "minimumIntegerDigits", 1, 21)?
+            .unwrap_or(1);
+        let mut get_raw = |runtime: &mut Self, name| -> Result<Option<JsValue>, JsError> {
+            let value = runtime.intl_get_option(dom, options, name)?;
+            if let Some(JsValue::Object(id)) = value.as_ref() {
+                runtime.transient_roots.push(*id);
+            }
+            Ok(value)
+        };
+        let min_fraction_input = get_raw(self, "minimumFractionDigits")?;
+        let max_fraction_input = get_raw(self, "maximumFractionDigits")?;
+        let min_significant_input = get_raw(self, "minimumSignificantDigits")?;
+        let max_significant_input = get_raw(self, "maximumSignificantDigits")?;
+        let increment_value = self.intl_get_option(dom, options, "roundingIncrement")?;
+        let increment = self
+            .intl_raw_number_option(dom, "roundingIncrement", &increment_value, 1, 5000)?
+            .unwrap_or(1);
+        if !matches!(
+            increment,
+            1 | 2 | 5 | 10 | 20 | 25 | 50 | 100 | 200 | 250 | 500 | 1000 | 2000 | 2500 | 5000
+        ) {
+            return Err(self.range_error("Invalid roundingIncrement"));
+        }
+        let mode = match self.intl_string_option(dom, options, "roundingMode")? {
+            None => RoundingMode::HalfExpand,
+            Some(value) => RoundingMode::parse(&value)
+                .ok_or_else(|| self.range_error("Invalid roundingMode"))?,
+        };
+        let mut priority = match self.intl_string_option(dom, options, "roundingPriority")? {
+            None => RoundingPriority::Auto,
+            Some(value) => RoundingPriority::parse(&value)
+                .ok_or_else(|| self.range_error("Invalid roundingPriority"))?,
+        };
+        let strip_if_integer = match self
+            .intl_string_option(dom, options, "trailingZeroDisplay")?
+            .as_deref()
+        {
+            None | Some("auto") => false,
+            Some("stripIfInteger") => true,
+            _ => return Err(self.range_error("Invalid trailingZeroDisplay")),
+        };
+        if increment != 1 {
+            max_default = min_default;
+        }
+        let has_significant = min_significant_input.is_some() || max_significant_input.is_some();
+        let has_fraction = min_fraction_input.is_some() || max_fraction_input.is_some();
+        let (need_significant, need_fraction) = if priority == RoundingPriority::Auto {
+            (
+                has_significant,
+                !(has_significant || notation == NumberNotation::Compact && !has_fraction),
+            )
+        } else {
+            (true, true)
+        };
+        let mut significant = if need_significant {
+            let min = self
+                .intl_raw_number_option(
+                    dom,
+                    "minimumSignificantDigits",
+                    &min_significant_input,
+                    1,
+                    21,
+                )?
+                .unwrap_or(1);
+            let max = self
+                .intl_raw_number_option(
+                    dom,
+                    "maximumSignificantDigits",
+                    &max_significant_input,
+                    min,
+                    21,
+                )?
+                .unwrap_or(21);
+            Some((min as u8, max as u8))
+        } else {
+            None
+        };
+        let mut fraction = if need_fraction {
+            let min = self
+                .intl_raw_number_option(dom, "minimumFractionDigits", &min_fraction_input, 0, 100)?
+                .map(|v| v as u8);
+            let max = self
+                .intl_raw_number_option(dom, "maximumFractionDigits", &max_fraction_input, 0, 100)?
+                .map(|v| v as u8);
+            Some(match (min, max) {
+                (None, None) => (min_default, max_default),
+                (Some(min), None) => (min, max_default.max(min)),
+                (None, Some(max)) => (min_default.min(max), max),
+                (Some(min), Some(max)) if min <= max => (min, max),
+                _ => {
+                    return Err(
+                        self.range_error("minimumFractionDigits exceeds maximumFractionDigits")
+                    );
+                }
+            })
+        } else {
+            None
+        };
+        if !need_significant && !need_fraction {
+            fraction = Some((0, 0));
+            significant = Some((1, 2));
+            priority = RoundingPriority::More;
+        }
+        if increment != 1 {
+            if significant.is_some() || priority != RoundingPriority::Auto {
+                return Err(JsError::type_error(
+                    "roundingIncrement requires fraction-only rounding",
+                ));
+            }
+            if fraction.is_some_and(|(min, max)| min != max) {
+                return Err(
+                    self.range_error("roundingIncrement requires equal fraction digit bounds")
+                );
+            }
+        }
+        Ok(NumberDigits {
+            minimum_integer,
+            fraction,
+            significant,
+            increment,
+            mode,
+            priority,
+            strip_if_integer,
         })
     }
 
@@ -2364,6 +2491,7 @@ impl JsRuntime {
                             CurrencyDisplay::Code => "code".into(),
                         }),
                     );
+                    set!("currencySign", JsValue::String("standard".into()));
                 }
                 if let NumberStyle::Unit(unit, width) = &options.style {
                     set!("unit", JsValue::String(unit.clone().into()));
@@ -2371,17 +2499,23 @@ impl JsRuntime {
                 }
                 set!(
                     "minimumIntegerDigits",
-                    JsValue::Number(f64::from(options.minimum_integer_digits)),
+                    JsValue::Number(f64::from(options.digits.minimum_integer)),
                 );
+                if let Some((min, max)) = options.digits.fraction {
+                    set!("minimumFractionDigits", JsValue::Number(f64::from(min)));
+                    set!("maximumFractionDigits", JsValue::Number(f64::from(max)));
+                }
+                if let Some((min, max)) = options.digits.significant {
+                    set!("minimumSignificantDigits", JsValue::Number(f64::from(min)));
+                    set!("maximumSignificantDigits", JsValue::Number(f64::from(max)));
+                }
                 set!(
-                    "minimumFractionDigits",
-                    JsValue::Number(f64::from(options.minimum_fraction_digits)),
+                    "useGrouping",
+                    options
+                        .use_grouping
+                        .name()
+                        .map_or(JsValue::Boolean(false), |name| JsValue::String(name.into()))
                 );
-                set!(
-                    "maximumFractionDigits",
-                    JsValue::Number(f64::from(options.maximum_fraction_digits)),
-                );
-                set!("useGrouping", JsValue::Boolean(options.use_grouping));
                 set!(
                     "notation",
                     JsValue::String(
@@ -2404,12 +2538,24 @@ impl JsRuntime {
                 };
                 set!("signDisplay", JsValue::String(sign_display.into()));
                 set!(
+                    "roundingIncrement",
+                    JsValue::Number(f64::from(options.digits.increment))
+                );
+                set!(
                     "roundingMode",
+                    JsValue::String(options.digits.mode.name().into())
+                );
+                set!(
+                    "roundingPriority",
+                    JsValue::String(options.digits.priority.name().into())
+                );
+                set!(
+                    "trailingZeroDisplay",
                     JsValue::String(
-                        if options.truncate {
-                            "trunc"
+                        if options.digits.strip_if_integer {
+                            "stripIfInteger"
                         } else {
-                            "halfExpand"
+                            "auto"
                         }
                         .into()
                     )
@@ -3290,10 +3436,6 @@ fn format_minute(minute: i32, _style: NumericStyle) -> String {
     format!("{minute:02}")
 }
 
-/// The en-US decimal/grouping separator and percent sign, as used here.
-const GROUP_SEPARATOR: char = ',';
-const DECIMAL_SEPARATOR: char = '.';
-
 fn currency_digits(code: &str) -> u8 {
     unit_format::currency_digits(code)
 }
@@ -3302,19 +3444,78 @@ fn currency_symbol(code: &str) -> &'static str {
     unit_format::currency_symbol(code)
 }
 
+fn decorate_number_style(
+    options: &NumberFormatOptions,
+    mut parts: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    if let NumberStyle::Currency(code) = &options.style {
+        // The existing currency renderer has English prefix patterns only.
+        // Number digit selection and rounding nevertheless apply exactly to
+        // all finite currency values, including BigInt and decimal strings.
+        let symbol = match options.currency_display {
+            CurrencyDisplay::Symbol => {
+                let symbol = currency_symbol(code);
+                if symbol.is_empty() {
+                    format!("{code} ")
+                } else {
+                    symbol.to_owned()
+                }
+            }
+            CurrencyDisplay::Code => format!("{code} "),
+        };
+        let index = parts
+            .iter()
+            .position(|(kind, _)| matches!(kind.as_str(), "integer" | "nan" | "infinity"))
+            .unwrap_or(parts.len());
+        parts.insert(index, ("currency".to_owned(), symbol));
+    }
+    if matches!(options.style, NumberStyle::Percent) {
+        parts.push(("percentSign".to_owned(), "%".to_owned()));
+    }
+    parts
+}
+
 fn localized_number_parts(
     options: &NumberFormatOptions,
     number: UnitDecimal,
 ) -> Vec<(String, String)> {
-    unit_format::decimal_parts(
+    // All supported notations and styles use the same exact rounding
+    // arithmetic. Scaling for percent / compact only moves the decimal point.
+    let number = if matches!(options.style, NumberStyle::Percent) {
+        number_rounding::shift(&number, 2)
+    } else {
+        number
+    };
+    let mut divisor = if options.notation == NumberNotation::Compact {
+        (number_rounding::decimal_exponent(&number) / 3).clamp(0, 4)
+    } else {
+        0
+    };
+    let rounded = loop {
+        let scaled = if divisor == 0 {
+            number.clone()
+        } else {
+            number_rounding::shift(&number, -divisor * 3)
+        };
+        let rounded = options.digits.round(&scaled);
+        // A rounded mantissa can reach the next magnitude; re-round the
+        // original number at that magnitude, not the already-rounded value.
+        if options.notation == NumberNotation::Compact && rounded.integer.len() >= 4 && divisor < 4
+        {
+            divisor += 1;
+        } else {
+            break rounded;
+        }
+    };
+    let mut parts = unit_format::rounded_decimal_parts(
         &NumberPartsOptions {
             locale: &options.locale,
             numbering: &options.numbering,
             grouping: options.use_grouping,
-            min_integer: options.minimum_integer_digits,
-            min_fraction: options.minimum_fraction_digits,
-            max_fraction: options.maximum_fraction_digits,
-            trunc: options.truncate,
+            min_integer: options.digits.minimum_integer,
+            min_fraction: 0,
+            max_fraction: 0,
+            trunc: false,
             sign: options.sign_display,
             unit: if let NumberStyle::Unit(unit, width) = &options.style {
                 Some((unit, *width))
@@ -3322,165 +3523,40 @@ fn localized_number_parts(
                 None
             },
         },
-        number,
-    )
+        &rounded,
+    );
+    if divisor > 0 {
+        parts.push((
+            "compact".to_owned(),
+            ["", "K", "M", "B", "T"][divisor as usize].to_owned(),
+        ));
+    }
+    decorate_number_style(options, parts)
 }
 
 fn number_format_parts(options: &NumberFormatOptions, value: f64) -> Vec<(String, String)> {
-    if options.notation == NumberNotation::Standard
-        && matches!(options.style, NumberStyle::Decimal | NumberStyle::Unit(..))
-        && let Some(number) = UnitDecimal::from_number(value)
-    {
+    if let Some(number) = UnitDecimal::from_number(value) {
         return localized_number_parts(options, number);
     }
-    if value.is_nan() {
-        let parts = vec![("nan".to_owned(), "NaN".to_owned())];
-        if let NumberStyle::Unit(unit, width) = &options.style {
-            return unit_format::decorate_unit(&options.locale, unit, *width, "other", parts);
-        }
-        return parts;
-    }
-    let negative = value.is_sign_negative();
-    let mut parts = Vec::new();
+    let is_nan = value.is_nan();
+    let negative = !is_nan && value.is_sign_negative();
     let sign_visible = match options.sign_display {
         SignDisplay::Auto | SignDisplay::Negative => negative,
         SignDisplay::Never => false,
         SignDisplay::Always => true,
-        SignDisplay::ExceptZero => value != 0.0,
+        SignDisplay::ExceptZero => !is_nan,
     };
-    if sign_visible {
-        parts.push((
-            if negative { "minusSign" } else { "plusSign" }.to_owned(),
-            if negative { "-" } else { "+" }.to_owned(),
-        ));
-    }
-    if value.is_infinite() {
-        parts.push(("infinity".to_owned(), "∞".to_owned()));
-        if let NumberStyle::Unit(unit, width) = &options.style {
-            return unit_format::decorate_unit(&options.locale, unit, *width, "other", parts);
-        }
-        return parts;
-    }
-    let mut magnitude = value.abs();
-    if matches!(options.style, NumberStyle::Percent) {
-        magnitude *= 100.0;
-    }
-    let (mut scaled, mut exponent) = if options.notation == NumberNotation::Compact {
-        compact_scale(magnitude)
-    } else {
-        (magnitude, 0)
-    };
-    let (rounded, maximum_fraction) = loop {
-        let maximum_fraction = if options.compact_default_rounding {
-            usize::from(scaled < 10.0)
-        } else {
-            usize::from(options.maximum_fraction_digits)
-        };
-        let round = |n: f64| {
-            if options.truncate {
-                n.trunc()
-            } else {
-                n.round()
-            }
-        };
-        let rounded = if maximum_fraction == 0 {
-            round(scaled)
-        } else {
-            let factor = 10f64.powi(i32::try_from(maximum_fraction).unwrap_or(100));
-            round(scaled * factor) / factor
-        };
-        if options.notation == NumberNotation::Compact && rounded >= 1_000.0 && exponent < 4 {
-            exponent += 1;
-            scaled = magnitude / 1_000f64.powi(exponent);
-            continue;
-        }
-        break (rounded, maximum_fraction);
-    };
-    let mut text = format!("{rounded:.maximum_fraction$}");
-    if !text.contains('.') {
-        text.push('.');
-    }
-    let (integer_text, fraction_text) = text.split_once('.').unwrap_or((&text, ""));
-    let mut fraction = fraction_text.to_owned();
-    while fraction.len() > usize::from(options.minimum_fraction_digits) && fraction.ends_with('0') {
-        fraction.pop();
-    }
-    while fraction.len() < usize::from(options.minimum_fraction_digits) {
-        fraction.push('0');
-    }
-    let mut integer = integer_text.trim_start_matches('0').to_owned();
-    if integer.is_empty() {
-        integer.push('0');
-    }
-    while integer.len() < usize::from(options.minimum_integer_digits) {
-        integer.insert(0, '0');
-    }
-    if let NumberStyle::Currency(code) = &options.style {
-        match options.currency_display {
-            CurrencyDisplay::Symbol => {
-                let symbol = currency_symbol(code);
-                parts.push((
-                    "currency".to_owned(),
-                    if symbol.is_empty() {
-                        format!("{code} ")
-                    } else {
-                        symbol.to_owned()
-                    },
-                ));
-            }
-            CurrencyDisplay::Code => {
-                parts.push(("currency".to_owned(), format!("{code} ")));
-            }
-        }
-    }
-    push_integer_parts(
-        &mut parts,
-        &integer,
-        options.use_grouping && options.notation == NumberNotation::Standard,
+    let mut parts = unit_format::nonfinite_parts(
+        &options.locale,
+        &options.numbering,
+        is_nan,
+        negative,
+        sign_visible,
     );
-    if !fraction.is_empty() {
-        parts.push(("decimal".to_owned(), DECIMAL_SEPARATOR.to_string()));
-        parts.push(("fraction".to_owned(), fraction));
+    if let NumberStyle::Unit(unit, width) = &options.style {
+        parts = unit_format::decorate_unit(&options.locale, unit, *width, "other", parts);
     }
-    if options.notation == NumberNotation::Compact && exponent > 0 {
-        parts.push((
-            "compact".to_owned(),
-            ["", "K", "M", "B", "T"][usize::try_from(exponent).unwrap_or(0)].to_owned(),
-        ));
-    }
-    if matches!(options.style, NumberStyle::Percent) {
-        parts.push(("percentSign".to_owned(), "%".to_owned()));
-    }
-    relative_time::localize_number_parts(&options.numbering, &mut parts);
-    parts
-}
-
-/// The compact divisor exponent (0 for values below 1000) and the value
-/// divided by it. Above the largest built-in suffix the value keeps growing;
-/// it is still exact, only the suffix stops changing.
-fn compact_scale(magnitude: f64) -> (f64, i32) {
-    if magnitude < 1_000.0 {
-        return (magnitude, 0);
-    }
-    let exponent = (magnitude.log10() / 3.0).floor() as i32;
-    let exponent = exponent.clamp(1, 4);
-    (magnitude / 1_000f64.powi(exponent), exponent)
-}
-
-fn push_integer_parts(parts: &mut Vec<(String, String)>, integer: &str, grouping: bool) {
-    if !grouping || integer.len() <= 3 {
-        parts.push(("integer".to_owned(), integer.to_owned()));
-        return;
-    }
-    let first = integer.len() % 3;
-    let first = if first == 0 { 3 } else { first };
-    parts.push(("integer".to_owned(), integer[..first].to_owned()));
-    let mut index = first;
-    while index < integer.len() {
-        parts.push(("group".to_owned(), GROUP_SEPARATOR.to_string()));
-        parts.push(("integer".to_owned(), integer[index..index + 3].to_owned()));
-        index += 3;
-    }
+    decorate_number_style(options, parts)
 }
 
 fn plural_category(options: &PluralRulesOptions, value: f64) -> &'static str {
@@ -4139,18 +4215,56 @@ mod tests {
     }
 
     #[test]
-    fn number_format_rejects_missing_currency_and_unsupported_notation() {
+    fn number_format_exact_rounding_consistent_across_numeric_types() {
+        assert_eq!(
+            ok(
+                "let nf=new Intl.NumberFormat('en-US',{roundingMode:'halfEven',roundingIncrement:5,minimumFractionDigits:2,maximumFractionDigits:2,useGrouping:false}); [nf.format(1.025),nf.format('-1.075'),nf.format('999999999999999999999999.975'),nf.format(100000000000000000001n)].join('|')"
+            ),
+            "1.00|-1.10|1000000000000000000000000.00|100000000000000000001.00"
+        );
+        assert_eq!(
+            ok(
+                "let nf=new Intl.NumberFormat('en-US',{maximumSignificantDigits:3,roundingMode:'floor',useGrouping:false}); [nf.format(999.99),nf.format('-0.009999'),nf.format('999999999999999999.9')].join('|')"
+            ),
+            "999|-0.01|999000000000000000"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('en-US',{style:'percent',minimumFractionDigits:1,maximumFractionDigits:1,roundingMode:'halfEven'}).format('0.1255')"
+            ),
+            "12.6%"
+        );
+        assert_eq!(
+            ok(
+                "let o=new Intl.NumberFormat('en-US',{minimumSignificantDigits:3}).resolvedOptions(); [o.minimumSignificantDigits,o.maximumSignificantDigits,Object.hasOwn(o,'minimumFractionDigits'),o.roundingIncrement,o.roundingMode,o.roundingPriority,o.trailingZeroDisplay].join('|')"
+            ),
+            "3|21|false|1|halfExpand|auto|auto"
+        );
+        assert_eq!(
+            error_name(
+                "new Intl.NumberFormat('en',{roundingIncrement:5,maximumSignificantDigits:3})"
+            ),
+            "TypeError"
+        );
+        assert_eq!(
+            error_name("new Intl.NumberFormat('en',{roundingIncrement:5,maximumFractionDigits:2})"),
+            "RangeError"
+        );
+    }
+
+    #[test]
+    fn number_format_validates_currency_and_rejects_unsupported_notation() {
         assert_eq!(
             error_name("new Intl.NumberFormat('en-US',{style:'currency'})"),
-            "RangeError"
+            "TypeError"
         );
         assert_eq!(
             error_name("new Intl.NumberFormat('en-US',{notation:'scientific'})"),
             "RangeError"
         );
         assert_eq!(
-            error_name("new Intl.NumberFormat('en-US',{style:'percent',currency:'USD'})"),
-            "TypeError"
+            ok("new Intl.NumberFormat('en-US',{style:'percent',currency:'USD'}).format(0.5)"),
+            "50%"
         );
     }
 

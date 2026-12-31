@@ -2,7 +2,7 @@
 //! numeric and unit patterns, and the shared ICU4X `ListFormat` implementation.
 use super::SignDisplay;
 use super::list_format::{self, ListOptions, ListStyle, ListType};
-use super::unit_format::{self, Decimal, NumberPartsOptions, UnitWidth};
+use super::unit_format::{self, Decimal, Grouping, NumberPartsOptions, UnitWidth};
 use crate::runtime::builtins::temporal::duration::DurationRecord;
 use crate::utf16::JsString;
 
@@ -254,7 +254,11 @@ impl DurationOptions {
                 &NumberPartsOptions {
                     locale: &self.locale,
                     numbering: &self.numbering,
-                    grouping: width.is_some(),
+                    grouping: if width.is_some() {
+                        Grouping::Auto
+                    } else {
+                        Grouping::Never
+                    },
                     min_integer,
                     min_fraction,
                     max_fraction,
