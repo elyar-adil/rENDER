@@ -5,6 +5,7 @@ pub mod chrome;
 pub mod compositor;
 pub mod cors;
 pub mod editor;
+pub mod favicon;
 pub mod font_backend;
 pub mod font_faces;
 pub mod font_matching;

@@ -154,6 +154,7 @@ pub(super) struct PageState {
     /// Image resources whose transfer or decode failed.
     pub(super) image_errors: usize,
     pub(super) pending_images: Option<PendingImages>,
+    pub(super) favicon: crate::app::favicon_worker::FaviconState,
     pub(super) styles_resolved: bool,
     pub(super) pending_style_sheets: Option<PendingStyleSheets>,
     pub(super) scripts_resolved: bool,
@@ -524,6 +525,7 @@ impl PageState {
             script_runtime_errors: 0,
             image_errors: 0,
             pending_images: None,
+            favicon: crate::app::favicon_worker::FaviconState::default(),
             styles_resolved: false,
             pending_style_sheets: None,
             scripts_resolved: false,
@@ -647,6 +649,7 @@ impl PageState {
         self.early_epoch = None;
         self.cancel_style_sheets();
         self.cancel_scripts();
+        self.favicon.reset(false);
         // A document switch cancels every running CSS transition. Dispatch the
         // cancellations in the old document before replacing its runtime.
         let cancellations = self
@@ -1088,6 +1091,7 @@ impl PageState {
         self.cancel_scripts();
         self.cancel_fonts();
         self.cancel_images();
+        self.favicon.cancel();
     }
 
     pub(super) fn cancel_style_sheets(&mut self) {

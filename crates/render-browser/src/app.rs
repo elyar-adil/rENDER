@@ -161,6 +161,7 @@ use softbuffer::Context;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 pub(super) mod compiler;
+pub(super) mod favicon_worker;
 pub(super) mod image_decoder;
 mod menus;
 pub(super) mod page_turn_scheduler;
@@ -330,6 +331,7 @@ pub(super) struct BrowserApp {
     pub(super) pending_fetches: Vec<PendingPageFetch>,
     pub(super) compiler: compiler::ScriptCompiler,
     pub(super) image_decoder: image_decoder::ImageDecoder,
+    pub(super) favicon_decoder: favicon_worker::FaviconDecoder,
     pub(super) last_image_decode_tab: Option<TabId>,
     pub(super) disk_cache: Option<DiskCacheWorker>,
     pub(super) pending_disk_clear: Option<DiskCacheOperationId>,
@@ -575,7 +577,8 @@ impl BrowserApp {
             storage: ProfileStorage::open(profile_directory()),
             pending_fetches: Vec::new(),
             compiler: compiler::ScriptCompiler::with_wake(completion_wake.clone()),
-            image_decoder: image_decoder::ImageDecoder::new(completion_wake),
+            image_decoder: image_decoder::ImageDecoder::new(completion_wake.clone()),
+            favicon_decoder: favicon_worker::FaviconDecoder::new(completion_wake),
             last_image_decode_tab: None,
             screenshot: None,
             stylesheet_errors: 0,
@@ -3455,7 +3458,7 @@ impl BrowserApp {
     }
 
     pub(super) fn install_source(&mut self, id: TabId, source: PageSource, loading: bool) {
-        self.install_document(id, source, loading, None, Vec::new());
+        self.install_document(id, source, loading, None, Vec::new(), false);
     }
 
     fn install_document(
@@ -3465,6 +3468,7 @@ impl BrowserApp {
         loading: bool,
         stream: Option<Arc<NavigationStream>>,
         preview_keys: Vec<ImageResourceKey>,
+        network_document: bool,
     ) {
         if id == self.tabs.active_id() {
             self.dismiss_popup();
@@ -3488,6 +3492,14 @@ impl BrowserApp {
             let (document, early) = stream.map(|s| s.finish()).unwrap_or_default();
             verified_stream = document.is_some();
             page.set_parsed_source(source, document);
+            page.favicon.reset(
+                network_document
+                    && loading
+                    && matches!(
+                        page.navigation.committed().target.history_url().scheme(),
+                        "http" | "https"
+                    ),
+            );
             page.early = early;
             page.early_epoch = Some(self.http_cache.epoch());
             page.restore_local_storage(&self.storage);
@@ -3501,6 +3513,7 @@ impl BrowserApp {
         }
         self.tabs.update(id, title, address);
         self.tabs.set_loading(id, loading);
+        self.tabs.set_favicon(id, None);
         // The DOM is already parsed here. Discover the first external style
         // batch before starting layout/raster, rather than waiting for an
         // unstyled frame that the first-paint gate would discard. Use the
@@ -3529,6 +3542,7 @@ impl BrowserApp {
             self.repaint_chrome();
         }
         self.request_redraw();
+        self.refresh_favicon(id);
     }
 
     /// A displayed prefix already proved these pixels came from settled,
@@ -3601,6 +3615,7 @@ impl BrowserApp {
     /// Propagate the document's `<title>` (including script-driven updates) to
     /// the tab label and window title.
     pub(super) fn sync_page_title(&mut self, id: TabId) {
+        self.refresh_favicon(id);
         let Some(page) = self.pages.get_mut(&id) else {
             return;
         };
@@ -4265,6 +4280,7 @@ impl BrowserApp {
         }
         self.submit_next_image_decode();
         self.schedule_navigation_preview();
+        self.poll_favicons();
     }
 
     /// Work-conserving round-robin admission of canonical responses. A tab
@@ -4409,7 +4425,7 @@ impl BrowserApp {
                 if response.status.is_success() && self.pages.contains_key(&id) {
                     self.activity.record(&final_url);
                 }
-                self.install_document(id, source, true, stream, preview_keys);
+                self.install_document(id, source, true, stream, preview_keys, true);
             }
             Err(message) => self.install_source(
                 id,
@@ -5342,6 +5358,7 @@ impl BrowserApp {
                     || page.pending_scripts.is_some()
                     || page.compiling_scripts.is_some()
                     || page.pending_images.is_some()
+                    || page.favicon.pending()
                     || !page.page.pending_fetch_queue_empty()
                     || !page.page.pending_module_load_queue_empty()
                     || !page.pending_dynamic_imports.is_empty()
