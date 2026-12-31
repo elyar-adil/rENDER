@@ -519,7 +519,7 @@ pub struct JsRuntime {
     canvas_host: Option<Box<dyn crate::canvas::CanvasHost>>,
     /// Annex B.2.5 legacy `RegExp` static values, updated by every successful
     /// built-in match and read by `RegExp.$1`..`$9` and their aliases.
-    legacy_regexp: crate::runtime::builtins::regexp::LegacyRegExpState,
+    legacy_regexp: Vec<crate::runtime::builtins::regexp::LegacyRegExpState>,
     /// The `CanvasRenderingContext2D` object of each canvas, so that repeated
     /// `getContext` calls return the same object. Rooted for the collector.
     canvas_contexts: BTreeMap<crate::canvas::CanvasId, ObjectId>,
@@ -759,7 +759,7 @@ impl JsRuntime {
             media_query_lists: Vec::new(),
             mutation_seen_revision: dom.revision(),
             canvas_host: None,
-            legacy_regexp: crate::runtime::builtins::regexp::LegacyRegExpState::default(),
+            legacy_regexp: vec![crate::runtime::builtins::regexp::LegacyRegExpState::default()],
             canvas_contexts: BTreeMap::new(),
             canvas_gradient_objects: BTreeMap::new(),
             next_gradient_id: 1,
@@ -803,6 +803,8 @@ impl JsRuntime {
         self.window_event_handlers.push(BTreeMap::new());
         self.body_load_content.push(None);
         self.contexts.push(context);
+        self.legacy_regexp
+            .push(crate::runtime::builtins::regexp::LegacyRegExpState::default());
     }
 
     /// Runs `body` with `realm` as the current realm, the realm of the running

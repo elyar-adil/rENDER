@@ -8357,10 +8357,10 @@ impl JsRuntime {
                     Err(JsError::type_error("Temporal constructors require 'new'"))
                 }
                 Some(ObjectHost::IntlConstructor(
-                    crate::runtime::builtins::intl::IntlKind::Segmenter,
-                )) => Err(JsError::type_error(
-                    "Intl.Segmenter constructor requires 'new'",
-                )),
+                    crate::runtime::builtins::intl::IntlKind::Segmenter
+                    | crate::runtime::builtins::intl::IntlKind::Locale
+                    | crate::runtime::builtins::intl::IntlKind::ListFormat,
+                )) => Err(JsError::type_error("Intl constructor requires 'new'")),
                 Some(ObjectHost::IntlConstructor(
                     crate::runtime::builtins::intl::IntlKind::RelativeTimeFormat,
                 )) => Err(JsError::type_error(

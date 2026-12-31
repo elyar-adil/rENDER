@@ -243,3 +243,33 @@ fn a_wrapped_function_carries_arguments_in_and_results_out() {
         "7,true"
     );
 }
+
+#[test]
+fn regexp_legacy_accessors_require_their_own_intrinsic_and_do_not_share_state() {
+    let (mut dom, mut runtime) = page();
+    run(&mut dom, &mut runtime, "/(a)/.test('a')");
+    let other = runtime.create_realm(&mut dom);
+    assert_eq!(run_in(&mut dom, &mut runtime, other, "RegExp.input"), "");
+    run_in(&mut dom, &mut runtime, other, "/(b)/.test('b')");
+    assert_eq!(run(&mut dom, &mut runtime, "RegExp.input"), "a");
+    assert_eq!(run_in(&mut dom, &mut runtime, other, "RegExp.input"), "b");
+    assert_eq!(
+        run(
+            &mut dom,
+            &mut runtime,
+            r"
+        const original = RegExp;
+        const d = Object.getOwnPropertyDescriptor(original, 'input');
+        let ok = true;
+        for (const bad of [null, undefined, /x/, {}, class Child extends RegExp {}]) {
+            try { d.get.call(bad); ok = false; } catch(e) { ok = ok && e instanceof TypeError; }
+            try { d.set.call(bad, 'wrong'); ok = false; } catch(e) { ok = ok && e instanceof TypeError; }
+        }
+        globalThis.RegExp = {};
+        d.set.call(original, 'still-valid');
+        ok && d.get.call(original) === 'still-valid'
+    "
+        ),
+        "true"
+    );
+}

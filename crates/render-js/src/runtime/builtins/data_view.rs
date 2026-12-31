@@ -60,20 +60,21 @@ impl Access {
         matches!(self, Self::BigInt64 | Self::BigUint64)
     }
 
-    /// The typed-array element type this accessor converts with. `Float16` has
-    /// no typed-array counterpart, so it converts through `f16_bits`.
-    const fn kind(self) -> Option<TypedArrayKind> {
-        Some(match self {
+    /// The typed-array element type this accessor converts with.
+    const fn kind(self) -> TypedArrayKind {
+        match self {
             Self::Int8 => TypedArrayKind::Int8,
             Self::Uint8 => TypedArrayKind::Uint8,
             Self::Int16 => TypedArrayKind::Int16,
             Self::Uint16 => TypedArrayKind::Uint16,
             Self::Int32 => TypedArrayKind::Int32,
             Self::Uint32 => TypedArrayKind::Uint32,
+            Self::Float16 => TypedArrayKind::Float16,
             Self::Float32 => TypedArrayKind::Float32,
             Self::Float64 => TypedArrayKind::Float64,
-            Self::Float16 | Self::BigInt64 | Self::BigUint64 => return None,
-        })
+            Self::BigInt64 => TypedArrayKind::BigInt64,
+            Self::BigUint64 => TypedArrayKind::BigUint64,
+        }
     }
 
     fn from_native(function: NativeFunction) -> Option<Self> {
@@ -152,10 +153,7 @@ fn decode_bigint(access: Access, bytes: &[u8]) -> JsBigInt {
 /// reverses those bytes.
 fn encode_bytes(access: Access, value: f64, big_endian: bool) -> Vec<u8> {
     let mut bytes = vec![0_u8; access.width()];
-    match access.kind() {
-        Some(kind) => kind.store(value, &mut bytes),
-        None => bytes.copy_from_slice(&f16_bits(value).to_le_bytes()),
-    }
+    access.kind().store(value, &mut bytes);
     if big_endian {
         bytes.reverse();
     }
@@ -165,61 +163,7 @@ fn encode_bytes(access: Access, value: f64, big_endian: bool) -> Vec<u8> {
 /// The `Number` a getter returns for an element's bytes, given in little-endian
 /// order. A float accessor reinterprets the bits; it does not convert them.
 fn decode_number(access: Access, bytes: &[u8]) -> f64 {
-    match access.kind() {
-        Some(kind) => kind.load(bytes),
-        None => f16_value(u16::from_le_bytes([bytes[0], bytes[1]])),
-    }
-}
-
-/// Round a number to the nearest IEEE 754 binary16 value, ties to even, and
-/// return its 16-bit pattern (ECMA-262 `Float16Round`). A magnitude from 65520
-/// up is past the halfway point to 2^16, so it rounds to infinity.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_possible_wrap,
-    reason = "every value here is a small integer checked against the binary16 ranges"
-)]
-fn f16_bits(value: f64) -> u16 {
-    if value.is_nan() {
-        return 0x7E00;
-    }
-    let sign: u16 = if value.is_sign_negative() { 0x8000 } else { 0 };
-    let magnitude = value.abs();
-    if magnitude >= 65520.0 {
-        return sign | 0x7C00;
-    }
-    if magnitude < 2f64.powi(-14) {
-        // Subnormal: the quantum is 2^-24. A mantissa that rounds up to 1024
-        // is the smallest normal, and that is exactly the bit pattern 1024.
-        let mantissa = (magnitude * 2f64.powi(24)).round_ties_even();
-        return sign | mantissa as u16;
-    }
-    // Normal: the exponent is the binary64 one, and the 11-bit significand
-    // rounds to ten stored bits.
-    let exponent = ((magnitude.to_bits() >> 52) & 0x7FF) as i32 - 1023;
-    let scaled = magnitude * 2f64.powi(10 - exponent);
-    let mut significand = scaled.round_ties_even() as u32;
-    let mut biased = exponent + 15;
-    if significand == 2048 {
-        significand = 1024;
-        biased += 1;
-    }
-    sign | ((biased as u16) << 10) | ((significand - 1024) as u16)
-}
-
-/// The number a binary16 bit pattern denotes.
-fn f16_value(bits: u16) -> f64 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exponent = i32::from((bits >> 10) & 0x1F);
-    let significand = f64::from(bits & 0x3FF);
-    let magnitude = match exponent {
-        0 => significand * 2f64.powi(-24),
-        31 if significand == 0.0 => f64::INFINITY,
-        31 => f64::NAN,
-        _ => (1024.0 + significand) * 2f64.powi(exponent - 25),
-    };
-    sign * magnitude
+    access.kind().load(bytes)
 }
 
 /// A byte or element count as a JavaScript Number. Buffer and view sizes are
