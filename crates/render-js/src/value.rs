@@ -1185,6 +1185,12 @@ pub(crate) enum NativeFunction {
     /// `DocumentFragment` gets the non-element parent query (DOM §4.2.6).
     NonElementGetElementById,
     LocationToString,
+    WindowLocationGetter,
+    WindowLocationSetter,
+    DocumentLocationGetter,
+    DocumentLocationSetter,
+    LocationHrefGetter,
+    LocationHrefSetter,
     LocationAssign,
     LocationReplace,
     LocationReload,
@@ -3854,6 +3860,8 @@ pub(crate) struct CssomRuleCache {
 pub struct RealmRecord {
     global: ObjectId,
     document: ObjectId,
+    /// The browsing context’s unforgeable Location identity, not a script-writable binding.
+    window_location: Option<ObjectId>,
     object_prototype: ObjectId,
     /// `%Error.prototype%`, the home object the `stack` setter checks against
     /// (the error-stack-accessor proposal's
@@ -3972,6 +3980,7 @@ pub struct RealmRecord {
 /// A realm without the host globals (one from `CreateRealm`) gets inert
 /// placeholders that no script can reach.
 struct HostIntrinsics {
+    window_location: Option<ObjectId>,
     element_prototype: ObjectId,
     dom_prototypes: BTreeMap<&'static str, ObjectId>,
     storage_prototype: ObjectId,
@@ -3989,6 +3998,7 @@ impl HostIntrinsics {
             id
         };
         Self {
+            window_location: None,
             element_prototype: placeholder(),
             dom_prototypes: BTreeMap::new(),
             storage_prototype: placeholder(),
@@ -4316,6 +4326,14 @@ impl Realm {
         self.realms[realm.0].document
     }
 
+    pub(crate) fn window_location_of(&self, realm: RealmId) -> Option<ObjectId> {
+        self.realms[realm.0].window_location
+    }
+
+    pub(crate) fn window_location(&self) -> Option<ObjectId> {
+        self.window_location
+    }
+
     /// Points the `parent`, `top` and `frameElement` globals of a browsing
     /// context at its embedding. `install_host_globals` gives every new realm
     /// itself for all three, which is right only for a top-level window.
@@ -4521,6 +4539,7 @@ impl Realm {
             None => HostIntrinsics::placeholders(objects, object_prototype),
         };
         let HostIntrinsics {
+            window_location,
             element_prototype,
             dom_prototypes,
             storage_prototype,
@@ -4604,6 +4623,7 @@ impl Realm {
         RealmRecord {
             global,
             document,
+            window_location,
             object_prototype,
             error_prototype,
             function_prototype,
@@ -5004,7 +5024,7 @@ impl Realm {
                 ),
             ],
         );
-        Self::install_location(
+        let window_location = Self::install_location(
             objects,
             global,
             document,
@@ -5577,6 +5597,7 @@ impl Realm {
         Self::install_timers(objects, global);
         Self::install_worker_interface(objects, global, object_prototype, function_prototype);
         HostIntrinsics {
+            window_location: Some(window_location),
             element_prototype,
             dom_prototypes,
             storage_prototype,
@@ -9271,23 +9292,49 @@ impl Realm {
             );
         }
         for (name, value) in location_components(url) {
-            objects[location.0].properties.insert(
-                name.to_owned(),
-                PropertyDescriptor::builtin(JsValue::String((value).into())),
-            );
+            if name != "href" {
+                objects[location.0].properties.insert(
+                    name.to_owned(),
+                    PropertyDescriptor::builtin(JsValue::String(value.into())),
+                );
+            }
         }
-        for owner in [global, document] {
-            objects[owner.0].properties.insert(
+        // HTML [LegacyUnforgeable] and [PutForwards=href] attributes. Install
+        // actual accessor functions so reflective and ordinary writes share
+        // the same WebIDL setter and cannot replace the Location identity.
+        for (owner, name, getter, setter) in [
+            (
+                global,
                 "location",
-                PropertyDescriptor {
-                    getter: None,
-                    setter: None,
-                    value: JsValue::Object(location),
-                    writable: false,
-                    enumerable: true,
-                    configurable: false,
-                },
+                NativeFunction::WindowLocationGetter,
+                NativeFunction::WindowLocationSetter,
+            ),
+            (
+                document,
+                "location",
+                NativeFunction::DocumentLocationGetter,
+                NativeFunction::DocumentLocationSetter,
+            ),
+            (
+                location,
+                "href",
+                NativeFunction::LocationHrefGetter,
+                NativeFunction::LocationHrefSetter,
+            ),
+        ] {
+            Self::install_attribute(
+                objects,
+                function_prototype,
+                owner,
+                name,
+                getter,
+                Some(setter),
             );
+            objects[owner.0]
+                .properties
+                .get_mut(name)
+                .expect("installed attribute")
+                .configurable = false;
         }
         // The top-level browsing context is its own parent and top window.
         for name in ["window", "self", "parent", "top"] {
@@ -13450,6 +13497,14 @@ impl Realm {
 
     #[must_use]
     pub fn global(&self, key: &str) -> Option<JsValue> {
+        // This internal fast path cannot execute an accessor, but the fixed
+        // native Window.location getter simply returns this same identity.
+        // WorkerLocation remains a read-only data property.
+        if key == "location"
+            && let Some(location) = self.window_location()
+        {
+            return Some(JsValue::Object(location));
+        }
         self.get_property(self.global, key)
     }
 
@@ -13549,6 +13604,7 @@ impl RealmRecord {
         );
         roots.push(self.global);
         roots.push(self.document);
+        roots.extend(self.window_location);
         // A script can replace a global constructor. Literal creation,
         // boxing, async functions and host wrappers still use the original
         // intrinsics even after that property no longer names them.
@@ -13642,12 +13698,20 @@ impl Realm {
         let Some(JsValue::Object(location)) = self.global("location") else {
             return;
         };
-        // The components (`href`, `pathname`, ...) are data properties filled
-        // in when the object is made, so they are rewritten along with the host.
+        // The legacy data components are rewritten with the host URL. The
+        // browser href accessor is unforgeable and reads the host directly.
         let Some(object) = self.object_mut(location) else {
             return;
         };
         for (name, value) in location_components(&url) {
+            if name == "href"
+                && object
+                    .properties
+                    .get(name)
+                    .is_some_and(PropertyDescriptor::is_accessor)
+            {
+                continue;
+            }
             object.properties.insert(
                 name.to_owned(),
                 PropertyDescriptor::builtin(JsValue::String((value).into())),
@@ -14621,7 +14685,12 @@ impl Realm {
             .get(interface)
             .copied()
             .unwrap_or(self.element_prototype);
+        let mut properties = PropertyMap::default();
+        if let Some(location) = self.own_property(self.document, "location") {
+            properties.insert("location", location);
+        }
         let wrapper = self.allocate(JsObject {
+            properties,
             prototype: Some(prototype),
             host: ObjectHost::Document(node),
             ..JsObject::default()

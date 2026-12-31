@@ -285,6 +285,21 @@ impl JsRuntime {
                 self.remove_event_listener(dom, receiver, arguments)
             }
             NativeFunction::DispatchEvent => self.dispatch_event(dom, receiver, arguments),
+            NativeFunction::WindowLocationGetter | NativeFunction::DocumentLocationGetter => {
+                self.location_attribute(receiver, function)
+            }
+            NativeFunction::WindowLocationSetter | NativeFunction::DocumentLocationSetter => {
+                self.forward_location_assignment(dom, receiver, function, arguments)
+            }
+            NativeFunction::LocationHrefGetter => match self.realm.host(receiver) {
+                Some(ObjectHost::Location(url)) => Ok(JsValue::String(url.to_string().into())),
+                _ => Err(JsError::type_error("incompatible Location href receiver")),
+            },
+            NativeFunction::LocationHrefSetter => self.set_location_href(
+                dom,
+                receiver,
+                arguments.first().unwrap_or(&JsValue::Undefined),
+            ),
             NativeFunction::LocationToString => match self.realm.host(receiver) {
                 Some(ObjectHost::Location(url)) => Ok(JsValue::String((url.to_string()).into())),
                 _ => Err(JsError::type_error("incompatible Location method receiver")),
