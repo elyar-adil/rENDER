@@ -41,7 +41,16 @@ conservative and implementation-defined in ECMA-402; ICU-specific part source
 classification is not treated as normative. The added data is from
 cldr-core/supplemental/pluralRanges.json in CLDR JSON 48.0.0.
 
-The implementation is not claimed to provide every ECMA-402 capability:
-legacy optional constructor chaining is handled separately. Remaining locale
-and pattern differences should be reported from actual official and
-independent-browser tests, not hidden by test exclusions.
+The ECMA-402 normative optional legacy constructor chaining is implemented
+for both NumberFormat and DateTimeFormat, using the active realm's intrinsic
+constructors and a realm-specific non-registry fallback symbol. The frozen
+own symbol property is defined through the normal observable object operation;
+only the format getter and resolvedOptions unwrap legacy instances. Other
+methods require their actual formatter slots. Bound format functions retain
+identity and their formatter receiver across garbage collection.
+See https://tc39.es/ecma402/#sec-chainnumberformat and
+https://tc39.es/ecma402/#sec-unwrapnumberformat.
+
+The implementation is not claimed to provide every ECMA-402 capability.
+Remaining locale and pattern differences should be reported from actual
+official and independent-browser tests, not hidden by test exclusions.

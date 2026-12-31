@@ -56,7 +56,7 @@ use crate::value::{NativeFunction, ObjectHost};
 use crate::{JsError, JsValue, ObjectId, PropertyDescriptor, Realm};
 use render_dom::Dom;
 
-use super::object::PropertyName;
+use super::object::{PartialDescriptor, PropertyName};
 mod collator;
 use collator::{CollatorInstance, RequestedOptions as CollatorRequestedOptions};
 mod display_names;
@@ -164,11 +164,13 @@ pub(crate) enum IntlOp {
     ResolvedOptions,
     /// The `format`/`compare` accessors, which return a bound callable.
     NumberFormatFormat,
+    NumberFormatResolvedOptions,
     NumberFormatBoundFormat,
     NumberFormatFormatToParts,
     NumberFormatRange,
     NumberFormatRangeToParts,
     DateTimeFormatFormat,
+    DateTimeFormatResolvedOptions,
     DateTimeFormatBoundFormat,
     DateTimeFormatFormatToParts,
     CollatorResolvedOptions,
@@ -197,8 +199,14 @@ pub(crate) enum IntlValue {
     ListFormat(ListOptions),
     DisplayNames(DisplayOptions),
     DurationFormat(DurationOptions),
-    NumberFormat(NumberFormatOptions),
-    DateTimeFormat(DateTimeFormatOptions),
+    NumberFormat {
+        options: NumberFormatOptions,
+        bound_format: Option<ObjectId>,
+    },
+    DateTimeFormat {
+        options: DateTimeFormatOptions,
+        bound_format: Option<ObjectId>,
+    },
     PluralRules(PluralRulesOptions),
     RelativeTimeFormat(RelativeOptions),
     Segmenter(SegmenterOptions),
@@ -700,9 +708,18 @@ impl JsRuntime {
                 }
                 self.intl_resolved_options(&value)
             }
+            IntlOp::NumberFormatResolvedOptions | IntlOp::DateTimeFormatResolvedOptions => {
+                let kind = if operation == IntlOp::NumberFormatResolvedOptions {
+                    IntlKind::NumberFormat
+                } else {
+                    IntlKind::DateTimeFormat
+                };
+                let formatter = self.intl_unwrap_formatter(dom, receiver, kind)?;
+                let value = self.intl_receiver(formatter)?;
+                self.intl_resolved_options(&value)
+            }
             IntlOp::NumberFormatFormat => {
-                self.intl_number_format_receiver(receiver)?;
-                self.intl_bound_function(receiver, IntlOp::NumberFormatBoundFormat, "", 1)
+                self.intl_bound_formatter(dom, receiver, IntlKind::NumberFormat)
             }
             IntlOp::NumberFormatBoundFormat => {
                 let options = self.intl_number_format_receiver(receiver)?;
@@ -759,8 +776,7 @@ impl JsRuntime {
                 }
             }
             IntlOp::DateTimeFormatFormat => {
-                self.intl_date_time_format_receiver(receiver)?;
-                self.intl_bound_function(receiver, IntlOp::DateTimeFormatBoundFormat, "format", 1)
+                self.intl_bound_formatter(dom, receiver, IntlKind::DateTimeFormat)
             }
             IntlOp::DateTimeFormatBoundFormat => {
                 let options = self.intl_date_time_format_receiver(receiver)?;
@@ -863,12 +879,14 @@ impl JsRuntime {
                     IntlValue::Locale(runtime.intl_locale_tag(dom, locales, options)?)
                 }
                 IntlKind::Collator => runtime.intl_collator_options(dom, locales, options)?,
-                IntlKind::DateTimeFormat => IntlValue::DateTimeFormat(
-                    runtime.intl_date_time_format_options(dom, locales, options)?,
-                ),
-                IntlKind::NumberFormat => IntlValue::NumberFormat(
-                    runtime.intl_number_format_options(dom, locales, options)?,
-                ),
+                IntlKind::DateTimeFormat => IntlValue::DateTimeFormat {
+                    options: runtime.intl_date_time_format_options(dom, locales, options)?,
+                    bound_format: None,
+                },
+                IntlKind::NumberFormat => IntlValue::NumberFormat {
+                    options: runtime.intl_number_format_options(dom, locales, options)?,
+                    bound_format: None,
+                },
                 IntlKind::PluralRules => IntlValue::PluralRules(
                     runtime.intl_plural_rules_options(dom, locales, options)?,
                 ),
@@ -890,6 +908,142 @@ impl JsRuntime {
         })
     }
 
+    /// Function-call path. The normative optional `ChainNumberFormat` and
+    /// `ChainDateTimeFormat` apply only when there is no `NewTarget`, and use a
+    /// genuine realm-specific fallback symbol with a frozen own descriptor.
+    pub(in crate::runtime) fn intl_call(
+        &mut self,
+        dom: &mut Dom,
+        kind: IntlKind,
+        constructor: ObjectId,
+        receiver: &JsValue,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let formatter = self.intl_construct(dom, kind, constructor, None, arguments)?;
+        if !matches!(kind, IntlKind::NumberFormat | IntlKind::DateTimeFormat) {
+            return Ok(formatter);
+        }
+        let JsValue::Object(receiver_id) = receiver else {
+            return Ok(formatter);
+        };
+        let JsValue::Object(formatter_id) = formatter else {
+            unreachable!("Intl constructor result");
+        };
+        self.with_transient_roots(&[*receiver_id, formatter_id], |runtime| {
+            let intrinsic = runtime.realm.intl_legacy_constructors[&kind];
+            if !runtime.ordinary_has_instance(dom, &JsValue::Object(intrinsic), receiver)? {
+                return Ok(JsValue::Object(formatter_id));
+            }
+            let symbol = runtime.intl_fallback_symbol();
+            let descriptor = PartialDescriptor {
+                value: Some(JsValue::Object(formatter_id)),
+                writable: Some(false),
+                enumerable: Some(false),
+                configurable: Some(false),
+                ..PartialDescriptor::default()
+            };
+            if !runtime.define_own_property(
+                dom,
+                *receiver_id,
+                &PropertyName::Symbol(symbol),
+                descriptor,
+            )? {
+                return Err(JsError::type_error(
+                    "Cannot define Intl legacy fallback property",
+                ));
+            }
+            Ok(JsValue::Object(*receiver_id))
+        })
+    }
+
+    fn intl_fallback_symbol(&mut self) -> crate::JsSymbol {
+        if let Some(symbol) = self.realm.intl_fallback_symbol.clone() {
+            return symbol;
+        }
+        let symbol = self.create_symbol(Some("IntlLegacyConstructedSymbol".into()));
+        self.realm.intl_fallback_symbol = Some(symbol.clone());
+        symbol
+    }
+
+    fn has_formatter_slot(&self, receiver: ObjectId, kind: IntlKind) -> bool {
+        matches!(self.realm.host_ref(receiver),Some(ObjectHost::Intl(value)) if matches!((kind,value.as_ref()),
+            (IntlKind::NumberFormat,IntlValue::NumberFormat{..}) |
+            (IntlKind::DateTimeFormat,IntlValue::DateTimeFormat{..})
+        ))
+    }
+
+    /// Only format and resolvedOptions use the optional legacy unwrapping.
+    /// formatToParts and range operations always require the actual slot.
+    fn intl_unwrap_formatter(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        kind: IntlKind,
+    ) -> Result<ObjectId, JsError> {
+        self.with_transient_roots(&[receiver], |runtime| {
+            if runtime.has_formatter_slot(receiver, kind) {
+                return Ok(receiver);
+            }
+            let intrinsic = runtime.realm.intl_legacy_constructors[&kind];
+            if runtime.ordinary_has_instance(
+                dom,
+                &JsValue::Object(intrinsic),
+                &JsValue::Object(receiver),
+            )? {
+                let symbol = runtime.intl_fallback_symbol();
+                // This must be an actual observable [[Get]], notably for a
+                // proxy which forwards the realm-specific symbol property.
+                if let JsValue::Object(formatter) =
+                    runtime.get_symbol_value(dom, receiver, &symbol)?
+                    && runtime.has_formatter_slot(formatter, kind)
+                {
+                    return Ok(formatter);
+                }
+            }
+            Err(JsError::type_error("Illegal invocation"))
+        })
+    }
+
+    fn intl_bound_formatter(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        kind: IntlKind,
+    ) -> Result<JsValue, JsError> {
+        let formatter = self.intl_unwrap_formatter(dom, receiver, kind)?;
+        let cached = match self.realm.host_ref(formatter) {
+            Some(ObjectHost::Intl(instance)) => match instance.as_ref() {
+                IntlValue::NumberFormat { bound_format, .. }
+                | IntlValue::DateTimeFormat { bound_format, .. } => *bound_format,
+                _ => unreachable!("validated formatter"),
+            },
+            _ => unreachable!("validated formatter"),
+        };
+        if let Some(function) = cached {
+            return Ok(JsValue::Object(function));
+        }
+        self.with_transient_roots(&[formatter], |runtime| {
+            let operation = if kind == IntlKind::NumberFormat {
+                IntlOp::NumberFormatBoundFormat
+            } else {
+                IntlOp::DateTimeFormatBoundFormat
+            };
+            let value = runtime.intl_bound_function(formatter, operation, "", 1)?;
+            if let (JsValue::Object(function), Some(ObjectHost::Intl(instance))) =
+                (&value, runtime.realm.host_mut(formatter))
+            {
+                match instance.as_mut() {
+                    IntlValue::NumberFormat { bound_format, .. }
+                    | IntlValue::DateTimeFormat { bound_format, .. } => {
+                        *bound_format = Some(*function);
+                    }
+                    _ => unreachable!("validated formatter"),
+                }
+            }
+            Ok(value)
+        })
+    }
+
     fn intl_receiver(&self, receiver: ObjectId) -> Result<IntlValue, JsError> {
         match self.realm.host(receiver) {
             Some(ObjectHost::Intl(value)) => Ok(value.as_ref().clone()),
@@ -902,7 +1056,7 @@ impl JsRuntime {
         receiver: ObjectId,
     ) -> Result<NumberFormatOptions, JsError> {
         match self.intl_receiver(receiver)? {
-            IntlValue::NumberFormat(options) => Ok(options),
+            IntlValue::NumberFormat { options, .. } => Ok(options),
             _ => Err(JsError::type_error("Illegal invocation")),
         }
     }
@@ -912,7 +1066,7 @@ impl JsRuntime {
         receiver: ObjectId,
     ) -> Result<DateTimeFormatOptions, JsError> {
         match self.intl_receiver(receiver)? {
-            IntlValue::DateTimeFormat(options) => Ok(options),
+            IntlValue::DateTimeFormat { options, .. } => Ok(options),
             _ => Err(JsError::type_error("Illegal invocation")),
         }
     }
@@ -2563,7 +2717,7 @@ impl JsRuntime {
                     JsValue::String(options.case_first.clone().into())
                 );
             }
-            IntlValue::NumberFormat(options) => {
+            IntlValue::NumberFormat { options, .. } => {
                 set!("locale", JsValue::String(options.locale.clone().into()));
                 set!(
                     "numberingSystem",
@@ -2679,7 +2833,7 @@ impl JsRuntime {
                     )
                 );
             }
-            IntlValue::DateTimeFormat(options) => {
+            IntlValue::DateTimeFormat { options, .. } => {
                 set!("locale", JsValue::String(options.locale.clone().into()));
                 set!("calendar", JsValue::String("gregory".into()));
                 set!(
@@ -3133,6 +3287,9 @@ impl Realm {
             self.intl_prototypes.insert(kind, prototype);
             let constructor =
                 self.allocate_host(Some(function_prototype), ObjectHost::IntlConstructor(kind));
+            if matches!(kind, IntlKind::NumberFormat | IntlKind::DateTimeFormat) {
+                self.intl_legacy_constructors.insert(kind, constructor);
+            }
             self.install_function_metadata(
                 constructor,
                 kind.name(),
@@ -3285,7 +3442,12 @@ impl Realm {
                     "formatToParts",
                     1,
                 );
-                self.install_intl_method(prototype, IntlOp::ResolvedOptions, "resolvedOptions", 0);
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::DateTimeFormatResolvedOptions,
+                    "resolvedOptions",
+                    0,
+                );
             }
             IntlKind::NumberFormat => {
                 self.install_intl_getter(prototype, IntlOp::NumberFormatFormat, "format");
@@ -3302,7 +3464,12 @@ impl Realm {
                     "formatRangeToParts",
                     2,
                 );
-                self.install_intl_method(prototype, IntlOp::ResolvedOptions, "resolvedOptions", 0);
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::NumberFormatResolvedOptions,
+                    "resolvedOptions",
+                    0,
+                );
             }
             IntlKind::PluralRules => {
                 self.install_intl_method(prototype, IntlOp::PluralRulesSelect, "select", 1);
@@ -4757,6 +4924,112 @@ mod tests {
             ok("Object.getOwnPropertyNames(Intl.NumberFormat).slice(0,2).join(',')"),
             "length,name"
         );
+    }
+
+    #[test]
+    fn legacy_formatters_use_a_frozen_realm_symbol_and_preserve_brands() {
+        assert_eq!(
+            ok(
+                "let n=Object.create(Intl.NumberFormat.prototype);let result=Intl.NumberFormat.call(n,'de-DE');let sym=Object.getOwnPropertySymbols(n)[0];let d=Object.getOwnPropertyDescriptor(n,sym);[result===n,sym.description,d.writable,d.enumerable,d.configurable,d.value instanceof Intl.NumberFormat,n.format(1234.5),n.format===n.format,n.resolvedOptions().locale].join('|')"
+            ),
+            "true|IntlLegacyConstructedSymbol|false|false|false|true|1.234,5|true|de-DE"
+        );
+        assert_eq!(
+            ok(
+                "let n=Intl.NumberFormat.call(Object.create(Intl.NumberFormat.prototype)); let d=Intl.DateTimeFormat.call(Object.create(Intl.DateTimeFormat.prototype),'en-US',{timeZone:'UTC'});[Object.getOwnPropertySymbols(n)[0]===Object.getOwnPropertySymbols(d)[0],d.format===d.format,n.format.name,d.format.name,n.format.length,d.format.length].join('|')"
+            ),
+            "true|true|||1|1"
+        );
+        for method in [
+            "formatToParts(1)",
+            "formatRange(1,2)",
+            "formatRangeToParts(1,2)",
+        ] {
+            assert_eq!(
+                error_name(&format!(
+                    "let n=Intl.NumberFormat.call(Object.create(Intl.NumberFormat.prototype)); n.{method}"
+                )),
+                "TypeError"
+            );
+        }
+        assert_eq!(
+            error_name(
+                "Intl.NumberFormat.call(Object.preventExtensions(Object.create(Intl.NumberFormat.prototype)))"
+            ),
+            "TypeError"
+        );
+        assert_eq!(
+            error_name(
+                "let n=Intl.NumberFormat.call(Object.create(Intl.NumberFormat.prototype)); Intl.NumberFormat.call(n)"
+            ),
+            "TypeError"
+        );
+        assert_eq!(
+            ok(
+                "let n=Intl.NumberFormat.call(Object.create(Intl.NumberFormat.prototype),'de-DE');let keys=[];let proxy=new Proxy(n,{get(t,k){keys.push(k.description);return t[k]}});let saved=Intl.NumberFormat.prototype.resolvedOptions;Intl.NumberFormat=function(){};[saved.call(proxy).locale,keys.join(',')].join('|')"
+            ),
+            "de-DE|IntlLegacyConstructedSymbol"
+        );
+        assert_eq!(
+            error_name(
+                "Intl.NumberFormat.prototype.resolvedOptions.call(new Intl.DateTimeFormat())"
+            ),
+            "TypeError"
+        );
+        assert_eq!(
+            error_name(
+                "Intl.DateTimeFormat.prototype.resolvedOptions.call(new Intl.NumberFormat())"
+            ),
+            "TypeError"
+        );
+    }
+
+    #[test]
+    fn bound_formatter_identity_survives_collection_and_receiver_lifetime() {
+        let mut parsed = parse_document("<!doctype html><html><body></body></html>");
+        let mut runtime = JsRuntime::new(&parsed.dom);
+        // Keep only the formatter objects in JS globals. The Rust values
+        // below are not GC roots, so only the hidden cache can retain these
+        // bound functions through collection.
+        let number = runtime
+            .execute(
+                &mut parsed.dom,
+                "var n=new Intl.NumberFormat('en-US');n.format",
+            )
+            .unwrap()
+            .value;
+        let date = runtime
+            .execute(
+                &mut parsed.dom,
+                "var d=new Intl.DateTimeFormat('en-US',{timeZone:'UTC'});d.format",
+            )
+            .unwrap()
+            .value;
+        runtime.collect_garbage();
+        assert_eq!(
+            runtime.execute(&mut parsed.dom, "n.format").unwrap().value,
+            number
+        );
+        assert_eq!(
+            runtime.execute(&mut parsed.dom, "d.format").unwrap().value,
+            date
+        );
+        runtime
+            .execute(&mut parsed.dom, "var b1=n.format;var b2=d.format;")
+            .unwrap();
+        let outcome = runtime
+            .execute(
+                &mut parsed.dom,
+                "[n.format===b1,d.format===b2,b1(12.5)].join('|')",
+            )
+            .unwrap();
+        assert_eq!(outcome.value.to_js_string().to_lossy(), "true|true|12.5");
+        runtime.execute(&mut parsed.dom, "n=null;d=null;").unwrap();
+        runtime.collect_garbage();
+        let outcome = runtime
+            .execute(&mut parsed.dom, "[b1(12.5),typeof b2(0)].join('|')")
+            .unwrap();
+        assert_eq!(outcome.value.to_js_string().to_lossy(), "12.5|string");
     }
 
     #[test]

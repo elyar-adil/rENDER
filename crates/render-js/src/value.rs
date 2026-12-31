@@ -3933,6 +3933,13 @@ pub struct RealmRecord {
     pub(crate) temporal_prototypes: BTreeMap<TemporalKind, ObjectId>,
     /// `%Intl.<class>.prototype%` and the two internal Segments prototypes.
     pub(crate) intl_prototypes: BTreeMap<IntlKind, ObjectId>,
+    /// Realm-specific intrinsic constructors required by Chain/Unwrap, even
+    /// when script overwrites the Intl namespace or prototype.constructor.
+    pub(crate) intl_legacy_constructors: BTreeMap<IntlKind, ObjectId>,
+    /// The normative optional Intl fallback symbol is unique per realm.
+    /// Created lazily on first use; its identity is never exposed by a
+    /// registry or shared across realms.
+    pub(crate) intl_fallback_symbol: Option<JsSymbol>,
     /// `%MediaQueryList.prototype%`. Root it explicitly: a script that drops
     /// every reference to a list still gets a live list that must keep
     /// evaluating, so the prototype outlives the lists too.
@@ -4694,6 +4701,8 @@ impl Realm {
             document_forms_wrappers: BTreeMap::new(),
             temporal_prototypes: BTreeMap::new(),
             intl_prototypes: BTreeMap::new(),
+            intl_legacy_constructors: BTreeMap::new(),
+            intl_fallback_symbol: None,
         }
     }
 
@@ -13748,6 +13757,7 @@ impl RealmRecord {
             32 + self.dom_prototypes.len()
                 + self.temporal_prototypes.len()
                 + self.intl_prototypes.len()
+                + self.intl_legacy_constructors.len()
                 + self.node_wrappers.len()
                 + self.implementation_wrappers.len()
                 + self.selection_wrappers.len()
@@ -13824,6 +13834,7 @@ impl RealmRecord {
         roots.push(self.media_query_list_prototype);
         roots.extend(self.temporal_prototypes.values().copied());
         roots.extend(self.intl_prototypes.values().copied());
+        roots.extend(self.intl_legacy_constructors.values().copied());
         roots.extend(self.node_wrappers.values().copied());
         roots.extend(self.implementation_wrappers.values().copied());
         roots.extend(self.class_list_wrappers.values().copied());

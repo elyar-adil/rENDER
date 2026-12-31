@@ -372,12 +372,15 @@ pub(super) fn mark_host(
             mark_object(runtime, marked, work, *owner);
         }
         ObjectHost::Intl(value) => {
-            if let crate::runtime::builtins::intl::IntlValue::Collator {
-                bound_compare: Some(function),
-                ..
-            } = value.as_ref()
-            {
-                mark_object(runtime, marked, work, *function);
+            use crate::runtime::builtins::intl::IntlValue;
+            let bound = match value.as_ref() {
+                IntlValue::Collator { bound_compare, .. } => *bound_compare,
+                IntlValue::NumberFormat { bound_format, .. }
+                | IntlValue::DateTimeFormat { bound_format, .. } => *bound_format,
+                _ => None,
+            };
+            if let Some(function) = bound {
+                mark_object(runtime, marked, work, function);
             }
         }
         ObjectHost::BoundFunction { receiver, .. } => {

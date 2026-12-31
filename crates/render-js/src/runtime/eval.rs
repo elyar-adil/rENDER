@@ -8632,7 +8632,7 @@ impl JsRuntime {
                     "Intl.RelativeTimeFormat constructor requires 'new'",
                 )),
                 Some(ObjectHost::IntlConstructor(kind)) => {
-                    self.intl_construct(dom, kind, callee, None, arguments)
+                    self.intl_call(dom, kind, callee, &receiver, arguments)
                 }
                 Some(ObjectHost::DisposeAwaitResume { stack, rejected }) => {
                     let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
