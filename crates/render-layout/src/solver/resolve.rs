@@ -642,8 +642,12 @@ impl Solver<'_> {
         style: Option<&ComputedStyle>,
         keyword: &Size,
     ) -> f32 {
-        if super::block::has_inline_size_containment(style) {
-            return 0.0;
+        let source = self
+            .formatting
+            .get(node)
+            .and_then(|entry| entry.style_source);
+        if let Some(size) = self.contained_intrinsic_size(style, source, true) {
+            return size;
         }
         let minimum = matches!(keyword, Size::MinContent);
         let Some(entry) = self.formatting.get(node) else {

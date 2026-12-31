@@ -2731,7 +2731,14 @@ impl<'a> Solver<'a> {
             .and_then(|node| node.style_source)
             .and_then(|source| self.styles.get(&source));
         if has_inline_size_containment(style) {
-            return 0.0;
+            let style = style.cloned();
+            let source = self
+                .formatting
+                .get(node_id)
+                .and_then(|node| node.style_source);
+            return self
+                .contained_intrinsic_size(style.as_ref(), source, true)
+                .unwrap_or(0.0);
         }
         let preferred = self.atomic_inline_intrinsic_width(node_id);
         let preferred_minimum = self.atomic_inline_min_content_width(node_id);
@@ -2866,7 +2873,13 @@ impl<'a> Solver<'a> {
                     .and_then(|source| self.styles.get(&source)),
             )
         {
-            return 0.0;
+            let style = node
+                .style_source
+                .and_then(|source| self.styles.get(&source))
+                .cloned();
+            return self
+                .contained_intrinsic_size(style.as_ref(), node.style_source, true)
+                .unwrap_or(0.0);
         }
         if let FormattingNodeKind::Text(text) = &node.kind {
             let style = self.inline_text_style(node.style_source);
@@ -2983,7 +2996,13 @@ impl<'a> Solver<'a> {
                     .and_then(|source| self.styles.get(&source)),
             )
         {
-            return 0.0;
+            let style = node
+                .style_source
+                .and_then(|source| self.styles.get(&source))
+                .cloned();
+            return self
+                .contained_intrinsic_size(style.as_ref(), node.style_source, true)
+                .unwrap_or(0.0);
         }
         if let FormattingNodeKind::Text(text) = &node.kind {
             let style = self.inline_text_style(node.style_source);
@@ -3354,15 +3373,15 @@ impl<'a> Solver<'a> {
             .is_some()
             .then_some(basis);
         let specified = self.resolve_node_width(node_id, style.as_ref(), width_basis, source);
-        let contained = has_inline_size_containment(style.as_ref());
+        let contained = self.contained_intrinsic_size(style.as_ref(), source, true);
         let children = node.map(|node| node.children).unwrap_or_default();
         let content_width = specified.map_or_else(
             || {
                 // CSS Containment 3 §3: an auto width sizes the box as if it
                 // had no contents, while a specified width keeps its own used
                 // size plus the padding, border, and margin below.
-                if contained {
-                    return 0.0;
+                if let Some(size) = contained {
+                    return size;
                 }
                 if let Some(width) = self.grid_intrinsic_width(node_id, minimum) {
                     return width;

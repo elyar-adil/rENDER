@@ -841,11 +841,9 @@ impl<'a> Solver<'a> {
                 Some(TypedPropertyValue::Gap(Gap::LengthPercentage(value))) if length_depends_on_percentage(value)
             );
         let (row_axis, row_gap, alignment_height) = if cyclic_gap {
-            let intrinsic = if super::block::has_size_containment(container_style) {
-                0.0
-            } else {
-                intrinsic_extent
-            };
+            let intrinsic = self
+                .contained_intrinsic_size(container_style, container_source, false)
+                .unwrap_or(intrinsic_extent);
             let used = self.apply_min_max_height(
                 container_style,
                 intrinsic,
