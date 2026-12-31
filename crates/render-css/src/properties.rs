@@ -1061,12 +1061,102 @@ keyword_enum!(AlignSelf {
     Center => "center",
 });
 // CSS Box Alignment: the inline axis additionally has physical left/right.
-keyword_enum!(InlineSelfAlignment {
-    Auto => "auto", Normal => "normal", Stretch => "stretch",
-    FlexStart => "flex-start", FlexEnd => "flex-end",
-    Start => "start", End => "end", SelfStart => "self-start", SelfEnd => "self-end",
+keyword_enum!(InlineAlignmentPosition {
+    FlexStart => "flex-start", FlexEnd => "flex-end", Start => "start",
+    End => "end", SelfStart => "self-start", SelfEnd => "self-end",
     Left => "left", Right => "right", Center => "center",
 });
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineSelfAlignment {
+    Auto,
+    Normal,
+    Stretch,
+    Baseline,
+    LastBaseline,
+    Legacy(Option<InlineAlignmentPosition>),
+    Position(InlineAlignmentPosition, Option<bool>), // true = safe; false = unsafe
+}
+
+impl InlineSelfAlignment {
+    fn css_text(self) -> String {
+        match self {
+            Self::Auto => "auto".into(),
+            Self::Normal => "normal".into(),
+            Self::Stretch => "stretch".into(),
+            Self::Baseline => "baseline".into(),
+            Self::LastBaseline => "last baseline".into(),
+            Self::Legacy(None) => "legacy".into(),
+            Self::Legacy(Some(pos)) => format!("legacy {}", pos.as_str()),
+            Self::Position(pos, Some(true)) => format!("safe {}", pos.as_str()),
+            Self::Position(pos, Some(false)) => format!("unsafe {}", pos.as_str()),
+            Self::Position(pos, None) => pos.as_str().into(),
+        }
+    }
+}
+
+fn parse_inline_self_alignment<'i>(
+    input: &mut Parser<'i, '_>,
+    allow_auto: bool,
+) -> CssResult<'i, InlineSelfAlignment> {
+    use InlineSelfAlignment::*;
+    let location = input.current_source_location();
+    let ident = input.expect_ident_cloned()?;
+    Ok(match ident.to_ascii_lowercase().as_str() {
+        "auto" if allow_auto => Auto,
+        "normal" => Normal,
+        "stretch" => Stretch,
+        "baseline" => Baseline,
+        "first" | "last" => {
+            input.expect_ident_matching("baseline")?;
+            if ident.eq_ignore_ascii_case("first") {
+                Baseline
+            } else {
+                LastBaseline
+            }
+        }
+        "legacy" if !allow_auto => {
+            let position = input
+                .try_parse(|input| {
+                    parse_keyword(input, |word| {
+                        InlineAlignmentPosition::parse(word).filter(|position| {
+                            matches!(
+                                position,
+                                InlineAlignmentPosition::Left
+                                    | InlineAlignmentPosition::Right
+                                    | InlineAlignmentPosition::Center
+                            )
+                        })
+                    })
+                })
+                .ok();
+            Legacy(position)
+        }
+        "safe" | "unsafe" => {
+            let pos = parse_keyword(input, InlineAlignmentPosition::parse)?;
+            Position(pos, Some(ident.eq_ignore_ascii_case("safe")))
+        }
+        _ => {
+            let position = InlineAlignmentPosition::parse(&ident)
+                .ok_or_else(|| location.new_custom_error(()))?;
+            if !allow_auto
+                && matches!(
+                    position,
+                    InlineAlignmentPosition::Left
+                        | InlineAlignmentPosition::Right
+                        | InlineAlignmentPosition::Center
+                )
+                && input
+                    .try_parse(|input| input.expect_ident_matching("legacy"))
+                    .is_ok()
+            {
+                Legacy(Some(position))
+            } else {
+                Position(position, None)
+            }
+        }
+    })
+}
+
 keyword_enum!(AlignContent {
     Normal => "normal",
     Stretch => "stretch",
@@ -1928,7 +2018,7 @@ impl TypedPropertyValue {
             Self::JustifyContent(value) => value.as_str().to_owned(),
             Self::AlignItems(value) => value.as_str().to_owned(),
             Self::AlignSelf(value) => value.as_str().to_owned(),
-            Self::JustifyItems(value) | Self::JustifySelf(value) => value.as_str().to_owned(),
+            Self::JustifyItems(value) | Self::JustifySelf(value) => value.css_text(),
             Self::AlignContent(value) => value.as_str().to_owned(),
             Self::TextAlign(value) => value.as_str().to_owned(),
             Self::Direction(value) => value.as_str().to_owned(),
@@ -2546,12 +2636,11 @@ fn parse_property<'i>(
         }
         "align-self" => parse_keyword(input, AlignSelf::parse).map(TypedPropertyValue::AlignSelf),
         "justify-self" => {
-            parse_keyword(input, InlineSelfAlignment::parse).map(TypedPropertyValue::JustifySelf)
+            parse_inline_self_alignment(input, true).map(TypedPropertyValue::JustifySelf)
         }
-        "justify-items" => parse_keyword(input, |word| {
-            InlineSelfAlignment::parse(word).filter(|v| *v != InlineSelfAlignment::Auto)
-        })
-        .map(TypedPropertyValue::JustifyItems),
+        "justify-items" => {
+            parse_inline_self_alignment(input, false).map(TypedPropertyValue::JustifyItems)
+        }
         "align-content" => {
             parse_keyword(input, AlignContent::parse).map(TypedPropertyValue::AlignContent)
         }
@@ -6251,6 +6340,65 @@ mod tests {
             panic!("expected a typed size")
         };
         assert_eq!(inches.resolve(&context), Ok(192.0));
+    }
+
+    #[test]
+    fn parses_justify_self_and_items_baselines_and_overflow_positions() {
+        for (input, canonical) in [
+            ("baseline", "baseline"),
+            ("FiRsT baseline", "baseline"),
+            ("last baseline", "last baseline"),
+            ("safe self-end", "safe self-end"),
+            ("unsafe center", "unsafe center"),
+        ] {
+            for name in ["justify-items", "justify-self"] {
+                assert_eq!(parse(name, input).to_css(), canonical, "{name} {input}");
+            }
+        }
+        for (input, canonical) in [
+            ("legacy", "legacy"),
+            ("legacy left", "legacy left"),
+            ("right legacy", "legacy right"),
+            ("center legacy", "legacy center"),
+        ] {
+            assert_eq!(parse("justify-items", input).to_css(), canonical);
+            assert!(
+                parse_typed_property("justify-self", input)
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(
+                parse_typed_property("justify-items", "legacy stretch")
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        for input in [
+            "baseline last",
+            "safe baseline",
+            "last",
+            "safe",
+            "center unsafe",
+            "safe stretch",
+        ] {
+            assert!(
+                parse_typed_property("justify-self", input)
+                    .unwrap()
+                    .is_err(),
+                "{input}"
+            );
+            assert!(
+                parse_typed_property("justify-items", input)
+                    .unwrap()
+                    .is_err(),
+                "{input}"
+            );
+        }
+        assert!(
+            parse_typed_property("justify-items", "auto")
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[test]

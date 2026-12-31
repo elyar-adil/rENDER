@@ -5636,3 +5636,55 @@ fn grid_auto_margin_absorbs_free_space_before_inline_self_alignment() {
         PhysicalRect::new(145., 40., 50., 20.)
     );
 }
+
+#[test]
+fn grid_inline_alignment_safe_overflow_and_orthogonal_baseline_fallback() {
+    for (align, writing, width, expected) in [
+        ("safe center", "horizontal-tb", 160., 0.),
+        ("unsafe center", "horizontal-tb", 160., -30.),
+        ("baseline", "vertical-rl", 30., 70.),
+        ("first baseline", "vertical-lr", 30., 0.),
+        ("last baseline", "vertical-rl", 30., 0.),
+        ("last baseline", "vertical-lr", 30., 70.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=item></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:100px;height:100px;grid-template-columns:100px;place-items:center {align}}}#item{{width:{width}px;height:20px;writing-mode:{writing}}}"
+            ),
+            300.,
+        );
+        let item = fragment(&layout, find(&output.dom, "#item")).rect;
+        assert_eq!(
+            item,
+            PhysicalRect::new(expected, 40., width, 20.),
+            "{align} {writing}"
+        );
+    }
+}
+
+#[test]
+fn grid_legacy_justify_items_propagates_only_legacy_alignment() {
+    for (outer, override_css, expect) in [
+        ("legacy center", "", 35.),
+        ("center legacy", "justify-items:legacy", 35.),
+        ("legacy right", "justify-items:initial", 70.),
+        ("right", "", 0.),
+        ("legacy right", "justify-items:normal", 0.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=outer><div id=middle><div id=grid><div id=item></div></div></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#outer{{justify-items:{outer}}}#middle{{{override_css}}} #grid{{display:grid;width:100px;height:100px;}}#item{{width:30px;height:20px}}"
+            ),
+            300.,
+        );
+        let grid = fragment(&layout, find(&output.dom, "#grid")).rect;
+        let item = fragment(&layout, find(&output.dom, "#item")).rect;
+        assert_eq!(
+            item.origin.x - grid.origin.x,
+            expect,
+            "{outer} {override_css}"
+        );
+    }
+}

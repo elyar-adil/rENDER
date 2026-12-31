@@ -32,8 +32,8 @@ use render_css::properties::MarginTrim;
 use render_css::properties::Size;
 use render_css::properties::TypedPropertyValue;
 use render_css::properties::{
-    AlignContent, AlignItems, AlignSelf, AutoLengthPercentage, FlexBasis, Gap, InlineSelfAlignment,
-    MaxSize,
+    AlignContent, AlignItems, AlignSelf, AutoLengthPercentage, FlexBasis, Gap,
+    InlineAlignmentPosition, InlineSelfAlignment, MaxSize,
 };
 use render_dom::NodeId;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -388,6 +388,12 @@ impl<'a> Solver<'a> {
             _ => AlignItems::Normal,
         };
         let inline_align = match container_style.and_then(|s| s.typed("justify-items")) {
+            Some(TypedPropertyValue::JustifyItems(InlineSelfAlignment::Legacy(Some(pos)))) => {
+                InlineSelfAlignment::Position(*pos, None)
+            }
+            Some(TypedPropertyValue::JustifyItems(InlineSelfAlignment::Legacy(None))) => {
+                InlineSelfAlignment::Normal
+            }
             Some(TypedPropertyValue::JustifyItems(align)) => *align,
             _ => InlineSelfAlignment::Normal,
         };
@@ -787,8 +793,6 @@ impl<'a> Solver<'a> {
         };
         let old_left = geometry.margin.left;
         let free = width - geometry.border_rect().size.width - left - right;
-        let inline_rtl =
-            style.is_some_and(|s| s.get("direction").is_some_and(|v| v.css_text() == "rtl"));
         let mut actual_left = left;
         let mut actual_right = right;
         let offset = if (auto_left || auto_right) && free > 0. {
@@ -807,39 +811,7 @@ impl<'a> Solver<'a> {
         } else if auto_left || auto_right {
             if rtl { free } else { 0. }
         } else {
-            match align {
-                InlineSelfAlignment::Center => free / 2.,
-                InlineSelfAlignment::Right => free,
-                InlineSelfAlignment::Left => 0.,
-                InlineSelfAlignment::End | InlineSelfAlignment::FlexEnd => {
-                    if rtl {
-                        0.
-                    } else {
-                        free
-                    }
-                }
-                InlineSelfAlignment::SelfEnd => {
-                    if inline_rtl {
-                        0.
-                    } else {
-                        free
-                    }
-                }
-                InlineSelfAlignment::SelfStart => {
-                    if inline_rtl {
-                        free
-                    } else {
-                        0.
-                    }
-                }
-                _ => {
-                    if rtl {
-                        free
-                    } else {
-                        0.
-                    }
-                }
-            }
+            grid_inline_alignment_offset(align, style, rtl, free)
         };
         geometry.margin.left = actual_left;
         geometry.margin.right = actual_right;
@@ -1388,6 +1360,71 @@ impl<'a> Solver<'a> {
             code: LayoutDiagnosticCode::GridTrackLimit,
             message: "grid track limit exceeded".to_owned(),
         });
+    }
+}
+
+/// Resolve the item's physical inline-alignment offset within a horizontal
+/// grid area. CSS Align §4.2 mandates safe self-start/end when baseline
+/// alignment falls back. Full shared orthogonal-text baselines still
+/// require vertical writing metrics.
+fn grid_inline_alignment_offset(
+    align: InlineSelfAlignment,
+    style: Option<&ComputedStyle>,
+    rtl: bool,
+    free: f32,
+) -> f32 {
+    use InlineAlignmentPosition::{Center, End, FlexEnd, Left, Right, SelfEnd, SelfStart, Start};
+    // For an orthogonal subject its horizontal start is the block-start
+    // side, not the direction in which characters are read.
+    let inline_rtl = match style
+        .and_then(|s| s.get("writing-mode"))
+        .map(render_css::computed::ComputedValue::css_text)
+    {
+        Some("vertical-rl" | "sideways-rl") => true,
+        Some("vertical-lr" | "sideways-lr") => false,
+        _ => style.is_some_and(|s| s.get("direction").is_some_and(|v| v.css_text() == "rtl")),
+    };
+    let (position, safe) = match align {
+        InlineSelfAlignment::Baseline => (SelfStart, true),
+        InlineSelfAlignment::LastBaseline => (SelfEnd, true),
+        InlineSelfAlignment::Position(pos, safe) => (pos, safe == Some(true)),
+        _ => (Start, false),
+    };
+    if safe && free < 0. {
+        return if rtl { free } else { 0. };
+    }
+    match position {
+        Center => free / 2.,
+        Right => free,
+        Left => 0.,
+        End | FlexEnd => {
+            if rtl {
+                0.
+            } else {
+                free
+            }
+        }
+        SelfEnd => {
+            if inline_rtl {
+                0.
+            } else {
+                free
+            }
+        }
+        SelfStart => {
+            if inline_rtl {
+                free
+            } else {
+                0.
+            }
+        }
+        _ => {
+            if rtl {
+                free
+            } else {
+                0.
+            }
+        }
     }
 }
 

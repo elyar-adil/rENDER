@@ -43,8 +43,8 @@ use super::cascade::{
 };
 use super::container::{StyleFeature, StyleQueryEnvironment, parse_container_names};
 use super::properties::{
-    Direction, TypedPropertyValue, parse_typed_property, physical_longhand_for_logical,
-    physical_size,
+    Direction, InlineSelfAlignment, TypedPropertyValue, parse_typed_property,
+    physical_longhand_for_logical, physical_size,
 };
 use super::pseudo::{self, PseudoElement};
 use super::registered::{PropertyRegistration, RegisteredSyntax, SyntaxKind, SyntaxMultiplier};
@@ -260,7 +260,7 @@ impl PropertyRegistry {
             ("justify-content", "normal"),
             ("align-items", "stretch"),
             ("align-self", "auto"),
-            ("justify-items", "normal"),
+            ("justify-items", "legacy"),
             ("justify-self", "auto"),
             ("align-content", "normal"),
             ("order", "0"),
@@ -1470,6 +1470,8 @@ impl CustomResolver<'_> {
 /// uses the same default in `LengthResolutionContext`.
 const DEFAULT_ROOT_FONT_SIZE: f32 = 16.0;
 
+const JUSTIFY_ITEMS: &str = "justify-items";
+
 /// The computed and typed forms of every non-inherited registered property's
 /// initial value.
 ///
@@ -1515,7 +1517,15 @@ impl InitialValues {
             .iter()
             .filter(|(_, definition)| !definition.inherited)
             .map(|(name, definition)| {
-                let value = tokenize(&definition.initial_value, limits)
+                // The shared computed initial is normal. Legacy propagation
+                // from an actual parent is resolved after the declaration pass.
+                let initial_css = if name == "justify-items" && definition.initial_value == "legacy"
+                {
+                    "normal"
+                } else {
+                    &definition.initial_value
+                };
+                let value = tokenize(initial_css, limits)
                     .ok()
                     .and_then(|tokens| ComputedValue::within_limits(tokens, limits));
                 let parsed = value
@@ -2386,6 +2396,38 @@ fn compute_style_with_initials(
         diag_add(&DIAG_T_INHERITED, started);
         diag_mark = Some(std::time::Instant::now());
     }
+    // CSS Align 3 §7.1: a bare legacy value computes to the inherited
+    // value only if that value itself includes legacy; otherwise normal.
+    // Avoid allocating a copy of normal on all elements using the initial.
+    if matches!(
+        typed_properties.get(JUSTIFY_ITEMS).map(AsRef::as_ref),
+        None | Some(TypedPropertyValue::JustifyItems(
+            InlineSelfAlignment::Legacy(None)
+        ))
+    ) && registry
+        .get(JUSTIFY_ITEMS)
+        .is_some_and(|definition| definition.initial_value == "legacy")
+    {
+        if let Some(parent) = parent
+            && matches!(
+                parent.typed(JUSTIFY_ITEMS),
+                Some(TypedPropertyValue::JustifyItems(
+                    InlineSelfAlignment::Legacy(Some(_))
+                ))
+            )
+            && let (Some(value), Some(typed)) = (
+                parent.properties.get(JUSTIFY_ITEMS),
+                parent.typed_properties.get(JUSTIFY_ITEMS),
+            )
+        {
+            properties.insert(JUSTIFY_ITEMS.to_owned(), Arc::clone(value));
+            typed_properties.insert(JUSTIFY_ITEMS.to_owned(), Arc::clone(typed));
+        } else {
+            properties.remove(JUSTIFY_ITEMS);
+            typed_properties.remove(JUSTIFY_ITEMS);
+        }
+    }
+
     // CSS 2.1 §6.1.1: the computed value of `font-size` is an absolute
     // length. Absolutizing it here means descendants inherit pixels (so a
     // child's `em`-based font sizes compound against the parent's real size)

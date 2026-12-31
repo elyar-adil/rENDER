@@ -2547,13 +2547,22 @@ fn expanded_declaration(name: &str, value: &str) -> Vec<(String, String)> {
         if css_wide_keyword(value).is_some() {
             return pair(value, value);
         }
+        // A longhand can itself contain two keywords (e.g. safe center).
+        // Find a partition accepted by both longhand grammars instead of
+        // assuming that every word is a separate alignment value.
         let words: Vec<_> = value.split_whitespace().collect();
-        if let [a] | [a, _] = words.as_slice() {
-            let b = words.get(1).copied().unwrap_or(a);
-            if parse_typed_property(block, a).is_some_and(|r| r.is_ok())
-                && parse_typed_property(inline, b).is_some_and(|r| r.is_ok())
+        if parse_typed_property(block, value).is_some_and(|r| r.is_ok())
+            && parse_typed_property(inline, value).is_some_and(|r| r.is_ok())
+        {
+            return pair(value, value);
+        }
+        for split in 1..words.len() {
+            let a = words[..split].join(" ");
+            let b = words[split..].join(" ");
+            if parse_typed_property(block, &a).is_some_and(|r| r.is_ok())
+                && parse_typed_property(inline, &b).is_some_and(|r| r.is_ok())
             {
-                return pair(a, b);
+                return pair(&a, &b);
             }
         }
         return vec![(name.to_owned(), value.to_owned())];
