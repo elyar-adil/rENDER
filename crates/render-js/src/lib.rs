@@ -8,6 +8,7 @@
 mod annex_b;
 mod bigint;
 mod fast_hash;
+mod float16;
 mod lexer;
 mod module;
 mod parser;

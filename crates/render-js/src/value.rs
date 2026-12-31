@@ -776,6 +776,7 @@ pub(crate) enum MathOp {
     Trunc,
     Cbrt,
     Fround,
+    F16round,
     Clz32,
     Imul,
     Atan2,
@@ -1783,6 +1784,7 @@ pub(crate) enum TypedArrayKind {
     Uint16,
     Int32,
     Uint32,
+    Float16,
     Float32,
     Float64,
     /// `BigInt64Array` (ECMA-262 23.2.7): eight bytes read as a signed `BigInt`.
@@ -1792,7 +1794,7 @@ pub(crate) enum TypedArrayKind {
 }
 
 impl TypedArrayKind {
-    pub(crate) const ALL: [Self; 11] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Int8,
         Self::Uint8,
         Self::Uint8Clamped,
@@ -1800,6 +1802,7 @@ impl TypedArrayKind {
         Self::Uint16,
         Self::Int32,
         Self::Uint32,
+        Self::Float16,
         Self::Float32,
         Self::Float64,
         Self::BigInt64,
@@ -1820,6 +1823,7 @@ impl TypedArrayKind {
             Self::Uint16 => "Uint16Array",
             Self::Int32 => "Int32Array",
             Self::Uint32 => "Uint32Array",
+            Self::Float16 => "Float16Array",
             Self::Float32 => "Float32Array",
             Self::Float64 => "Float64Array",
             Self::BigInt64 => "BigInt64Array",
@@ -1830,7 +1834,7 @@ impl TypedArrayKind {
     pub(crate) const fn element_size(self) -> usize {
         match self {
             Self::Int8 | Self::Uint8 | Self::Uint8Clamped => 1,
-            Self::Int16 | Self::Uint16 => 2,
+            Self::Int16 | Self::Uint16 | Self::Float16 => 2,
             Self::Int32 | Self::Uint32 | Self::Float32 => 4,
             Self::Float64 | Self::BigInt64 | Self::BigUint64 => 8,
         }
@@ -1859,12 +1863,12 @@ impl TypedArrayKind {
 
     /// Convert a JavaScript Number into one element of this array kind,
     /// applying the integer-indexed wrapping (`Int8` through `Uint32`),
-    /// clamping (`Uint8Clamped`), or float rounding (`Float32`) rules of
+    /// clamping (`Uint8Clamped`), or float rounding (`Float16` and `Float32`) rules of
     /// the ECMA-262 `IntegerIndexedElementSet` operation.
     fn encode(self, value: f64) -> f64 {
         match self {
             // BigInt elements convert through `ToBigInt`, never a Number.
-            Self::Float64 | Self::BigInt64 | Self::BigUint64 => value,
+            Self::Float16 | Self::Float64 | Self::BigInt64 | Self::BigUint64 => value,
             Self::Float32 => {
                 #[allow(
                     clippy::cast_possible_truncation,
@@ -1898,6 +1902,7 @@ impl TypedArrayKind {
             Self::Uint16 => f64::from(u16::from_le_bytes(le_bytes(bytes))),
             Self::Int32 => f64::from(i32::from_le_bytes(le_bytes(bytes))),
             Self::Uint32 => f64::from(u32::from_le_bytes(le_bytes(bytes))),
+            Self::Float16 => crate::float16::f16_value(u16::from_le_bytes(le_bytes(bytes))),
             Self::Float32 => f64::from(f32::from_le_bytes(le_bytes(bytes))),
             Self::Float64 => f64::from_le_bytes(le_bytes(bytes)),
             // A BigInt element has no Number value; this approximation serves
@@ -1928,6 +1933,7 @@ impl TypedArrayKind {
             Self::Int32 | Self::Uint32 => {
                 bytes.copy_from_slice(&(value as i64 as u32).to_le_bytes());
             }
+            Self::Float16 => bytes.copy_from_slice(&crate::float16::f16_bits(value).to_le_bytes()),
             Self::Float32 => bytes.copy_from_slice(&(value as f32).to_le_bytes()),
             Self::Float64 => bytes.copy_from_slice(&value.to_le_bytes()),
             // Numeric stores into a BigInt kind are approximations; BigInt
@@ -3763,6 +3769,7 @@ pub struct RealmRecord {
     number_primitive_prototype: ObjectId,
     boolean_primitive_prototype: ObjectId,
     regexp_prototype: ObjectId,
+    regexp_constructor: ObjectId,
     date_prototype: ObjectId,
     symbol_prototype: ObjectId,
     /// `%BigInt.prototype%`, the prototype of every `BigInt` wrapper.
@@ -4287,7 +4294,7 @@ impl Realm {
             Self::install_errors(objects, global, object_prototype, function_prototype);
         let string_prototype =
             Self::install_string(objects, global, object_prototype, function_prototype);
-        let regexp_prototype =
+        let (regexp_constructor, regexp_prototype) =
             Self::install_regexp(objects, global, object_prototype, function_prototype);
 
         let number_primitive_prototype =
@@ -4500,6 +4507,7 @@ impl Realm {
             number_primitive_prototype,
             boolean_primitive_prototype,
             regexp_prototype,
+            regexp_constructor,
             date_prototype,
             symbol_prototype,
             promise_constructor,
@@ -8838,7 +8846,7 @@ impl Realm {
             | "getOwnPropertyNames"
             // Math (ECMA-262 21.3.2): one argument.
             | "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "cbrt"
-            | "ceil" | "clz32" | "cos" | "cosh" | "exp" | "expm1" | "floor" | "fround"
+            | "ceil" | "clz32" | "cos" | "cosh" | "exp" | "expm1" | "floor" | "fround" | "f16round"
             | "log" | "log1p" | "log10" | "log2" | "round" | "sign" | "sin" | "sinh"
             | "sqrt" | "tan" | "tanh" | "trunc" => 1,
             // DataView accessors (ECMA-262 25.2.4): a getter takes the request
@@ -8903,7 +8911,7 @@ impl Realm {
             | "URIError" | "Promise" | "ArrayBuffer" | "DataView" | "Symbol" | "Map" | "Set"
             | "WeakMap" | "WeakSet" | "Iterator" | "Uint8Array" | "Uint8ClampedArray"
             | "Int8Array" | "Uint16Array" | "Int16Array" | "Uint32Array" | "Int32Array"
-            | "Float32Array" | "Float64Array" => 1,
+            | "Float16Array" | "Float32Array" | "Float64Array" => 1,
             "BigInt" => 1,
             // ECMA-262 19.2.1 `eval(x)`.
             "eval" => 1,
@@ -9938,7 +9946,7 @@ impl Realm {
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
-    ) -> ObjectId {
+    ) -> (ObjectId, ObjectId) {
         let constructor = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(function_prototype),
@@ -10137,7 +10145,7 @@ impl Realm {
                 configurable: true,
             },
         );
-        prototype
+        (constructor, prototype)
     }
 
     /// Install the `Number` constructor with its well-known constants.
@@ -11292,6 +11300,7 @@ impl Realm {
             ("trunc", NativeFunction::MathOp(MathOp::Trunc)),
             ("cbrt", NativeFunction::MathOp(MathOp::Cbrt)),
             ("fround", NativeFunction::MathOp(MathOp::Fround)),
+            ("f16round", NativeFunction::MathOp(MathOp::F16round)),
             ("clz32", NativeFunction::MathOp(MathOp::Clz32)),
             ("imul", NativeFunction::MathOp(MathOp::Imul)),
             ("atan2", NativeFunction::MathOp(MathOp::Atan2)),
@@ -13385,6 +13394,7 @@ impl RealmRecord {
             self.number_primitive_prototype,
             self.boolean_primitive_prototype,
             self.regexp_prototype,
+            self.regexp_constructor,
             self.date_prototype,
             self.symbol_prototype,
             self.bigint_prototype,
@@ -14318,6 +14328,10 @@ impl Realm {
     /// The intrinsic %RegExp.prototype%.
     pub(crate) fn regexp_prototype(&self) -> ObjectId {
         self.regexp_prototype
+    }
+
+    pub(crate) fn regexp_constructor(&self) -> ObjectId {
+        self.regexp_constructor
     }
 
     #[allow(
@@ -15573,6 +15587,7 @@ mod tests {
             "Int16Array",
             "Uint32Array",
             "Int32Array",
+            "Float16Array",
             "Float32Array",
             "Float64Array",
             "Date",
