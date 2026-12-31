@@ -162,15 +162,121 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
     // over the longhands the cascade actually stores, which is the same
     // expansion the cascade does. An unreadable value expands to nothing, and an
     // empty conjunction is not a supported declaration.
+    declaration_grammar_supported(property, value, false)
+}
+
+/// Evaluate a declaration using the grammar claimed by the cascade. CSSOM
+/// also has a compatibility lane for properties already consumed by layout
+/// or paint as raw values, whose grammar is not yet registered. Merely
+/// preserving those values is not sufficient to claim CSS.supports coverage.
+fn declaration_grammar_supported(property: &str, value: &str, preserve_raw: bool) -> bool {
     let property = property.to_ascii_lowercase();
     if mentions_variable(value) && has_valid_variable_reference(value) {
-        return is_known_property(&property) || is_shorthand(&property);
+        return is_known_property(&property)
+            || is_shorthand(&property)
+            || (preserve_raw && legacy_raw_property(&property));
     }
     let longhands = expand_shorthand(&property, value);
     !longhands.is_empty()
-        && longhands
-            .iter()
-            .all(|(name, text)| supports_longhand(name, text))
+        && longhands.iter().all(|(name, text)| {
+            supports_longhand(name, text) || (preserve_raw && legacy_raw_property(name))
+        })
+}
+
+/// Layout, paint and SVG consumers predating the typed-property registry
+/// read these declarations directly. Rejecting them as unknown would remove
+/// real, existing rendering behavior whenever a script edits inline styles.
+/// These names are not a declaration of full support: until their grammars are
+/// registered, CSSOM preserves their syntactically valid raw values while the
+/// original CSS.supports oracle remains deliberately conservative.
+fn legacy_raw_property(property: &str) -> bool {
+    property_support(property) == PropertySupport::Unsupported
+        && matches!(
+            property,
+            // render-layout solver/flex.rs and solver/inline.rs
+            "writing-mode" | "text-overflow"
+            // render-core paint/display_list.rs
+            | "border-radius" | "background-position-x" | "background-position-y"
+            | "text-shadow" | "list-style-type" | "list-style-position" | "list-style-image"
+            // render-css cascade.rs expands font into font-variant even
+            // though the other font longhands carry the rendered behavior.
+            | "font-variant"
+            // render-css positioning.rs
+            | "perspective" | "backdrop-filter" | "rotate" | "scale"
+            | "transform-style" | "will-change"
+            // render-core image/svg.rs; raw SVG presentation attributes.
+            | "fill" | "fill-opacity" | "fill-rule" | "stroke" | "stroke-opacity"
+            | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit"
+            | "stroke-dasharray" | "stroke-dashoffset" | "stop-color" | "stop-opacity"
+        )
+}
+
+/// Does CSSOM expose this property name as a CSS declaration?
+///
+/// CSSOM setters must not invent declarations for unknown attributes. Keep the
+/// name check on the same support registry and shorthand table as CSS.supports.
+#[must_use]
+pub fn cssom_property_name_supported(property: &str) -> bool {
+    if property.starts_with("--") {
+        // CSSOM takes the literal custom-property identifier, not CSS source
+        // that should be unescaped or case-folded. Two initial dashes make
+        // the whole name a dashed identifier, including e.g. --1 or --initial.
+        let mut input = ParserInput::new(property);
+        let mut parser = Parser::new(&mut input);
+        return property != "--"
+            && matches!(parser.next(), Ok(Token::Ident(ident)) if ident.as_ref() == property)
+            && parser.is_exhausted();
+    }
+    is_known_property(property)
+        || is_shorthand(&property.to_ascii_lowercase())
+        || legacy_raw_property(&property.to_ascii_lowercase())
+}
+
+/// Parse an individual CSSOM declaration value using the same property grammar
+/// as the stylesheet cascade. The caller handles removal and priority; neither
+/// a top-level semicolon nor an embedded !important is part of this value.
+/// Nested tokens (including semicolons or exclamation marks in custom values)
+/// are permitted, subject to CSS Syntax's component-value rules.
+#[must_use]
+pub fn cssom_value_supported(property: &str, value: &str) -> bool {
+    if !cssom_property_name_supported(property)
+        || (!property.starts_with("--") && value.trim().is_empty())
+    {
+        return false;
+    }
+    let mut input = ParserInput::new(value);
+    let mut parser = Parser::new(&mut input);
+    component_values(&mut parser, true, 0).is_ok()
+        && (property.starts_with("--") || declaration_grammar_supported(property, value, true))
+}
+
+fn component_values<'i>(
+    parser: &mut Parser<'i, '_>,
+    top_level: bool,
+    depth: usize,
+) -> Result<(), ParseError<'i, ()>> {
+    // Bound traversal on hostile nested input rather than overflowing the
+    // native stack. Normal CSS component values nest only a few levels.
+    if depth > 128 {
+        return Err(parser.new_custom_error(()));
+    }
+    while let Ok(token) = parser.next_including_whitespace_and_comments() {
+        if token.is_parse_error()
+            || (top_level && matches!(token, Token::Semicolon | Token::Delim('!')))
+        {
+            return Err(parser.new_custom_error(()));
+        }
+        if matches!(
+            token,
+            Token::Function(_)
+                | Token::ParenthesisBlock
+                | Token::SquareBracketBlock
+                | Token::CurlyBracketBlock
+        ) {
+            parser.parse_nested_block(|nested| component_values(nested, false, depth + 1))?;
+        }
+    }
+    Ok(())
 }
 
 fn supports_longhand(property: &str, value: &str) -> bool {
@@ -733,6 +839,43 @@ mod tests {
             evaluate_supports_condition(source),
             SupportsCondition::Invalid
         )
+    }
+
+    #[test]
+    fn cssom_value_parser_uses_component_tokens_and_declared_grammar() {
+        use super::cssom_value_supported as accepts;
+        assert!(accepts("width", "calc(100% - 1px)"));
+        assert!(accepts("width", "var(--Width, 2px)"));
+        assert!(accepts("width", "inherit"));
+        assert!(accepts("margin", "1px 2px"));
+        assert!(accepts("inset", "1px 2px"));
+        assert!(accepts("inset", "var(--Inset)"));
+        assert!(!accepts("width", "-10px"));
+        assert!(!accepts("width", "var(bad)"));
+        assert!(!accepts("margin", "1px 2px 3px 4px 5px"));
+        assert!(!accepts("width", "1px !important"));
+        assert!(!accepts("width", "1px; height: 2px"));
+        assert!(!accepts("width", "1px )"));
+        assert!(!accepts("font-size", " "));
+        assert!(!accepts("unknown-property", "1px"));
+        // Retain actual legacy consumers without making a false CSS.supports
+        // claim. These need native grammars in later independent work.
+        assert!(accepts("border-radius", "3px"));
+        assert!(accepts("text-shadow", "1px 1px black"));
+        assert!(accepts("text-overflow", "ellipsis"));
+        assert!(accepts("fill", "red"));
+        assert!(accepts("list-style", "square inside"));
+        assert!(accepts("font", "italic 12px Arial"));
+        assert!(!supports_declaration("text-overflow", "ellipsis"));
+        assert!(accepts("--tokens", "{ x: 1; y: 2! }"));
+        assert!(accepts("--name", "\"x; y!\""));
+        assert!(!accepts("--name", "x; y"));
+        assert!(!accepts("--name", "x !important"));
+        assert!(!accepts("--name", "x )"));
+        assert!(!accepts("--a value", "x"));
+        assert!(accepts("--1", "x"));
+        assert!(accepts("--initial", "x"));
+        assert!(accepts("--变量", "x"));
     }
 
     #[test]

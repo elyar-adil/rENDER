@@ -18,11 +18,13 @@ use render_css::properties::AutoLengthPercentage;
 use render_css::properties::BorderStyle;
 use render_css::properties::BorderWidth;
 use render_css::properties::BoxSizing;
+use render_css::properties::Clear;
 use render_css::properties::Direction;
 use render_css::properties::Display;
 use render_css::properties::DisplayBox;
 use render_css::properties::DisplayInside;
 use render_css::properties::DisplayOutside;
+use render_css::properties::Float;
 use render_css::properties::Gap;
 use render_css::properties::LengthPercentage;
 use render_css::properties::LengthResolutionContext;
@@ -619,6 +621,7 @@ impl Solver<'_> {
         depth: usize,
     ) -> f32 {
         let mut widest = 0.0_f32;
+        let (mut left_run, mut right_run) = (0.0_f32, 0.0_f32);
         for &child in children {
             if self.is_out_of_flow(child) {
                 continue;
@@ -654,6 +657,49 @@ impl Solver<'_> {
                 self.max_content_width(child)
             };
             widest = widest.max(contribution);
+            // At max-content width adjacent floats can occupy the same
+            // horizontal band; at min-content they can wrap independently.
+            // Keep physical sides separately so explicit clearance starts a
+            // new run on the cleared side. Empty anonymous inline wrappers
+            // (source whitespace) do not terminate a run.
+            if !minimum {
+                let side = self.float_side(child);
+                if side == Float::None {
+                    if contribution > f32::EPSILON {
+                        left_run = 0.0;
+                        right_run = 0.0;
+                    }
+                    continue;
+                }
+                let style = self
+                    .formatting
+                    .get(child)
+                    .and_then(|entry| entry.style_source)
+                    .and_then(|id| self.styles.get(&id));
+                let clear = match style.and_then(|s| s.typed("clear")) {
+                    Some(TypedPropertyValue::Clear(value)) => *value,
+                    _ => Clear::None,
+                };
+                let rtl = is_rtl(style);
+                if matches!(clear, Clear::Left | Clear::Both)
+                    || (clear == Clear::InlineStart && !rtl)
+                    || (clear == Clear::InlineEnd && rtl)
+                {
+                    left_run = 0.0;
+                }
+                if matches!(clear, Clear::Right | Clear::Both)
+                    || (clear == Clear::InlineStart && rtl)
+                    || (clear == Clear::InlineEnd && !rtl)
+                {
+                    right_run = 0.0;
+                }
+                if side == Float::Left {
+                    left_run += contribution;
+                } else {
+                    right_run += contribution;
+                }
+                widest = widest.max(left_run + right_run);
+            }
         }
         widest
     }

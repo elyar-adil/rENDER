@@ -498,6 +498,9 @@ pub struct JsRuntime {
     /// node. Runtime-only embedders still fall back to inline/initial values.
     computed_styles: BTreeMap<NodeId, ComputedStyle>,
     computed_styles_revision: DomRevision,
+    /// One bounded, exact-source inline CSSOM parse result, never a second
+    /// source of truth for the DOM's style attribute.
+    inline_cssom_cache: std::cell::RefCell<Option<builtins::style::InlineCssomCache>>,
     /// Viewport, interaction, external sheets and font changes can invalidate
     /// the style snapshot without changing the DOM revision.
     computed_styles_invalidated: bool,
@@ -749,6 +752,7 @@ impl JsRuntime {
             geometry_host: None,
             computed_styles: BTreeMap::new(),
             computed_styles_revision: dom.revision(),
+            inline_cssom_cache: std::cell::RefCell::new(None),
             computed_styles_invalidated: true,
             viewport: ElementRect {
                 x: 0.0,
@@ -1600,6 +1604,7 @@ impl JsRuntime {
     /// used before a document's first render.
     pub fn clear_computed_styles(&mut self) {
         self.computed_styles.clear();
+        *self.inline_cssom_cache.get_mut() = None;
         self.computed_styles_revision = DomRevision::default();
         self.computed_styles_invalidated = true;
     }

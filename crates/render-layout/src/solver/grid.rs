@@ -17,8 +17,8 @@ use crate::solver::block::FlexHeight;
 use crate::solver::resolve::count_as_f32;
 use crate::solver::resolve::is_rtl;
 use crate::solver::resolve::length_depends_on_percentage;
-use crate::tree::FormattingNodeId;
 use crate::tree::FormattingNodeKind;
+use crate::tree::{FormattingContextKind, FormattingNodeId};
 use render_css::computed::ComputedStyle;
 use render_css::properties::GridAutoFlow;
 use render_css::properties::GridAutoRepeat;
@@ -32,7 +32,8 @@ use render_css::properties::MarginTrim;
 use render_css::properties::Size;
 use render_css::properties::TypedPropertyValue;
 use render_css::properties::{
-    AlignContent, AlignItems, AlignSelf, AutoLengthPercentage, FlexBasis, Gap, MaxSize,
+    AlignContent, AlignItems, AlignSelf, AutoLengthPercentage, BoxSizing, FlexBasis, Gap,
+    InlineAlignmentPosition, InlineSelfAlignment, MaxSize,
 };
 use render_dom::NodeId;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -55,7 +56,212 @@ pub(super) fn grid_template(style: Option<&ComputedStyle>, property: &str) -> Gr
     }
 }
 
+/// The outer block-axis basis and box edges needed to resolve an auto
+/// grid's used size without treating its intrinsic size as an input constraint.
+#[derive(Clone, Copy)]
+pub(super) struct GridBlockConstraints {
+    pub outer_basis: f32,
+    pub outer_basis_definite: bool,
+    pub non_content: f32,
+    pub box_sizing: BoxSizing,
+}
+
 impl<'a> Solver<'a> {
+    /// Fixed explicit columns contribute their track widths (even if
+    /// every item is empty), plus intrinsic gutters evaluated with cyclic
+    /// percentages zero. Other/implicit column sizing remains on its
+    /// existing intrinsic measurement path until its contributions are
+    /// solved independently of the used grid size.
+    fn grid_fixed_intrinsic_width(&mut self, node: FormattingNodeId) -> Option<f32> {
+        let entry = self.formatting.get(node)?;
+        let source = entry.source;
+        let style = self.grid_item_style(node);
+        if matches!(
+            style.and_then(|s| s.typed("grid-auto-flow")),
+            Some(TypedPropertyValue::GridAutoFlow(flow)) if flow.is_column()
+        ) {
+            return None;
+        }
+        let GridTemplate::Tracks(tracks) = grid_template(style, "grid-template-columns") else {
+            return None;
+        };
+        if tracks.is_empty() || tracks.len() > self.options.limits.max_grid_tracks {
+            return None;
+        }
+        // An implicit column may be needed when a child has an out-of-range
+        // line, or when an explicit-row placement collides with its peers.
+        // Do not approximate such placement using only the explicit widths.
+        for child in &entry.children {
+            if self.is_out_of_flow(*child) {
+                continue;
+            }
+            let (start, span) = grid_axis_placement(
+                self.grid_item_style(*child),
+                "grid-column-start",
+                "grid-column-end",
+                tracks.len(),
+            );
+            let (row, _) = grid_axis_placement(
+                self.grid_item_style(*child),
+                "grid-row-start",
+                "grid-row-end",
+                1,
+            );
+            if row.is_some()
+                || span > tracks.len()
+                || start.is_some_and(|i| i.saturating_add(span) > tracks.len())
+            {
+                return None;
+            }
+        }
+        let mut width = 0.0;
+        for track in &tracks {
+            let GridTrack::Breadth(GridTrackBreadth::LengthPercentage(value)) = track else {
+                return None;
+            };
+            width += self.resolve_grid_length(value, None, "grid-template-columns", source)?;
+        }
+        let gap = self.resolve_gap(style, "column-gap", 0.0, source);
+        Some(width + gap * count_as_f32(tracks.len().saturating_sub(1)))
+    }
+
+    /// Intrinsic sizing for ordinary row-major grids with auto and definite
+    /// columns. The same cells that will be used by layout contribute to
+    /// each column, rather than ordinary block flow's widest-child fallback.
+    /// Complex placement and flexible/percentage track sizing keep their old
+    /// path until the corresponding intrinsic track algorithm is implemented.
+    pub(super) fn grid_intrinsic_width(
+        &mut self,
+        node: FormattingNodeId,
+        minimum: bool,
+    ) -> Option<f32> {
+        if !matches!(
+            self.formatting.get(node)?.kind,
+            FormattingNodeKind::BlockContainer {
+                context: FormattingContextKind::Grid
+            } | FormattingNodeKind::AtomicInline {
+                context: FormattingContextKind::Grid
+            }
+        ) {
+            return None;
+        }
+        if let Some(width) = self.grid_intrinsic_widths.get(&(node, minimum)) {
+            return *width;
+        }
+        if let Some(width) = self.grid_fixed_intrinsic_width(node) {
+            self.grid_intrinsic_widths
+                .insert((node, false), Some(width));
+            self.grid_intrinsic_widths.insert((node, true), Some(width));
+            return Some(width);
+        }
+        let width = self.grid_auto_intrinsic_width(node, minimum);
+        self.grid_intrinsic_widths.insert((node, minimum), width);
+        width
+    }
+
+    fn grid_auto_intrinsic_width(&mut self, node: FormattingNodeId, minimum: bool) -> Option<f32> {
+        let entry = self.formatting.get(node)?;
+        let source = entry.source;
+        let style = self.grid_item_style(node);
+        if matches!(
+            style.and_then(|s| s.typed("grid-auto-flow")),
+            Some(TypedPropertyValue::GridAutoFlow(flow)) if flow.is_column()
+        ) || matches!(
+            style.and_then(|s| s.typed("margin-trim")),
+            Some(TypedPropertyValue::MarginTrim(trim)) if *trim != MarginTrim::default()
+        ) {
+            return None;
+        }
+        let children = entry
+            .children
+            .iter()
+            .copied()
+            .filter(|child| !self.is_out_of_flow(*child))
+            .collect::<Vec<_>>();
+        for child in &children {
+            let style = self.grid_item_style(*child);
+            if [
+                "grid-column-start",
+                "grid-column-end",
+                "grid-row-start",
+                "grid-row-end",
+            ]
+            .into_iter()
+            .any(|property| {
+                matches!(style.and_then(|s| s.typed(property)),
+                    Some(TypedPropertyValue::GridLine(line)) if *line != GridLine::Auto)
+            }) || matches!(style.and_then(|s| s.typed("order")), Some(TypedPropertyValue::Order(order)) if *order != 0)
+            {
+                return None;
+            }
+        }
+        let tracks = match grid_template(style, "grid-template-columns") {
+            GridTemplate::Tracks(tracks) => tracks,
+            GridTemplate::None => {
+                if children.is_empty() {
+                    return Some(0.0);
+                }
+                // With row auto-placement and no explicit columns, the
+                // first implicit column has the first auto-track function.
+                let track = match style.and_then(|s| s.typed("grid-auto-columns")) {
+                    Some(TypedPropertyValue::GridAutoTracks(tracks)) => tracks.0.first()?.clone(),
+                    _ => GridTrack::Breadth(GridTrackBreadth::Auto),
+                };
+                vec![track]
+            }
+            GridTemplate::AutoRepeat { .. } => return None,
+        };
+        if tracks.is_empty() || tracks.len() > self.options.limits.max_grid_tracks {
+            return None;
+        }
+        let mut resolved = Vec::with_capacity(tracks.len());
+        for track in &tracks {
+            let allowed = match track {
+                GridTrack::Breadth(
+                    GridTrackBreadth::Auto
+                    | GridTrackBreadth::MinContent
+                    | GridTrackBreadth::MaxContent,
+                ) => true,
+                GridTrack::Breadth(GridTrackBreadth::LengthPercentage(value)) => {
+                    !length_depends_on_percentage(value)
+                }
+                GridTrack::MinMax {
+                    minimum,
+                    maximum:
+                        GridTrackBreadth::Auto
+                        | GridTrackBreadth::MinContent
+                        | GridTrackBreadth::MaxContent,
+                } => !length_depends_on_percentage(minimum),
+                _ => false,
+            };
+            if !allowed {
+                return None;
+            }
+            resolved.push(self.resolve_grid_track(track, None, "grid-template-columns", source));
+        }
+        let count = resolved.len();
+        let mut widths = vec![0.0_f32; count];
+        for (index, child) in children.into_iter().enumerate() {
+            let column = index % count;
+            let measurement_minimum = match resolved[column] {
+                // A definite minmax() minimum is the min-content size
+                // of the track even when its growth limit is intrinsic.
+                TrackSizing::AutoFixedMinimum { .. }
+                | TrackSizing::Content {
+                    fixed_minimum: true,
+                    ..
+                } if minimum => continue,
+                TrackSizing::Auto { .. } | TrackSizing::AutoFixedMinimum { .. } => minimum,
+                TrackSizing::Content { min_content, .. } => min_content,
+                _ => continue,
+            };
+            widths[column] =
+                widths[column].max(self.block_intrinsic_width(&[child], measurement_minimum, 0));
+        }
+        let gap = self.resolve_gap(style, "column-gap", 0.0, source);
+        Some(size_axis(&resolved, None, gap, &widths, false).extent())
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn layout_grid_children(
         &mut self,
@@ -64,6 +270,7 @@ impl<'a> Solver<'a> {
         positioning_containing: PhysicalRect,
         positioning_containing_rtl: bool,
         specified_height: Option<f32>,
+        block_constraints: GridBlockConstraints,
         depth: usize,
         container_style: Option<&ComputedStyle>,
         container_source: Option<NodeId>,
@@ -134,7 +341,7 @@ impl<'a> Solver<'a> {
             self.report_grid_track_limit(container_source);
             return (Vec::new(), 0.0);
         }
-        grow_grid_columns(
+        grow_grid_tracks(
             &mut columns,
             required_columns,
             template_column_count,
@@ -144,9 +351,24 @@ impl<'a> Solver<'a> {
         // column, whose sizing is the authored grid-auto-columns or auto.
         // Default normal content alignment supplies any definite stretch.
         if columns.is_empty() && !flow.is_column() {
-            grow_grid_columns(&mut columns, 1, template_column_count, &auto_columns);
+            grow_grid_tracks(&mut columns, 1, template_column_count, &auto_columns);
         }
 
+        let auto_rows = match container_style.and_then(|style| style.typed("grid-auto-rows")) {
+            Some(TypedPropertyValue::GridAutoTracks(tracks)) => tracks
+                .0
+                .iter()
+                .map(|track| {
+                    self.resolve_grid_track(
+                        track,
+                        specified_height,
+                        "grid-auto-rows",
+                        container_source,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
         let Ok(mut rows) = self.expand_grid_template(
             &row_template,
             specified_height,
@@ -202,7 +424,7 @@ impl<'a> Solver<'a> {
             self.report_grid_track_limit(container_source);
             return (Vec::new(), 0.0);
         }
-        rows.resize(row_count, TrackSizing::Auto { minimum: 0.0 });
+        grow_grid_tracks(&mut rows, row_count, template_row_count, &auto_rows);
 
         let Some(placements) = self.auto_place_grid_items(
             &specs,
@@ -233,13 +455,13 @@ impl<'a> Solver<'a> {
             self.report_grid_track_limit(container_source);
             return (Vec::new(), 0.0);
         }
-        grow_grid_columns(
+        grow_grid_tracks(
             &mut columns,
             final_columns,
             template_column_count,
             &auto_columns,
         );
-        rows.resize(final_rows, TrackSizing::Auto { minimum: 0.0 });
+        grow_grid_tracks(&mut rows, final_rows, template_row_count, &auto_rows);
 
         // Grid line placement must see the full explicit auto-fit template.
         // Only now can empty repeated tracks and their neighboring gutters
@@ -320,12 +542,35 @@ impl<'a> Solver<'a> {
             let Some((row, column)) = *placement else {
                 continue;
             };
-            let (preferred, minimum) = self.grid_item_outer_width_contributions(
-                spec.node,
-                containing.size.width,
-                item_trim(spec, row, column),
-                container_rtl,
-            );
+            let trim = item_trim(spec, row, column);
+            let (preferred, minimum) = if spec.column_span == 1 {
+                if let TrackSizing::Content { min_content, .. } = columns[column] {
+                    // Intrinsic keyword tracks use the matching outer
+                    // contribution, including definite width, margins and
+                    // box-sizing. The track's own minimum controls shrink.
+                    let value = self.grid_content_track_contribution(
+                        spec.node,
+                        min_content,
+                        trim,
+                        container_rtl,
+                    );
+                    (value, value)
+                } else {
+                    self.grid_item_outer_width_contributions(
+                        spec.node,
+                        containing.size.width,
+                        trim,
+                        container_rtl,
+                    )
+                }
+            } else {
+                self.grid_item_outer_width_contributions(
+                    spec.node,
+                    containing.size.width,
+                    trim,
+                    container_rtl,
+                )
+            };
             has_separate_minimum |= minimum < preferred;
             let column_end = column.saturating_add(spec.column_span);
             for (contributions, contribution) in [
@@ -386,6 +631,16 @@ impl<'a> Solver<'a> {
             Some(TypedPropertyValue::AlignItems(align)) => *align,
             _ => AlignItems::Normal,
         };
+        let inline_align = match container_style.and_then(|s| s.typed("justify-items")) {
+            Some(TypedPropertyValue::JustifyItems(InlineSelfAlignment::Legacy(Some(pos)))) => {
+                InlineSelfAlignment::Position(*pos, None)
+            }
+            Some(TypedPropertyValue::JustifyItems(InlineSelfAlignment::Legacy(None))) => {
+                InlineSelfAlignment::Normal
+            }
+            Some(TypedPropertyValue::JustifyItems(align)) => *align,
+            _ => InlineSelfAlignment::Normal,
+        };
         let mut row_contributions = vec![0.0_f32; rows.len()];
         let mut items = Vec::with_capacity(children.len());
         for (spec, placement) in specs.iter().zip(&placements) {
@@ -405,6 +660,9 @@ impl<'a> Solver<'a> {
             // width. A definite item width is resolved by the block solver
             // against its grid area, retaining box-sizing and inline margins.
             // Only an auto-width item uses the existing stretch path.
+            let inline_align = self.grid_item_inline_align(node, inline_align);
+            let (auto_left, auto_right) =
+                Self::grid_auto_inline_margins(item_style, trim, container_rtl);
             let forced_content_width = self.grid_item_axis_is_auto(node, "width").then(|| {
                 let extras =
                     self.flex_non_margin_extras(item_style, true, track_width, item_source);
@@ -415,7 +673,18 @@ impl<'a> Solver<'a> {
                     trim,
                     container_rtl,
                 );
-                (track_width - extras - margins).max(0.0)
+                let available = (track_width - extras - margins).max(0.0);
+                if matches!(
+                    inline_align,
+                    InlineSelfAlignment::Normal | InlineSelfAlignment::Stretch
+                ) && !auto_left
+                    && !auto_right
+                {
+                    available
+                } else {
+                    self.max_content_width(node)
+                        .min(self.min_content_width(node).max(available))
+                }
             });
             // Fixed tracks already have a definite grid area; otherwise
             // measuring against the whole container height incorrectly
@@ -505,6 +774,7 @@ impl<'a> Solver<'a> {
                 forced_content_width,
                 tentative_height,
                 align,
+                inline_align,
                 auto_block_start,
                 auto_block_end,
                 sticky_range: sticky_start..self.sticky_boxes.len(),
@@ -543,8 +813,70 @@ impl<'a> Solver<'a> {
             &row_contributions,
             matches!(align, JustifyContent::Normal | JustifyContent::Stretch),
         );
+        // CSS Align §8.3: resolve cyclic percentage gutters against zero
+        // during intrinsic sizing, and against the used content-box height
+        // during layout. Fixed tracks do not depend on gutters; auto tracks
+        // also have gap-independent contributions when no item spans rows.
+        // Shared multi-row contributions and cyclic percentage/flex tracks
+        // require a separate re-measurement algorithm.
+        let intrinsic_extent = row_axis.extent();
+        let fixed_rows = rows
+            .iter()
+            .all(|r| matches!(r, TrackSizing::Fixed(_) | TrackSizing::Collapsed));
+        let independent_auto_rows = items.iter().all(|item| item.row_span == 1)
+            && rows.iter().all(|r| {
+                matches!(
+                    r,
+                    TrackSizing::Fixed(_)
+                        | TrackSizing::Collapsed
+                        | TrackSizing::Auto { .. }
+                        | TrackSizing::AutoFixedMinimum { .. }
+                        | TrackSizing::Content { .. }
+                )
+            });
+        let cyclic_gap = specified_height.is_none()
+            && (fixed_rows || independent_auto_rows)
+            && matches!(
+                container_style.and_then(|style| style.typed("row-gap")),
+                Some(TypedPropertyValue::Gap(Gap::LengthPercentage(value))) if length_depends_on_percentage(value)
+            );
+        let (row_axis, row_gap, alignment_height) = if cyclic_gap {
+            let intrinsic = if super::block::has_size_containment(container_style) {
+                0.0
+            } else {
+                intrinsic_extent
+            };
+            let used = self.apply_min_max_height(
+                container_style,
+                intrinsic,
+                intrinsic,
+                block_constraints.outer_basis,
+                block_constraints.outer_basis_definite,
+                container_source,
+                block_constraints.non_content,
+                block_constraints.box_sizing,
+            );
+            let gap = self.resolve_gap(container_style, "row-gap", used, container_source);
+            // The intrinsic extent still determines the container's auto
+            // height. Re-size the tracks against its used height so a
+            // min-height can stretch auto rows; a max-height may instead
+            // leave them overflowing. Never increase the intrinsic extent.
+            (
+                size_axis(
+                    &rows,
+                    Some(used),
+                    gap,
+                    &row_contributions,
+                    matches!(align, JustifyContent::Normal | JustifyContent::Stretch),
+                ),
+                gap,
+                Some(used),
+            )
+        } else {
+            (row_axis, row_gap, specified_height)
+        };
         let free_block =
-            specified_height.map_or(0.0, |height| (height - row_axis.extent()).max(0.0));
+            alignment_height.map_or(0.0, |height| (height - row_axis.extent()).max(0.0));
         let (align_offset, extra_row_gap) =
             grid_content_offsets(align, free_block, row_axis.active_count());
         let mut fragments = Vec::with_capacity(items.len());
@@ -659,9 +991,17 @@ impl<'a> Solver<'a> {
             };
             // Both passes use the resolved track x; translate only the row
             // origin/alignment delta, preserving authored relative offsets.
+            let inline_offset = self.align_grid_item_inline(
+                fragment,
+                item.node,
+                item.inline_align,
+                track_width,
+                item.trim,
+                container_rtl,
+            );
             self.translate_fragment_subtree_for_margin(
                 fragment,
-                0.0,
+                inline_offset,
                 offset
                     + if laid_out_at_row {
                         0.0
@@ -671,7 +1011,117 @@ impl<'a> Solver<'a> {
             );
             fragments.push(fragment);
         }
-        (fragments, row_axis.extent())
+        (fragments, intrinsic_extent)
+    }
+
+    fn grid_item_inline_align(
+        &self,
+        node: FormattingNodeId,
+        inherited: InlineSelfAlignment,
+    ) -> InlineSelfAlignment {
+        if self
+            .formatting
+            .get(node)
+            .is_some_and(|node| node.source.is_none())
+        {
+            return inherited;
+        }
+        match self
+            .grid_item_style(node)
+            .and_then(|s| s.typed("justify-self"))
+        {
+            Some(TypedPropertyValue::JustifySelf(align)) if *align != InlineSelfAlignment::Auto => {
+                *align
+            }
+            _ => inherited,
+        }
+    }
+
+    fn grid_auto_inline_margins(
+        style: Option<&ComputedStyle>,
+        trim: MarginTrim,
+        rtl: bool,
+    ) -> (bool, bool) {
+        let (left, right) = if rtl {
+            (MarginTrim::INLINE_END, MarginTrim::INLINE_START)
+        } else {
+            (MarginTrim::INLINE_START, MarginTrim::INLINE_END)
+        };
+        (
+            !trim.contains(left) && Self::margin_is_auto(style, "margin-left"),
+            !trim.contains(right) && Self::margin_is_auto(style, "margin-right"),
+        )
+    }
+
+    /// Grid self-alignment uses the margin box, not the content box.
+    /// Correct the block solver's direction/auto margin placement without
+    /// overwriting relative positioning or moving viewport-fixed descendants.
+    fn align_grid_item_inline(
+        &mut self,
+        id: FragmentId,
+        node: FormattingNodeId,
+        align: InlineSelfAlignment,
+        width: f32,
+        trim: MarginTrim,
+        rtl: bool,
+    ) -> f32 {
+        let style = self.grid_item_style(node);
+        let source = self.formatting.get(node).and_then(|n| n.source);
+        let (auto_left, auto_right) = Self::grid_auto_inline_margins(style, trim, rtl);
+        if matches!(
+            align,
+            InlineSelfAlignment::Normal | InlineSelfAlignment::Stretch
+        ) && !auto_left
+            && !auto_right
+        {
+            return 0.;
+        }
+        let (lt, rt) = if rtl {
+            (MarginTrim::INLINE_END, MarginTrim::INLINE_START)
+        } else {
+            (MarginTrim::INLINE_START, MarginTrim::INLINE_END)
+        };
+        let left = if trim.contains(lt) || auto_left {
+            0.
+        } else {
+            self.resolve_edge(style, "margin-left", width, source)
+        };
+        let right = if trim.contains(rt) || auto_right {
+            0.
+        } else {
+            self.resolve_edge(style, "margin-right", width, source)
+        };
+        let Some(f) = self.fragments.get_mut(id.as_u32() as usize) else {
+            return 0.;
+        };
+        let FragmentKind::Box(geometry) = &mut f.kind else {
+            return 0.;
+        };
+        let old_left = geometry.margin.left;
+        let free = width - geometry.border_rect().size.width - left - right;
+        let mut actual_left = left;
+        let mut actual_right = right;
+        let offset = if (auto_left || auto_right) && free > 0. {
+            let share = if auto_left && auto_right {
+                free / 2.
+            } else {
+                free
+            };
+            if auto_left {
+                actual_left += share;
+            }
+            if auto_right {
+                actual_right += share;
+            }
+            0.
+        } else if auto_left || auto_right {
+            if rtl { free } else { 0. }
+        } else {
+            grid_inline_alignment_offset(align, style, rtl, free)
+        };
+        geometry.margin.left = actual_left;
+        geometry.margin.right = actual_right;
+        actual_left - old_left + offset
     }
 
     pub(super) fn grid_item_block_align(
@@ -885,19 +1335,39 @@ impl<'a> Solver<'a> {
                 factor: *factor,
             },
             GridTrack::Breadth(GridTrackBreadth::Auto) => TrackSizing::Auto { minimum: 0.0 },
+            GridTrack::Breadth(GridTrackBreadth::MinContent | GridTrackBreadth::MaxContent) => {
+                TrackSizing::Content {
+                    minimum: 0.0,
+                    min_content: matches!(track, GridTrack::Breadth(GridTrackBreadth::MinContent)),
+                    fixed_minimum: false,
+                }
+            }
             GridTrack::Breadth(GridTrackBreadth::LengthPercentage(value)) => self
                 .resolve_grid_length(value, available, property, source)
                 .map_or(TrackSizing::Intrinsic { minimum: 0.0 }, TrackSizing::Fixed),
             GridTrack::MinMax { minimum, maximum } => {
-                let minimum = self
-                    .resolve_grid_length(minimum, available, property, source)
-                    .unwrap_or(0.0);
+                let resolved_minimum =
+                    self.resolve_grid_length(minimum, available, property, source);
+                let minimum = resolved_minimum.unwrap_or(0.0);
                 match maximum {
                     GridTrackBreadth::Fraction(factor) => TrackSizing::Flexible {
                         minimum,
                         factor: *factor,
                     },
-                    GridTrackBreadth::Auto => TrackSizing::Auto { minimum },
+                    GridTrackBreadth::Auto => {
+                        if resolved_minimum.is_some() {
+                            TrackSizing::AutoFixedMinimum { minimum }
+                        } else {
+                            TrackSizing::Auto { minimum }
+                        }
+                    }
+                    GridTrackBreadth::MinContent | GridTrackBreadth::MaxContent => {
+                        TrackSizing::Content {
+                            minimum,
+                            min_content: matches!(maximum, GridTrackBreadth::MinContent),
+                            fixed_minimum: resolved_minimum.is_some(),
+                        }
+                    }
                     GridTrackBreadth::LengthPercentage(maximum) => self
                         .resolve_grid_length(maximum, available, property, source)
                         .map_or(TrackSizing::Intrinsic { minimum }, |maximum| {
@@ -964,6 +1434,24 @@ impl<'a> Solver<'a> {
         .filter(|(edge, _)| !trim.contains(*edge))
         .map(|(_, name)| self.resolve_edge(style, name, basis, source))
         .sum()
+    }
+
+    fn grid_content_track_contribution(
+        &mut self,
+        node: FormattingNodeId,
+        minimum: bool,
+        trim: MarginTrim,
+        rtl: bool,
+    ) -> f32 {
+        let width = self.block_intrinsic_width(&[node], minimum, 0);
+        if trim == MarginTrim::default() {
+            return width;
+        }
+        let source = self.formatting.get(node).and_then(|entry| entry.source);
+        let style = self.grid_item_style(node);
+        let trimmed = self.grid_inline_margins(style, 0.0, source, MarginTrim::default(), rtl)
+            - self.grid_inline_margins(style, 0.0, source, trim, rtl);
+        (width - trimmed).max(0.0)
     }
 
     /// Track preferred and minimum outer contributions. Keep the existing
@@ -1071,7 +1559,7 @@ impl<'a> Solver<'a> {
                     self.report_grid_track_limit(container_source);
                     return None;
                 }
-                grow_grid_columns(
+                grow_grid_tracks(
                     columns,
                     column.saturating_add(spec.column_span),
                     template_column_count,
@@ -1137,7 +1625,7 @@ impl<'a> Solver<'a> {
                         self.report_grid_track_limit(container_source);
                         return None;
                     }
-                    grow_grid_columns(
+                    grow_grid_tracks(
                         columns,
                         column.saturating_add(spec.column_span),
                         template_column_count,
@@ -1219,10 +1707,75 @@ impl<'a> Solver<'a> {
     }
 }
 
-/// Append implicit columns until the axis has `target` tracks. Each new track
-/// cycles through `grid-auto-columns`; an absent list means the initial `auto`,
+/// Resolve the item's physical inline-alignment offset within a horizontal
+/// grid area. CSS Align §4.2 mandates safe self-start/end when baseline
+/// alignment falls back. Full shared orthogonal-text baselines still
+/// require vertical writing metrics.
+fn grid_inline_alignment_offset(
+    align: InlineSelfAlignment,
+    style: Option<&ComputedStyle>,
+    rtl: bool,
+    free: f32,
+) -> f32 {
+    use InlineAlignmentPosition::{Center, End, FlexEnd, Left, Right, SelfEnd, SelfStart, Start};
+    // For an orthogonal subject its horizontal start is the block-start
+    // side, not the direction in which characters are read.
+    let inline_rtl = match style
+        .and_then(|s| s.get("writing-mode"))
+        .map(render_css::computed::ComputedValue::css_text)
+    {
+        Some("vertical-rl" | "sideways-rl") => true,
+        Some("vertical-lr" | "sideways-lr") => false,
+        _ => style.is_some_and(|s| s.get("direction").is_some_and(|v| v.css_text() == "rtl")),
+    };
+    let (position, safe) = match align {
+        InlineSelfAlignment::Baseline => (SelfStart, true),
+        InlineSelfAlignment::LastBaseline => (SelfEnd, true),
+        InlineSelfAlignment::Position(pos, safe) => (pos, safe == Some(true)),
+        _ => (Start, false),
+    };
+    if safe && free < 0. {
+        return if rtl { free } else { 0. };
+    }
+    match position {
+        Center => free / 2.,
+        Right => free,
+        Left => 0.,
+        End | FlexEnd => {
+            if rtl {
+                0.
+            } else {
+                free
+            }
+        }
+        SelfEnd => {
+            if inline_rtl {
+                0.
+            } else {
+                free
+            }
+        }
+        SelfStart => {
+            if inline_rtl {
+                free
+            } else {
+                0.
+            }
+        }
+        _ => {
+            if rtl {
+                free
+            } else {
+                0.
+            }
+        }
+    }
+}
+
+/// Append implicit tracks until an axis has `target` tracks. Each new track
+/// cycles through the authored auto-track list; an absent list means the initial `auto`,
 /// which is an intrinsic track with no fixed minimum.
-fn grow_grid_columns(
+fn grow_grid_tracks(
     columns: &mut Vec<TrackSizing>,
     target: usize,
     template_column_count: usize,

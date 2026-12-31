@@ -2724,6 +2724,9 @@ impl<'a> Solver<'a> {
     /// in-flow child measured by its min-content width instead of its
     /// max-content one.
     pub(super) fn atomic_inline_min_content_width(&mut self, node_id: FormattingNodeId) -> f32 {
+        if let Some(width) = self.grid_intrinsic_width(node_id, true) {
+            return width;
+        }
         if self.is_flex_container(node_id) {
             return self.flex_intrinsic_size(node_id, true, self.options.viewport.width, 0, true);
         }
@@ -2781,6 +2784,9 @@ impl<'a> Solver<'a> {
             .unwrap_or_default();
         // Rows sum contributions. Columns take the widest contribution,
         // including each item's min/max constraints and box edges.
+        if let Some(width) = self.grid_intrinsic_width(node_id, false) {
+            return width;
+        }
         if self.is_flex_container(node_id) {
             return self.flex_intrinsic_size(node_id, true, self.options.viewport.width, 0, false);
         }
@@ -2900,6 +2906,9 @@ impl<'a> Solver<'a> {
         {
             return width.max(0.0);
         }
+        if let Some(width) = self.grid_intrinsic_width(node_id, false) {
+            return width;
+        }
         self.block_intrinsic_width(&node.children, false, 0)
     }
 
@@ -2995,6 +3004,9 @@ impl<'a> Solver<'a> {
             // `<p>aaa<b>bbb</b>ccc</p>`, where UAX #14 forbids the break before
             // the `<b>` and the answer is all nine characters wide.
             return self.inline_sequence_min_content_width(&node.children, depth);
+        }
+        if let Some(width) = self.grid_intrinsic_width(node_id, true) {
+            return width;
         }
         self.block_intrinsic_width(&node.children, true, depth)
     }
@@ -3333,8 +3345,22 @@ impl<'a> Solver<'a> {
                 if contained {
                     return 0.0;
                 }
+                if let Some(width) = self.grid_intrinsic_width(node_id, minimum) {
+                    return width;
+                }
                 if self.is_flex_container(node_id) {
                     return self.flex_intrinsic_size(node_id, true, basis, 0, minimum);
+                }
+                // A nested float's own max-content width includes adjacent
+                // floating children on the same line, just as the outer
+                // shrink-to-fit walk does. Taking only the widest child
+                // here loses the combined contribution (and its box edges).
+                if !minimum
+                    && children
+                        .iter()
+                        .any(|&child| self.float_side(child) != Float::None)
+                {
+                    return self.atomic_inline_intrinsic_width(node_id);
                 }
                 children
                     .into_iter()

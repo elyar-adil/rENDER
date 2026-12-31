@@ -249,15 +249,23 @@
   var fragmentPrototype = DocumentFragment.prototype;
   var documentPrototype = Document.prototype;
 
-  function toNode(value) {
+  function toNode(value, owner) {
     return value !== null && typeof value === 'object' && typeof value.nodeType === 'number'
       ? value
-      : document.createTextNode(String(value));
+      : owner.createTextNode(String(value));
   }
-  function toFragment(values) {
-    var fragment = document.createDocumentFragment();
-    for (var i = 0; i < values.length; i++) fragment.appendChild(toNode(values[i]));
+  function toFragment(values, owner, forceFragment) {
+    // DOM "convert nodes into a node": convert strings in the context
+    // object's node document; a single node is not moved into a fragment.
+    owner = owner || document;
+    if (!forceFragment && values.length === 1) return toNode(values[0], owner);
+    var fragment = owner.createDocumentFragment();
+    for (var i = 0; i < values.length; i++) fragment.appendChild(toNode(values[i], owner));
     return fragment;
+  }
+  function isAmongNodes(node, values) {
+    for (var i = 0; i < values.length; i++) if (values[i] === node) return true;
+    return false;
   }
 
   // ChildNode (DOM Standard §4.2.8), on elements and character data.
@@ -265,24 +273,30 @@
     define(target, 'before', function before() {
       var parent = this.parentNode;
       if (!parent) return;
-      parent.insertBefore(toFragment(slice.call(arguments)), this);
+      // Conversion may move the context node and every adjacent sibling.
+      // Find a viable previous sibling before performing any mutations.
+      var previous = this.previousSibling;
+      while (previous && isAmongNodes(previous, arguments)) previous = previous.previousSibling;
+      var node = toFragment(arguments, this.ownerDocument);
+      parent.insertBefore(node, previous ? previous.nextSibling : parent.firstChild);
     });
     define(target, 'after', function after() {
       var parent = this.parentNode;
       if (!parent) return;
       var next = this.nextSibling;
-      parent.insertBefore(toFragment(slice.call(arguments)), next);
+      while (next && isAmongNodes(next, arguments)) next = next.nextSibling;
+      parent.insertBefore(toFragment(arguments, this.ownerDocument), next);
     });
     define(target, 'replaceWith', function replaceWith() {
       var parent = this.parentNode;
       if (!parent) return;
       var next = this.nextSibling;
-      var fragment = toFragment(slice.call(arguments));
+      while (next && isAmongNodes(next, arguments)) next = next.nextSibling;
+      var node = toFragment(arguments, this.ownerDocument);
       if (this.parentNode === parent) {
-        parent.insertBefore(fragment, this);
-        parent.removeChild(this);
+        parent.replaceChild(node, this);
       } else {
-        parent.insertBefore(fragment, next);
+        parent.insertBefore(node, next);
       }
     });
     defineGetter(target, 'nextElementSibling', function () {
@@ -300,13 +314,15 @@
   // ParentNode (§4.2.6), on elements, fragments and documents.
   [elementPrototype, fragmentPrototype, documentPrototype].forEach(function (target) {
     define(target, 'append', function append() {
-      this.appendChild(toFragment(slice.call(arguments)));
+      this.appendChild(toFragment(arguments, this.ownerDocument || this));
     });
     define(target, 'prepend', function prepend() {
-      this.insertBefore(toFragment(slice.call(arguments)), this.firstChild);
+      this.insertBefore(toFragment(arguments, this.ownerDocument || this), this.firstChild);
     });
     define(target, 'replaceChildren', function replaceChildren() {
-      var fragment = toFragment(slice.call(arguments));
+      // Preserve the replacement-fragment staging until replace-all can
+      // validate and commit the entire replacement atomically.
+      var fragment = toFragment(arguments, this.ownerDocument || this, true);
       while (this.firstChild) this.removeChild(this.firstChild);
       this.appendChild(fragment);
     });
@@ -336,6 +352,7 @@
     if (existing.parentNode !== this) {
       throw new DOMException("Failed to execute 'replaceChild' on 'Node': The node to be replaced is not a child of this node.", 'NotFoundError');
     }
+    if (replacement === existing) return existing;
     this.insertBefore(replacement, existing);
     if (existing.parentNode === this) this.removeChild(existing);
     return existing;

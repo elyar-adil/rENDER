@@ -94,15 +94,82 @@ fn intrinsic_sizing_observation_preserves_layout_and_ordered_diagnostics() {
     let off = render(false);
     let on = render(true);
     assert_eq!(off, on);
-    assert!(
-        off.diagnostics
-            .iter()
-            .filter(|diagnostic| {
-                diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented
-            })
-            .count()
-            >= 5
+    // The ordinary block preferred intrinsic width keywords are now
+    // implemented. Observation must not change layout or diagnostics; the
+    // unimplemented function and stretch width must still report refusal.
+    for id in ["#a", "#b", "#c"] {
+        let node = find(&parsed.dom, id);
+        assert!(
+            !off.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.node == Some(node)
+                    && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented)
+        );
+        assert!(fragment(&off, node).rect.size.width < 400.0);
+    }
+    for id in ["#d", "#e"] {
+        let node = find(&parsed.dom, id);
+        assert!(
+            off.diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.node == Some(node)
+                    && diagnostic.code == LayoutDiagnosticCode::IntrinsicSizingNotImplemented)
+        );
+    }
+}
+
+#[test]
+fn fit_content_block_and_positioned_box_use_intrinsic_width_and_auto_margins() {
+    let (parsed, _, layout) = pipeline(
+        "<!doctype html><div id=host><div id=empty class=abs></div><div id=child class=abs><span class=content></span></div><div id=edges class=abs><span class=content></span></div><div id=limit class=abs></div><div id=offset class=abs><span class=content></span></div></div><div id=normal><span class=content></span></div><div id=normaledges><span class=content></span></div>",
+        "html,body,div,span{display:block;margin:0}*{box-sizing:border-box} #host{position:relative;width:640px;height:220px}.abs{position:absolute;left:0;right:0;margin-left:auto;margin-right:auto;width:fit-content;max-width:100%;height:20px}.content{display:block;width:60px;height:12px}#empty{top:0}#child{top:30px}#edges{top:60px;padding:3px 10px;border:2px solid}#limit{top:90px;min-width:100px}#normal{margin-left:auto;margin-right:auto;width:fit-content;max-width:100%;height:20px}#offset{top:120px;left:70px;right:30px}#normaledges{box-sizing:border-box;padding:3px 10px;border:2px solid;width:fit-content}",
+        800.0,
     );
+    // This neutral fixture was measured in Chrome with the same 800 CSS
+    // pixel containing width; the empty positioned box must not stretch.
+    for (id, x, y, width, height) in [
+        ("#empty", 320.0, 0.0, 0.0, 20.0),
+        ("#child", 290.0, 30.0, 60.0, 20.0),
+        ("#edges", 278.0, 60.0, 84.0, 20.0),
+        ("#limit", 270.0, 90.0, 100.0, 20.0),
+        ("#offset", 310.0, 120.0, 60.0, 20.0),
+        ("#normal", 370.0, 220.0, 60.0, 20.0),
+        ("#normaledges", 0.0, 240.0, 84.0, 22.0),
+    ] {
+        let rect = fragment(&layout, find(&parsed.dom, id)).rect;
+        assert_eq!(
+            (
+                rect.origin.x,
+                rect.origin.y,
+                rect.size.width,
+                rect.size.height
+            ),
+            (x, y, width, height),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn intrinsic_block_width_counts_adjacent_float_run_and_percentage_padding() {
+    let (parsed, _, layout) = pipeline(
+        "<!doctype html><div class=host><div id=wide class=stf><div class=flt></div><div class=flt></div></div></div><div class='host small'><div id=small class=stf><div class=flt></div><div class=flt></div></div></div><div class=host><div id=minimum class='stf minimum'><div class=flt></div><div class=flt></div></div></div><div class=host><div id=maximum class='stf maximum'><div class=flt></div><div class=flt></div></div></div><div class=host><div id=clear class=stf><div class=flt></div><div class='flt clear'></div></div></div>",
+        "html,body,div {display:block;margin:0}.host{width:400px;height:120px}.stf{width:fit-content;padding-left:20%;height:110px}.flt{float:left;width:50px;height:100px}.small{width:100px}.minimum{width:min-content}.maximum{width:max-content}.clear{clear:left}",
+        800.0,
+    );
+    for (id, width) in [
+        ("#wide", 180.0),
+        ("#small", 100.0),
+        ("#minimum", 130.0),
+        ("#maximum", 180.0),
+        ("#clear", 130.0),
+    ] {
+        assert_eq!(
+            fragment(&layout, find(&parsed.dom, id)).rect.size.width,
+            width,
+            "{id}"
+        );
+    }
 }
 
 #[test]
@@ -5639,5 +5706,414 @@ fn overflowing_flex_groups_preserve_positional_alignment_and_safe_distribution()
                 );
             }
         }
+    }
+}
+
+#[test]
+fn grid_place_items_centres_intrinsic_width_and_height_inside_margin_box() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=grid><div id=item><div id=child></div></div></div>",
+        "html,body,div{display:block;margin:0}#grid{display:grid;width:200px;height:100px;place-items:center} #item{padding:5px;border:1px solid;margin-left:6px;margin-right:2px} #child{width:60px;height:20px}",
+        300.,
+    );
+    let rect = |s| fragment(&layout, find(&output.dom, s)).rect;
+    assert_eq!(rect("#item"), PhysicalRect::new(66., 34., 72., 32.));
+    assert_eq!(rect("#child"), PhysicalRect::new(72., 40., 60., 20.));
+}
+
+#[test]
+fn grid_place_items_variable_respects_later_longhands_and_rtl() {
+    for (direction, alignment, expected) in [
+        ("ltr", "start", 6.),
+        ("rtl", "start", 126.),
+        ("ltr", "right", 126.),
+        ("rtl", "left", 6.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=item><div id=child></div></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:200px;height:100px;direction:{direction};--a:center;place-items:var(--a);justify-items:{alignment}}}#item{{padding:5px;border:1px solid;margin-left:6px;margin-right:2px}}#child{{width:60px;height:20px}}"
+            ),
+            300.,
+        );
+        assert_eq!(
+            fragment(&layout, find(&output.dom, "#item")).rect,
+            PhysicalRect::new(expected, 34., 72., 32.),
+            "{direction} {alignment}"
+        );
+    }
+}
+
+#[test]
+fn grid_auto_margin_absorbs_free_space_before_inline_self_alignment() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=grid><div id=item></div></div>",
+        "html,body,div{display:block;margin:0}#grid{display:grid;width:200px;height:100px;place-items:center}#item{width:50px;height:20px;margin-left:auto;margin-right:5px;justify-self:left}",
+        300.,
+    );
+    assert_eq!(
+        fragment(&layout, find(&output.dom, "#item")).rect,
+        PhysicalRect::new(145., 40., 50., 20.)
+    );
+}
+
+#[test]
+fn grid_inline_alignment_safe_overflow_and_orthogonal_baseline_fallback() {
+    for (align, writing, width, expected) in [
+        ("safe center", "horizontal-tb", 160., 0.),
+        ("unsafe center", "horizontal-tb", 160., -30.),
+        ("baseline", "vertical-rl", 30., 70.),
+        ("first baseline", "vertical-lr", 30., 0.),
+        ("last baseline", "vertical-rl", 30., 0.),
+        ("last baseline", "vertical-lr", 30., 70.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=item></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:100px;height:100px;grid-template-columns:100px;place-items:center {align}}}#item{{width:{width}px;height:20px;writing-mode:{writing}}}"
+            ),
+            300.,
+        );
+        let item = fragment(&layout, find(&output.dom, "#item")).rect;
+        assert_eq!(
+            item,
+            PhysicalRect::new(expected, 40., width, 20.),
+            "{align} {writing}"
+        );
+    }
+}
+
+#[test]
+fn grid_legacy_justify_items_propagates_only_legacy_alignment() {
+    for (outer, override_css, expect) in [
+        ("legacy center", "", 35.),
+        ("center legacy", "justify-items:legacy", 35.),
+        ("legacy right", "justify-items:initial", 70.),
+        ("right", "", 0.),
+        ("legacy right", "justify-items:normal", 0.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=outer><div id=middle><div id=grid><div id=item></div></div></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#outer{{justify-items:{outer}}}#middle{{{override_css}}} #grid{{display:grid;width:100px;height:100px;}}#item{{width:30px;height:20px}}"
+            ),
+            300.,
+        );
+        let grid = fragment(&layout, find(&output.dom, "#grid")).rect;
+        let item = fragment(&layout, find(&output.dom, "#item")).rect;
+        assert_eq!(
+            item.origin.x - grid.origin.x,
+            expect,
+            "{outer} {override_css}"
+        );
+    }
+}
+
+#[test]
+fn fixed_grid_intrinsic_width_ignores_cyclic_gutters_then_lays_them_out() {
+    for (display, dimensions, gap, expected_box, expected_step) in [
+        ("inline-grid", "", "20%", 80., 56.),
+        (
+            "inline-grid",
+            "min-width:140px;min-height:140px",
+            "20%",
+            140.,
+            68.,
+        ),
+        ("inline-grid", "", "calc(20px + 5%)", 100., 65.),
+        ("grid", "width:80px", "20%", 80., 56.),
+        ("grid", "width:80px;height:120px", "20%", 120., 64.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:{display};grid-template-columns:40px 40px;grid-template-rows:40px 40px;gap:{gap};{dimensions}}}"
+            ),
+            300.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        let grid = rect("#grid");
+        assert_eq!(
+            grid.size.height, expected_box,
+            "{display} {dimensions} {gap}"
+        );
+        if display == "inline-grid" {
+            assert_eq!(grid.size.width, expected_box, "{dimensions} {gap}");
+            assert_eq!(rect("#b").origin.x - rect("#a").origin.x, expected_step);
+        }
+        assert_eq!(rect("#c").origin.y - rect("#a").origin.y, expected_step);
+        assert_eq!((rect("#a").size.width, rect("#a").size.height), (40., 40.));
+    }
+}
+
+#[test]
+fn fixed_grid_cyclic_gaps_preserve_auto_height_with_spanning_item() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=grid><div id=span></div></div>",
+        "html,body,div{display:block;margin:0}#grid{display:inline-grid;width:50px;grid-template-columns:50px;grid-template-rows:40px 60px;row-gap:10%}#span{grid-row:1 / 3}",
+        300.,
+    );
+    let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+    assert_eq!(
+        (rect("#grid").size.width, rect("#grid").size.height),
+        (50., 100.)
+    );
+    assert_eq!(
+        (rect("#span").size.width, rect("#span").size.height),
+        (50., 110.)
+    );
+}
+
+#[test]
+fn auto_grid_intrinsic_tracks_and_cyclic_gutters_match_used_geometry() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div><span id=absolute></span></div>",
+        "html,body,div{display:block;margin:0}#grid{display:grid;float:left;grid:auto auto / auto auto;position:relative;gap:15% 10%;padding:5px;border:5px solid teal}#grid>div{width:70px;height:30px;margin:5px 10px;border:5px solid aqua}#absolute{position:absolute;width:300px;height:200px}",
+        800.,
+    );
+    let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+    let grid = rect("#grid");
+    assert_eq!((grid.size.width, grid.size.height), (220., 120.));
+    for (id, x, y) in [
+        ("#a", 20., 15.),
+        ("#b", 140., 15.),
+        ("#c", 20., 80.),
+        ("#d", 140., 80.),
+    ] {
+        let item = rect(id);
+        assert_eq!(
+            (
+                item.origin.x - grid.origin.x,
+                item.origin.y - grid.origin.y,
+                item.size.width,
+                item.size.height
+            ),
+            (x, y, 80., 40.)
+        );
+    }
+}
+
+#[test]
+fn grid_template_shorthand_sizes_inline_auto_and_mixed_columns() {
+    for (columns, sizes, expected) in [
+        ("auto auto", [40., 60., 100., 20.], (170., 110.)),
+        ("40px auto", [50., 60., 20., 30.], (110., 50.)),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:inline-grid;--tracks:auto auto / {columns};grid-template:var(--tracks);gap:10px}}#grid>div{{height:20px}}#a{{width:{}px}}#b{{width:{}px}}#c{{width:{}px}}#d{{width:{}px}}",
+                sizes[0], sizes[1], sizes[2], sizes[3]
+            ),
+            800.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        let grid = rect("#grid");
+        assert_eq!((grid.size.width, grid.size.height), (expected.0, 50.));
+        assert_eq!(rect("#b").origin.x - grid.origin.x, expected.1, "{columns}");
+        assert_eq!(rect("#c").origin.y - grid.origin.y, 30.);
+    }
+}
+
+#[test]
+fn cyclic_auto_row_gaps_resolve_after_used_min_max_height_and_stretch() {
+    for (height_limit, expected_height, y) in [
+        ("min-height:140px", 140., 84.),
+        ("max-height:60px", 60., 52.),
+        ("", 80., 56.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:100px;grid-template:auto auto / 50px 50px;gap:20% 0;{height_limit}}}#grid>div{{height:40px}}"
+            ),
+            300.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        let grid = rect("#grid");
+        assert_eq!(grid.size.height, expected_height, "{height_limit}");
+        assert_eq!(rect("#c").origin.y - grid.origin.y, y, "{height_limit}");
+        assert_eq!(rect("#c").size.height, 40.);
+    }
+}
+
+#[test]
+fn grid_auto_flow_shorthand_cycles_implicit_rows_and_columns_and_resets_subproperties() {
+    for (grid_css, width, height, expected) in [
+        (
+            "grid:auto-flow 30px 50px / 50px 50px;gap:10px 0",
+            100.,
+            130.,
+            [
+                (0., 0., 50., 30.),
+                (50., 0., 50., 30.),
+                (0., 40., 50., 50.),
+                (50., 40., 50., 50.),
+                (0., 100., 50., 30.),
+                (50., 100., 50., 30.),
+            ],
+        ),
+        (
+            "grid:20px 40px / auto-flow 30px 50px;gap:0 10px",
+            150.,
+            60.,
+            [
+                (0., 0., 30., 20.),
+                (0., 20., 30., 40.),
+                (40., 0., 50., 20.),
+                (40., 20., 50., 40.),
+                (100., 0., 30., 20.),
+                (100., 20., 30., 40.),
+            ],
+        ),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div><div id=f></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:{width}px;grid-auto-rows:90px;grid-auto-columns:80px;grid-auto-flow:column dense;{grid_css}}}"
+            ),
+            300.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        let grid = rect("#grid");
+        assert_eq!(
+            (grid.size.width, grid.size.height),
+            (width, height),
+            "{grid_css}"
+        );
+        for (id, (x, y, w, h)) in ["#a", "#b", "#c", "#d", "#e", "#f"]
+            .into_iter()
+            .zip(expected)
+        {
+            let item = rect(id);
+            assert_eq!(
+                (
+                    item.origin.x - grid.origin.x,
+                    item.origin.y - grid.origin.y,
+                    item.size.width,
+                    item.size.height
+                ),
+                (x, y, w, h),
+                "{grid_css} {id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn intrinsic_max_content_track_preserves_narrow_column_inside_flex_grid() {
+    for width in [340_f32, 50.] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=outer><div id=grid><div id=a><div id=icon></div></div><div id=b><div id=text></div></div></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#outer{{display:flex;width:{width}px;height:52px}}#grid{{display:grid;width:100%;height:100%;grid-template-columns:max-content minmax(0,auto);min-width:max-content;flex-shrink:0}}#icon{{width:8px;height:20px}}#text{{width:100px;height:18px}}"
+            ),
+            800.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        // min-width:max-content overrides the smaller flex width: 8 + 100.
+        let used = width.max(108.);
+        assert_eq!(rect("#grid"), PhysicalRect::new(0., 0., used, 52.));
+        assert_eq!(rect("#a"), PhysicalRect::new(0., 0., 8., 52.));
+        assert_eq!(rect("#b"), PhysicalRect::new(8., 0., used - 8., 52.));
+    }
+}
+
+#[test]
+fn intrinsic_grid_track_keywords_match_min_max_content_and_fixed_minimum_growth() {
+    for (track, grid_width, item_width) in [
+        ("min-content", 120., 40.),
+        ("max-content", 120., 70.),
+        ("max-content", 40., 70.),
+        ("minmax(0,auto)", 40., 40.),
+        ("minmax(0,auto)", 120., 120.),
+        ("minmax(0,min-content)", 120., 40.),
+        ("minmax(0,max-content)", 120., 70.),
+        ("minmax(0,max-content)", 40., 40.),
+        ("minmax(30px,max-content)", 20., 30.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=grid><div id=item><span id=a></span><wbr><span id=b></span></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#grid{{display:grid;width:{grid_width}px;grid-template-columns:{track}}}span{{display:inline-block;height:10px}}#a{{width:30px}}#b{{width:40px}}"
+            ),
+            300.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        assert_eq!(rect("#grid").size.width, grid_width, "{track}");
+        assert_eq!(rect("#item").size.width, item_width, "{track} {grid_width}");
+    }
+}
+
+#[test]
+fn intrinsic_grid_tracks_contribute_to_shrink_to_fit_width() {
+    for (track, expected) in [
+        ("min-content", 40.),
+        ("max-content", 70.),
+        ("minmax(0,auto)", 40.),
+        ("minmax(0,min-content)", 40.),
+        ("minmax(0,max-content)", 40.),
+    ] {
+        let (output, _, layout) = pipeline(
+            "<!doctype html><div id=outer><div id=grid><div id=item><span id=a></span><wbr><span id=b></span></div></div></div>",
+            &format!(
+                "html,body,div{{display:block;margin:0}}#outer{{width:40px}}#grid{{display:inline-grid;grid-template-columns:{track}}}span{{display:inline-block;height:10px}}#a{{width:30px}}#b{{width:40px}}"
+            ),
+            300.,
+        );
+        let rect = |id| fragment(&layout, find(&output.dom, id)).rect;
+        assert_eq!(rect("#grid").size.width, expected, "{track}");
+        assert_eq!(rect("#item").size.width, expected, "{track}");
+    }
+}
+
+#[test]
+fn nested_float_navigation_shrink_to_fit_counts_each_adjacent_outer_box() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='outer'><div id='quick'></div><div id='accounts'></div><ul id='links'><li id='a'><a><i></i></a></li><li id='b'><a><i></i></a></li><li id='c'><a><i></i></a></li><li id='d'><a><i></i></a></li></ul></div></body>",
+        "html,body,div,ul,li,a,i {display:block;margin:0;padding:0} #outer{float:right;margin-right:40px} #quick{float:right;width:69px;height:43px} #accounts{float:right;width:175px;height:42px} #links{float:right} li,a{float:left} li{height:43px} a{padding:10px 14px} i{height:23px} #a i{width:25px} #b i,#c i{width:43px} #d i{width:73px}",
+        1180.0,
+    );
+    for (selector, x, w) in [
+        ("#outer", 600., 540.),
+        ("#quick", 1071., 69.),
+        ("#accounts", 896., 175.),
+        ("#links", 600., 296.),
+        ("#a", 600., 53.),
+        ("#b", 653., 71.),
+        ("#c", 724., 71.),
+        ("#d", 795., 101.),
+    ] {
+        let f = layout
+            .fragments
+            .iter()
+            .find(|f| f.source == Some(find(&output.dom, selector)))
+            .expect("fragment");
+        assert_eq!(
+            (f.rect.origin.x, f.rect.origin.y, f.rect.size.width),
+            (x, 0., w),
+            "{selector}"
+        );
+    }
+}
+
+#[test]
+fn fit_content_flex_button_uses_children_and_padding_not_stretch() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id='parent'><div><button id='button'><span id='label'></span></button></div></div></body>",
+        "html,body,div{display:block;margin:0} #parent{display:flex;flex-direction:column;width:254px;margin-left:13px} #button{display:flex;width:fit-content;box-sizing:border-box;max-width:calc(100% - 38px);min-width:0;height:36px;align-items:center;justify-content:center;padding:0 10px;border:0} #label{display:block;width:36px;height:26px;flex-shrink:0}",
+        1180.0,
+    );
+    for (selector, x, w, h) in [("#button", 13., 56., 36.), ("#label", 23., 36., 26.)] {
+        let f = layout
+            .fragments
+            .iter()
+            .find(|f| f.source == Some(find(&output.dom, selector)))
+            .expect("fragment");
+        assert_eq!(
+            (f.rect.origin.x, f.rect.size.width, f.rect.size.height),
+            (x, w, h),
+            "{selector}"
+        );
     }
 }

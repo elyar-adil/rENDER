@@ -17,6 +17,19 @@ pub(crate) enum TrackSizing {
     Auto {
         minimum: f32,
     },
+    /// minmax(<definite length>, auto): the authored minimum, not the
+    /// item's automatic minimum, is the available-space shrink floor.
+    AutoFixedMinimum {
+        minimum: f32,
+    },
+    /// An intrinsic min-content or max-content track. A standalone
+    /// keyword has the same intrinsic minimum and maximum and cannot
+    /// shrink below its contribution. A definite `minmax()` minimum can.
+    Content {
+        minimum: f32,
+        min_content: bool,
+        fixed_minimum: bool,
+    },
     /// An unresolved length fallback is not an authored auto maximum.
     Intrinsic {
         minimum: f32,
@@ -30,9 +43,27 @@ impl TrackSizing {
             Self::Fixed(value) => value,
             Self::Flexible { minimum, .. }
             | Self::Auto { minimum }
+            | Self::AutoFixedMinimum { minimum }
+            | Self::Content { minimum, .. }
             | Self::Intrinsic { minimum } => minimum,
         }
         .max(0.0)
+    }
+    pub(crate) const fn is_auto_max(self) -> bool {
+        matches!(self, Self::Auto { .. } | Self::AutoFixedMinimum { .. })
+    }
+
+    fn shrink_floor(self, item_minimum: Option<f32>) -> Option<f32> {
+        match self {
+            Self::Auto { minimum } => item_minimum.map(|item| minimum.max(item)),
+            Self::AutoFixedMinimum { minimum }
+            | Self::Content {
+                minimum,
+                fixed_minimum: true,
+                ..
+            } => Some(minimum),
+            _ => None,
+        }
     }
 }
 
@@ -193,9 +224,10 @@ pub(crate) fn size_axis_with_minimums(
             match *track {
                 TrackSizing::Collapsed => 0.0,
                 TrackSizing::Fixed(value) => value.max(0.0),
-                TrackSizing::Auto { minimum } | TrackSizing::Intrinsic { minimum } => {
-                    minimum.max(contribution).max(0.0)
-                }
+                TrackSizing::Auto { minimum }
+                | TrackSizing::AutoFixedMinimum { minimum }
+                | TrackSizing::Content { minimum, .. }
+                | TrackSizing::Intrinsic { minimum } => minimum.max(contribution).max(0.0),
                 TrackSizing::Flexible { minimum, .. } => {
                     if available.is_some() {
                         minimum.max(0.0)
@@ -208,17 +240,19 @@ pub(crate) fn size_axis_with_minimums(
         .collect::<Vec<_>>();
 
     if let Some(available) = available {
-        if let Some(minimums) = minimums
-            && sizes.iter().sum::<f32>() + gaps > available.max(0.0)
+        if sizes.iter().sum::<f32>() + gaps > available.max(0.0)
+            && (minimums.is_some()
+                || tracks
+                    .iter()
+                    .any(|track| track.shrink_floor(None).is_some()))
         {
             let mut capacity = Vec::new();
             for (index, track) in tracks.iter().enumerate() {
-                if let TrackSizing::Auto { minimum } = *track {
+                if let Some(floor) =
+                    track.shrink_floor(minimums.and_then(|values| values.get(index).copied()))
+                {
                     let preferred = sizes[index];
-                    let floor = minimum
-                        .max(minimums.get(index).copied().unwrap_or(preferred))
-                        .max(0.0)
-                        .min(preferred);
+                    let floor = floor.max(0.0).min(preferred);
                     if floor < preferred {
                         sizes[index] = floor;
                         capacity.push((index, preferred - floor));
@@ -254,6 +288,8 @@ pub(crate) fn size_axis_with_minimums(
                 TrackSizing::Collapsed
                 | TrackSizing::Fixed(_)
                 | TrackSizing::Auto { .. }
+                | TrackSizing::AutoFixedMinimum { .. }
+                | TrackSizing::Content { .. }
                 | TrackSizing::Intrinsic { .. } => 0.0,
             })
             .sum::<f32>();
@@ -268,14 +304,11 @@ pub(crate) fn size_axis_with_minimums(
             // remaining definite free space equally among tracks with an
             // auto max track sizing function. Collapsed tracks have been
             // replaced by fixed zero tracks and never participate.
-            let auto_count = tracks
-                .iter()
-                .filter(|track| matches!(track, TrackSizing::Auto { .. }))
-                .count();
+            let auto_count = tracks.iter().filter(|track| track.is_auto_max()).count();
             if auto_count > 0 {
                 let additional = free / count_as_f32(auto_count);
                 for (size, track) in sizes.iter_mut().zip(tracks) {
-                    if matches!(track, TrackSizing::Auto { .. }) {
+                    if track.is_auto_max() {
                         *size += additional;
                     }
                 }

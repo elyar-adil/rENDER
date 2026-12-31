@@ -18,7 +18,6 @@ use crate::JsValue;
 use crate::ObjectId;
 use crate::runtime::JsRuntime;
 use crate::runtime::builtins::dom::canonical_property_name;
-use crate::runtime::builtins::dom::is_valid_property_name;
 use crate::runtime::builtins::dom_exception::DomExceptionName;
 use crate::runtime::convert::required_argument;
 use crate::value::ComputedPseudo;
@@ -32,6 +31,7 @@ use render_css::cssom::{single_rule, split_rule_list};
 use render_css::pseudo::PseudoElement;
 use render_css::pseudo::style_source;
 use render_css::stylesheet::parse_declaration_list;
+use render_css::supports::{cssom_property_name_supported, cssom_value_supported};
 use render_dom::Dom;
 use render_dom::DomError;
 use render_dom::NodeId;
@@ -39,6 +39,29 @@ use std::sync::{Arc, OnceLock};
 
 const MAX_CACHED_CSSOM_BYTES: usize = 512 * 1024;
 const MAX_CACHED_CSSOM_RULES: usize = 8192;
+
+// At most one inline declaration block can be retained by a runtime, and
+// very large style attributes always use the uncached path. This cap bounds
+// duplicated source/value storage independently of document/node count.
+const MAX_CACHED_INLINE_CSSOM_BYTES: usize = 16 * 1024;
+const MAX_CACHED_INLINE_CSSOM_DECLARATIONS: usize = 128;
+
+pub(in crate::runtime) struct InlineCssomCache {
+    node: NodeId,
+    source: String,
+    declarations: Vec<(String, String, bool)>,
+}
+
+impl std::fmt::Debug for InlineCssomCache {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("InlineCssomCache")
+            .field("node", &self.node)
+            .field("source_bytes", &self.source.len())
+            .field("declaration_count", &self.declarations.len())
+            .finish_non_exhaustive()
+    }
+}
 
 /// Canonicalize aliased property names and collapse declarations of the same
 /// property the way CSSOM's declaration block does: an important declaration
@@ -48,7 +71,10 @@ fn normalize_declarations(
 ) -> Vec<(String, String, bool)> {
     let mut normalized: Vec<(String, String, bool)> = Vec::with_capacity(declarations.len());
     for (name, value, important) in declarations {
-        let name = canonical_property_name(&name);
+        let name = cssom_property_name(&name);
+        if !cssom_value_supported(&name, &value) {
+            continue;
+        }
         if let Some(existing) = normalized
             .iter_mut()
             .find(|(existing, _, _)| *existing == name)
@@ -65,6 +91,16 @@ fn normalize_declarations(
     normalized
 }
 
+/// Ordinary property names are ASCII case-insensitive; custom properties
+/// retain their precise spelling, including case.
+fn cssom_property_name(name: &str) -> String {
+    if name.starts_with("--") {
+        name.to_owned()
+    } else {
+        canonical_property_name(&name.to_ascii_lowercase())
+    }
+}
+
 impl JsRuntime {
     pub(in crate::runtime) fn dispatch_style_native(
         &mut self,
@@ -75,6 +111,9 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         match function {
             NativeFunction::StyleGetProperty => self.style_get_property(dom, receiver, arguments),
+            NativeFunction::StyleGetPropertyPriority => {
+                self.style_get_property_priority(dom, receiver, arguments)
+            }
             NativeFunction::StyleSetProperty => self.style_set_property(dom, receiver, arguments),
             NativeFunction::StyleRemoveProperty => {
                 self.style_remove_property(dom, receiver, arguments)
@@ -145,8 +184,13 @@ fn is_complete_rule(rule: &str) -> bool {
 /// Members of the `CSSStyleDeclaration` interface that are methods rather
 /// than camelCase mirrors of CSS properties; they must never be treated as
 /// inline declarations.
-pub(in crate::runtime) const STYLE_METHOD_PROPERTIES: [&str; 4] =
-    ["getPropertyValue", "setProperty", "removeProperty", "item"];
+pub(in crate::runtime) const STYLE_METHOD_PROPERTIES: [&str; 5] = [
+    "getPropertyValue",
+    "getPropertyPriority",
+    "setProperty",
+    "removeProperty",
+    "item",
+];
 
 /// Parse the second argument of `getComputedStyle`. The legacy single-colon
 /// spellings are accepted for compatibility; every other selector is a
@@ -326,6 +370,55 @@ impl JsRuntime {
         let Ok(Some(source)) = dom.attribute(node, "style") else {
             return Vec::new();
         };
+        Self::parse_inline_css_text(source)
+    }
+
+    /// Only expose a cached value when the actual current DOM attribute is
+    /// byte-identical. Attribute changes via setAttribute, parser insertion,
+    /// removeAttribute or any observer callback cannot expose a stale block.
+    pub(in crate::runtime) fn inline_declarations_cached(
+        &self,
+        dom: &Dom,
+        node: NodeId,
+    ) -> Vec<(String, String, bool)> {
+        let Ok(Some(source)) = dom.attribute(node, "style") else {
+            *self.inline_cssom_cache.borrow_mut() = None;
+            return Vec::new();
+        };
+        {
+            let cache = self.inline_cssom_cache.borrow();
+            if let Some(cache) = cache.as_ref()
+                && cache.node == node
+                && cache.source == source
+            {
+                return cache.declarations.clone();
+            }
+        }
+        let declarations = Self::parse_inline_css_text(source);
+        self.remember_inline_cssom(node, source, &declarations);
+        declarations
+    }
+
+    fn inline_cssom_cache_fits(source: &str, declarations: &[(String, String, bool)]) -> bool {
+        source.len() <= MAX_CACHED_INLINE_CSSOM_BYTES
+            && declarations.len() <= MAX_CACHED_INLINE_CSSOM_DECLARATIONS
+    }
+
+    fn remember_inline_cssom(
+        &self,
+        node: NodeId,
+        source: &str,
+        declarations: &[(String, String, bool)],
+    ) {
+        let entry = Self::inline_cssom_cache_fits(source, declarations).then(|| InlineCssomCache {
+            node,
+            source: source.to_owned(),
+            declarations: declarations.to_vec(),
+        });
+        *self.inline_cssom_cache.borrow_mut() = entry;
+    }
+
+    fn parse_inline_css_text(source: &str) -> Vec<(String, String, bool)> {
         normalize_declarations(
             parse_declaration_list(source)
                 .0
@@ -335,16 +428,77 @@ impl JsRuntime {
         )
     }
 
-    /// Serialize the element's inline declarations back into attribute text.
-    pub(in crate::runtime) fn write_inline_declarations(
+    /// Replacing `cssText` and `Element.style`’s `PutForwards` property use the
+    /// same validated declaration-block parser as the inline style reader.
+    pub(in crate::runtime) fn replace_inline_css_text(
+        &self,
+        dom: &mut Dom,
+        node: NodeId,
+        source: &str,
+    ) -> Result<(), DomError> {
+        let declarations = Self::parse_inline_css_text(source);
+        self.write_inline_declarations(dom, node, &declarations)
+    }
+
+    /// Apply the CSSOM set-property algorithm to the element's declaration
+    /// block, including the IDL property setters. Invalid assignments must
+    /// leave the old declaration, ordering and attribute text untouched.
+    pub(in crate::runtime) fn set_inline_property(
+        &self,
+        dom: &mut Dom,
+        node: NodeId,
+        name: &str,
+        value: &str,
+        priority: &str,
+    ) -> Result<(), DomError> {
+        let name = cssom_property_name(name);
+        if !cssom_property_name_supported(&name) {
+            return Ok(());
+        }
+        // Empty CSSOMString means removeProperty, before the priority check.
+        if value.is_empty() {
+            let mut declarations = self.inline_declarations_cached(dom, node);
+            let count = declarations.len();
+            declarations.retain(|(existing, _, _)| *existing != name);
+            if declarations.len() != count {
+                self.write_inline_declarations(dom, node, &declarations)?;
+            }
+            return Ok(());
+        }
+        let important = priority.eq_ignore_ascii_case("important");
+        let value = value.trim();
+        if (!priority.is_empty() && !important) || !cssom_value_supported(&name, value) {
+            return Ok(());
+        }
+        let mut declarations = self.inline_declarations_cached(dom, node);
+        if let Some(existing) = declarations
+            .iter_mut()
+            .find(|(existing, _, _)| *existing == name)
+        {
+            if existing.1 == value && existing.2 == important {
+                return Ok(());
+            }
+            value.clone_into(&mut existing.1);
+            existing.2 = important;
+        } else {
+            declarations.push((name, value.to_owned(), important));
+        }
+        self.write_inline_declarations(dom, node, &declarations)
+    }
+
+    /// Serialize already-validated declarations. Do not parse the same
+    /// property grammar a second time on each successful setter mutation.
+    fn write_inline_declarations(
+        &self,
         dom: &mut Dom,
         node: NodeId,
         declarations: &[(String, String, bool)],
     ) -> Result<(), DomError> {
         if declarations.is_empty() {
-            dom.remove_attribute(node, "style")
+            dom.remove_attribute(node, "style")?;
+            *self.inline_cssom_cache.borrow_mut() = None;
+            Ok(())
         } else {
-            let declarations = normalize_declarations(declarations.to_vec());
             let source = declarations
                 .iter()
                 .map(|(name, value, important)| {
@@ -356,7 +510,32 @@ impl JsRuntime {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            dom.set_attribute(node, "style", &source)
+            dom.set_attribute(node, "style", &source)?;
+            // Setters already grammar-validated each value. Verify an exact
+            // syntax-only round trip before reusing that result; unusual
+            // comments/implicit EOF closures may change parser serialization.
+            // A mismatch discards the cache (the next access fully reparses
+            // and validates), never presumes equivalence.
+            if Self::inline_cssom_cache_fits(&source, declarations) {
+                let parsed = parse_declaration_list(&source).0;
+                let exact = parsed.len() == declarations.len()
+                    && parsed
+                        .iter()
+                        .zip(declarations)
+                        .all(|(parsed, (name, value, important))| {
+                            parsed.name == *name
+                                && parsed.value == *value
+                                && parsed.important == *important
+                        });
+                if exact {
+                    self.remember_inline_cssom(node, &source, declarations);
+                } else {
+                    *self.inline_cssom_cache.borrow_mut() = None;
+                }
+            } else {
+                *self.inline_cssom_cache.borrow_mut() = None;
+            }
+            Ok(())
         }
     }
 
@@ -436,7 +615,7 @@ impl JsRuntime {
         pseudo: ComputedPseudo,
         property: &str,
     ) -> String {
-        let property = canonical_property_name(&property.trim().to_ascii_lowercase());
+        let property = cssom_property_name(property);
         if property.is_empty() || pseudo == ComputedPseudo::Unsupported {
             return String::new();
         }
@@ -555,10 +734,11 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let requested = required_argument(arguments, 0, "getPropertyValue")?.to_js_string();
-        let requested = canonical_property_name(&requested.to_lossy().trim().to_ascii_lowercase());
+        let requested = cssom_property_name(&requested.to_lossy());
         match self.realm.host(receiver) {
             Some(ObjectHost::CssStyleDeclaration(node)) => Ok(JsValue::String(
-                (Self::inline_declarations(dom, node)
+                (self
+                    .inline_declarations_cached(dom, node)
                     .into_iter()
                     .find(|(name, _, _)| *name == requested)
                     .map_or_else(String::new, |(_, value, _)| value))
@@ -571,6 +751,34 @@ impl JsRuntime {
                 "incompatible CSSStyleDeclaration method receiver",
             )),
         }
+    }
+
+    fn style_get_property_priority(
+        &self,
+        dom: &Dom,
+        receiver: ObjectId,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let name = cssom_property_name(
+            &required_argument(arguments, 0, "getPropertyPriority")?
+                .to_js_string()
+                .to_lossy(),
+        );
+        let important = match self.realm.host(receiver) {
+            Some(ObjectHost::CssStyleDeclaration(node)) => self
+                .inline_declarations_cached(dom, node)
+                .iter()
+                .any(|(existing, _, important)| *existing == name && *important),
+            Some(ObjectHost::ComputedStyleDeclaration { .. }) => false,
+            _ => {
+                return Err(JsError::type_error(
+                    "incompatible CSSStyleDeclaration method receiver",
+                ));
+            }
+        };
+        Ok(JsValue::String(
+            if important { "important" } else { "" }.into(),
+        ))
     }
 
     pub(in crate::runtime) fn style_set_property(
@@ -588,32 +796,18 @@ impl JsRuntime {
             return Ok(JsValue::Undefined);
         }
         let node = self.require_style_declaration(receiver)?;
-        let name = required_argument(arguments, 0, "setProperty")?
-            .to_js_string()
-            .to_lossy()
-            .trim()
-            .to_ascii_lowercase();
-        if !is_valid_property_name(&name) {
-            return Err(JsError::dom(format!("invalid CSS property name {name:?}")));
-        }
-        let name = canonical_property_name(&name);
-        let mut value = arguments
-            .get(1)
-            .unwrap_or(&JsValue::Undefined)
-            .to_js_string();
-        let important = arguments
-            .get(2)
-            .map(JsValue::to_js_string)
-            .is_some_and(|priority| priority.to_lossy().eq_ignore_ascii_case("important"));
-        value = value.to_lossy().trim().into();
-        let mut declarations: Vec<(String, String, bool)> = Self::inline_declarations(dom, node)
-            .into_iter()
-            .filter(|(existing, _, _)| *existing != name)
-            .collect();
-        if !value.is_empty() {
-            declarations.push((name, (value).to_lossy(), important));
-        }
-        Self::write_inline_declarations(dom, node, &declarations)?;
+        let name = self.to_string_value(dom, required_argument(arguments, 0, "setProperty")?)?;
+        let value = required_argument(arguments, 1, "setProperty")?;
+        let value = if matches!(value, JsValue::Null) {
+            String::new()
+        } else {
+            self.to_string_value(dom, value)?.to_lossy()
+        };
+        let priority = match arguments.get(2) {
+            None | Some(JsValue::Null | JsValue::Undefined) => String::new(),
+            Some(priority) => self.to_string_value(dom, priority)?.to_lossy(),
+        };
+        self.set_inline_property(dom, node, &name.to_lossy(), &value, &priority)?;
         Ok(JsValue::Undefined)
     }
 
@@ -630,23 +824,23 @@ impl JsRuntime {
             return Ok(JsValue::String((String::new()).into()));
         }
         let node = self.require_style_declaration(receiver)?;
-        let name = canonical_property_name(
+        let name = cssom_property_name(
             &required_argument(arguments, 0, "removeProperty")?
                 .to_js_string()
-                .to_lossy()
-                .trim()
-                .to_ascii_lowercase(),
+                .to_lossy(),
         );
-        let previous = Self::inline_declarations(dom, node)
-            .into_iter()
-            .find(|(existing, _, _)| *existing == name)
-            .map_or_else(String::new, |(_, value, _)| value);
-        let declarations: Vec<(String, String, bool)> = Self::inline_declarations(dom, node)
-            .into_iter()
-            .filter(|(existing, _, _)| *existing != name)
-            .collect();
-        Self::write_inline_declarations(dom, node, &declarations)?;
-        Ok(JsValue::String((previous).into()))
+        let mut declarations = self.inline_declarations_cached(dom, node);
+        let previous = if let Some(index) = declarations
+            .iter()
+            .position(|(existing, _, _)| *existing == name)
+        {
+            let (_, previous, _) = declarations.remove(index);
+            self.write_inline_declarations(dom, node, &declarations)?;
+            previous
+        } else {
+            String::new()
+        };
+        Ok(JsValue::String(previous.into()))
     }
 
     pub(in crate::runtime) fn style_item(
@@ -669,7 +863,7 @@ impl JsRuntime {
             names.clone()
         } else {
             let node = self.require_style_declaration(receiver)?;
-            Self::inline_declarations(dom, node)
+            self.inline_declarations_cached(dom, node)
                 .into_iter()
                 .map(|(name, _, _)| name)
                 .collect()

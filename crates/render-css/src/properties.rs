@@ -1066,6 +1066,103 @@ keyword_enum!(AlignSelf {
     SelfEnd => "self-end",
     Center => "center",
 });
+// CSS Box Alignment: the inline axis additionally has physical left/right.
+keyword_enum!(InlineAlignmentPosition {
+    FlexStart => "flex-start", FlexEnd => "flex-end", Start => "start",
+    End => "end", SelfStart => "self-start", SelfEnd => "self-end",
+    Left => "left", Right => "right", Center => "center",
+});
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineSelfAlignment {
+    Auto,
+    Normal,
+    Stretch,
+    Baseline,
+    LastBaseline,
+    Legacy(Option<InlineAlignmentPosition>),
+    Position(InlineAlignmentPosition, Option<bool>), // true = safe; false = unsafe
+}
+
+impl InlineSelfAlignment {
+    fn css_text(self) -> String {
+        match self {
+            Self::Auto => "auto".into(),
+            Self::Normal => "normal".into(),
+            Self::Stretch => "stretch".into(),
+            Self::Baseline => "baseline".into(),
+            Self::LastBaseline => "last baseline".into(),
+            Self::Legacy(None) => "legacy".into(),
+            Self::Legacy(Some(pos)) => format!("legacy {}", pos.as_str()),
+            Self::Position(pos, Some(true)) => format!("safe {}", pos.as_str()),
+            Self::Position(pos, Some(false)) => format!("unsafe {}", pos.as_str()),
+            Self::Position(pos, None) => pos.as_str().into(),
+        }
+    }
+}
+
+fn parse_inline_self_alignment<'i>(
+    input: &mut Parser<'i, '_>,
+    allow_auto: bool,
+) -> CssResult<'i, InlineSelfAlignment> {
+    use InlineSelfAlignment::*;
+    let location = input.current_source_location();
+    let ident = input.expect_ident_cloned()?;
+    Ok(match ident.to_ascii_lowercase().as_str() {
+        "auto" if allow_auto => Auto,
+        "normal" => Normal,
+        "stretch" => Stretch,
+        "baseline" => Baseline,
+        "first" | "last" => {
+            input.expect_ident_matching("baseline")?;
+            if ident.eq_ignore_ascii_case("first") {
+                Baseline
+            } else {
+                LastBaseline
+            }
+        }
+        "legacy" if !allow_auto => {
+            let position = input
+                .try_parse(|input| {
+                    parse_keyword(input, |word| {
+                        InlineAlignmentPosition::parse(word).filter(|position| {
+                            matches!(
+                                position,
+                                InlineAlignmentPosition::Left
+                                    | InlineAlignmentPosition::Right
+                                    | InlineAlignmentPosition::Center
+                            )
+                        })
+                    })
+                })
+                .ok();
+            Legacy(position)
+        }
+        "safe" | "unsafe" => {
+            let pos = parse_keyword(input, InlineAlignmentPosition::parse)?;
+            Position(pos, Some(ident.eq_ignore_ascii_case("safe")))
+        }
+        _ => {
+            let position = InlineAlignmentPosition::parse(&ident)
+                .ok_or_else(|| location.new_custom_error(()))?;
+            if !allow_auto
+                && matches!(
+                    position,
+                    InlineAlignmentPosition::Left
+                        | InlineAlignmentPosition::Right
+                        | InlineAlignmentPosition::Center
+                )
+                && input
+                    .try_parse(|input| input.expect_ident_matching("legacy"))
+                    .is_ok()
+            {
+                Legacy(Some(position))
+            } else {
+                Position(position, None)
+            }
+        }
+    })
+}
+
 keyword_enum!(AlignContent {
     Normal => "normal",
     Stretch => "stretch",
@@ -1544,6 +1641,8 @@ pub enum GridTrack {
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridTrackBreadth {
     Auto,
+    MinContent,
+    MaxContent,
     LengthPercentage(LengthPercentage),
     Fraction(f32),
 }
@@ -1780,6 +1879,8 @@ pub enum TypedPropertyValue {
     JustifyContent(JustifyContent),
     AlignItems(AlignItems),
     AlignSelf(AlignSelf),
+    JustifyItems(InlineSelfAlignment),
+    JustifySelf(InlineSelfAlignment),
     AlignContent(AlignContent),
     TextAlign(TextAlign),
     Direction(Direction),
@@ -1854,6 +1955,8 @@ impl TypedPropertyValue {
             Self::JustifyContent(_) => "justify-content",
             Self::AlignItems(_) => "align-items",
             Self::AlignSelf(_) => "align-self",
+            Self::JustifyItems(_) => "justify-items",
+            Self::JustifySelf(_) => "justify-self",
             Self::AlignContent(_) => "align-content",
             Self::TextAlign(_) => "text-align",
             Self::Direction(_) => "direction",
@@ -1927,6 +2030,7 @@ impl TypedPropertyValue {
             Self::JustifyContent(value) => value.as_str().to_owned(),
             Self::AlignItems(value) => value.as_str().to_owned(),
             Self::AlignSelf(value) => value.as_str().to_owned(),
+            Self::JustifyItems(value) | Self::JustifySelf(value) => value.css_text(),
             Self::AlignContent(value) => value.as_str().to_owned(),
             Self::TextAlign(value) => value.as_str().to_owned(),
             Self::Direction(value) => value.as_str().to_owned(),
@@ -2168,6 +2272,8 @@ impl GridTrackBreadth {
     fn to_css(&self) -> String {
         match self {
             Self::Auto => "auto".to_owned(),
+            Self::MinContent => "min-content".to_owned(),
+            Self::MaxContent => "max-content".to_owned(),
             Self::LengthPercentage(value) => value.to_css(),
             Self::Fraction(value) => format_number_unit(*value, "fr"),
         }
@@ -2302,6 +2408,8 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "justify-content",
     "align-items",
     "align-self",
+    "justify-items",
+    "justify-self",
     "align-content",
     "text-align",
     "direction",
@@ -2323,6 +2431,7 @@ pub const DECLARED_GRAMMARS: &[&str] = &[
     "grid-template-rows",
     "grid-auto-flow",
     "grid-auto-columns",
+    "grid-auto-rows",
     "grid-column-start",
     "grid-column-end",
     "grid-row-start",
@@ -2547,6 +2656,12 @@ fn parse_property<'i>(
             parse_keyword(input, AlignItems::parse).map(TypedPropertyValue::AlignItems)
         }
         "align-self" => parse_keyword(input, AlignSelf::parse).map(TypedPropertyValue::AlignSelf),
+        "justify-self" => {
+            parse_inline_self_alignment(input, true).map(TypedPropertyValue::JustifySelf)
+        }
+        "justify-items" => {
+            parse_inline_self_alignment(input, false).map(TypedPropertyValue::JustifyItems)
+        }
         "align-content" => {
             parse_keyword(input, AlignContent::parse).map(TypedPropertyValue::AlignContent)
         }
@@ -2597,7 +2712,7 @@ fn parse_property<'i>(
             parse_grid_template(input).map(TypedPropertyValue::GridTemplate)
         }
         "grid-auto-flow" => parse_grid_auto_flow(input).map(TypedPropertyValue::GridAutoFlow),
-        "grid-auto-columns" => {
+        "grid-auto-columns" | "grid-auto-rows" => {
             parse_grid_auto_tracks(input).map(TypedPropertyValue::GridAutoTracks)
         }
         "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" => {
@@ -5037,6 +5152,128 @@ pub(crate) fn expand_grid_area_shorthand(css: &str) -> Option<[String; 4]> {
         .ok()
 }
 
+/// Expand the supported track-list forms of grid-template and grid. Tokenize
+/// rather than splitting raw slashes: calc() and other nested component
+/// values may contain a slash of their own. Template-area strings and line
+/// names remain on the unsupported path until the layout can consume them.
+pub(crate) fn expand_grid_template_shorthand(
+    css: &str,
+    grid: bool,
+) -> Option<Vec<(String, String)>> {
+    let mut source = ParserInput::new(css);
+    let mut parser = Parser::new(&mut source);
+    if parser
+        .try_parse(|p| p.expect_ident_matching("none"))
+        .is_ok()
+        && parser.is_exhausted()
+    {
+        return Some(grid_shorthand_values(
+            grid, "none", "none", "row", "auto", "auto",
+        ));
+    }
+    let mut source = ParserInput::new(css);
+    let mut parser = Parser::new(&mut source);
+    let mut slash = None;
+    while !parser.is_exhausted() {
+        if matches!(parser.next().ok()?, Token::Delim('/')) {
+            if slash.is_some() {
+                return None;
+            }
+            slash = Some(parser.position().byte_index() - 1);
+        }
+    }
+    let slash = slash?;
+    let rows = css[..slash].trim();
+    let columns = css[slash + 1..].trim();
+    let template = |name, css: &str| parse_typed_property(name, css)?.ok().map(|v| v.to_css());
+    if let (Some(row), Some(column)) = (
+        template("grid-template-rows", rows),
+        template("grid-template-columns", columns),
+    ) {
+        return Some(grid_shorthand_values(
+            grid, &row, &column, "row", "auto", "auto",
+        ));
+    }
+    if !grid {
+        return None;
+    }
+    // CSS Grid §7.18: auto-flow on the row side defines implicit rows and
+    // explicit columns; the mirrored form defines implicit columns.
+    if let (Some((dense, auto_rows)), Some(column)) = (
+        parse_grid_auto_flow_side(rows),
+        template("grid-template-columns", columns),
+    ) {
+        let flow = if dense { "row dense" } else { "row" };
+        return Some(grid_shorthand_values(
+            true, "none", &column, flow, &auto_rows, "auto",
+        ));
+    }
+    if let (Some(row), Some((dense, auto_columns))) = (
+        template("grid-template-rows", rows),
+        parse_grid_auto_flow_side(columns),
+    ) {
+        let flow = if dense { "column dense" } else { "column" };
+        return Some(grid_shorthand_values(
+            true,
+            &row,
+            "none",
+            flow,
+            "auto",
+            &auto_columns,
+        ));
+    }
+    None
+}
+
+fn parse_grid_auto_flow_side(css: &str) -> Option<(bool, String)> {
+    let mut source = ParserInput::new(css);
+    let mut parser = Parser::new(&mut source);
+    let dense = if parser
+        .try_parse(|p| p.expect_ident_matching("dense"))
+        .is_ok()
+    {
+        parser.expect_ident_matching("auto-flow").ok()?;
+        true
+    } else {
+        parser.expect_ident_matching("auto-flow").ok()?;
+        parser
+            .try_parse(|p| p.expect_ident_matching("dense"))
+            .is_ok()
+    };
+    let tracks = if parser.is_exhausted() {
+        "auto".to_owned()
+    } else {
+        parser.parse_entirely(parse_grid_auto_tracks).ok()?.to_css()
+    };
+    Some((dense, tracks))
+}
+
+fn grid_shorthand_values(
+    grid: bool,
+    rows: &str,
+    columns: &str,
+    flow: &str,
+    auto_rows: &str,
+    auto_columns: &str,
+) -> Vec<(String, String)> {
+    let mut values = vec![
+        ("grid-template-rows", rows),
+        ("grid-template-columns", columns),
+        ("grid-template-areas", "none"),
+    ];
+    if grid {
+        values.extend([
+            ("grid-auto-flow", flow),
+            ("grid-auto-rows", auto_rows),
+            ("grid-auto-columns", auto_columns),
+        ]);
+    }
+    values
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
+}
+
 const MAX_PARSED_GRID_TRACKS: usize = 4_096;
 
 enum ParsedGridComponent {
@@ -5173,6 +5410,16 @@ fn parse_grid_track_breadth<'i>(input: &mut Parser<'i, '_>) -> CssResult<'i, Gri
         .is_ok()
     {
         Ok(GridTrackBreadth::Auto)
+    } else if input
+        .try_parse(|candidate| candidate.expect_ident_matching("min-content"))
+        .is_ok()
+    {
+        Ok(GridTrackBreadth::MinContent)
+    } else if input
+        .try_parse(|candidate| candidate.expect_ident_matching("max-content"))
+        .is_ok()
+    {
+        Ok(GridTrackBreadth::MaxContent)
     } else if let Ok(fraction) = input.try_parse(parse_grid_fraction) {
         Ok(GridTrackBreadth::Fraction(fraction))
     } else {
@@ -6274,6 +6521,124 @@ mod tests {
     }
 
     #[test]
+    fn expands_grid_template_and_grid_shorthands_without_guessing_nested_slashes() {
+        use super::expand_grid_template_shorthand;
+        let get = |css: &str, grid: bool, name: &str| {
+            expand_grid_template_shorthand(css, grid)
+                .unwrap()
+                .into_iter()
+                .find(|(property, _)| property == name)
+                .map(|(_, value)| value)
+        };
+        assert_eq!(
+            get(
+                "auto auto / minmax(20px, auto) 80px",
+                true,
+                "grid-template-rows"
+            )
+            .as_deref(),
+            Some("auto auto")
+        );
+        assert_eq!(
+            get("repeat(2, 40px) / auto", false, "grid-template-columns").as_deref(),
+            Some("auto")
+        );
+        assert_eq!(
+            get(
+                "auto-flow dense 30px 50px / 50px 50px",
+                true,
+                "grid-auto-flow"
+            )
+            .as_deref(),
+            Some("row dense")
+        );
+        assert_eq!(
+            get(
+                "20px 40px / dense auto-flow 30px 50px",
+                true,
+                "grid-auto-columns"
+            )
+            .as_deref(),
+            Some("30px 50px")
+        );
+        assert_eq!(get("none", true, "grid-auto-rows").as_deref(), Some("auto"));
+        assert_eq!(get("auto / auto", false, "grid-auto-rows"), None);
+        assert_eq!(
+            get("calc(40px / 2) / 10px", true, "grid-template-columns").as_deref(),
+            Some("10px")
+        );
+        for css in [
+            "auto / auto / auto",
+            "auto /",
+            "auto-flow / auto-flow",
+            "auto-flow dense dense / auto",
+            "auto / 10% bad",
+        ] {
+            assert!(expand_grid_template_shorthand(css, true).is_none(), "{css}");
+        }
+        assert!(expand_grid_template_shorthand("auto-flow 20px / auto", false).is_none());
+    }
+
+    #[test]
+    fn parses_justify_self_and_items_baselines_and_overflow_positions() {
+        for (input, canonical) in [
+            ("baseline", "baseline"),
+            ("FiRsT baseline", "baseline"),
+            ("last baseline", "last baseline"),
+            ("safe self-end", "safe self-end"),
+            ("unsafe center", "unsafe center"),
+        ] {
+            for name in ["justify-items", "justify-self"] {
+                assert_eq!(parse(name, input).to_css(), canonical, "{name} {input}");
+            }
+        }
+        for (input, canonical) in [
+            ("legacy", "legacy"),
+            ("legacy left", "legacy left"),
+            ("right legacy", "legacy right"),
+            ("center legacy", "legacy center"),
+        ] {
+            assert_eq!(parse("justify-items", input).to_css(), canonical);
+            assert!(
+                parse_typed_property("justify-self", input)
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(
+                parse_typed_property("justify-items", "legacy stretch")
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        for input in [
+            "baseline last",
+            "safe baseline",
+            "last",
+            "safe",
+            "center unsafe",
+            "safe stretch",
+        ] {
+            assert!(
+                parse_typed_property("justify-self", input)
+                    .unwrap()
+                    .is_err(),
+                "{input}"
+            );
+            assert!(
+                parse_typed_property("justify-items", input)
+                    .unwrap()
+                    .is_err(),
+                "{input}"
+            );
+        }
+        assert!(
+            parse_typed_property("justify-items", "auto")
+                .unwrap()
+                .is_err()
+        );
+    }
+
+    #[test]
     fn parses_flex_longhands_and_expands_common_shorthands() {
         assert_eq!(
             parse("flex-direction", "column-reverse").to_css(),
@@ -6356,6 +6721,36 @@ mod tests {
     fn accepts_legacy_flex_display_values_used_by_163() {
         for value in ["-webkit-box", "-webkit-flex", "-ms-flexbox"] {
             assert_eq!(parse("display", value).to_css(), "flex", "{value}");
+        }
+    }
+
+    #[test]
+    fn parses_intrinsic_grid_track_breadths_and_fixed_minmax() {
+        for (css, expected) in [
+            (
+                "max-content minmax(0,auto)",
+                "max-content minmax(0px, auto)",
+            ),
+            ("min-content max-content", "min-content max-content"),
+            ("minmax(20px,min-content)", "minmax(20px, min-content)"),
+            (
+                "repeat(2,minmax(0,max-content))",
+                "minmax(0px, max-content) minmax(0px, max-content)",
+            ),
+        ] {
+            assert_eq!(parse("grid-template-columns", css).to_css(), expected);
+        }
+        for css in [
+            "repeat(auto-fit,max-content)",
+            "minmax(1fr,max-content)",
+            "min-content 1foo",
+        ] {
+            assert!(
+                parse_typed_property("grid-template-columns", css)
+                    .unwrap()
+                    .is_err(),
+                "{css}"
+            );
         }
     }
 

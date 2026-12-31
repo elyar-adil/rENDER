@@ -32,6 +32,7 @@ use render_css::properties::Float;
 use render_css::properties::MarginTrim;
 use render_css::properties::Overflow;
 use render_css::properties::Position;
+use render_css::properties::Size;
 use render_css::properties::TextAlign;
 use render_css::properties::TypedPropertyValue;
 use render_dom::NodeId;
@@ -515,7 +516,63 @@ impl Solver<'_> {
             _ => BoxSizing::ContentBox,
         };
 
-        let css_width = self.resolve_node_width(node_id, style, Some(basis), node.source);
+        let non_content = padding.horizontal() + border.horizontal();
+        let fixed_margins = margin_left.value + margin_right.value;
+        let left = self.resolve_inset(style, "left", containing.size.width, node.source);
+        let right = self.resolve_inset(style, "right", containing.size.width, node.source);
+        // CSS Sizing 3: preferred intrinsic inline sizes describe the content
+        // contribution. The fit-content keyword clamps the stretch-fit inline
+        // size between min/max-content. A positioned box with explicit left
+        // and right is not an auto-width stretch when it has such a preferred
+        // width; its auto margins must then be solved using the used size.
+        // Keep this path in used-size layout rather than recursive
+        // contribution lookup. Flex containers measure their own intrinsic
+        // content through the existing flex contribution algorithm.
+        let css_width = if matches!(
+            context,
+            FormattingContextKind::Block | FormattingContextKind::Flex
+        ) && forced_content_width.is_none()
+            && let Some(TypedPropertyValue::Size(
+                keyword @ (Size::MinContent | Size::MaxContent | Size::FitContent(None)),
+            )) = style.and_then(|style| style.typed("width"))
+            && self.replaced_size(node.source, None, None).is_none()
+        {
+            let available = (containing.size.width
+                - if out_of_flow {
+                    left.unwrap_or(0.0) + right.unwrap_or(0.0)
+                } else {
+                    0.0
+                }
+                - non_content
+                - fixed_margins)
+                .max(0.0);
+            let intrinsic_used = match keyword {
+                Size::MinContent | Size::MaxContent => {
+                    self.intrinsic_width_limit(node_id, style, keyword)
+                }
+                Size::FitContent(None) => {
+                    let minimum = self.intrinsic_width_limit(node_id, style, &Size::MinContent);
+                    let maximum = self
+                        .intrinsic_width_limit(node_id, style, &Size::MaxContent)
+                        .max(minimum);
+                    minimum.max(available).min(maximum)
+                }
+                _ => unreachable!("guarded intrinsic keyword"),
+            };
+            // Width call sites expect the CSS sizing box; intrinsic limits
+            // above are always content-box sizes. Preserve the ordinary
+            // border-box conversion and min/max clamping below.
+            Some(
+                intrinsic_used
+                    + if box_sizing == BoxSizing::BorderBox {
+                        non_content
+                    } else {
+                        0.0
+                    },
+            )
+        } else {
+            self.resolve_node_width(node_id, style, Some(basis), node.source)
+        };
         // CSS 2 §10.5: against an indefinite containing height a percentage
         // height computes to `auto`; it must never resolve against the
         // tentative 0 used value of a content-sized parent.
@@ -585,10 +642,6 @@ impl Solver<'_> {
             |(width, height, size)| (width, height, Some(size)),
         );
         let specified_width = css_width.or(replaced_size.map(|size| size.width));
-        let non_content = padding.horizontal() + border.horizontal();
-        let fixed_margins = margin_left.value + margin_right.value;
-        let left = self.resolve_inset(style, "left", containing.size.width, node.source);
-        let right = self.resolve_inset(style, "right", containing.size.width, node.source);
         let positioned_content_width = if out_of_flow && specified_width.is_none() {
             left.zip(right).map(|(left, right)| {
                 (containing.size.width
@@ -1061,6 +1114,12 @@ impl Solver<'_> {
                 positioned_child_containing,
                 positioned_child_containing_rtl,
                 specified_content_height,
+                super::grid::GridBlockConstraints {
+                    outer_basis: containing.size.height,
+                    outer_basis_definite: containing_height_definite,
+                    non_content: padding.vertical() + border.vertical(),
+                    box_sizing,
+                },
                 depth.saturating_add(1),
                 style,
                 node.source,
