@@ -58,7 +58,9 @@ use crate::{JsError, JsValue, ObjectId, PropertyDescriptor, Realm};
 use render_dom::Dom;
 
 use super::object::PropertyName;
+mod list_format;
 mod locale;
+use list_format::{ListOptions, ListStyle, ListType};
 mod locale_aliases;
 mod relative_time;
 use locale::LocaleTag;
@@ -70,6 +72,7 @@ use relative_time::{RelativeLocale, RelativeOptions, RelativeStyle, RelativeUnit
 pub(crate) enum IntlKind {
     Collator,
     Locale,
+    ListFormat,
     DateTimeFormat,
     NumberFormat,
     PluralRules,
@@ -82,9 +85,10 @@ pub(crate) enum IntlKind {
 }
 
 impl IntlKind {
-    pub(crate) const CLASSES: [Self; 7] = [
+    pub(crate) const CLASSES: [Self; 8] = [
         Self::Collator,
         Self::Locale,
+        Self::ListFormat,
         Self::DateTimeFormat,
         Self::NumberFormat,
         Self::PluralRules,
@@ -96,6 +100,7 @@ impl IntlKind {
         match self {
             Self::Collator => "Collator",
             Self::Locale => "Locale",
+            Self::ListFormat => "ListFormat",
             Self::DateTimeFormat => "DateTimeFormat",
             Self::NumberFormat => "NumberFormat",
             Self::PluralRules => "PluralRules",
@@ -113,6 +118,10 @@ pub(crate) enum IntlOp {
     GetCanonicalLocales,
     LocaleGetter(&'static str),
     LocaleToString,
+    ListSupportedLocalesOf,
+    ListFormat,
+    ListFormatToParts,
+    ListResolvedOptions,
     LocaleMaximize,
     LocaleMinimize,
     SupportedLocalesOf,
@@ -148,6 +157,7 @@ pub(crate) enum IntlValue {
         locale: String,
     },
     Locale(LocaleTag),
+    ListFormat(ListOptions),
     NumberFormat(NumberFormatOptions),
     DateTimeFormat(DateTimeFormatOptions),
     PluralRules(PluralRulesOptions),
@@ -323,6 +333,60 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         match operation {
+            IntlOp::ListSupportedLocalesOf => {
+                let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
+                let options = self.intl_relative_options_object(arguments.get(1))?;
+                self.intl_relative_validate_matcher(dom, &options)?;
+                let values: Vec<_> = locales
+                    .into_iter()
+                    .filter(|locale| list_format::match_locale(locale).is_some())
+                    .map(|locale| JsValue::String(locale.into()))
+                    .collect();
+                Ok(JsValue::Object(self.create_array_from_values(&values)?))
+            }
+            IntlOp::ListFormat | IntlOp::ListFormatToParts => {
+                let IntlValue::ListFormat(options) = self.intl_receiver(receiver)? else {
+                    return Err(JsError::type_error("Illegal invocation"));
+                };
+                let strings = self.intl_list_strings(dom, arguments.first())?;
+                let parts = list_format::format_parts(&options, strings)
+                    .ok_or_else(|| self.range_error("List formatting data unavailable"))?;
+                if operation == IntlOp::ListFormat {
+                    let units = parts
+                        .iter()
+                        .flat_map(|(_, s)| s.units().iter().copied())
+                        .collect();
+                    Ok(JsValue::String(JsString::from_unit_vec(units)))
+                } else {
+                    self.ensure_heap_capacity(parts.len().saturating_add(1))?;
+                    let mut result = Vec::with_capacity(parts.len());
+                    self.with_transient_roots(&[], |runtime| {
+                        for (kind, text) in parts {
+                            let object = runtime.realm.create_ordinary_object();
+                            runtime.realm.set_property(
+                                object,
+                                "type".to_owned(),
+                                JsValue::String(kind.into()),
+                            );
+                            runtime.realm.set_property(
+                                object,
+                                "value".to_owned(),
+                                JsValue::String(text),
+                            );
+                            runtime.transient_roots.push(object);
+                            result.push(JsValue::Object(object));
+                        }
+                        Ok(JsValue::Object(runtime.create_array_from_values(&result)?))
+                    })
+                }
+            }
+            IntlOp::ListResolvedOptions => {
+                let value = self.intl_receiver(receiver)?;
+                if !matches!(value, IntlValue::ListFormat(_)) {
+                    return Err(JsError::type_error("Illegal invocation"));
+                }
+                self.intl_resolved_options(&value)
+            }
             IntlOp::LocaleGetter(name) => self.intl_locale_getter(receiver, name),
             IntlOp::LocaleToString | IntlOp::LocaleMaximize | IntlOp::LocaleMinimize => {
                 let IntlValue::Locale(mut tag) = self.intl_receiver(receiver)? else {
@@ -552,6 +616,9 @@ impl JsRuntime {
             let locales = arguments.first();
             let options = arguments.get(1);
             let value = match kind {
+                IntlKind::ListFormat => {
+                    IntlValue::ListFormat(runtime.intl_list_options(dom, locales, options)?)
+                }
                 IntlKind::Locale => {
                     IntlValue::Locale(runtime.intl_locale_tag(dom, locales, options)?)
                 }
@@ -814,6 +881,93 @@ impl JsRuntime {
             locales.push(canonical);
         }
         Ok(())
+    }
+
+    fn intl_list_options(
+        &mut self,
+        dom: &mut Dom,
+        locales: Option<&JsValue>,
+        options: Option<&JsValue>,
+    ) -> Result<ListOptions, JsError> {
+        let locales = self.intl_canonicalize_locale_list(dom, locales)?;
+        let options = Self::intl_options_object(options)?;
+        self.intl_relative_validate_matcher(dom, &options)?;
+        let kind = match self.intl_string_option(dom, &options, "type")? {
+            None => ListType::Conjunction,
+            Some(v) => {
+                ListType::parse(&v).ok_or_else(|| self.range_error("Invalid ListFormat type"))?
+            }
+        };
+        let style = match self.intl_string_option(dom, &options, "style")? {
+            None => ListStyle::Long,
+            Some(v) => {
+                ListStyle::parse(&v).ok_or_else(|| self.range_error("Invalid ListFormat style"))?
+            }
+        };
+        let locale = locales
+            .iter()
+            .find_map(|loc| list_format::match_locale(loc))
+            .unwrap_or_else(|| "en-US".to_owned());
+        Ok(ListOptions {
+            locale,
+            kind,
+            style,
+        })
+    }
+
+    fn intl_list_strings(
+        &mut self,
+        dom: &mut Dom,
+        input: Option<&JsValue>,
+    ) -> Result<Vec<JsString>, JsError> {
+        let Some(input) = input.filter(|v| !matches!(v, JsValue::Undefined)) else {
+            return Ok(Vec::new());
+        };
+        let target = self.to_object(input)?;
+        self.with_transient_roots(&[target], |runtime| {
+            let symbol = crate::JsSymbol::well_known("@@iterator");
+            let method = runtime.get_symbol_value(dom, target, &symbol)?;
+            let JsValue::Object(method) = method else {
+                return Err(JsError::type_error("ListFormat input is not iterable"));
+            };
+            let result = runtime.call_with_this(dom, method, &[], input.clone())?;
+            let JsValue::Object(iterator) = result else {
+                return Err(JsError::type_error("Iterator result is not an object"));
+            };
+            runtime.with_transient_roots(&[iterator], |runtime| {
+                let next = runtime.get_member(dom, iterator, "next")?;
+                let JsValue::Object(next) = next else {
+                    return Err(JsError::type_error("Iterator next is not callable"));
+                };
+                runtime.with_transient_roots(&[next], |runtime| {
+                    let mut strings = Vec::new();
+                    let mut code_units = 0usize;
+                    while let Some(item) = runtime.iterator_next(dom, iterator, next)? {
+                        let JsValue::String(item) = item else {
+                            return runtime.iterator_close(
+                                dom,
+                                iterator,
+                                Err(JsError::type_error(
+                                    "ListFormat iterable yielded a non-string",
+                                )),
+                            );
+                        };
+                        code_units = code_units.saturating_add(item.units().len());
+                        if strings.len() >= runtime.limits.max_heap_objects
+                            || code_units > runtime.limits.max_source_bytes
+                        {
+                            return runtime.iterator_close(
+                                dom,
+                                iterator,
+                                Err(JsError::resource("ListFormat input exceeds runtime limits")),
+                            );
+                        }
+                        strings.push(item);
+                    }
+                    Ok(strings)
+                })
+            })
+        })
     }
 
     fn intl_locale_tag(
@@ -1579,6 +1733,11 @@ impl JsRuntime {
             };
         }
         match value {
+            IntlValue::ListFormat(options) => {
+                set!("locale", JsValue::String(options.locale.clone().into()));
+                set!("type", JsValue::String(options.kind.name().into()));
+                set!("style", JsValue::String(options.style.name().into()));
+            }
             IntlValue::Collator { locale } => {
                 set!("locale", JsValue::String(locale.clone().into()));
                 set!("usage", JsValue::String("sort".into()));
@@ -2101,6 +2260,8 @@ impl Realm {
                     constructor,
                     if kind == IntlKind::RelativeTimeFormat {
                         IntlOp::RelativeSupportedLocalesOf
+                    } else if kind == IntlKind::ListFormat {
+                        IntlOp::ListSupportedLocalesOf
                     } else {
                         IntlOp::SupportedLocalesOf
                     },
@@ -2133,6 +2294,16 @@ impl Realm {
 
     fn install_intl_members(&mut self, kind: IntlKind, prototype: ObjectId) {
         match kind {
+            IntlKind::ListFormat => {
+                self.install_intl_method(prototype, IntlOp::ListFormat, "format", 1);
+                self.install_intl_method(prototype, IntlOp::ListFormatToParts, "formatToParts", 1);
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::ListResolvedOptions,
+                    "resolvedOptions",
+                    0,
+                );
+            }
             IntlKind::Locale => {
                 for name in [
                     "baseName",
@@ -2714,6 +2885,42 @@ mod tests {
         ok(&format!(
             "try {{ {source}; 'no error' }} catch (e) {{ e.name }}"
         ))
+    }
+
+    #[test]
+    fn list_format_uses_cldr_and_preserves_elements() {
+        assert_eq!(
+            ok("new Intl.ListFormat('en').format(['a','b','c'])"),
+            "a, b, and c"
+        );
+        assert_eq!(
+            ok("new Intl.ListFormat('es').format(['x','iglesia'])"),
+            "x e iglesia"
+        );
+        assert_eq!(
+            ok("new Intl.ListFormat('zh').format(['甲','乙','丙'])"),
+            "甲、乙和丙"
+        );
+        assert_eq!(
+            ok("new Intl.ListFormat('en').formatToParts(['a','b']).map(x=>x.type).join(',')"),
+            "element,literal,element"
+        );
+        assert_eq!(
+            ok("new Intl.ListFormat('en').formatToParts(['\\uD800','b'])[0].value.charCodeAt(0)"),
+            "55296"
+        );
+        assert_eq!(error_name("new Intl.ListFormat().format([1])"), "TypeError");
+        assert_eq!(error_name("Intl.ListFormat()"), "TypeError");
+        for options in ["null", "true", "7", "'short'", "Symbol()", "123n"] {
+            assert_eq!(
+                error_name(&format!("new Intl.ListFormat([], {options})")),
+                "TypeError"
+            );
+        }
+        assert_eq!(
+            ok("Intl.ListFormat.supportedLocalesOf(['en','es','zh'], 7).join(',')"),
+            "en,es,zh"
+        );
     }
 
     #[test]

@@ -1081,6 +1081,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "icu_list"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3a0b7b126e2fc42777d3c348611553d540bd3683caa39b387c5dd1036bb21a8"
+dependencies = [
+ "icu_list_data",
+ "icu_locale",
+ "icu_provider",
+ "regex-automata",
+ "writeable",
+ "zerovec",
+]
+
+[[package]]
+name = "icu_list_data"
+version = "2.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51044c242fe2a882cc0a464314bbdb9f441556a1cb238fb527fc47355ec2827b"
+
+[[package]]
 name = "icu_locale"
 version = "2.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2310,6 +2330,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+
+[[package]]
 name = "render-browser"
 version = "0.1.0"
 dependencies = [
@@ -2380,8 +2406,10 @@ name = "render-js"
 version = "0.1.0"
 dependencies = [
  "getrandom 0.4.3",
+ "icu_list",
  "icu_locale",
  "icu_properties",
+ "icu_provider",
  "mp4parse",
  "ps-rust_h264",
  "render-css",
@@ -2394,6 +2422,7 @@ dependencies = [
  "unicode-ident",
  "unicode-segmentation",
  "url",
+ "writeable",
 ]
 
 [[package]]
