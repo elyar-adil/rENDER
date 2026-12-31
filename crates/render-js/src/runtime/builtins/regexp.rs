@@ -44,8 +44,12 @@ impl JsRuntime {
             NativeFunction::RegExpAccessor(accessor) => {
                 self.regexp_accessor(dom, receiver, accessor)
             }
-            NativeFunction::RegExpStatic(property) => Ok(self.regexp_static(property)),
+            NativeFunction::RegExpStatic(property) => {
+                self.require_regexp_static_receiver(receiver)?;
+                Ok(self.regexp_static(property))
+            }
             NativeFunction::RegExpStaticSetter(property) => {
+                self.require_regexp_static_receiver(receiver)?;
                 self.regexp_static_setter(dom, property, arguments)
             }
             NativeFunction::RegExpSymbolMatch
@@ -220,8 +224,10 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let index = self.regex_index(receiver)?;
-        // Step 3: only an instance with [[LegacyFeaturesEnabled]] may be recompiled.
-        if !self.regexes[index].legacy {
+        // The receiver must have been allocated by this realm and have legacy features.
+        if self.realm.object_realm(receiver) != self.realm.current_realm()
+            || !self.regexes[index].legacy
+        {
             return Err(JsError::type_error(
                 "RegExp.prototype.compile requires a RegExp created by the RegExp constructor",
             ));
@@ -779,13 +785,25 @@ impl JsRuntime {
         input: &[u16],
         found: &crate::regex::MatchRanges,
     ) {
-        self.legacy_regexp.record(input, found);
+        self.legacy_regexp[self.realm.current_realm().0].record(input, found);
+    }
+
+    /// The legacy accessor belongs to the intrinsic constructor of its own realm.
+    /// A replaced global, subclass, foreign intrinsic or arbitrary object is not that constructor.
+    fn require_regexp_static_receiver(&self, receiver: ObjectId) -> Result<(), JsError> {
+        if receiver == self.realm.regexp_constructor() {
+            Ok(())
+        } else {
+            Err(JsError::type_error(
+                "RegExp legacy accessor requires its intrinsic constructor",
+            ))
+        }
     }
 
     /// One legacy static read. `$1`..`$9` are `undefined` when the group did
     /// not participate in the last match.
     fn regexp_static(&self, property: RegExpStaticProperty) -> JsValue {
-        let state = &self.legacy_regexp;
+        let state = &self.legacy_regexp[self.realm.current_realm().0];
         match property {
             RegExpStaticProperty::Input => static_string(state.input.clone()),
             RegExpStaticProperty::LastMatch => static_string(state.matched.clone()),
@@ -815,7 +833,7 @@ impl JsRuntime {
         if property == RegExpStaticProperty::Input {
             let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
             let text = self.to_string_value(dom, &value)?;
-            self.legacy_regexp.input = text.units().to_vec();
+            self.legacy_regexp[self.realm.current_realm().0].input = text.units().to_vec();
         }
         Ok(JsValue::Undefined)
     }

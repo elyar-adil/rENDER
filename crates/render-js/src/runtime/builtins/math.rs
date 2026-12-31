@@ -138,6 +138,7 @@ impl JsRuntime {
             MathOp::Trunc => argument(0)?.trunc(),
             MathOp::Cbrt => argument(0)?.cbrt(),
             MathOp::Fround => f64::from(argument(0)? as f32),
+            MathOp::F16round => crate::float16::f16_value(crate::float16::f16_bits(argument(0)?)),
             MathOp::Clz32 => f64::from(uint32_of_number(argument(0)?).leading_zeros()),
             MathOp::Imul => f64::from(
                 (uint32_of_number(argument(0)?).wrapping_mul(uint32_of_number(argument(1)?)))
