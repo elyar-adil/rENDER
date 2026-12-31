@@ -26,10 +26,9 @@
 //! sentence boundaries come from `unicode-segmentation`. Indices are UTF-16
 //! code-unit offsets, as ECMAScript requires.
 //!
-//! **Collation.** `Intl.Collator` compares by Unicode scalar order. Locale
-//! collation rules (accent/case folding, numeric ordering, tailoring) are not
-//! implemented; options that ask for them are rejected instead of silently
-//! sorted as plain code-point order.
+//! **Collation.** `Intl.Collator` uses ICU4X versioned Unicode/CLDR collation
+//! data and locale tailoring, with numeric, sensitivity, case-first, search
+//! and punctuation options.
 
 #![allow(
     clippy::cast_precision_loss,
@@ -58,6 +57,8 @@ use crate::{JsError, JsValue, ObjectId, PropertyDescriptor, Realm};
 use render_dom::Dom;
 
 use super::object::PropertyName;
+mod collator;
+use collator::{CollatorInstance, RequestedOptions as CollatorRequestedOptions};
 mod list_format;
 mod locale;
 use list_format::{ListOptions, ListStyle, ListType};
@@ -140,6 +141,8 @@ pub(crate) enum IntlOp {
     DateTimeFormatFormat,
     DateTimeFormatBoundFormat,
     DateTimeFormatFormatToParts,
+    CollatorResolvedOptions,
+    CollatorSupportedLocalesOf,
     CollatorCompare,
     CollatorBoundCompare,
     PluralRulesSelect,
@@ -157,7 +160,8 @@ pub(crate) enum IntlOp {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum IntlValue {
     Collator {
-        locale: String,
+        options: CollatorInstance,
+        bound_compare: Option<ObjectId>,
     },
     Locale(LocaleTag),
     ListFormat(ListOptions),
@@ -336,6 +340,17 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         match operation {
+            IntlOp::CollatorSupportedLocalesOf => {
+                let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
+                let options = self.intl_relative_options_object(arguments.get(1))?;
+                self.intl_relative_validate_matcher(dom, &options)?;
+                let values: Vec<_> = locales
+                    .into_iter()
+                    .filter(|locale| collator::match_locale(locale).is_some())
+                    .map(|locale| JsValue::String(locale.into()))
+                    .collect();
+                Ok(JsValue::Object(self.create_array_from_values(&values)?))
+            }
             IntlOp::ListSupportedLocalesOf => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
                 let options = self.intl_relative_options_object(arguments.get(1))?;
@@ -382,6 +397,13 @@ impl JsRuntime {
                         Ok(JsValue::Object(runtime.create_array_from_values(&result)?))
                     })
                 }
+            }
+            IntlOp::CollatorResolvedOptions => {
+                let value = self.intl_receiver(receiver)?;
+                if !matches!(value, IntlValue::Collator { .. }) {
+                    return Err(JsError::type_error("Illegal invocation"));
+                }
+                self.intl_resolved_options(&value)
             }
             IntlOp::ListResolvedOptions => {
                 let value = self.intl_receiver(receiver)?;
@@ -547,15 +569,12 @@ impl JsRuntime {
                 let parts = self.date_time_format_parts(&options, time)?;
                 self.intl_parts_array(parts)
             }
-            IntlOp::CollatorCompare => {
-                self.intl_collator_receiver(receiver)?;
-                self.intl_bound_function(receiver, IntlOp::CollatorBoundCompare, "compare", 2)
-            }
+            IntlOp::CollatorCompare => self.intl_collator_bound_compare(receiver),
             IntlOp::CollatorBoundCompare => {
-                self.intl_collator_receiver(receiver)?;
+                let options = self.intl_collator_receiver(receiver)?;
                 let left = self.intl_to_string(dom, arguments.first())?;
                 let right = self.intl_to_string(dom, arguments.get(1))?;
-                let ordering = left.cmp(&right);
+                let ordering = options.compare(&left, &right);
                 Ok(JsValue::Number(match ordering {
                     std::cmp::Ordering::Less => -1.0,
                     std::cmp::Ordering::Equal => 0.0,
@@ -681,11 +700,31 @@ impl JsRuntime {
         }
     }
 
-    fn intl_collator_receiver(&self, receiver: ObjectId) -> Result<(), JsError> {
+    fn intl_collator_receiver(&self, receiver: ObjectId) -> Result<CollatorInstance, JsError> {
         match self.intl_receiver(receiver)? {
-            IntlValue::Collator { .. } => Ok(()),
+            IntlValue::Collator { options, .. } => Ok(options),
             _ => Err(JsError::type_error("Illegal invocation")),
         }
+    }
+
+    fn intl_collator_bound_compare(&mut self, receiver: ObjectId) -> Result<JsValue, JsError> {
+        let IntlValue::Collator { bound_compare, .. } = self.intl_receiver(receiver)? else {
+            return Err(JsError::type_error("Illegal invocation"));
+        };
+        if let Some(function) = bound_compare {
+            return Ok(JsValue::Object(function));
+        }
+        self.with_transient_roots(&[receiver], |runtime| {
+            let function =
+                runtime.intl_bound_function(receiver, IntlOp::CollatorBoundCompare, "", 2)?;
+            if let (JsValue::Object(function), Some(ObjectHost::Intl(value))) =
+                (&function, runtime.realm.host_mut(receiver))
+                && let IntlValue::Collator { bound_compare, .. } = value.as_mut()
+            {
+                *bound_compare = Some(*function);
+            }
+            Ok(function)
+        })
     }
 
     fn intl_plural_rules_receiver(
@@ -1289,43 +1328,85 @@ impl JsRuntime {
         }
     }
 
+    pub(super) fn intl_compare_strings(
+        &mut self,
+        dom: &mut Dom,
+        left: &JsString,
+        right: &JsString,
+        locales: Option<&JsValue>,
+        options: Option<&JsValue>,
+    ) -> Result<JsValue, JsError> {
+        let IntlValue::Collator { options, .. } =
+            self.intl_collator_options(dom, locales, options)?
+        else {
+            unreachable!()
+        };
+        Ok(JsValue::Number(match options.compare(left, right) {
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
+            std::cmp::Ordering::Greater => 1.0,
+        }))
+    }
+
     fn intl_collator_options(
         &mut self,
         dom: &mut Dom,
         locales: Option<&JsValue>,
         options: Option<&JsValue>,
     ) -> Result<IntlValue, JsError> {
-        let locale = self.intl_locale(dom, locales)?;
-        let options = Self::intl_options_object(options)?;
-        if let Some(usage) = self.intl_string_option(dom, &options, "usage")?
-            && usage != "sort"
+        let locales = self.intl_canonicalize_locale_list(dom, locales)?;
+        let options = self.intl_relative_options_object(options)?;
+        let usage = self
+            .intl_string_option(dom, &options, "usage")?
+            .unwrap_or_else(|| "sort".into());
+        if !matches!(usage.as_str(), "sort" | "search") {
+            return Err(self.range_error("Invalid Collator usage"));
+        }
+        self.intl_relative_validate_matcher(dom, &options)?;
+        let collation = self.intl_string_option(dom, &options, "collation")?;
+        if collation
+            .as_ref()
+            .is_some_and(|value| !locale::valid_type(value))
         {
-            return Err(self.range_error("Intl.Collator usage 'search' is not implemented"));
+            return Err(self.range_error("Invalid collation type"));
         }
-        if let Some(sensitivity) = self.intl_string_option(dom, &options, "sensitivity")?
-            && sensitivity != "variant"
+        let collation = collation.and_then(|value| {
+            let mut tag = LocaleTag::parse("und")?;
+            tag.set_keyword("co", &value);
+            tag.keyword("co")
+        });
+        let numeric = self.intl_boolean_option(dom, &options, "numeric")?;
+        let case_first = self.intl_string_option(dom, &options, "caseFirst")?;
+        if case_first
+            .as_deref()
+            .is_some_and(|value| !matches!(value, "upper" | "lower" | "false"))
         {
-            return Err(self.range_error("Intl.Collator only implements sensitivity 'variant'"));
+            return Err(self.range_error("Invalid caseFirst"));
         }
-        if self.intl_boolean_option(dom, &options, "ignorePunctuation")? == Some(true) {
-            return Err(self.range_error("Intl.Collator ignorePunctuation is not implemented"));
-        }
-        if self.intl_boolean_option(dom, &options, "numeric")? == Some(true) {
-            return Err(self.range_error("Intl.Collator numeric ordering is not implemented"));
-        }
-        if let Some(case_first) = self.intl_string_option(dom, &options, "caseFirst")?
-            && case_first != "false"
+        let sensitivity = self.intl_string_option(dom, &options, "sensitivity")?;
+        if sensitivity
+            .as_deref()
+            .is_some_and(|value| !matches!(value, "base" | "accent" | "case" | "variant"))
         {
-            return Err(self.range_error("Intl.Collator caseFirst is not implemented"));
+            return Err(self.range_error("Invalid sensitivity"));
         }
-        if let Some(collation) = self.intl_string_option(dom, &options, "collation")?
-            && collation != "default"
-        {
-            return Err(
-                self.range_error("Intl.Collator locale collation tailoring is not implemented")
-            );
-        }
-        Ok(IntlValue::Collator { locale })
+        let ignore_punctuation = self.intl_boolean_option(dom, &options, "ignorePunctuation")?;
+        let options = CollatorInstance::new(
+            &locales,
+            CollatorRequestedOptions {
+                usage,
+                collation,
+                numeric,
+                case_first,
+                sensitivity,
+                ignore_punctuation,
+            },
+        )
+        .ok_or_else(|| self.range_error("Collation data unavailable"))?;
+        Ok(IntlValue::Collator {
+            options,
+            bound_compare: None,
+        })
     }
 
     fn intl_number_format_options(
@@ -1792,14 +1873,27 @@ impl JsRuntime {
                 set!("type", JsValue::String(options.kind.name().into()));
                 set!("style", JsValue::String(options.style.name().into()));
             }
-            IntlValue::Collator { locale } => {
-                set!("locale", JsValue::String(locale.clone().into()));
-                set!("usage", JsValue::String("sort".into()));
-                set!("sensitivity", JsValue::String("variant".into()));
-                set!("ignorePunctuation", JsValue::Boolean(false));
-                set!("collation", JsValue::String("default".into()));
-                set!("numeric", JsValue::Boolean(false));
-                set!("caseFirst", JsValue::String("false".into()));
+            IntlValue::Collator { options, .. } => {
+                let options = &options.resolved;
+                set!("locale", JsValue::String(options.locale.clone().into()));
+                set!("usage", JsValue::String(options.usage.clone().into()));
+                set!(
+                    "sensitivity",
+                    JsValue::String(options.sensitivity.clone().into())
+                );
+                set!(
+                    "ignorePunctuation",
+                    JsValue::Boolean(options.ignore_punctuation)
+                );
+                set!(
+                    "collation",
+                    JsValue::String(options.collation.clone().into())
+                );
+                set!("numeric", JsValue::Boolean(options.numeric));
+                set!(
+                    "caseFirst",
+                    JsValue::String(options.case_first.clone().into())
+                );
             }
             IntlValue::NumberFormat(options) => {
                 set!("locale", JsValue::String(options.locale.clone().into()));
@@ -2316,6 +2410,8 @@ impl Realm {
                         IntlOp::RelativeSupportedLocalesOf
                     } else if kind == IntlKind::ListFormat {
                         IntlOp::ListSupportedLocalesOf
+                    } else if kind == IntlKind::Collator {
+                        IntlOp::CollatorSupportedLocalesOf
                     } else {
                         IntlOp::SupportedLocalesOf
                     },
@@ -2392,7 +2488,12 @@ impl Realm {
             }
             IntlKind::Collator => {
                 self.install_intl_getter(prototype, IntlOp::CollatorCompare, "compare");
-                self.install_intl_method(prototype, IntlOp::ResolvedOptions, "resolvedOptions", 0);
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::CollatorResolvedOptions,
+                    "resolvedOptions",
+                    0,
+                );
             }
             IntlKind::DateTimeFormat => {
                 self.install_intl_getter(prototype, IntlOp::DateTimeFormatFormat, "format");
@@ -3458,6 +3559,48 @@ mod tests {
         assert_eq!(
             ok("new Intl.PluralRules('en').resolvedOptions().pluralCategories.join(',')"),
             "one,other"
+        );
+    }
+
+    #[test]
+    fn collator_uses_real_locale_tailoring_and_bound_function_identity() {
+        assert_eq!(ok("new Intl.Collator('en').compare('o\\u0308','ö')"), "0");
+        assert_eq!(
+            ok("new Intl.Collator('en',{numeric:true}).compare('2','10')"),
+            "-1"
+        );
+        assert_eq!(
+            ok("new Intl.Collator('en',{sensitivity:'base'}).compare('A','á')"),
+            "0"
+        );
+        assert_eq!(
+            ok("new Intl.Collator('en',{ignorePunctuation:true}).compare('', '*')"),
+            "0"
+        );
+        assert_eq!(
+            ok("new Intl.Collator('de-u-co-phonebk').resolvedOptions().collation"),
+            "phonebk"
+        );
+        assert_eq!(
+            ok("new Intl.Collator('en-u-co-phonebk').resolvedOptions().collation"),
+            "default"
+        );
+        assert_eq!(
+            ok("new Intl.Collator('en-u-kn').resolvedOptions().numeric"),
+            "true"
+        );
+        assert_eq!(
+            ok("Intl.Collator.supportedLocalesOf(['pa-Hans-PK','pa-PK','pa-Hans','pa']).length"),
+            "4"
+        );
+        assert_eq!(
+            ok("var c=new Intl.Collator('de'); [c.compare===c.compare,c.compare.name].join(',')"),
+            "true,"
+        );
+        assert_eq!(ok("'2'.localeCompare('10','en',{numeric:true})"), "-1");
+        assert_eq!(
+            error_name("Intl.Collator.prototype.resolvedOptions.call(new Intl.ListFormat())"),
+            "TypeError"
         );
     }
 

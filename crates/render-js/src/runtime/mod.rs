@@ -372,6 +372,8 @@ pub struct JsRuntime {
     /// The `Atomics.waitAsync` waiters that have not been notified or timed out,
     /// in the order they began waiting (ECMA-262 25.4.3.14 `AddWaiter`).
     atomics_waiters: Vec<types::AtomicsWaiter>,
+    agent_can_suspend: bool,
+    agent_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     next_atomics_waiter_id: u64,
     ready_state: DocumentReadyState,
     pending_history_requests: Vec<HistoryRequest>,
@@ -674,6 +676,8 @@ impl JsRuntime {
             next_timer_id: 1,
             pending_timer_requests: Vec::new(),
             atomics_waiters: Vec::new(),
+            agent_can_suspend: false,
+            agent_stop: None,
             next_atomics_waiter_id: 1,
             ready_state: DocumentReadyState::Loading,
             pending_history_requests: Vec::new(),
@@ -967,7 +971,87 @@ impl JsRuntime {
         }
     }
 
+    /// Set the embedding agent's `CanBlock` flag. Browsers leave it false on
+    /// the UI thread; an independent worker/shell agent can opt in.
+    pub fn set_agent_can_suspend(&mut self, enabled: bool) {
+        self.agent_can_suspend = enabled;
+    }
+
+    /// An independent agent may be terminated by its embedding. This handle
+    /// lets a blocking Atomics.wait leave promptly and unregister its waiter.
+    pub fn set_agent_stop(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        self.agent_stop = Some(stop);
+    }
+
+    /// A suspended asynchronous atomic waiter may need an event-loop checkpoint
+    /// when another agent notifies it.
+    #[must_use]
+    pub fn has_pending_atomics_waiters(&self) -> bool {
+        !self.atomics_waiters.is_empty()
+    }
+
+    /// Invoke a callback as a nested host operation, preserving the current
+    /// running execution context.
+    ///
+    /// # Errors
+    /// Returns the callback's uncaught exception or a `TypeError` if it is not callable.
+    pub fn call_host_callback(
+        &mut self,
+        dom: &mut Dom,
+        callback: &JsValue,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let JsValue::Object(callback) = callback else {
+            return Err(JsError::type_error("host callback must be callable"));
+        };
+        self.call(dom, *callback, arguments)
+    }
+
+    /// Observe an async host callback's promise using the actual Promise
+    /// reaction queue. Rejections cannot disappear merely because the original
+    /// invocation returned a Promise rather than throwing synchronously.
+    ///
+    /// # Errors
+    /// Returns an error if the promise reaction cannot be registered.
+    pub fn observe_host_callback_rejection(
+        &mut self,
+        value: &JsValue,
+        on_rejected: HostFunction,
+    ) -> Result<(), JsError> {
+        let JsValue::Object(object) = value else {
+            return Ok(());
+        };
+        let Some(ObjectHost::Promise(index)) = self.realm.host(*object) else {
+            return Ok(());
+        };
+        let host = self.host_functions.len();
+        self.host_functions.push(on_rejected);
+        let handler = self.realm.native_object(NativeFunction::Host(host));
+        self.perform_then(index, None, Some(handler), None)
+    }
+
+    /// Embedder-visible ES `ToString` conversion.
+    ///
+    /// # Errors
+    /// Returns an exception raised by conversion or user-defined coercion.
+    pub fn host_to_string(
+        &mut self,
+        dom: &mut Dom,
+        value: &JsValue,
+    ) -> Result<crate::JsString, JsError> {
+        self.to_string_value(dom, value)
+    }
+
+    /// Embedder-visible ES `ToNumber` conversion.
+    ///
+    /// # Errors
+    /// Returns an exception raised by conversion or user-defined coercion.
+    pub fn host_to_number(&mut self, dom: &mut Dom, value: &JsValue) -> Result<f64, JsError> {
+        self.to_number_value(dom, value)
+    }
+
     pub fn take_pending_microtasks(&mut self) -> Vec<JsMicrotask> {
+        self.poll_atomics_waiters();
         if self.microtask_cursor > 0 {
             self.pending_microtasks.drain(..self.microtask_cursor);
             self.microtask_cursor = 0;
@@ -1001,6 +1085,7 @@ impl JsRuntime {
     /// runtime queue — and therefore stay reachable — while the returned task
     /// runs, so a collection inside one callback cannot sweep the others.
     pub fn take_next_microtask(&mut self) -> Option<JsMicrotask> {
+        self.poll_atomics_waiters();
         let task = self
             .pending_microtasks
             .get(self.microtask_cursor)
@@ -2437,6 +2522,14 @@ impl JsRuntime {
                 self.last_statement_offset,
                 self.debug_call_stack()
             );
+        }
+        if self.steps_remaining.is_multiple_of(1024)
+            && self
+                .agent_stop
+                .as_ref()
+                .is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(JsError::resource("embedding terminated the JS agent"));
         }
         if self.steps_remaining == 0 {
             return Err(

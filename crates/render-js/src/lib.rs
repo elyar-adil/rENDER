@@ -14,8 +14,11 @@ mod module;
 mod parser;
 mod regex;
 mod runtime;
+mod shared_memory;
 mod utf16;
 mod value;
+pub use shared_memory::SharedBufferHandle;
+pub use utf16::JsString;
 
 /// Self-contained MP4/H.264 pipeline used by the `HTMLVideoElement` bindings.
 /// Copied from `render-core` so this crate stays independent; it depends only

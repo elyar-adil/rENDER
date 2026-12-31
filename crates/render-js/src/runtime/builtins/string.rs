@@ -236,26 +236,13 @@ impl JsRuntime {
                 }
                 Ok(JsValue::String(utf16::JsString::from_units(&repeated)))
             }
-            // ECMA-262 22.1.3.17 `String.prototype.localeCompare`. The
-            // specification makes the collation implementation-defined ("an
-            // implementation-defined string ordering"), and this engine has one
-            // locale and no collation table, so the honest answer is a comparison
-            // of the strings themselves: a negative, zero or positive number
-            // saying which sorts first, which is the part every caller reads. A
-            // hardcoded `0` would be the "exists, looks right, silently wrong"
-            // answer: `sort` would treat every pair as equal and leave the input
-            // order in place.
+            // ECMA-402 20.1.1 overrides the legacy comparison with the
+            // same locale-sensitive ordering and options as Intl.Collator.
             NativeFunction::StrLocaleCompare => {
                 let text = self.require_string_receiver(dom, receiver)?;
-                // Step 3 is `ToString(that)` with no argument present, so a missing
-                // `that` is `undefined`, which converts to "undefined".
                 let that = arguments.first().cloned().unwrap_or(JsValue::Undefined);
                 let other = self.to_string_coerced(dom, &that)?;
-                Ok(JsValue::Number(match text.units().cmp(other.units()) {
-                    std::cmp::Ordering::Less => -1.0,
-                    std::cmp::Ordering::Equal => 0.0,
-                    std::cmp::Ordering::Greater => 1.0,
-                }))
+                self.intl_compare_strings(dom, &text, &other, arguments.get(1), arguments.get(2))
             }
             // ECMA-262 22.1.3.20 `String.prototype.replaceAll`. A RegExp search
             // value must carry `g` (a `TypeError` otherwise), and its `@@replace`

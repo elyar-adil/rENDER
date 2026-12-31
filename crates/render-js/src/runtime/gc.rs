@@ -267,7 +267,6 @@ pub(super) fn mark_host(
         | ObjectHost::TemporalConstructor(_)
         | ObjectHost::Temporal(_)
         | ObjectHost::IntlConstructor(_)
-        | ObjectHost::Intl(_)
         | ObjectHost::CollectionConstructor(_)
         | ObjectHost::TypedArrayConstructor(_)
         | ObjectHost::DataViewConstructor
@@ -371,6 +370,15 @@ pub(super) fn mark_host(
         }
         ObjectHost::ResponseHeaders { owner } => {
             mark_object(runtime, marked, work, *owner);
+        }
+        ObjectHost::Intl(value) => {
+            if let crate::runtime::builtins::intl::IntlValue::Collator {
+                bound_compare: Some(function),
+                ..
+            } = value.as_ref()
+            {
+                mark_object(runtime, marked, work, *function);
+            }
         }
         ObjectHost::BoundFunction { receiver, .. } => {
             mark_object(runtime, marked, work, *receiver);
@@ -1413,6 +1421,97 @@ mod tests {
             roots,
             "abrupt class evaluation must release temporary roots"
         );
+    }
+
+    #[test]
+    fn nested_generator_preserves_outer_lexical_values_during_collection() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                r"
+            function churn() { for (let i=0; i<4000; i++) { let unused={i}; } }
+            function* inner() { churn(); yield {answer: 41}; }
+            function* outer() {
+                let head = [1, 2];
+                for (const value of inner()) yield head.concat([value.answer]);
+            }
+        ",
+            )
+            .unwrap();
+        let garbage = runtime.realm.create_object(None);
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 24;
+        let roots = runtime.transient_roots.len();
+        let scopes = runtime.suspended_environments.len();
+        let value = runtime
+            .execute(&mut dom, "outer().next().value.join(',')")
+            .unwrap()
+            .value;
+        assert_eq!(value, JsValue::String("1,2,41".into()));
+        assert!(
+            runtime.realm.object(garbage).is_none(),
+            "inner generator must have caused GC"
+        );
+        assert_eq!(runtime.transient_roots.len(), roots);
+        assert_eq!(runtime.suspended_environments.len(), scopes);
+    }
+
+    #[test]
+    fn zip_keeps_new_iterator_records_and_yielded_objects_during_collection() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        runtime
+            .execute(
+                &mut dom,
+                r"
+            function churn() { for (let i=0; i<4000; i++) { let unused={i}; } }
+            let first = { [Symbol.iterator]() { return {
+                next() { return {done: false, value: {answer: 41}}; }
+            }; } };
+            let second = { [Symbol.iterator]() {
+                churn();
+                return { next() { churn(); return {done: false, value: {answer: 1}}; } };
+            } };
+        ",
+            )
+            .unwrap();
+        let garbage = runtime.realm.create_object(None);
+        runtime.gc_threshold_objects = runtime.realm.object_count() + 24;
+        let roots = runtime.transient_roots.len();
+        let value = runtime
+            .execute(
+                &mut dom,
+                r"
+            let row = Iterator.zip([first, second]).next().value;
+            row[0].answer + row[1].answer
+        ",
+            )
+            .unwrap()
+            .value;
+        assert_eq!(value, JsValue::Number(42.0));
+        assert!(
+            runtime.realm.object(garbage).is_none(),
+            "zip callbacks must have caused GC"
+        );
+        assert_eq!(runtime.transient_roots.len(), roots);
+    }
+
+    #[test]
+    fn iterator_result_allocation_pins_fresh_object_value() {
+        let dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        let value = runtime.realm.create_ordinary_object();
+        let garbage = runtime.realm.create_ordinary_object();
+        runtime.gc_threshold_objects = runtime.realm.object_count();
+        let roots = runtime.transient_roots.len();
+        let result = runtime
+            .iterator_result(JsValue::Object(value), false)
+            .unwrap();
+        assert!(matches!(result, JsValue::Object(_)));
+        assert!(runtime.realm.object(value).is_some());
+        assert!(runtime.realm.object(garbage).is_none());
+        assert_eq!(runtime.transient_roots.len(), roots);
     }
 
     #[test]

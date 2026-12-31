@@ -257,10 +257,9 @@ impl JsRuntime {
         if new_length > max || new_length > Self::MAX_TYPED_ARRAY_ELEMENTS {
             return Err(self.range_error("new length is outside the buffer's maxByteLength"));
         }
-        if new_length < buffer.byte_length() {
+        if !buffer.grow_shared(new_length) {
             return Err(self.range_error("a SharedArrayBuffer cannot shrink"));
         }
-        buffer.resize(new_length);
         Ok(JsValue::Undefined)
     }
 
@@ -397,11 +396,10 @@ impl JsRuntime {
         {
             return Err(self.range_error("ArrayBuffer size exceeds the engine bound"));
         }
-        let bytes = vec![0; length];
         let buffer = match (shared, max_byte_length) {
-            (true, max) => TypedBuffer::new_shared(bytes, max),
-            (false, Some(max)) => TypedBuffer::new_resizable(bytes, max),
-            (false, None) => TypedBuffer::new(bytes),
+            (true, max) => TypedBuffer::new_shared(length, max),
+            (false, Some(max)) => TypedBuffer::new_resizable(vec![0; length], max),
+            (false, None) => TypedBuffer::new(vec![0; length]),
         };
         let object = self.new_array_buffer(prototype, &buffer)?;
         Ok(JsValue::Object(object))
@@ -656,6 +654,36 @@ impl JsRuntime {
             })
     }
 
+    /// Export only the `SharedArrayBuffer` data block. Its JS object identity,
+    /// prototype, heap and realm stay local to this agent.
+    ///
+    /// # Errors
+    /// Returns a `TypeError` when the value is not a shared array buffer.
+    pub fn export_shared_array_buffer(
+        &self,
+        value: &JsValue,
+    ) -> Result<crate::SharedBufferHandle, JsError> {
+        if let JsValue::Object(object) = value
+            && let Some(ObjectHost::ArrayBufferHost(buffer)) = self.realm.host(*object)
+            && let Some(handle) = buffer.shared_handle()
+        {
+            return Ok(handle);
+        }
+        Err(JsError::type_error("a SharedArrayBuffer is required"))
+    }
+
+    /// Construct a fresh realm-local SAB object over another agent's data block.
+    ///
+    /// # Errors
+    /// Returns a resource-limit error when the new JS object cannot be allocated.
+    pub fn import_shared_array_buffer(
+        &mut self,
+        shared: crate::SharedBufferHandle,
+    ) -> Result<JsValue, JsError> {
+        let buffer = TypedBuffer::from_shared_handle(shared);
+        Ok(JsValue::Object(self.array_buffer_object(&buffer)?))
+    }
+
     /// `DetachArrayBuffer` (ECMA-262 25.1.3.5) for an embedder, such as the
     /// test262 host's `$262.detachArrayBuffer`. Anything but an `ArrayBuffer` is a
     /// `TypeError`.
@@ -666,7 +694,7 @@ impl JsRuntime {
     pub fn detach_array_buffer(&mut self, value: &JsValue) -> Result<(), JsError> {
         match value {
             JsValue::Object(object) => match self.realm.host(*object) {
-                Some(ObjectHost::ArrayBufferHost(buffer)) => {
+                Some(ObjectHost::ArrayBufferHost(buffer)) if !buffer.is_shared() => {
                     // `DetachArrayBuffer` refuses an immutable buffer.
                     buffer.ensure_mutable()?;
                     buffer.detach();

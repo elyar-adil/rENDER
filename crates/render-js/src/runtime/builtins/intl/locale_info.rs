@@ -117,14 +117,15 @@ pub(super) fn hour_cycles(tag: &LocaleTag) -> Vec<String> {
 pub(super) fn collations(tag: &LocaleTag) -> Vec<String> {
     tag.keyword("co").map_or_else(
         || {
-            // Collator's currently advertised sort locales are English only, and
-            // there is no non-default sort collation implemented for these.
-            // ECMA-402 specifies emoji/eor for unmatched languages independently.
-            if tag.language == "en" {
-                Vec::new()
-            } else {
-                vec!["emoji".into(), "eor".into()]
-            }
+            // Use the same locale availability and actual ICU4X provider
+            // marker as Collator, including root fallback for unknown locales.
+            let base =
+                super::collator::match_locale(&tag.base_name()).unwrap_or_else(|| "und".to_owned());
+            super::collator::SORT_COLLATIONS
+                .iter()
+                .filter(|kind| super::collator::supports_collation(&base, kind))
+                .map(|kind| (*kind).to_owned())
+                .collect()
         },
         |s| vec![s],
     )
@@ -217,8 +218,10 @@ mod tests {
     fn metadata_is_not_realm_locale_dependent() {
         assert_eq!(collations(&tag("und-TW")), ["emoji", "eor"]);
         assert_eq!(collations(&tag("de-u-co-phonebk")), ["phonebk"]);
-        assert_eq!(collations(&tag("de-DE")), ["emoji", "eor"]);
-        assert!(collations(&tag("en-US")).is_empty());
+        let german = collations(&tag("de-DE"));
+        assert!(german.iter().any(|name| name == "phonebk"));
+        assert!(german.is_sorted());
+        assert_eq!(collations(&tag("en-US")), ["emoji", "eor"]);
         assert_eq!(text_direction(&tag("en-Arab")), "rtl");
         assert_eq!(text_direction(&tag("ar-Latn")), "ltr");
         assert_eq!(numbering_systems(&tag("ar-u-nu-latn")), ["latn"]);
