@@ -1261,6 +1261,9 @@ impl Solver<'_> {
     /// `body { overflow-x: hidden }` would constrain every sticky box to the
     /// body's own padding box.
     fn overflow_is_propagated(&self, source: NodeId) -> bool {
+        use render_css::container::ContainerType;
+        use render_css::properties::{ContentVisibility, Display, DisplayBox, TypedPropertyValue};
+        use render_dom::Namespace;
         let Some(parent) = self.dom.parent(source) else {
             return false;
         };
@@ -1270,9 +1273,6 @@ impl Solver<'_> {
         ) {
             return true;
         }
-        use render_css::container::ContainerType;
-        use render_css::properties::{ContentVisibility, Display, DisplayBox, TypedPropertyValue};
-        use render_dom::Namespace;
         let html_element = |node, name: &str| {
             matches!(self.dom.node(node).map(Node::kind),
                 Some(NodeKind::Element(element))
