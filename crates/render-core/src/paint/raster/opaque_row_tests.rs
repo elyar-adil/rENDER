@@ -2,6 +2,10 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+// The production helper intentionally admits only one caller at once. Run the
+// two actual-helper participation tests independently of one another.
+static HELPER_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // Frozen legacy implementation of fill_rect at the reviewed source parent.
 // Keep the float blend and original coverage/cancellation ordering unchanged.
 fn reference_fill_rect(
@@ -249,6 +253,7 @@ fn translated_mixed_alpha_rows_match_original_float_reference() {
 
 #[test]
 fn independent_blit_rows_match_serial_clip_and_alpha() {
+    let _exclusive = HELPER_TEST.lock().unwrap();
     #[derive(Default)]
     struct Control(std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>);
     impl RasterControl for Control {
@@ -314,6 +319,7 @@ fn independent_blit_rows_match_serial_clip_and_alpha() {
 
 #[test]
 fn parallel_gradient_rows_match_original_pixel_order() {
+    let _exclusive = HELPER_TEST.lock().unwrap();
     #[derive(Default)]
     struct Control(std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>);
     impl RasterControl for Control {
@@ -393,4 +399,37 @@ fn parallel_gradient_rows_match_original_pixel_order() {
         2,
         "actual helper participated"
     );
+}
+
+#[test]
+fn scoped_row_helper_reuses_worker_and_does_not_queue_a_competing_request() {
+    let helper = RowHelper::new().expect("one private test helper");
+    let lease = helper.reserve().expect("idle helper");
+    assert!(
+        helper.reserve().is_none(),
+        "busy helper falls back to the caller"
+    );
+    let worker_id = lease.0.pool.install(|| std::thread::current().id());
+    drop(lease);
+    let second = helper.reserve().expect("released helper");
+    assert_eq!(
+        second.0.pool.install(|| std::thread::current().id()),
+        worker_id
+    );
+    drop(second);
+
+    // The exact drawing test uses a real borrowed disjoint surface slice.
+    let _exclusive = HELPER_TEST.lock().unwrap();
+    let mut colors = vec![Color::TRANSPARENT; 1024];
+    let paint = |pixels: &mut [Color], first: usize| {
+        for (index, row) in pixels.chunks_exact_mut(32).enumerate() {
+            row.fill(Color::rgb(u8::try_from(first + index).unwrap(), 17, 42));
+        }
+        true
+    };
+    assert!(paint_independent_rows(&mut colors, 32, 0, true, paint));
+    assert!(colors.chunks_exact(32).enumerate().all(|(i, row)| {
+        row.iter()
+            .all(|pixel| *pixel == Color::rgb(u8::try_from(i).unwrap(), 17, 42))
+    }));
 }

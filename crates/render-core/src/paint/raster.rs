@@ -5201,10 +5201,55 @@ impl GradientClipInterior {
     }
 }
 
-/// Paint disjoint complete destination rows on one optional helper.
-/// The source state and clip are read-only; the mutable slices never alias.
-/// Failure to start a helper leaves both halves untouched, so the same
-/// original-order serial path remains available.
+/// One process-wide, lazily started scoped row helper. A compositor caller
+/// continues painting its own half; a competing request never queues behind
+/// the helper and instead paints serially. This avoids creating and joining
+/// an OS thread for each translucent layer in every warm scroll frame.
+struct RowHelper {
+    pool: rayon_core::ThreadPool,
+    busy: std::sync::atomic::AtomicBool,
+}
+
+struct RowHelperLease<'a>(&'a RowHelper);
+
+impl Drop for RowHelperLease<'_> {
+    fn drop(&mut self) {
+        self.0
+            .busy
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl RowHelper {
+    fn new() -> Option<Self> {
+        rayon_core::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .thread_name(|_| "render-rows".into())
+            .build()
+            .ok()
+            .map(|pool| Self {
+                pool,
+                busy: std::sync::atomic::AtomicBool::new(false),
+            })
+    }
+
+    fn reserve(&self) -> Option<RowHelperLease<'_>> {
+        use std::sync::atomic::Ordering;
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| RowHelperLease(self))
+    }
+}
+
+fn reserve_row_helper() -> Option<RowHelperLease<'static>> {
+    static HELPER: std::sync::OnceLock<Option<RowHelper>> = std::sync::OnceLock::new();
+    HELPER.get_or_init(RowHelper::new).as_ref()?.reserve()
+}
+
+/// Paint disjoint complete destination rows on one optional persistent helper.
+/// Scoped execution prevents data from outliving the slice; the mutable halves
+/// never alias. Both halves preserve their original pixel order and cancellation.
 fn paint_independent_rows(
     rows: &mut [Color],
     stride: usize,
@@ -5212,21 +5257,19 @@ fn paint_independent_rows(
     parallel: bool,
     paint: impl Fn(&mut [Color], usize) -> bool + Sync,
 ) -> bool {
-    if parallel {
+    if parallel && let Some(lease) = reserve_row_helper() {
         let upper_count = rows.len() / stride / 2;
         let (upper, lower) = rows.split_at_mut(upper_count * stride);
-        let result = std::thread::scope(|scope| {
-            let result = std::thread::Builder::new()
-                .name("render-rows".into())
-                .spawn_scoped(scope, || paint(upper, first));
-            result.map(|helper| {
-                let bottom = paint(lower, first + upper_count);
-                helper.join().expect("raster row helper") && bottom
-            })
+        let upper_done = std::sync::atomic::AtomicBool::new(false);
+        let bottom = lease.0.pool.in_place_scope(|scope| {
+            let paint = &paint;
+            let upper_done = &upper_done;
+            scope.spawn(move |_| {
+                upper_done.store(paint(upper, first), std::sync::atomic::Ordering::Release);
+            });
+            paint(lower, first + upper_count)
         });
-        if let Ok(completed) = result {
-            return completed;
-        }
+        return upper_done.load(std::sync::atomic::Ordering::Acquire) && bottom;
     }
     paint(rows, first)
 }
