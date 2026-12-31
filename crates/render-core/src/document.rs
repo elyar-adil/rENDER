@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use url::Url;
 
-use crate::css::animation::sample_animations;
+use crate::css::animation::{AnimationTimeline, sample_animations};
 use crate::css::cascade::{
     CascadeInput, CascadeOrigin, media_query_list_is_supported, media_query_list_matches,
 };
@@ -2912,12 +2912,30 @@ fn prepare_cascade(
         eprintln!("stage transitions: {:?}", transitions_started.elapsed());
     }
     let animations_started = std::time::Instant::now();
+    // Generated ::before/::after boxes have synthetic style IDs, not DOM
+    // nodes. They participate when their host is rendered and they generate
+    // content; do not suppress visible CSS spinner/decoration animations.
+    let mut rendered = rendered;
+    rendered.retain(|node| styles.contains_key(node));
+    for (&node, style) in &styles {
+        if let Some(host) = crate::css::pseudo::originating_element(node)
+            && rendered.contains(&host)
+            && !style
+                .get("display")
+                .is_some_and(|value| value.css_text().trim().eq_ignore_ascii_case("none"))
+            && crate::css::pseudo::generated_content_for(style, dom, host).is_some()
+        {
+            rendered.insert(node);
+        }
+    }
     let animation_bases = apply_animations(
         &mut styles,
         &cascade_inputs,
         &match_context,
         options.animation_time,
         animation_cacheable && !transitions.has_active(),
+        &rendered,
+        &mut transitions.animations,
     );
     stages.animations = stage_micros(animations_started.elapsed());
     if stage_timing {
@@ -4086,6 +4104,8 @@ fn apply_animations(
     context: &MatchContext,
     time: f32,
     capture_bases: bool,
+    rendered: &BTreeSet<NodeId>,
+    timeline: &mut AnimationTimeline,
 ) -> Option<BTreeMap<NodeId, ComputedStyle>> {
     let mut bases = capture_bases.then(BTreeMap::new);
     let mut rules = Vec::new();
@@ -4101,6 +4121,7 @@ fn apply_animations(
         }
     }
     if rules.is_empty() {
+        timeline.clear_sample();
         return bases;
     }
     // CSS Conditional 5 §5.4: `@keyframes` is a global, name-defining at-rule,
@@ -4109,8 +4130,25 @@ fn apply_animations(
         .into_iter()
         .map(|rule| (rule.name.clone(), rule))
         .collect();
+    timeline.begin_sample(rendered);
     for (node, style) in styles.iter_mut() {
-        let sampled = sample_animations(&keyframes, style, time);
+        let sampled = if rendered.contains(node) {
+            timeline.sample_style(*node, &keyframes, style, time)
+        } else if crate::css::pseudo::is_generated_style_source(*node)
+            || style
+                .get("display")
+                .is_some_and(|value| value.css_text().trim().eq_ignore_ascii_case("none"))
+        {
+            // An element with its own display:none, or a non-generated
+            // pseudo box, has no animation effect.
+            continue;
+        } else {
+            // No live animation exists below a display:none ancestor. The
+            // CSSOM can nevertheless expose a dormant start sample (including
+            // negative delays/backwards fill), as the browser style oracle
+            // does. It never enters the clock or advances with wall time.
+            sample_animations(&keyframes, style, 0.0)
+        };
         if !sampled.is_empty() {
             if let Some(saved) = &mut bases {
                 // Extra memory is bounded by a small number of animated
@@ -4126,6 +4164,7 @@ fn apply_animations(
             }
         }
     }
+    timeline.finish_sample();
     bases
 }
 
@@ -8274,6 +8313,164 @@ mod tests {
             at(1.0).raster.surface.pixel(10, 10),
             Some(Color::rgb(255, 0, 0))
         );
+    }
+
+    #[test]
+    fn css_animation_display_none_ancestor_cancels_and_reveal_restarts() {
+        let mut document = Document::parse(
+            r"<!doctype html><style>
+            html,body{margin:0;background:white}
+            #parent.hide{display:none}
+            #box{width:20px;height:20px;background:red;animation:fade 1s linear forwards}
+            #box.pause{animation-play-state:paused}
+            @keyframes fade{from{opacity:0}to{opacity:1}}
+            </style><div id=parent class=hide><div id=box></div></div>",
+        );
+        let parent = target_id(document.dom(), "#parent");
+        let node = target_id(document.dom(), "#box");
+        let mut timeline = TransitionState::default();
+        let hidden = render_with_transitions(&document, &mut timeline, 0.5);
+        assert_eq!(hidden.raster.surface.pixel(10, 10), Some(Color::WHITE));
+        assert_eq!(timeline.animations.active_at(0.5), Some(false));
+        assert_eq!(hidden.styles[&node].get("opacity").unwrap().css_text(), "0");
+
+        document
+            .dom_mut()
+            .set_attribute(parent, "class", "")
+            .unwrap();
+        let shown = render_with_transitions(&document, &mut timeline, 4.0);
+        assert_eq!(shown.raster.surface.pixel(10, 10), Some(Color::WHITE));
+        assert_eq!(timeline.animations.active_at(4.0), Some(true));
+        let mid = render_with_transitions(&document, &mut timeline, 4.5);
+        assert_eq!(mid.styles[&node].get("opacity").unwrap().css_text(), "0.5");
+
+        document
+            .dom_mut()
+            .set_attribute(node, "class", "pause")
+            .unwrap();
+        let paused = render_with_transitions(&document, &mut timeline, 4.75);
+        assert_eq!(
+            paused.styles[&node].get("opacity").unwrap().css_text(),
+            "0.75"
+        );
+        assert_eq!(timeline.animations.active_at(20.0), Some(false));
+        let held = render_with_transitions(&document, &mut timeline, 20.0);
+        assert_eq!(held.raster.surface.pixels(), paused.raster.surface.pixels());
+
+        document.dom_mut().set_attribute(node, "class", "").unwrap();
+        let resumed = render_with_transitions(&document, &mut timeline, 20.0);
+        assert_eq!(
+            resumed.raster.surface.pixels(),
+            paused.raster.surface.pixels()
+        );
+        assert_eq!(timeline.animations.active_at(20.1), Some(true));
+        assert_eq!(timeline.animations.active_at(20.25), Some(false));
+        let filled = render_with_transitions(&document, &mut timeline, 20.25);
+        assert_eq!(
+            filled.raster.surface.pixel(10, 10),
+            Some(Color::rgb(255, 0, 0))
+        );
+
+        document
+            .dom_mut()
+            .set_attribute(parent, "class", "hide")
+            .unwrap();
+        let _ = render_with_transitions(&document, &mut timeline, 21.0);
+        document
+            .dom_mut()
+            .set_attribute(parent, "class", "")
+            .unwrap();
+        let restarted = render_with_transitions(&document, &mut timeline, 30.0);
+        assert_eq!(restarted.raster.surface.pixel(10, 10), Some(Color::WHITE));
+        assert_eq!(timeline.animations.active_at(30.0), Some(true));
+    }
+
+    #[test]
+    fn css_animation_clock_matches_rendered_keyframes_not_visibility_opacity_or_names() {
+        let document = Document::parse(
+            r"<!doctype html><style>
+            #hidden{display:none}#hidden *{animation:fade 1s linear infinite}
+            #own{display:none;animation:fade 1s linear infinite}
+            #negative{animation-delay:-.5s !important}
+            #unknown{animation:missing 1s infinite}
+            #contents{display:contents;animation:fade 1s linear infinite}
+            #invisible{visibility:hidden;animation:fade 1s linear infinite}
+            #transparent{opacity:0;animation:move 1s linear infinite}
+            @keyframes fade{from{opacity:0}to{opacity:1}}
+            @keyframes move{from{width:10px}to{width:30px}}
+            </style><div id=hidden><span id=loader>hidden</span><span id=negative></span></div><div id=own></div>
+            <div id=unknown></div><div id=contents><span>visible</span></div>
+            <div id=invisible></div><div id=transparent></div>",
+        );
+        let mut timeline = TransitionState::default();
+        let output = render_with_transitions(&document, &mut timeline, 0.5);
+        let style = |selector: &str| &output.styles[&target_id(document.dom(), selector)];
+        assert_eq!(style("#loader").get("opacity").unwrap().css_text(), "0");
+        assert_eq!(style("#negative").get("opacity").unwrap().css_text(), "0.5");
+        assert_eq!(style("#own").get("opacity").unwrap().css_text(), "1");
+        assert_eq!(style("#unknown").get("opacity").unwrap().css_text(), "1");
+        assert_eq!(style("#contents").get("opacity").unwrap().css_text(), "0.5");
+        assert_eq!(
+            style("#invisible").get("opacity").unwrap().css_text(),
+            "0.5"
+        );
+        assert_eq!(
+            style("#transparent").get("width").unwrap().css_text(),
+            "20px"
+        );
+        assert_eq!(timeline.animations.active_at(20.0), Some(true));
+
+        let never_visible = Document::parse(
+            r"<!doctype html><style>
+            #hidden{display:none}#hidden *{animation:fade 1s infinite}
+            #unknown{animation:missing 1s infinite}
+            @keyframes fade{from{opacity:0}to{opacity:1}}
+            </style><div id=hidden><span></span></div><div id=unknown></div>",
+        );
+        let mut timeline = TransitionState::default();
+        let _ = render_with_transitions(&never_visible, &mut timeline, 0.5);
+        assert_eq!(timeline.animations.active_at(20.0), Some(false));
+    }
+
+    #[test]
+    fn css_animation_generated_pseudo_boxes_advance_and_hidden_host_cancels() {
+        use crate::css::pseudo::{PseudoElement, style_source};
+        let mut document = Document::parse(
+            r"<!doctype html><style>
+            #host.hide{display:none}
+            #host::before{content:'';display:block;width:20px;height:20px;background:red;animation:fade 1s linear infinite}
+            #empty::after{content:none;animation:fade 1s linear infinite}
+            @keyframes fade{from{opacity:0}to{opacity:1}}
+            </style><div id=host></div><div id=empty></div>",
+        );
+        let host = target_id(document.dom(), "#host");
+        let pseudo = style_source(host, PseudoElement::Before);
+        let mut timeline = TransitionState::default();
+        let mid = render_with_transitions(&document, &mut timeline, 0.5);
+        assert_eq!(
+            mid.styles[&pseudo].get("opacity").unwrap().css_text(),
+            "0.5"
+        );
+        let empty = style_source(target_id(document.dom(), "#empty"), PseudoElement::After);
+        assert!(
+            !mid.styles.contains_key(&empty),
+            "content:none generates no pseudo box"
+        );
+        assert_eq!(timeline.animations.active_at(20.0), Some(true));
+        document
+            .dom_mut()
+            .set_attribute(host, "class", "hide")
+            .unwrap();
+        let hidden = render_with_transitions(&document, &mut timeline, 2.0);
+        assert_eq!(
+            hidden.styles[&pseudo].get("opacity").unwrap().css_text(),
+            "1"
+        );
+        assert_eq!(timeline.animations.active_at(20.0), Some(false));
+        document.dom_mut().set_attribute(host, "class", "").unwrap();
+        let show = render_with_transitions(&document, &mut timeline, 3.0);
+        assert_eq!(show.styles[&pseudo].get("opacity").unwrap().css_text(), "0");
+        assert_eq!(timeline.animations.active_at(20.0), Some(true));
     }
 
     #[test]

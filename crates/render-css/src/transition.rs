@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use render_dom::NodeId;
 
-use crate::animation::{interpolate_property, timing_function};
+use crate::animation::{AnimationTimeline, interpolate_property, timing_function};
 use crate::computed::ComputedStyle;
 use crate::properties::physical_size;
 
@@ -26,6 +26,10 @@ pub struct TransitionState {
     /// render, a DOM insertion and a `display: none` to rendered transition
     /// apart from an ordinary value change.
     rendered: BTreeSet<NodeId>,
+    /// CSS animations share the committed style-change timeline and document
+    /// lifetime of transitions. Keep matching/reveal/pause state here so
+    /// speculative worker renders use the same snapshot.
+    pub animations: AnimationTimeline,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -125,6 +129,7 @@ impl TransitionState {
         }
         self.nodes.clear();
         self.rendered.clear();
+        self.animations = AnimationTimeline::default();
         events
     }
 }

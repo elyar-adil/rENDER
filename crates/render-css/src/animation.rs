@@ -5,7 +5,9 @@
 //! `@keyframes` observable in layout and paint, and it keeps the sampler pure so
 //! tests can ask for any instant.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+use render_dom::NodeId;
 
 use crate::computed::ComputedStyle;
 use crate::properties::{
@@ -25,12 +27,22 @@ pub fn sample_animations(
     style: &ComputedStyle,
     time: f32,
 ) -> Vec<(String, String)> {
-    let entries = animation_entries(style);
-    if entries.is_empty() {
-        return Vec::new();
-    }
+    sample_entries(
+        keyframes,
+        style,
+        animation_entries(style)
+            .into_iter()
+            .map(|entry| (entry, time)),
+    )
+}
+
+fn sample_entries(
+    keyframes: &BTreeMap<String, KeyframesRule>,
+    style: &ComputedStyle,
+    entries: impl IntoIterator<Item = (AnimationEntry, f32)>,
+) -> Vec<(String, String)> {
     let mut sampled = BTreeMap::<String, String>::new();
-    for entry in entries {
+    for (entry, time) in entries {
         if entry.duration <= 0.0 {
             continue;
         }
@@ -69,6 +81,122 @@ pub fn sample_animations(
         }
     }
     sampled.into_iter().collect()
+}
+
+/// Stateful CSS animation sampling for a committed document. A CSS animation
+/// exists only with a matching keyframes rule and while its element is
+/// rendered (CSS Animations 1 §2). Unlike visibility or opacity, display:none
+/// on any flat-tree ancestor terminates it. Re-entry creates a new animation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnimationTimeline {
+    initialized: bool,
+    nodes: BTreeMap<NodeId, Vec<RunningAnimation>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RunningAnimation {
+    entry: AnimationEntry,
+    start: f32,
+    paused_at: Option<f32>,
+}
+
+impl AnimationTimeline {
+    /// None only before the first document sample; otherwise scheduler can
+    /// avoid scanning every computed style or counting hidden/missing rules.
+    #[must_use]
+    pub fn active_at(&self, time: f32) -> Option<bool> {
+        self.initialized.then(|| {
+            self.nodes.values().flatten().any(|animation| {
+                let entry = &animation.entry;
+                if animation.paused_at.is_some() || entry.duration <= 0.0 {
+                    return false;
+                }
+                let total = entry.delay + entry.duration * entry.iterations;
+                !total.is_finite() || (time - animation.start) < total
+            })
+        })
+    }
+
+    /// Drop cancelled animations and prepare the next style-change sample.
+    /// Keep first-shot caller-supplied document time relative to time zero;
+    /// subsequently inserted/revealed animations start at the style change.
+    pub fn begin_sample(&mut self, rendered: &BTreeSet<NodeId>) {
+        self.nodes.retain(|node, _| rendered.contains(node));
+    }
+
+    /// No matching keyframes remain anywhere in the current cascade.
+    pub fn clear_sample(&mut self) {
+        self.nodes.clear();
+        self.initialized = true;
+    }
+
+    pub fn finish_sample(&mut self) {
+        self.initialized = true;
+    }
+
+    /// Reconcile animation names from the end of the new list, as CSS
+    /// Animations 1 requires. Changing duration/delay does not restart an
+    /// existing animation; changing play-state holds/resumes its local time.
+    pub fn sample_style(
+        &mut self,
+        node: NodeId,
+        keyframes: &BTreeMap<String, KeyframesRule>,
+        style: &ComputedStyle,
+        time: f32,
+    ) -> Vec<(String, String)> {
+        let mut old = self.nodes.remove(&node).unwrap_or_default();
+        let entries = animation_entries(style);
+        let mut current = Vec::new();
+        for entry in entries
+            .into_iter()
+            .rev()
+            .filter(|entry| keyframes.contains_key(&entry.name))
+        {
+            let match_index = old
+                .iter()
+                .rposition(|animation| animation.entry.name == entry.name);
+            let animation = match match_index {
+                Some(index) => {
+                    let mut animation = old.remove(index);
+                    match (animation.paused_at, entry.paused) {
+                        (None, true) => animation.paused_at = Some(time),
+                        (Some(paused), false) => {
+                            animation.start += time - paused;
+                            animation.paused_at = None;
+                        }
+                        _ => {}
+                    }
+                    animation.entry = entry;
+                    animation
+                }
+                None => {
+                    let start = if self.initialized { time } else { 0.0 };
+                    let paused_at = entry.paused.then_some(start);
+                    RunningAnimation {
+                        entry,
+                        start,
+                        paused_at,
+                    }
+                }
+            };
+            current.push(animation);
+        }
+        current.reverse();
+        let sampled = sample_entries(
+            keyframes,
+            style,
+            current.iter().map(|animation| {
+                (
+                    animation.entry.clone(),
+                    animation.paused_at.unwrap_or(time) - animation.start,
+                )
+            }),
+        );
+        if !current.is_empty() {
+            self.nodes.insert(node, current);
+        }
+        sampled
+    }
 }
 
 /// Whether any of `styles` still needs animation frames at `time` seconds.

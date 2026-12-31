@@ -1804,10 +1804,16 @@ impl PageState {
     /// Whether the CSS animation clock or an active transition still needs
     /// frames at `now`.
     pub(super) fn has_active_timeline(&self, now: Duration) -> bool {
-        render_core::css::animation::any_animation_active(
-            self.computed_styles.values(),
-            now.as_secs_f32(),
-        ) || self.transition_state.has_active()
+        self.transition_state
+            .animations
+            .active_at(now.as_secs_f32())
+            .unwrap_or_else(|| {
+                render_core::css::animation::any_animation_active(
+                    self.computed_styles.values(),
+                    now.as_secs_f32(),
+                )
+            })
+            || self.transition_state.has_active()
             || self.page.has_active_web_animations()
     }
 
@@ -1904,6 +1910,85 @@ mod tests {
         }
         state.queue_script_batch(batch);
         state
+    }
+
+    #[test]
+    fn committed_css_timeline_stops_hidden_loaders_but_keeps_real_terminal_frame() {
+        use render_core::document::{DocumentBackends, DocumentRenderOptions, ExternalStyleSheets};
+        use render_core::layout::SimpleTextMeasurer;
+        use render_core::paint::{NoGlyphMasks, ReferenceTextShaper};
+        let mut source = home_source();
+        source.html = r"<!doctype html><style>
+            #parent{display:none}#loader{animation:fade 1s linear infinite}
+            #visible{width:20px;height:20px;background:red;animation:fade 1s linear forwards}
+            @keyframes fade{from{opacity:0}to{opacity:1}}
+            </style><div id=parent><div id=loader></div></div><div id=visible></div>"
+            .into();
+        let mut state = PageState::new(source);
+        let mut document = state.page.document().clone();
+        let base = Url::parse("https://example.test/").unwrap();
+        let render = |document: &render_core::document::Document,
+                      timeline: &mut render_core::css::transition::TransitionState,
+                      time| {
+            document.render_with_interaction_and_transitions(
+                DocumentRenderOptions {
+                    animation_time: time,
+                    ..DocumentRenderOptions::default()
+                },
+                DocumentBackends {
+                    text_measurer: &SimpleTextMeasurer,
+                    text_shaper: &ReferenceTextShaper,
+                    glyph_masks: &NoGlyphMasks,
+                    font_face_installer: None,
+                },
+                &base,
+                &ExternalStyleSheets::default(),
+                &render_core::image::ImageResources::default(),
+                &render_core::css::selector::InteractionState::default(),
+                timeline,
+            )
+        };
+        state.computed_styles = render(&document, &mut state.transition_state, 0.5).styles;
+        assert_eq!(
+            state.timeline_frame_due(Duration::from_millis(990)),
+            (true, true)
+        );
+        assert_eq!(
+            state.timeline_frame_due(Duration::from_millis(1017)),
+            (false, true)
+        );
+        // The retained computed style still advertises the hidden infinite
+        // loader. Reading those raw names was the permanent animation wake.
+        assert!(render_core::css::animation::any_animation_active(
+            state.computed_styles.values(),
+            10.0
+        ));
+        assert_eq!(
+            state.timeline_frame_due(Duration::from_secs(10)),
+            (false, false)
+        );
+
+        let parent = document
+            .dom()
+            .nodes()
+            .find_map(|(node, _)| {
+                (document.dom().attribute(node, "id").ok().flatten() == Some("parent"))
+                    .then_some(node)
+            })
+            .unwrap();
+        document
+            .dom_mut()
+            .set_attribute(parent, "style", "display:block")
+            .unwrap();
+        state.computed_styles = render(&document, &mut state.transition_state, 11.0).styles;
+        assert_eq!(
+            state.timeline_frame_due(Duration::from_secs(11)),
+            (true, true)
+        );
+        assert_eq!(
+            state.timeline_frame_due(Duration::from_secs(30)),
+            (true, true)
+        );
     }
 
     #[test]
