@@ -239,7 +239,7 @@ fn submit(worker: &CompositorWorker, scene: &Case, expected: RenderIdentity, exa
             identity: expected,
             source_snapshot: Arc::from("neutral fractional physical scroll"),
             payload: CompositorScroll {
-                compositor: Arc::clone(&scene.cache),
+                compositor: Some(Arc::clone(&scene.cache)),
                 exact_scene: exact
                     .then(|| (Arc::clone(&scene.scene), scene.options.raster_background)),
                 images: scene.images.clone(),
@@ -544,6 +544,52 @@ fn actual_fractional_worker_matrix_matches_full_raw_reference() {
     eprintln!(
         "FRACTIONAL_WORKER_COMPLETE samples={generation} fractional={fractional_count} integer={matrix_integer_count} original_fractional_mismatch={old_failures} exact_candidate=144 integer_same_state_controls={control_generation} integer_old_median_us={old_median} integer_new_median_us={new_median} integer_old_p95_us={old_p95} integer_new_p95_us={new_p95}"
     );
+    worker.shutdown();
+}
+
+#[test]
+fn dedicated_scroll_worker_replays_complex_scene_without_retained_bands() {
+    let fonts = Arc::new(SystemFontBackend::load().expect("system fonts"));
+    let worker = start_compositor_worker(Arc::clone(&fonts), || {}).expect("actual worker");
+    let (name, html) = &pages()[0];
+    let scene = build_scene(name, html, 2.0, &fonts);
+    for (index, offset) in [20.0, 40.0, 160.0, 160.25].into_iter().enumerate() {
+        let expected = identity(&scene, 71, u64::try_from(index + 1).unwrap(), 2.0, offset);
+        worker
+            .submit(RenderJob {
+                identity: expected,
+                source_snapshot: Arc::from("scroll fallback without cached bands"),
+                payload: CompositorScroll {
+                    compositor: None,
+                    exact_scene: Some((Arc::clone(&scene.scene), scene.options.raster_background)),
+                    images: scene.images.clone(),
+                    content_height: 1800.0,
+                    viewport_height: 480.0,
+                },
+            })
+            .expect("scroll worker accepts exact scene");
+        let frame = completion(&worker, expected.tab_id, expected.generation)
+            .result
+            .expect("exact fallback completes");
+        let reference = CpuRasterizer
+            .rasterize_request(
+                RasterRequest::new(
+                    &scene.scene,
+                    scene.options.raster_background,
+                    fonts.as_ref(),
+                )
+                .with_images(&scene.images)
+                .with_viewport_origin(PhysicalPoint {
+                    x: 0.0,
+                    y: offset * 2.0,
+                }),
+                &NoRasterCancellation,
+            )
+            .unwrap();
+        assert_eq!(differs(&frame.surface, &reference.surface), 0);
+        assert_eq!(frame.diagnostics, reference.diagnostics);
+        assert_ne!(frame.worker_thread, std::thread::current().id());
+    }
     worker.shutdown();
 }
 
