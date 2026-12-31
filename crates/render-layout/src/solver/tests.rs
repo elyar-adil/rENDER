@@ -6117,3 +6117,35 @@ fn fit_content_flex_button_uses_children_and_padding_not_stretch() {
         );
     }
 }
+
+#[test]
+fn nowrap_inline_atomic_sequence_keeps_intrinsic_width_and_outer_wrap_context() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div class='viewport'><span id='strip'><span id='a' class='chip'></span><span id='b' class='chip'></span><span id='c' class='chip'></span></span></div><div class='viewport' id='normal'><span id='wrap'><span id='d' class='chip'></span><span id='e' class='chip'></span> <span id='f' class='chip'></span></span></div><div class='viewport'><span id='forced'><span class='chip'></span><br><span id='after' class='chip'></span></span></div></body>",
+        "html,body,div {display:block;margin:0} .viewport{width:320px;height:56px;overflow:hidden;white-space:nowrap} #strip,#wrap,#forced{display:inline-block;height:56px} .chip{display:inline-flex;width:140px;height:32px;margin:12px 12px 12px 0;white-space:normal} #normal,#wrap{white-space:normal}",
+        800.0,
+    );
+    for (selector, x, y, w) in [
+        ("#strip", 0., 0., 456.),
+        ("#a", 0., 12., 140.),
+        ("#b", 152., 12., 140.),
+        ("#c", 304., 12., 140.),
+        ("#wrap", 0., 56., 320.),
+        ("#d", 0., 68., 140.),
+        ("#e", 152., 68., 140.),
+        ("#f", 0., 124., 140.),
+        ("#forced", 0., 112., 152.),
+        ("#after", 0., 180., 140.),
+    ] {
+        let f = layout
+            .fragments
+            .iter()
+            .find(|f| f.source == Some(find(&output.dom, selector)))
+            .expect("fragment");
+        assert_eq!(
+            (f.rect.origin.x, f.rect.origin.y, f.rect.size.width),
+            (x, y, w),
+            "{selector}"
+        );
+    }
+}
