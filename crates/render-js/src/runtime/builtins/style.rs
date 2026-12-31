@@ -463,6 +463,38 @@ impl JsRuntime {
         style: Option<&ComputedStyle>,
         property: &str,
     ) -> Option<String> {
+        if property == "display"
+            && let Some(display) = style.and_then(ComputedStyle::legacy_clamp_display)
+        {
+            return Some(
+                match display {
+                    render_css::properties::Display::Normal {
+                        outside: render_css::properties::DisplayOutside::Inline,
+                        ..
+                    } => "inline-block",
+                    _ => "flow-root",
+                }
+                .to_owned(),
+            );
+        }
+        if property == "-webkit-box-orient"
+            && let Some(render_css::properties::TypedPropertyValue::LegacyBoxOrient(value)) =
+                style.and_then(|style| style.typed(property))
+        {
+            use render_css::properties::LegacyBoxOrient;
+            return Some(
+                match value {
+                    LegacyBoxOrient::Horizontal | LegacyBoxOrient::InlineAxis => "horizontal",
+                    LegacyBoxOrient::Vertical | LegacyBoxOrient::BlockAxis => "vertical",
+                }
+                .to_owned(),
+            );
+        }
+        if property == "-webkit-line-clamp"
+            && let Some(value) = style.and_then(|style| style.typed(property))
+        {
+            return Some(value.to_css());
+        }
         // Individual translate has property-specific computed serialization:
         // unitless zero becomes 0px, and a zero second length is omitted.
         // Preserve the typed percentage rather than substituting a used value.

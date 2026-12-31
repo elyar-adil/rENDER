@@ -213,6 +213,7 @@ fn plain_fixed_flex_style(style: &ComputedStyle) -> bool {
 fn fixed_flex_container(style: &ComputedStyle) -> bool {
     use render_css::properties::{Display, DisplayInside};
     plain_fixed_flex_style(style)
+        && style.legacy_line_clamp().is_none()
         && matches!(
             style.typed("display"),
             Some(TypedPropertyValue::Display(Display::Normal {
