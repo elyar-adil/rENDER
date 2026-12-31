@@ -53,6 +53,17 @@ pub const fn is_generated_style_source(id: NodeId) -> bool {
     id.as_u64() & GENERATED != 0
 }
 
+/// The originating DOM element of a generated style key, not a pseudo DOM node.
+/// Ordinary DOM IDs deliberately have no answer here.
+#[must_use]
+pub const fn originating_element(id: NodeId) -> Option<NodeId> {
+    if is_generated_style_source(id) {
+        Some(NodeId::from_u64((id.as_u64() & !GENERATED) >> 1))
+    } else {
+        None
+    }
+}
+
 /// The text a generated box contains, or `None` when the pseudo-element
 /// generates no box at all.
 ///
@@ -192,7 +203,10 @@ fn unescape_css_string(text: &str) -> String {
 mod tests {
     use render_dom::NodeId;
 
-    use super::{PseudoElement, generated_content, is_generated_style_source, style_source};
+    use super::{
+        PseudoElement, generated_content, is_generated_style_source, originating_element,
+        style_source,
+    };
     use crate::cascade::{CascadeInput, CascadeOrigin};
     use crate::computed::PropertyRegistry;
     use crate::computed::compute_document_styles;
@@ -209,6 +223,9 @@ mod tests {
         assert!(is_generated_style_source(after));
         assert_ne!(before, after);
         assert_eq!(style_source(host, PseudoElement::Before), before);
+        assert_eq!(originating_element(before), Some(host));
+        assert_eq!(originating_element(after), Some(host));
+        assert_eq!(originating_element(host), None);
     }
 
     #[test]
