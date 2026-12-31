@@ -701,7 +701,17 @@ html,body{margin:0}#host{position:absolute;left:20px;top:40px;width:200px;height
                 projected[&sticky_child].border.y.to_bits(),
                 (expected_sticky + 4.0).to_bits()
             );
-            assert!(!projected.contains_key(&transformed));
+            // An identity transform still establishes the fixed child's
+            // containing block. Projecting it must preserve the previous
+            // document-relative fallback, not anchor it to the viewport.
+            let raw = metrics[&transformed].border;
+            assert_eq!(
+                projected[&transformed].border,
+                ElementRect {
+                    y: raw.y - y,
+                    ..raw
+                }
+            );
             assert_eq!(metrics[&sticky].border.y.to_bits(), 130.0_f32.to_bits());
         }
     }
