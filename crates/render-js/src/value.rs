@@ -1427,6 +1427,7 @@ pub(crate) enum NativeFunction {
     MathMax,
     MathMin,
     MathPow,
+    MathSumPrecise,
     MathRandom,
     MathRound,
     MathSqrt,
@@ -8848,7 +8849,7 @@ impl Realm {
             | "abs" | "acos" | "acosh" | "asin" | "asinh" | "atan" | "atanh" | "cbrt"
             | "ceil" | "clz32" | "cos" | "cosh" | "exp" | "expm1" | "floor" | "fround" | "f16round"
             | "log" | "log1p" | "log10" | "log2" | "round" | "sign" | "sin" | "sinh"
-            | "sqrt" | "tan" | "tanh" | "trunc" => 1,
+            | "sqrt" | "sumPrecise" | "tan" | "tanh" | "trunc" => 1,
             // DataView accessors (ECMA-262 25.2.4): a getter takes the request
             // index, and a setter takes the index and the value.
             "getInt8" | "getUint8" | "getInt16" | "getUint16" | "getInt32" | "getUint32"
@@ -11275,6 +11276,7 @@ impl Realm {
             ("max", NativeFunction::MathMax),
             ("min", NativeFunction::MathMin),
             ("pow", NativeFunction::MathPow),
+            ("sumPrecise", NativeFunction::MathSumPrecise),
             ("random", NativeFunction::MathRandom),
             ("round", NativeFunction::MathRound),
             ("sqrt", NativeFunction::MathSqrt),

@@ -437,7 +437,7 @@ fn expression_takes_property_name(expression: &Expr) -> bool {
 
 /// ECMA-262 6.1.6.1.3 `Number::exponentiate`. A NaN exponent gives NaN, and so
 /// does a base of ±1 raised to ±Infinity; `powf` answers 1 for both.
-fn number_exponentiate(base: f64, exponent: f64) -> f64 {
+pub(super) fn number_exponentiate(base: f64, exponent: f64) -> f64 {
     if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
         return f64::NAN;
     }

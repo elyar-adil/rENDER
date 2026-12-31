@@ -730,12 +730,13 @@ impl JsRuntime {
         if matches!(self.realm.host_ref(object), Some(ObjectHost::Proxy { .. })) {
             return self.proxy_get_property(dom, object, key, receiver);
         }
-        if matches!(receiver, JsValue::Object(this) if this == object) {
-            return match key {
-                PropertyName::String(name) => self.get_member(dom, object, name),
-                PropertyName::Symbol(symbol) => self.get_symbol_value(dom, object, symbol),
-            };
+        if matches!(receiver, JsValue::Object(this) if this == object)
+            && let PropertyName::String(name) = key
+        {
+            return self.get_member(dom, object, name);
         }
+        // The generic path must retain the original receiver and consult a
+        // proxy's [[Get]] even when it is inherited via the prototype chain.
         let mut current = object;
         loop {
             if matches!(self.realm.host_ref(current), Some(ObjectHost::Proxy { .. })) {
