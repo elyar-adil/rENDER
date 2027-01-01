@@ -2431,6 +2431,16 @@ impl Solver<'_> {
         } else {
             content
         };
+        // A classic forced/stable vertical gutter contributes to the box's
+        // intrinsic nominal width, before width constraints are applied. The
+        // final layout then carves this same gutter from the allocated width.
+        // Definite width suggestions below replace the intrinsic width; they
+        // must not grow the specified outer box.
+        let content = if horizontal {
+            content + self.intrinsic_classic_width(node)
+        } else {
+            content
+        };
         // CSS Sizing §3.1/§4.5: intrinsic sizes honor the box's min/max
         // constraints. A `max-height:0` fallback block still has children, but
         // its own content contribution is zero; measuring the children and

@@ -1214,3 +1214,113 @@ fn paint_containment_clips_overflow_from_ancestor_but_retains_own_extent() {
         assert_eq!(c.max_programmatic_offset(), PhysicalPoint::default());
     }
 }
+
+#[test]
+fn classic_gutters_contribute_to_intrinsic_flex_width_not_definite_width() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    for (overflow, gutter, inline_gutter) in [
+        ("hidden", "auto", 0.),
+        ("hidden", "stable", 10.),
+        ("hidden", "stable both-edges", 20.),
+        ("auto", "auto", 0.),
+        ("auto", "stable", 10.),
+        ("auto", "stable both-edges", 20.),
+        ("scroll", "auto", 10.),
+        ("scroll", "stable", 10.),
+        ("scroll", "stable both-edges", 20.),
+        ("visible", "stable", 0.),
+        ("clip", "stable", 0.),
+    ] {
+        for width in ["auto", "max-content", "min-content", "200px"] {
+            let (parsed, _, layout) = pipeline_with_options(
+                "<!doctype html><body><div id=parent><div id=p><div id=child></div></div></div></body>",
+                &format!(
+                    "{RESET} #parent{{display:flex;width:400px;height:80px}} #p{{flex:0 1 auto;width:{width};height:60px;padding:5px;border:3px solid black;overflow:{overflow};scrollbar-width:thin;scrollbar-gutter:{gutter}}} #child{{width:100px;height:20px}}"
+                ),
+                LayoutOptions {
+                    viewport: PhysicalSize {
+                        width: 400.,
+                        height: 300.,
+                    },
+                    scrollbar_metrics: ScrollbarMetrics {
+                        normal: 15.,
+                        thin: 10.,
+                    },
+                    ..LayoutOptions::default()
+                },
+            );
+            let node = find(&parsed.dom, "#p");
+            let expected = if width == "200px" {
+                216.
+            } else {
+                116. + inline_gutter
+            };
+            let actual = fragment(&layout, node).rect.size.width;
+            assert!(
+                near(actual, expected),
+                "{overflow} {gutter} {width} got {actual} expected {expected}"
+            );
+        }
+    }
+}
+
+#[test]
+fn classic_intrinsic_gutter_preserves_width_across_formatting_contexts() {
+    use crate::{LayoutOptions, PhysicalSize, ScrollbarMetrics};
+    // All 300 combinations independently measured by Chrome159 on the same
+    // 100x20 child, 5px padding, 3px border, and thin 10px classic tracks.
+    for (parent, placement) in [
+        ("display:block", "display:inline-block"),
+        ("display:flex", "flex:0 1 auto"),
+        ("display:block", "float:left"),
+        ("display:block", "position:absolute"),
+        (
+            "display:block",
+            "display:inline-grid;grid-template-columns:100px",
+        ),
+    ] {
+        for width in ["auto", "max-content", "min-content", "200px"] {
+            for overflow in ["hidden", "auto", "scroll", "visible", "clip"] {
+                for gutter in ["auto", "stable", "stable both-edges"] {
+                    let (parsed, _, layout) = pipeline_with_options(
+                        "<!doctype html><body><div id=parent><div id=p><div id=child></div></div></div></body>",
+                        &format!(
+                            "{RESET} #parent{{{parent};width:400px;height:80px}} #p{{{placement};width:{width};height:60px;padding:5px;border:3px solid black;overflow:{overflow};scrollbar-width:thin;scrollbar-gutter:{gutter}}} #child{{width:100px;height:20px}}"
+                        ),
+                        LayoutOptions {
+                            viewport: PhysicalSize {
+                                width: 400.,
+                                height: 300.,
+                            },
+                            scrollbar_metrics: ScrollbarMetrics {
+                                normal: 15.,
+                                thin: 10.,
+                            },
+                            ..LayoutOptions::default()
+                        },
+                    );
+                    let node = find(&parsed.dom, "#p");
+                    let stable =
+                        gutter != "auto" && matches!(overflow, "hidden" | "auto" | "scroll");
+                    let gutter_width = if stable && gutter == "stable both-edges" {
+                        20.
+                    } else if stable || overflow == "scroll" {
+                        10.
+                    } else {
+                        0.
+                    };
+                    let expected = if width == "200px" {
+                        216.
+                    } else {
+                        116. + gutter_width
+                    };
+                    let actual = fragment(&layout, node).rect.size.width;
+                    assert!(
+                        near(actual, expected),
+                        "{parent} {placement} {overflow} {gutter} {width} got {actual} expected {expected}"
+                    );
+                }
+            }
+        }
+    }
+}

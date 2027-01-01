@@ -423,6 +423,43 @@ fn indented_line_band(
     }
 }
 
+/// Keep line-fit arithmetic in line-local space. Subtracting two translated
+/// physical edges, or repeatedly adding glyph advances to a large physical
+/// coordinate, can lose enough precision to turn an exact max-content fit into
+/// an extra line. Use the original width for an unconstrained band; a float
+/// can still supply narrower physical edges.
+fn inline_line_capacity(
+    containing: PhysicalRect,
+    left: f32,
+    right: f32,
+    indent: f32,
+    rtl: bool,
+) -> f32 {
+    let expected_left = if rtl {
+        containing.origin.x
+    } else {
+        containing.origin.x + indent
+    };
+    let expected_right = if rtl {
+        (containing.right() - indent).max(containing.origin.x)
+    } else {
+        containing.right()
+    };
+    if left.to_bits() == expected_left.to_bits() && right.to_bits() == expected_right.to_bits() {
+        (containing.size.width - indent).max(0.0)
+    } else {
+        (right - left).max(0.0)
+    }
+}
+
+/// One representable step of *relative* width covers the rounding between
+/// intrinsic sums and sums grouped into break segments. Unlike a physical
+/// coordinate epsilon it is independent of element position and cannot hide
+/// an actual CSS-pixel width difference.
+fn line_overflows(used: f32, additional: f32, capacity: f32) -> bool {
+    used + additional > capacity.next_up()
+}
+
 /// The paragraph base direction from the block container's `direction`.
 fn inline_direction(style: Option<&ComputedStyle>) -> bool {
     matches!(
@@ -764,12 +801,19 @@ impl<'a> Solver<'a> {
         // must use the band the line was actually filled into.
         let mut line_bands = vec![(line_left, line_right)];
         let mut line_top = line_y;
+        let mut line_capacity =
+            inline_line_capacity(containing, line_left, line_right, line_indent, rtl);
+        let mut line_used = 0.0_f32;
         // CSS Overflow 3 §3.1: an ellipsis marks overflow, so it is drawn only
         // when the content does not fit the line box. Without this test every
         // character is checked against the room reserved for the ellipsis, and
         // text that fits exactly would be cut as if it overflowed.
         if text.ellipsis
-            && self.inline_sequence_max_content_width(roots, depth) <= line_right - line_left
+            && !line_overflows(
+                0.0,
+                self.inline_sequence_max_content_width(roots, depth),
+                line_capacity,
+            )
         {
             text.ellipsis = false;
         }
@@ -810,6 +854,9 @@ impl<'a> Solver<'a> {
                 line_top = line_y;
                 line_bands.push((line_left, line_right));
                 line_x = line_left;
+                line_used = 0.0;
+                line_capacity =
+                    inline_line_capacity(containing, line_left, line_right, line_indent, rtl);
                 pending_space = None;
                 previous_unit = None;
                 cursor += 1;
@@ -818,7 +865,7 @@ impl<'a> Solver<'a> {
             if let Some(atomic) = atom.atomic {
                 self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
                 if let Some(space) = pending_space.take()
-                    && line_x > line_left
+                    && line_used > 0.0
                 {
                     let (width, spacing) = self.measure_inline_unit_with_spacing(
                         ' ',
@@ -839,7 +886,8 @@ impl<'a> Solver<'a> {
                         line_index,
                     );
                     self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
-                    line_x += width;
+                    line_used += width;
+                    line_x = line_left + line_used;
                     previous_unit = Some(PreviousUnit {
                         typography: inline_typography(&space),
                         atomic: false,
@@ -865,8 +913,8 @@ impl<'a> Solver<'a> {
                         cursor += 1;
                         continue;
                     }
-                    if (line_x - line_left).abs() < f32::EPSILON
-                        && line_x + outer.size.width > line_right
+                    if line_used.abs() < f32::EPSILON
+                        && line_overflows(line_used, outer.size.width, line_capacity)
                     {
                         (line_left, line_right) = indented_line_band(
                             floats,
@@ -879,6 +927,14 @@ impl<'a> Solver<'a> {
                         );
                         line_top = line_y;
                         line_x = line_left;
+                        line_used = 0.0;
+                        line_capacity = inline_line_capacity(
+                            containing,
+                            line_left,
+                            line_right,
+                            line_indent,
+                            rtl,
+                        );
                         self.translate_fragment_subtree(
                             fragment,
                             line_x - outer.origin.x,
@@ -889,8 +945,8 @@ impl<'a> Solver<'a> {
                     // before themselves, except where the surrounding inline
                     // context disables wrapping (e.g. horizontal chip strips).
                     if atom.line_breaking.wrap
-                        && line_x > line_left
-                        && line_x + outer.size.width > line_right
+                        && line_used > 0.0
+                        && line_overflows(line_used, outer.size.width, line_capacity)
                     {
                         self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
                         line_y += self.align_inline_line(
@@ -919,6 +975,14 @@ impl<'a> Solver<'a> {
                         line_top = line_y;
                         line_bands.push((line_left, line_right));
                         line_x = line_left;
+                        line_used = 0.0;
+                        line_capacity = inline_line_capacity(
+                            containing,
+                            line_left,
+                            line_right,
+                            line_indent,
+                            rtl,
+                        );
                         self.translate_fragment_subtree(
                             fragment,
                             line_x - outer.origin.x,
@@ -954,7 +1018,8 @@ impl<'a> Solver<'a> {
                         text: false,
                         vertical_align,
                     });
-                    line_x += outer.size.width;
+                    line_used += outer.size.width;
+                    line_x = line_left + line_used;
                     current_line_height = current_line_height.max(outer.size.height);
                     // §7.2: a consecutive run of atomic inlines is a single
                     // typographic character unit, so the next unit is spaced
@@ -984,7 +1049,7 @@ impl<'a> Solver<'a> {
             let segment_end = inline_segment_end(&atoms, cursor);
             let segment = &atoms[cursor..segment_end];
             let segment_width = self.measure_inline_segment(segment, previous_unit.as_ref());
-            if (line_x - line_left).abs() < f32::EPSILON && segment_width > line_right - line_left {
+            if line_used.abs() < f32::EPSILON && line_overflows(0.0, segment_width, line_capacity) {
                 (line_left, line_right) = indented_line_band(
                     floats,
                     containing,
@@ -996,23 +1061,27 @@ impl<'a> Solver<'a> {
                 );
                 line_top = line_y;
                 line_x = line_left;
+                line_used = 0.0;
+                line_capacity =
+                    inline_line_capacity(containing, line_left, line_right, line_indent, rtl);
             }
-            let space_width = pending_space
-                .as_ref()
-                .filter(|_| line_x > line_left)
-                .map_or(0.0, |space| {
-                    self.measure_inline_unit(
-                        ' ',
-                        inline_typography(space),
-                        false,
-                        previous_unit.as_ref(),
-                    )
-                });
+            let space_width =
+                pending_space
+                    .as_ref()
+                    .filter(|_| line_used > 0.0)
+                    .map_or(0.0, |space| {
+                        self.measure_inline_unit(
+                            ' ',
+                            inline_typography(space),
+                            false,
+                            previous_unit.as_ref(),
+                        )
+                    });
             // inline_segment_end stops at the first ordinary opportunity.
             // Try the entire segment on a new line before emergency wrapping.
             if segment[0].line_breaking.wrap
-                && line_x > line_left
-                && line_x + space_width + segment_width > line_right
+                && line_used > 0.0
+                && line_overflows(line_used + space_width, segment_width, line_capacity)
             {
                 self.flush_text_run(&mut current_run, &mut fragments, &mut line_items);
                 line_y += self.align_inline_line(&line_items, line_top, strut, current_line_height);
@@ -1036,12 +1105,15 @@ impl<'a> Solver<'a> {
                 line_top = line_y;
                 line_bands.push((line_left, line_right));
                 line_x = line_left;
+                line_used = 0.0;
+                line_capacity =
+                    inline_line_capacity(containing, line_left, line_right, line_indent, rtl);
                 pending_space = None;
                 previous_unit = None;
             }
 
             if let Some(space) = pending_space.take()
-                && line_x > line_left
+                && line_used > 0.0
             {
                 let (width, spacing) = self.measure_inline_unit_with_spacing(
                     ' ',
@@ -1061,7 +1133,8 @@ impl<'a> Solver<'a> {
                     spacing,
                     line_index,
                 );
-                line_x += width;
+                line_used += width;
+                line_x = line_left + line_used;
                 previous_unit = Some(PreviousUnit {
                     typography: inline_typography(&space),
                     atomic: false,
@@ -1096,10 +1169,10 @@ impl<'a> Solver<'a> {
                 } else {
                     None
                 };
-                let limit = ellipsis.map_or(line_right, |(ellipsis, _)| {
-                    (line_right - ellipsis).max(line_left)
+                let limit = ellipsis.map_or(line_capacity, |(ellipsis, _)| {
+                    (line_capacity - ellipsis).max(0.0)
                 });
-                let overflows = line_x + bare + extra > limit;
+                let overflows = line_overflows(line_used, bare + extra, limit);
                 // CSS Text 3 §3: `white-space: pre` and `nowrap` forbid
                 // wrapping, so an overflowing unit overflows the line even
                 // when UAX #14 placed a soft wrap opportunity before it. The
@@ -1113,7 +1186,7 @@ impl<'a> Solver<'a> {
                 // break only happens here, when the run really does not fit.
                 let wraps = atom.line_breaking.wrap
                     && overflows
-                    && line_x > line_left
+                    && line_used > 0.0
                     && atom.break_before != InlineBreak::Prohibited;
                 let width;
                 let leading_spacing;
@@ -1141,6 +1214,9 @@ impl<'a> Solver<'a> {
                     line_top = line_y;
                     line_bands.push((line_left, line_right));
                     line_x = line_left;
+                    line_used = 0.0;
+                    line_capacity =
+                        inline_line_capacity(containing, line_left, line_right, line_indent, rtl);
                     width = bare.max(0.0);
                     // §7.2 excludes tracking at the start of a line, which is
                     // exactly what the character a wrap just moved starts.
@@ -1148,7 +1224,7 @@ impl<'a> Solver<'a> {
                 } else {
                     if let Some((ellipsis, ellipsis_spacing)) = ellipsis
                         && overflows
-                        && line_x > line_left
+                        && line_used > 0.0
                     {
                         // The line cannot wrap, so it really does overflow, and
                         // the ellipsis takes the place of the clipped text. It
@@ -1194,6 +1270,14 @@ impl<'a> Solver<'a> {
                         line_top = line_y;
                         line_bands.push((line_left, line_right));
                         line_x = line_left;
+                        line_used = 0.0;
+                        line_capacity = inline_line_capacity(
+                            containing,
+                            line_left,
+                            line_right,
+                            line_indent,
+                            rtl,
+                        );
                         previous_unit = None;
                         ellipsized = true;
                         break;
@@ -1214,7 +1298,8 @@ impl<'a> Solver<'a> {
                     leading_spacing,
                     line_index,
                 );
-                line_x += width;
+                line_used += width;
+                line_x = line_left + line_used;
                 previous_unit = Some(PreviousUnit {
                     typography,
                     atomic: false,
@@ -2784,7 +2869,7 @@ impl<'a> Solver<'a> {
                 widest = widest.max(float_run);
             }
         }
-        widest
+        widest + self.intrinsic_classic_width(node_id)
     }
 
     /// Both inline-flex boxes and floats with a flex formatting context
@@ -2850,7 +2935,7 @@ impl<'a> Solver<'a> {
         if trace {
             eprintln!("intrinsic float node={node_id:?} width={widest}");
         }
-        widest
+        widest + self.intrinsic_classic_width(node_id)
     }
 
     pub(super) fn max_content_width(&mut self, node_id: FormattingNodeId) -> f32 {
@@ -2943,7 +3028,7 @@ impl<'a> Solver<'a> {
         if let Some(width) = self.grid_intrinsic_width(node_id, false) {
             return width;
         }
-        self.block_intrinsic_width(&node.children, false, 0)
+        self.block_intrinsic_width(&node.children, false, 0) + self.intrinsic_classic_width(node_id)
     }
 
     /// CSS 2.1 §17.5.2.2: a table's max-content width is the sum of its column
@@ -3049,6 +3134,7 @@ impl<'a> Solver<'a> {
             return width;
         }
         self.block_intrinsic_width(&node.children, true, depth)
+            + self.intrinsic_classic_width(node_id)
     }
 
     /// The atoms an inline sequence contributes to an intrinsic width
@@ -3412,6 +3498,7 @@ impl<'a> Solver<'a> {
                         }
                     })
                     .fold(0.0_f32, f32::max)
+                    + self.intrinsic_classic_width(node_id)
             },
             |width| match box_sizing {
                 BoxSizing::ContentBox => width,

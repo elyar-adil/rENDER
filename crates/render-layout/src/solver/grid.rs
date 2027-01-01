@@ -148,13 +148,17 @@ impl<'a> Solver<'a> {
         if let Some(width) = self.grid_intrinsic_widths.get(&(node, minimum)) {
             return *width;
         }
+        let gutter = self.intrinsic_classic_width(node);
         if let Some(width) = self.grid_fixed_intrinsic_width(node) {
+            let width = width + gutter;
             self.grid_intrinsic_widths
                 .insert((node, false), Some(width));
             self.grid_intrinsic_widths.insert((node, true), Some(width));
             return Some(width);
         }
-        let width = self.grid_auto_intrinsic_width(node, minimum);
+        let width = self
+            .grid_auto_intrinsic_width(node, minimum)
+            .map(|width| width + gutter);
         self.grid_intrinsic_widths.insert((node, minimum), width);
         width
     }

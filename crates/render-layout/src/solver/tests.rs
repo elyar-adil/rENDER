@@ -6272,3 +6272,39 @@ fn nowrap_inline_atomic_sequence_keeps_intrinsic_width_and_outer_wrap_context() 
         );
     }
 }
+
+#[test]
+fn max_content_inline_wrap_is_invariant_under_horizontal_translation() {
+    let cases = [0.0, 0.1, 10.3, 100.2, 1000.1, 10_000.2, 100_000.1];
+    for size in [9.73, 11.2, 12.3, 13.17] {
+        for offset in cases {
+            let (parsed, _, layout) = pipeline(
+                "<!doctype html><div id='a'>123 A</div>",
+                &format!(
+                    "html,body,div{{display:block;margin:0}} #a{{margin-left:{offset}px;width:max-content;font-size:{size}px;line-height:21px}}"
+                ),
+                200_000.0,
+            );
+            let rect = fragment(&layout, find(&parsed.dom, "#a")).rect;
+            assert_eq!(
+                rect.size.height, 21.0,
+                "size={size} offset={offset} rect={rect:?}"
+            );
+            // A real one-hundredth CSS pixel less room still wraps; this is
+            // not an arbitrary visual threshold or a blanket nowrap rule.
+            let width = rect.size.width - 0.01;
+            let (parsed, _, layout) = pipeline(
+                "<!doctype html><div id='a'>123 A</div>",
+                &format!(
+                    "html,body,div{{display:block;margin:0}} #a{{margin-left:{offset}px;width:{width}px;font-size:{size}px;line-height:21px}}"
+                ),
+                200_000.0,
+            );
+            let narrower = fragment(&layout, find(&parsed.dom, "#a")).rect;
+            assert_eq!(
+                narrower.size.height, 42.0,
+                "size={size} offset={offset} narrower={narrower:?}"
+            );
+        }
+    }
+}

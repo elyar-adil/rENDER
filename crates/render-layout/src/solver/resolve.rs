@@ -674,6 +674,7 @@ impl Solver<'_> {
             };
         }
         self.block_intrinsic_width(&entry.children.clone(), minimum, 0)
+            + self.intrinsic_classic_width(node)
     }
 
     /// An in-flow block contributes its margin box to its parent's intrinsic

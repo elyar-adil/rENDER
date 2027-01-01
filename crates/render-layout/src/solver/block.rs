@@ -246,6 +246,27 @@ pub(super) fn scrollbar_rules(
     })
 }
 
+/// Intrinsic widths contain unavoidable classic vertical scrollbar strips.
+/// Unlike explicit used widths, intrinsic contributions need enough nominal
+/// width for the content *and* the gutter. Ordinary auto scrollbars do not
+/// create a cyclic width contribution. Vertical writing-mode and overlay
+/// policy remain governed by the physical rules above.
+pub(super) fn intrinsic_scrollbar_width(
+    style: Option<&ComputedStyle>,
+    metrics: crate::solver::ScrollbarMetrics,
+) -> f32 {
+    let Some(rules) = scrollbar_rules(style, metrics) else {
+        return 0.0;
+    };
+    if rules.y == Overflow::Scroll
+        || (rules.stable && matches!(rules.y, Overflow::Auto | Overflow::Hidden))
+    {
+        rules.thickness * if rules.mirrored { 2.0 } else { 1.0 }
+    } else {
+        0.0
+    }
+}
+
 /// Reserve forced scrollbars immediately and auto scrollbars whose solved
 /// content extent overflowed on a prior pass. Stable gutters reserve the
 /// inline edges even if there is no actual vertical scrollbar. These are
@@ -383,6 +404,37 @@ pub(super) fn float_line_band(
 }
 
 impl Solver<'_> {
+    /// The unavoidable physical width for an intrinsically measured scroll
+    /// container. Synthetic anonymous boxes, replaced elements, tables and
+    /// viewport-propagated overflow are not inner classic scroll containers.
+    pub(super) fn intrinsic_classic_width(&self, node: FormattingNodeId) -> f32 {
+        let Some(entry) = self.formatting.get(node) else {
+            return 0.0;
+        };
+        if !matches!(
+            entry.kind,
+            FormattingNodeKind::BlockContainer { .. } | FormattingNodeKind::AtomicInline { .. }
+        ) {
+            return 0.0;
+        }
+        let Some(source) = entry.source else {
+            return 0.0;
+        };
+        let style = entry
+            .style_source
+            .and_then(|source| self.styles.get(&source));
+        let width = intrinsic_scrollbar_width(style, self.options.scrollbar_metrics);
+        if width <= 0.0
+            || self.overflow_is_propagated(source)
+            || self.replaced_size(Some(source), None, None).is_some()
+            || self.is_table(node)
+        {
+            0.0
+        } else {
+            width
+        }
+    }
+
     /// CSS Sizing 4 §5.2: when size containment applies, the explicit
     /// intrinsic fallback substitutes for the box's contents on that axis.
     /// The remembered-size branch of `auto` requires the separate viewport
