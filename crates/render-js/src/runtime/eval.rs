@@ -54,7 +54,6 @@ use crate::runtime::builtins::dom_exception::DomExceptionName;
 use crate::runtime::builtins::hyperlink::is_hyperlink_component;
 use crate::runtime::builtins::object::PropertyName;
 use crate::runtime::builtins::reflect::is_document_colour;
-use crate::runtime::builtins::string::string_method_native;
 use crate::runtime::builtins::style::STYLE_METHOD_PROPERTIES;
 use crate::runtime::convert::abstract_equal;
 use crate::runtime::convert::bitwise_binary;
@@ -6107,15 +6106,16 @@ impl JsRuntime {
         let inherited = self
             .realm
             .get_property_descriptor_with_origin(object, property);
-        // An ordinary object or array has no synthesized host members to
-        // compete with the descriptor already found by the chain walk.
+        // Ordinary objects, arrays, and String exotic objects have no
+        // synthesized methods to compete with the genuine prototype chain.
+        // String's own indexed characters/length have already answered.
         // Proxy prototypes, deferred namespace evaluation and own accessors
         // have been handled above. Keep named-window access for a miss:
         // Object.create(window) can inherit the WindowProperties object.
         if object != self.realm.global_object()
             && matches!(
                 self.realm.host_ref(object),
-                Some(ObjectHost::Ordinary | ObjectHost::Array)
+                Some(ObjectHost::Ordinary | ObjectHost::Array | ObjectHost::StringPrimitive(_))
             )
         {
             if let Some((descriptor, _)) = inherited {
@@ -7241,7 +7241,6 @@ impl JsRuntime {
             (Some(ObjectHost::RegExp(_)), "exec") => Some(NativeFunction::RegExpExec),
             (Some(ObjectHost::RegExp(_)), "test") => Some(NativeFunction::RegExpTest),
             (Some(ObjectHost::RegExp(_)), "toString") => Some(NativeFunction::RegExpToString),
-            (Some(ObjectHost::StringPrimitive(_)), name) => string_method_native(name),
             (Some(ObjectHost::Blob { .. }), "text") => Some(NativeFunction::BlobText),
             (Some(ObjectHost::Blob { .. }), "arrayBuffer") => Some(NativeFunction::BlobArrayBuffer),
             (Some(ObjectHost::Blob { .. }), "slice") => Some(NativeFunction::BlobSlice),
@@ -8805,8 +8804,19 @@ impl JsRuntime {
                     primitive @ (JsValue::String(_)
                     | JsValue::Number(_)
                     | JsValue::Boolean(_)
-                    | JsValue::BigInt(_))
-                        if uses_primitive_receiver_native(function) =>
+                    | JsValue::BigInt(_)
+                    | JsValue::Symbol(_))
+                        if uses_primitive_receiver_native(function)
+                            && (!matches!(primitive, JsValue::Symbol(_))
+                                || matches!(
+                                    function,
+                                    NativeFunction::StrSplit
+                                        | NativeFunction::StrReplace
+                                        | NativeFunction::StrReplaceAll
+                                        | NativeFunction::StrMatch
+                                        | NativeFunction::StrMatchAll
+                                        | NativeFunction::StrSearch
+                                )) =>
                     {
                         let primitive = primitive.clone();
                         self.call_native_with_primitive_receiver(
@@ -9748,8 +9758,8 @@ impl JsRuntime {
 
 /// Whether `function` reads a primitive receiver through the runtime's
 /// primitive-receiver helpers and therefore must not be boxed first. Keep this
-/// list to builtins that only consume the primitive string/number/boolean and
-/// never leak the receiver object: generic `Array.prototype` methods called on
+/// list to builtins that consume or explicitly forward the primitive receiver:
+/// generic `Array.prototype` methods called on
 /// a primitive still take the wrapper path so their ordinary-object
 /// coercions stay observable.
 fn uses_primitive_receiver_native(function: NativeFunction) -> bool {
@@ -9775,6 +9785,14 @@ fn uses_primitive_receiver_native(function: NativeFunction) -> bool {
             | NativeFunction::StrTrimEnd
             | NativeFunction::StrRepeat
             | NativeFunction::StrLocaleCompare
+            | NativeFunction::StrNormalize
+            | NativeFunction::StrSplit
+            | NativeFunction::StrReplace
+            | NativeFunction::StrReplaceAll
+            | NativeFunction::StrMatch
+            | NativeFunction::StrMatchAll
+            | NativeFunction::StrSearch
+            | NativeFunction::StrHtml(_)
             | NativeFunction::StrToString
             | NativeFunction::StrIterator
             | NativeFunction::StrIsWellFormed

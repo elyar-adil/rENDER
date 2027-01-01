@@ -873,6 +873,7 @@ impl NativeFunction {
                 | Self::StrTrimEnd
                 | Self::StrRepeat
                 | Self::StrLocaleCompare
+                | Self::StrNormalize
                 | Self::StrReplace
                 | Self::StrReplaceAll
                 | Self::StrSplit
@@ -1239,6 +1240,7 @@ pub(crate) enum NativeFunction {
     StrTrimEnd,
     StrRepeat,
     StrLocaleCompare,
+    StrNormalize,
     StrReplaceAll,
     /// ECMA-262 22.1.3.10 `String.prototype.isWellFormed` (ES2024).
     StrIsWellFormed,
@@ -9088,7 +9090,7 @@ impl Realm {
             | "getMinutes" | "getUTCMinutes" | "getSeconds" | "getUTCSeconds"
             | "getMilliseconds" | "getUTCMilliseconds" | "getTimezoneOffset" | "pop" | "shift"
             | "clear" | "next" | "return" | "random" | "flat" | "keys" | "values" | "entries"
-            | "toArray" | "toLowerCase" | "toUpperCase" | "toBase64" | "toHex" => 0,
+            | "toArray" | "toLowerCase" | "toUpperCase" | "toBase64" | "toHex" | "normalize" => 0,
             "Object" | "Function" | "Array" | "String" | "Number" | "Boolean" | "Error"
             | "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError" | "EvalError"
             | "URIError" | "Promise" | "ArrayBuffer" | "DataView" | "Symbol" | "Map" | "Set"
@@ -9977,9 +9979,12 @@ impl Realm {
                 PropertyDescriptor::builtin(JsValue::Object(method)),
             );
         }
+        // %String.prototype% is itself a String exotic object with empty
+        // [[StringData]] (ECMA-262 22.1.3), not a bare ordinary object.
         let prototype = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(object_prototype),
+            host: ObjectHost::StringPrimitive(JsString::from(String::new())),
             ..JsObject::default()
         });
         for (name, function) in [
@@ -10006,6 +10011,7 @@ impl Realm {
             ("trimEnd", NativeFunction::StrTrimEnd),
             ("repeat", NativeFunction::StrRepeat),
             ("localeCompare", NativeFunction::StrLocaleCompare),
+            ("normalize", NativeFunction::StrNormalize),
             ("split", NativeFunction::StrSplit),
             ("replace", NativeFunction::StrReplace),
             ("replaceAll", NativeFunction::StrReplaceAll),

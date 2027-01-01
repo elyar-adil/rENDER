@@ -25,6 +25,7 @@ use crate::utf16::JsString;
 use crate::value::HTML_METHODS;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
+use icu_normalizer::{ComposingNormalizer, DecomposingNormalizer};
 use render_dom::Dom;
 
 /// Clamp a `ToIntegerOrInfinity` position to `0..=length`, the clamp that the
@@ -40,6 +41,116 @@ fn clamp_position(position: f64, length: usize) -> usize {
     )]
     {
         position.max(0.0).min(length as f64) as usize
+    }
+}
+
+/// Unicode Normalization Forms (ECMA-262, UAX #15). ICU4X supplies pinned
+/// algorithm/data; the engine retains exact JavaScript UTF-16 semantics.
+#[derive(Clone, Copy)]
+enum NormalizationForm {
+    Nfc,
+    Nfd,
+    Nfkc,
+    Nfkd,
+}
+
+impl NormalizationForm {
+    fn parse(value: &JsString) -> Option<Self> {
+        match value.units() {
+            [0x4E, 0x46, 0x43] => Some(Self::Nfc),
+            [0x4E, 0x46, 0x44] => Some(Self::Nfd),
+            [0x4E, 0x46, 0x4B, 0x43] => Some(Self::Nfkc),
+            [0x4E, 0x46, 0x4B, 0x44] => Some(Self::Nfkd),
+            _ => None,
+        }
+    }
+
+    fn is_normalized(self, units: &[u16]) -> bool {
+        match self {
+            Self::Nfc => ComposingNormalizer::new_nfc().is_normalized_utf16(units),
+            Self::Nfd => DecomposingNormalizer::new_nfd().is_normalized_utf16(units),
+            Self::Nfkc => ComposingNormalizer::new_nfkc().is_normalized_utf16(units),
+            Self::Nfkd => DecomposingNormalizer::new_nfkd().is_normalized_utf16(units),
+        }
+    }
+
+    /// Normalize well-formed scalar runs only. ICU's lossy UTF-16 convenience
+    /// method would replace lone surrogates, which is incorrect for JS.
+    fn append_run(self, units: &[u16], result: &mut Vec<u16>) -> bool {
+        if units.is_empty() {
+            return true;
+        }
+        let chars = char::decode_utf16(units.iter().copied())
+            .map(|c| c.expect("normalization receives only well-formed runs"));
+        match self {
+            Self::Nfc => append_normalized_scalars(
+                ComposingNormalizer::new_nfc().normalize_iter(chars),
+                result,
+            ),
+            Self::Nfd => append_normalized_scalars(
+                DecomposingNormalizer::new_nfd().normalize_iter(chars),
+                result,
+            ),
+            Self::Nfkc => append_normalized_scalars(
+                ComposingNormalizer::new_nfkc().normalize_iter(chars),
+                result,
+            ),
+            Self::Nfkd => append_normalized_scalars(
+                DecomposingNormalizer::new_nfkd().normalize_iter(chars),
+                result,
+            ),
+        }
+    }
+}
+
+fn append_normalized_scalars(chars: impl Iterator<Item = char>, result: &mut Vec<u16>) -> bool {
+    for c in chars {
+        if result.len().saturating_add(c.len_utf16()) > MAX_MATERIALIZED_ELEMENTS {
+            return false;
+        }
+        let mut buffer = [0u16; 2];
+        result.extend_from_slice(c.encode_utf16(&mut buffer));
+    }
+    true
+}
+
+fn normalize_js_string(text: JsString, form: NormalizationForm) -> Option<JsString> {
+    let units = text.units();
+    if units.iter().all(|unit| *unit < 0x80) || (text.is_well_formed() && form.is_normalized(units))
+    {
+        return Some(text);
+    }
+    let mut result = Vec::with_capacity(units.len().min(MAX_MATERIALIZED_ELEMENTS));
+    let (mut start, mut index) = (0, 0);
+    while index < units.len() {
+        let unit = units[index];
+        if (0xD800..=0xDBFF).contains(&unit)
+            && units
+                .get(index + 1)
+                .is_some_and(|next| (0xDC00..=0xDFFF).contains(next))
+        {
+            index += 2;
+            continue;
+        }
+        if (0xD800..=0xDFFF).contains(&unit) {
+            if !form.append_run(&units[start..index], &mut result)
+                || result.len() == MAX_MATERIALIZED_ELEMENTS
+            {
+                return None;
+            }
+            // A lone surrogate is an immutable normalization boundary.
+            result.push(unit);
+            start = index + 1;
+        }
+        index += 1;
+    }
+    if !form.append_run(&units[start..], &mut result) {
+        return None;
+    }
+    if result == units {
+        Some(text)
+    } else {
+        Some(JsString::from_unit_vec(result))
     }
 }
 
@@ -234,6 +345,21 @@ impl JsRuntime {
                     repeated.extend_from_slice(units);
                 }
                 Ok(JsValue::String(utf16::JsString::from_units(&repeated)))
+            }
+            NativeFunction::StrNormalize => {
+                // ToString(this) precedes ToString(form), including box hooks.
+                let text = self.require_string_receiver(dom, receiver)?;
+                let form = match arguments.first() {
+                    None | Some(JsValue::Undefined) => NormalizationForm::Nfc,
+                    Some(value) => {
+                        let form = self.to_string_coerced(dom, value)?;
+                        NormalizationForm::parse(&form)
+                            .ok_or_else(|| self.range_error("invalid Unicode normalization form"))?
+                    }
+                };
+                normalize_js_string(text, form)
+                    .map(JsValue::String)
+                    .ok_or_else(|| self.range_error("Invalid string length"))
             }
             // ECMA-402 20.1.1 overrides the legacy comparison with the
             // same locale-sensitive ordering and options as Intl.Collator.
@@ -476,42 +602,6 @@ pub(in crate::runtime) fn is_js_whitespace(character: char) -> bool {
     )
 }
 
-/// Map a `String.prototype` method name to its native implementation. This is
-/// the primitive-receiver fast path: an installed prototype method is found by
-/// ordinary lookup, and this is the same answer for a receiver the engine holds
-/// as a `StringPrimitive` host.
-pub(in crate::runtime) fn string_method_native(name: &str) -> Option<NativeFunction> {
-    match name {
-        "charAt" => Some(NativeFunction::StrCharAt),
-        "charCodeAt" => Some(NativeFunction::StrCharCodeAt),
-        "codePointAt" => Some(NativeFunction::StrCodePointAt),
-        "at" => Some(NativeFunction::StrAt),
-        "indexOf" => Some(NativeFunction::StrIndexOf),
-        "lastIndexOf" => Some(NativeFunction::StrLastIndexOf),
-        "includes" => Some(NativeFunction::StrIncludes),
-        "startsWith" => Some(NativeFunction::StrStartsWith),
-        "endsWith" => Some(NativeFunction::StrEndsWith),
-        "slice" => Some(NativeFunction::StrSlice),
-        "substring" => Some(NativeFunction::StrSubstring),
-        "padStart" => Some(NativeFunction::StrPadStart),
-        "padEnd" => Some(NativeFunction::StrPadEnd),
-        "trim" => Some(NativeFunction::StrTrim),
-        "trimStart" => Some(NativeFunction::StrTrimStart),
-        "trimEnd" => Some(NativeFunction::StrTrimEnd),
-        "repeat" => Some(NativeFunction::StrRepeat),
-        "localeCompare" => Some(NativeFunction::StrLocaleCompare),
-        "split" => Some(NativeFunction::StrSplit),
-        "replace" => Some(NativeFunction::StrReplace),
-        "replaceAll" => Some(NativeFunction::StrReplaceAll),
-        "match" => Some(NativeFunction::StrMatch),
-        "matchAll" => Some(NativeFunction::StrMatchAll),
-        "search" => Some(NativeFunction::StrSearch),
-        "concat" => Some(NativeFunction::StrConcat),
-        "toString" | "valueOf" => Some(NativeFunction::StrToString),
-        _ => None,
-    }
-}
-
 /// Whether the native is a `String.prototype` method whose receiver may be a
 /// primitive string that needs a transient wrapper.
 #[allow(dead_code, reason = "retained for potential future use")]
@@ -530,6 +620,7 @@ pub(in crate::runtime) fn is_string_native(function: NativeFunction) -> bool {
             | NativeFunction::StrToLowerCase
             | NativeFunction::StrToUpperCase
             | NativeFunction::StrTrim
+            | NativeFunction::StrNormalize
             | NativeFunction::StrSplit
             | NativeFunction::StrReplace
             | NativeFunction::StrMatch
@@ -541,24 +632,20 @@ pub(in crate::runtime) fn is_string_native(function: NativeFunction) -> bool {
 }
 
 impl JsRuntime {
-    /// The `this` value a `@@replace` or `@@split` delegate receives. ECMA-262
-    /// passes `O` as the caller gave it, so a plain object arrives as itself. A
-    /// string receiver arrives here as a wrapper, which cannot be told from a
-    /// `String` object, so it is handed over as its text: the primitive that a
-    /// method call on a string receives.
+    /// Pass symbol-protocol delegates the original `RequireObjectCoercible`
+    /// receiver. Explicit wrappers retain identity and are not converted first.
     pub(in crate::runtime) fn delegate_this(&self, receiver: ObjectId) -> JsValue {
-        match self.realm.host(receiver) {
-            Some(ObjectHost::StringPrimitive(text)) => JsValue::String(text),
-            _ => JsValue::Object(receiver),
-        }
+        self.primitive_receiver
+            .clone()
+            .unwrap_or(JsValue::Object(receiver))
     }
 
     /// Resolve the string a `%String.prototype%` method operates on:
     /// `ToString(this)` after `RequireObjectCoercible` (ECMA-262 22.1.3 step 1-2).
     /// A nullish receiver never reaches here, because the native call path
-    /// refuses it first (see `NativeFunction::requires_coercible_this`). A string
-    /// wrapper answers from its host; anything else runs `ToPrimitive` with the
-    /// string hint, so a user `toString` supplies the text.
+    /// refuses it first (see `NativeFunction::requires_coercible_this`).
+    /// Actual objects, including String wrappers, run `ToPrimitive` with the
+    /// string hint, so their own or inherited conversion hooks are observable.
     pub(in crate::runtime) fn require_string_receiver(
         &mut self,
         dom: &mut Dom,
@@ -572,9 +659,6 @@ impl JsRuntime {
                 )),
                 other => Ok(other.to_js_string()),
             };
-        }
-        if let Some(ObjectHost::StringPrimitive(text)) = self.realm.host(receiver) {
-            return Ok(text);
         }
         self.to_string_coerced(dom, &JsValue::Object(receiver))
     }
@@ -1255,13 +1339,13 @@ impl JsRuntime {
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let text = self.require_string_receiver(dom, receiver)?;
         let regexp = arguments.first().cloned().unwrap_or(JsValue::Undefined);
         if !matches!(regexp, JsValue::Undefined | JsValue::Null)
             && let Some(matcher) = self.symbol_method_of(dom, &regexp, "@@match")?
         {
-            return self.call_with_this(dom, matcher, &[JsValue::String(text)], regexp);
+            return self.call_with_this(dom, matcher, &[self.delegate_this(receiver)], regexp);
         }
+        let text = self.require_string_receiver(dom, receiver)?;
         let rx = self.regexp_create(dom, &regexp, "")?;
         self.invoke_symbol(dom, rx, "@@match", &[JsValue::String(text)])
     }
@@ -1273,7 +1357,6 @@ impl JsRuntime {
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let text = self.require_string_receiver(dom, receiver)?;
         let regexp = arguments.first().cloned().unwrap_or(JsValue::Undefined);
         if !matches!(regexp, JsValue::Undefined | JsValue::Null) {
             if let JsValue::Object(object) = regexp
@@ -1291,9 +1374,10 @@ impl JsRuntime {
                 }
             }
             if let Some(matcher) = self.symbol_method_of(dom, &regexp, "@@matchAll")? {
-                return self.call_with_this(dom, matcher, &[JsValue::String(text)], regexp);
+                return self.call_with_this(dom, matcher, &[self.delegate_this(receiver)], regexp);
             }
         }
+        let text = self.require_string_receiver(dom, receiver)?;
         let rx = self.regexp_create(dom, &regexp, "g")?;
         self.invoke_symbol(dom, rx, "@@matchAll", &[JsValue::String(text)])
     }
@@ -1306,13 +1390,13 @@ impl JsRuntime {
         receiver: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let text = self.require_string_receiver(dom, receiver)?;
         let regexp = arguments.first().cloned().unwrap_or(JsValue::Undefined);
         if !matches!(regexp, JsValue::Undefined | JsValue::Null)
             && let Some(searcher) = self.symbol_method_of(dom, &regexp, "@@search")?
         {
-            return self.call_with_this(dom, searcher, &[JsValue::String(text)], regexp);
+            return self.call_with_this(dom, searcher, &[self.delegate_this(receiver)], regexp);
         }
+        let text = self.require_string_receiver(dom, receiver)?;
         let rx = self.regexp_create(dom, &regexp, "")?;
         self.invoke_symbol(dom, rx, "@@search", &[JsValue::String(text)])
     }
@@ -2315,6 +2399,86 @@ mod tests {
         assert!(caught("'a'.indexOf(Symbol())").starts_with("TypeError: "));
         assert!(caught("'a'.concat(Symbol())").starts_with("TypeError: "));
         assert!(caught("String.prototype.replace.call(Symbol())").starts_with("TypeError: "));
+    }
+
+    #[test]
+    fn boxed_string_uses_genuine_prototype_and_coercion_hooks() {
+        assert_eq!(
+            run("Object.prototype.toString.call(String.prototype)"),
+            "[object String]"
+        );
+        assert_eq!(run("String.prototype.valueOf()"), "");
+        assert_eq!(run("String.prototype.length"), "0");
+        assert_eq!(
+            run("let s=new String('x'); delete String.prototype.toString; s.toString()"),
+            "[object String]"
+        );
+        assert_eq!(
+            run("let s=new String('x'); Object.setPrototypeOf(s,null); typeof s.charAt"),
+            "undefined"
+        );
+        assert_eq!(
+            run("let s=new String('x'); String.prototype[5]='z'; s[5]"),
+            "z"
+        );
+        assert_eq!(
+            run("let s=new String('x'); s.toString=()=> 'e\\u0301'; s.normalize()"),
+            "é"
+        );
+        assert_eq!(
+            run("let s=new String('x'); s[Symbol.toPrimitive]=()=> 'AbC'; s.toLowerCase()"),
+            "abc"
+        );
+    }
+
+    #[test]
+    fn string_symbol_delegates_preserve_original_receiver_and_order() {
+        for (name, symbol, extra) in [
+            ("replace", "replace", ", 'x'"),
+            ("replaceAll", "replace", ", 'x'"),
+            ("split", "split", ", 2"),
+            ("match", "match", ""),
+            ("matchAll", "matchAll", ""),
+            ("search", "search", ""),
+        ] {
+            let source = format!(
+                "let s=new String('x'); s.toString=()=>{{throw Error('must not coerce')}}; let r={{[Symbol.{symbol}](v){{return v===s}}}}; s.{name}(r{extra})"
+            );
+            assert_eq!(run(&source), "true", "{name}");
+            let source = format!(
+                "let r={{[Symbol.{symbol}](v){{return typeof v==='string'&&v==='x'}}}}; 'x'.{name}(r{extra})"
+            );
+            assert_eq!(run(&source), "true", "{name}");
+        }
+    }
+
+    #[test]
+    fn normalize_uses_real_unicode_forms_and_preserves_lone_surrogates() {
+        assert_eq!(units_of("'e\\u0301'.normalize()"), "00e9");
+        assert_eq!(units_of("'\\u00e9'.normalize('NFD')"), "0065 0301");
+        assert_eq!(run("'\\ufb01'.normalize('NFKC')"), "fi");
+        assert_eq!(run("'\\ufb01'.normalize('NFKD')"), "fi");
+        assert_eq!(
+            units_of("'\\ud800e\\u0301\\udc00'.normalize()"),
+            "d800 00e9 dc00"
+        );
+        assert_eq!(units_of("'\\ud83d\\ude00'.normalize()"), "d83d de00");
+        assert_eq!(run("String.prototype.normalize.length"), "0");
+        assert_eq!(run("String.prototype.normalize.name"), "normalize");
+        assert_eq!(run("'abc'.normalize(undefined) === 'abc'"), "true");
+        assert!(caught("'x'.normalize('nfc')").starts_with("RangeError: "));
+        assert!(caught("'x'.normalize(Symbol())").starts_with("TypeError: "));
+        assert!(caught("String.prototype.normalize.call(null)").starts_with("TypeError: "));
+        assert_eq!(
+            run(
+                "let l=[]; String.prototype.normalize.call({toString(){l.push('this');return 'x'}},{toString(){l.push('form');return 'NFC'}}); l.join(',')"
+            ),
+            "this,form"
+        );
+        assert_eq!(
+            run("let s=new String('x'); s.toString=()=> 'e\\u0301'; s.normalize()"),
+            "é"
+        );
     }
 
     #[test]

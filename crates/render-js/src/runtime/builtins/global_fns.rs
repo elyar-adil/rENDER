@@ -468,6 +468,7 @@ impl JsRuntime {
             | NativeFunction::StrTrimEnd
             | NativeFunction::StrRepeat
             | NativeFunction::StrLocaleCompare
+            | NativeFunction::StrNormalize
             | NativeFunction::StrReplaceAll
             | NativeFunction::StrIsWellFormed
             | NativeFunction::StrToWellFormed
