@@ -124,7 +124,7 @@ pub(super) struct ModuleRecord {
     resolutions: BTreeMap<String, String>,
     status: Status,
     /// [[`EvaluationError`]]: the error the evaluation of this module completed with.
-    evaluation_error: Option<JsError>,
+    pub(super) evaluation_error: Option<JsError>,
     dfs_index: usize,
     dfs_ancestor_index: usize,
     /// [[`CycleRoot`]]: the module whose evaluation completes this module's strongly connected component.
@@ -343,6 +343,7 @@ impl JsRuntime {
     /// completed with. An asynchronous failure is reported by
     /// [`Self::module_evaluation_error`] once the job queue has drained.
     pub fn evaluate_module(&mut self, dom: &mut Dom, key: &str) -> Result<ScriptOutcome, JsError> {
+        self.last_escaped_error = None;
         self.ensure_prelude(dom);
         let from_revision = dom.revision();
         self.transient_roots.clear();
@@ -369,7 +370,9 @@ impl JsRuntime {
         self.environment = saved;
         self.resume_scopes(suspended);
         if let Err(error) = &result {
+            self.remember_escaped_error(error);
             self.report_uncaught_error(dom, error);
+            self.remember_escaped_error(error);
         }
         result?;
         self.queue_mutation_deliveries(dom);

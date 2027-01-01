@@ -1350,9 +1350,30 @@ fn run_variant_inner(
     let script = match CompiledScript::compile(&program, &RuntimeLimits::default()) {
         Ok(script) => script,
         Err(error) => {
-            return classify_result(relative_path, variant, metadata, Err::<(), JsError>(error));
+            return classify_result(
+                relative_path,
+                variant,
+                metadata,
+                "parse",
+                None,
+                Err::<(), JsError>(error),
+            );
         }
     };
+    if metadata
+        .negative
+        .as_ref()
+        .is_some_and(|expected| expected.phase == "parse")
+    {
+        return classify_result(
+            relative_path,
+            variant,
+            metadata,
+            "parse",
+            None,
+            Ok::<(), JsError>(()),
+        );
+    }
 
     let mut document = parse_document("<!doctype html><p>test262</p>");
     let mut runtime = test_runtime(&document.dom, relative_path);
@@ -1373,6 +1394,8 @@ fn run_variant_inner(
         relative_path,
         variant,
         metadata,
+        "runtime",
+        Some((&mut runtime, &mut document.dom)),
         result.map(|outcome| outcome.value),
     )
 }
@@ -1409,9 +1432,30 @@ fn run_async_variant(
     let script = match CompiledScript::compile(&program, &RuntimeLimits::default()) {
         Ok(script) => script,
         Err(error) => {
-            return classify_result(relative_path, variant, metadata, Err::<(), JsError>(error));
+            return classify_result(
+                relative_path,
+                variant,
+                metadata,
+                "parse",
+                None,
+                Err::<(), JsError>(error),
+            );
         }
     };
+    if metadata
+        .negative
+        .as_ref()
+        .is_some_and(|expected| expected.phase == "parse")
+    {
+        return classify_result(
+            relative_path,
+            variant,
+            metadata,
+            "parse",
+            None,
+            Ok::<(), JsError>(()),
+        );
+    }
 
     let mut document = parse_document("<!doctype html><p>test262</p>");
     let mut runtime = test_runtime(&document.dom, relative_path);
@@ -1433,21 +1477,45 @@ fn run_async_variant(
     if let Err(detail) = install_harness(&mut runtime, &mut document.dom, &includes) {
         return fail(detail);
     }
-    if let Err(error) = runtime.execute_compiled(&mut document.dom, &script) {
+    // Both stages may expose an uncaught runtime exception. Keep the
+    // actual runtime for type inspection and distinguish positive diagnostics
+    // from synchronous script execution versus a queued job.
+    let failure = match runtime.execute_compiled(&mut document.dom, &script) {
+        Err(error) => Some((error, "")),
+        Ok(_) => {
+            test262_agent::pump_jobs(&mut runtime, &mut document.dom, printed_async_completion)
+                .err()
+                .map(|error| (error, " in a queued job"))
+        }
+    };
+    if let Some((error, context)) = failure {
+        if metadata.negative.is_some() {
+            return classify_result(
+                relative_path,
+                variant,
+                metadata,
+                "runtime",
+                Some((&mut runtime, &mut document.dom)),
+                Err::<(), JsError>(error),
+            );
+        }
         return fail(format!(
-            "unexpected {:?}: {}",
+            "unexpected {:?}{context}: {}",
             error.kind(),
             error.message()
         ));
     }
-    if let Err(error) =
-        test262_agent::pump_jobs(&mut runtime, &mut document.dom, printed_async_completion)
-    {
-        return fail(format!(
-            "unexpected {:?} in a queued job: {}",
-            error.kind(),
-            error.message()
-        ));
+    if metadata.negative.is_some() {
+        // `$DONE` reports the outcome of an async test, not an independently
+        // typed uncaught exception. Never reinterpret that text as a negative pass.
+        return classify_result(
+            relative_path,
+            variant,
+            metadata,
+            "runtime",
+            Some((&mut runtime, &mut document.dom)),
+            Ok::<(), JsError>(()),
+        );
     }
     async_completion(&mut runtime, &mut document.dom, relative_path, variant)
 }
@@ -1663,6 +1731,8 @@ fn classify_result<T>(
     relative_path: &str,
     variant: &str,
     metadata: &Metadata,
+    stage: &str,
+    runtime: Option<(&mut JsRuntime, &mut render_core::dom::Dom)>,
     result: Result<T, JsError>,
 ) -> ResultRecord {
     let (conforms, detail) = match (&metadata.negative, result) {
@@ -1672,31 +1742,41 @@ fn classify_result<T>(
             format!("unexpected {:?}: {}", error.kind(), error.message()),
         ),
         (Some(expected), Err(error)) => {
-            let matches_expected = negative_matches(expected, &error);
+            let actual_type = actual_error_type(stage, runtime, &error);
+            let matches_expected = negative_matches(expected, stage, actual_type.as_deref());
             let detail = if matches_expected {
                 format!(
-                    "matched negative {}:{} (actual {:?})",
-                    expected.phase,
-                    expected.error_type,
-                    error.kind()
-                )
-            } else {
-                format!(
-                    "negative mismatch expected {}:{} but got {:?}: {}",
+                    "matched negative {}:{} (actual {:?}, constructor {})",
                     expected.phase,
                     expected.error_type,
                     error.kind(),
-                    error.message()
+                    actual_type.as_deref().unwrap_or("<unavailable>")
+                )
+            } else {
+                format!(
+                    "negative mismatch expected {}:{} but got {stage} {:?}: {} (constructor {})",
+                    expected.phase,
+                    expected.error_type,
+                    error.kind(),
+                    error.message(),
+                    actual_type.as_deref().unwrap_or("<unavailable>")
                 )
             };
             (matches_expected, detail)
         }
         (Some(expected), Ok(_)) => (
             false,
-            format!(
-                "negative expected {}:{} but script completed",
-                expected.phase, expected.error_type
-            ),
+            if stage == "parse" {
+                format!(
+                    "negative expected {}:{} but compilation succeeded; script was not evaluated",
+                    expected.phase, expected.error_type
+                )
+            } else {
+                format!(
+                    "negative expected {}:{} but script completed",
+                    expected.phase, expected.error_type
+                )
+            },
         ),
     };
     ResultRecord {
@@ -1707,19 +1787,35 @@ fn classify_result<T>(
     }
 }
 
-fn negative_matches(expected: &NegativeExpectation, error: &JsError) -> bool {
-    let actual_type = match error.kind() {
-        JsErrorKind::Syntax => "SyntaxError",
-        JsErrorKind::Reference => "ReferenceError",
-        JsErrorKind::Type => "TypeError",
-        JsErrorKind::Dom | JsErrorKind::ResourceLimit | JsErrorKind::Throw => "Error",
-    };
-    let actual_phase = if error.kind() == JsErrorKind::Syntax {
-        "parse"
-    } else {
-        "runtime"
-    };
-    expected.phase == actual_phase && expected.error_type == actual_type
+/// Test262 INTERPRETING.md defines parse as parsing and static early-error
+/// checking, resolution as module loading/linking, and runtime as evaluation.
+/// `SyntaxError` is a kind of exception, not evidence of the phase that threw it.
+fn negative_matches(
+    expected: &NegativeExpectation,
+    stage: &str,
+    actual_type: Option<&str>,
+) -> bool {
+    expected.phase == stage && actual_type == Some(expected.error_type.as_str())
+}
+
+/// Native parser/linker errors are typed before an execution realm exists.
+/// Runtime errors must instead expose the constructor name of the actual
+/// thrown JS value. Neither a message nor a host resource abort is a type.
+fn actual_error_type(
+    stage: &str,
+    runtime: Option<(&mut JsRuntime, &mut render_core::dom::Dom)>,
+    error: &JsError,
+) -> Option<String> {
+    if stage == "runtime" {
+        let (runtime, dom) = runtime?;
+        return runtime.error_constructor_name(dom, error);
+    }
+    match error.kind() {
+        JsErrorKind::Syntax => Some("SyntaxError".to_owned()),
+        JsErrorKind::Reference => Some("ReferenceError".to_owned()),
+        JsErrorKind::Type => Some("TypeError".to_owned()),
+        JsErrorKind::Dom | JsErrorKind::ResourceLimit | JsErrorKind::Throw => None,
+    }
 }
 
 /// A module test (test262 INTERPRETING.md, `module` flag): the file is the
@@ -1735,13 +1831,21 @@ fn run_module_test(path: &str, source: &str, metadata: &Metadata) -> Vec<ResultR
             let expected = metadata.negative.as_ref().expect("negative metadata");
             let (status, detail) =
                 match CompiledScript::compile_module(source, &RuntimeLimits::default()) {
-                    Err(error) if negative_matches(expected, &error) => (
-                        Status::Pass,
-                        format!(
-                            "matched negative {}:{}",
-                            expected.phase, expected.error_type
-                        ),
-                    ),
+                    Err(error)
+                        if negative_matches(
+                            expected,
+                            "parse",
+                            actual_error_type("parse", None, &error).as_deref(),
+                        ) =>
+                    {
+                        (
+                            Status::Pass,
+                            format!(
+                                "matched negative {}:{}",
+                                expected.phase, expected.error_type
+                            ),
+                        )
+                    }
                     Err(error) => (
                         Status::Fail,
                         format!(
@@ -1821,17 +1925,6 @@ impl ModuleLoader for Test262ModuleLoader {
     }
 }
 
-/// Whether an error is the one a negative expectation names, at the stage it occurred.
-fn module_error_matches(expected: &NegativeExpectation, stage: &str, error: &JsError) -> bool {
-    let actual_type = match error.kind() {
-        JsErrorKind::Syntax => "SyntaxError",
-        JsErrorKind::Reference => "ReferenceError",
-        JsErrorKind::Type => "TypeError",
-        JsErrorKind::Dom | JsErrorKind::ResourceLimit | JsErrorKind::Throw => "Error",
-    };
-    expected.phase == stage && expected.error_type == actual_type
-}
-
 /// Run a module test's stages in order and judge the first outcome against the
 /// test's negative expectation, if any.
 #[allow(clippy::too_many_lines)]
@@ -1909,22 +2002,28 @@ fn run_module_variant(relative_path: &str, source: &str, metadata: &Metadata) ->
         },
     };
     if let Some((stage, error)) = stage_error {
+        let actual_type = metadata.negative.as_ref().and_then(|_| {
+            actual_error_type(stage, Some((&mut runtime, &mut document.dom)), &error)
+        });
         return match &metadata.negative {
-            Some(expected) if module_error_matches(expected, stage, &error) => ResultRecord {
-                path: relative_path.to_owned(),
-                variant: variant.to_owned(),
-                status: Status::Pass,
-                detail: format!(
-                    "matched negative {}:{}",
-                    expected.phase, expected.error_type
-                ),
-            },
+            Some(expected) if negative_matches(expected, stage, actual_type.as_deref()) => {
+                ResultRecord {
+                    path: relative_path.to_owned(),
+                    variant: variant.to_owned(),
+                    status: Status::Pass,
+                    detail: format!(
+                        "matched negative {}:{}",
+                        expected.phase, expected.error_type
+                    ),
+                }
+            }
             Some(expected) => fail(format!(
-                "negative mismatch expected {}:{} but got {stage} {:?}: {}",
+                "negative mismatch expected {}:{} but got {stage} {:?}: {} (constructor {})",
                 expected.phase,
                 expected.error_type,
                 error.kind(),
-                error.message()
+                error.message(),
+                actual_type.as_deref().unwrap_or("<unavailable>")
             )),
             None => fail(format!(
                 "unexpected {stage} {:?}: {}",
@@ -2409,7 +2508,10 @@ language	88	2	0	1	200
 
     use render_core::js::{CompiledScript, RuntimeLimits};
 
-    use super::{Status, parse_metadata, path_matches_prefix, run_variant};
+    use super::{
+        NegativeExpectation, Status, negative_matches, parse_metadata, path_matches_prefix,
+        run_variant,
+    };
 
     #[test]
     fn path_prefix_filter_respects_directory_boundaries() {
@@ -2480,6 +2582,141 @@ language	88	2	0	1	200
         );
         assert_eq!(record.status, Status::Pass);
         assert!(record.detail.contains("matched negative parse:SyntaxError"));
+    }
+
+    #[test]
+    fn runtime_syntax_error_is_not_a_parse_error() {
+        let runtime = parse_metadata(
+            "/*---\nflags: [raw]\nnegative:\n  phase: runtime\n  type: SyntaxError\n---*/",
+        )
+        .unwrap();
+        let parse = parse_metadata(
+            "/*---\nflags: [raw]\nnegative:\n  phase: parse\n  type: SyntaxError\n---*/",
+        )
+        .unwrap();
+        // A restricted global lexical name compiles. The runtime global
+        // declaration instantiation rejects it before executing statements.
+        let source = "let undefined;";
+        CompiledScript::compile(source, &RuntimeLimits::default())
+            .expect("the script is syntactically valid");
+        let record = run_variant(
+            "synthetic/runtime-syntax.js",
+            source,
+            &runtime,
+            "raw",
+            false,
+        );
+        assert_eq!(record.status, Status::Pass);
+        assert!(
+            record
+                .detail
+                .contains("matched negative runtime:SyntaxError")
+        );
+        let record = run_variant(
+            "synthetic/parse-negative-runtime-syntax.js",
+            source,
+            &parse,
+            "raw",
+            false,
+        );
+        assert_eq!(record.status, Status::Fail);
+        assert!(
+            record
+                .detail
+                .contains("compilation succeeded; script was not evaluated")
+        );
+        // A true parse/early error cannot satisfy a runtime expectation either.
+        let source = "var = ;";
+        let record = run_variant(
+            "synthetic/runtime-negative-parse-syntax.js",
+            source,
+            &runtime,
+            "raw",
+            false,
+        );
+        assert_eq!(record.status, Status::Fail);
+        assert!(record.detail.contains("got parse Syntax"));
+    }
+
+    #[test]
+    fn negative_phase_match_keeps_type_and_phase_independent() {
+        let runtime = NegativeExpectation {
+            phase: "runtime".to_owned(),
+            error_type: "SyntaxError".to_owned(),
+        };
+        let parse = NegativeExpectation {
+            phase: "parse".to_owned(),
+            error_type: "SyntaxError".to_owned(),
+        };
+        let error = CompiledScript::compile("var = ;", &RuntimeLimits::default())
+            .expect_err("invalid declaration must fail compilation");
+        let actual = super::actual_error_type("parse", None, &error);
+        assert!(negative_matches(&runtime, "runtime", actual.as_deref()));
+        assert!(!negative_matches(&runtime, "parse", actual.as_deref()));
+        assert!(negative_matches(&parse, "parse", actual.as_deref()));
+        assert!(!negative_matches(&parse, "runtime", actual.as_deref()));
+        assert!(!negative_matches(&runtime, "runtime", Some("TypeError")));
+        assert!(!negative_matches(&runtime, "resolution", actual.as_deref()));
+    }
+
+    #[test]
+    fn negative_runtime_classifier_uses_thrown_constructor_not_message_or_kind() {
+        for (source, expected_type, status) in [
+            (
+                "throw new RangeError('TypeError')",
+                "RangeError",
+                Status::Pass,
+            ),
+            (
+                "throw new RangeError('TypeError')",
+                "TypeError",
+                Status::Fail,
+            ),
+            ("throw new TypeError('other')", "Error", Status::Fail),
+            ("throw 'Error'", "Error", Status::Fail),
+            ("throw {name:'RangeError'}", "RangeError", Status::Fail),
+            (
+                "throw {constructor:{name:'RangeError'}}",
+                "RangeError",
+                Status::Fail,
+            ),
+            (
+                "throw {get constructor(){throw new RangeError()}}",
+                "RangeError",
+                Status::Fail,
+            ),
+            (
+                "throw new Proxy({}, {get(t,k){return k==='constructor'?EvalError:undefined}})",
+                "EvalError",
+                Status::Pass,
+            ),
+            (
+                "function LocalError(){}; throw new LocalError()",
+                "LocalError",
+                Status::Pass,
+            ),
+        ] {
+            let metadata = parse_metadata(&format!(
+                "/*---\nflags: [raw]\nnegative:\n  phase: runtime\n  type: {expected_type}\n---*/"
+            ))
+            .unwrap();
+            let record = run_variant(
+                "synthetic/runtime-constructor.js",
+                source,
+                &metadata,
+                "raw",
+                false,
+            );
+            assert_eq!(record.status, status, "{source}: {}", record.detail);
+        }
+        assert!(!negative_matches(
+            &NegativeExpectation {
+                phase: "runtime".to_owned(),
+                error_type: "Error".to_owned()
+            },
+            "runtime",
+            None,
+        ));
     }
 
     #[test]

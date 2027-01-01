@@ -450,6 +450,9 @@ pub struct JsRuntime {
     /// collector treats them as roots so a collection triggered by a later
     /// allocation in the same builtin cannot tombstone a live wrapper.
     transient_roots: Vec<ObjectId>,
+    /// An exception returned to the embedding remains inspectable until the
+    /// next script or microtask execution (even if the host collects first).
+    last_escaped_error: Option<ObjectId>,
     /// Byte offsets where each source line starts, for error positioning.
     source_line_starts: Vec<usize>,
     /// The URL of the classic script that [`Self::execute_with_filename`] is
@@ -721,6 +724,7 @@ impl JsRuntime {
             global_symbol_registry: BTreeMap::new(),
             call_stack: Vec::new(),
             transient_roots: Vec::new(),
+            last_escaped_error: None,
             source_line_starts: Vec::new(),
             parser_script_owners: Vec::new(),
             active_script_kinds: Vec::new(),
@@ -1819,6 +1823,7 @@ impl JsRuntime {
         dom: &mut Dom,
         microtask: JsMicrotask,
     ) -> Result<JsValue, JsError> {
+        self.last_escaped_error = None;
         self.steps_remaining = self.limits.max_execution_steps;
         self.calls_active = 0;
         self.dom_nodes_created = 0;
@@ -1868,12 +1873,14 @@ impl JsRuntime {
         match outcome {
             Ok(value) => Ok(value),
             Err(error) => {
+                self.remember_escaped_error(&error);
                 // An exception escaping a microtask callback is an uncaught
                 // runtime failure, so it fires the same window `error` event
                 // a failing classic script does.
                 if error.kind() != JsErrorKind::ResourceLimit {
                     self.report_uncaught_error(dom, &error);
                 }
+                self.remember_escaped_error(&error);
                 Err(error)
             }
         }
@@ -2009,6 +2016,7 @@ impl JsRuntime {
     /// Returns a typed syntax/runtime/DOM/resource-limit error. Unsupported
     /// syntax is never silently ignored.
     pub fn execute(&mut self, dom: &mut Dom, source: &str) -> Result<ScriptOutcome, JsError> {
+        self.last_escaped_error = None;
         self.ensure_prelude(dom);
         self.source_line_starts = build_line_starts(source);
         let script = match super::CompiledScript::compile(source, &self.limits) {
@@ -2044,6 +2052,53 @@ impl JsRuntime {
         let outcome = self.execute(dom, source);
         self.script_filename = None;
         outcome
+    }
+
+    fn remember_escaped_error(&mut self, error: &JsError) {
+        self.last_escaped_error = match error.thrown_value() {
+            Some(JsValue::Object(object)) => Some(*object),
+            _ => None,
+        };
+    }
+
+    /// Inspect the actual constructor name of an exception that escaped a
+    /// script, module, or microtask. This is an explicit host operation, not
+    /// part of evaluating or throwing the exception: `constructor` and `name`
+    /// are ordinary observable JavaScript property accesses.
+    ///
+    /// The exception returned by the latest execution remains rooted until
+    /// the next execution. A non-object exception, an inaccessible name, or
+    /// an embedding resource-limit abort has no constructor name.
+    pub fn error_constructor_name(&mut self, dom: &mut Dom, error: &JsError) -> Option<String> {
+        if error.kind() == JsErrorKind::ResourceLimit {
+            return None;
+        }
+        // Inspection is a separate host operation with a fresh, bounded
+        // read budget. Restore the completed task's budget afterwards.
+        let previous_steps = self.steps_remaining;
+        self.steps_remaining = self.limits.max_execution_steps;
+        let name = match self.error_to_thrown_value(error) {
+            Ok(JsValue::Object(object)) if self.realm.object(object).is_some() => self
+                .with_transient_roots(&[object], |runtime| {
+                    let JsValue::Object(constructor) =
+                        runtime.get_member(dom, object, "constructor").ok()?
+                    else {
+                        return None;
+                    };
+                    if !runtime.is_constructor(constructor) {
+                        return None;
+                    }
+                    runtime.with_transient_roots(&[constructor], |runtime| {
+                        match runtime.get_member(dom, constructor, "name").ok()? {
+                            JsValue::String(name) => Some(name.to_lossy()),
+                            _ => None,
+                        }
+                    })
+                }),
+            _ => None,
+        };
+        self.steps_remaining = previous_steps;
+        name
     }
 
     /// The `message` property of a thrown object, when it is a string.
@@ -2200,6 +2255,7 @@ impl JsRuntime {
         dom: &mut Dom,
         script: &super::CompiledScript,
     ) -> Result<ScriptOutcome, JsError> {
+        self.last_escaped_error = None;
         self.ensure_prelude(dom);
         self.numeric_vm_stats = numeric_vm::Stats::default();
         self.source_line_starts = build_line_starts(script.source());
@@ -2227,7 +2283,9 @@ impl JsRuntime {
         let outcome =
             self.run_compiled_script(dom, &script.statements, script.is_strict(), from_revision);
         if let Err(error) = &outcome {
+            self.remember_escaped_error(error);
             self.report_uncaught_error(dom, error);
+            self.remember_escaped_error(error);
         }
         self.script_filename = previous_filename;
         self.sync_nested_contexts(dom);

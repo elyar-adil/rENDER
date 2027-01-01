@@ -594,6 +594,9 @@ impl JsRuntime {
         for root in &self.transient_roots {
             mark_object(self, &mut marked, &mut work, *root);
         }
+        if let Some(error) = self.last_escaped_error {
+            mark_object(self, &mut marked, &mut work, error);
+        }
         for listeners in self.event_listeners.values().flat_map(listener_values) {
             mark_object(self, &mut marked, &mut work, *listeners);
         }
@@ -741,6 +744,13 @@ impl JsRuntime {
             );
             if let Some(namespace) = record.namespace {
                 mark_object(self, &mut marked, &mut work, namespace);
+            }
+            if let Some(value) = record
+                .evaluation_error
+                .as_ref()
+                .and_then(JsError::thrown_value)
+            {
+                mark_value(self, &mut marked, &mut work, value);
             }
             if let Some(promise) = record.top_level_capability {
                 mark_promise(self, &mut marked, &mut work, promise);
@@ -936,7 +946,7 @@ impl JsRuntime {
 
 #[cfg(test)]
 mod tests {
-    use super::{JsRuntime, JsValue};
+    use super::{BTreeMap, JsError, JsRuntime, JsValue};
     use render_html::parse_document;
 
     #[test]
@@ -1035,6 +1045,88 @@ mod tests {
         assert_eq!(
             result.value,
             JsValue::String("9,10,2,11,11,11,abc,13,14,15".into())
+        );
+    }
+
+    #[test]
+    fn escaped_exception_constructor_lookup_is_real_and_rooted_until_next_execution() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        let error = runtime
+            .execute(
+                &mut dom,
+                r"
+            var reads = 0;
+            throw new Proxy({}, {get(target, name) {
+                if (name === 'constructor') {
+                    reads++;
+                    const constructor = function Sentinel() {};
+                    Object.defineProperty(constructor, 'name', {get() { reads++; return 'Sentinel'; }});
+                    return constructor;
+                }
+            }});
+        ",
+            )
+            .expect_err("explicit thrown proxy");
+        let Some(JsValue::Object(object)) = error.thrown_value() else {
+            panic!("thrown object");
+        };
+        // No constructor read while reporting the exception to the host.
+        assert_eq!(runtime.realm.global("reads"), Some(JsValue::Number(0.0)));
+        runtime.collect_garbage();
+        assert!(runtime.realm.object(*object).is_some());
+        assert_eq!(
+            runtime.error_constructor_name(&mut dom, &error).as_deref(),
+            Some("Sentinel")
+        );
+        assert_eq!(runtime.realm.global("reads"), Some(JsValue::Number(2.0)));
+        runtime.execute(&mut dom, "0;").unwrap();
+        runtime.collect_garbage();
+        assert!(runtime.realm.object(*object).is_none());
+
+        let error = runtime
+            .execute(&mut dom, "throw new RangeError('wrong')")
+            .unwrap_err();
+        assert_eq!(
+            runtime.error_constructor_name(&mut dom, &error).as_deref(),
+            Some("RangeError")
+        );
+        let error = runtime.execute(&mut dom, "throw 42").unwrap_err();
+        assert_eq!(runtime.error_constructor_name(&mut dom, &error), None);
+        let error = runtime
+            .execute(&mut dom, "throw {get constructor() { throw 1; }}")
+            .unwrap_err();
+        assert_eq!(runtime.error_constructor_name(&mut dom, &error), None);
+        assert_eq!(
+            runtime.error_constructor_name(&mut dom, &JsError::resource("host aborted")),
+            None
+        );
+    }
+
+    #[test]
+    fn module_evaluation_error_retains_original_thrown_object_across_collection() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        let script = crate::CompiledScript::compile_module(
+            "throw new EvalError('module failed');",
+            &crate::RuntimeLimits::default(),
+        )
+        .unwrap();
+        runtime
+            .declare_module("failed", &script, BTreeMap::new())
+            .unwrap();
+        let error = runtime.evaluate_module(&mut dom, "failed").unwrap_err();
+        let Some(JsValue::Object(object)) = error.thrown_value() else {
+            panic!("module threw an object");
+        };
+        runtime.execute(&mut dom, "0;").unwrap();
+        runtime.collect_garbage();
+        assert!(runtime.realm.object(*object).is_some());
+        let cached = runtime.module_evaluation_error("failed").unwrap();
+        assert_eq!(cached.thrown_value(), error.thrown_value());
+        assert_eq!(
+            runtime.error_constructor_name(&mut dom, &cached).as_deref(),
+            Some("EvalError")
         );
     }
 
