@@ -87,7 +87,7 @@ mod numeric_vm;
 mod range_tests;
 #[cfg(test)]
 mod tagged_template_tests;
-pub use module::{DynamicModuleUnit, ModuleLoader, PendingModuleLoad};
+pub use module::{DynamicModuleUnit, InlineModuleSource, ModuleLoader, PendingModuleLoad};
 mod named_access;
 mod nested;
 pub use nested::{DocumentLoader, NestedScriptAudit, NestedScriptAuditRecord};
@@ -402,6 +402,8 @@ pub struct JsRuntime {
     pending_module_loads: Vec<PendingModuleLoad>,
     /// Import id -> promise/object/phase, kept until the load settles.
     pending_module_imports: BTreeMap<u64, module::PendingModuleImportState>,
+    /// Parser-inserted child module graphs, separate from import promises.
+    pending_frame_modules: BTreeMap<u64, nested::FrameModuleScript>,
     /// Import id -> promise object the GC must keep alive until settle.
     pending_module_targets: BTreeMap<u64, ObjectId>,
     next_module_load_id: u64,
@@ -711,6 +713,7 @@ impl JsRuntime {
             next_fetch_id: 1,
             pending_module_loads: Vec::new(),
             pending_module_imports: BTreeMap::new(),
+            pending_frame_modules: BTreeMap::new(),
             pending_module_targets: BTreeMap::new(),
             next_module_load_id: 1,
             regexes: RegexTable::default(),

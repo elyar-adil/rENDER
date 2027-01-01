@@ -114,6 +114,43 @@ impl ModuleGraph {
         );
     }
 
+    /// Compile a parser-inserted inline module without pretending its
+    /// document URL has been fetched as JavaScript. Its unique key separates
+    /// independent inline elements; its actual base URL resolves dependencies
+    /// and supplies import.meta.url.
+    pub fn add_inline_source(
+        &mut self,
+        key: &str,
+        base: Url,
+        source: &str,
+        limits: &RuntimeLimits,
+    ) {
+        match CompiledScript::compile_module(source, limits) {
+            Ok(compiled)
+                if self.reject_unhandled_attributes && compiled.has_module_import_attributes() =>
+            {
+                self.record_load_failure(format!(
+                    "inline module {key} declares unsupported import attributes"
+                ));
+            }
+            Ok(mut compiled) => {
+                compiled.set_source_name(base.as_str());
+                self.modules.insert(
+                    key.to_owned(),
+                    GraphModule {
+                        compiled,
+                        base,
+                        resolutions: BTreeMap::new(),
+                    },
+                );
+            }
+            Err(error) => self.failures.push(ModuleGraphFailure {
+                diagnostic: format!("inline module {key} failed to compile: {error}"),
+                error,
+            }),
+        }
+    }
+
     /// Resolve the specifiers of every module and return the URLs that have
     /// not been requested yet. Each URL is returned once.
     pub fn take_pending(&mut self) -> Vec<Url> {
@@ -261,6 +298,26 @@ mod tests {
 
     fn url(text: &str) -> Url {
         Url::parse(text).expect("url")
+    }
+
+    #[test]
+    fn inline_element_key_does_not_mark_its_document_url_as_fetched_module() {
+        let base = url("https://a.test/child.html");
+        let key = "https://a.test/child.html#inline-module-1";
+        let mut graph = ModuleGraph::new();
+        graph.add_inline_source(
+            key,
+            base.clone(),
+            "import './child.html'; import './dependency.js';",
+            &RuntimeLimits::default(),
+        );
+        assert_eq!(
+            graph.take_pending(),
+            [base.clone(), url("https://a.test/dependency.js")]
+        );
+        let entry = graph.entry(key).unwrap();
+        assert_eq!(entry.units[0].compiled.source_name(), Some(base.as_str()));
+        assert_eq!(entry.key, key);
     }
 
     #[test]

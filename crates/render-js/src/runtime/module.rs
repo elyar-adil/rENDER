@@ -82,6 +82,14 @@ pub struct PendingModuleLoad {
     /// The embedding must not use the parent document's import map or follow
     /// a cross-origin dependency/redirect for this request.
     pub nested_origin: Option<String>,
+    /// An inline parser-initiated module has source rather than a root fetch.
+    pub inline_module: Option<InlineModuleSource>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineModuleSource {
+    pub key: String,
+    pub source: String,
 }
 
 /// One compiled module and its specifier resolutions, handed to the runtime
@@ -224,7 +232,7 @@ impl JsRuntime {
         self.realm.set_property(
             meta,
             "url".to_owned(),
-            JsValue::String((key.to_owned()).into()),
+            JsValue::String(script.source_name().unwrap_or(key).into()),
         );
         record.bindings.insert(
             Rc::from(IMPORT_META_BINDING),
@@ -530,6 +538,7 @@ impl JsRuntime {
                 specifier,
                 attributes,
                 nested_origin,
+                inline_module: None,
             });
             self.pending_module_imports.insert(
                 id,
@@ -636,12 +645,18 @@ impl JsRuntime {
     /// Whether any dynamic import is still waiting for the embedding.
     #[must_use]
     pub fn pending_module_load_queue_empty(&self) -> bool {
-        self.pending_module_loads.is_empty() && self.pending_module_imports.is_empty()
+        self.pending_module_loads.is_empty()
+            && self.pending_module_imports.is_empty()
+            && self.pending_frame_modules.is_empty()
     }
 
     /// Is the pending request still associated with an active child (or
     /// an ordinary non-child realm)? Call before each module fetch round.
     pub fn pending_module_load_allowed(&mut self, dom: &mut Dom, id: u64) -> bool {
+        if let Some(script) = self.pending_frame_modules.get(&id).copied() {
+            return self.current_frame_module(dom, script)
+                && self.nested_module_owner_allowed(dom, script.realm);
+        }
         let Some(state) = self.pending_module_imports.get(&id) else {
             return false;
         };
@@ -669,6 +684,10 @@ impl JsRuntime {
     ) -> Result<(), JsError> {
         if !self.pending_module_load_allowed(dom, id) {
             self.reject_dynamic_import(id, "nested module import no longer has an active context");
+            return Ok(());
+        }
+        if let Some(script) = self.pending_frame_modules.remove(&id) {
+            self.resolve_frame_module(dom, script, entry_key, units);
             return Ok(());
         }
         let Some(state) = self.pending_module_imports.remove(&id) else {
@@ -711,6 +730,13 @@ impl JsRuntime {
     /// Reject with the actual error from module parsing or linking, rather
     /// than misclassifying every failure as a network TypeError.
     pub fn reject_dynamic_import_error(&mut self, id: u64, error: JsError) {
+        if let Some(script) = self.pending_frame_modules.remove(&id) {
+            self.schedule_frame_module_finished(
+                script,
+                super::nested::FrameModuleResult::Failed(error),
+            );
+            return;
+        }
         let Some(state) = self.pending_module_imports.remove(&id) else {
             return;
         };
@@ -719,6 +745,125 @@ impl JsRuntime {
             runtime.reject_promise(state.promise, &reason);
         });
         self.pending_module_targets.remove(&id);
+    }
+
+    pub(super) fn begin_frame_module(
+        &mut self,
+        dom: &mut Dom,
+        script: super::nested::FrameModuleScript,
+        url: Option<url::Url>,
+        inline_source: Option<String>,
+    ) {
+        use super::nested::FrameModuleResult;
+        let Some((_, origin)) = self
+            .with_realm(script.realm, |runtime| runtime.nested_module_scope(dom))
+            .ok()
+            .flatten()
+        else {
+            self.schedule_frame_module_finished(
+                script,
+                FrameModuleResult::Failed(JsError::type_error(
+                    "module script blocked by document policy",
+                )),
+            );
+            return;
+        };
+        let base = self.contexts[script.realm.0].base.clone();
+        let referrer = base.to_string();
+        let (specifier, inline_module) = if let Some(source) = inline_source {
+            if source.len() > self.limits.max_source_bytes {
+                self.schedule_frame_module_finished(
+                    script,
+                    FrameModuleResult::Failed(JsError::resource(
+                        "inline module exceeds script source limit",
+                    )),
+                );
+                return;
+            }
+            let key = format!("{base}#render-inline-module-{}", script.node.as_u64());
+            (referrer.clone(), Some(InlineModuleSource { key, source }))
+        } else if let Some(url) = url {
+            (url.to_string(), None)
+        } else {
+            self.schedule_frame_module_finished(
+                script,
+                FrameModuleResult::Failed(JsError::type_error("invalid module script URL")),
+            );
+            return;
+        };
+        let id = self.next_module_load_id;
+        self.next_module_load_id = self.next_module_load_id.saturating_add(1);
+        self.pending_frame_modules.insert(id, script);
+        self.pending_module_loads.push(PendingModuleLoad {
+            id,
+            referrer,
+            specifier,
+            attributes: Vec::new(),
+            nested_origin: Some(origin),
+            inline_module,
+        });
+    }
+
+    fn resolve_frame_module(
+        &mut self,
+        dom: &mut Dom,
+        script: super::nested::FrameModuleScript,
+        entry_key: &str,
+        units: &[DynamicModuleUnit],
+    ) {
+        use super::nested::FrameModuleResult;
+        let result = self.with_realm(script.realm, |runtime| {
+            let result = (|| {
+                for unit in units {
+                    if !runtime.modules().contains_key(&unit.key) {
+                        runtime.declare_module(
+                            &unit.key,
+                            &unit.compiled,
+                            unit.resolutions.clone(),
+                        )?;
+                    }
+                }
+                runtime.link_module(entry_key)?;
+                runtime.active_script_kinds.push(true);
+                let evaluation = runtime.module_evaluate(dom, entry_key);
+                runtime.active_script_kinds.pop();
+                let evaluation = evaluation?;
+                // Reporting the evaluation rejection is separate from the
+                // element's load event; top-level await may remain pending.
+                let handler = runtime.native_callable(ObjectHost::FrameModuleRejection {
+                    frame: script.frame,
+                    generation: script.generation,
+                    realm: script.realm,
+                });
+                runtime.perform_then(evaluation, None, Some(handler), None)
+            })();
+            runtime.queue_mutation_deliveries(dom);
+            result
+        });
+        self.schedule_frame_module_finished(
+            script,
+            result.map_or_else(FrameModuleResult::Failed, |()| FrameModuleResult::Evaluated),
+        );
+    }
+
+    pub(super) fn frame_module_rejection(
+        &mut self,
+        dom: &mut Dom,
+        frame: render_dom::NodeId,
+        generation: u64,
+        realm: RealmId,
+        error: JsValue,
+    ) {
+        let script = super::nested::FrameModuleScript {
+            frame,
+            generation,
+            realm,
+            node: frame,
+            external: false,
+        };
+        if self.current_frame_module(dom, script) {
+            self.report_uncaught_error(dom, &JsError::thrown(error));
+        }
     }
 
     /// `ContinueDynamicImport`'s `onLoadFulfilled` (ECMA-262 13.3.10.1): link the

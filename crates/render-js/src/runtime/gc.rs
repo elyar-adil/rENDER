@@ -215,6 +215,7 @@ pub(super) fn mark_host(
         | ObjectHost::ModuleNamespace(_)
         | ObjectHost::AsyncModuleStep { .. }
         | ObjectHost::ModuleNamespaceOf { .. }
+        | ObjectHost::FrameModuleRejection { .. }
         | ObjectHost::ShadowRealmImportFulfilled { .. }
         | ObjectHost::ShadowRealmImportRejected
         | ObjectHost::AsyncGenerator(_)
@@ -637,7 +638,17 @@ impl JsRuntime {
                 super::nested::InternalTask::PostMessage { data, .. }
                 | super::nested::InternalTask::WorkerMessage { data, .. }
                 | super::nested::InternalTask::WorkerPageMessage { data, .. } => data,
-                super::nested::InternalTask::WorkerLoad { .. }
+                super::nested::InternalTask::FrameModuleFinished {
+                    result: super::nested::FrameModuleResult::Failed(error),
+                    ..
+                } => {
+                    if let Some(value) = error.thrown_value() {
+                        mark_value(self, &mut marked, &mut work, value);
+                    }
+                    continue;
+                }
+                super::nested::InternalTask::FrameModuleFinished { .. }
+                | super::nested::InternalTask::WorkerLoad { .. }
                 | super::nested::InternalTask::LoadFrame { .. }
                 | super::nested::InternalTask::FrameLoad { .. }
                 | super::nested::InternalTask::FrameScripts { .. }

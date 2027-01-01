@@ -45,7 +45,7 @@ use render_core::import_map::ImportMap;
 use render_core::interaction::{FormEnctype, FormMethod, plan_form_submission};
 use render_core::js::{
     DocumentReadyState, DynamicModuleUnit, ElementRect, FetchCredentials, FormSubmissionRequest,
-    HistoryRequest, JsError, NestedScriptAudit, PendingFetch,
+    HistoryRequest, InlineModuleSource, JsError, NestedScriptAudit, PendingFetch,
 };
 use render_core::layout::{LayoutOptions, PhysicalSize};
 use render_core::module_graph::{ModuleGraph, module_key};
@@ -1712,7 +1712,12 @@ impl HeadlessSession {
             } else {
                 self.import_map.clone()
             };
-            let Ok(target) = map.resolve(&referrer, &load.specifier) else {
+            let target = if load.inline_module.is_some() {
+                Ok(referrer.clone())
+            } else {
+                map.resolve(&referrer, &load.specifier)
+            };
+            let Ok(target) = target else {
                 self.page.reject_dynamic_import(
                     load.id,
                     format!(
@@ -1723,8 +1728,16 @@ impl HeadlessSession {
                 self.page.drain_pending_microtasks();
                 continue;
             };
-            let entry_key = module_key(&target);
-            match self.load_module_graph(target, map, load.nested_origin.as_deref()) {
+            let entry_key = load
+                .inline_module
+                .as_ref()
+                .map_or_else(|| module_key(&target), |inline| inline.key.clone());
+            match self.load_module_graph(
+                target,
+                map,
+                load.nested_origin.as_deref(),
+                load.inline_module,
+            ) {
                 Ok(graph) => {
                     let units = graph.entry(&entry_key).map(|entry| {
                         entry
@@ -1767,6 +1780,7 @@ impl HeadlessSession {
         root: Url,
         map: ImportMap,
         nested_origin: Option<&str>,
+        inline_module: Option<InlineModuleSource>,
     ) -> Result<ModuleGraph, JsError> {
         let mut graph = ModuleGraph::new();
         graph.set_import_map(map);
@@ -1777,7 +1791,17 @@ impl HeadlessSession {
                 nested_origin,
             )
         };
-        let mut requests = vec![module_request(root).map_err(JsError::type_error)?];
+        let mut requests = if let Some(inline) = inline_module {
+            graph.add_inline_source(&inline.key, root, &inline.source, &runtime_limits());
+            graph
+                .take_pending()
+                .into_iter()
+                .map(module_request)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(JsError::type_error)?
+        } else {
+            vec![module_request(root).map_err(JsError::type_error)?]
+        };
         loop {
             let results = self.fetch_batch(requests.clone());
             for (request, result) in requests.iter().zip(results) {

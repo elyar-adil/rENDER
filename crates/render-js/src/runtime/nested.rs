@@ -88,6 +88,13 @@ pub(super) enum InternalTask {
     FrameLoad { frame: NodeId, generation: u64 },
     /// Execute the next ready classic script in parser order.
     FrameScripts { frame: NodeId, generation: u64 },
+    /// Complete the parser-scheduled module script after the evaluation job
+    /// has had its microtask checkpoint. A pending top-level await does not
+    /// delay the element's load or the document's DOMContentLoaded.
+    FrameModuleFinished {
+        script: FrameModuleScript,
+        result: FrameModuleResult,
+    },
     /// A frame was detached while a page load event was delayed.
     FinishPageLoad,
     /// Deliver a `message` event to the window of `target`. The data is already
@@ -137,6 +144,7 @@ enum FrameScriptState {
     Waiting(u64),
     Inline,
     Ready(String),
+    Module,
     Failed,
 }
 
@@ -153,6 +161,22 @@ pub(super) struct FrameScriptQueue {
     generation: u64,
     realm: RealmId,
     scripts: VecDeque<FrameScript>,
+    waiting_module: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FrameModuleScript {
+    pub(super) frame: NodeId,
+    pub(super) generation: u64,
+    pub(super) realm: RealmId,
+    pub(super) node: NodeId,
+    pub(super) external: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum FrameModuleResult {
+    Evaluated,
+    Failed(JsError),
 }
 
 /// Source identity of a connected frame. A navigation invalidates every old
@@ -567,6 +591,9 @@ impl JsRuntime {
             InternalTask::FrameScripts { frame, generation } => {
                 self.advance_frame_scripts(dom, frame, generation)
             }
+            InternalTask::FrameModuleFinished { script, result } => {
+                self.finish_frame_module(dom, script, result)
+            }
             InternalTask::FinishPageLoad => Ok(()),
             InternalTask::PostMessage {
                 target,
@@ -834,8 +861,9 @@ impl JsRuntime {
     }
 
     /// Connect ordinary classic scripts without blocking the main thread.
-    /// Fetch external scripts concurrently and execute them in document order;
-    /// async/defer/module scheduling in child contexts is not implemented yet.
+    /// Fetch classic external scripts concurrently and execute them in document
+    /// order. Ordinary parser-inserted modules defer until these scripts are
+    /// done; async modules and classic async/defer scheduling remain separate.
     fn queue_frame_scripts(
         &mut self,
         dom: &Dom,
@@ -850,7 +878,20 @@ impl JsRuntime {
         let origin = self.contexts[realm.0].origin.clone();
         let network_permitted = self.nested_network_permitted(dom);
         let mut scripts = VecDeque::new();
+        let mut modules = VecDeque::new();
         for node in nodes {
+            if is_parser_deferred_module(dom, node) {
+                let src = dom.attribute(node, "src").ok().flatten();
+                modules.push_back(FrameScript {
+                    node,
+                    url: src
+                        .filter(|src| !src.trim().is_empty())
+                        .and_then(|src| base.join(src.trim()).ok()),
+                    external: src.is_some(),
+                    state: FrameScriptState::Module,
+                });
+                continue;
+            }
             if !is_classic_script(dom, node) {
                 continue;
             }
@@ -885,12 +926,14 @@ impl JsRuntime {
                 state,
             });
         }
+        scripts.extend(modules);
         self.nested_scripts.insert(
             frame,
             FrameScriptQueue {
                 generation,
                 realm,
                 scripts,
+                waiting_module: false,
             },
         );
         self.schedule(InternalTask::FrameScripts { frame, generation });
@@ -1010,16 +1053,31 @@ impl JsRuntime {
             self.nested_scripts.remove(&frame);
             return Ok(());
         }
-        if matches!(
-            queue.scripts.front().map(|script| &script.state),
-            Some(FrameScriptState::Waiting(_))
-        ) {
+        if queue.waiting_module
+            || matches!(
+                queue.scripts.front().map(|script| &script.state),
+                Some(FrameScriptState::Waiting(_))
+            )
+        {
             return Ok(());
         }
         let Some(script) = queue.scripts.pop_front() else {
             self.nested_scripts.remove(&frame);
             return self.finish_frame_scripts(dom, frame, generation, realm);
         };
+        if matches!(&script.state, FrameScriptState::Module) {
+            queue.waiting_module = true;
+            let module = FrameModuleScript {
+                frame,
+                generation,
+                realm,
+                node: script.node,
+                external: script.external,
+            };
+            let inline = (!script.external).then(|| text_content(dom, script.node));
+            self.begin_frame_module(dom, module, script.url, inline);
+            return Ok(());
+        }
         self.with_realm(realm, |runtime| {
             let external = script.external;
             let failed_fetch = matches!(&script.state, FrameScriptState::Failed);
@@ -1035,7 +1093,9 @@ impl JsRuntime {
                     script.node,
                 )),
                 FrameScriptState::Failed => None,
-                FrameScriptState::Waiting(_) => unreachable!("waiting scripts cannot execute"),
+                FrameScriptState::Waiting(_) | FrameScriptState::Module => {
+                    unreachable!("not a ready classic script")
+                }
             };
             if external
                 && let Some(audit) = &mut runtime.nested_script_audit
@@ -1077,6 +1137,63 @@ impl JsRuntime {
         });
         self.schedule(InternalTask::FrameScripts { frame, generation });
         Ok(())
+    }
+
+    pub(super) fn current_frame_module(
+        &mut self,
+        dom: &mut Dom,
+        script: FrameModuleScript,
+    ) -> bool {
+        self.sync_nested_contexts(dom);
+        self.current_frame_generation(dom, script.frame, script.generation)
+            && self.frames.get(&script.frame) == Some(&FrameState::Realm(script.realm))
+            && !frame_restricted(dom, script.frame)
+    }
+
+    pub(super) fn schedule_frame_module_finished(
+        &mut self,
+        script: FrameModuleScript,
+        result: FrameModuleResult,
+    ) {
+        self.schedule(InternalTask::FrameModuleFinished { script, result });
+    }
+
+    fn finish_frame_module(
+        &mut self,
+        dom: &mut Dom,
+        script: FrameModuleScript,
+        result: FrameModuleResult,
+    ) -> Result<(), JsError> {
+        if !self.current_frame_module(dom, script) {
+            return Ok(());
+        }
+        let outcome = self.with_realm(script.realm, |runtime| {
+            let event_type = match &result {
+                FrameModuleResult::Evaluated if script.external => Some("load"),
+                FrameModuleResult::Evaluated => None,
+                FrameModuleResult::Failed(error) if error.kind() == crate::JsErrorKind::Syntax => {
+                    runtime.report_uncaught_error(dom, error);
+                    script.external.then_some("load")
+                }
+                FrameModuleResult::Failed(_) => Some("error"),
+            };
+            if let Some(event_type) = event_type {
+                let event = runtime.create_event_object(event_type, false, false, false, true)?;
+                runtime.dispatch_prepared_event(dom, script.node, event, event_type, false)?;
+            }
+            Ok::<_, JsError>(())
+        });
+        if self.current_frame_module(dom, script)
+            && let Some(queue) = self.nested_scripts.get_mut(&script.frame)
+            && queue.generation == script.generation
+        {
+            queue.waiting_module = false;
+            self.schedule(InternalTask::FrameScripts {
+                frame: script.frame,
+                generation: script.generation,
+            });
+        }
+        outcome
     }
 
     /// The URL and source text of the document an iframe displays. `srcdoc`
@@ -1516,6 +1633,14 @@ fn collect_html_elements(dom: &Dom, root: NodeId, local_name: &str, out: &mut Ve
             pending.extend(children.iter().rev().copied());
         }
     }
+}
+
+fn is_parser_deferred_module(dom: &Dom, script: NodeId) -> bool {
+    dom.attribute(script, "type")
+        .ok()
+        .flatten()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("module"))
+        && dom.attribute(script, "async").ok().flatten().is_none()
 }
 
 /// A script element runs when it has no `type`, or a JavaScript one. Module
