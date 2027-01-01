@@ -320,7 +320,7 @@ def main():
     subs=parser.add_subparsers(dest="cmd",required=True)
     p=subs.add_parser("index");p.add_argument("--manifest",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--fetch",action="store_true");p.add_argument("--browser-profile",action="store_true");p.add_argument("--browser-harness-profile",action="store_true")
     p=subs.add_parser("run");p.add_argument("--plan",type=Path,required=True);p.add_argument("--root",type=Path,required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--commit",required=True);p.add_argument("--block",action="append");p.add_argument("--shards",type=int,default=1);p.add_argument("--shard",type=int,default=0);p.add_argument("--batch",type=int,default=32);p.add_argument("--timeout",type=int,default=150);p.add_argument("--reftest",type=Path);p.add_argument("--harness",type=Path);p.add_argument("--browser-reftest",type=Path);p.add_argument("--browser-testharness",type=Path);p.add_argument("--resume",action="store_true")
-    p=subs.add_parser("summarize");p.add_argument("--plan",type=Path,required=True);p.add_argument("--commit",required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--require-full",action="store_true");p.add_argument("results",nargs="*",type=Path)
+    p=subs.add_parser("summarize");p.add_argument("--plan",type=Path,required=True);p.add_argument("--commit",required=True);p.add_argument("--out",type=Path,required=True);p.add_argument("--require-full",action="store_true");p.add_argument("--require-records",action="store_true");p.add_argument("results",nargs="*",type=Path)
     args=parser.parse_args()
     if args.cmd=="index":
         if args.fetch: print("manifest sha256",fetch(args.manifest))
@@ -334,6 +334,9 @@ def main():
         summary=summarize(list(read_rows(args.plan)),args.results,args.commit)
         args.out.write_text(json.dumps(summary,indent=2)+"\n")
         print(summary["all_manifest"])
+        if args.require_records and summary["have_result_records"]!=summary["all_manifest"]["total"]:
+            print("Incomplete official accounting: one or more manifest records are missing.")
+            return 1
         if args.require_full and summary["all_manifest"]["outcomes"].get("pass",0)!=summary["all_manifest"]["total"]:
             return 1
     return 0

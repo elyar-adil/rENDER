@@ -2,6 +2,9 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
+import json
+import subprocess
+import sys
 spec=importlib.util.spec_from_file_location("full_audit",Path(__file__).with_name("full-audit.py"))
 audit=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
@@ -37,6 +40,26 @@ class ManifestAudit(unittest.TestCase):
             record({"pass_evidence":"partial","assertions_evaluated":3})
             with self.assertRaises(ValueError):audit.summarize(p,[f],"a")
             with self.assertRaises(ValueError):audit.summarize(p,[f],"b")
+    def test_full_accounting_requires_every_record_without_relabeling_outcomes(self):
+        p=self.plan()
+        with tempfile.TemporaryDirectory() as d:
+            d=Path(d); plan=d/"plan.jsonl"; result=d/"result.jsonl"; summary=d/"summary.json"
+            audit.write_rows(plan,p)
+            records=[dict(r,revision=audit.PIN,commit="exact",outcome="not_run",evidence={"reason":"not executed"}) for r in p]
+            cmd=[sys.executable,str(Path(audit.__file__)),"summarize","--plan",str(plan),"--commit","exact","--out",str(summary),"--require-records",str(result)]
+            audit.write_rows(result,records[:-1])
+            missing=subprocess.run(cmd,capture_output=True,text=True)
+            self.assertEqual(missing.returncode,1)
+            data=json.loads(summary.read_text());self.assertEqual(data["have_result_records"],6)
+            self.assertEqual(data["all_manifest"]["outcomes"],{"not_run":7})
+            audit.write_rows(result,records)
+            accounted=subprocess.run(cmd,capture_output=True,text=True)
+            self.assertEqual(accounted.returncode,0)
+            self.assertEqual(json.loads(summary.read_text())["have_result_records"],7)
+            self.assertEqual(subprocess.run(cmd[:-1]+["--require-full",str(result)],capture_output=True).returncode,1)
+        ids=[set(r["id"] for r in p if int(r["id"],16)%64==i) for i in range(64)]
+        self.assertEqual(sum(map(len,ids)),len(p));self.assertEqual(set.union(*ids),set(r["id"] for r in p))
+
     def test_resume_rejects_old_revision_wrong_shard_and_vacuous_pass(self):
         p=self.plan()
         r=next(r for r in p if r["adapter"]=="offline-testharness")

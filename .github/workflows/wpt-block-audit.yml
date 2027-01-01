@@ -21,7 +21,34 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      block: ${{ steps.scope.outputs.block }}
+      shards: ${{ steps.scope.outputs.shards }}
+      shard_count: ${{ steps.scope.outputs.shard_count }}
     steps:
+      - name: Select exact official block and checkpoint-sized shards
+        id: scope
+        env:
+          WPT_BLOCK: ${{ inputs.block || 'css/css-grid' }}
+        run: |
+          # Branch and dispatch selectors are data, never evaluated as shell.
+          if [ "$GITHUB_EVENT_NAME" = push ] && [[ "$GITHUB_REF_NAME" == dot/wpt-audit-block/* ]]; then
+            WPT_BLOCK="${GITHUB_REF_NAME#dot/wpt-audit-block/}"
+          fi
+          if [[ ! "$WPT_BLOCK" =~ ^[[:alnum:]_./-]+$ ]] || [[ "$WPT_BLOCK" == *..* ]]; then
+            echo "Invalid official WPT block selector"; exit 1
+          fi
+          # A full run previously lost thousands of completed results when a
+          # long-lived hosted runner shut down. Independently uploaded small
+          # shards bound lost work without changing one manifest ID or verdict.
+          count=4
+          if [ "$WPT_BLOCK" = all ]; then count=64; fi
+          printf 'block=%s\nshard_count=%s\n' "$WPT_BLOCK" "$count" >> "$GITHUB_OUTPUT"
+          python3 - "$count" <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json, sys
+          print("shards=" + json.dumps(list(range(int(sys.argv[1]))), separators=(",",":")))
+          PYTHON
+          printf 'Official WPT block=%s shards=%s\n' "$WPT_BLOCK" "$count"
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -65,8 +92,9 @@ jobs:
     needs: prepare
     strategy:
       fail-fast: false
+      max-parallel: 8
       matrix:
-        shard: [0, 1, 2, 3]
+        shard: ${{ fromJSON(needs.prepare.outputs.shards) }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -98,21 +126,14 @@ jobs:
           RENDER_WPT_ROOT="$PWD/wpt-checkout" RENDER_WPT_REAL_BROWSER="$PWD/audit/wpt-browser-reftest" python3 tools/wpt/test_browser_testharness.py
       - name: Run selected official block
         env:
-          WPT_BLOCK: ${{ inputs.block || 'css/css-grid' }}
+          WPT_BLOCK: ${{ needs.prepare.outputs.block }}
+          WPT_SHARDS: ${{ needs.prepare.outputs.shard_count }}
           WPT_SHARD: ${{ matrix.shard }}
         run: |
-          # Authenticated branch creation can select an exact official block
-          # even when a workflow-dispatch API is unavailable. Treat the branch
-          # name as data, use one array argument, and never evaluate it as shell.
-          if [ "$GITHUB_EVENT_NAME" = push ] && [[ "$GITHUB_REF_NAME" == dot/wpt-audit-block/* ]]; then
-            WPT_BLOCK="${GITHUB_REF_NAME#dot/wpt-audit-block/}"
-          fi
-          if [[ ! "$WPT_BLOCK" =~ ^[[:alnum:]_./-]+$ ]] || [[ "$WPT_BLOCK" == *..* ]]; then
-            echo "Invalid official WPT block selector"; exit 1
-          fi
           block=()
           if [ "$WPT_BLOCK" != all ]; then block=(--block "$WPT_BLOCK"); fi
-          python3 tools/wpt/full-audit.py run --plan audit/plan.jsonl --root wpt-checkout --out "audit/block-$WPT_SHARD.jsonl" --commit "$GITHUB_SHA" --shards 4 --shard "$WPT_SHARD" "${block[@]}" --browser-reftest audit/wpt-browser-reftest --browser-testharness audit/wpt-browser-reftest --harness audit/wpt-manifest-case
+          printf 'Official WPT block=%s shard=%s/%s\n' "$WPT_BLOCK" "$WPT_SHARD" "$WPT_SHARDS"
+          python3 tools/wpt/full-audit.py run --plan audit/plan.jsonl --root wpt-checkout --out "audit/block-$WPT_SHARD.jsonl" --commit "$GITHUB_SHA" --shards "$WPT_SHARDS" --shard "$WPT_SHARD" "${block[@]}" --browser-reftest audit/wpt-browser-reftest --browser-testharness audit/wpt-browser-reftest --harness audit/wpt-manifest-case
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -131,15 +152,21 @@ jobs:
           name: wpt-audit-adapters
           path: audit
       - uses: actions/download-artifact@v4
+        continue-on-error: true # The accounting report must still expose missing shards.
         with:
           pattern: wpt-block-*
           merge-multiple: true
           path: audit
       - name: Report full denominator plus actual block evidence
+        env:
+          WPT_BLOCK: ${{ needs.prepare.outputs.block }}
         run: |
           shopt -s nullglob
-          python3 tools/wpt/full-audit.py summarize --plan audit/plan.jsonl --commit "$GITHUB_SHA" --out audit/summary.json audit/block-*.jsonl
+          completeness=()
+          if [ "$WPT_BLOCK" = all ]; then completeness=(--require-records); fi
+          python3 tools/wpt/full-audit.py summarize --plan audit/plan.jsonl --commit "$GITHUB_SHA" --out audit/summary.json "${completeness[@]}" audit/block-*.jsonl
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: wpt-full-accounting-report
           path: |
