@@ -267,10 +267,12 @@ fn supported_language_inventory_is_executable_and_honest() {
         match case.expected {
             Expected::Value(name, expected) => {
                 result.unwrap_or_else(|error| panic!("{} failed: {error}", case.id));
+                // A classic script's lexical bindings are not properties of
+                // its global object. Read the identifier as JavaScript does.
                 let actual = runtime
-                    .realm()
-                    .global(name)
-                    .unwrap_or_else(|| panic!("{} did not define {name}", case.id));
+                    .execute(&mut parsed.dom, name)
+                    .unwrap_or_else(|error| panic!("{} did not define {name}: {error}", case.id))
+                    .value;
                 assert_value(case.id, actual, expected);
             }
             Expected::Error(kind) => {
@@ -281,6 +283,38 @@ fn supported_language_inventory_is_executable_and_honest() {
             }
         }
     }
+}
+
+#[test]
+fn global_lexical_identifiers_are_not_global_object_properties() {
+    let mut parsed = parse_document("<!doctype html>");
+    let mut runtime = JsRuntime::new(&parsed.dom);
+    runtime
+        .execute(
+            &mut parsed.dom,
+            "let lexical = 7; const immutable = 8; var ordinary = 9;",
+        )
+        .expect("declare global lexical and var bindings");
+    for (name, expected) in [("lexical", 7.0), ("immutable", 8.0), ("ordinary", 9.0)] {
+        let actual = runtime
+            .execute(&mut parsed.dom, name)
+            .expect("read identifier from a subsequent classic script")
+            .value;
+        assert_eq!(actual, JsValue::Number(expected));
+    }
+    let actual = runtime
+        .execute(
+            &mut parsed.dom,
+            r"[
+                Object.prototype.hasOwnProperty.call(globalThis, 'lexical'),
+                Object.prototype.hasOwnProperty.call(globalThis, 'immutable'),
+                Object.prototype.hasOwnProperty.call(globalThis, 'ordinary'),
+                globalThis.ordinary
+            ].join(',');",
+        )
+        .expect("inspect actual global object properties")
+        .value;
+    assert_eq!(actual, JsValue::String("false,false,true,9".into()));
 }
 
 #[test]
