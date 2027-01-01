@@ -396,7 +396,7 @@ impl JsRuntime {
             )?;
             self.attach_function_source(&function, source);
             match var_scope {
-                None => self.create_global_function_binding(name, function)?,
+                None => self.create_global_function_binding(name, function, true)?,
                 Some(depth) => {
                     set_scope_binding(&mut self.environment[depth].borrow_mut(), name, function);
                 }
@@ -435,9 +435,10 @@ impl JsRuntime {
     /// Whether the global environment binds `name` lexically
     /// (`HasLexicalDeclaration`).
     pub(super) fn global_lexical(&self, name: &str) -> bool {
-        self.global_bindings()
-            .get(name)
-            .is_some_and(|binding| binding.kind != VariableKind::Var)
+        matches!(
+            self.global_bindings().get(name),
+            Some(GlobalBinding::Lexical(_))
+        )
     }
 
     /// Whether evaluating a block-level function declaration named `name` copies
@@ -521,17 +522,23 @@ impl JsRuntime {
         Ok(())
     }
 
-    /// `CreateGlobalFunctionBinding(name, value, true)` (ECMA-262 9.1.1.4.18). A
-    /// non-configurable existing property keeps its attributes and takes the value.
-    fn create_global_function_binding(
+    /// `CreateGlobalFunctionBinding(name, value, D)` (ECMA-262 9.1.1.4.18).
+    /// A non-configurable existing property keeps its attributes and takes the
+    /// value; a normal script creates a non-configurable property, while eval
+    /// can introduce a configurable one.
+    pub(super) fn create_global_function_binding(
         &mut self,
         name: &str,
         value: JsValue,
+        configurable: bool,
     ) -> Result<(), JsError> {
         let global = self.realm.global_object();
         let descriptor = match self.realm.own_property(global, name) {
             Some(existing) if !existing.configurable => PropertyDescriptor { value, ..existing },
-            _ => PropertyDescriptor::data(value),
+            _ => PropertyDescriptor {
+                configurable,
+                ..PropertyDescriptor::data(value)
+            },
         };
         if !self.realm.define_property(global, name, descriptor) {
             return Err(JsError::type_error(format!(
@@ -546,10 +553,6 @@ impl JsRuntime {
     fn declare_global_var_name(&mut self, name: &str) {
         self.global_bindings_mut()
             .entry(name.to_owned())
-            .or_insert(GlobalBinding {
-                mutable: true,
-                initialized: true,
-                kind: VariableKind::Var,
-            });
+            .or_insert(GlobalBinding::Var);
     }
 }

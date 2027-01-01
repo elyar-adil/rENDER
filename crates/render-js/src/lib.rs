@@ -560,9 +560,12 @@ mod tests {
             )
             .expect("selector and classList APIs should mutate the shared DOM");
 
+        // `result` is a script lexical binding rather than a Window property.
+        // Observe the same actual DOM result via its JavaScript identifier.
+        assert_eq!(runtime.realm().global("result"), None);
         assert_eq!(
-            runtime.realm().global("result"),
-            Some(super::JsValue::Boolean(true))
+            runtime.execute(&mut parsed.dom, "result").unwrap().value,
+            super::JsValue::Boolean(true)
         );
     }
 
@@ -590,9 +593,12 @@ mod tests {
             )
             .expect("click should invoke listeners, onclick, and bubbling ancestors");
 
+        // The listener result remains observable through its lexical binding
+        // without being installed as a property on the Window object.
+        assert_eq!(runtime.realm().global("result"), None);
         assert_eq!(
-            runtime.realm().global("result"),
-            Some(super::JsValue::String("listenerpropertyclickgoapp".into()))
+            runtime.execute(&mut parsed.dom, "result").unwrap().value,
+            super::JsValue::String("listenerpropertyclickgoapp".into())
         );
     }
 

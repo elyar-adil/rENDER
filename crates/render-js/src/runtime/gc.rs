@@ -577,6 +577,17 @@ impl JsRuntime {
         for root in self.realm.gc_identity_roots() {
             mark_object(self, &mut marked, &mut work, root);
         }
+        // Global lexical values do not live on the rooted Window object.
+        // Every realm's declarative environment roots its own live bindings.
+        for binding in self
+            .global_bindings
+            .iter()
+            .flat_map(|record| record.values())
+        {
+            if let super::types::GlobalBinding::Lexical(binding) = binding {
+                mark_value(self, &mut marked, &mut work, &binding.value);
+            }
+        }
         for value in &self.new_target_stack {
             mark_value(self, &mut marked, &mut work, value);
         }

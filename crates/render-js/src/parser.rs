@@ -630,8 +630,12 @@ pub(super) enum Expr {
     /// `Expr::Call` even though both end in a call.
     TaggedTemplate {
         tag: Box<Self>,
+        /// Parse-node identity: clones of this expression share the same
+        /// site, independently parsed/evaluated source does not.
+        site: Arc<()>,
         /// The `(cooked, raw)` pairs, always `substitutions + 1` of them.
-        quasis: Vec<(JsString, String)>,
+        /// Invalid escapes produce undefined cooked values only if tagged.
+        quasis: Vec<(Option<JsString>, String)>,
         expressions: Vec<Self>,
         offset: usize,
     },
@@ -3749,64 +3753,84 @@ impl<'src> Parser<'src> {
             });
         }
         if self.take(&TokenKind::New) {
-            if self.take(&TokenKind::Dot) {
-                // An escaped `target` spells the name but is not the keyword (ECMA-262 12.7.2).
+            // NewExpression ::= new NewExpression | MemberExpression.
+            // Consecutive `new` operators are right-associative. Count them
+            // rather than recursing, and consume each inner argument list
+            // before the next outer construction (not as a normal call).
+            let mut pending = 1usize;
+            while self.take(&TokenKind::New) {
+                pending += 1;
+            }
+            let mut target = if self.take(&TokenKind::Dot) {
+                // The innermost `new.target` is a MetaProperty, not a
+                // constructor operator; any outer `new`s still apply to it.
                 let escaped = self.current().escaped;
                 let property = self.member_name()?;
                 if property != "target" || escaped {
                     return Err(self.error("expected 'new.target'"));
                 }
-                // `new.target` is only valid in function code, eval code
-                // contained in a function, and class field/static-block
-                // initializers (ECMA-262 13.3.12.1).
                 if !self.new_target_allowed {
                     return Err(self.error("new.target is only allowed inside functions"));
                 }
-                return self.postfix_tail(Expr::NewTarget);
-            }
-            // `new` binds to a whole member chain (`new A.B.C(...)`), so
-            // consume dots/computed members BEFORE the argument list.
-            // A bare import call is not a MemberExpression, so `new` cannot apply
-            // to it. A parenthesized one is a PrimaryExpression and is allowed.
-            let starts_with_import =
-                matches!(&self.current().kind, TokenKind::Identifier(name) if name == "import");
-            let mut target = self.primary()?;
-            if starts_with_import && is_import_call(&target) {
-                return Err(self.error("'new' cannot be applied to an import call"));
-            }
-            loop {
-                if self.take(&TokenKind::Dot) {
-                    let property = self.member_name()?;
-                    target = Expr::Member {
-                        offset: self.previous_offset(),
-                        object: Box::new(target),
-                        property,
-                    };
-                } else if self.take(&TokenKind::LeftBracket) {
-                    // `MemberExpression [ Expression ]` admits a comma expression.
-                    let property = self.in_allowed(Self::expression)?;
-                    self.require(
-                        &TokenKind::RightBracket,
-                        "expected ']' after computed property",
-                    )?;
-                    target = computed_member(target, property, self.previous_offset());
-                } else {
-                    break;
-                }
-            }
-            let (call_offset, arguments) = if self.at(&TokenKind::LeftParen) {
-                let offset = self.previous_offset();
-                self.advance();
-                (offset, self.arguments_after_left_paren()?)
+                pending -= 1;
+                Expr::NewTarget
             } else {
-                (self.previous_offset(), Vec::new())
+                // A bare import call is not a MemberExpression, whereas a
+                // parenthesized one is a PrimaryExpression.
+                let starts_with_import =
+                    matches!(&self.current().kind, TokenKind::Identifier(name) if name == "import");
+                let primary = self.primary()?;
+                if starts_with_import && is_import_call(&primary) {
+                    return Err(self.error("'new' cannot be applied to an import call"));
+                }
+                primary
             };
-            let expression = Expr::New {
-                offset: call_offset,
-                constructor: Box::new(target),
-                arguments,
-            };
-            return self.postfix_tail(expression);
+            while pending > 0 {
+                // Member access after an inner construction belongs to the
+                // following outer constructor: new new A().B(c).
+                loop {
+                    if self.take(&TokenKind::Dot) {
+                        let property = self.member_name()?;
+                        target = Expr::Member {
+                            offset: self.previous_offset(),
+                            object: Box::new(target),
+                            property,
+                        };
+                    } else if self.take(&TokenKind::LeftBracket) {
+                        let property = self.in_allowed(Self::expression)?;
+                        self.require(
+                            &TokenKind::RightBracket,
+                            "expected ']' after computed property",
+                        )?;
+                        target = computed_member(target, property, self.previous_offset());
+                    } else if matches!(self.current().kind, TokenKind::Template(_)) {
+                        // MemberExpression TemplateLiteral binds inside a
+                        // pending new: new tag`x`(arg) constructs the result
+                        // of the tag, rather than tagging a constructed object.
+                        let token = self.advance();
+                        let TokenKind::Template(parts) = token.kind else {
+                            unreachable!("checked above");
+                        };
+                        target = self.tagged_template(target, parts, token.offset)?;
+                    } else {
+                        break;
+                    }
+                }
+                let (call_offset, arguments) = if self.at(&TokenKind::LeftParen) {
+                    let offset = self.previous_offset();
+                    self.advance();
+                    (offset, self.arguments_after_left_paren()?)
+                } else {
+                    (self.previous_offset(), Vec::new())
+                };
+                target = Expr::New {
+                    offset: call_offset,
+                    constructor: Box::new(target),
+                    arguments,
+                };
+                pending -= 1;
+            }
+            return self.postfix_tail(target);
         }
         self.postfix()
     }
@@ -4179,12 +4203,6 @@ impl<'src> Parser<'src> {
                     flags,
                 })
             }
-            // An untagged template refuses an octal or non-octal decimal escape in any
-            // code (ECMA-262 13.2.8.1); only a tagged template may contain one.
-            TokenKind::Template(_) if legacy => Err(JsError::syntax(
-                "octal escape sequence is not allowed in an untagged template",
-                token.offset,
-            )),
             TokenKind::Template(parts) => self.template_literal(parts, token.offset),
             // A legacy octal or non-octal decimal number is refused in strict code (ECMA-262 B.1.1).
             TokenKind::Number(_) if legacy && self.strict => Err(JsError::syntax(
@@ -4519,7 +4537,11 @@ impl<'src> Parser<'src> {
         let mut result = Expr::Literal(JsValue::String((String::new()).into()));
         for part in parts {
             let next = match part {
-                TemplatePart::Quasi { cooked, .. } => Expr::Literal(JsValue::String(cooked)),
+                TemplatePart::Quasi { cooked, .. } => {
+                    Expr::Literal(JsValue::String(cooked.ok_or_else(|| {
+                        JsError::syntax("invalid escape in untagged template", offset)
+                    })?))
+                }
                 TemplatePart::Expression(source) => self.template_expression(&source, offset)?,
             };
             result = Expr::Binary {
@@ -4553,6 +4575,7 @@ impl<'src> Parser<'src> {
         }
         Ok(Expr::TaggedTemplate {
             tag: Box::new(tag),
+            site: Arc::new(()),
             quasis,
             expressions,
             offset,

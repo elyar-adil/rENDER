@@ -53,11 +53,13 @@ pub(super) struct Binding {
     pub(super) kind: VariableKind,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct GlobalBinding {
-    pub(super) mutable: bool,
-    pub(super) initialized: bool,
-    pub(super) kind: VariableKind,
+/// A script global environment has two distinct records (ECMA-262 9.1.1.4).
+/// Var names refer to properties of the actual global object. Lexical names
+/// hold independent values even if Window already has a property of that name.
+#[derive(Clone, Debug)]
+pub(super) enum GlobalBinding {
+    Var,
+    Lexical(Binding),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

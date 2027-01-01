@@ -8,6 +8,7 @@ use std::hash::Hasher;
 use std::num::FpCategory;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::Weak;
 
 use crate::JsError;
 use render_dom::{NodeId, RangeId};
@@ -3890,6 +3891,9 @@ pub struct RealmRecord {
     /// unmapped arguments object's `callee`.
     throw_type_error: ObjectId,
     array_prototype: ObjectId,
+    /// ECMA-262 `[[TemplateMap]]`. Weak parse-node handles keep the address
+    /// unique while allowing unreachable eval/function syntax to be reclaimed.
+    template_objects: BTreeMap<usize, (Weak<()>, ObjectId)>,
     /// `%Array.prototype.values%`, the function an arguments object's
     /// `@@iterator` is (`CreateMappedArgumentsObject` and
     /// `CreateUnmappedArgumentsObject`).
@@ -4663,6 +4667,7 @@ impl Realm {
             function_prototype,
             throw_type_error,
             array_prototype,
+            template_objects: BTreeMap::new(),
             array_prototype_values,
             string_prototype,
             number_primitive_prototype,
@@ -13718,10 +13723,32 @@ impl Realm {
         self.objects.len() - self.objects.free.len() - self.objects.retired
     }
 
+    /// The frozen template object for this exact parsed site in the current realm.
+    pub(crate) fn template_object(&self, site: &Arc<()>) -> Option<ObjectId> {
+        self.template_objects
+            .get(&(Arc::as_ptr(site) as usize))
+            .map(|(_, object)| *object)
+    }
+
+    /// Register a freshly constructed template. The weak allocation handle
+    /// prevents address reuse until the collector removes this obsolete entry.
+    pub(crate) fn cache_template_object(&mut self, site: &Arc<()>, object: ObjectId) {
+        self.template_objects
+            .insert(Arc::as_ptr(site) as usize, (Arc::downgrade(site), object));
+    }
+
     /// Fixed identity roots that must survive every collection: the global
     /// objects and intrinsics of every realm, and every existing DOM/platform
     /// wrapper identity.
-    pub(crate) fn gc_identity_roots(&self) -> Vec<ObjectId> {
+    pub(crate) fn gc_identity_roots(&mut self) -> Vec<ObjectId> {
+        // Once the parsed syntax is unreachable, this site can never execute
+        // again. Its template object may still be marked via ordinary JS
+        // references, but the realm map no longer keeps it alive by itself.
+        for record in &mut self.realms {
+            record
+                .template_objects
+                .retain(|_, (site, _)| site.strong_count() != 0);
+        }
         self.realms
             .iter()
             .flat_map(RealmRecord::identity_roots)
@@ -13821,6 +13848,7 @@ impl RealmRecord {
                 + self.document_forms_wrappers.len(),
         );
         roots.push(self.global);
+        roots.extend(self.template_objects.values().map(|(_, object)| *object));
         roots.push(self.document);
         roots.extend(self.window_location);
         roots.push(self.window_parent);
@@ -14708,6 +14736,11 @@ impl Realm {
             TypedKey::Element(_) => return false,
             TypedKey::Invalid => return true,
             TypedKey::Ordinary => {}
+        }
+        // Virtual String own characters and length are non-configurable
+        // (ECMA-262 10.4.3); ordinary [[Delete]] must see these descriptors too.
+        if self.string_exotic_descriptor(object, key).is_some() {
+            return false;
         }
         let Some(target) = self.objects.get_mut(object.0) else {
             return false;

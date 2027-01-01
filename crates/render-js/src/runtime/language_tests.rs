@@ -4451,3 +4451,178 @@ fn aggregate_error_observes_array_iterator_and_cause_before_errors() {
         "message|cause|iterator,ok,6,7"
     );
 }
+
+#[test]
+fn global_lexical_bindings_are_not_window_properties() {
+    assert_eq!(
+        ok(
+            "let leX=4; const coX=5; class ClX{}; [leX,coX,typeof ClX,Object.hasOwn(globalThis,'leX'),Object.hasOwn(globalThis,'coX'),Object.hasOwn(globalThis,'ClX')].join()"
+        ),
+        "4,5,function,false,false,false"
+    );
+    assert_eq!(
+        ok("const self=19; [self,globalThis.self===globalThis].join()"),
+        "19,true"
+    );
+    assert_eq!(
+        ok(
+            "const innerWidth=99; let onload=23; [innerWidth,globalThis.innerWidth!==99,onload,typeof globalThis.onload].join()"
+        ),
+        "99,true,23,object"
+    );
+}
+
+#[test]
+fn global_lexical_shadowing_is_independent_of_configurable_data_and_accessor_properties() {
+    assert_eq!(
+        ok(
+            "Object.defineProperty(globalThis,'leX',{value:7,writable:false,configurable:true});let leX=19;leX++;[leX,globalThis.leX,Object.getOwnPropertyDescriptor(globalThis,'leX').writable].join()"
+        ),
+        "20,7,false"
+    );
+    assert_eq!(
+        ok(
+            "var tr=[];Object.defineProperty(globalThis,'leX',{configurable:true,get(){tr.push('get');return 7},set(v){tr.push('set')}});let leX=19;leX++;[leX,tr.join('|'),globalThis.leX,tr.join('|')].join()"
+        ),
+        "20,,7,get"
+    );
+    assert_eq!(
+        ok(
+            "let leX=4;globalThis.leX=17;var d=delete globalThis.leX;var b=delete leX;[d,b,leX,Object.hasOwn(globalThis,'leX')].join()"
+        ),
+        "true,false,4,false"
+    );
+}
+
+#[test]
+fn global_lexical_eval_and_with_resolve_the_declarative_record() {
+    assert_eq!(
+        ok(
+            "let leX=8;var t=(0,eval)('leX+=2');var u=Function('return leX')();[t,u,leX,typeof globalThis.leX].join()"
+        ),
+        "10,10,10,undefined"
+    );
+    assert_eq!(
+        ok("let leX=4;var q;with({leX:8}){leX++;q=leX;}[q,leX,typeof globalThis.leX].join()"),
+        "9,4,undefined"
+    );
+    assert_eq!(
+        ok("const leX=8;var t;try{leX=9}catch(e){t=e.name};[leX,t,typeof globalThis.leX].join()"),
+        "8,TypeError,undefined"
+    );
+    assert_eq!(
+        ok("var r;try{r=leX}catch(e){r=e.name};let leX=8;[r,leX].join()"),
+        "ReferenceError,8"
+    );
+}
+
+#[test]
+fn global_lexical_conflicts_are_atomic_before_script_execution() {
+    for source in ["let undefined=1;", "const location=42;"] {
+        assert_eq!(eval(source).unwrap_err().kind(), JsErrorKind::Syntax);
+    }
+    let mut dom = parse_document("<body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime
+        .execute(
+            &mut dom,
+            "var priorVar=7;let priorLex=8;globalThis.marker=0",
+        )
+        .unwrap();
+    for source in [
+        "let newLex;let priorVar;marker++",
+        "let newLex;let priorLex;marker++",
+        "let newLex;var priorLex;marker++",
+        "let newLex;function priorLex(){};marker++",
+        "let newLex;let undefined;marker++",
+    ] {
+        assert_eq!(
+            runtime.execute(&mut dom, source).unwrap_err().kind(),
+            JsErrorKind::Syntax,
+            "{source}"
+        );
+        assert_eq!(
+            runtime
+                .execute(&mut dom, "[typeof newLex,marker,priorVar,priorLex].join()")
+                .unwrap()
+                .value
+                .to_js_string()
+                .to_lossy(),
+            "undefined,0,7,8"
+        );
+    }
+    assert_eq!(
+        runtime
+            .execute(&mut dom, "let newLex=9; newLex")
+            .unwrap()
+            .value
+            .to_js_string()
+            .to_lossy(),
+        "9"
+    );
+}
+
+#[test]
+fn global_lexical_values_are_gc_roots_per_realm() {
+    let mut dom = parse_document("<body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    let initial = runtime.current_realm();
+    runtime
+        .execute(&mut dom, "let kept={n:1}; const read=()=>kept.n")
+        .unwrap();
+    let other = runtime.create_realm(&mut dom);
+    runtime.with_realm(other, |runtime| {
+        runtime
+            .execute(&mut dom, "let kept={n:2}; const read=()=>kept.n")
+            .unwrap();
+    });
+    runtime.collect_garbage();
+    for (realm, expected) in [(initial, "1,false"), (other, "2,false")] {
+        runtime.with_realm(realm, |runtime| {
+            assert_eq!(
+                runtime
+                    .execute(&mut dom, "[read(),Object.hasOwn(globalThis,'kept')].join()")
+                    .unwrap()
+                    .value
+                    .to_js_string()
+                    .to_lossy(),
+                expected
+            );
+        });
+    }
+}
+
+#[test]
+fn global_lexicals_can_shadow_configurable_var_bindings_but_not_restricted_ones() {
+    let mut dom = parse_document("<body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime.execute(&mut dom, "eval('var fromEval=2; function fromEvalFn(){}'); Object.defineProperty(globalThis,'existing',{value:3,writable:true,configurable:true}); var normalVar=10").unwrap();
+    runtime.execute(&mut dom, "var existing;").unwrap();
+    let outcome = runtime.execute(&mut dom, "let fromEval=4; const fromEvalFn=5; let existing=6; [fromEval,fromEvalFn,existing,globalThis.fromEval,typeof globalThis.fromEvalFn,globalThis.existing].join()").unwrap();
+    assert_eq!(
+        outcome.value.to_js_string().to_lossy(),
+        "4,5,6,2,function,3"
+    );
+    assert_eq!(
+        runtime
+            .execute(&mut dom, "let normalVar=7;")
+            .unwrap_err()
+            .kind(),
+        JsErrorKind::Syntax
+    );
+}
+
+#[test]
+fn global_script_functions_redefine_configurable_properties_without_using_accessor_setters() {
+    let mut dom = parse_document("<body>").dom;
+    let mut runtime = JsRuntime::new(&dom);
+    runtime.execute(&mut dom, "var calls=0; Object.defineProperty(globalThis,'ordinary',{value:1,writable:false,configurable:true});Object.defineProperty(globalThis,'accessor',{get(){return 2},set(v){calls++},configurable:true});Object.defineProperty(globalThis,'fixed',{value:3,writable:true,enumerable:true,configurable:false});Object.preventExtensions(globalThis)").unwrap();
+    let outcome = runtime.execute(&mut dom, "function ordinary(){return 4} function accessor(){return 5} function fixed(){return 6} var out=[ordinary(),accessor(),fixed(),calls];for(var n of ['ordinary','accessor','fixed']){var d=Object.getOwnPropertyDescriptor(globalThis,n);out.push(d.writable,d.enumerable,d.configurable)}out.join()");
+    // The global is non-extensible; use only existing names for temporary values.
+    assert_eq!(outcome.unwrap_err().kind(), JsErrorKind::Type);
+    let outcome = runtime.execute(&mut dom, "function ordinary(){return 4} function accessor(){return 5} function fixed(){return 6} [ordinary(),accessor(),fixed(),calls,['ordinary','accessor','fixed'].map(n=>{const d=Object.getOwnPropertyDescriptor(globalThis,n);return [d.writable,d.enumerable,d.configurable].join()}).join('|')].join()").unwrap();
+    assert_eq!(
+        outcome.value.to_js_string().to_lossy(),
+        "4,5,6,0,true,true,false|true,true,false|true,true,false"
+    );
+}
