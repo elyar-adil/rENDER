@@ -836,3 +836,144 @@ fn zoned_date_time_rounds_repeated_midnight_to_first_day_start() {
         "2010-03-04T00:00:00+11:00[Antarctica/Casey]|2010-03-05T00:00:00+11:00[Antarctica/Casey]|2010-03-05T00:00:00+11:00[Antarctica/Casey]"
     );
 }
+
+#[test]
+fn year_month_boundary_and_zoned_date_calendar_keep_independent_slots() {
+    assert_eq!(
+        ok(
+            r"const z=Temporal.ZonedDateTime.from('2024-02-21T12:00[Asia/Tokyo][u-ca=hebrew]');
+        [Temporal.PlainYearMonth.from(z).toString(),Temporal.PlainMonthDay.from(z).toString()].join('|')"
+        ),
+        "2024-02-10[u-ca=hebrew]|1970-02-18[u-ca=hebrew]"
+    );
+    assert_eq!(
+        ok(
+            r"const y=new Temporal.PlainYearMonth(2000,4,'gregory').with({year:-271821}); [y.year,y.month,y.era,y.eraYear].join('|')"
+        ),
+        "-271821|4|bce|271822"
+    );
+    assert_eq!(
+        ok(r"Temporal.PlainYearMonth.from({calendar:'coptic',year:275471,month:6}).toString()"),
+        "+275760-09-22[u-ca=coptic]"
+    );
+    assert_eq!(
+        throws("Temporal.PlainDate.from({calendar:'coptic',year:275471,month:6,day:1})"),
+        "RangeError"
+    );
+}
+
+#[test]
+fn date_time_range_shares_only_same_civil_day_and_preserves_seconds() {
+    assert_eq!(
+        ok(
+            r"const a=Temporal.PlainDateTime.from('2026-10-07T09:12:08');const b=Temporal.PlainDateTime.from('2026-10-07T19:50:55');
+        const f=new Intl.DateTimeFormat('en-US');const parts=f.formatRangeToParts(a,b);
+        parts.filter(p=>p.type==='day'||p.type==='second'||p.type==='dayPeriod').map(p=>p.type+':'+p.value+':'+p.source).join('|')"
+        ),
+        "day:7:shared|second:08:startRange|dayPeriod:AM:startRange|second:55:endRange|dayPeriod:PM:endRange"
+    );
+    assert_eq!(
+        ok(
+            r"const a=Temporal.PlainDateTime.from('2026-10-07T09:12:08');const b=Temporal.PlainDateTime.from('2026-10-08T09:12:18');
+        new Intl.DateTimeFormat('en-US').formatRangeToParts(a,b).filter(p=>p.type==='day').map(p=>p.value+':'+p.source).join('|')"
+        ),
+        "7:startRange|8:endRange"
+    );
+}
+
+#[test]
+fn instant_rounds_utc_day_divisors_and_ignores_calendar_annotations() {
+    assert_eq!(
+        ok(
+            r"const i=Temporal.Instant.from('2026-06-14T17:32:10+02:00[!u-ca=hebrew]');
+        [i.toString(),i.round({smallestUnit:'minute',roundingIncrement:1440}).toString(),i.round({smallestUnit:'second',roundingIncrement:864}).toString()].join('|')"
+        ),
+        "2026-06-14T15:32:10Z|2026-06-15T00:00:00Z|2026-06-14T15:36:00Z"
+    );
+    assert_eq!(
+        throws("new Temporal.Instant(0n).round('day')"),
+        "RangeError"
+    );
+    assert_eq!(
+        ok(
+            r"let log=[];let i=new Temporal.Instant(0n);try{i.toString({get smallestUnit(){log.push('unit');return 'year'},get timeZone(){log.push('zone');return undefined}})}catch(e){log.push(e.name)}log.join('|')"
+        ),
+        "unit|zone|RangeError"
+    );
+    assert_eq!(
+        throws(
+            "new Temporal.PlainDate(2026,6,14).toLocaleString('en-US',{dateStyle:'full',timeStyle:'short'})"
+        ),
+        "TypeError"
+    );
+}
+
+#[test]
+fn duration_serialization_carries_only_up_to_its_actual_largest_unit() {
+    assert_eq!(
+        ok(
+            r"const a=Temporal.Duration.from({seconds:59,milliseconds:700});const b=Temporal.Duration.from({hours:-1,minutes:-59,seconds:-59,milliseconds:-100});
+        [a.toString({fractionalSecondDigits:0,roundingMode:'ceil'}),b.toString({fractionalSecondDigits:0,roundingMode:'floor'}),
+        Temporal.Duration.from({hours:37}).round({largestUnit:'auto'}).toString()].join('|')"
+        ),
+        "PT60S|-PT2H0S|PT37H"
+    );
+    assert_eq!(
+        throws(
+            "Temporal.Duration.from({seconds:Number.MAX_SAFE_INTEGER,milliseconds:500}).toString({smallestUnit:'second',roundingMode:'ceil'})"
+        ),
+        "RangeError"
+    );
+}
+
+#[test]
+fn duration_calendar_rounding_normalizes_actual_calendar_anchors() {
+    assert_eq!(
+        ok(r"const rel=Temporal.PlainDate.from('2023-01-01');
+        [Temporal.Duration.from({days:31}).round({relativeTo:rel,largestUnit:'month',smallestUnit:'week',roundingMode:'ceil'}).toString(),
+         Temporal.Duration.from({months:1,days:2}).round({relativeTo:rel,largestUnit:'week',smallestUnit:'week',roundingIncrement:9,roundingMode:'ceil'}).toString(),
+         Temporal.Duration.from({days:46}).round({relativeTo:rel,smallestUnit:'month'}).toString()].join('|')"),
+        "P1M|P9W|P2M"
+    );
+}
+
+#[test]
+fn duration_relative_to_preserves_real_civil_calendar() {
+    assert_eq!(
+        ok(
+            r"const rel=Temporal.PlainDate.from('2024-02-21[u-ca=hebrew]');const d=Temporal.Duration.from({months:1});
+        [d.total({relativeTo:rel,unit:'days'}),d.round({relativeTo:rel,largestUnit:'month',smallestUnit:'day'}).toString(),
+        d.total({relativeTo:'2024-02-21[u-ca=hebrew]',unit:'days'})].join('|')"
+        ),
+        "30|P1M|30"
+    );
+}
+
+#[test]
+fn duration_locale_format_and_relative_zoned_day_use_actual_providers() {
+    assert_eq!(
+        ok(
+            r"let d=Temporal.Duration.from({hours:2,minutes:35}); [d.toLocaleString('de',{style:'long'}),new Intl.DurationFormat('de',{style:'long'}).format(d)].join('|')"
+        ),
+        "2 Stunden, 35 Minuten|2 Stunden, 35 Minuten"
+    );
+    assert_eq!(
+        ok(
+            r"const z=Temporal.ZonedDateTime.from('2025-03-09T00:00[America/New_York]'); const d=Temporal.Duration.from({hours:14});
+        [d.round({relativeTo:z,largestUnit:'day',smallestUnit:'hour',roundingIncrement:12,roundingMode:'ceil'}).toString(),z.until(z.add(d),{largestUnit:'day',smallestUnit:'hour',roundingIncrement:12,roundingMode:'ceil'}).toString()].join('|')"
+        ),
+        "P1DT12H|P1DT12H"
+    );
+    assert_eq!(
+        throws(
+            "new Temporal.Duration().round({relativeTo:new Temporal.ZonedDateTime(8640000000000000000000n,'UTC'),largestUnit:'day',smallestUnit:'minute'})"
+        ),
+        "RangeError"
+    );
+    assert_eq!(
+        ok(
+            "const z=new Temporal.ZonedDateTime(8640000000000000000000n,'UTC'); [new Temporal.Duration().round({relativeTo:z,largestUnit:'year'}).toString(),new Temporal.Duration().round({relativeTo:z,largestUnit:'year',smallestUnit:'nanosecond'}).toString()].join('|')"
+        ),
+        "PT0S|PT0S"
+    );
+}

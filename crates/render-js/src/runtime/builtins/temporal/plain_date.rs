@@ -131,6 +131,25 @@ impl JsRuntime {
         bag: &CalendarBag,
         constrain: bool,
     ) -> Result<CalendarDate, JsError> {
+        self.calendar_date_with_limits(calendar, bag, constrain, false)
+    }
+
+    pub(super) fn calendar_date_from_bag_with_month_limits(
+        &mut self,
+        calendar: CalendarId,
+        bag: &CalendarBag,
+        constrain: bool,
+    ) -> Result<CalendarDate, JsError> {
+        self.calendar_date_with_limits(calendar, bag, constrain, true)
+    }
+
+    fn calendar_date_with_limits(
+        &mut self,
+        calendar: CalendarId,
+        bag: &CalendarBag,
+        constrain: bool,
+        month_limits: bool,
+    ) -> Result<CalendarDate, JsError> {
         if calendar == CalendarId::Iso {
             return self
                 .date_from_bag(&bag.date, constrain)
@@ -175,7 +194,12 @@ impl JsRuntime {
             month_code: bag.date.month_code.clone(),
             day: positive(bag.date.day).ok_or_else(|| self.range_error("day out of range"))?,
         };
-        calendar::from_fields(calendar, &fields, constrain).ok_or_else(|| {
+        let result = if month_limits {
+            calendar::year_month_from_fields(calendar, &fields, constrain)
+        } else {
+            calendar::from_fields(calendar, &fields, constrain)
+        };
+        result.ok_or_else(|| {
             self.range_error("calendar date fields are inconsistent or out of range")
         })
     }
@@ -342,29 +366,14 @@ impl JsRuntime {
         }
     }
 
-    /// Existing ISO-only relative-date consumers cannot yet perform other
-    /// calendar arithmetic; preserve fail-closed behavior until migrated.
-    pub(super) fn to_temporal_plain_date(
-        &mut self,
-        dom: &mut Dom,
-        item: &JsValue,
-        options: Option<ObjectId>,
-    ) -> Result<IsoDate, JsError> {
-        let date = self.to_temporal_calendar_date(dom, item, options)?;
-        if date.calendar != CalendarId::Iso {
-            return Err(self.range_error("non-ISO calendar not yet supported by this operation"));
-        }
-        Ok(date.iso)
-    }
-
     /// `ToTemporalDate` for `relativeTo` and `compare`: no options, so the
     /// overflow is constrained.
     pub(super) fn to_relative_plain_date(
         &mut self,
         dom: &mut Dom,
         item: &JsValue,
-    ) -> Result<IsoDate, JsError> {
-        self.to_temporal_plain_date(dom, item, None)
+    ) -> Result<CalendarDate, JsError> {
+        self.to_temporal_calendar_date(dom, item, None)
     }
 
     pub(super) fn plain_date_construct(
@@ -467,7 +476,7 @@ impl JsRuntime {
                 settings.smallest,
                 settings.increment,
                 settings.mode,
-                Some(date.iso),
+                Some(date),
             )?
         } else {
             let parts = calendar::round_difference(

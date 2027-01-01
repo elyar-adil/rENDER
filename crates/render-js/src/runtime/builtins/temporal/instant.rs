@@ -3,10 +3,10 @@
 
 use super::duration::{DurationRecord, balance_time};
 use super::format::{Precision, instant_text};
-use super::iso::instant_within_limits;
+use super::iso::{NANOS_PER_DAY, instant_within_limits};
 use super::options::{DifferenceSettings, UnitGroup};
 use super::parse::parse_instant;
-use super::rounding::{RoundingMode, Unit, increment_is_valid, round_instant, round_to_increment};
+use super::rounding::{RoundingMode, Unit, round_instant, round_to_increment};
 use super::{Surface, TemporalKind, TemporalMethod, TemporalValue, argument, member};
 use crate::JsBigInt;
 use crate::JsError;
@@ -115,13 +115,9 @@ impl JsRuntime {
         let Some(parsed) = parse_instant(text) else {
             return Err(self.range_error("invalid ISO instant string"));
         };
-        if parsed
-            .calendar
-            .as_deref()
-            .is_some_and(|calendar| calendar != "iso8601")
-        {
-            return Err(self.range_error("only the iso8601 calendar is supported"));
-        }
+        // Calendar annotations don't affect an absolute Instant, even if
+        // the named calendar is unknown. The shared parser has already
+        // checked annotation syntax and critical duplicate constraints.
         let Some(time) = parsed.time else {
             return Err(self.range_error("an instant needs a time"));
         };
@@ -247,11 +243,16 @@ impl JsRuntime {
         let Some(unit) = smallest else {
             return Err(self.range_error("round requires smallestUnit"));
         };
-        if !increment_is_valid(unit, increment) {
+        let Some(unit_nanos) = unit.nanos().filter(|_| unit.is_time()) else {
+            return Err(self.range_error("Instant.round requires a time unit"));
+        };
+        let quantum = unit_nanos * increment;
+        // Instants round on UTC's absolute timeline, so the allowed quantum
+        // divides an entire solar day, not merely the next larger time unit.
+        if quantum > NANOS_PER_DAY || NANOS_PER_DAY % quantum != 0 {
             return Err(self.range_error("roundingIncrement is not valid for this unit"));
         }
-        let unit_nanos = unit.nanos().unwrap_or(1);
-        let rounded = round_instant(nanos, unit_nanos * increment, mode);
+        let rounded = round_instant(nanos, quantum, mode);
         self.instant_value(rounded)
     }
 
@@ -266,19 +267,17 @@ impl JsRuntime {
         let options = Self::options_object(options)?;
         let digits = self.fractional_digits_option(dom, options)?;
         let mode = self.rounding_mode_option(dom, options, RoundingMode::Trunc)?;
-        let smallest = self.unit_in_group(
-            dom,
-            options,
-            "smallestUnit",
-            UnitGroup::MinuteAndFiner,
-            false,
-        )?;
+        let smallest = self.unit_option(dom, options, "smallestUnit", false)?;
         let zone = self.option_value(dom, options, "timeZone")?;
         let zone = if matches!(zone, JsValue::Undefined) {
             None
         } else {
             Some(self.to_temporal_zone(&zone)?)
         };
+        // Known but inapplicable units are rejected after all option reads.
+        if smallest.is_some_and(|unit| !unit.is_time() || unit == Unit::Hour) {
+            return Err(self.range_error("invalid Instant.toString smallestUnit"));
+        }
         let (precision, unit_nanos) = seconds_precision(smallest, digits);
         let rounded = round_instant(nanos, unit_nanos, mode);
         if !instant_within_limits(rounded) {

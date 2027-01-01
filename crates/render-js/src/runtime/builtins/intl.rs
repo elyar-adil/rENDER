@@ -3490,6 +3490,27 @@ impl JsRuntime {
         ))
     }
 
+    /// Duration locale formatting uses the intrinsic `DurationFormat` data and
+    /// the existing actual Duration record, never call a tainted global.
+    pub(super) fn intl_duration_to_locale_string(
+        &mut self,
+        dom: &mut Dom,
+        record: super::temporal::duration::DurationRecord,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let options = self.intl_duration_options(dom, arguments.first(), arguments.get(1))?;
+        let parts = options
+            .parts(record)
+            .ok_or_else(|| self.range_error("Duration formatting data unavailable"))?;
+        Ok(JsValue::String(
+            parts
+                .iter()
+                .map(|(_, value, _)| value.as_str())
+                .collect::<String>()
+                .into(),
+        ))
+    }
+
     /// Temporal locale methods use the intrinsic `DateTimeFormat` pipeline,
     /// preserving validated calendar slots and observable option reads.
     pub(super) fn intl_temporal_to_locale_string(
@@ -3506,7 +3527,9 @@ impl JsRuntime {
         if options.time_style.is_some()
             && matches!(
                 value,
-                TemporalValue::PlainYearMonth(_) | TemporalValue::PlainMonthDay(_)
+                TemporalValue::PlainDate(_)
+                    | TemporalValue::PlainYearMonth(_)
+                    | TemporalValue::PlainMonthDay(_)
             )
         {
             return Err(JsError::type_error(

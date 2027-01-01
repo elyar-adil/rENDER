@@ -270,6 +270,28 @@ pub(crate) fn from_fields(
     fields: &CivilFields,
     constrain: bool,
 ) -> Option<CalendarDate> {
+    from_fields_with_limits(calendar, fields, constrain, iso::date_within_limits)
+}
+
+/// `YearMonth` names an entire ISO boundary month, unlike `PlainDate`. Civil
+/// calendar months may start later than the final ISO day or earlier than
+/// the first ISO day while their ISO reference month remains representable.
+pub(super) fn year_month_from_fields(
+    calendar: CalendarId,
+    fields: &CivilFields,
+    constrain: bool,
+) -> Option<CalendarDate> {
+    from_fields_with_limits(calendar, fields, constrain, |date| {
+        ((-271_821, 4)..=(275_760, 9)).contains(&(date.year, date.month))
+    })
+}
+
+fn from_fields_with_limits(
+    calendar: CalendarId,
+    fields: &CivilFields,
+    constrain: bool,
+    valid: impl FnOnce(IsoDate) -> bool,
+) -> Option<CalendarDate> {
     let mut input = DateFields::default();
     input.extended_year = fields.year;
     input.era = fields.era.as_deref().map(str::as_bytes);
@@ -304,10 +326,8 @@ pub(crate) fn from_fields(
     let mut options = DateFromFieldsOptions::default();
     options.overflow = Some(overflow(constrain));
     let date = Date::try_from_fields(input, options, calendar.provider()).ok()?;
-    Some(CalendarDate {
-        iso: provider_iso(&date)?,
-        calendar,
-    })
+    let iso = provider_iso_raw(&date);
+    valid(iso).then_some(CalendarDate { iso, calendar })
 }
 
 /// Canonical reference to the first day of the corresponding civil month.
@@ -316,7 +336,10 @@ pub(super) fn year_month_reference(date: CalendarDate) -> Option<CalendarDate> {
         return Some(CalendarDate::iso(IsoDate { day: 1, ..date.iso }));
     }
     let day = date.fields()?.day;
-    add(date, [0, 0, 0, 1 - i64::from(day)], false)
+    let iso = iso::date_from_epoch_days(iso::epoch_days(date.iso) - i64::from(day - 1));
+    ((-271_821, 4)..=(275_760, 9))
+        .contains(&(iso.year, iso.month))
+        .then_some(CalendarDate { iso, ..date })
 }
 
 /// Resolve a civil month/day to the ECMAScript-defined reference year using

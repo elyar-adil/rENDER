@@ -399,7 +399,7 @@ impl JsRuntime {
                 settings.smallest,
                 settings.increment,
                 settings.mode,
-                Some(from.date),
+                Some(from.calendar_date()),
             )?
         } else {
             Self::round_calendar_datetime_difference(

@@ -46,6 +46,9 @@ impl JsRuntime {
                             iso: dt.date,
                             calendar: dt.calendar,
                         },
+                        TemporalValue::ZonedDateTime(zoned) => zoned
+                            .calendar_date()
+                            .ok_or_else(|| self.range_error("invalid zoned date-time"))?,
                         _ => {
                             return Err(JsError::type_error("expected a Temporal date-like value"));
                         }

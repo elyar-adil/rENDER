@@ -423,15 +423,11 @@ impl JsRuntime {
         let calendar = self.get_member(dom, object, "calendar")?;
         let calendar = self.temporal_calendar_identifier(&calendar)?;
         let bag = self.read_zoned_fields(dom, object, false, false, calendar)?;
-        let date = self.calendar_date_from_bag(calendar, &bag.date, true)?.iso;
+        let calendar_date = self.calendar_date_from_bag(calendar, &bag.date, true)?;
+        let date = calendar_date.iso;
         let time = self.time_from_bag(&bag.time, true)?;
         let Some(zone) = bag.zone else {
-            if calendar != CalendarId::Iso {
-                return Err(self.range_error(
-                    "non-ISO calendar not yet supported for plain relativeTo arithmetic",
-                ));
-            }
-            return Ok(super::duration::RelativeTo::Plain(date));
+            return Ok(super::duration::RelativeTo::Plain(calendar_date));
         };
         let behavior = bag
             .offset
@@ -1073,9 +1069,32 @@ impl JsRuntime {
                     .smallest
                     .nanos()
                     .ok_or_else(|| self.range_error("invalid time unit"))?;
-                let rounded =
-                    round_to_increment(raw.time_nanos(), unit * settings.increment, settings.mode);
-                let endpoint = end - raw.time_nanos() + rounded;
+                let quantum = unit * settings.increment;
+                let rounded = round_to_increment(raw.time_nanos(), quantum, settings.mode);
+                let anchor = end - raw.time_nanos();
+                let sign = (end - zdt.nanos).signum();
+                let endpoint = if sign == 0 {
+                    anchor
+                } else {
+                    // Nudge to the next actual zoned day, not a fixed 24h
+                    // span. If rounding crosses it, round the remaining
+                    // clock time again to the requested increment.
+                    let anchor_zdt = ZonedDateTime {
+                        nanos: anchor,
+                        ..zdt
+                    };
+                    let day = DurationRecord {
+                        days: sign as f64,
+                        ..DurationRecord::default()
+                    };
+                    let next = self.zoned_add_record(anchor_zdt, day, true)?;
+                    let span = next - anchor;
+                    if span * sign > 0 && rounded * sign >= span * sign {
+                        next + round_to_increment(rounded - span, quantum, settings.mode)
+                    } else {
+                        anchor + rounded
+                    }
+                };
                 self.zoned_difference_exact(zdt, endpoint, settings.largest)?
             } else {
                 self.round_zoned_calendar_difference(zdt, end, raw, settings)?

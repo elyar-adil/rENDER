@@ -679,6 +679,165 @@ fn parts_for_pattern(
     Some(result)
 }
 
+fn is_date_field(field: Field) -> bool {
+    matches!(
+        field.kind(),
+        Some(Kind::Era | Kind::Year | Kind::Month | Kind::Day | Kind::Weekday)
+    )
+}
+
+/// When there is no exact seconds/fraction interval pattern, keep the actual
+/// selected endpoint patterns. A shorter LDML time interval can supply the
+/// genuine typography immediately adjacent to its repeated AM/PM marker,
+/// but must not replace punctuation, insert unit labels, or remove fields.
+fn fallback_period_spacing(
+    options: &DateTimeFormatOptions,
+    wanted: &[Field],
+    difference: Option<&str>,
+) -> Option<Vec<Token>> {
+    if difference != Some("a")
+        || wanted.iter().any(|field| is_date_field(*field))
+        || !wanted
+            .iter()
+            .any(|field| matches!(field.kind(), Some(Kind::Second | Kind::Fraction)))
+    {
+        return None;
+    }
+    let reduced: Vec<_> = wanted
+        .iter()
+        .copied()
+        .filter(|field| !matches!(field.kind(), Some(Kind::Second | Kind::Fraction)))
+        .collect();
+    let interval = date_pattern::interval_pattern(&options.data, &reduced, "a")?;
+    let markers = |tokens: &[Token]| {
+        tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(index, token)| {
+                matches!(token, Token::Field(field) if field.symbol == 'a').then_some(index)
+            })
+            .collect::<Vec<_>>()
+    };
+    let indices = markers(&interval);
+    if indices.len() != 2 {
+        return None;
+    }
+    let whitespace = |tokens: &[Token], index: usize, before: bool| -> Option<String> {
+        let index = if before {
+            index.checked_sub(1)?
+        } else {
+            index + 1
+        };
+        let Token::Literal(text) = tokens.get(index)? else {
+            return None;
+        };
+        (!text.is_empty() && text.chars().all(char::is_whitespace)).then_some(text.clone())
+    };
+    let mut output = options.pattern.to_vec();
+    let positions = markers(&output);
+    if positions.len() != 1 {
+        return None;
+    }
+    let position = positions[0];
+    let mut changed = false;
+    for before in [true, false] {
+        if let Some(space) = whitespace(&interval, indices[0], before)
+            && whitespace(&interval, indices[1], before).as_ref() == Some(&space)
+            && let Some(current) = whitespace(&output, position, before)
+            && current != space
+        {
+            let i = if before { position - 1 } else { position + 1 };
+            output[i] = Token::Literal(space);
+            changed = true;
+        }
+    }
+    changed.then_some(output)
+}
+
+/// On the same civil day a date/time interval consists of one shared real
+/// date and a time interval joined by its existing locale pattern. Keep the
+/// actual date position and literal punctuation, including time-first forms.
+fn same_day_time_range(
+    options: &DateTimeFormatOptions,
+    start: Input,
+    end: Input,
+    wanted: &[Field],
+    first: &[(String, String)],
+    second: &[(String, String)],
+) -> Option<Vec<super::number_range::RangePart>> {
+    use super::number_range::push_parts;
+    if !wanted.iter().any(|field| is_date_field(*field))
+        || !wanted.iter().any(|field| !is_date_field(*field))
+        || first.len() != options.pattern.len()
+        || second.len() != options.pattern.len()
+    {
+        return None;
+    }
+    let local_day = |input: Input| -> Option<i64> {
+        let ms = i64::try_from(input.epoch_nanos.div_euclid(1_000_000)).ok()?;
+        let offset = if input.is_plain {
+            0
+        } else {
+            options.zone.offset_info(ms)?.0
+        };
+        Some(
+            ms.checked_add(i64::from(offset) * 1000)?
+                .div_euclid(86_400_000),
+        )
+    };
+    if local_day(start)? != local_day(end)? {
+        return None;
+    }
+    let time_fields: Vec<_> = wanted
+        .iter()
+        .copied()
+        .filter(|field| !is_date_field(*field))
+        .collect();
+    let decimal = date_locale_data::decimal_symbol(&options.locale, &options.numbering);
+    let component = date_pattern::components_for_calendar(
+        &options.data,
+        options.calendar,
+        &time_fields,
+        decimal,
+    );
+    let style = options
+        .time_style
+        .as_deref()
+        .and_then(|style| options.data.style("time", style))
+        .map(date_pattern::parse);
+    let (position, time_pattern) =
+        [Some(component), style]
+            .into_iter()
+            .flatten()
+            .find_map(|pattern| {
+                if pattern.is_empty() {
+                    return None;
+                }
+                options
+                    .pattern
+                    .windows(pattern.len())
+                    .position(|window| window == pattern)
+                    .map(|position| (position, pattern))
+            })?;
+    let after = position + time_pattern.len();
+    if first[..position] != second[..position]
+        || first[after..] != second[after..]
+        || first[position..after] == second[position..after]
+    {
+        return None;
+    }
+    let time_options = DateTimeFormatOptions {
+        pattern: time_pattern.into(),
+        ..options.clone()
+    };
+    let time = range(&time_options, start, end)?;
+    let mut result = Vec::new();
+    push_parts(&mut result, &first[..position], "shared");
+    result.extend(time);
+    push_parts(&mut result, &first[after..], "shared");
+    Some(result)
+}
+
 /// Format an actual CLDR interval; both endpoints are computed by the same
 /// formatter, and a shared field is only emitted when its values agree.
 pub(super) fn range(
@@ -811,6 +970,20 @@ pub(super) fn range(
             }
         }
     }
+    if !difference.is_some_and(|key| matches!(key, "G" | "y" | "r" | "U" | "M" | "d"))
+        && let Some(result) = same_day_time_range(options, start, end, &wanted, &first, &second)
+    {
+        return Some(result);
+    }
+    let (first, second) =
+        if let Some(pattern) = fallback_period_spacing(options, &wanted, difference) {
+            (
+                parts_for_pattern(options, start, &pattern)?,
+                parts_for_pattern(options, end, &pattern)?,
+            )
+        } else {
+            (first, second)
+        };
     let mut result = Vec::new();
     let template = options
         .data

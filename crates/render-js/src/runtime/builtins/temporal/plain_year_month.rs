@@ -50,7 +50,7 @@ impl JsRuntime {
                         date.calendar
                     }
                     Some(TemporalValue::PlainDateTime(dt)) => dt.calendar,
-                    Some(TemporalValue::ZonedDateTime(_)) => CalendarId::Iso,
+                    Some(TemporalValue::ZonedDateTime(zoned)) => zoned.calendar,
                     _ => {
                         let calendar = self.get_member(dom, *object, "calendar")?;
                         self.temporal_calendar_identifier(&calendar)?
@@ -107,7 +107,7 @@ impl JsRuntime {
     ) -> Result<CalendarDate, JsError> {
         if calendar != CalendarId::Iso {
             bag.date.day = Some(1.0);
-            return self.calendar_date_from_bag(calendar, &bag, constrain);
+            return self.calendar_date_from_bag_with_month_limits(calendar, &bag, constrain);
         }
         let year = bag
             .date

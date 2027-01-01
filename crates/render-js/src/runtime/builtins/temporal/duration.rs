@@ -1,10 +1,9 @@
 //! `Temporal.Duration`: the ten-field record, its validity, balancing,
 //! rounding and totals, and the class's constructor, statics and methods.
 
+use super::calendar::{self, CalendarDate, CalendarId};
 use super::format::{Precision, duration_text};
-use super::iso::{
-    IsoDate, NANOS_PER_DAY, add_iso_date, date_from_epoch_days, difference_iso_date, epoch_days,
-};
+use super::iso::{NANOS_PER_DAY, date_from_epoch_days, epoch_days};
 use super::options::DifferenceSettings;
 use super::parse::{Component, ParsedDuration, parse_duration};
 use super::rounding::{RoundingMode, Unit, increment_is_valid, round_to_increment};
@@ -20,7 +19,7 @@ use render_dom::Dom;
 /// The actual relative date or timezone-bearing instant of a duration.
 #[derive(Clone, Copy)]
 pub(super) enum RelativeTo {
-    Plain(IsoDate),
+    Plain(CalendarDate),
     Zoned(ZonedDateTime),
 }
 /// The ten fields of a Duration, in the order `years` through `nanoseconds`.
@@ -276,7 +275,7 @@ fn order(one: i128, two: i128) -> i8 {
 
 /// `ValidateTemporalRoundingIncrement`, as a `RangeError` when it fails.
 fn check_increment(runtime: &mut JsRuntime, unit: Unit, increment: i128) -> Result<(), JsError> {
-    if increment_is_valid(unit, increment) {
+    if unit == Unit::Day || increment_is_valid(unit, increment) {
         Ok(())
     } else {
         Err(runtime.range_error("roundingIncrement is not valid for this unit"))
@@ -416,10 +415,10 @@ impl JsRuntime {
         first: DurationRecord,
         second: DurationRecord,
     ) -> Result<DurationRecord, JsError> {
-        let calendar = |record: &DurationRecord| {
+        let has_calendar_units = |record: &DurationRecord| {
             record.years != 0.0 || record.months != 0.0 || record.weeks != 0.0
         };
-        if calendar(&first) || calendar(&second) {
+        if has_calendar_units(&first) || has_calendar_units(&second) {
             return Err(self.range_error(NEEDS_RELATIVE_TO));
         }
         let largest = first.largest_unit().min(second.largest_unit());
@@ -465,15 +464,19 @@ impl JsRuntime {
                             i64::from(parsed.date.month),
                             i64::from(parsed.date.day),
                         )
-                        || parsed
-                            .calendar
-                            .as_deref()
-                            .is_some_and(|calendar| !calendar.eq_ignore_ascii_case("iso8601"))
                         || !super::iso::date_within_limits(parsed.date)
                     {
                         return Err(self.range_error("invalid relativeTo date"));
                     }
-                    RelativeTo::Plain(parsed.date)
+                    let calendar = match parsed.calendar.as_deref() {
+                        None => CalendarId::Iso,
+                        Some(id) => CalendarId::parse(id)
+                            .ok_or_else(|| self.range_error("unsupported calendar identifier"))?,
+                    };
+                    RelativeTo::Plain(CalendarDate {
+                        iso: parsed.date,
+                        calendar,
+                    })
                 }
             }
             JsValue::Object(object) => match self.temporal_host(*object) {
@@ -497,7 +500,7 @@ impl JsRuntime {
         unit: Unit,
         increment: i128,
         mode: RoundingMode,
-        relative_to: Option<IsoDate>,
+        relative_to: Option<CalendarDate>,
     ) -> Result<DurationRecord, JsError> {
         let sign = record.sign();
         if sign == 0 {
@@ -518,37 +521,27 @@ impl JsRuntime {
         };
         if calendar_unit {
             let fields = [exact[0], exact[1], exact[2], exact[3], time];
-            let destination =
-                self.round_calendar_unit(relative, sign, fields, unit, increment, mode)?;
-            let (years, months, weeks, days) = difference_iso_date(relative, destination, largest);
-            return self.signed_record(
-                1,
-                [
-                    i128::from(years),
-                    i128::from(months),
-                    i128::from(weeks),
-                    i128::from(days),
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
+            return self.round_calendar_unit(
+                relative,
+                sign,
+                fields,
+                DifferenceSettings {
+                    largest,
+                    smallest: unit,
+                    increment,
+                    mode,
+                },
             );
         }
         // A calendar part that the result does not keep is folded into days.
         let (folded_days, rest) = if largest.nanos().is_some() {
-            let folded = add_iso_date(
+            let folded = calendar::add(
                 relative,
-                exact[0] as i64,
-                exact[1] as i64,
-                exact[2] as i64,
-                0,
+                [exact[0] as i64, exact[1] as i64, exact[2] as i64, 0],
                 true,
             )
             .ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
-            let extra = i128::from(epoch_days(folded) - epoch_days(relative));
+            let extra = i128::from(epoch_days(folded.iso) - epoch_days(relative.iso));
             (exact[3] + extra, [0_i64; 3])
         } else {
             (
@@ -571,9 +564,14 @@ impl JsRuntime {
         let total_days = parts[0];
         let mut result = [0_i128; 10];
         if calendar_largest || (largest == Unit::Week && calendar_present) {
-            let end = add_iso_date(relative, rest[0], rest[1], rest[2], total_days as i64, true)
+            let end = calendar::add(
+                relative,
+                [rest[0], rest[1], rest[2], total_days as i64],
+                true,
+            )
+            .ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
+            let [years, months, weeks, days] = calendar::difference(relative, end, largest)
                 .ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
-            let (years, months, weeks, days) = difference_iso_date(relative, end, largest);
             result[..4].copy_from_slice(&[
                 i128::from(years),
                 i128::from(months),
@@ -621,95 +619,93 @@ impl JsRuntime {
         self.signed_record(1, result)
     }
 
-    /// `NudgeToCalendarUnit` for a calendar unit: the count of `unit` nearest the
-    /// destination of `fields` (years, months, weeks, days and time), measured
-    /// in signed arithmetic from `relative`. Returns the date the rounded count
-    /// lands on.
+    /// `NudgeToCalendarUnit` relative to actual civil anchors. Normalize the
+    /// supplied duration to its requested largest unit before selecting the
+    /// lower and upper adjacent calendar increments. Weeks are not bubbled
+    /// into months: seven-day weeks and variable-length months are independent.
     fn round_calendar_unit(
         &mut self,
-        relative: IsoDate,
+        relative: CalendarDate,
         sign: i128,
-        [years, months, weeks, days, time]: [i128; 5],
-        unit: Unit,
-        increment: i128,
-        mode: RoundingMode,
-    ) -> Result<IsoDate, JsError> {
-        let magnitude = match unit {
-            Unit::Year => years.abs(),
-            Unit::Month => months.abs(),
-            _ => weeks.abs(),
-        };
-        let base = magnitude / increment * increment;
-        let step = |count: i128| (sign * count) as i64;
-        let (start_parts, end_parts) = match unit {
-            Unit::Year => ([step(base), 0, 0, 0], [step(base + increment), 0, 0, 0]),
-            Unit::Month => (
-                [years as i64, step(base), 0, 0],
-                [years as i64, step(base + increment), 0, 0],
-            ),
-            _ => (
-                [years as i64, months as i64, step(base), 0],
-                [years as i64, months as i64, step(base + increment), 0],
-            ),
-        };
-        let start = add_iso_date(
+        supplied: [i128; 5],
+        settings: DifferenceSettings,
+    ) -> Result<DurationRecord, JsError> {
+        let DifferenceSettings {
+            largest,
+            smallest: unit,
+            increment,
+            mode,
+        } = settings;
+        let [years, months, weeks, days, time] = supplied;
+        let destination = calendar::add(
             relative,
-            start_parts[0],
-            start_parts[1],
-            start_parts[2],
-            start_parts[3],
+            [years as i64, months as i64, weeks as i64, days as i64],
             true,
-        );
-        let end = add_iso_date(
-            relative,
-            end_parts[0],
-            end_parts[1],
-            end_parts[2],
-            end_parts[3],
-            true,
-        );
-        let destination = add_iso_date(
-            relative,
-            years as i64,
-            months as i64,
-            weeks as i64,
-            days as i64,
-            true,
-        );
-        let (Some(start), Some(end), Some(destination)) = (start, end, destination) else {
-            return Err(self.range_error(OUT_OF_RANGE));
-        };
-        let start_nanos = i128::from(epoch_days(start)) * NANOS_PER_DAY;
-        let end_nanos = i128::from(epoch_days(end)) * NANOS_PER_DAY;
-        let mut value = i128::from(epoch_days(destination)) * NANOS_PER_DAY + time - start_nanos;
-        let mut span = end_nanos - start_nanos;
-        // A span running backwards is rounded as its mirror image.
-        let mode = if span < 0 {
-            value = -value;
-            span = -span;
-            mode.negated()
-        } else {
-            mode
-        };
-        if span == 0 {
+        )
+        .ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
+        let end_ns = i128::from(epoch_days(destination.iso)) * NANOS_PER_DAY + time;
+        let target_days = end_ns.div_euclid(NANOS_PER_DAY)
+            + i128::from(sign < 0 && end_ns.rem_euclid(NANOS_PER_DAY) != 0);
+        if !(-100_000_001..=100_000_000).contains(&target_days) {
             return Err(self.range_error(OUT_OF_RANGE));
         }
-        let steps = if mode == RoundingMode::HalfEven && value.rem_euclid(span) * 2 == span {
-            // Round the *absolute calendar-unit count*, not just the fractional
-            // distance from the lower anchor. A tie above one whole increment
-            // rounds up to two, whereas a tie above two rounds down to two.
-            let quotient = value.div_euclid(span);
-            quotient + i128::from((base / increment + quotient).rem_euclid(2) != 0)
+        let target = CalendarDate {
+            iso: date_from_epoch_days(target_days as i64),
+            ..relative
+        };
+        let [years, months, mut weeks, days] = calendar::difference(relative, target, largest)
+            .ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
+        if unit == Unit::Week && largest < Unit::Week {
+            weeks = days / 7;
+        }
+        let index = match unit {
+            Unit::Year => 0,
+            Unit::Month => 1,
+            Unit::Week => 2,
+            _ => return Err(self.range_error("invalid calendar rounding unit")),
+        };
+        let mut lower = [i128::from(years), i128::from(months), i128::from(weeks), 0];
+        lower[index] = lower[index] / increment * increment;
+        lower[index + 1..].fill(0);
+        let mut upper = lower;
+        upper[index] += sign * increment;
+        let anchor =
+            |parts: [i128; 4]| calendar::add(relative, parts.map(|part| part as i64), true);
+        let low = anchor(lower).ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
+        let high = anchor(upper).ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
+        let a = sign * (end_ns - i128::from(epoch_days(low.iso)) * NANOS_PER_DAY);
+        let b = sign * (i128::from(epoch_days(high.iso)) * NANOS_PER_DAY - end_ns);
+        if a < 0 || b < 0 {
+            return Err(self.range_error(OUT_OF_RANGE));
+        }
+        let choose_upper = if a == 0 {
+            false
         } else {
-            round_to_increment(value, span, mode) / span
+            match mode {
+                RoundingMode::Ceil => sign > 0,
+                RoundingMode::Floor => sign < 0,
+                RoundingMode::Expand => true,
+                RoundingMode::Trunc => false,
+                _ if a < b => false,
+                _ if a > b => true,
+                RoundingMode::HalfCeil => sign > 0,
+                RoundingMode::HalfFloor => sign < 0,
+                RoundingMode::HalfExpand => true,
+                RoundingMode::HalfTrunc => false,
+                RoundingMode::HalfEven => (lower[index] / increment).rem_euclid(2) != 0,
+            }
         };
-        let counted = (sign * (base + increment * steps)) as i64;
-        let result = match unit {
-            Unit::Year => add_iso_date(relative, counted, 0, 0, 0, true),
-            Unit::Month => add_iso_date(relative, years as i64, counted, 0, 0, true),
-            _ => add_iso_date(relative, years as i64, months as i64, counted, 0, true),
-        };
-        result.ok_or_else(|| self.range_error(OUT_OF_RANGE))
+        let selected = if choose_upper { upper } else { lower };
+        let mut result = [0_i128; 10];
+        if unit == Unit::Week {
+            result[..4].copy_from_slice(&selected);
+        } else {
+            let destination = if choose_upper { high } else { low };
+            let [years, months, weeks, days] = calendar::difference(relative, destination, largest)
+                .ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
+            result[..4].copy_from_slice(&[years.into(), months.into(), weeks.into(), days.into()]);
+        }
+        self.signed_record(1, result)
     }
 
     /// The record for `result` with `sign` applied, checked for validity.
@@ -732,7 +728,7 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let record = self.duration_of(receiver)?;
         let round_to = argument(arguments, 0);
-        let (largest, relative_to, increment, mode, smallest) = match &round_to {
+        let (largest, largest_present, relative_to, increment, mode, smallest) = match &round_to {
             JsValue::Undefined => {
                 return Err(JsError::type_error("round requires an options argument"));
             }
@@ -740,19 +736,47 @@ impl JsRuntime {
                 let Some(smallest) = Unit::parse(&(text).to_lossy()) else {
                     return Err(self.range_error("invalid smallestUnit"));
                 };
-                (None, None, 1, RoundingMode::HalfExpand, Some(smallest))
+                (
+                    None,
+                    false,
+                    None,
+                    1,
+                    RoundingMode::HalfExpand,
+                    Some(smallest),
+                )
             }
             other => {
                 let options = Self::options_object(other)?;
-                let largest = self.unit_option(dom, options, "largestUnit", true)?;
+                let largest_value = self.option_value(dom, options, "largestUnit")?;
+                let largest_present = !matches!(largest_value, JsValue::Undefined);
+                let largest = if largest_present {
+                    let name = self.to_string_checked(dom, &largest_value)?;
+                    if name == "auto" {
+                        None
+                    } else {
+                        Some(
+                            Unit::parse(&name)
+                                .ok_or_else(|| self.option_range_error("largestUnit", &name))?,
+                        )
+                    }
+                } else {
+                    None
+                };
                 let relative_to = self.relative_to_option(dom, options)?;
                 let increment = self.rounding_increment_option(dom, options)?;
                 let mode = self.rounding_mode_option(dom, options, RoundingMode::HalfExpand)?;
                 let smallest = self.unit_option(dom, options, "smallestUnit", false)?;
-                (largest, relative_to, increment, mode, smallest)
+                (
+                    largest,
+                    largest_present,
+                    relative_to,
+                    increment,
+                    mode,
+                    smallest,
+                )
             }
         };
-        if largest.is_none() && smallest.is_none() {
+        if !largest_present && smallest.is_none() {
             return Err(self.range_error("round requires largestUnit or smallestUnit"));
         }
         let unit = smallest.unwrap_or(Unit::Nanosecond);
@@ -766,15 +790,34 @@ impl JsRuntime {
         };
         // A calendar unit cannot be rounded to an increment while the result
         // balances up past it.
-        if matches!(unit, Unit::Year | Unit::Month | Unit::Week) && increment != 1 && largest < unit
-        {
+        if unit <= Unit::Day && increment != 1 && largest < unit {
             return Err(self.range_error(
                 "cannot round to an increment of a calendar unit while balancing up",
             ));
         }
+        if record.sign() != 0
+            && matches!(relative_to, Some(RelativeTo::Plain(date)) if epoch_days(date.iso) == -100_000_001)
+        {
+            // The earliest PlainDate exists, but its midnight is outside
+            // the PlainDateTime range required for nonzero relative rounding.
+            return Err(self.range_error(OUT_OF_RANGE));
+        }
         let rounded = match relative_to {
             Some(RelativeTo::Zoned(zdt)) => {
                 let end = self.zoned_add_record(zdt, record, true)?;
+                // Duration.round requires the adjacent day boundary even
+                // for zero, unlike ZonedDateTime.until's zero early return.
+                if end == zdt.nanos
+                    && largest <= Unit::Day
+                    && unit.is_time()
+                    && (unit != Unit::Nanosecond || increment != 1)
+                {
+                    let day = DurationRecord {
+                        days: 1.0,
+                        ..DurationRecord::default()
+                    };
+                    self.zoned_add_record(zdt, day, true)?;
+                }
                 self.zoned_difference_record(
                     zdt,
                     end,
@@ -827,6 +870,11 @@ impl JsRuntime {
         let Some(unit) = unit else {
             return Err(self.range_error("total requires a unit"));
         };
+        if record.sign() != 0
+            && matches!(relative_to, Some(RelativeTo::Plain(date)) if epoch_days(date.iso)==-100_000_001)
+        {
+            return Err(self.range_error(OUT_OF_RANGE));
+        }
         let total = match relative_to {
             Some(RelativeTo::Zoned(zdt)) => self.zoned_duration_total(zdt, record, unit)?,
             relative => self.total_of(
@@ -854,6 +902,17 @@ impl JsRuntime {
             return Ok(ratio(end - zdt.nanos, unit.nanos().unwrap_or(1)));
         }
         if end == zdt.nanos {
+            // Zero can still need the adjacent real calendar-unit endpoint;
+            // it must be representable even when the returned quotient is 0.
+            let mut fields = [0.0; 10];
+            fields[match unit {
+                Unit::Year => 0,
+                Unit::Month => 1,
+                Unit::Week => 2,
+                Unit::Day => 3,
+                _ => unreachable!(),
+            }] = 1.0;
+            self.zoned_add_record(zdt, DurationRecord::from_array(fields), true)?;
             return Ok(0.0);
         }
         let sign = (end - zdt.nanos).signum();
@@ -887,7 +946,7 @@ impl JsRuntime {
         &mut self,
         record: DurationRecord,
         unit: Unit,
-        relative_to: Option<IsoDate>,
+        relative_to: Option<CalendarDate>,
     ) -> Result<f64, JsError> {
         let sign = record.sign();
         if sign == 0 {
@@ -896,26 +955,32 @@ impl JsRuntime {
         let exact = record.exact();
         let time = record.time_nanos();
         let (years, months, weeks, days) = (exact[0], exact[1], exact[2], exact[3]);
-        let calendar = years != 0 || months != 0 || weeks != 0;
+        let has_calendar_units = years != 0 || months != 0 || weeks != 0;
         let calendar_unit = matches!(unit, Unit::Year | Unit::Month | Unit::Week);
-        if !calendar && !calendar_unit {
+        if !has_calendar_units && !calendar_unit {
             let total = days * NANOS_PER_DAY + time;
             return Ok(ratio(total, unit.nanos().unwrap_or(NANOS_PER_DAY)));
         }
         let Some(relative) = relative_to else {
             return Err(self.range_error(NEEDS_RELATIVE_TO));
         };
-        let destination = add_iso_date(
+        let destination = calendar::add(
             relative,
-            years as i64,
-            months as i64,
-            weeks as i64,
-            days as i64,
+            [years as i64, months as i64, weeks as i64, days as i64],
             true,
         )
         .ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
-        let origin = i128::from(epoch_days(relative)) * NANOS_PER_DAY;
-        let destination_nanos = i128::from(epoch_days(destination)) * NANOS_PER_DAY + time;
+        let origin = i128::from(epoch_days(relative.iso)) * NANOS_PER_DAY;
+        let destination_nanos = i128::from(epoch_days(destination.iso)) * NANOS_PER_DAY + time;
+        let normalized = destination_nanos - origin;
+        if normalized.abs() >= (1_i128 << 53) * 1_000_000_000 {
+            return Err(self.range_error(OUT_OF_RANGE));
+        }
+        if calendar_unit
+            && !(-100_000_001..=100_000_000).contains(&destination_nanos.div_euclid(NANOS_PER_DAY))
+        {
+            return Err(self.range_error(OUT_OF_RANGE));
+        }
         if !matches!(unit, Unit::Year | Unit::Month) {
             let unit_nanos = unit.nanos().unwrap_or(7 * NANOS_PER_DAY);
             return Ok(ratio(destination_nanos - origin, unit_nanos));
@@ -927,10 +992,14 @@ impl JsRuntime {
         if !(-100_000_001..=100_000_000).contains(&target_day) {
             return Err(self.range_error(OUT_OF_RANGE));
         }
-        let target_date = date_from_epoch_days(
-            i64::try_from(target_day).map_err(|_| self.range_error(OUT_OF_RANGE))?,
-        );
-        let (whole_years, whole_months, _, _) = difference_iso_date(relative, target_date, unit);
+        let target_date = CalendarDate {
+            iso: date_from_epoch_days(
+                i64::try_from(target_day).map_err(|_| self.range_error(OUT_OF_RANGE))?,
+            ),
+            ..relative
+        };
+        let [whole_years, whole_months, _, _] = calendar::difference(relative, target_date, unit)
+            .ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
         let step = i64::from(sign as i8);
         let mut whole = if unit == Unit::Year {
             whole_years
@@ -943,8 +1012,8 @@ impl JsRuntime {
             } else {
                 (0, count)
             };
-            add_iso_date(relative, years, months, 0, 0, true)
-                .map(|date| i128::from(epoch_days(date)) * NANOS_PER_DAY)
+            calendar::add(relative, [years, months, 0, 0], true)
+                .map(|date| i128::from(epoch_days(date.iso)) * NANOS_PER_DAY)
         };
         let mut start = anchor(whole).ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
         if i128::from(step) * (start - destination_nanos) > 0 {
@@ -970,12 +1039,12 @@ impl JsRuntime {
         &mut self,
         one: DurationRecord,
         two: DurationRecord,
-        relative_to: Option<IsoDate>,
+        relative_to: Option<CalendarDate>,
     ) -> Result<i8, JsError> {
-        let calendar = |record: &DurationRecord| {
+        let has_calendar_units = |record: &DurationRecord| {
             record.years != 0.0 || record.months != 0.0 || record.weeks != 0.0
         };
-        if !calendar(&one) && !calendar(&two) {
+        if !has_calendar_units(&one) && !has_calendar_units(&two) {
             let first = one.days as i128 * NANOS_PER_DAY + one.time_nanos();
             let second = two.days as i128 * NANOS_PER_DAY + two.time_nanos();
             return Ok(order(first, second));
@@ -983,20 +1052,25 @@ impl JsRuntime {
         let Some(relative) = relative_to else {
             return Err(self.range_error(NEEDS_RELATIVE_TO));
         };
-        let origin = i128::from(epoch_days(relative)) * NANOS_PER_DAY;
+        let origin = i128::from(epoch_days(relative.iso)) * NANOS_PER_DAY;
         let mut ends = [0_i128; 2];
         for (slot, record) in ends.iter_mut().zip([one, two]) {
             let exact = record.exact();
-            let date = add_iso_date(
+            let date = calendar::add(
                 relative,
-                exact[0] as i64,
-                exact[1] as i64,
-                exact[2] as i64,
-                exact[3] as i64,
+                [
+                    exact[0] as i64,
+                    exact[1] as i64,
+                    exact[2] as i64,
+                    exact[3] as i64,
+                ],
                 true,
             )
             .ok_or_else(|| self.range_error(OUT_OF_RANGE))?;
-            *slot = i128::from(epoch_days(date)) * NANOS_PER_DAY + record.time_nanos() - origin;
+            *slot = i128::from(epoch_days(date.iso)) * NANOS_PER_DAY + record.time_nanos() - origin;
+            if slot.abs() >= (1_i128 << 53) * 1_000_000_000 {
+                return Err(self.range_error(OUT_OF_RANGE));
+            }
         }
         Ok(order(ends[0], ends[1]))
     }
@@ -1056,24 +1130,27 @@ impl JsRuntime {
             (None, Some(count)) => Precision::Digits(count),
             (None, None) => Precision::Auto,
         };
-        let exact = record.exact();
-        let mut shown = exact.map(i128::unsigned_abs);
+        let mut exact = record.exact();
         if let Precision::Digits(count) = precision {
-            // Rounding the time part may carry whole days out of it, which join
-            // the days field: the result balances up to days, not hours.
-            let magnitude = record.absolute();
-            let rounded = round_to_increment(
-                magnitude.time_nanos(),
-                10_i128.pow(9 - u32::from(count)),
-                mode,
-            );
-            let parts = balance_time(rounded, Unit::Day);
-            shown[3] = exact[3].unsigned_abs() + parts[0].unsigned_abs();
-            for (slot, part) in shown[4..].iter_mut().zip(&parts[1..]) {
-                *slot = part.unsigned_abs();
+            // Preserve the original largest unit (never balance a seconds-
+            // only duration into minutes). Calendar-bearing durations can
+            // carry into days, but never into variable-length months/years.
+            let largest = record.largest_unit().max(Unit::Day).min(Unit::Second);
+            let rounded =
+                round_to_increment(record.time_nanos(), 10_i128.pow(9 - u32::from(count)), mode);
+            let normalized = exact[3] * NANOS_PER_DAY + rounded;
+            if normalized.abs() >= (1_i128 << 53) * 1_000_000_000 {
+                return Err(self.range_error(OUT_OF_RANGE));
             }
+            let parts = balance_time(normalized, largest);
+            exact[3..].copy_from_slice(&parts);
         }
-        Ok(duration_text(shown, record.sign() < 0, precision))
+        let negative = exact.iter().any(|value| *value < 0);
+        Ok(duration_text(
+            exact.map(i128::unsigned_abs),
+            negative,
+            precision,
+        ))
     }
 
     /// The Duration methods and statics, dispatched by name.
@@ -1147,10 +1224,14 @@ impl JsRuntime {
                 Ok(JsValue::String((text).into()))
             }
             // `toJSON` and `toLocaleString` take no options, so none are read.
-            TemporalMethod::ToJSON | TemporalMethod::ToLocaleString => {
+            TemporalMethod::ToJSON => {
                 let record = self.duration_of(receiver)?;
                 let text = self.duration_to_string(dom, record, &JsValue::Undefined)?;
                 Ok(JsValue::String((text).into()))
+            }
+            TemporalMethod::ToLocaleString => {
+                let record = self.duration_of(receiver)?;
+                self.intl_duration_to_locale_string(dom, record, arguments)
             }
             TemporalMethod::ValueOf => Err(JsError::type_error(
                 "Temporal.Duration cannot be converted to a primitive; use compare() or toString()",
