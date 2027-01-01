@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use render_core::paint::Surface;
 use winit::window::Window;
 
-use crate::compositor::PlatformPresenter;
+use crate::compositor::{PackedPageOverlay, PlatformPresenter};
 
 const SHADER: &str = r"
 struct VertexOutput {
@@ -754,6 +754,10 @@ impl PlatformPresenter for GpuPresenter {
         self.present_texture()
     }
 
+    fn prefers_rgba_page(&self) -> bool {
+        true
+    }
+
     fn present_full(&mut self, frame: &[u32], width: u32, height: u32) -> Result<(), String> {
         let expected = frame_pixels(width, height)?;
         if frame.len() != expected {
@@ -776,9 +780,29 @@ impl PlatformPresenter for GpuPresenter {
         origin_x: u32,
         origin_y: u32,
     ) -> Result<Duration, String> {
+        self.present_packed_page_with_overlay(page, &[], origin_x, origin_y, None)
+    }
+
+    fn present_packed_page_with_overlay(
+        &mut self,
+        page: &Surface,
+        _packed_rgb: &[u32],
+        origin_x: u32,
+        origin_y: u32,
+        overlay: Option<&PackedPageOverlay>,
+    ) -> Result<Duration, String> {
         let started = Instant::now();
         if self.width == 0 || self.height == 0 || self.rgba.is_empty() {
             return Err("no full window frame has been presented yet".to_owned());
+        }
+        if overlay.is_some_and(|patch| {
+            !patch.fits_page(
+                (self.width, self.height),
+                (origin_x, origin_y),
+                (page.width(), page.height()),
+            )
+        }) {
+            return Err("native GPU overlay exceeds current page".to_owned());
         }
         let row_bytes = rgba_row_bytes(self.width)?;
         let (copy_width, copy_height) = write_page_rgba(
@@ -790,11 +814,26 @@ impl PlatformPresenter for GpuPresenter {
             origin_x,
             origin_y,
         )?;
+        if let Some(patch) = overlay {
+            write_overlay_rgba(&mut self.rgba, row_bytes, patch);
+        }
         // `base` is only the source for a later full-window upload; the scroll
         // path updates the upload buffer directly so the unchanged chrome is
         // neither converted nor transferred again.
         self.upload_rgba_region(origin_x, origin_y, copy_width, copy_height)?;
         Ok(started.elapsed())
+    }
+}
+
+fn write_overlay_rgba(rgba: &mut [u8], row_bytes: usize, patch: &PackedPageOverlay) {
+    let count = patch.width as usize;
+    for (row, pixels) in patch.pixels.chunks_exact(count).enumerate() {
+        let start = (patch.y as usize + row) * row_bytes + patch.x as usize * 4;
+        let output = &mut rgba[start..start + count * 4];
+        for (&pixel, output) in pixels.iter().zip(output.as_chunks_mut::<4>().0) {
+            let [_, red, green, blue] = pixel.to_be_bytes();
+            *output = [red, green, blue, 0xff];
+        }
     }
 }
 
@@ -1115,5 +1154,41 @@ mod tests {
         assert_eq!(clipped, (1, 1));
         let offset = 2 * row_bytes + 2 * 4;
         assert_eq!(&rgba[offset..offset + 4], &[1, 2, 3, 0xff]);
+    }
+
+    #[test]
+    fn accepted_overlay_rgba_matches_complete_window_without_touching_padding() {
+        use super::{PackedPageOverlay, write_overlay_rgba};
+        let width = 5;
+        let height = 8;
+        let row_bytes = rgba_row_bytes(width).unwrap();
+        let chrome = 0x0055_6611;
+        let raw = Color::rgba(12, 78, 31, 40);
+        let page = Surface::new(width, 6, raw);
+        let patch = PackedPageOverlay {
+            x: 3,
+            y: 3,
+            width: 2,
+            height: 4,
+            pixels: vec![0x00bc_a548; 8],
+        };
+        assert!(patch.fits_page((width, height), (0, 2), (width, 6)));
+        let mut reference = vec![chrome; (width * height) as usize];
+        let mut actual = Vec::new();
+        fill_rgba(&reference, width, height, &mut actual).unwrap();
+        write_page_rgba(&mut actual, row_bytes, width, height, &page, 0, 2).unwrap();
+        write_overlay_rgba(&mut actual, row_bytes, &patch);
+        for y in 2..height {
+            for x in 0..width {
+                reference[(y * width + x) as usize] = if x >= 3 && (3..7).contains(&y) {
+                    0x00bc_a548
+                } else {
+                    0x000c_4e1f
+                };
+            }
+        }
+        let mut expected = Vec::new();
+        fill_rgba(&reference, width, height, &mut expected).unwrap();
+        assert_eq!(actual, expected);
     }
 }

@@ -14,8 +14,118 @@ use render_core::paint::Surface;
 use softbuffer::Rect as SoftBufferRect;
 use winit::dpi::PhysicalSize;
 
+use render_browser::chrome::{Canvas, ChromeTheme, ScrollbarGeometry, paint_scrollbar};
+use render_browser::compositor::PackedPageOverlay;
+
 const MAX_DAMAGE_RECTS: usize = 16;
 const DAMAGE_FULL_THRESHOLD_PERCENT: u64 = 75;
+
+/// The exact current accepted page source for the small native overlay.
+/// A GPU page needs only the thumb's words packed, not its whole viewport.
+pub(crate) enum ScrollbarPatchPixels<'a> {
+    Packed(&'a [u32]),
+    Rgba(&'a [render_core::paint::Color]),
+}
+
+impl ScrollbarPatchPixels<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Packed(pixels) => pixels.len(),
+            Self::Rgba(pixels) => pixels.len(),
+        }
+    }
+
+    fn copy_row(&self, start: usize, destination: &mut [u32]) {
+        let end = start + destination.len();
+        match self {
+            Self::Packed(pixels) => destination.copy_from_slice(&pixels[start..end]),
+            Self::Rgba(pixels) => {
+                for (destination, source) in
+                    destination
+                        .iter_mut()
+                        .zip(pixels[start..end].iter().copied().map(|color| {
+                            (u32::from(color.red) << 16)
+                                | (u32::from(color.green) << 8)
+                                | u32::from(color.blue)
+                        }))
+                {
+                    *destination = source;
+                }
+            }
+        }
+    }
+}
+
+/// Reuse the existing native CPU frame only as scratch for the thumb's
+/// physical rectangle. Copy its *current* underlying raw page pixels into
+/// that rectangle, paint with the same global-coordinate Canvas as a full
+/// compose, and return only the finished small overlay. Canonical page pixels
+/// are never modified; old thumbs are replaced by the next raw page upload.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "the thumb is clipped to finite physical window dimensions before conversion"
+)]
+pub(crate) fn prepare_scrollbar_patch(
+    scratch: &mut [u32],
+    size: PhysicalSize<u32>,
+    (page, page_size, page_origin_y): (ScrollbarPatchPixels<'_>, PhysicalSize<u32>, u32),
+    geometry: &ScrollbarGeometry,
+    (hot, dragging): (bool, bool),
+    theme: ChromeTheme,
+) -> Option<PackedPageOverlay> {
+    let thumb = geometry.thumb;
+    if ![thumb.x, thumb.y, thumb.width, thumb.height]
+        .iter()
+        .all(|value| value.is_finite())
+        || thumb.width <= 0.0
+        || thumb.height <= 0.0
+        || (size.width as usize).checked_mul(size.height as usize) != Some(scratch.len())
+        || (page_size.width as usize).checked_mul(page_size.height as usize) != Some(page.len())
+    {
+        return None;
+    }
+    let x = thumb.x.floor().max(0.0) as u32;
+    let y = thumb.y.floor().max(0.0) as u32;
+    let right = (thumb.x + thumb.width).ceil().clamp(0.0, size.width as f32) as u32;
+    let bottom = (thumb.y + thumb.height)
+        .ceil()
+        .clamp(0.0, size.height as f32) as u32;
+    if x >= right
+        || y >= bottom
+        || y < page_origin_y
+        || right > page_size.width
+        || bottom > page_origin_y.saturating_add(page_size.height)
+    {
+        return None;
+    }
+    let count = (right - x) as usize;
+    for row in y..bottom {
+        let destination = row as usize * size.width as usize + x as usize;
+        let source = (row - page_origin_y) as usize * page_size.width as usize + x as usize;
+        page.copy_row(source, &mut scratch[destination..destination + count]);
+    }
+    paint_scrollbar(
+        &mut Canvas::new(scratch, size.width, size.height),
+        geometry,
+        hot,
+        dragging,
+        theme,
+    );
+    let mut pixels = Vec::with_capacity(count * (bottom - y) as usize);
+    for row in y..bottom {
+        let start = row as usize * size.width as usize + x as usize;
+        pixels.extend_from_slice(&scratch[start..start + count]);
+    }
+    Some(PackedPageOverlay {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+        pixels,
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameRect {
@@ -305,4 +415,192 @@ fn changed_page_damage_is_exact_for_disjoint_animation_regions_and_resize() {
             .unwrap()
             .full
     );
+}
+
+#[cfg(test)]
+#[test]
+fn retained_native_scrollbar_patch_matches_full_global_canvas_and_preserves_raw_page() {
+    use render_browser::chrome::{Rect, scrollbar_geometry};
+
+    for (width, height, chrome_height, scale) in [
+        (257_u32, 213_u32, 47_u32, 1.0),
+        (321, 266, 59, 1.25),
+        (386, 319, 71, 1.5),
+        (514, 426, 94, 2.0),
+        (2360, 1560, 180, 2.0),
+    ] {
+        let size = PhysicalSize::new(width, height);
+        let page_size = PhysicalSize::new(width, height - chrome_height);
+        let content = Rect {
+            x: 0.0,
+            y: chrome_height as f32,
+            width: width as f32,
+            height: page_size.height as f32,
+        };
+        let page = (0..width * page_size.height)
+            .map(|index| index.wrapping_mul(0x0013_5f7d) & 0x00ff_ffff)
+            .collect::<Vec<_>>();
+        let original = page.clone();
+        let raw = vec![0x0011_2233; (width * height) as usize];
+        for offset in [0.0, 19.375, 600.5] {
+            for (hot, dragging, theme) in [
+                (false, false, ChromeTheme::Light),
+                (true, true, ChromeTheme::Dark),
+            ] {
+                let viewport = page_size.height as f32 / scale;
+                let geometry =
+                    scrollbar_geometry(content, viewport + 1000.0, viewport, offset, scale)
+                        .expect("scrollable page");
+                let mut full = raw.clone();
+                blit_page(&mut full, size, &page, page_size, chrome_height);
+                paint_scrollbar(
+                    &mut Canvas::new(&mut full, width, height),
+                    &geometry,
+                    hot,
+                    dragging,
+                    theme,
+                );
+                // Scratch intentionally contains stale viewport/previous thumb
+                // bytes. Only the current thumb's bounded rectangle is rebuilt.
+                let mut scratch = vec![0x00ae_becf; full.len()];
+                let scratch_before = scratch.clone();
+                let patch = prepare_scrollbar_patch(
+                    &mut scratch,
+                    size,
+                    (
+                        ScrollbarPatchPixels::Packed(&page),
+                        page_size,
+                        chrome_height,
+                    ),
+                    &geometry,
+                    (hot, dragging),
+                    theme,
+                )
+                .expect("current thumb fits the page");
+                assert!(patch.fits_page(
+                    (width, height),
+                    (0, chrome_height),
+                    (width, page_size.height)
+                ));
+                assert!(patch.pixels.len() < page.len() / 15);
+                let mut accepted = raw.clone();
+                blit_page(&mut accepted, size, &page, page_size, chrome_height);
+                for row in 0..patch.height as usize {
+                    let start = (patch.y as usize + row) * width as usize + patch.x as usize;
+                    let count = patch.width as usize;
+                    let pixels = &patch.pixels[row * count..(row + 1) * count];
+                    assert_eq!(pixels, &full[start..start + count]);
+                    accepted[start..start + count].copy_from_slice(pixels);
+                    assert_eq!(&scratch[start..start + count], pixels);
+                }
+                assert_eq!(accepted, full);
+                assert_eq!(page, original);
+                // No writes outside the patch, including browser chrome.
+                for (index, (&before, &after)) in scratch_before.iter().zip(&scratch).enumerate() {
+                    let (x, y) = (index % width as usize, index / width as usize);
+                    if x < patch.x as usize
+                        || x >= (patch.x + patch.width) as usize
+                        || y < patch.y as usize
+                        || y >= (patch.y + patch.height) as usize
+                    {
+                        assert_eq!(before, after);
+                    }
+                }
+                assert!(
+                    prepare_scrollbar_patch(
+                        &mut scratch[..10],
+                        size,
+                        (
+                            ScrollbarPatchPixels::Packed(&page),
+                            page_size,
+                            chrome_height
+                        ),
+                        &geometry,
+                        (hot, dragging),
+                        theme,
+                    )
+                    .is_none()
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rgba_native_thumb_packs_only_current_bounded_pixels_and_matches_packed_source() {
+    use render_browser::chrome::{Rect, scrollbar_geometry};
+    use render_core::paint::Color;
+
+    let document = render_core::document::Document::parse(
+        "<!doctype html><style>html,body{margin:0;background:linear-gradient(23deg,rgba(10,40,80,.31),#f3c474)}div{width:129px;height:121px;background:linear-gradient(107deg,#123456,rgba(233,19,95,.73))}</style><div></div>",
+    );
+    let mut options = render_core::document::DocumentRenderOptions::default();
+    options.layout.viewport = render_core::layout::PhysicalSize {
+        width: 257.0,
+        height: 193.0,
+    };
+    let fonts = render_browser::font_backend::SystemFontBackend::load().unwrap();
+    let output = document.render_with_images(
+        options,
+        render_core::document::DocumentBackends {
+            text_measurer: &fonts,
+            text_shaper: &fonts,
+            glyph_masks: &fonts,
+            font_face_installer: None,
+        },
+        &render_core::image::ImageResources::default(),
+    );
+    let raw = output.raster.surface;
+    let original = raw.clone();
+    let packed = surface_to_softbuffer(&raw);
+    let page_size = PhysicalSize::new(raw.width(), raw.height());
+    let chrome_height = 47;
+    let size = PhysicalSize::new(page_size.width, page_size.height + chrome_height);
+    let geometry = scrollbar_geometry(
+        Rect {
+            x: 0.0,
+            y: chrome_height as f32,
+            width: page_size.width as f32,
+            height: page_size.height as f32,
+        },
+        1400.0,
+        193.0,
+        137.5,
+        1.25,
+    )
+    .unwrap();
+    let mut packed_scratch = vec![0x00ae_becf; (size.width * size.height) as usize];
+    let mut raw_scratch = packed_scratch.clone();
+    let expected = prepare_scrollbar_patch(
+        &mut packed_scratch,
+        size,
+        (
+            ScrollbarPatchPixels::Packed(&packed),
+            page_size,
+            chrome_height,
+        ),
+        &geometry,
+        (true, false),
+        ChromeTheme::Dark,
+    )
+    .unwrap();
+    let actual = prepare_scrollbar_patch(
+        &mut raw_scratch,
+        size,
+        (
+            ScrollbarPatchPixels::Rgba(raw.pixels()),
+            page_size,
+            chrome_height,
+        ),
+        &geometry,
+        (true, false),
+        ChromeTheme::Dark,
+    )
+    .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(raw_scratch, packed_scratch);
+    assert_eq!(raw, original);
+    assert!(actual.pixels.len() < raw.pixels().len() / 20);
+    assert_ne!(raw.pixel(0, 0), Some(Color::TRANSPARENT));
 }

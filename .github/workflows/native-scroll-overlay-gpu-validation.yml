@@ -1,0 +1,72 @@
+name: Validate GPU-owned retained native scroll
+on:
+  push:
+    branches: [validation/gpu-lazy-rgba-jan1]
+permissions:
+  contents: read
+jobs:
+  actual-native:
+    if: github.ref == 'refs/heads/validation/gpu-lazy-rgba-jan1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          components: clippy, rustfmt
+      - name: Verify exact native source and install actual X11 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo apt-get update
+          packages=(pkg-config libdav1d-dev xvfb xauth libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxinerama1 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk python3-pil python3-xlib)
+          sudo apt-get install -y "${packages[@]}"
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'import Xlib,PIL; print("native X11 capture dependencies ready")'
+          mkdir -p "$RUNNER_TEMP/native-overlay-proof"
+          { git show -s --format='%H %T'; uname -a; lscpu; rustc -vV; cargo --version; dpkg-query -W "${packages[@]}"; } > "$RUNNER_TEMP/native-overlay-proof/provenance.txt"
+      - name: Unchanged strict and focused native presenter raw tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          cargo clippy --locked -p render-browser --all-targets -- -D warnings
+          cargo test --locked --release -p render-browser --bin render-browser retained_native_scrollbar_patch_matches_full_global_canvas_and_preserves_raw_page -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-overlay-proof/frame-unit.log"
+          cargo test --locked --release -p render-browser --bin render-browser accepted_overlay_replaces_only_current_thumb_and_rejects_bad_bounds -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-overlay-proof/softbuffer-unit.log"
+          cargo test --locked --release -p render-browser --lib accepted_overlay_rgba_matches_complete_window_without_touching_padding -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-overlay-proof/gpu-unit.log"
+          cargo test --locked --release -p render-browser --bin render-browser gpu_scroll_owns_worker_rgba_and_cpu_retry_materializes_only_current_pixels -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-overlay-proof/gpu-ownership-unit.log"
+          cargo test --locked --release -p render-browser --bin render-browser rgba_native_thumb_packs_only_current_bounded_pixels_and_matches_packed_source -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-overlay-proof/gpu-roi-unit.log"
+          cargo build --locked --release -p render-browser --bin render-browser
+          sha256sum target/release/render-browser >> "$RUNNER_TEMP/native-overlay-proof/provenance.txt"
+      - name: Exact visible native scroll and clean observed timing
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dpr in 1 2; do
+            for backend in softbuffer gpu; do
+              for mode in diagnostic clean; do
+                flags=()
+                if [ "$mode" = diagnostic ]; then
+                  flags+=(--diagnostic)
+                  if [ "$backend" = gpu ]; then flags+=(--expect-gpu-lazy); fi
+                fi
+                out="$RUNNER_TEMP/native-overlay-proof/$backend-dpr$dpr-$mode"
+                xvfb-run -a -s '-screen 0 2560x2048x24 -dpi 96 -nolisten tcp'                   /usr/bin/python3 tools/test_native_scroll_overlay.py                     --browser target/release/render-browser --out "$out" --dpr "$dpr" --backend "$backend" "${flags[@]}"
+              done
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-overlay-actual-proof
+          path: ${{ runner.temp }}/native-overlay-proof
+          if-no-files-found: error
+          retention-days: 14
