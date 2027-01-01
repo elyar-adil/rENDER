@@ -37,7 +37,7 @@ use crate::value::ObjectHost;
 use render_dom::Dom;
 
 use duration::DurationRecord;
-use iso::{IsoDate, IsoTime};
+use iso::IsoTime;
 
 /// The classes and the namespace object that owns the `Now` functions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -191,9 +191,9 @@ pub(crate) enum TemporalValue {
     PlainDateTime(calendar::CalendarDateTime),
     PlainTime(IsoTime),
     /// The ISO year and month, with the reference day the spec keeps for it.
-    PlainYearMonth(IsoDate),
+    PlainYearMonth(calendar::CalendarDate),
     /// The month and day, with the reference ISO year the spec keeps for it.
-    PlainMonthDay(IsoDate),
+    PlainMonthDay(calendar::CalendarDate),
 }
 
 /// A `(name, operation, length)` method entry.

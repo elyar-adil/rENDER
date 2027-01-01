@@ -465,7 +465,7 @@ pub(crate) fn parse_year_month(text: &str) -> Option<ParsedDateTime> {
 /// caller supplies another.
 pub(crate) fn parse_month_day(text: &str) -> Option<ParsedDateTime> {
     let mut cursor = Cursor::new(text);
-    if cursor.peek() == Some(b'-') {
+    if text.starts_with("--") {
         cursor.position += 1;
         if !cursor.eat_one_of(b"-") {
             return None;

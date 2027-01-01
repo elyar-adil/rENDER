@@ -36,16 +36,6 @@ pub(super) struct CalendarBag {
 }
 
 impl JsRuntime {
-    /// The ISO backing of an ISO-only `PlainDate` consumer. Do not discard a
-    /// non-ISO identity when a consumer still performs ISO calendar math.
-    pub(super) fn date_of(&mut self, receiver: ObjectId) -> Result<IsoDate, JsError> {
-        let date = self.calendar_date_of(receiver)?;
-        if date.calendar != CalendarId::Iso {
-            return Err(self.range_error("non-ISO calendar not supported by this operation"));
-        }
-        Ok(date.iso)
-    }
-
     fn calendar_date_of(&self, receiver: ObjectId) -> Result<CalendarDate, JsError> {
         match self.temporal_host(receiver) {
             Some(TemporalValue::PlainDate(date)) => Ok(date),
@@ -695,18 +685,16 @@ impl JsRuntime {
                 })
             }
             TemporalMethod::ToPlainYearMonth => {
-                let date = self.date_of(receiver)?;
-                self.temporal_instance(
-                    TemporalKind::PlainYearMonth,
-                    TemporalValue::PlainYearMonth(IsoDate { day: 1, ..date }),
-                )
+                let date = self.calendar_date_of(receiver)?;
+                let date = calendar::year_month_reference(date)
+                    .ok_or_else(|| self.range_error("year-month reference outside range"))?;
+                self.year_month_value(date)
             }
             TemporalMethod::ToPlainMonthDay => {
-                let date = self.date_of(receiver)?;
-                self.temporal_instance(
-                    TemporalKind::PlainMonthDay,
-                    TemporalValue::PlainMonthDay(IsoDate { year: 1972, ..date }),
-                )
+                let date = self.calendar_date_of(receiver)?;
+                let date = calendar::month_day_reference(date, true)
+                    .ok_or_else(|| self.range_error("month-day reference outside range"))?;
+                self.month_day_value(date)
             }
             other => self.plain_date_getter(receiver, other),
         }

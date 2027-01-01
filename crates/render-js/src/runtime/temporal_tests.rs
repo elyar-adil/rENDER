@@ -293,9 +293,12 @@ fn plain_year_month_and_month_day_keep_their_reference_days() {
         ok("Temporal.PlainYearMonth.from('2020-05-15').toString()"),
         "2020-05"
     );
+    assert_eq!(ok("new Temporal.PlainMonthDay(2, 29).toString()"), "02-29");
+    // Current ECMA TemporalMonthDayToString omits the two leading
+    // hyphens for ISO calendarName=auto/never. Legacy input remains valid.
     assert_eq!(
-        ok("new Temporal.PlainMonthDay(2, 29).toString()"),
-        "--02-29"
+        ok("Temporal.PlainMonthDay.from('--02-29').toString()"),
+        "02-29"
     );
     assert_eq!(
         ok("new Temporal.PlainMonthDay(2, 29).toString({ calendarName: 'always' })"),
@@ -772,5 +775,64 @@ fn zoned_date_time_locale_string_uses_its_own_zone() {
     assert_eq!(
         throws("new Intl.DateTimeFormat().format(new Temporal.ZonedDateTime(0n,'UTC'))"),
         "TypeError"
+    );
+}
+
+#[test]
+fn calendar_year_month_and_month_day_use_civil_reference_dates() {
+    // Pinned ICU calendar arithmetic is independently confirmed by Chromium
+    // 159.0.8154.112, not by a second implementation of these same helpers.
+    assert_eq!(
+        ok("Temporal.PlainYearMonth.from('2024-03-20[u-ca=hebrew]').toString()"),
+        "2024-03-11[u-ca=hebrew]"
+    );
+    assert_eq!(
+        ok("Temporal.PlainMonthDay.from('2024-03-20[u-ca=hebrew]').toString()"),
+        "1972-02-25[u-ca=hebrew]"
+    );
+    assert_eq!(
+        ok("Temporal.PlainMonthDay.from({calendar:'hebrew',monthCode:'M05L',day:30}).toString()"),
+        "1970-03-08[u-ca=hebrew]"
+    );
+    assert_eq!(
+        throws("Temporal.PlainMonthDay.from({calendar:'hebrew',month:3,monthCode:'M03',day:20})"),
+        "TypeError"
+    );
+    assert_eq!(
+        ok("new Temporal.PlainYearMonth(-271821,4).toString()"),
+        "-271821-04"
+    );
+    assert_eq!(
+        ok(
+            "Temporal.PlainYearMonth.compare(new Temporal.PlainYearMonth(2020,1,'iso8601',2),new Temporal.PlainYearMonth(2020,1,'iso8601',1))"
+        ),
+        "1"
+    );
+}
+
+#[test]
+fn zoned_date_time_legacy_alias_uses_current_geographic_rules() {
+    assert_eq!(
+        ok(
+            r"var pairs=[['CST6CDT','America/Chicago'],['EST','America/Panama'],['MST','America/Phoenix'],['HST','Pacific/Honolulu']];
+            pairs.every(([alias,primary])=>[1901,1942,1960,2024].every(year=>{
+                var instant=Temporal.PlainDate.from({year,month:7,day:1}).toZonedDateTime('UTC');
+                var a=instant.withTimeZone(alias),b=instant.withTimeZone(primary);
+                return a.timeZoneId===alias&&a.equals(b)&&a.offsetNanoseconds===b.offsetNanoseconds;
+            }))"
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn zoned_date_time_rounds_repeated_midnight_to_first_day_start() {
+    assert_eq!(
+        ok(
+            r"var z=Temporal.ZonedDateTime.from('2010-03-04T23:10:00+08:00[Antarctica/Casey]');
+            [z.round({smallestUnit:'day',roundingMode:'floor'}).toString(),z.round('day').toString(),
+            z.round({smallestUnit:'day',roundingMode:'ceil'}).toString()].join('|')"
+        ),
+        "2010-03-04T00:00:00+11:00[Antarctica/Casey]|2010-03-05T00:00:00+11:00[Antarctica/Casey]|2010-03-05T00:00:00+11:00[Antarctica/Casey]"
     );
 }

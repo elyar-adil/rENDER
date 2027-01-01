@@ -694,7 +694,15 @@ impl JsRuntime {
         if span == 0 {
             return Err(self.range_error(OUT_OF_RANGE));
         }
-        let steps = round_to_increment(value, span, mode) / span;
+        let steps = if mode == RoundingMode::HalfEven && value.rem_euclid(span) * 2 == span {
+            // Round the *absolute calendar-unit count*, not just the fractional
+            // distance from the lower anchor. A tie above one whole increment
+            // rounds up to two, whereas a tie above two rounds down to two.
+            let quotient = value.div_euclid(span);
+            quotient + i128::from((base / increment + quotient).rem_euclid(2) != 0)
+        } else {
+            round_to_increment(value, span, mode) / span
+        };
         let counted = (sign * (base + increment * steps)) as i64;
         let result = match unit {
             Unit::Year => add_iso_date(relative, counted, 0, 0, 0, true),

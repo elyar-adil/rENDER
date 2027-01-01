@@ -256,10 +256,10 @@ impl JsRuntime {
             JsValue::Object(object) => match self.temporal_host(*object) {
                 Some(TemporalValue::PlainDate(date)) => Ok(date.calendar),
                 Some(TemporalValue::PlainDateTime(datetime)) => Ok(datetime.calendar),
-                Some(TemporalValue::ZonedDateTime(zoned)) => Ok(zoned.calendar),
-                Some(TemporalValue::PlainMonthDay(_) | TemporalValue::PlainYearMonth(_)) => {
-                    Ok(CalendarId::Iso)
+                Some(TemporalValue::PlainMonthDay(date) | TemporalValue::PlainYearMonth(date)) => {
+                    Ok(date.calendar)
                 }
+                Some(TemporalValue::ZonedDateTime(zoned)) => Ok(zoned.calendar),
                 _ => Err(JsError::type_error(
                     "calendar must be a string or a Temporal object",
                 )),
@@ -292,16 +292,6 @@ impl JsRuntime {
             _ => Err(JsError::type_error(
                 "calendar must be a string or a Temporal object",
             )),
-        }
-    }
-
-    /// The currently ISO-only Temporal classes must not accept a calendar
-    /// object and silently drop its real identity.
-    pub(super) fn calendar_id(&mut self, value: &JsValue) -> Result<(), JsError> {
-        if self.temporal_calendar_identifier(value)? == super::calendar::CalendarId::Iso {
-            Ok(())
-        } else {
-            Err(self.range_error("non-ISO calendar not yet supported for this Temporal type"))
         }
     }
 
@@ -404,6 +394,7 @@ impl JsRuntime {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum UnitGroup {
     Date,
+    YearAndMonth,
     Time,
     /// A day and the time units: what `PlainDateTime.round` accepts.
     DayAndTime,
@@ -416,6 +407,7 @@ impl UnitGroup {
     fn contains(self, unit: Unit) -> bool {
         match self {
             Self::Date => matches!(unit, Unit::Year | Unit::Month | Unit::Week | Unit::Day),
+            Self::YearAndMonth => matches!(unit, Unit::Year | Unit::Month),
             Self::Time => unit.is_time(),
             Self::DayAndTime => unit == Unit::Day || unit.is_time(),
             Self::MinuteAndFiner => unit.is_time() && unit != Unit::Hour,

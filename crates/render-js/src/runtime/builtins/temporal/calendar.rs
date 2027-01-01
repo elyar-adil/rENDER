@@ -310,6 +310,77 @@ pub(crate) fn from_fields(
     })
 }
 
+/// Canonical reference to the first day of the corresponding civil month.
+pub(super) fn year_month_reference(date: CalendarDate) -> Option<CalendarDate> {
+    if date.calendar == CalendarId::Iso {
+        return Some(CalendarDate::iso(IsoDate { day: 1, ..date.iso }));
+    }
+    let day = date.fields()?.day;
+    add(date, [0, 0, 0, 1 - i64::from(day)], false)
+}
+
+/// Resolve a civil month/day to the ECMAScript-defined reference year using
+/// the same calendar provider. This handles lunar leap months and month lengths.
+pub(super) fn month_day_from_code(
+    calendar: CalendarId,
+    code: &str,
+    day: u8,
+    constrain: bool,
+) -> Option<CalendarDate> {
+    let provider_reference = |code: &str, day: u8, constrain: bool| {
+        let mut input = DateFields::default();
+        input.month_code = Some(code.as_bytes());
+        input.day = Some(day);
+        let mut options = DateFromFieldsOptions::default();
+        options.overflow = Some(overflow(constrain));
+        options.missing_fields_strategy = Some(icu_calendar::options::MissingFieldsStrategy::Ecma);
+        let date = Date::try_from_fields(input, options, calendar.provider()).ok()?;
+        let iso = provider_iso(&date)?;
+        // CalendarMonthDayToISOReferenceDate defines the latest matching ISO
+        // date in 1900..1972, else the earliest in 1973..2035. Pre-1900
+        // astronomical approximations are not reliable reference dates.
+        (1900..=2035)
+            .contains(&iso.year)
+            .then_some(CalendarDate { iso, calendar })
+    };
+    if matches!(calendar, CalendarId::Chinese | CalendarId::Dangi) {
+        let day = if constrain { day.min(30) } else { day };
+        if day == 0 || day > 30 {
+            return None;
+        }
+        if let Some(date) = provider_reference(code, day, false) {
+            return Some(date);
+        }
+        // ECMA-402's Chinese/Dangi reference-year rule explicitly constrains
+        // a leap month absent from the reliable reference interval to the
+        // corresponding ordinary month, keeping the regulated day.
+        if constrain && let Some(ordinary_code) = code.strip_suffix('L') {
+            return provider_reference(ordinary_code, day, false);
+        }
+        return None;
+    }
+    let date = provider_reference(code, day, constrain)?;
+    if !constrain {
+        return Some(date);
+    }
+    // The provider can select a reference year for the original day before
+    // clamping it. Canonicalize the actual regulated month/day, notably an
+    // Islamic alternating 29-day month requested with day 30.
+    let fields = date.fields()?;
+    if fields.month_code == code && fields.day == day {
+        Some(date)
+    } else {
+        provider_reference(&fields.month_code, fields.day, false)
+    }
+}
+
+/// Preserve the civil month code and regulate rare leap months using the
+/// caller's overflow option before choosing their ISO reference date.
+pub(super) fn month_day_reference(date: CalendarDate, constrain: bool) -> Option<CalendarDate> {
+    let fields = date.fields()?;
+    month_day_from_code(date.calendar, &fields.month_code, fields.day, constrain)
+}
+
 /// Signed year/month/week/day counts, all in the same direction.
 pub(crate) type DateParts = [i64; 4];
 

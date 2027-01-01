@@ -5,7 +5,6 @@
 use std::fmt::Write as _;
 
 use super::iso::{IsoDate, IsoTime, NANOS_PER_SECOND};
-use super::options::CalendarDisplay;
 
 /// How many fractional-second digits a time or duration prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,16 +64,6 @@ pub(crate) fn fraction_text(sub_second: u64, precision: Precision) -> String {
                 format!(".{trimmed}")
             }
         }
-    }
-}
-
-/// The bracketed calendar annotation for `display`. Every Temporal value here
-/// uses the ISO calendar, so `auto` and `never` print nothing.
-pub(crate) const fn calendar_text(display: CalendarDisplay) -> &'static str {
-    match display {
-        CalendarDisplay::Auto | CalendarDisplay::Never => "",
-        CalendarDisplay::Always => "[u-ca=iso8601]",
-        CalendarDisplay::Critical => "[!u-ca=iso8601]",
     }
 }
 

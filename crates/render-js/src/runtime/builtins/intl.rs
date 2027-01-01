@@ -144,9 +144,9 @@ impl DateTimeFormattable {
         match self {
             Self::Temporal(TemporalValue::PlainDate(date)) => Some(date.calendar),
             Self::Temporal(TemporalValue::PlainDateTime(datetime)) => Some(datetime.calendar),
-            Self::Temporal(TemporalValue::PlainYearMonth(_) | TemporalValue::PlainMonthDay(_)) => {
-                Some(CalendarId::Iso)
-            }
+            Self::Temporal(
+                TemporalValue::PlainYearMonth(date) | TemporalValue::PlainMonthDay(date),
+            ) => Some(date.calendar),
             _ => None,
         }
     }
@@ -3500,6 +3500,19 @@ impl JsRuntime {
     ) -> Result<JsValue, JsError> {
         let options =
             self.intl_date_time_format_options(dom, arguments.first(), arguments.get(1))?;
+        // The Temporal locale methods use date-only required fields. In
+        // contrast, a general DateTimeFormat may ignore an inapplicable time
+        // style when formatting these values with a date style.
+        if options.time_style.is_some()
+            && matches!(
+                value,
+                TemporalValue::PlainYearMonth(_) | TemporalValue::PlainMonthDay(_)
+            )
+        {
+            return Err(JsError::type_error(
+                "timeStyle is invalid for this Temporal date type",
+            ));
+        }
         let (options, input) =
             self.date_time_format_record(&options, DateTimeFormattable::Temporal(value))?;
         let parts = self.date_time_format_parts(&options, input)?;
@@ -3578,11 +3591,17 @@ impl JsRuntime {
             ),
             TemporalValue::PlainYearMonth(date) => (
                 TemporalFormatKind::YearMonth,
-                datetime_epoch_nanos(IsoDateTime { date, time: noon }),
+                datetime_epoch_nanos(IsoDateTime {
+                    date: date.iso,
+                    time: noon,
+                }),
             ),
             TemporalValue::PlainMonthDay(date) => (
                 TemporalFormatKind::MonthDay,
-                datetime_epoch_nanos(IsoDateTime { date, time: noon }),
+                datetime_epoch_nanos(IsoDateTime {
+                    date: date.iso,
+                    time: noon,
+                }),
             ),
             _ => return Err(JsError::type_error("Unsupported Temporal format type")),
         };

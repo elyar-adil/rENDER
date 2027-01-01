@@ -50,10 +50,11 @@ impl DateTimeZone {
             let database = DATABASE.get_or_init(TimeZoneDatabase::bundled);
             let mut names = std::collections::BTreeSet::from(["UTC".to_owned()]);
             for name in database.available() {
-                if let Ok(zone) = database.get(name.as_str())
-                    && let Some(primary) = zone.primary_iana_name()
-                {
-                    names.insert(primary.to_owned());
+                if let Ok(zone) = database.get(name.as_str()) {
+                    let zone = resolve_legacy_rules(database, zone);
+                    if let Some(primary) = zone.primary_iana_name() {
+                        names.insert(primary.to_owned());
+                    }
                 }
             }
             names.into_iter().collect()
@@ -87,7 +88,33 @@ impl DateTimeZone {
 // This finite database bounds the table independently of script allocations;
 // aliases retain their own canonical casing, rather than arbitrary user text.
 static DATABASE: OnceLock<TimeZoneDatabase> = OnceLock::new();
-static ZONES: Mutex<Vec<TimeZone>> = Mutex::new(Vec::new());
+static ZONES: Mutex<Vec<ZoneEntry>> = Mutex::new(Vec::new());
+
+struct ZoneEntry {
+    identifier: String,
+    rules: TimeZone,
+}
+
+/// Older TZDB releases carried standalone rules for legacy aliases (EST,
+/// CST6CDT, etc.) instead of their current backward links. The existing
+/// CLDR alias data supplies those links. Only resolve unqualified obsolete
+/// provider primaries: geographic zones must retain the provider's ECMA-402
+/// country/historical identity, even when CLDR shares their localization key.
+fn resolve_legacy_rules(database: &TimeZoneDatabase, zone: TimeZone) -> TimeZone {
+    let Some(name) = zone.iana_name() else {
+        return zone;
+    };
+    if name.contains('/') || name == "UTC" || zone.primary_iana_name() != Some(name) {
+        return zone;
+    }
+    let target = include_str!("../intl/date_zone_aliases.tsv")
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .find_map(|(alias, target)| (alias == name && target != "Etc/Unknown").then_some(target));
+    target
+        .and_then(|target| database.get(target).ok())
+        .unwrap_or(zone)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Disambiguation {
@@ -152,11 +179,14 @@ impl ZoneId {
         let mut zones = ZONES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(index) = zones.iter().position(|zone| zone.iana_name() == Some(name)) {
+        if let Some(index) = zones.iter().position(|entry| entry.identifier == name) {
             return Some(Self::Named(u16::try_from(index).ok()?));
         }
         let index = u16::try_from(zones.len()).ok()?;
-        zones.push(zone);
+        zones.push(ZoneEntry {
+            identifier: name.to_owned(),
+            rules: resolve_legacy_rules(db, zone),
+        });
         Some(Self::Named(index))
     }
 
@@ -168,13 +198,17 @@ impl ZoneId {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(usize::from(index))
-            .cloned()
+            .map(|entry| entry.rules.clone())
     }
 
     pub(super) fn name(self) -> Option<String> {
         match self {
             Self::Fixed(offset) => Some(offset_text(i128::from(offset) * NANOS_PER_SECOND, true)),
-            Self::Named(_) => self.named()?.iana_name().map(str::to_owned),
+            Self::Named(index) => ZONES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(usize::from(index))
+                .map(|entry| entry.identifier.clone()),
         }
     }
 

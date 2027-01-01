@@ -830,10 +830,15 @@ impl JsRuntime {
                 .zone
                 .start_of_day(add_days(local.date, 1))
                 .ok_or_else(|| self.range_error("cannot determine end of day"))?;
-            if end <= start || zdt.nanos < start || zdt.nanos >= end {
+            if end <= start || zdt.nanos < start {
                 return Err(self.range_error("invalid day bounds"));
             }
-            start + round_to_increment(zdt.nanos - start, end - start, mode)
+            // A backward transition across midnight can make this local
+            // date occur again after the next date's first start. Day
+            // rounding nevertheless selects one of the first starts, not
+            // a later repeated midnight (TC39 Temporal issue #3312).
+            let progress = zdt.nanos.min(end - 1) - start;
+            start + round_to_increment(progress, end - start, mode)
         } else {
             let nanos_per_unit = unit
                 .nanos()
