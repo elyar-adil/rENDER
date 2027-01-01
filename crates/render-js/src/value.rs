@@ -1098,6 +1098,7 @@ pub(crate) enum NativeFunction {
     EventGetReturnValue,
     EventSetReturnValue,
     EventGetDefaultPrevented,
+    EventGetIsTrusted,
     EventInitEvent,
     EventStopPropagation,
     EventStopImmediatePropagation,
@@ -1192,6 +1193,8 @@ pub(crate) enum NativeFunction {
     WindowParentSetter,
     WindowSelfGetter,
     WindowSelfSetter,
+    WindowEventGetter,
+    WindowEventSetter,
     WindowLocationGetter,
     WindowLocationSetter,
     DocumentLocationGetter,
@@ -3104,6 +3107,8 @@ pub(crate) enum ObjectHost {
         canceled: bool,
         stop_propagation: bool,
         mouse_activation: bool,
+        /// DOM's legacy-unforgeable isTrusted attribute reads this host bit.
+        trusted: bool,
     },
     DomConstructor,
     ImageConstructor,
@@ -3881,12 +3886,18 @@ pub struct RealmRecord {
     /// The browsing context’s unforgeable Location identity, not a script-writable binding.
     window_location: Option<ObjectId>,
     window_parent: ObjectId,
+    /// DOM's legacy Window current event, independent of any script-replaced
+    /// public `event` attribute.
+    current_window_event: Option<ObjectId>,
     object_prototype: ObjectId,
     /// `%Error.prototype%`, the home object the `stack` setter checks against
     /// (the error-stack-accessor proposal's
     /// `SetterThatIgnoresPrototypeProperties`).
     error_prototype: ObjectId,
     function_prototype: ObjectId,
+    /// One `WebIDL` getter per realm; Event instances expose it as an own
+    /// non-configurable accessor rather than a script-writable data property.
+    event_is_trusted_getter: ObjectId,
     /// `%ThrowTypeError%` (ECMA-262 10.2.4.1), the getter and setter of an
     /// unmapped arguments object's `callee`.
     throw_type_error: ObjectId,
@@ -4440,6 +4451,23 @@ impl Realm {
         let object_prototype = Self::install_object(objects, global);
         let (function_prototype, throw_type_error) =
             Self::install_function(objects, global, object_prototype);
+        let event_is_trusted_getter = Self::install_native_method(
+            objects,
+            function_prototype,
+            NativeFunction::EventGetIsTrusted,
+            0.0,
+        );
+        objects[event_is_trusted_getter.0].properties.insert(
+            "name",
+            PropertyDescriptor {
+                getter: None,
+                setter: None,
+                value: JsValue::String("get isTrusted".into()),
+                writable: false,
+                enumerable: false,
+                configurable: true,
+            },
+        );
         // §20.1.1: `Object` is a built-in function, so its [[Prototype]] is
         // `%Function.prototype%`; the constructor exists only once `install_object` ran.
         if let Some(JsValue::Object(object_constructor)) = objects[global.0]
@@ -4662,9 +4690,11 @@ impl Realm {
             document,
             window_location,
             window_parent: global,
+            current_window_event: None,
             object_prototype,
             error_prototype,
             function_prototype,
+            event_is_trusted_getter,
             throw_type_error,
             array_prototype,
             template_objects: BTreeMap::new(),
@@ -9403,6 +9433,11 @@ impl Realm {
                 NativeFunction::WindowParentGetter,
                 NativeFunction::WindowParentSetter,
             ),
+            (
+                "event",
+                NativeFunction::WindowEventGetter,
+                NativeFunction::WindowEventSetter,
+            ),
         ] {
             Self::install_attribute(
                 objects,
@@ -11141,31 +11176,34 @@ impl Realm {
             );
         }
         install_event_accessors(objects, prototype, function_prototype);
-        for (name, value) in [
-            ("NONE", 0.0),
-            ("CAPTURING_PHASE", 1.0),
-            ("AT_TARGET", 2.0),
-            ("BUBBLING_PHASE", 3.0),
-        ] {
-            objects[prototype.0].properties.insert(
-                name.to_owned(),
-                PropertyDescriptor {
-                    getter: None,
-                    setter: None,
-                    value: JsValue::Number(value),
-                    writable: false,
-                    enumerable: true,
-                    configurable: false,
-                },
-            );
-        }
-
         let constructor = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(function_prototype),
             host: ObjectHost::EventConstructor,
             ..JsObject::default()
         });
+        // WebIDL interface constants exist on both the interface object and
+        // its prototype, with identical immutable enumerable descriptors.
+        for owner in [constructor, prototype] {
+            for (name, value) in [
+                ("NONE", 0.0),
+                ("CAPTURING_PHASE", 1.0),
+                ("AT_TARGET", 2.0),
+                ("BUBBLING_PHASE", 3.0),
+            ] {
+                objects[owner.0].properties.insert(
+                    name.to_owned(),
+                    PropertyDescriptor {
+                        getter: None,
+                        setter: None,
+                        value: JsValue::Number(value),
+                        writable: false,
+                        enumerable: true,
+                        configurable: false,
+                    },
+                );
+            }
+        }
         objects[constructor.0].properties.insert(
             "prototype",
             PropertyDescriptor {
@@ -13737,6 +13775,28 @@ impl Realm {
             .insert(Arc::as_ptr(site) as usize, (Arc::downgrade(site), object));
     }
 
+    /// Read a Window's current event without looking at its replaceable
+    /// public property.
+    pub(crate) fn current_window_event(&self, realm: RealmId) -> Option<ObjectId> {
+        self.record(realm).current_window_event
+    }
+
+    /// Save or restore the associated Window's internal current event across
+    /// nested callback invocation.
+    pub(crate) fn replace_current_window_event(
+        &mut self,
+        realm: RealmId,
+        event: Option<ObjectId>,
+    ) -> Option<ObjectId> {
+        std::mem::replace(&mut self.realms[realm.0].current_window_event, event)
+    }
+
+    /// The unforgeable event getter belongs to the event's construction realm.
+    pub(crate) fn event_is_trusted_getter(&self, event: ObjectId) -> ObjectId {
+        self.record(self.object_realm(event))
+            .event_is_trusted_getter
+    }
+
     /// Fixed identity roots that must survive every collection: the global
     /// objects and intrinsics of every realm, and every existing DOM/platform
     /// wrapper identity.
@@ -13852,6 +13912,7 @@ impl RealmRecord {
         roots.push(self.document);
         roots.extend(self.window_location);
         roots.push(self.window_parent);
+        roots.extend(self.current_window_event);
         // A script can replace a global constructor. Literal creation,
         // boxing, async functions and host wrappers still use the original
         // intrinsics even after that property no longer names them.
@@ -13880,6 +13941,7 @@ impl RealmRecord {
         roots.extend(self.dom_prototypes.values().copied());
         roots.push(self.error_prototype);
         roots.push(self.throw_type_error);
+        roots.push(self.event_is_trusted_getter);
         roots.push(self.array_prototype_values);
         // The Selection object of each document, and every range a script can
         // still reach through `getRangeAt`, keep their identity for the life

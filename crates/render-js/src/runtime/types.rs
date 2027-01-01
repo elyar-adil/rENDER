@@ -328,6 +328,9 @@ pub(super) struct PathEntry {
     /// Whether the step is a closed shadow root, which `composedPath()` hides
     /// from listeners outside it.
     pub(super) root_of_closed_tree: bool,
+    /// Snapshot taken before dispatch, so reparenting during listeners does
+    /// not change whether DOM's legacy Window.event is assigned at this step.
+    pub(super) invocation_target_in_shadow_tree: bool,
 }
 
 /// Dispatch state that belongs to an `Event` while it is being dispatched.

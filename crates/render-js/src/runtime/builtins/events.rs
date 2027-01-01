@@ -16,6 +16,7 @@
 use crate::JsError;
 use crate::JsValue;
 use crate::ObjectId;
+use crate::PropertyDescriptor;
 use crate::runtime::JsRuntime;
 use crate::runtime::builtins::dom_exception::DomExceptionName;
 use crate::runtime::convert::required_argument;
@@ -86,6 +87,10 @@ impl JsRuntime {
             NativeFunction::EventGetDefaultPrevented => {
                 Ok(JsValue::Boolean(self.event_canceled(receiver)))
             }
+            NativeFunction::EventGetIsTrusted => match self.realm.host_ref(receiver) {
+                Some(ObjectHost::Event { trusted, .. }) => Ok(JsValue::Boolean(*trusted)),
+                _ => Err(JsError::type_error("incompatible Event receiver")),
+            },
             NativeFunction::EventInitEvent => self.event_init(receiver, arguments),
             NativeFunction::EventStopPropagation => {
                 self.with_event_flags(receiver, |_, stop| *stop = true);
@@ -181,7 +186,7 @@ impl JsRuntime {
     ) -> Result<ObjectId, JsError> {
         self.ensure_heap_capacity(1)?;
         let event = self.realm.create_object(prototype);
-        self.set_event_host(event);
+        self.set_event_host(event, trusted);
         if matches!(interface, "MouseEvent" | "PointerEvent" | "WheelEvent")
             && let Some(ObjectHost::Event {
                 mouse_activation, ..
@@ -195,7 +200,6 @@ impl JsRuntime {
             ("cancelable", JsValue::Boolean(cancelable)),
             ("composed", JsValue::Boolean(composed)),
             ("eventPhase", JsValue::Number(0.0)),
-            ("isTrusted", JsValue::Boolean(trusted)),
             // HR-Time §5.4: the time is coarsened to 100 µs for a context that is not
             // cross-origin isolated, so it cannot expose the clock's finer resolution.
             (
@@ -213,15 +217,30 @@ impl JsRuntime {
 
     /// Give `event` the `Event` host, whose flags the `cancelBubble`,
     /// `returnValue` and `defaultPrevented` accessors read.
-    pub(in crate::runtime) fn set_event_host(&mut self, event: ObjectId) {
+    pub(in crate::runtime) fn set_event_host(&mut self, event: ObjectId, trusted: bool) {
         if let Some(host) = self.realm.host_mut(event) {
             *host = ObjectHost::Event {
                 initialized: true,
                 canceled: false,
                 stop_propagation: false,
                 mouse_activation: false,
+                trusted,
             };
         }
+        let getter = self.realm.event_is_trusted_getter(event);
+        let defined = self.realm.define_property(
+            event,
+            "isTrusted",
+            PropertyDescriptor {
+                getter: Some(getter),
+                setter: None,
+                value: JsValue::Undefined,
+                writable: false,
+                enumerable: true,
+                configurable: false,
+            },
+        );
+        debug_assert!(defined, "new event installs its unforgeable accessor");
     }
 
     /// `PointerEvent` fields for a click not originating from a physical pointer.
@@ -362,8 +381,14 @@ impl JsRuntime {
             return Ok(JsValue::Undefined);
         }
         let event_type = required_argument(arguments, 0, "initEvent")?.to_js_string();
-        if let Some(ObjectHost::Event { initialized, .. }) = self.realm.host_mut(event) {
+        if let Some(ObjectHost::Event {
+            initialized,
+            trusted,
+            ..
+        }) = self.realm.host_mut(event)
+        {
             *initialized = true;
+            *trusted = false;
         }
         let bubbles = arguments.get(1).is_some_and(JsValue::is_truthy);
         let cancelable = arguments.get(2).is_some_and(JsValue::is_truthy);
@@ -372,7 +397,6 @@ impl JsRuntime {
             *stop = false;
         });
         for (name, value) in [
-            ("isTrusted", JsValue::Boolean(false)),
             ("target", JsValue::Null),
             ("srcElement", JsValue::Null),
             ("type", JsValue::String(event_type)),
@@ -661,8 +685,9 @@ impl JsRuntime {
                 "event is uninitialized or already being dispatched",
             ));
         }
-        self.realm
-            .set_property(event, "isTrusted".to_owned(), JsValue::Boolean(false));
+        if let Some(ObjectHost::Event { trusted, .. }) = self.realm.host_mut(event) {
+            *trusted = false;
+        }
         let event_type = self
             .realm
             .get_property(event, "type")
@@ -737,6 +762,7 @@ impl JsRuntime {
                     at_target: true,
                     related: None,
                     root_of_closed_tree: false,
+                    invocation_target_in_shadow_tree: false,
                 }],
                 ..EventFlags::default()
             },
@@ -952,6 +978,35 @@ impl JsRuntime {
         Ok(())
     }
 
+    /// DOM inner invoke: save the callback's associated Window realm's
+    /// current event before even looking up a callback-interface operation.
+    /// The invocation target's shadow membership is captured on the path,
+    /// rather than re-evaluated after a listener mutates the tree.
+    fn enter_listener_event(
+        &mut self,
+        callback: ObjectId,
+        event: ObjectId,
+    ) -> Option<(crate::RealmId, Option<ObjectId>)> {
+        let realm = self.realm.object_realm(callback);
+        self.realm.window_location_of(realm)?;
+        let old = self.realm.current_window_event(realm);
+        let shadowed = self
+            .event_flags
+            .get(&event)
+            .and_then(|flags| flags.path.get(flags.current))
+            .is_some_and(|entry| entry.invocation_target_in_shadow_tree);
+        if !shadowed {
+            self.realm.replace_current_window_event(realm, Some(event));
+        }
+        Some((realm, old))
+    }
+
+    fn leave_listener_event(&mut self, saved: Option<(crate::RealmId, Option<ObjectId>)>) {
+        if let Some((realm, old)) = saved {
+            self.realm.replace_current_window_event(realm, old);
+        }
+    }
+
     /// HTML event handler processing (ordinary, non-error callback). A false
     /// return cancels a cancelable event, unlike an addEventListener callback.
     fn call_window_load_handler(
@@ -961,7 +1016,8 @@ impl JsRuntime {
         event: ObjectId,
         current: ObjectId,
     ) -> Result<(), JsError> {
-        match self.call_with_this(
+        let saved = self.enter_listener_event(callback, event);
+        let result = match self.call_with_this(
             dom,
             callback,
             &[JsValue::Object(event)],
@@ -977,7 +1033,9 @@ impl JsRuntime {
                 self.report_uncaught_error(dom, &error);
                 Ok(())
             }
-        }
+        };
+        self.leave_listener_event(saved);
+        result
     }
 
     /// Call `window.onerror` with the five arguments an `ErrorEvent` carries. A
@@ -999,7 +1057,8 @@ impl JsRuntime {
                     .unwrap_or(JsValue::Undefined)
             })
             .collect();
-        match self.call_with_this(dom, callback, &arguments, JsValue::Object(window)) {
+        let saved = self.enter_listener_event(callback, event);
+        let result = match self.call_with_this(dom, callback, &arguments, JsValue::Object(window)) {
             Ok(JsValue::Boolean(true)) => {
                 self.with_event_flags(event, |canceled, _| *canceled = true);
                 Ok(())
@@ -1007,7 +1066,9 @@ impl JsRuntime {
             Ok(_) => Ok(()),
             Err(error) if error.kind() == crate::JsErrorKind::ResourceLimit => Err(error),
             Err(_) => Ok(()),
-        }
+        };
+        self.leave_listener_event(saved);
+        result
     }
 
     /// Call one listener. A listener that throws is reported and the dispatch
@@ -1021,6 +1082,7 @@ impl JsRuntime {
         current: ObjectId,
         event_type: &str,
     ) -> Result<(), JsError> {
+        let saved = self.enter_listener_event(listener.callback, event);
         self.event_flags
             .entry(event)
             .or_default()
@@ -1048,11 +1110,7 @@ impl JsRuntime {
                 Err(error) => Err(error),
             }
         };
-        self.event_flags
-            .entry(event)
-            .or_default()
-            .in_passive_listener = false;
-        match outcome {
+        let result = match outcome {
             Err(error) if error.kind() == crate::JsErrorKind::ResourceLimit => Err(error),
             Err(error) => {
                 // An `error` listener that itself throws would recurse forever.
@@ -1062,7 +1120,13 @@ impl JsRuntime {
                 Ok(())
             }
             Ok(()) => Ok(()),
-        }
+        };
+        self.event_flags
+            .entry(event)
+            .or_default()
+            .in_passive_listener = false;
+        self.leave_listener_event(saved);
+        result
     }
 
     pub(in crate::runtime) fn dispatch_prepared_event(
@@ -1164,6 +1228,9 @@ impl JsRuntime {
                 related: related_object,
                 at_target: step.at_target,
                 root_of_closed_tree: step.root_of_closed_tree,
+                invocation_target_in_shadow_tree: dom
+                    .shadow_host(dom.root_node(step.invocation_target, false))
+                    .is_some(),
             });
         }
         // A path that ends at a browsing context's document reaches that
@@ -1180,6 +1247,7 @@ impl JsRuntime {
                 related: None,
                 at_target: true,
                 root_of_closed_tree: false,
+                invocation_target_in_shadow_tree: false,
             });
         } else if event_type != "load"
             && let (Some(realm), Some(last)) = (window, path.last().copied())
@@ -1199,6 +1267,7 @@ impl JsRuntime {
                 related: related_object,
                 at_target: false,
                 root_of_closed_tree: false,
+                invocation_target_in_shadow_tree: false,
             });
         }
         self.event_flags.insert(

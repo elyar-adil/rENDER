@@ -1954,7 +1954,7 @@ impl JsRuntime {
             _ => JsString::from(error.message()),
         };
         let event = self.realm.create_object(prototype);
-        self.set_event_host(event);
+        self.set_event_host(event, true);
         for (name, value) in [
             ("type", JsValue::String(("error".to_owned()).into())),
             ("bubbles", JsValue::Boolean(false)),
@@ -2289,7 +2289,7 @@ impl JsRuntime {
     /// attempting a multi-gigabyte allocation.
     const MAX_TYPED_ARRAY_ELEMENTS: usize = 1 << 24;
 
-    // HTML Window.parent and Window.self use WebIDL [Replaceable].
+    // Window.parent, Window.self and legacy Window.event use WebIDL [Replaceable].
     // Replacing the public attribute never changes the underlying context.
     fn window_replaceable_attribute(
         &mut self,
@@ -2298,7 +2298,8 @@ impl JsRuntime {
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         use NativeFunction::{
-            WindowParentGetter, WindowParentSetter, WindowSelfGetter, WindowSelfSetter,
+            WindowEventGetter, WindowEventSetter, WindowParentGetter, WindowParentSetter,
+            WindowSelfGetter, WindowSelfSetter,
         };
         let realm = self
             .realm_of_global(receiver)
@@ -2307,11 +2308,15 @@ impl JsRuntime {
         match function {
             WindowParentGetter => Ok(JsValue::Object(self.realm.window_parent_of(realm))),
             WindowSelfGetter => Ok(JsValue::Object(receiver)),
-            WindowParentSetter | WindowSelfSetter => {
-                let name = if function == WindowParentSetter {
-                    "parent"
-                } else {
-                    "self"
+            WindowEventGetter => Ok(self
+                .realm
+                .current_window_event(realm)
+                .map_or(JsValue::Undefined, JsValue::Object)),
+            WindowParentSetter | WindowSelfSetter | WindowEventSetter => {
+                let name = match function {
+                    WindowParentSetter => "parent",
+                    WindowEventSetter => "event",
+                    _ => "self",
                 };
                 let value = arguments.first().cloned().unwrap_or(JsValue::Undefined);
                 if !self.realm.define_property(

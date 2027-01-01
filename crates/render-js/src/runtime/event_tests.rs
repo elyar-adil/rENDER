@@ -1058,3 +1058,102 @@ fn native_click_event_survives_collection_while_constructing_dispatch_path() {
         "true,click,true,42,true"
     );
 }
+
+#[test]
+fn event_interface_constants_and_legacy_unforgeable_trusted_accessor() {
+    assert_eq!(
+        run(r"
+            var e = new Event('x'), another = new Event('y');
+            var good = true;
+            ['NONE','CAPTURING_PHASE','AT_TARGET','BUBBLING_PHASE'].forEach(function(name,i){
+                [Event, Event.prototype].forEach(function(owner){
+                    var d=Object.getOwnPropertyDescriptor(owner,name);
+                    good=good && !!d && d.value===i && d.enumerable && !d.writable && !d.configurable;
+                });
+            });
+            var accessor=Object.getOwnPropertyDescriptor(e,'isTrusted');
+            var second=Object.getOwnPropertyDescriptor(another,'isTrusted');
+            var wrongReceiver=false;
+            try { accessor.get.call({}); } catch(error) { wrongReceiver=error instanceof TypeError; }
+            log.push(good, e.eventPhase===Event.NONE,
+                typeof accessor.get==='function', accessor.get===second.get,
+                accessor.get.name==='get isTrusted', accessor.get.length===0,
+                accessor.set===undefined, accessor.enumerable, !accessor.configurable,
+                !('value' in accessor), !('writable' in accessor),
+                wrongReceiver, e.isTrusted===false,
+                !Reflect.set(e,'isTrusted',true), !Reflect.deleteProperty(e,'isTrusted'),
+                !Reflect.defineProperty(e,'isTrusted',{value:true}));
+            leaf.dispatchEvent(e);
+            e.initEvent('again',false,false);
+            log.push(e.isTrusted===false, Object.getOwnPropertyDescriptor(e,'isTrusted').get===accessor.get);
+        "),
+        "true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true,true"
+    );
+}
+
+#[test]
+fn window_current_event_precedes_handle_event_lookup_and_restores_after_nested_dispatch() {
+    assert_eq!(
+        run(r"
+            var d=Object.getOwnPropertyDescriptor(window,'event');
+            var t=new EventTarget(), a=new Event('a'), b=new Event('b');
+            log.push(typeof d.get==='function',typeof d.set==='function',d.enumerable,d.configurable,
+                     window.event===undefined);
+            t.addEventListener('b',function(){log.push(window.event===b);});
+            t.addEventListener('a',{
+                get handleEvent(){
+                    log.push(window.event===a);
+                    return function(){t.dispatchEvent(b);log.push(window.event===a);};
+                }
+            });
+            t.dispatchEvent(a);
+            log.push(window.event===undefined);
+            window.event=7;
+            log.push(window.event===7,Object.getOwnPropertyDescriptor(window,'event').value===7);
+            delete window.event;
+            log.push(window.event===undefined);
+        "),
+        "true,true,true,true,true,true,true,true,true,true,true,true"
+    );
+}
+
+#[test]
+fn window_current_event_belongs_to_listener_realm_not_event_target_realm() {
+    assert_eq!(
+        run(r"
+            var frame=document.createElement('iframe');
+            document.body.appendChild(frame);
+            var other=frame.contentWindow;
+            var t=new other.EventTarget(), e=new Event('x');
+            t.addEventListener('x',function(ev){
+                log.push(ev===e,window.event===e,other.event===undefined);
+            });
+            t.dispatchEvent(e);
+            log.push(window.event===undefined,other.event===undefined);
+        "),
+        "true,true,true,true,true"
+    );
+}
+
+#[test]
+fn legacy_window_event_uses_original_shadow_membership_when_listener_moves_node() {
+    assert_eq!(
+        run(r"
+            var host=document.createElement('div');
+            document.body.appendChild(host);
+            var shadow=host.attachShadow({mode:'open'});
+            var child=document.createElement('button');
+            shadow.appendChild(child);
+            var ev=new Event('x',{bubbles:true,composed:true});
+            child.addEventListener('x',function(){
+                log.push(window.event===undefined);
+                host.appendChild(child);
+            });
+            child.addEventListener('x',function(){log.push(window.event===undefined);});
+            host.addEventListener('x',function(){log.push(window.event===ev);});
+            child.dispatchEvent(ev);
+            log.push(window.event===undefined);
+        "),
+        "true,true,true,true"
+    );
+}
