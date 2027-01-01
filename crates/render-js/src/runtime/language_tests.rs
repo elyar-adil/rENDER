@@ -834,6 +834,52 @@ fn for_of_assigns_identifier_member_and_destructuring_targets() {
 }
 
 #[test]
+fn for_of_assignment_head_never_contributes_a_statement_completion() {
+    assert_eq!(
+        ok(r"[
+            String(eval('var a; 1; for (a of [0]) { break; }')),
+            String(eval('var b; 2; for (b of [0]) { 3; break; }')),
+            String(eval('var a; 4; outer: do { for (a of [0]) { continue outer; } } while(false)')),
+            String(eval('var b; 5; outer: do { for (b of [0]) { 6; continue outer; } } while(false)'))
+        ].join(',')"),
+        "undefined,3,undefined,6"
+    );
+    assert_eq!(
+        ok("var x; String(eval('for ([x] of [[5]]) {}'))+','+x"),
+        "undefined,5"
+    );
+}
+
+#[test]
+fn lexical_loop_head_patterns_preserve_real_bound_names_in_the_rhs_tdz() {
+    assert_eq!(
+        ok(r"
+            let x='outside', y='outside';
+            var probeExpr, probeDecl, probeBody, result=[];
+            for (let [x, _=probeDecl=()=>x] of (probeExpr=()=>typeof x, [['inside']])) {
+                probeBody=()=>x;
+            }
+            try {probeExpr();}catch(e){result.push(e.name);}
+            result.push(probeDecl(),probeBody(),x);
+            var probeIn;
+            for (let [y] in (probeIn=()=>typeof y, {ab:1})) {result.push(y);}
+            try {probeIn();}catch(e){result.push(e.name);}
+            result.push(y);
+            result.join(',')
+        "),
+        "ReferenceError,inside,inside,outside,a,ReferenceError,outside"
+    );
+    assert_eq!(
+        thrown_name("let x=1; for (let [x] of [[x]]) {}"),
+        "ReferenceError"
+    );
+    assert_eq!(
+        thrown_name("let x=1; for (let {x} in x) {}"),
+        "ReferenceError"
+    );
+}
+
+#[test]
 fn array_from_rejects_null_and_undefined_and_a_non_callable_mapper() {
     assert_eq!(
         ok("var r; try { Array.from(null); } catch (e) { r = e.name; } r"),

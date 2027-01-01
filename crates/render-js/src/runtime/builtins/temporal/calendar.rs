@@ -34,6 +34,27 @@ pub(crate) enum CalendarId {
 }
 
 impl CalendarId {
+    /// Calendar identifiers with an actual civil-date provider and locale
+    /// formatting support, in the order required by `supportedValuesOf`.
+    pub(crate) const SUPPORTED_NAMES: &[&str] = &[
+        "buddhist",
+        "chinese",
+        "coptic",
+        "dangi",
+        "ethioaa",
+        "ethiopic",
+        "gregory",
+        "hebrew",
+        "indian",
+        "islamic-civil",
+        "islamic-tbla",
+        "islamic-umalqura",
+        "iso8601",
+        "japanese",
+        "persian",
+        "roc",
+    ];
+
     /// Canonical calendar identifier. The observational Islamic and private
     /// Japanese extended variants are not Temporal calendars; never substitute
     /// a different calendar when the requested one isn't supported.

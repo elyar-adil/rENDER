@@ -619,6 +619,8 @@ pub(in crate::runtime) fn is_string_native(function: NativeFunction) -> bool {
             | NativeFunction::StrSubstring
             | NativeFunction::StrToLowerCase
             | NativeFunction::StrToUpperCase
+            | NativeFunction::StrToLocaleLowerCase
+            | NativeFunction::StrToLocaleUpperCase
             | NativeFunction::StrTrim
             | NativeFunction::StrNormalize
             | NativeFunction::StrSplit
@@ -1088,6 +1090,29 @@ impl JsRuntime {
         } else {
             Self::map_well_formed_runs(text.units(), str::to_lowercase)
         };
+        Ok(JsValue::String(JsString::from_unit_vec(units)))
+    }
+
+    /// Locale case conversion validates every locale identifier observable
+    /// in the argument before applying contextual Unicode case mappings.
+    /// Unpaired UTF-16 surrogates remain exact and separate context runs.
+    pub(in crate::runtime) fn string_to_locale_case(
+        &mut self,
+        dom: &mut Dom,
+        receiver: ObjectId,
+        arguments: &[JsValue],
+        upper: bool,
+    ) -> Result<JsValue, JsError> {
+        let text = self.require_string_receiver(dom, receiver)?;
+        let locale = self.intl_case_mapping_locale(dom, arguments.first())?;
+        let mapper = icu_casemap::CaseMapper::new();
+        let units = Self::map_well_formed_runs(text.units(), |run| {
+            if upper {
+                mapper.uppercase_to_string(run, &locale).into_owned()
+            } else {
+                mapper.lowercase_to_string(run, &locale).into_owned()
+            }
+        });
         Ok(JsValue::String(JsString::from_unit_vec(units)))
     }
 
@@ -2712,6 +2737,33 @@ mod tests {
         assert!(caught("new String.prototype.toLocaleUpperCase()").starts_with("TypeError: "));
         assert!(
             caught("String.prototype.toLocaleLowerCase.call(undefined)").starts_with("TypeError: ")
+        );
+    }
+
+    #[test]
+    fn locale_case_mapping_preserves_context_and_validates_all_locales() {
+        assert_eq!(run("'Iİiı'.toLocaleLowerCase('tr')"), "ıiiı");
+        assert_eq!(run("'Iİiı'.toLocaleUpperCase('az')"), "IİİI");
+        assert_eq!(
+            units_of(r"'I\u0300'.toLocaleLowerCase('lt')"),
+            "0069 0307 0300"
+        );
+        assert_eq!(units_of(r"'i\u0307'.toLocaleUpperCase('lt')"), "0049");
+        assert_eq!(run("'άδικος'.toLocaleUpperCase('el')"), "ΑΔΙΚΟΣ");
+        assert_eq!(
+            units_of(r"'\ud800I\u0307\udc00'.toLocaleLowerCase('tr')"),
+            "d800 0069 dc00"
+        );
+        assert_eq!(run("'I'.toLocaleLowerCase(['en','tr'])"), "i");
+        assert_eq!(run("'I'.toLocaleLowerCase(['zz','tr'])"), "i");
+        // The pinned ECMA-402 CanonicalizeLocaleList step validates all
+        // entries, even when the first locale is used for case conversion.
+        assert!(caught("'I'.toLocaleLowerCase(['tr','en_US'])").starts_with("RangeError: "));
+        assert_eq!(
+            run(
+                r"let log=[];let locales={get length(){log.push('length');return 2},get 0(){log.push('first');return 'tr'},get 1(){log.push('second');return 'en'}};let receiver={toString(){log.push('receiver');return 'I'}};String.prototype.toLocaleLowerCase.call(receiver,locales)+'|'+log.join(',')"
+            ),
+            "ı|receiver,length,first,second"
         );
     }
 

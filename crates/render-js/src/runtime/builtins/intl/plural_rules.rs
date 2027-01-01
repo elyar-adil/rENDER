@@ -100,7 +100,12 @@ pub(super) fn categories(locale: &str, ordinal: bool) -> Vec<&'static str> {
         .collect()
 }
 
-fn category(locale: &str, ordinal: bool, decimal: &UnitDecimal, exponent: i32) -> &'static str {
+pub(super) fn category(
+    locale: &str,
+    ordinal: bool,
+    decimal: &UnitDecimal,
+    exponent: i32,
+) -> &'static str {
     rule_set(locale, ordinal)
         .and_then(|rules| {
             let matches =

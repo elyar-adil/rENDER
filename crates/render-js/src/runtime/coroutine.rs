@@ -50,6 +50,7 @@ pub(super) struct LoopInfo {
     pub(super) unlabeled_break: bool,
     /// The iterator a `for…of` must close when the loop is left abruptly.
     pub(super) iterator: Option<IteratorClose>,
+    pub(super) pattern: Option<PatternRegion>,
 }
 
 /// An iterator held in a hidden binding that a loop closes on abrupt exit.
@@ -59,6 +60,22 @@ pub(super) struct IteratorClose {
     pub(super) slot: usize,
     /// `for await`: the `return` result is awaited (ECMA-262 7.4.13).
     pub(super) is_async: bool,
+}
+
+/// A real destructuring cleanup region, with or without an iterator.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PatternRegion {
+    pub(super) slot: usize,
+    pub(super) temps: PatternTemps,
+}
+
+/// Static hidden register lifetime of a destructuring region.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PatternTemps {
+    pub(super) first: usize,
+    pub(super) end: usize,
+    /// The RHS is the normal expression result, but not retained after abrupt exit.
+    pub(super) result: Option<usize>,
 }
 
 /// Hidden binding that receives the pending `next()` result of a `for await`.
@@ -86,6 +103,61 @@ pub(super) enum Instr {
     Eval(Rc<Expr>),
     /// Store an expression's value in a hidden function-scope binding.
     SetTemp(Rc<str>, Rc<Expr>),
+    /// Drop the discarded result of a resumable assignment statement.
+    DropTemp(Rc<str>),
+    /// A default initializer for a named destructuring target.
+    SetTempNamed {
+        target: Rc<str>,
+        expression: Rc<Expr>,
+        name: Rc<str>,
+    },
+    /// Begin a real, synchronous iterator region for an array assignment.
+    PatternOpen {
+        source: Rc<Expr>,
+        info: Rc<LoopInfo>,
+    },
+    /// Step once. An elision does not read the result's value property.
+    PatternStep {
+        slot: usize,
+        target: Option<Rc<str>>,
+    },
+    /// Drain the remaining iterator into the rest element's real array.
+    PatternRest {
+        slot: usize,
+        target: Rc<str>,
+    },
+    /// Object assignment performs `RequireObjectCoercible` before any keys.
+    ObjectPatternOpen {
+        source: Rc<Expr>,
+        info: Rc<LoopInfo>,
+    },
+    /// Resolve the selected property name before evaluating its target.
+    ObjectPatternKey {
+        slot: usize,
+        key: PropertyKey,
+    },
+    ObjectPatternGet {
+        slot: usize,
+        target: Rc<str>,
+    },
+    ObjectPatternRest {
+        slot: usize,
+        target: Rc<str>,
+    },
+    /// Normal completion closes an unfinished pattern iterator exactly once.
+    PatternFinish {
+        slot: usize,
+    },
+    /// Preserve the actual reference before taking the element's value.
+    CapturePatternReference {
+        slot: usize,
+        target: Rc<Expr>,
+    },
+    /// `PutValue` through that reference after any initializer has resumed.
+    AssignPatternReference {
+        slot: usize,
+        value: Rc<Expr>,
+    },
     Suspend {
         kind: SuspendKind,
         argument: Option<Rc<Expr>>,
@@ -304,8 +376,21 @@ pub(super) fn statement_has_suspend(statement: &Statement) -> bool {
             kind: VariableKind::AwaitUsing,
             ..
         } => true,
-        Statement::ForIn { iterable, body, .. } | Statement::ForOf { iterable, body, .. } => {
-            expr_has_suspend(iterable) || statement_has_suspend(body)
+        Statement::ForIn {
+            iterable,
+            head_assignment,
+            body,
+            ..
+        }
+        | Statement::ForOf {
+            iterable,
+            head_assignment,
+            body,
+            ..
+        } => {
+            expr_has_suspend(iterable)
+                || head_assignment.as_deref().is_some_and(expr_has_suspend)
+                || statement_has_suspend(body)
         }
         Statement::ForInExpr {
             target,
@@ -500,12 +585,16 @@ fn await_return_statement(statement: &Statement) -> Statement {
         Statement::ForIn {
             kind,
             name,
+            head_tdz,
+            head_assignment,
             iterable,
             body,
             offset,
         } => Statement::ForIn {
             kind: *kind,
             name: name.clone(),
+            head_tdz: head_tdz.clone(),
+            head_assignment: head_assignment.clone(),
             iterable: iterable.clone(),
             body: boxed(body),
             offset: *offset,
@@ -513,6 +602,8 @@ fn await_return_statement(statement: &Statement) -> Statement {
         Statement::ForOf {
             kind,
             name,
+            head_tdz,
+            head_assignment,
             iterable,
             body,
             offset,
@@ -520,6 +611,8 @@ fn await_return_statement(statement: &Statement) -> Statement {
         } => Statement::ForOf {
             kind: *kind,
             name: name.clone(),
+            head_tdz: head_tdz.clone(),
+            head_assignment: head_assignment.clone(),
             iterable: iterable.clone(),
             body: boxed(body),
             offset: *offset,
@@ -710,6 +803,11 @@ impl Compiler {
                 let residual = self.explode(expression)?;
                 if !is_hidden(&residual) {
                     self.emit(Instr::Eval(Rc::new(residual)));
+                } else if matches!(expression, Expr::Assignment { target, .. }
+                    if matches!(target.as_ref(), Expr::Array { .. } | Expr::Object { .. }) && expr_has_suspend(target))
+                    && let Expr::Identifier(name) = residual
+                {
+                    self.emit(Instr::DropTemp(Rc::from(name)));
                 }
             }
             Statement::Variable {
@@ -817,6 +915,7 @@ impl Compiler {
                     continue_pc: Some(test),
                     unlabeled_break: true,
                     iterator: None,
+                    pattern: None,
                 }));
             }
             Statement::DoWhile {
@@ -837,6 +936,7 @@ impl Compiler {
                     continue_pc: Some(continue_pc),
                     unlabeled_break: true,
                     iterator: None,
+                    pattern: None,
                 }));
             }
             Statement::For {
@@ -908,23 +1008,46 @@ impl Compiler {
                     continue_pc: Some(continue_pc),
                     unlabeled_break: true,
                     iterator: None,
+                    pattern: None,
                 }));
             }
             Statement::ForOf {
                 kind,
                 name,
+                head_tdz,
+                head_assignment,
                 iterable,
                 body,
                 is_await,
                 ..
-            } => self.for_each(true, *kind, name, iterable, body, *is_await)?,
+            } => self.for_each(
+                true,
+                *kind,
+                name,
+                head_tdz,
+                head_assignment.as_deref(),
+                iterable,
+                body,
+                *is_await,
+            )?,
             Statement::ForIn {
                 kind,
                 name,
+                head_tdz,
+                head_assignment,
                 iterable,
                 body,
                 ..
-            } => self.for_each(false, *kind, name, iterable, body, false)?,
+            } => self.for_each(
+                false,
+                *kind,
+                name,
+                head_tdz,
+                head_assignment.as_deref(),
+                iterable,
+                body,
+                false,
+            )?,
             Statement::ForInExpr { offset, .. } => {
                 return Err(unsupported("a `for…in` with an assignment target", *offset));
             }
@@ -956,6 +1079,7 @@ impl Compiler {
                     continue_pc: None,
                     unlabeled_break: false,
                     iterator: None,
+                    pattern: None,
                 }));
             }
             Statement::Switch {
@@ -984,17 +1108,43 @@ impl Compiler {
         Ok(())
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the loop AST keeps head and body semantics separate"
+    )]
     fn for_each(
         &mut self,
         of: bool,
         kind: VariableKind,
         name: &str,
+        head_tdz: &[String],
+        head_assignment: Option<&Expr>,
         iterable: &Expr,
         body: &Statement,
         is_await: bool,
     ) -> Result<(), JsError> {
         let labels = std::mem::take(&mut self.pending_labels);
-        let iterable = Rc::new(self.explode(iterable)?);
+        let iterable = if head_tdz.is_empty() {
+            self.explode(iterable)?
+        } else {
+            // The lexical head's temporal dead zone is a scope that survives
+            // suspension during RHS evaluation, then is removed before
+            // obtaining the iterator / enumerating properties.
+            self.emit(Instr::PushScope(Rc::new(vec![Statement::VariableList {
+                kind: VariableKind::Let,
+                declarations: head_tdz
+                    .iter()
+                    .cloned()
+                    .map(|name| (BindingTarget::Name(name), None))
+                    .collect(),
+                offset: 0,
+            }])));
+            let rhs = self.explode(iterable)?;
+            let rhs = self.spill(rhs);
+            self.emit(Instr::PopScope);
+            rhs
+        };
+        let iterable = Rc::new(iterable);
         let slot = self.fresh_slot();
         let binding = Rc::new(LoopBinding {
             kind,
@@ -1030,6 +1180,12 @@ impl Compiler {
         };
         // A `using` binding is disposed at the end of each iteration, however it ends.
         let region = (of && kind.is_disposable()).then(|| self.open_dispose_region());
+        if let Some(assignment) = head_assignment {
+            let residual = self.explode(assignment)?;
+            if !is_hidden(&residual) {
+                self.emit(Instr::Eval(Rc::new(residual)));
+            }
+        }
         self.statement(body)?;
         if let Some(region) = region {
             self.close_dispose_region(region);
@@ -1064,6 +1220,7 @@ impl Compiler {
                 slot,
                 is_async: is_await,
             }),
+            pattern: None,
         }));
         Ok(())
     }
@@ -1123,6 +1280,7 @@ impl Compiler {
             continue_pc: None,
             unlabeled_break: true,
             iterator: None,
+            pattern: None,
         }));
         Ok(())
     }
@@ -1461,6 +1619,17 @@ impl Compiler {
                 offset,
                 parenthesized_target,
             } => {
+                // Destructuring assignment first evaluates the RHS, then the
+                // targets in their actual iterator order. Hoisting a yield in
+                // a target before opening its iterator would be observably wrong.
+                if matches!(target.as_ref(), Expr::Array { .. } | Expr::Object { .. })
+                    && expr_has_suspend(target)
+                {
+                    let rhs = self.explode(value)?;
+                    let rhs = self.spill(rhs);
+                    self.assignment_pattern(target, rhs.clone())?;
+                    return Ok(rhs);
+                }
                 let target = self.explode_target(target, expr_has_suspend(value))?;
                 let value = self.explode(value)?;
                 Ok(Expr::Assignment {
@@ -1605,6 +1774,9 @@ impl Compiler {
                 offset,
             } => {
                 let mut object = self.explode(object)?;
+                if expr_has_suspend(property) {
+                    object = self.spill(object);
+                }
                 let mut property = self.explode(property)?;
                 if value_suspends {
                     object = self.spill(object);
@@ -1618,6 +1790,249 @@ impl Compiler {
             }
             other => Ok(other.clone()),
         }
+    }
+
+    /// Emit a resumable array assignment. The iterator is not materialized:
+    /// each element consumes one step after its target reference is captured,
+    /// and the unwind stack owns the live record across yield/await.
+    fn array_assignment_pattern(&mut self, pattern: &Expr, source: Expr) -> Result<(), JsError> {
+        let Expr::Array { elements, .. } = pattern else {
+            unreachable!("array pattern compiler received another target");
+        };
+        let slot = self.fresh_slot();
+        let first_temp = self.next_temp;
+        // The RHS value is also the expression's normal result, so its
+        // temporary survives PatternFinish but not an abrupt exit.
+        let result_temp = match &source {
+            Expr::Identifier(name) => name.strip_prefix("%t").and_then(|index| index.parse().ok()),
+            _ => None,
+        };
+        let open = self.emit(Instr::Jump(0));
+        for element in elements {
+            match element {
+                Expr::Elision => {
+                    self.emit(Instr::PatternStep { slot, target: None });
+                }
+                Expr::Spread(target) => self.pattern_element(slot, target, true)?,
+                target => self.pattern_element(slot, target, false)?,
+            }
+        }
+        self.emit(Instr::PatternFinish { slot });
+        self.instrs[open] = Instr::PatternOpen {
+            source: Rc::new(source),
+            info: Rc::new(LoopInfo {
+                labels: Vec::new(),
+                break_pc: 0,
+                continue_pc: None,
+                unlabeled_break: false,
+                iterator: Some(IteratorClose {
+                    slot,
+                    is_async: false,
+                }),
+                pattern: Some(PatternRegion {
+                    slot,
+                    temps: PatternTemps {
+                        first: first_temp,
+                        end: self.next_temp,
+                        result: result_temp,
+                    },
+                }),
+            }),
+        };
+        Ok(())
+    }
+
+    fn assignment_pattern(&mut self, pattern: &Expr, source: Expr) -> Result<(), JsError> {
+        match pattern {
+            Expr::Array { .. } => self.array_assignment_pattern(pattern, source),
+            Expr::Object { .. } => self.object_assignment_pattern(pattern, source),
+            _ => unreachable!("only array and object patterns can suspend"),
+        }
+    }
+
+    fn object_assignment_pattern(&mut self, pattern: &Expr, source: Expr) -> Result<(), JsError> {
+        let Expr::Object { properties, .. } = pattern else {
+            unreachable!("object pattern compiler received another target");
+        };
+        let slot = self.fresh_slot();
+        let first_temp = self.next_temp;
+        let result_temp = match &source {
+            Expr::Identifier(name) => name.strip_prefix("%t").and_then(|index| index.parse().ok()),
+            _ => None,
+        };
+        let open = self.emit(Instr::Jump(0));
+        for property in properties {
+            let rest = matches!(&property.key, PropertyKey::Spread);
+            if !rest {
+                let key = match &property.key {
+                    PropertyKey::Computed(key) => {
+                        PropertyKey::Computed(Box::new(self.explode(key)?))
+                    }
+                    key => key.clone(),
+                };
+                self.emit(Instr::ObjectPatternKey { slot, key });
+            }
+            let (target, default) = match &property.value {
+                Expr::Assignment { target, value, .. } => (target.as_ref(), Some(value.as_ref())),
+                target => (target, None),
+            };
+            let reference = self.capture_pattern_target(target)?;
+            let value = self.fresh_temp();
+            self.emit(if rest {
+                Instr::ObjectPatternRest {
+                    slot,
+                    target: value.clone(),
+                }
+            } else {
+                Instr::ObjectPatternGet {
+                    slot,
+                    target: value.clone(),
+                }
+            });
+            self.assign_pattern_value(target, default, reference, &value)?;
+        }
+        self.emit(Instr::PatternFinish { slot });
+        self.instrs[open] = Instr::ObjectPatternOpen {
+            source: Rc::new(source),
+            info: Rc::new(LoopInfo {
+                labels: Vec::new(),
+                break_pc: 0,
+                continue_pc: None,
+                unlabeled_break: false,
+                iterator: None,
+                pattern: Some(PatternRegion {
+                    slot,
+                    temps: PatternTemps {
+                        first: first_temp,
+                        end: self.next_temp,
+                        result: result_temp,
+                    },
+                }),
+            }),
+        };
+        Ok(())
+    }
+
+    fn pattern_element(
+        &mut self,
+        iterator: usize,
+        element: &Expr,
+        rest: bool,
+    ) -> Result<(), JsError> {
+        let (target, default) = match element {
+            Expr::Assignment { target, value, .. } => (target.as_ref(), Some(value.as_ref())),
+            target => (target, None),
+        };
+        let reference = self.capture_pattern_target(target)?;
+        let value = self.fresh_temp();
+        if rest {
+            self.emit(Instr::PatternRest {
+                slot: iterator,
+                target: value.clone(),
+            });
+        } else {
+            self.emit(Instr::PatternStep {
+                slot: iterator,
+                target: Some(value.clone()),
+            });
+        }
+        self.assign_pattern_value(target, default, reference, &value)
+    }
+
+    fn capture_pattern_target(&mut self, target: &Expr) -> Result<Option<usize>, JsError> {
+        let reference = if matches!(target, Expr::Array { .. } | Expr::Object { .. }) {
+            None
+        } else {
+            let target = match target {
+                Expr::ComputedMember {
+                    object,
+                    property,
+                    offset,
+                } => {
+                    // Even a non-suspending key can allocate/collect; pin the
+                    // evaluated base in a hidden value before evaluating it.
+                    let base = self.explode(object)?;
+                    let base = self.spill(base);
+                    let key = self.explode(property)?;
+                    Expr::ComputedMember {
+                        object: Box::new(base),
+                        property: Box::new(key),
+                        offset: *offset,
+                    }
+                }
+                Expr::PrivateMember {
+                    object,
+                    name,
+                    offset,
+                } => Expr::PrivateMember {
+                    object: Box::new(self.explode(object)?),
+                    name: name.clone(),
+                    offset: *offset,
+                },
+                Expr::SuperComputedMember { property, offset } if expr_has_suspend(property) => {
+                    return Err(unsupported(
+                        "a suspending super reference in a pattern",
+                        *offset,
+                    ));
+                }
+                target => self.explode_target(target, false)?,
+            };
+            let slot = self.fresh_slot();
+            self.emit(Instr::CapturePatternReference {
+                slot,
+                target: Rc::new(target),
+            });
+            Some(slot)
+        };
+        Ok(reference)
+    }
+
+    fn assign_pattern_value(
+        &mut self,
+        target: &Expr,
+        default: Option<&Expr>,
+        reference: Option<usize>,
+        value: &Rc<str>,
+    ) -> Result<(), JsError> {
+        if let Some(default) = default {
+            let condition = Expr::Binary {
+                operator: BinaryOp::StrictEqual,
+                left: Box::new(Expr::Identifier(value.to_string())),
+                right: Box::new(Expr::Literal(JsValue::Undefined)),
+                offset: 0,
+            };
+            let skip = self.emit(Instr::JumpIfFalse(Rc::new(condition), 0));
+            let default = self.explode(default)?;
+            if let Expr::Identifier(name) = target {
+                self.emit(Instr::SetTempNamed {
+                    target: value.clone(),
+                    expression: Rc::new(default),
+                    name: Rc::from(name.as_str()),
+                });
+            } else {
+                self.emit(Instr::SetTemp(value.clone(), Rc::new(default)));
+            }
+            self.patch(skip, self.here());
+        }
+        let value = Expr::Identifier(value.to_string());
+        if let Some(slot) = reference {
+            self.emit(Instr::AssignPatternReference {
+                slot,
+                value: Rc::new(value),
+            });
+        } else if expr_has_suspend(target) {
+            self.assignment_pattern(target, value)?;
+        } else {
+            // A nested pattern without suspension uses the same ordinary
+            // destructuring algorithms as a non-coroutine assignment.
+            self.emit(Instr::Eval(Rc::new(Expr::Assignment {
+                target: Box::new(target.clone()),
+                value: Box::new(value),
+                offset: 0,
+                parenthesized_target: false,
+            })));
+        }
+        Ok(())
     }
 
     /// Explode an argument or element list, spilling each earlier item when a

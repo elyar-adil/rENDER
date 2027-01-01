@@ -85,13 +85,34 @@ fn as_strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|s| (*s).to_owned()).collect()
 }
 
+/// CLDR's calendar preference table is sparse: real territories without an
+/// explicit entry inherit the world (001) preference. Distinguish that from
+/// a syntactically valid but unknown region, which has no preference data.
+fn calendar_preference(tag: &LocaleTag) -> &'static [&'static str] {
+    for region in regions(tag) {
+        if let Some(value) = lookup(CALENDARS, &format!("{}-{region}", tag.language))
+            .or_else(|| lookup(CALENDARS, &region))
+        {
+            return value;
+        }
+        let known_territory = [HOUR_CYCLES, WEEK_DATA, TIME_ZONES]
+            .into_iter()
+            .any(|table| lookup(table, &region).is_some());
+        if known_territory {
+            return lookup(CALENDARS, "001").expect("CLDR world calendar preference");
+        }
+    }
+    lookup(CALENDARS, "001").expect("CLDR world calendar preference")
+}
+
 pub(super) fn calendars(tag: &LocaleTag) -> Vec<String> {
     tag.keyword("ca").map_or_else(
         || {
-            // AvailableCalendars is currently restricted to gregory by the
-            // DateTimeFormat implementation. Do not advertise unsupported calendars.
-            let available = ["gregory"];
-            let values = region_preference(tag, CALENDARS, true).unwrap_or_default();
+            // Preserve CLDR's regional preference order, but only advertise
+            // calendars with an actual civil and formatting implementation.
+            // This uses the same capability list as Intl.supportedValuesOf.
+            let available = super::super::temporal::calendar::CalendarId::SUPPORTED_NAMES;
+            let values = calendar_preference(tag);
             let mut result = values
                 .iter()
                 .copied()
@@ -204,7 +225,26 @@ mod tests {
                 ][..]
             )
         );
-        assert_eq!(calendars(&tag("th")), ["gregory"]);
+        assert_eq!(calendars(&tag("th")), ["buddhist", "gregory"]);
+        assert_eq!(
+            calendars(&tag("ar-SA-u-rg-uszzzz")),
+            calendars(&tag("ar-US"))
+        );
+        assert_eq!(
+            calendars(&tag("fa-JP-u-rg-xxzzzz")),
+            calendars(&tag("fa-JP"))
+        );
+
+        assert_eq!(
+            calendars(&tag("fa")),
+            ["persian", "gregory", "islamic-civil", "islamic-tbla"]
+        );
+        assert_eq!(
+            calendars(&tag("fa-JP-u-rg-thzzzz")),
+            calendars(&tag("fa-TH"))
+        );
+        assert_eq!(calendars(&tag("fa-u-sd-inka")), calendars(&tag("fa-IN")));
+        assert_eq!(calendars(&tag("fa-JP-u-sd-inka")), calendars(&tag("fa-JP")));
         assert_eq!(regions(&tag("zzzzz")), ["001"]);
         assert_eq!(regions(&tag("zzzzz-u-rg-ukzzzz")), ["GB", "001"]);
         assert_eq!(calendars(&tag("th-u-ca-buddhist")), ["buddhist"]);

@@ -202,15 +202,14 @@ fn data() -> &'static Data {
 /// Real unit/number data for the given language/script/region. Locale
 /// extensions are separately resolved by the caller. Do not claim an unknown
 /// language merely because the default language has data.
-pub(super) fn match_locale(requested: &str) -> Option<String> {
+pub(super) fn match_locale(requested: &str, lookup: bool) -> Option<String> {
     let tag = LocaleTag::parse(requested)?;
     let base = tag.base_name();
-    let data = data_locale(&base)?;
-    // A default regional/script alias (for example en-US or zh-CN) genuinely
-    // describes the same maximized locale. For another requested region
-    // without its own patterns, resolve to the actual inherited data locale.
-    let mut wanted = LocaleTag::parse(&base)?;
-    let mut fallback = LocaleTag::parse(data)?;
+    let matched = data_locale(&base)?;
+    // A default regional/script alias genuinely describes the same maximized
+    // locale. Such aliases inherit the exact same data, even for lookup.
+    let mut wanted = tag.clone();
+    let mut fallback = LocaleTag::parse(matched)?;
     wanted.maximize();
     fallback.maximize();
     if wanted.language == fallback.language
@@ -218,37 +217,48 @@ pub(super) fn match_locale(requested: &str) -> Option<String> {
         && wanted.region == fallback.region
         && wanted.variants == fallback.variants
     {
-        Some(base)
-    } else {
-        Some(data.to_owned())
+        return Some(base);
     }
+    // Strict lookup truncates the requested tag. Best fit may select real
+    // data for an inferred script (e.g. Traditional Chinese in Hong Kong),
+    // but must not advertise that non-ancestor as a lookup result.
+    if lookup {
+        return std::iter::successors(Some(base.as_str()), |name| {
+            name.rsplit_once('-').map(|(prefix, _)| prefix)
+        })
+        .find_map(|name| exact_data_locale(name).map(str::to_owned));
+    }
+    Some(matched.to_owned())
+}
+
+fn exact_data_locale(base: &str) -> Option<&'static str> {
+    data().locales.get_key_value(base).map(|(key, _)| *key)
 }
 
 pub(super) fn data_locale(locale: &str) -> Option<&'static str> {
     let tag = LocaleTag::parse(locale)?;
-    let mut base = tag.base_name();
-    if base.starts_with("zh-") {
-        if base.contains("-Hans") {
-            return Some("zh");
-        }
-        if base.contains("-Hant")
-            || ["-TW", "-HK", "-MO"]
-                .iter()
-                .any(|region| base.ends_with(region))
+    let base = tag.base_name();
+    // Honor exact data and every explicit script/region ancestor first.
+    if let Some(actual) = std::iter::successors(Some(base.as_str()), |name| {
+        name.rsplit_once('-').map(|(prefix, _)| prefix)
+    })
+    .take_while(|name| *name != tag.language)
+    .find_map(exact_data_locale)
+    {
+        return Some(actual);
+    }
+    // Infer a script only when none was explicitly requested. A mismatching
+    // script such as zh-Latn-TW falls back to zh, never to zh-Hant due to TW.
+    if tag.script.is_none() {
+        let mut likely = tag.clone();
+        likely.maximize();
+        if let Some(script) = likely.script
+            && let Some(actual) = exact_data_locale(&format!("{}-{script}", tag.language))
         {
-            return Some("zh-Hant");
+            return Some(actual);
         }
     }
-    while !base.is_empty() {
-        if let Some((key, _)) = data().locales.get_key_value(base.as_str()) {
-            return Some(key);
-        }
-        let Some((prefix, _)) = base.rsplit_once('-') else {
-            break;
-        };
-        base = prefix.to_owned();
-    }
-    None
+    exact_data_locale(&tag.language)
 }
 
 fn locale_info(locale: &str) -> LocaleInfo {

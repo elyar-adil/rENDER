@@ -1103,6 +1103,109 @@ mod tests {
         );
     }
 
+    fn install_force_pattern_collection(runtime: &mut JsRuntime) {
+        let global = runtime.realm.global_object();
+        runtime.define_host_function(global, "forceGC", |runtime, _, _| {
+            let garbage = runtime.realm.create_object(None);
+            runtime.collect_garbage();
+            assert!(
+                runtime.realm.object(garbage).is_none(),
+                "the hook actually collected"
+            );
+            Ok(JsValue::Undefined)
+        });
+    }
+
+    #[test]
+    fn captured_pattern_key_survives_collection_while_default_is_suspended() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        install_force_pattern_collection(&mut runtime);
+        runtime
+            .execute(
+                &mut dom,
+                r"
+            var target={};
+            function makeKey(){return {name:'answer',toString(){forceGC();return this.name}}}
+            function* g(){[target[makeKey()]=yield 'default']=[undefined]}
+            var it=g(), first=it.next();
+        ",
+            )
+            .unwrap();
+        assert_eq!(
+            runtime.execute(&mut dom, "first.value").unwrap().value,
+            JsValue::String("default".into())
+        );
+        runtime.collect_garbage();
+        assert_eq!(
+            runtime
+                .execute(&mut dom, "it.next(42);target.answer")
+                .unwrap()
+                .value,
+            JsValue::Number(42.0)
+        );
+        assert_eq!(runtime.transient_roots, []);
+    }
+
+    #[test]
+    fn pattern_close_preserves_fresh_thrown_object_during_forced_collection() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        install_force_pattern_collection(&mut runtime);
+        let value = runtime
+            .execute(
+                &mut dom,
+                r"
+            var target={}, closes=0, steps=0, result;
+            var inner={ [Symbol.iterator](){return this},
+                next(){steps++;return {done:false,value:1}},
+                return(){closes++;forceGC();throw {replacement:1}}
+            };
+            function* g(){[target[(yield 'key',(()=>{throw {tag:77}})())]]=inner}
+            var it=g();it.next();
+            try{it.next()}catch(e){result=e.tag}
+            [result,closes,steps,it.next().done].join(',')
+        ",
+            )
+            .unwrap()
+            .value;
+        assert_eq!(value, JsValue::String("77,1,0,true".into()));
+        assert_eq!(runtime.transient_roots, []);
+    }
+
+    #[test]
+    fn async_iterator_close_keeps_pending_throw_across_await_and_forced_collection() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        install_force_pattern_collection(&mut runtime);
+        runtime
+            .execute(
+                &mut dom,
+                r"
+            var result, closes=0;
+            var inner={ [Symbol.asyncIterator](){return this},
+                next(){return Promise.resolve({done:false,value:1})},
+                return(){
+                    closes++;
+                    return Promise.resolve().then(()=>{forceGC();throw {replacement:1}})
+                }
+            };
+            async function f(){for await(const x of inner){throw {tag:88}}}
+            f().catch(e=>{result=e.tag});
+        ",
+            )
+            .unwrap();
+        while let Some(task) = runtime.take_next_microtask() {
+            runtime.invoke_microtask(&mut dom, task).unwrap();
+        }
+        let actual = runtime
+            .execute(&mut dom, "[result,closes].join(',')")
+            .unwrap()
+            .value;
+        assert_eq!(actual, JsValue::String("88,1".into()));
+        assert_eq!(runtime.transient_roots, []);
+    }
+
     #[test]
     fn module_evaluation_error_retains_original_thrown_object_across_collection() {
         let mut dom = parse_document("<body>").dom;
@@ -2027,5 +2130,54 @@ mod tests {
             runtime.collect_garbage_and_update_threshold();
             assert_eq!(runtime.gc_threshold_objects, initial);
         }
+    }
+    #[test]
+    fn suspended_object_rest_keeps_original_source_and_result_live_during_collection() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        install_force_pattern_collection(&mut runtime);
+        runtime
+            .execute(
+                &mut dom,
+                r"
+            var target={};
+            function* g(){
+                ({[yield 'property']:target.x,...target[yield 'rest']}={
+                    a:1,
+                    get b(){forceGC();return {tag:2}},
+                    get c(){forceGC();return 3}
+                });
+            }
+            var it=g(), first=it.next(), second=it.next('a');
+        ",
+            )
+            .unwrap();
+        runtime.collect_garbage();
+        let value=runtime.execute(&mut dom,
+            "it.next('rest');[first.value,second.value,target.x,target.rest.b.tag,target.rest.c].join(',')")
+            .unwrap().value;
+        assert_eq!(value, JsValue::String("property,rest,1,2,3".into()));
+        assert_eq!(runtime.transient_roots, []);
+    }
+    #[test]
+    fn synchronous_destructuring_keeps_target_key_source_and_original_throw_rooted() {
+        let mut dom = parse_document("<body>").dom;
+        let mut runtime = JsRuntime::new(&dom);
+        install_force_pattern_collection(&mut runtime);
+        let result=runtime.execute(&mut dom,r"
+            var written,tag,result;
+            function base(){return {set a(v){written=v.tag}}}
+            function key(){forceGC();return {toString(){forceGC();return 'a'}}}
+            function source(){return {tag:17,[Symbol.iterator](){return {
+                next(){forceGC(); return {done:false,value:{tag:42}}},
+                return(){forceGC();return {}}
+            }}}}
+            result=([base()[key()]]=source());
+            var bad={[Symbol.iterator](){return {next(){return {done:false,value:0}},return(){forceGC();throw {replacement:1}}}}};
+            try{[(()=>{throw {tag:77}})().x]=bad}catch(e){tag=e.tag}
+            [written,result.tag,tag].join(',')
+        ").unwrap().value;
+        assert_eq!(result, JsValue::String("42,17,77".into()));
+        assert_eq!(runtime.transient_roots, []);
     }
 }

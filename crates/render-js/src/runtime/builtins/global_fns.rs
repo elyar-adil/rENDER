@@ -456,6 +456,12 @@ impl JsRuntime {
             NativeFunction::StrSubstring => self.string_substring(dom, receiver, arguments),
             NativeFunction::StrToLowerCase => self.string_to_case(dom, receiver, false),
             NativeFunction::StrToUpperCase => self.string_to_case(dom, receiver, true),
+            NativeFunction::StrToLocaleLowerCase => {
+                self.string_to_locale_case(dom, receiver, arguments, false)
+            }
+            NativeFunction::StrToLocaleUpperCase => {
+                self.string_to_locale_case(dom, receiver, arguments, true)
+            }
             NativeFunction::StrTrim => self.string_trim(dom, receiver),
             NativeFunction::ArrayAt
             | NativeFunction::ArrayFlat
@@ -1166,6 +1172,9 @@ impl JsRuntime {
             }
             NativeFunction::DateToISOString => {
                 self.dispatch_date_native(dom, NativeFunction::DateToISOString, receiver, arguments)
+            }
+            NativeFunction::DateToTemporalInstant => {
+                self.dispatch_date_native(dom, function, receiver, arguments)
             }
             NativeFunction::DateToJSON => {
                 self.dispatch_date_native(dom, NativeFunction::DateToJSON, receiver, arguments)

@@ -59,7 +59,10 @@ impl JsRuntime {
     }
 
     /// A new Instant of `nanos`, refused when outside the representable range.
-    pub(super) fn instant_value(&mut self, nanos: i128) -> Result<JsValue, JsError> {
+    pub(in crate::runtime::builtins) fn instant_value(
+        &mut self,
+        nanos: i128,
+    ) -> Result<JsValue, JsError> {
         if !instant_within_limits(nanos) {
             return Err(self.range_error("Temporal.Instant is outside the representable range"));
         }

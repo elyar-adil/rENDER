@@ -108,6 +108,16 @@ impl JsRuntime {
                 }
                 Ok(JsValue::String((Self::format_date_iso(ms)).into()))
             }
+            NativeFunction::DateToTemporalInstant => {
+                // Require the Date internal slot before any user coercion.
+                // TimeClip guarantees an integral millisecond value inside the
+                // exact f64 integer range; scale in i128, never in f64.
+                let ms = self.require_date_value(receiver)?;
+                if !ms.is_finite() {
+                    return Err(self.range_error("Invalid time value"));
+                }
+                self.instant_value(i128::from(ms as i64) * 1_000_000)
+            }
             NativeFunction::DateToJSON => {
                 let primitive = self.to_primitive_with_hint(
                     dom,
@@ -1162,6 +1172,44 @@ mod tests {
         assert_eq!(harness.scalar("Date.UTC()"), "NaN");
         assert_eq!(harness.scalar("Date.UTC(0, 0, Infinity)"), "NaN");
         assert_eq!(harness.scalar("Date.UTC(275760, 8, 13, 0, 0, 0, 1)"), "NaN");
+    }
+
+    #[test]
+    fn date_to_temporal_instant_uses_exact_slot_and_intrinsic_prototype() {
+        let mut harness = Harness::new();
+        assert_eq!(harness.string(r"
+            var values = [-8640000000000000, -123456789, -1, 0, 1, 123456789, 8640000000000000];
+            values.every(ms => new Date(ms).toTemporalInstant().epochNanoseconds === BigInt(ms) * 1000000n)
+        "), "true");
+        assert_eq!(harness.string(r"
+            var original = Temporal.Instant;
+            var date = new Date(1.9);
+            date.valueOf = () => { throw Error('coercion'); };
+            date.getTime = date.valueOf;
+            Temporal.Instant = () => { throw Error('constructor'); };
+            var instant = date.toTemporalInstant();
+            Temporal.Instant = original;
+            instant.epochNanoseconds === 1000000n && Object.getPrototypeOf(instant) === original.prototype
+        "), "true");
+        assert_eq!(harness.string(r"
+            var method = Date.prototype.toTemporalInstant;
+            var bad = [null, undefined, 0, true, '', 0n, Symbol(), {}, [], Date.prototype, new Proxy(new Date(), {})];
+            var validTypeErrors = bad.every(value => { try { method.call(value); return false; } catch(e) { return e instanceof TypeError; } });
+            var invalidDate = false;
+            try { new Date(NaN).toTemporalInstant(); } catch(e) { invalidDate = e instanceof RangeError; }
+            validTypeErrors && invalidDate
+        "), "true");
+        assert_eq!(harness.string(r"
+            var method = Date.prototype.toTemporalInstant;
+            var desc = Object.getOwnPropertyDescriptor(Date.prototype, 'toTemporalInstant');
+            var name = Object.getOwnPropertyDescriptor(method, 'name');
+            var length = Object.getOwnPropertyDescriptor(method, 'length');
+            var nonConstructor = false;
+            try { new method(); } catch(e) { nonConstructor = e instanceof TypeError; }
+            desc.value === method && desc.writable && !desc.enumerable && desc.configurable &&
+            name.value === 'toTemporalInstant' && !name.writable && !name.enumerable && name.configurable &&
+            length.value === 0 && !length.writable && !length.enumerable && length.configurable && nonConstructor
+        "), "true");
     }
 
     #[test]

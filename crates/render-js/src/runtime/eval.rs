@@ -193,6 +193,33 @@ pub(super) enum AssignmentReference {
     },
 }
 
+impl AssignmentReference {
+    /// Receivers and unconverted keys may be held only by the reference.
+    /// Ordinary destructuring pins them for the step; coroutine patterns
+    /// keep them in traced hidden bindings across suspension.
+    pub(super) fn object_roots(&self) -> [Option<ObjectId>; 2] {
+        fn object(value: &JsValue) -> Option<ObjectId> {
+            match value {
+                JsValue::Object(object) => Some(*object),
+                _ => None,
+            }
+        }
+        match self {
+            Self::Binding { .. } => [None, None],
+            Self::Pending { base, key } => [object(base), object(key)],
+            Self::Property { object, .. }
+            | Self::SymbolProperty { object, .. }
+            | Self::Private { object, .. } => [Some(*object), None],
+            Self::PrimitiveProperty {
+                object: base,
+                receiver,
+                ..
+            } => [Some(*base), object(receiver)],
+            Self::SuperProperty { base, receiver, .. } => [*base, object(receiver)],
+        }
+    }
+}
+
 /// One live iterator being consumed by an array binding pattern.
 ///
 /// An array pattern cannot be lowered to indexed member access, because the
@@ -202,8 +229,11 @@ pub(super) enum AssignmentReference {
 /// `next` five times, and would never terminate on an infinite generator. So
 /// the pattern holds this state instead.
 struct ArrayDestructuring {
-    iterator: Option<ObjectId>,
-    next: Option<ObjectId>,
+    iterator: ObjectId,
+    // GetIteratorFromMethod records Get(iterator, "next") without checking
+    // callability. An empty pattern or abrupt target evaluation may close
+    // this iterator without ever invoking next.
+    next: JsValue,
     done: bool,
 }
 
@@ -213,10 +243,10 @@ impl ArrayDestructuring {
     fn open(runtime: &mut JsRuntime, dom: &mut Dom, value: &JsValue) -> Result<Self, JsError> {
         // Every source follows its actual iterator protocol, including String
         // and Array; overriding @@iterator must remain observable.
-        match runtime.get_iterator(dom, value)? {
+        match runtime.get_iterator_record(dom, value)? {
             Some((iterator, next)) => Ok(Self {
-                iterator: Some(iterator),
-                next: Some(next),
+                iterator,
+                next,
                 done: false,
             }),
             None => Err(JsError::type_error(format!(
@@ -232,12 +262,21 @@ impl ArrayDestructuring {
         if self.done {
             return Ok(JsValue::Undefined);
         }
-        if let Some(value) = self.iterator_next_value(runtime, dom)? {
+        if let Some(value) = self.step(runtime, dom, true)? {
             Ok(value)
         } else {
             self.done = true;
             Ok(JsValue::Undefined)
         }
+    }
+
+    /// An elision advances through `IteratorStep`, not `IteratorStepValue`:
+    /// the discarded result's value getter must not be invoked.
+    fn elide(&mut self, runtime: &mut JsRuntime, dom: &mut Dom) -> Result<(), JsError> {
+        if !self.done {
+            let _ = self.step(runtime, dom, false)?;
+        }
+        Ok(())
     }
 
     /// Drain what is left into a real `Array`, which is what a rest element
@@ -247,7 +286,7 @@ impl ArrayDestructuring {
         let result = (|| {
             let mut values = Vec::new();
             while !self.done {
-                match self.iterator_next_value(runtime, dom)? {
+                match self.step(runtime, dom, true)? {
                     Some(value) => {
                         runtime.pin_value(&value);
                         values.push(value);
@@ -270,9 +309,7 @@ impl ArrayDestructuring {
             return;
         }
         self.done = true;
-        let (Some(iterator), Some(_)) = (self.iterator, self.next) else {
-            return;
-        };
+        let iterator = self.iterator;
         let return_method = runtime
             .get_member(dom, iterator, "return")
             .ok()
@@ -293,9 +330,7 @@ impl ArrayDestructuring {
             return Ok(());
         }
         self.done = true;
-        let (Some(iterator), Some(_)) = (self.iterator, self.next) else {
-            return Ok(());
-        };
+        let iterator = self.iterator;
         let Some(return_method) = runtime.get_method(dom, iterator, "return")? else {
             return Ok(());
         };
@@ -309,23 +344,22 @@ impl ArrayDestructuring {
         }
     }
 
-    fn iterator_next_value(
+    fn step(
         &mut self,
         runtime: &mut JsRuntime,
         dom: &mut Dom,
+        want_value: bool,
     ) -> Result<Option<JsValue>, JsError> {
-        let (Some(iterator), Some(next)) = (self.iterator, self.next) else {
-            return Ok(None);
-        };
         // A step that throws leaves the iterator done, so the pattern's
         // IteratorClose must not call `return` on it (ECMA-262 7.4.6 IteratorStep).
-        let result = match runtime.iterator_next(dom, iterator, next) {
-            Ok(result) => result,
-            Err(error) => {
-                self.done = true;
-                return Err(error);
-            }
-        };
+        let result =
+            match runtime.destructuring_iterator_step(dom, self.iterator, &self.next, want_value) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.done = true;
+                    return Err(error);
+                }
+            };
         if result.is_none() {
             self.done = true;
         }
@@ -1469,10 +1503,20 @@ impl JsRuntime {
             Statement::ForIn {
                 kind,
                 name,
+                head_tdz,
+                head_assignment,
                 iterable,
                 body,
                 ..
-            } => self.evaluate_for_in_statement(dom, *kind, name, iterable, body),
+            } => self.evaluate_for_in_statement(
+                dom,
+                *kind,
+                name,
+                head_tdz,
+                head_assignment.as_deref(),
+                iterable,
+                body,
+            ),
             // `for await` suspends, so it runs in a coroutine. Only module
             // bodies reach this evaluator, and they have no coroutine to run in.
             Statement::ForOf {
@@ -1486,10 +1530,20 @@ impl JsRuntime {
             Statement::ForOf {
                 kind,
                 name,
+                head_tdz,
+                head_assignment,
                 iterable,
                 body,
                 ..
-            } => self.evaluate_for_of_statement(dom, *kind, name, iterable, body),
+            } => self.evaluate_for_of_statement(
+                dom,
+                *kind,
+                name,
+                head_tdz,
+                head_assignment.as_deref(),
+                iterable,
+                body,
+            ),
             Statement::ForInExpr {
                 target,
                 iterable,
@@ -1710,16 +1764,66 @@ impl JsRuntime {
         }
     }
 
+    /// ECMA-262 ForIn/OfHeadEvaluation: lexical `BoundNames` are in a distinct
+    /// uninitialized environment only while evaluating the RHS expression.
+    /// A closure made there retains that environment after the loop enters
+    /// new iteration bindings. Iterator/property retrieval happens afterwards.
+    fn evaluate_for_head(
+        &mut self,
+        dom: &mut Dom,
+        names: &[String],
+        iterable: &Expr,
+    ) -> Result<JsValue, JsError> {
+        if names.is_empty() {
+            return self.evaluate(dom, iterable);
+        }
+        let environment = Rc::new(RefCell::new(EnvironmentRecord::default()));
+        for name in names {
+            environment.borrow_mut().bindings.insert(
+                Rc::from(name.as_str()),
+                Binding {
+                    value: JsValue::Undefined,
+                    mutable: true,
+                    initialized: false,
+                    kind: VariableKind::Let,
+                },
+            );
+        }
+        self.environment.push(environment);
+        let result = self.evaluate(dom, iterable);
+        self.environment.pop();
+        result
+    }
+
+    fn evaluate_loop_body(
+        &mut self,
+        dom: &mut Dom,
+        assignment: Option<&Expr>,
+        body: &Statement,
+    ) -> Result<Completion, JsError> {
+        if let Some(assignment) = assignment {
+            // The head assignment has no StatementList completion value.
+            self.evaluate(dom, assignment)?;
+        }
+        self.evaluate_statement(dom, body)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the loop AST keeps head and body semantics separate"
+    )]
     pub(super) fn evaluate_for_in_statement(
         &mut self,
         dom: &mut Dom,
         kind: VariableKind,
         name: &str,
+        head_tdz: &[String],
+        head_assignment: Option<&Expr>,
         iterable: &Expr,
         body: &Statement,
     ) -> Result<Completion, JsError> {
         let own_labels = std::mem::take(&mut self.pending_loop_labels);
-        let iterable = self.evaluate(dom, iterable)?;
+        let iterable = self.evaluate_for_head(dom, head_tdz, iterable)?;
         let names = match iterable {
             JsValue::Object(object) => self
                 .realm
@@ -1752,7 +1856,7 @@ impl JsRuntime {
             if kind == VariableKind::Var {
                 self.assign_binding(dom, name, JsValue::String((property).into()))?;
             }
-            let completion = self.evaluate_statement(dom, body);
+            let completion = self.evaluate_loop_body(dom, head_assignment, body);
             if iteration_environment.is_some() {
                 self.environment.pop();
             }
@@ -1815,37 +1919,22 @@ impl JsRuntime {
         Ok(Completion::Normal(value))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the loop AST keeps head and body semantics separate"
+    )]
     pub(super) fn evaluate_for_of_statement(
         &mut self,
         dom: &mut Dom,
         kind: VariableKind,
         name: &str,
+        head_tdz: &[String],
+        head_assignment: Option<&Expr>,
         iterable: &Expr,
         body: &Statement,
     ) -> Result<Completion, JsError> {
         let own_labels = std::mem::take(&mut self.pending_loop_labels);
-        // ForIn/OfHeadEvaluation (ECMA-262 14.7.5.6 step 3): a lexical loop variable
-        // exists, uninitialized, while the iterable expression runs, so a reference
-        // to it there is a ReferenceError.
-        let tdz = kind != VariableKind::Var;
-        if tdz {
-            let environment = Rc::new(RefCell::new(EnvironmentRecord::default()));
-            environment.borrow_mut().bindings.insert(
-                Rc::from(name),
-                Binding {
-                    value: JsValue::Undefined,
-                    mutable: !kind.is_immutable(),
-                    initialized: false,
-                    kind,
-                },
-            );
-            self.environment.push(environment);
-        }
-        let iterable = self.evaluate(dom, iterable);
-        if tdz {
-            self.environment.pop();
-        }
-        let iterable = iterable?;
+        let iterable = self.evaluate_for_head(dom, head_tdz, iterable)?;
         let pinned = self.transient_roots.len();
         // Hold only the iterator record and the current value. Snapshotting an
         // Array ignores observable getters, mutation, @@iterator and return().
@@ -1896,12 +1985,13 @@ impl JsRuntime {
                         } else {
                             Ok(())
                         };
-                        let completion = declared.and_then(|()| self.evaluate_statement(dom, body));
+                        let completion = declared
+                            .and_then(|()| self.evaluate_loop_body(dom, head_assignment, body));
                         self.dispose_scope(dom, environment, completion)
                     }
                     None => self
                         .assign_binding(dom, name, item)
-                        .and_then(|()| self.evaluate_statement(dom, body)),
+                        .and_then(|()| self.evaluate_loop_body(dom, head_assignment, body)),
                 };
                 if iteration_environment.is_some() {
                     self.environment.pop();
@@ -2762,8 +2852,11 @@ impl JsRuntime {
                 object, property, ..
             } => {
                 let base = self.evaluate(dom, object)?;
-                let key = self.evaluate(dom, property)?;
-                Ok(AssignmentReference::Pending { base, key })
+                let rooted = self.transient_roots.len();
+                self.pin_value(&base);
+                let key = self.evaluate(dom, property);
+                self.transient_roots.truncate(rooted);
+                Ok(AssignmentReference::Pending { base, key: key? })
             }
             Expr::PrivateMember { object, name, .. } => {
                 let evaluated = self.evaluate(dom, object)?;
@@ -2809,6 +2902,20 @@ impl JsRuntime {
     /// `@@iterator` throws a `TypeError` instead of quietly reading indexed
     /// properties off an object that happens to have them.
     pub(super) fn initialize_binding_pattern(
+        &mut self,
+        dom: &mut Dom,
+        pattern: &BindingPattern,
+        value: JsValue,
+        kind: VariableKind,
+    ) -> Result<(), JsError> {
+        let roots = self.transient_roots.len();
+        self.pin_value(&value);
+        let outcome = self.initialize_binding_pattern_inner(dom, pattern, value, kind);
+        self.transient_roots.truncate(roots);
+        outcome
+    }
+
+    fn initialize_binding_pattern_inner(
         &mut self,
         dom: &mut Dom,
         pattern: &BindingPattern,
@@ -2862,7 +2969,8 @@ impl JsRuntime {
                     };
                     // Read before pushing the exclusion so the getter runs even
                     // when a later property repeats the key.
-                    let property_value = self.get_named_or_symbol(dom, object, &name)?;
+                    let property_value =
+                        self.get_property_from(dom, object, &name, value.clone())?;
                     excluded.push(name);
                     self.initialize_binding_pattern(dom, pattern, property_value, kind)?;
                 }
@@ -2875,8 +2983,8 @@ impl JsRuntime {
             BindingPattern::Array { elements, rest } => {
                 let mut iterator = ArrayDestructuring::open(self, dom, &value)?;
                 let pinned = self.transient_roots.len();
-                self.transient_roots
-                    .extend(iterator.iterator.into_iter().chain(iterator.next));
+                self.transient_roots.push(iterator.iterator);
+                self.pin_value(&iterator.next);
                 // An abrupt completion part-way through the pattern still has
                 // to close the iterator, or a source holding a resource leaks
                 // it. The original error wins; `close` never masks it.
@@ -2887,12 +2995,9 @@ impl JsRuntime {
                                 let element = iterator.next(self, dom)?;
                                 self.initialize_binding_pattern(dom, pattern, element, kind)?;
                             }
-                            // An elision still consumes a value. `[,,a]` over
-                            // five values reads three of them, not one, and a
-                            // source counting its own steps sees the difference.
-                            None => {
-                                iterator.next(self, dom)?;
-                            }
+                            // An elision still advances the iterator, but
+                            // never reads the discarded value accessor.
+                            None => iterator.elide(self, dom)?,
                         }
                     }
                     match rest {
@@ -2912,7 +3017,10 @@ impl JsRuntime {
                     }
                     Ok(())
                 })();
-                if outcome.is_err() {
+                if let Err(error) = &outcome {
+                    if let Some(value) = error.thrown_value() {
+                        self.pin_value(value);
+                    }
                     iterator.close(self, dom);
                 }
                 self.transient_roots.truncate(pinned);
@@ -2971,10 +3079,48 @@ impl JsRuntime {
             },
             _ => value,
         };
+        self.pin_value(&value);
         self.write_assignment_reference(dom, &reference, value)
     }
 
+    /// Evaluate a simple target reference before obtaining the element, then
+    /// keep it and the obtained value alive through default evaluation and
+    /// `PutValue`. Nested literal patterns begin only after the element is read.
+    fn assign_pattern_element_from(
+        &mut self,
+        dom: &mut Dom,
+        target: &Expr,
+        obtain: impl FnOnce(&mut Self, &mut Dom) -> Result<JsValue, JsError>,
+    ) -> Result<(), JsError> {
+        let roots = self.transient_roots.len();
+        let outcome = (|| {
+            let reference = self.pre_resolve_target(dom, target)?;
+            if let Some(reference) = &reference {
+                self.transient_roots
+                    .extend(reference.object_roots().into_iter().flatten());
+            }
+            let value = obtain(self, dom)?;
+            self.pin_value(&value);
+            self.assign_element(dom, target, reference, value)
+        })();
+        self.transient_roots.truncate(roots);
+        outcome
+    }
+
     pub(super) fn assign_destructuring_target(
+        &mut self,
+        dom: &mut Dom,
+        target: &Expr,
+        value: JsValue,
+    ) -> Result<(), JsError> {
+        let roots = self.transient_roots.len();
+        self.pin_value(&value);
+        let outcome = self.assign_destructuring_target_inner(dom, target, value);
+        self.transient_roots.truncate(roots);
+        outcome
+    }
+
+    fn assign_destructuring_target_inner(
         &mut self,
         dom: &mut Dom,
         target: &Expr,
@@ -2988,6 +3134,8 @@ impl JsRuntime {
             | Expr::SuperMember { .. }
             | Expr::SuperComputedMember { .. } => {
                 let reference = self.resolve_assignment_reference(dom, target)?;
+                self.transient_roots
+                    .extend(reference.object_roots().into_iter().flatten());
                 self.write_assignment_reference(dom, &reference, value)
             }
             Expr::Assignment {
@@ -3013,36 +3161,33 @@ impl JsRuntime {
                 // before the source is done (ECMA-262 13.15.5.5).
                 let mut iterator = ArrayDestructuring::open(self, dom, &value)?;
                 let pinned = self.transient_roots.len();
-                self.transient_roots
-                    .extend(iterator.iterator.into_iter().chain(iterator.next));
+                self.transient_roots.push(iterator.iterator);
+                self.pin_value(&iterator.next);
                 let outcome = (|| -> Result<(), JsError> {
                     for target in targets {
                         match target {
-                            // An elision still consumes a value.
-                            Expr::Elision => {
-                                iterator.next(self, dom)?;
-                            }
+                            Expr::Elision => iterator.elide(self, dom)?,
                             // A rest target is the last element and takes what is left.
                             Expr::Spread(target) => {
-                                let reference = self.pre_resolve_target(dom, target)?;
-                                let remaining = iterator.rest(self, dom)?;
-                                return self.assign_element(
+                                return self.assign_pattern_element_from(
                                     dom,
                                     target,
-                                    reference,
-                                    JsValue::Object(remaining),
+                                    |runtime, dom| iterator.rest(runtime, dom).map(JsValue::Object),
                                 );
                             }
                             target => {
-                                let reference = self.pre_resolve_target(dom, target)?;
-                                let element = iterator.next(self, dom)?;
-                                self.assign_element(dom, target, reference, element)?;
+                                self.assign_pattern_element_from(dom, target, |runtime, dom| {
+                                    iterator.next(runtime, dom)
+                                })?;
                             }
                         }
                     }
                     iterator.close_normal(self, dom)
                 })();
-                if outcome.is_err() {
+                if let Err(error) = &outcome {
+                    if let Some(value) = error.thrown_value() {
+                        self.pin_value(value);
+                    }
                     iterator.close(self, dom);
                 }
                 self.transient_roots.truncate(pinned);
@@ -3068,12 +3213,11 @@ impl JsRuntime {
                 let mut excluded: Vec<PropertyName> = Vec::new();
                 for property in properties {
                     if matches!(&property.key, PropertyKey::Spread) {
-                        let rest = self.create_object_rest(dom, &value, &excluded)?;
-                        self.assign_destructuring_target(
-                            dom,
-                            &property.value,
-                            JsValue::Object(rest),
-                        )?;
+                        self.assign_pattern_element_from(dom, &property.value, |runtime, dom| {
+                            runtime
+                                .create_object_rest(dom, &value, &excluded)
+                                .map(JsValue::Object)
+                        })?;
                         continue;
                     }
                     let key = match &property.key {
@@ -3087,28 +3231,14 @@ impl JsRuntime {
                             unreachable!("object literals cannot carry private names")
                         }
                     };
-                    // A simple target is a reference evaluated before the property
-                    // is read (§13.15.5.6 step 1), so a target that throws, such as
-                    // `this.#x` before `super()`, does so before any getter runs.
-                    let simple_target = matches!(
-                        property.value,
-                        Expr::Identifier(_)
-                            | Expr::Member { .. }
-                            | Expr::ComputedMember { .. }
-                            | Expr::PrivateMember { .. }
-                            | Expr::SuperMember { .. }
-                            | Expr::SuperComputedMember { .. }
-                    );
-                    if simple_target {
-                        let reference = self.resolve_assignment_reference(dom, &property.value)?;
-                        let property_value = self.get_named_or_symbol(dom, object, &key)?;
-                        excluded.push(key);
-                        self.write_assignment_reference(dom, &reference, property_value)?;
-                        continue;
-                    }
-                    let property_value = self.get_named_or_symbol(dom, object, &key)?;
+                    // The property name converts first, then a simple
+                    // assignment target reference (including a defaulted
+                    // target) is evaluated before GetV. Preserve the original
+                    // receiver for inherited getters on primitive RHS values.
+                    self.assign_pattern_element_from(dom, &property.value, |runtime, dom| {
+                        runtime.get_property_from(dom, object, &key, value.clone())
+                    })?;
                     excluded.push(key);
-                    self.assign_destructuring_target(dom, &property.value, property_value)?;
                 }
                 Ok(())
             }
@@ -3463,13 +3593,27 @@ impl JsRuntime {
         }
     }
 
-    /// ECMA-262 : call `value[Symbol.iterator]()` and read the
-    /// `next` method. `Ok(None)` when the value exposes no @@iterator.
+    /// Iterator consumers that immediately step may check the captured next
+    /// method here. Destructuring must retain the unchecked record instead.
     pub(super) fn get_iterator(
         &mut self,
         dom: &mut Dom,
         value: &JsValue,
     ) -> Result<Option<(ObjectId, ObjectId)>, JsError> {
+        let Some((iterator, next)) = self.get_iterator_record(dom, value)? else {
+            return Ok(None);
+        };
+        let next = self.iterator_next_method(&next)?;
+        Ok(Some((iterator, next)))
+    }
+
+    /// `GetIteratorFromMethod` (ECMA-262 7.4.1): retrieve next once as a value.
+    /// Callability is tested by `IteratorNext`, not when forming the record.
+    pub(super) fn get_iterator_record(
+        &mut self,
+        dom: &mut Dom,
+        value: &JsValue,
+    ) -> Result<Option<(ObjectId, JsValue)>, JsError> {
         let pinned = self.transient_roots.len();
         let result = (|| {
             // Primitive wrappers have no own symbol properties. Start from
@@ -3501,17 +3645,41 @@ impl JsRuntime {
                 let next = runtime.with_transient_roots(&[iterator], |runtime| {
                     runtime.get_member(dom, iterator, "next")
                 })?;
-                let JsValue::Object(next) = next else {
-                    return Err(JsError::type_error("iterator has no callable 'next'"));
-                };
-                if !Self::is_callable_object(next, &runtime.realm) {
-                    return Err(JsError::type_error("iterator has no callable 'next'"));
-                }
                 Ok(Some((iterator, next)))
             })
         })();
         self.transient_roots.truncate(pinned);
         result
+    }
+
+    fn iterator_next_method(&self, next: &JsValue) -> Result<ObjectId, JsError> {
+        match next {
+            JsValue::Object(next) if Self::is_callable_object(*next, &self.realm) => Ok(*next),
+            _ => Err(JsError::type_error("iterator has no callable 'next'")),
+        }
+    }
+
+    /// Shared IteratorStep/IteratorStepValue used by both ordinary and
+    /// resumable array destructuring. Only an actual step calls next.
+    pub(super) fn destructuring_iterator_step(
+        &mut self,
+        dom: &mut Dom,
+        iterator: ObjectId,
+        next: &JsValue,
+        want_value: bool,
+    ) -> Result<Option<JsValue>, JsError> {
+        let next = self.iterator_next_method(next)?;
+        if want_value {
+            return self.iterator_next(dom, iterator, next);
+        }
+        let result = self.call_with_this(dom, next, &[], JsValue::Object(iterator))?;
+        let JsValue::Object(result) = result else {
+            return Err(JsError::type_error("iterator result is not an object"));
+        };
+        self.with_transient_roots(&[result], |runtime| {
+            Ok((!runtime.get_member(dom, result, "done")?.is_truthy())
+                .then_some(JsValue::Undefined))
+        })
     }
 
     /// Step an iterator; `Ok(None)` marks exhaustion (`done`).
@@ -4801,12 +4969,19 @@ impl JsRuntime {
         // Object rest starts with `CopyDataProperties`, whose first step is
         // `ToObject`, so a primitive rest source boxes into its wrapper.
         let source = self.to_object(value)?;
-        // Reserve the result before reading the wrapper's keys so no collection
-        // can tombstone the wrapper between the two steps.
-        self.ensure_heap_capacity(1)?;
-        let result = self.realm.create_ordinary_object();
-        self.copy_data_properties(dom, result, source, excluded)?;
-        Ok(result)
+        let root = self.transient_roots.len();
+        self.transient_roots.push(source);
+        let outcome = (|| {
+            self.ensure_heap_capacity(1)?;
+            let result = self.realm.create_ordinary_object();
+            // Proxy traps and getters can call arbitrary JS, including GC,
+            // before CopyDataProperties has completed.
+            self.transient_roots.push(result);
+            self.copy_data_properties(dom, result, source, excluded)?;
+            Ok(result)
+        })();
+        self.transient_roots.truncate(root);
+        outcome
     }
 
     /// `CopyDataProperties(target, source, excludedItems)` (ECMA-262 7.3.25). Each
@@ -9849,6 +10024,8 @@ fn uses_primitive_receiver_native(function: NativeFunction) -> bool {
             | NativeFunction::StrConcat
             | NativeFunction::StrToLowerCase
             | NativeFunction::StrToUpperCase
+            | NativeFunction::StrToLocaleLowerCase
+            | NativeFunction::StrToLocaleUpperCase
             | NativeFunction::StrTrim
             | NativeFunction::StrTrimStart
             | NativeFunction::StrTrimEnd

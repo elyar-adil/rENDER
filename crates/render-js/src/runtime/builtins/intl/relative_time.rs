@@ -1,57 +1,124 @@
-//! Relative time formatting for the English, Simplified Chinese and
-//! Traditional Chinese locale data. Unsupported locales resolve to the actual
-//! supported data instead of claiming a translated result.
-use super::{
-    CurrencyDisplay, NumberFormatOptions, NumberNotation, NumberStyle, SignDisplay,
-    number_format_parts,
-};
+//! Unicode CLDR 48 relative-time patterns with exact local decimal and plural
+//! formatting. Deduplicated static records are accessed on demand; creating
+//! an unrelated Intl formatter does not parse or allocate the whole table.
+use super::{NumberDigits, UnitDecimal, locale::LocaleTag, plural_rules, unit_format};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RelativeLocale {
-    English,
-    SimplifiedChinese,
-    TraditionalChinese,
+#[derive(Clone, Copy)]
+struct NumberSymbols {
+    decimal: &'static str,
+    group: &'static str,
+    primary: usize,
+    secondary: usize,
+}
+struct NumericProfile {
+    default: &'static str,
+    minimum_grouping: usize,
+    symbols: &'static [(&'static str, NumberSymbols)],
+}
+mod data {
+    include!("relative_time_data.rs");
 }
 
+const STRINGS: &[u8] = include_bytes!("relative_time_strings.bin");
+const OFFSETS: &[u8] = include_bytes!("relative_time_offsets.bin");
+const PATTERNS: &[u8] = include_bytes!("relative_time_patterns.bin");
+const PATTERN_SLOTS: usize = 17;
+const RECORD_BYTES: usize = 8 * 3 * PATTERN_SLOTS * 2;
+
+fn offset(index: usize) -> usize {
+    u32::from_le_bytes(
+        OFFSETS[index * 4..index * 4 + 4]
+            .try_into()
+            .expect("CLDR offset"),
+    ) as usize
+}
+
+fn string(index: usize) -> &'static str {
+    std::str::from_utf8(&STRINGS[offset(index)..offset(index + 1)]).expect("CLDR UTF-8")
+}
+
+/// Index of one actual CLDR record, not an arbitrary requested locale string.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RelativeLocale(usize);
+
 impl RelativeLocale {
+    fn find(base: &str) -> Option<Self> {
+        data::LOCALES
+            .binary_search_by_key(&base, |row| row.0)
+            .ok()
+            .map(Self)
+    }
+
+    pub(super) fn default_locale() -> Self {
+        Self::find("en").expect("CLDR English data")
+    }
+
     pub(super) fn from_request(request: &str) -> Option<(Self, String)> {
-        let base = request
-            .split('-')
-            .take_while(|part| part.len() != 1)
-            .collect::<Vec<_>>()
-            .join("-");
-        let mut parts = base.split('-');
-        match parts.next()? {
-            "en" => Some((
-                Self::English,
-                if base == "en-US" {
-                    base
-                } else {
-                    "en".to_owned()
-                },
-            )),
-            "zh" => {
-                let traditional = parts.any(|part| matches!(part, "Hant" | "TW" | "HK" | "MO"));
-                if traditional {
-                    Some((
-                        Self::TraditionalChinese,
-                        match base.as_str() {
-                            "zh-TW" | "zh-Hant" | "zh-Hant-TW" => base,
-                            _ => "zh-Hant".to_owned(),
-                        },
-                    ))
-                } else {
-                    Some((
-                        Self::SimplifiedChinese,
-                        match base.as_str() {
-                            "zh" | "zh-CN" | "zh-Hans" | "zh-Hans-CN" => base,
-                            _ => "zh-Hans".to_owned(),
-                        },
-                    ))
+        let requested = LocaleTag::parse(request)?;
+        let base = requested.base_name();
+        if let Some(locale) = Self::find(&base) {
+            return Some((locale, base));
+        }
+        // CLDR records for maximized-equivalent aliases need not duplicate
+        // data (e.g. zh-TW inherits zh-Hant, en-US inherits en).
+        let mut wanted = requested.clone();
+        wanted.maximize();
+        let maximized = wanted.base_name();
+        let language = &wanted.language;
+        let script = wanted.script.as_ref().map(|s| format!("{language}-{s}"));
+        let region = wanted.region.as_ref().map(|r| format!("{language}-{r}"));
+        for candidate in [
+            Some(maximized.as_str()),
+            script.as_deref(),
+            region.as_deref(),
+            Some(language.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(locale) = Self::find(candidate) {
+                let mut actual = LocaleTag::parse(candidate)?;
+                actual.maximize();
+                if actual.base_name() == maximized && actual.language == requested.language {
+                    return Some((locale, base));
                 }
             }
-            _ => None,
         }
+        // For a non-equivalent regional/script variant, report the actual
+        // ancestor used, not fabricated data for the unmatched identity.
+        std::iter::successors(Some(base.as_str()), |name| {
+            name.rsplit_once('-').map(|(parent, _)| parent)
+        })
+        .find_map(|name| Self::find(name).map(|locale| (locale, name.to_owned())))
+    }
+
+    fn name(self) -> &'static str {
+        data::LOCALES[self.0].0
+    }
+
+    fn numbers(self) -> &'static NumericProfile {
+        &data::NUMBERS[data::LOCALES[self.0].2]
+    }
+
+    pub(super) fn default_numbering(self) -> &'static str {
+        self.numbers().default
+    }
+
+    fn pattern(
+        self,
+        style: RelativeStyle,
+        unit: RelativeUnit,
+        slot: usize,
+    ) -> Option<&'static str> {
+        let record = data::LOCALES[self.0].1;
+        let index = record * RECORD_BYTES
+            + ((unit as usize * 3 + style as usize) * PATTERN_SLOTS + slot) * 2;
+        let id = usize::from(u16::from_le_bytes(
+            PATTERNS[index..index + 2]
+                .try_into()
+                .expect("CLDR pattern id"),
+        ));
+        (id != 0).then(|| string(id))
     }
 }
 
@@ -150,152 +217,85 @@ pub(super) fn requested_numbering(locale: &str) -> Option<&str> {
     None
 }
 
-fn auto_word(
-    locale: RelativeLocale,
-    style: RelativeStyle,
-    value: f64,
-    unit: RelativeUnit,
-) -> Option<&'static str> {
-    if value != -2.0 && value != -1.0 && value != 0.0 && value != 1.0 && value != 2.0 {
-        return None;
-    }
-    let i = if value == -2.0 {
-        0
-    } else if value == -1.0 {
-        1
-    } else if value == 0.0 {
-        2
-    } else if value == 1.0 {
-        3
+fn auto_word(options: &RelativeOptions, value: f64, unit: RelativeUnit) -> Option<&'static str> {
+    if (-2.0..=2.0).contains(&value) && value.fract() == 0.0 {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let slot = (value + 2.0) as usize;
+        options.locale.pattern(options.style, unit, slot)
     } else {
-        4
-    };
-    let words = match locale {
-        RelativeLocale::English => match unit {
-            RelativeUnit::Second => ["", "", "now", "", ""],
-            RelativeUnit::Minute => ["", "", "this minute", "", ""],
-            RelativeUnit::Hour => ["", "", "this hour", "", ""],
-            RelativeUnit::Day => ["", "yesterday", "today", "tomorrow", ""],
-            RelativeUnit::Week if style == RelativeStyle::Long => {
-                ["", "last week", "this week", "next week", ""]
-            }
-            RelativeUnit::Week => ["", "last wk.", "this wk.", "next wk.", ""],
-            RelativeUnit::Month if style == RelativeStyle::Long => {
-                ["", "last month", "this month", "next month", ""]
-            }
-            RelativeUnit::Month => ["", "last mo.", "this mo.", "next mo.", ""],
-            RelativeUnit::Quarter if style == RelativeStyle::Long => {
-                ["", "last quarter", "this quarter", "next quarter", ""]
-            }
-            RelativeUnit::Quarter => ["", "last qtr.", "this qtr.", "next qtr.", ""],
-            RelativeUnit::Year if style == RelativeStyle::Long => {
-                ["", "last year", "this year", "next year", ""]
-            }
-            RelativeUnit::Year => ["", "last yr.", "this yr.", "next yr.", ""],
-        },
-        RelativeLocale::SimplifiedChinese => match unit {
-            RelativeUnit::Second => ["", "", "现在", "", ""],
-            RelativeUnit::Minute => ["", "", "此刻", "", ""],
-            RelativeUnit::Hour => ["", "", "这一时间 / 此时", "", ""],
-            RelativeUnit::Day => ["前天", "昨天", "今天", "明天", "后天"],
-            RelativeUnit::Week => ["", "上周", "本周", "下周", ""],
-            RelativeUnit::Month => ["", "上个月", "本月", "下个月", ""],
-            RelativeUnit::Quarter => ["", "上季度", "本季度", "下季度", ""],
-            RelativeUnit::Year => ["", "去年", "今年", "明年", ""],
-        },
-        RelativeLocale::TraditionalChinese => match unit {
-            RelativeUnit::Second => ["", "", "現在", "", ""],
-            RelativeUnit::Minute => ["", "", "這一分鐘", "", ""],
-            RelativeUnit::Hour => ["", "", "這一小時", "", ""],
-            RelativeUnit::Day => ["前天", "昨天", "今天", "明天", "後天"],
-            RelativeUnit::Week => ["", "上週", "本週", "下週", ""],
-            RelativeUnit::Month => ["", "上個月", "本月", "下個月", ""],
-            RelativeUnit::Quarter => ["", "上一季", "這一季", "下一季", ""],
-            RelativeUnit::Year => ["", "去年", "今年", "明年", ""],
-        },
-    };
-    (!words[i].is_empty()).then_some(words[i])
-}
-
-fn english_unit(unit: RelativeUnit, style: RelativeStyle, one: bool) -> String {
-    match style {
-        RelativeStyle::Long => format!(" {}{}", unit.name(), if one { "" } else { "s" }),
-        RelativeStyle::Short => match unit {
-            RelativeUnit::Second => " sec.",
-            RelativeUnit::Minute => " min.",
-            RelativeUnit::Hour => " hr.",
-            RelativeUnit::Day if one => " day",
-            RelativeUnit::Day => " days",
-            RelativeUnit::Week => " wk.",
-            RelativeUnit::Month => " mo.",
-            RelativeUnit::Quarter if one => " qtr.",
-            RelativeUnit::Quarter => " qtrs.",
-            RelativeUnit::Year => " yr.",
-        }
-        .to_owned(),
-        RelativeStyle::Narrow => match unit {
-            RelativeUnit::Second => "s",
-            RelativeUnit::Minute => "m",
-            RelativeUnit::Hour => "h",
-            RelativeUnit::Day => "d",
-            RelativeUnit::Week => "w",
-            RelativeUnit::Month => "mo",
-            RelativeUnit::Quarter => "q",
-            RelativeUnit::Year => "y",
-        }
-        .to_owned(),
+        None
     }
 }
 
-fn chinese_unit(locale: RelativeLocale, unit: RelativeUnit, style: RelativeStyle) -> &'static str {
-    if locale == RelativeLocale::TraditionalChinese {
-        return match unit {
-            RelativeUnit::Second => " 秒",
-            RelativeUnit::Minute => " 分鐘",
-            RelativeUnit::Hour => " 小時",
-            RelativeUnit::Day => " 天",
-            RelativeUnit::Week => " 週",
-            RelativeUnit::Month => " 個月",
-            RelativeUnit::Quarter => " 季",
-            RelativeUnit::Year => " 年",
+fn category_slot(category: &str) -> usize {
+    match category {
+        "zero" => 0,
+        "one" => 1,
+        "two" => 2,
+        "few" => 3,
+        "many" => 4,
+        _ => 5,
+    }
+}
+
+impl NumericProfile {
+    fn symbols(&self, numbering: &str) -> NumberSymbols {
+        if let Some((_, symbols)) = self.symbols.iter().find(|row| row.0 == numbering) {
+            return *symbols;
+        }
+        let mut actual = self
+            .symbols
+            .iter()
+            .find(|row| row.0 == "latn")
+            .expect("CLDR Latin symbols")
+            .1;
+        // Positional systems without dedicated symbols inherit the locale's
+        // Latin separators, except the dedicated CLDR root tables.
+        if let Some((_, root)) = data::ROOT_SYMBOLS.iter().find(|row| row.0 == numbering) {
+            actual.decimal = root.decimal;
+            actual.group = root.group;
+        }
+        actual
+    }
+}
+
+fn decimal_parts(options: &RelativeOptions, number: &UnitDecimal) -> Vec<(String, String)> {
+    let profile = options.locale.numbers();
+    let symbols = profile.symbols(&options.numbering);
+    let mut parts = Vec::new();
+    let integer = number.integer.as_str();
+    if integer.len() >= symbols.primary + profile.minimum_grouping {
+        let prefix = integer.len() - symbols.primary;
+        let first = if prefix.is_multiple_of(symbols.secondary) {
+            symbols.secondary
+        } else {
+            prefix % symbols.secondary
         };
-    }
-    match unit {
-        RelativeUnit::Second if style == RelativeStyle::Long => "秒钟",
-        RelativeUnit::Second => "秒",
-        RelativeUnit::Minute => "分钟",
-        RelativeUnit::Hour => "小时",
-        RelativeUnit::Day => "天",
-        RelativeUnit::Week => "周",
-        RelativeUnit::Month => "个月",
-        RelativeUnit::Quarter => "个季度",
-        RelativeUnit::Year => "年",
-    }
-}
-
-/// Translate decimal digit and separator parts without changing their type.
-pub(super) fn localize_number_parts(numbering: &str, parts: &mut [(String, String)]) {
-    if numbering != "latn" {
-        let digits: Vec<char> = numbering_digits(numbering)
-            .expect("resolved positional digits")
-            .chars()
-            .collect();
-        for (kind, part) in parts {
-            if matches!(kind.as_str(), "integer" | "fraction") {
-                *part = part
-                    .chars()
-                    .map(|c| c.to_digit(10).map_or(c, |n| digits[n as usize]))
-                    .collect();
-            } else if matches!(numbering, "arab" | "arabext") {
-                if kind == "group" {
-                    "٬".clone_into(part);
-                }
-                if kind == "decimal" {
-                    "٫".clone_into(part);
-                }
-            }
+        unit_format::push_number(&mut parts, "integer", &integer[..first], &options.numbering);
+        for group in integer.as_bytes()[first..prefix].chunks(symbols.secondary) {
+            parts.push(("group".to_owned(), symbols.group.to_owned()));
+            unit_format::push_number(
+                &mut parts,
+                "integer",
+                std::str::from_utf8(group).expect("ASCII integer"),
+                &options.numbering,
+            );
         }
+        parts.push(("group".to_owned(), symbols.group.to_owned()));
+        unit_format::push_number(
+            &mut parts,
+            "integer",
+            &integer[prefix..],
+            &options.numbering,
+        );
+    } else {
+        unit_format::push_number(&mut parts, "integer", integer, &options.numbering);
     }
+    if !number.fraction.is_empty() {
+        parts.push(("decimal".to_owned(), symbols.decimal.to_owned()));
+        unit_format::push_number(&mut parts, "fraction", &number.fraction, &options.numbering);
+    }
+    parts
 }
 
 pub(super) fn parts(
@@ -304,49 +304,77 @@ pub(super) fn parts(
     unit: RelativeUnit,
 ) -> Vec<(String, String)> {
     if options.auto
-        && let Some(word) = auto_word(options.locale, options.style, value, unit)
+        && let Some(word) = auto_word(options, value, unit)
     {
         return vec![("literal".to_owned(), word.to_owned())];
     }
-    let num = NumberFormatOptions {
-        locale: options.resolved_locale.clone(),
-        numbering: "latn".to_owned(),
-        style: NumberStyle::Decimal,
-        notation: NumberNotation::Standard,
-        use_grouping: super::Grouping::Auto,
-        digits: super::NumberDigits::fraction_only(0, if value.abs() >= 1e15 { 0 } else { 3 }),
-        currency_display: CurrencyDisplay::Symbol,
-        currency_accounting: false,
-        long_compact: false,
-        sign_display: SignDisplay::Never,
-    };
-    let mut parts = number_format_parts(&num, value.abs());
-    let one = parts.len() == 1 && parts[0].0 == "integer" && parts[0].1 == "1";
-    localize_number_parts(&options.numbering, &mut parts);
-    let past = value.is_sign_negative();
-    match options.locale {
-        RelativeLocale::English => {
-            let label = english_unit(unit, options.style, one);
-            if past {
-                parts.push(("literal".to_owned(), format!("{label} ago")));
-            } else {
-                parts.insert(0, ("literal".to_owned(), "in ".to_owned()));
-                parts.push(("literal".to_owned(), label));
+    // RelativeTimeFormat's internal NumberFormat has 0–3 fraction digits.
+    // Select the plural category from that exact rounded decimal, preserving
+    // the original sign separately (including negative zero).
+    let decimal = UnitDecimal::from_number(value.abs()).expect("validated finite relative time");
+    let rounded = NumberDigits::fraction_only(0, 3).round(&decimal);
+    let category = plural_rules::category(options.locale.name(), false, &rounded, 0);
+    let slot = 5 + if value.is_sign_negative() { 0 } else { 6 } + category_slot(category);
+    let pattern = options
+        .locale
+        .pattern(options.style, unit, slot)
+        .expect("complete CLDR pattern");
+    let mut result = Vec::new();
+    if let Some((before, after)) = pattern.split_once("{0}") {
+        if !before.is_empty() {
+            result.push(("literal".to_owned(), before.to_owned()));
+        }
+        result.extend(decimal_parts(options, &rounded));
+        if !after.is_empty() {
+            result.push(("literal".to_owned(), after.to_owned()));
+        }
+    } else {
+        // Some plural forms encode the grammatical singular/dual entirely
+        // in words, so there are no number parts to manufacture.
+        result.push(("literal".to_owned(), pattern.to_owned()));
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cldr_relative_data_is_complete_and_indexed() {
+        assert!(data::LOCALES.windows(2).all(|rows| rows[0].0 < rows[1].0));
+        assert!(PATTERNS.len().is_multiple_of(RECORD_BYTES));
+        assert!(OFFSETS.len().is_multiple_of(4));
+        let strings = OFFSETS.len() / 4 - 1;
+        assert_eq!(offset(strings), STRINGS.len());
+        for i in 0..strings {
+            assert!(offset(i) <= offset(i + 1));
+            let _ = string(i);
+        }
+        for (locale, pattern, profile) in data::LOCALES {
+            assert!(*pattern < PATTERNS.len() / RECORD_BYTES);
+            assert!(*profile < data::NUMBERS.len());
+            let selected = RelativeLocale::find(locale).expect("CLDR locale");
+            for unit in [
+                RelativeUnit::Second,
+                RelativeUnit::Minute,
+                RelativeUnit::Hour,
+                RelativeUnit::Day,
+                RelativeUnit::Week,
+                RelativeUnit::Month,
+                RelativeUnit::Quarter,
+                RelativeUnit::Year,
+            ] {
+                for style in [
+                    RelativeStyle::Long,
+                    RelativeStyle::Short,
+                    RelativeStyle::Narrow,
+                ] {
+                    for slot in 5..17 {
+                        assert!(selected.pattern(style, unit, slot).is_some());
+                    }
+                }
             }
         }
-        locale => {
-            let direction = if past {
-                "前"
-            } else if locale == RelativeLocale::TraditionalChinese {
-                "後"
-            } else {
-                "后"
-            };
-            parts.push((
-                "literal".to_owned(),
-                format!("{}{direction}", chinese_unit(locale, unit, options.style)),
-            ));
-        }
     }
-    parts
 }

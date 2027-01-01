@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from package_desktop import (
-    APP_ID, ICON_DIR, ICON_SIZES, check_arch, collect_notices, icon_png_dimensions, png_patch, png_window_corners, macos_outer_window_smoke, png_window_content, window_content_ready,
+    APP_ID, ICON_DIR, ICON_SIZES, ROOT, check_arch, collect_notices, icon_png_dimensions, png_patch, png_window_corners, macos_outer_window_smoke, png_window_content, window_content_ready,
     smoke_environment, verify_linux_icons, verify_mac_icon, write_portable_zip,
 )
 
@@ -62,6 +62,9 @@ class PackagingChecks(unittest.TestCase):
             collect_notices(destination, metadata)
             self.assertIn("UNICODE LICENSE V3", (destination / "third-party-notices" /
                           "cldr-bcp47-48" / "LICENSE").read_text())
+            relative_notice = destination / "third-party-notices" / "cldr-relative-time-48" / "LICENSE"
+            self.assertEqual(relative_notice.read_bytes(), (ROOT /
+                "crates/render-js/src/runtime/builtins/intl/relative_time_data.LICENSE").read_bytes())
 
     def test_outer_window_corner_mask_checks_real_alpha(self):
         with tempfile.TemporaryDirectory() as folder:

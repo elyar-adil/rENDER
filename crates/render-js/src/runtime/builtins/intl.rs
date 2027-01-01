@@ -491,10 +491,10 @@ impl JsRuntime {
             IntlOp::DurationSupportedLocalesOf => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
                 let options = self.intl_relative_options_object(arguments.get(1))?;
-                self.intl_relative_validate_matcher(dom, &options)?;
+                let lookup = self.intl_locale_matcher_lookup(dom, &options)?;
                 let values: Vec<_> = locales
                     .into_iter()
-                    .filter(|locale| unit_format::match_locale(locale).is_some())
+                    .filter(|locale| unit_format::match_locale(locale, lookup).is_some())
                     .map(|locale| JsValue::String(locale.into()))
                     .collect();
                 Ok(JsValue::Object(self.create_array_from_values(&values)?))
@@ -607,25 +607,7 @@ impl JsRuntime {
                 // capabilities, not the many calendar and IANA zone names
                 // known to CLDR but not yet implemented in DateTimeFormat.
                 let values = match key.as_str() {
-                    "calendar" => [
-                        "buddhist",
-                        "chinese",
-                        "coptic",
-                        "dangi",
-                        "ethioaa",
-                        "ethiopic",
-                        "gregory",
-                        "hebrew",
-                        "indian",
-                        "islamic-civil",
-                        "islamic-tbla",
-                        "islamic-umalqura",
-                        "iso8601",
-                        "japanese",
-                        "persian",
-                        "roc",
-                    ]
-                    .to_vec(),
+                    "calendar" => CalendarId::SUPPORTED_NAMES.to_vec(),
                     "collation" => collator::available_collations().to_vec(),
                     "currency" => {
                         let display = DisplayOptions {
@@ -670,10 +652,10 @@ impl JsRuntime {
             IntlOp::SupportedLocalesOf => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
                 let options = self.intl_relative_options_object(arguments.get(1))?;
-                self.intl_relative_validate_matcher(dom, &options)?;
+                let lookup = self.intl_locale_matcher_lookup(dom, &options)?;
                 let values: Vec<JsValue> = locales
                     .into_iter()
-                    .filter(|locale| date_locale_data::match_locale(locale).is_some())
+                    .filter(|locale| date_locale_data::match_locale(locale, lookup).is_some())
                     .map(|locale| JsValue::String(locale.into()))
                     .collect();
                 let array = self.create_array_from_values(&values)?;
@@ -682,10 +664,10 @@ impl JsRuntime {
             IntlOp::DateSupportedLocalesOf => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
                 let options = self.intl_relative_options_object(arguments.get(1))?;
-                self.intl_relative_validate_matcher(dom, &options)?;
+                let lookup = self.intl_locale_matcher_lookup(dom, &options)?;
                 let values: Vec<_> = locales
                     .into_iter()
-                    .filter(|locale| date_locale_data::match_locale(locale).is_some())
+                    .filter(|locale| date_locale_data::match_locale(locale, lookup).is_some())
                     .map(|locale| JsValue::String(locale.into()))
                     .collect();
                 Ok(JsValue::Object(self.create_array_from_values(&values)?))
@@ -693,10 +675,10 @@ impl JsRuntime {
             IntlOp::NumberSupportedLocalesOf => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
                 let options = self.intl_relative_options_object(arguments.get(1))?;
-                self.intl_relative_validate_matcher(dom, &options)?;
+                let lookup = self.intl_locale_matcher_lookup(dom, &options)?;
                 let values: Vec<_> = locales
                     .into_iter()
-                    .filter(|locale| unit_format::match_locale(locale).is_some())
+                    .filter(|locale| unit_format::match_locale(locale, lookup).is_some())
                     .map(|locale| JsValue::String(locale.into()))
                     .collect();
                 Ok(JsValue::Object(self.create_array_from_values(&values)?))
@@ -1384,13 +1366,22 @@ impl JsRuntime {
         dom: &mut Dom,
         options: &Option<JsValue>,
     ) -> Result<(), JsError> {
-        if self
+        self.intl_locale_matcher_lookup(dom, options).map(|_| ())
+    }
+
+    fn intl_locale_matcher_lookup(
+        &mut self,
+        dom: &mut Dom,
+        options: &Option<JsValue>,
+    ) -> Result<bool, JsError> {
+        match self
             .intl_string_option(dom, options, "localeMatcher")?
-            .is_some_and(|v| !matches!(v.as_str(), "lookup" | "best fit"))
+            .as_deref()
         {
-            return Err(self.range_error("Invalid localeMatcher"));
+            Some("lookup") => Ok(true),
+            None | Some("best fit") => Ok(false),
+            _ => Err(self.range_error("Invalid localeMatcher")),
         }
-        Ok(())
     }
 
     fn intl_relative_options(
@@ -1417,7 +1408,7 @@ impl JsRuntime {
                     (locale, base, relative_time::requested_numbering(requested))
                 })
             })
-            .unwrap_or((RelativeLocale::English, "en-US".to_owned(), None));
+            .unwrap_or_else(|| (RelativeLocale::default_locale(), "en-US".to_owned(), None));
         let extension_numbering =
             requested_numbering.filter(|n| relative_time::numbering_digits(n).is_some());
         let supported_option = numbering_option
@@ -1425,7 +1416,7 @@ impl JsRuntime {
             .filter(|n| relative_time::numbering_digits(n).is_some());
         let numbering = supported_option
             .or(extension_numbering)
-            .unwrap_or("latn")
+            .unwrap_or_else(|| locale.default_numbering())
             .to_owned();
         if extension_numbering.is_some_and(|n| n == numbering) {
             resolved_locale.push_str("-u-nu-");
@@ -1452,6 +1443,27 @@ impl JsRuntime {
             auto,
             numbering,
         })
+    }
+
+    /// Case conversion validates the entire requested locale list, but uses
+    /// only the first locale (not the first supported formatter locale).
+    pub(super) fn intl_case_mapping_locale(
+        &mut self,
+        dom: &mut Dom,
+        locales: Option<&JsValue>,
+    ) -> Result<icu_locale::LanguageIdentifier, JsError> {
+        let requested = self.intl_canonicalize_locale_list(dom, locales)?;
+        let name = requested.first().map_or_else(
+            || "en-US".to_owned(),
+            |locale| {
+                LocaleTag::parse(locale).map_or_else(|| "und".to_owned(), |tag| tag.base_name())
+            },
+        );
+        // ICU uses the locale's language-specific casing data where present
+        // and the Unicode default mapping for other valid language tags.
+        Ok(name
+            .parse()
+            .unwrap_or(icu_locale::LanguageIdentifier::UNKNOWN))
     }
 
     fn intl_canonicalize_locale_list(
@@ -1535,14 +1547,14 @@ impl JsRuntime {
     ) -> Result<DurationOptions, JsError> {
         let requested = self.intl_canonicalize_locale_list(dom, locales)?;
         let options = Self::intl_options_object(options)?;
-        self.intl_relative_validate_matcher(dom, &options)?;
+        let lookup = self.intl_locale_matcher_lookup(dom, &options)?;
         let numbering = self.intl_string_option(dom, &options, "numberingSystem")?;
         if numbering.as_ref().is_some_and(|n| !locale::valid_type(n)) {
             return Err(self.range_error("Invalid numberingSystem"));
         }
-        let request = requested
-            .iter()
-            .find_map(|request| unit_format::match_locale(request).map(|base| (request, base)));
+        let request = requested.iter().find_map(|request| {
+            unit_format::match_locale(request, lookup).map(|base| (request, base))
+        });
         let mut locale = request
             .as_ref()
             .map_or_else(|| "en-US".to_owned(), |(_, base)| base.clone());
@@ -2103,7 +2115,7 @@ impl JsRuntime {
         requested: &[String],
         options: &Option<JsValue>,
     ) -> Result<NumberFormatOptions, JsError> {
-        self.intl_relative_validate_matcher(dom, options)?;
+        let lookup = self.intl_locale_matcher_lookup(dom, options)?;
         let numbering_option = self.intl_string_option(dom, options, "numberingSystem")?;
         if numbering_option
             .as_ref()
@@ -2182,9 +2194,9 @@ impl JsRuntime {
             _ => unreachable!(),
         };
         let currency_accounting = currency_sign == "accounting";
-        let request = requested
-            .iter()
-            .find_map(|request| unit_format::match_locale(request).map(|base| (request, base)));
+        let request = requested.iter().find_map(|request| {
+            unit_format::match_locale(request, lookup).map(|base| (request, base))
+        });
         let mut locale = request
             .as_ref()
             .map_or_else(|| "en-US".to_owned(), |(_, base)| base.clone());
@@ -2472,7 +2484,7 @@ impl JsRuntime {
         defaults: DateTimeDefaults,
     ) -> Result<DateTimeFormatOptions, JsError> {
         use crate::runtime::builtins::temporal::time_zone::DateTimeZone;
-        self.intl_relative_validate_matcher(dom, options)?;
+        let lookup = self.intl_locale_matcher_lookup(dom, options)?;
         let calendar_option = self.intl_string_option(dom, options, "calendar")?;
         if calendar_option
             .as_deref()
@@ -2496,7 +2508,7 @@ impl JsRuntime {
             return Err(self.range_error("Invalid hourCycle"));
         }
         let request = requested.iter().find_map(|request| {
-            date_locale_data::match_locale(request).map(|base| (request, base))
+            date_locale_data::match_locale(request, lookup).map(|base| (request, base))
         });
         let mut locale = request
             .as_ref()
@@ -2845,10 +2857,10 @@ impl JsRuntime {
     ) -> Result<SegmenterOptions, JsError> {
         let requested = self.intl_canonicalize_locale_list(dom, locales)?;
         let options = Self::intl_options_object(options)?;
-        self.intl_relative_validate_matcher(dom, &options)?;
+        let lookup = self.intl_locale_matcher_lookup(dom, &options)?;
         let locale = requested
             .iter()
-            .find_map(|locale| date_locale_data::match_locale(locale))
+            .find_map(|locale| date_locale_data::match_locale(locale, lookup))
             .unwrap_or_else(|| "en-US".to_owned());
         let granularity = match self
             .intl_string_option(dom, &options, "granularity")?
@@ -5009,11 +5021,18 @@ mod tests {
             error_name("Intl.Locale.prototype.getWeekInfo.call({})"),
             "TypeError"
         );
-        // No unsupported formatter features are advertised by a default
-        // Locale preference lookup.
+        // The genuine CLDR regional preferences are filtered to calendars
+        // with actual formatter support, including the implemented Buddhist
+        // calendar. Every advertised preference must be accepted.
         assert_eq!(
             ok("new Intl.Locale('th').getCalendars().join(',')"),
-            "gregory"
+            "buddhist,gregory"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.Locale('th').getCalendars().map(c=>new Intl.DateTimeFormat('th',{calendar:c}).resolvedOptions().calendar).join(',')"
+            ),
+            "buddhist,gregory"
         );
         assert_eq!(
             ok("new Intl.Locale('ar').getNumberingSystems().join(',')"),
@@ -5035,6 +5054,74 @@ mod tests {
     }
 
     #[test]
+    fn date_and_segmenter_lookup_use_real_locale_ancestors() {
+        assert_eq!(
+            ok(
+                "new Intl.DateTimeFormat('zh-IN',{localeMatcher:'lookup'}).resolvedOptions().locale"
+            ),
+            "zh"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.DateTimeFormat('es-Hans-US',{localeMatcher:'lookup'}).resolvedOptions().locale"
+            ),
+            "es"
+        );
+        assert_eq!(
+            ok(
+                "Intl.DateTimeFormat.supportedLocalesOf(['zh-IN','es-Hans-US'],{localeMatcher:'lookup'}).join(',')"
+            ),
+            "zh-IN,es-Hans-US"
+        );
+        assert_eq!(
+            ok("new Intl.Segmenter('zh-IN',{localeMatcher:'lookup'}).resolvedOptions().locale"),
+            "zh"
+        );
+        assert_eq!(
+            ok("Intl.Segmenter.supportedLocalesOf(['zh-IN'],{localeMatcher:'lookup'}).join(',')"),
+            "zh-IN"
+        );
+    }
+
+    #[test]
+    fn number_locale_lookup_honors_explicit_script_and_real_ancestry() {
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('zh-Latn-TW',{localeMatcher:'lookup'}).resolvedOptions().locale"
+            ),
+            "zh"
+        );
+        assert_eq!(
+            ok("new Intl.NumberFormat('zh-Latn-TW',{style:'unit',unit:'day'}).format(2)"),
+            "2天"
+        );
+        assert_eq!(
+            ok("new Intl.NumberFormat('zh-TW',{localeMatcher:'lookup'}).resolvedOptions().locale"),
+            "zh-TW"
+        );
+        assert_eq!(
+            ok("new Intl.NumberFormat('zh-HK',{localeMatcher:'lookup'}).resolvedOptions().locale"),
+            "zh"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.NumberFormat('zh-HK',{localeMatcher:'best fit'}).resolvedOptions().locale"
+            ),
+            "zh-Hant"
+        );
+        assert_eq!(
+            ok(
+                "Intl.NumberFormat.supportedLocalesOf(['zh-Latn-TW','zh-HK'],{localeMatcher:'lookup'}).join(',')"
+            ),
+            "zh-Latn-TW,zh-HK"
+        );
+        assert_eq!(
+            ok("new Intl.NumberFormat('sr-ME',{style:'unit',unit:'day'}).format(2)"),
+            "2 dana"
+        );
+    }
+
+    #[test]
     fn relative_time_formats_supported_languages_and_styles() {
         assert_eq!(
             ok("new Intl.RelativeTimeFormat('en').format(-1,'days')"),
@@ -5047,6 +5134,12 @@ mod tests {
         assert_eq!(
             ok("new Intl.RelativeTimeFormat('en',{numeric:'auto'}).format(-1,'day')"),
             "yesterday"
+        );
+        // ECMA-402 PartitionRelativeTimePattern searches the raw value's
+        // ToString key before formatting/rounding a numeric relative time.
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('en',{numeric:'auto'}).format(0.0004,'second')"),
+            "in 0 seconds"
         );
         assert_eq!(
             ok("new Intl.RelativeTimeFormat('zh-CN').format(-3,'minute')"),
@@ -5066,13 +5159,39 @@ mod tests {
         );
         assert_eq!(
             ok("new Intl.RelativeTimeFormat(['fr','zh-Hans']).resolvedOptions().locale"),
-            "zh-Hans"
+            "fr"
         );
         assert_eq!(
             ok(
                 "Intl.RelativeTimeFormat.supportedLocalesOf(['fr','en-US','zh-CN','zh-TW']).join(',')"
             ),
-            "en-US,zh-CN,zh-TW"
+            "fr,en-US,zh-CN,zh-TW"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('pl-PL').format(1000,'day')"),
+            "za 1000 dni"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('pl-PL').format(-1234.5,'day')"),
+            "1234,5 dnia temu"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('pl-PL').format(-12000,'day')"),
+            "12\u{00a0}000 dni temu"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.RelativeTimeFormat('ar').formatToParts(2,'day').map(p=>p.type+':'+p.value).join('|')"
+            ),
+            "literal:خلال يومين"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('de',{numeric:'auto'}).format(-2,'day')"),
+            "vorgestern"
+        );
+        assert_eq!(
+            ok("new Intl.RelativeTimeFormat('ru',{style:'narrow'}).format(-2,'day')"),
+            "-2 дн."
         );
     }
 

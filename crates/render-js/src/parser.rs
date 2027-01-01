@@ -387,6 +387,10 @@ pub(super) enum Statement {
     ForIn {
         kind: VariableKind,
         name: String,
+        /// Actual lexical `BoundNames`, including names of a lowered pattern.
+        head_tdz: Vec<String>,
+        /// An assignment head is evaluated before the body with no completion value.
+        head_assignment: Option<Box<Expr>>,
         iterable: Expr,
         body: Box<Statement>,
         offset: usize,
@@ -394,6 +398,10 @@ pub(super) enum Statement {
     ForOf {
         kind: VariableKind,
         name: String,
+        /// Actual lexical `BoundNames`, including names of a lowered pattern.
+        head_tdz: Vec<String>,
+        /// An assignment head is evaluated before the body with no completion value.
+        head_assignment: Option<Box<Expr>>,
         iterable: Expr,
         body: Box<Statement>,
         offset: usize,
@@ -1273,7 +1281,19 @@ fn push_statement_parts<'a>(
             expressions.extend(update.as_ref());
             statements.push(body);
         }
-        Statement::ForIn { iterable, body, .. } | Statement::ForOf { iterable, body, .. } => {
+        Statement::ForIn {
+            iterable,
+            head_assignment,
+            body,
+            ..
+        }
+        | Statement::ForOf {
+            iterable,
+            head_assignment,
+            body,
+            ..
+        } => {
+            expressions.extend(head_assignment.as_deref());
             expressions.push(iterable);
             statements.push(body);
         }
@@ -2805,16 +2825,18 @@ impl<'src> Parser<'src> {
                 self.loop_depth = self.loop_depth.saturating_sub(1);
                 let offset = self.previous_offset();
                 let body = body?;
+                let mut head_tdz = Vec::new();
                 if kind != VariableKind::Var {
-                    let mut names = Vec::new();
-                    collect_binding_names(&pattern, &mut names);
-                    validate_head_against_body(&names, &body)?;
+                    collect_binding_names(&pattern, &mut head_tdz);
+                    validate_head_against_body(&head_tdz, &body)?;
                 }
                 return Ok(match pattern {
                     BindingPattern::Identifier(name) => Statement::ForIn {
                         offset,
                         kind,
                         name,
+                        head_tdz,
+                        head_assignment: None,
                         iterable,
                         body: Box::new(body),
                     },
@@ -2845,6 +2867,8 @@ impl<'src> Parser<'src> {
                             offset,
                             kind: VariableKind::Var,
                             name: temporary,
+                            head_tdz,
+                            head_assignment: None,
                             iterable,
                             body: Box::new(body),
                         }
@@ -2863,10 +2887,10 @@ impl<'src> Parser<'src> {
                 let body = self.statement_in(BodyPosition::LoopBody);
                 self.loop_depth = self.loop_depth.saturating_sub(1);
                 let body = body?;
+                let mut head_tdz = Vec::new();
                 if kind != VariableKind::Var {
-                    let mut names = Vec::new();
-                    collect_binding_names(&pattern, &mut names);
-                    validate_head_against_body(&names, &body)?;
+                    collect_binding_names(&pattern, &mut head_tdz);
+                    validate_head_against_body(&head_tdz, &body)?;
                 }
                 let name = match pattern {
                     BindingPattern::Identifier(name) => name,
@@ -2900,6 +2924,8 @@ impl<'src> Parser<'src> {
                             offset: self.previous_offset(),
                             kind: VariableKind::Var,
                             name: temporary,
+                            head_tdz,
+                            head_assignment: None,
                             iterable,
                             body: Box::new(body),
                             is_await,
@@ -2910,6 +2936,8 @@ impl<'src> Parser<'src> {
                     offset: self.previous_offset(),
                     kind,
                     name,
+                    head_tdz,
+                    head_assignment: None,
                     iterable,
                     body: Box::new(body),
                     is_await,
@@ -2952,18 +2980,20 @@ impl<'src> Parser<'src> {
                 // A pattern target is assigned from one temporary at the top of
                 // each iteration, as the for-of form below does.
                 let temporary = format!("\0for_in_expr_{}", self.cursor);
-                let assign = Statement::Expression(Expr::Assignment {
+                let assign = Expr::Assignment {
                     target: Box::new(expression),
                     value: Box::new(Expr::Identifier(temporary.clone())),
                     offset,
                     parenthesized_target: false,
-                });
+                };
                 return Ok(Statement::ForIn {
                     offset,
                     kind: VariableKind::Var,
                     name: temporary,
+                    head_tdz: Vec::new(),
+                    head_assignment: Some(Box::new(assign)),
                     iterable,
-                    body: Box::new(Statement::Block(vec![assign, body])),
+                    body: Box::new(body),
                 });
             }
             if self.at_contextual("of") && !self.current().escaped {
@@ -2997,18 +3027,20 @@ impl<'src> Parser<'src> {
                 self.loop_depth = self.loop_depth.saturating_sub(1);
                 let offset = self.previous_offset();
                 let temporary = format!("\0for_of_expr_{}", self.cursor);
-                let assign = Statement::Expression(Expr::Assignment {
+                let assign = Expr::Assignment {
                     target: Box::new(expression),
                     value: Box::new(Expr::Identifier(temporary.clone())),
                     offset,
                     parenthesized_target: false,
-                });
+                };
                 return Ok(Statement::ForOf {
                     offset,
                     kind: VariableKind::Var,
                     name: temporary,
+                    head_tdz: Vec::new(),
+                    head_assignment: Some(Box::new(assign)),
                     iterable,
-                    body: Box::new(Statement::Block(vec![assign, body?])),
+                    body: Box::new(body?),
                     is_await,
                 });
             }
@@ -5547,6 +5579,7 @@ fn validate_strict_statement(statement: &Statement) -> Result<(), JsError> {
         Statement::ForIn {
             name,
             iterable,
+            head_assignment,
             body,
             ..
         } => {
@@ -5556,12 +5589,16 @@ fn validate_strict_statement(statement: &Statement) -> Result<(), JsError> {
                     0,
                 ));
             }
+            if let Some(assignment) = head_assignment {
+                validate_strict_expression(assignment)?;
+            }
             validate_strict_expression(iterable)?;
             validate_strict_statement(body)
         }
         Statement::ForOf {
             name,
             iterable,
+            head_assignment,
             body,
             ..
         } => {
@@ -5570,6 +5607,9 @@ fn validate_strict_statement(statement: &Statement) -> Result<(), JsError> {
                     format!("{name} is reserved in strict mode"),
                     0,
                 ));
+            }
+            if let Some(assignment) = head_assignment {
+                validate_strict_expression(assignment)?;
             }
             validate_strict_expression(iterable)?;
             validate_strict_statement(body)
@@ -6111,16 +6151,21 @@ fn validate_reserved_statement(
         Statement::ForIn {
             name,
             iterable,
+            head_assignment,
             body,
             ..
         }
         | Statement::ForOf {
             name,
             iterable,
+            head_assignment,
             body,
             ..
         } => {
             check_reserved_identifier(name, context)?;
+            if let Some(assignment) = head_assignment {
+                validate_reserved_expression(assignment, context)?;
+            }
             validate_reserved_expression(iterable, context)?;
             validate_reserved_statement(body, context)?;
         }

@@ -91,7 +91,7 @@ fn locale_key(locale: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn match_locale(requested: &str) -> Option<String> {
+pub(super) fn match_locale(requested: &str, lookup: bool) -> Option<String> {
     let tag = LocaleTag::parse(requested)?;
     let base = tag.base_name();
     let data = locale_key(&base)?;
@@ -105,6 +105,14 @@ pub(super) fn match_locale(requested: &str) -> Option<String> {
         && requested.variants == fallback.variants
     {
         Some(base)
+    } else if lookup {
+        // The maximized-equivalent aliases above share real locale data.
+        // For any other requested variant, lookup must truncate its own
+        // subtags rather than choosing a non-ancestor best-fit projection.
+        std::iter::successors(Some(base.as_str()), |name| {
+            name.rsplit_once('-').map(|(prefix, _)| prefix)
+        })
+        .find_map(|name| locale_entry(name).map(|entry| entry.0.to_owned()))
     } else {
         Some(data.to_owned())
     }

@@ -15,6 +15,7 @@ render-css = { path = "../render-css" }
 render-html = { path = "../render-html" }
 getrandom = "0.4"
 icu_locale = "=2.1.1"
+icu_casemap = { version = "=2.1.1", default-features = false, features = ["compiled_data"] }
 icu_list = "=2.1.1"
 icu_collator = "=2.1.1"
 icu_provider = "=2.1.1"

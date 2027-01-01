@@ -11,19 +11,21 @@
 //! keeps its values alive simply by keeping its scope chain alive.
 
 use super::JsRuntime;
+use super::builtins::object::PropertyName;
 use super::coroutine::{
-    CoroutineCode, Instr, IteratorClose, LoopBinding, LoopInfo, SuspendKind, awaited_result_name,
-    next_result_name,
+    CoroutineCode, Instr, IteratorClose, LoopBinding, LoopInfo, PatternRegion, SuspendKind,
+    awaited_result_name, next_result_name, temp_name,
 };
-use super::eval::Completion;
+use super::eval::{AssignmentReference, Completion};
 use super::types::{
     Binding, CallFrame, ClassFrame, Environment, EnvironmentRecord, ScopeResource, UserFunction,
 };
-use crate::parser::{FunctionKind, VariableKind};
+use crate::parser::{FunctionKind, PropertyKey, VariableKind};
 use crate::value::ObjectHost;
 use crate::{JsError, JsErrorKind, JsValue, ObjectId};
 use render_dom::Dom;
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 /// How a coroutine is continued.
@@ -160,12 +162,24 @@ pub(super) struct Coroutine {
     class_frame: ClassFrame,
     handlers: Vec<Handler>,
     loops: Vec<LoopEntry>,
+    /// Actual references for destructuring targets across suspension. Their
+    /// object roots live in the call environment, not only this Rust map.
+    pattern_references: BTreeMap<usize, AssignmentReference>,
+    object_patterns: BTreeMap<usize, ObjectPatternState>,
     /// The promise an async function resolves with its result.
     promise: Option<usize>,
     label: Rc<str>,
     /// Set while suspended on an `await` whose settlement needs more than
     /// resuming the body (see [`AfterAwait`]).
     after_await: Option<AfterAwait>,
+}
+
+/// Property names contain no GC-managed object handles; the source and its
+/// boxed receiver are rooted in the coroutine's hidden bindings instead.
+#[derive(Debug, Default)]
+struct ObjectPatternState {
+    excluded: Vec<PropertyName>,
+    current_key: Option<PropertyName>,
 }
 
 /// What a `finally` block must do when it ends.
@@ -208,6 +222,69 @@ impl Coroutine {
             .bindings
             .get(name)
             .map_or(JsValue::Undefined, |binding| binding.value.clone())
+    }
+
+    fn clear_hidden(&self, name: &str) {
+        self.call_environment.borrow_mut().bindings.remove(name);
+    }
+
+    fn remember_pattern_reference(&mut self, slot: usize, reference: AssignmentReference) {
+        for (index, object) in reference.object_roots().into_iter().flatten().enumerate() {
+            self.set_hidden(&format!("%r{slot}:{index}"), JsValue::Object(object));
+        }
+        self.pattern_references.insert(slot, reference);
+    }
+
+    fn clear_pattern_reference(&self, slot: usize, reference: &AssignmentReference) {
+        for index in 0..reference.object_roots().into_iter().flatten().count() {
+            self.clear_hidden(&format!("%r{slot}:{index}"));
+        }
+    }
+
+    fn clear_pattern_references(&mut self) {
+        for (slot, reference) in std::mem::take(&mut self.pattern_references) {
+            self.clear_pattern_reference(slot, &reference);
+        }
+    }
+
+    fn clear_pattern_region(&mut self, region: PatternRegion, abrupt: bool) {
+        let PatternRegion { slot, temps } = region;
+        self.clear_hidden(&format!("%i{slot}"));
+        self.clear_hidden(&format!("%n{slot}"));
+        self.clear_hidden(&format!("%o{slot}"));
+        self.clear_hidden(&format!("%s{slot}"));
+        self.object_patterns.remove(&slot);
+        for index in temps.first..temps.end {
+            self.clear_hidden(&temp_name(index));
+        }
+        if abrupt && let Some(index) = temps.result {
+            self.clear_hidden(&temp_name(index));
+        }
+    }
+
+    fn clear_abandoned_pattern_regions(&mut self) {
+        self.clear_pattern_references();
+        while let Some(entry) = self.loops.pop() {
+            if let Some(region) = entry.info.pattern {
+                self.clear_pattern_region(region, true);
+            }
+        }
+        self.clear_hidden("%abrupt");
+    }
+
+    // The pending return/throw value must survive arbitrary iterator return()
+    // hooks, and especially an AsyncIteratorClose suspension.
+    fn root_abrupt(&self, abrupt: &Abrupt) {
+        let value = match abrupt {
+            Abrupt::Return(value) => Some(value),
+            Abrupt::Throw(error) => error.thrown_value(),
+            Abrupt::Jump { .. } | Abrupt::Goto(_) => None,
+        };
+        if let Some(JsValue::Object(object)) = value {
+            self.set_hidden("%abrupt", JsValue::Object(*object));
+        } else {
+            self.clear_hidden("%abrupt");
+        }
     }
 
     fn set_pending(&self, slot: usize, pending: Pending) {
@@ -305,6 +382,8 @@ impl JsRuntime {
             class_frame: self.class_frames.last().cloned().unwrap_or_default(),
             handlers: Vec::new(),
             loops: Vec::new(),
+            pattern_references: BTreeMap::new(),
+            object_patterns: BTreeMap::new(),
             promise: None,
             label,
             after_await: None,
@@ -351,6 +430,8 @@ impl JsRuntime {
             class_frame: ClassFrame::default(),
             handlers: Vec::new(),
             loops: Vec::new(),
+            pattern_references: BTreeMap::new(),
+            object_patterns: BTreeMap::new(),
             promise: Some(promise),
             label: Rc::from(label),
             after_await: None,
@@ -398,6 +479,7 @@ impl JsRuntime {
     pub(super) fn finish_coroutine(&mut self, id: usize) {
         if let Some(Some(coroutine)) = self.coroutines.get_mut(id) {
             coroutine.state = CoState::Done;
+            coroutine.clear_abandoned_pattern_regions();
             coroutine.environment.clear();
             coroutine.loops.clear();
             coroutine.handlers.clear();
@@ -547,6 +629,7 @@ impl JsRuntime {
         self.resume_scopes(depth);
         if matches!(result, Ok(CoStep::Complete(_)) | Err(_)) {
             coroutine.state = CoState::Done;
+            coroutine.clear_abandoned_pattern_regions();
             coroutine.environment.clear();
             coroutine.loops.clear();
             coroutine.handlers.clear();
@@ -738,6 +821,159 @@ impl JsRuntime {
             Instr::SetTemp(name, expression) => {
                 let value = self.evaluate(dom, &expression)?;
                 co.set_hidden(&name, value);
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::DropTemp(name) => {
+                co.clear_hidden(&name);
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::SetTempNamed {
+                target,
+                expression,
+                name,
+            } => {
+                let value = self.evaluate_named(dom, &expression, &name)?;
+                co.set_hidden(&target, value);
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::PatternOpen { source, info } => {
+                let slot = info.iterator.expect("pattern has an iterator").slot;
+                // Start cleanup before GetIterator so an abrupt acquisition
+                // releases the RHS without closing a record that never existed.
+                co.loops.push(LoopEntry {
+                    info,
+                    scope_depth: self.environment.len(),
+                    handler_depth: co.handlers.len(),
+                    closable: false,
+                });
+                let value = self.evaluate(dom, &source)?;
+                let Some((iterator, next)) = self.get_iterator_record(dom, &value)? else {
+                    return Err(JsError::type_error(format!(
+                        "{} is not iterable",
+                        value.to_js_string()
+                    )));
+                };
+                co.set_hidden(&format!("%i{slot}"), JsValue::Object(iterator));
+                co.set_hidden(&format!("%n{slot}"), next);
+                set_loop_closable(co, true);
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::PatternStep { slot, target } => {
+                let value = self.pattern_step(dom, co, slot, target.is_some())?;
+                if let Some(target) = target {
+                    co.set_hidden(&target, value.unwrap_or(JsValue::Undefined));
+                }
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::PatternRest { slot, target } => {
+                let array = self.pattern_rest(dom, co, slot)?;
+                co.set_hidden(&target, JsValue::Object(array));
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::ObjectPatternOpen { source, info } => {
+                let slot = info.pattern.expect("object pattern region").slot;
+                co.loops.push(LoopEntry {
+                    info,
+                    scope_depth: self.environment.len(),
+                    handler_depth: co.handlers.len(),
+                    closable: false,
+                });
+                let value = self.evaluate(dom, &source)?;
+                let object = self.to_object(&value)?;
+                co.set_hidden(&format!("%o{slot}"), JsValue::Object(object));
+                co.set_hidden(&format!("%s{slot}"), value);
+                co.object_patterns
+                    .insert(slot, ObjectPatternState::default());
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::ObjectPatternKey { slot, key } => {
+                let key = match key {
+                    PropertyKey::Static(key) => PropertyName::String(key.as_str().to_owned()),
+                    PropertyKey::Computed(expression) => {
+                        let computed = self.evaluate(dom, &expression)?;
+                        self.property_name_of(dom, computed)?
+                    }
+                    PropertyKey::Spread | PropertyKey::Private(_) => {
+                        unreachable!("object assignment has an ordinary property key")
+                    }
+                };
+                let state = co
+                    .object_patterns
+                    .get_mut(&slot)
+                    .expect("object pattern state");
+                state.excluded.push(key.clone());
+                state.current_key = Some(key);
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::ObjectPatternGet { slot, target } => {
+                let JsValue::Object(object) = co.hidden(&format!("%o{slot}")) else {
+                    unreachable!("object pattern has a rooted receiver");
+                };
+                let receiver = co.hidden(&format!("%s{slot}"));
+                let key = co
+                    .object_patterns
+                    .get_mut(&slot)
+                    .expect("object pattern state")
+                    .current_key
+                    .take()
+                    .expect("object pattern selected its key");
+                let value = self.get_property_from(dom, object, &key, receiver)?;
+                co.set_hidden(&target, value);
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::ObjectPatternRest { slot, target } => {
+                let source = co.hidden(&format!("%s{slot}"));
+                let excluded = &co
+                    .object_patterns
+                    .get(&slot)
+                    .expect("object pattern state")
+                    .excluded;
+                let rest = self.create_object_rest(dom, &source, excluded)?;
+                co.set_hidden(&target, JsValue::Object(rest));
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::PatternFinish { slot } => {
+                let entry = co.loops.pop().expect("pattern has its unwind region");
+                let region = entry.info.pattern.expect("pattern has a cleanup region");
+                debug_assert_eq!(region.slot, slot);
+                // Pop before calling return: an abrupt close must not close it twice.
+                let result = if entry.closable {
+                    self.close_iterator(dom, co, slot)
+                } else {
+                    Ok(())
+                };
+                co.clear_pattern_region(region, result.is_err());
+                result?;
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::CapturePatternReference { slot, target } => {
+                let reference = self.resolve_assignment_reference(dom, &target)?;
+                co.remember_pattern_reference(slot, reference);
+                co.pc += 1;
+                Ok(Flow::Next)
+            }
+            Instr::AssignPatternReference { slot, value } => {
+                let value = self.evaluate(dom, &value)?;
+                let reference = co
+                    .pattern_references
+                    .remove(&slot)
+                    .expect("pattern assignment has a captured reference");
+                // Keep the reference roots in the live environment across a
+                // setter, proxy trap or key coercion, releasing them afterwards.
+                let result = self.write_assignment_reference(dom, &reference, value);
+                co.clear_pattern_reference(slot, &reference);
+                result?;
                 co.pc += 1;
                 Ok(Flow::Next)
             }
@@ -1164,6 +1400,51 @@ impl JsRuntime {
         Ok(())
     }
 
+    /// `IteratorStepValue` for a persistent pattern. On done or an abrupt
+    /// next/done/value operation the record is no longer closable.
+    fn pattern_step(
+        &mut self,
+        dom: &mut Dom,
+        co: &mut Coroutine,
+        slot: usize,
+        want_value: bool,
+    ) -> Result<Option<JsValue>, JsError> {
+        let entry = co.loops.last().expect("pattern has its unwind region");
+        debug_assert!(entry.info.pattern.is_some_and(|region| region.slot == slot));
+        if !entry.closable {
+            return Ok(None);
+        }
+        set_loop_closable(co, false);
+        let JsValue::Object(iterator) = co.hidden(&format!("%i{slot}")) else {
+            return Err(JsError::type_error("pattern lost its iterator"));
+        };
+        let next = co.hidden(&format!("%n{slot}"));
+        let value = self.destructuring_iterator_step(dom, iterator, &next, want_value)?;
+        if value.is_some() {
+            set_loop_closable(co, true);
+        }
+        Ok(value)
+    }
+
+    fn pattern_rest(
+        &mut self,
+        dom: &mut Dom,
+        co: &mut Coroutine,
+        slot: usize,
+    ) -> Result<ObjectId, JsError> {
+        let pinned = self.transient_roots.len();
+        let result = (|| {
+            let mut values = Vec::new();
+            while let Some(value) = self.pattern_step(dom, co, slot, true)? {
+                self.pin_value(&value);
+                values.push(value);
+            }
+            self.create_array_from_values(&values)
+        })();
+        self.transient_roots.truncate(pinned);
+        result
+    }
+
     // -------------------------------------------------- abrupt control transfer
 
     /// Carry an abrupt completion outwards from the current position. Handlers
@@ -1176,9 +1457,27 @@ impl JsRuntime {
         &mut self,
         dom: &mut Dom,
         co: &mut Coroutine,
+        abrupt: Abrupt,
+    ) -> Result<Flow, JsError> {
+        // Abrupt expression completion discards any outstanding target
+        // references. The completion value itself must stay rooted across all
+        // iterator close hooks, including asynchronous close.
+        co.clear_pattern_references();
+        let result = self.unwind_inner(dom, co, abrupt);
+        if !matches!(result, Ok(Flow::Suspend(CoStep::Await(_)))) {
+            co.clear_hidden("%abrupt");
+        }
+        result
+    }
+
+    fn unwind_inner(
+        &mut self,
+        dom: &mut Dom,
+        co: &mut Coroutine,
         mut abrupt: Abrupt,
     ) -> Result<Flow, JsError> {
         loop {
+            co.root_abrupt(&abrupt);
             if let Abrupt::Throw(error) = &abrupt
                 && error.kind() == JsErrorKind::ResourceLimit
             {
@@ -1267,11 +1566,14 @@ impl JsRuntime {
                     continue;
                 };
                 self.environment.truncate(entry.scope_depth);
-                if entry.closable
-                    && let Some(close) = entry.info.iterator
+                if let Some(close) = entry.info.iterator
+                    && entry.closable
                     && let Some(flow) = self.close_left_iterator(dom, co, close, &mut abrupt)
                 {
                     return Ok(flow);
+                }
+                if let Some(region) = entry.info.pattern {
+                    co.clear_pattern_region(region, true);
                 }
                 continue;
             }
@@ -1297,11 +1599,14 @@ impl JsRuntime {
                     };
                     self.environment.truncate(entry.scope_depth);
                     abrupt = Abrupt::Goto(entry.info.break_pc);
-                    if entry.closable
-                        && let Some(close) = entry.info.iterator
+                    if let Some(close) = entry.info.iterator
+                        && entry.closable
                         && let Some(flow) = self.close_left_iterator(dom, co, close, &mut abrupt)
                     {
                         return Ok(flow);
+                    }
+                    if let Some(region) = entry.info.pattern {
+                        co.clear_pattern_region(region, true);
                     }
                 }
                 (Abrupt::Jump { .. }, None) => {

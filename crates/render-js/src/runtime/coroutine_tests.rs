@@ -83,6 +83,144 @@ fn spread_destructuring_and_collections_consume_generators() {
 }
 
 #[test]
+fn suspended_array_assignment_captures_target_before_iterator_step() {
+    assert_eq!(
+        ok(r"
+            let target={}, original=target, steps=0, closes=0;
+            const values={ [Symbol.iterator](){return this},
+                next(){steps++;return {done:false,value:7}},
+                return(){closes++;return {}}
+            };
+            function* g(){for ([target[yield 'key']] of [values]){}}
+            let it=g(); log.push(it.next().value,steps,closes);
+            target={}; log.push(it.next('p').done,steps,closes,original.p,String(target.p));
+        "),
+        "key,0,0,true,1,1,7,undefined"
+    );
+    assert_eq!(
+        ok(r"
+            let target={}, original=target;
+            function* g(){[target.x=yield 'default']=[undefined]}
+            let it=g();log.push(it.next().value);target={};
+            log.push(it.next(42).done,original.x,String(target.x));
+        "),
+        "default,true,42,undefined"
+    );
+}
+
+#[test]
+fn suspended_rest_target_closes_pattern_before_outer_iterator_on_return() {
+    assert_eq!(
+        ok(r"
+            let first, target={};
+            const inner={ [Symbol.iterator](){return this},
+                next(){log.push('inner.next');return {done:false,value:1}},
+                return(){log.push('inner.close');return {}}
+            };
+            const outer={ [Symbol.iterator](){return this},
+                next(){log.push('outer.next');return {done:false,value:inner}},
+                return(){log.push('outer.close');return {}}
+            };
+            function* g(){for ([first,...target[yield 'rest']] of outer){log.push('body')}}
+            const it=g();log.push(it.next().value,first);
+            const marker={id:73}, result=it.return(marker);
+            log.push(result.value===marker,result.done,String(target.rest));
+        "),
+        "outer.next,inner.next,rest,1,inner.close,outer.close,true,true,undefined"
+    );
+}
+
+#[test]
+fn suspended_nested_array_closes_innermost_first_and_preserves_throw_identity() {
+    assert_eq!(
+        ok(r"
+            let target={};
+            const inner={ [Symbol.iterator](){return this},
+                next(){log.push('inner.next');return {done:false,value:3}},
+                return(){log.push('inner.close');throw Error('replacement')}
+            };
+            const outer={ [Symbol.iterator](){return this},
+                next(){log.push('outer.next');return {done:false,value:inner}},
+                return(){log.push('outer.close');throw Error('replacement')}
+            };
+            function* g(){[[target[yield 'key']]]=outer}
+            const it=g();log.push(it.next().value);
+            const marker={tag:9};
+            try{it.throw(marker)}catch(e){log.push(e===marker,e.tag)}
+            log.push(it.next().done);
+        "),
+        "outer.next,key,inner.close,outer.close,true,9,true"
+    );
+}
+
+#[test]
+fn pattern_elision_skips_value_getter_and_rest_drains_after_reference() {
+    assert_eq!(
+        ok(r"
+            let target={}, count=0;
+            const inner={ [Symbol.iterator](){return this},
+                next(){
+                    count++;log.push('next'+count);
+                    if(count>3)return {done:true};
+                    if(count===1)return {done:false,get value(){log.push('elision getter');throw 0}};
+                    return {done:false,value:count};
+                },
+                return(){log.push('close');return {}}
+            };
+            function* g(){[,...target[yield 'rest']]=inner}
+            const it=g();log.push(it.next().value,count);
+            log.push(it.next('x').done,target.x.join('|'));
+        "),
+        "next1,rest,1,next2,next3,next4,true,2|3"
+    );
+}
+
+#[test]
+fn pattern_iterator_step_error_does_not_close_but_abrupt_return_checks_close_result() {
+    assert_eq!(
+        ok(r"
+            let target={};
+            const marker={tag:8};
+            const inner={ [Symbol.iterator](){return this},
+                next(){log.push('next');throw marker},
+                return(){log.push('should not close');return {}}
+            };
+            function* g(){[target[yield 'key']]=inner}
+            const it=g();log.push(it.next().value);
+            try{it.next('x')}catch(e){log.push(e===marker)}
+        "),
+        "key,next,true"
+    );
+    assert_eq!(
+        ok(r"
+            let target={};
+            const inner={ [Symbol.iterator](){return this},
+                next(){log.push('should not step');return {done:false,value:1}},
+                return(){log.push('close');return 0}
+            };
+            function* g(){[target[yield 'key']]=inner}
+            const it=g();log.push(it.next().value);
+            try{it.return('done')}catch(e){log.push(e.name)}
+            log.push(it.next().done);
+        "),
+        "key,close,TypeError,true"
+    );
+}
+
+#[test]
+fn suspended_pattern_default_keeps_named_evaluation_and_rhs_identity() {
+    assert_eq!(
+        ok(r"
+            let a, target={}, rhs=[undefined,5];
+            function* g(){return ([a=function(){},target[yield 'key']]=rhs)}
+            const it=g();log.push(it.next().value,a.name);
+            const result=it.next('p');log.push(result.done,result.value===rhs,target.p);
+        "),
+        "key,a,true,true,5"
+    );
+}
+
+#[test]
 fn return_and_throw_drive_a_suspended_generator() {
     assert_eq!(
         ok(
@@ -525,6 +663,53 @@ fn async_generator_after_completion_answers_done() {
 }
 
 #[test]
+fn generator_lexical_head_tdz_survives_rhs_suspension_and_iteration() {
+    assert_eq!(
+        ok(r"
+            let x='outer'; var probe;
+            function* g() {
+                for (let [x] of (probe=()=>typeof x, yield 'rhs')) {
+                    yield x;
+                }
+            }
+            var it=g(); log.push(it.next().value);
+            try {probe();}catch(e){log.push(e.name);}
+            log.push(it.next([[9]]).value);
+            try {probe();}catch(e){log.push(e.name);}
+            log.push(it.next().done,x);
+        "),
+        "rhs,ReferenceError,9,ReferenceError,true,outer"
+    );
+}
+
+#[test]
+fn async_for_await_lexical_head_tdz_is_distinct_from_body_bindings() {
+    assert_eq!(
+        ok(r"
+           let x='outer'; var probe;
+           (async function(){
+             for await (const [x] of (probe=()=>typeof x, await Promise.resolve([[7]]))) {
+                 log.push(x);
+             }
+             try {probe();}catch(e){log.push(e.name);}
+             log.push(x);
+           })();
+        "),
+        "7,ReferenceError,outer"
+    );
+    assert_eq!(
+        ok(r"
+            let x=1;
+            (async function(){
+              try { for await (let x of [x]) {} }
+              catch(e){ log.push(e.name); }
+            })();
+        "),
+        "ReferenceError"
+    );
+}
+
+#[test]
 fn for_await_reads_an_async_generator() {
     assert_eq!(
         ok("async function* g() { yield 1; yield 2; } \
@@ -676,5 +861,160 @@ fn promise_resolve_wraps_a_promise_whose_constructor_is_not_promise() {
             Object.defineProperty(p, 'constructor', { get() { throw new Error('ctor'); } }); \
             (async function () { try { await p; log.push('ok'); } catch (e) { log.push('caught ' + e.message); } })();"),
         "caught ctor"
+    );
+}
+
+#[test]
+fn suspended_object_assignment_keeps_key_target_get_and_default_order() {
+    assert_eq!(
+        ok(r"
+            let target={}, original=target;
+            const source={get p(){log.push('get');return undefined}};
+            function* g(){({[yield 'property']:target[yield 'key']=yield 'default'}=source)}
+            let it=g();log.push(it.next().value);
+            log.push(it.next('p').value);target={};
+            log.push(it.next('answer').value);
+            log.push(it.next(42).done,original.answer,String(target.answer));
+        "),
+        "property,key,get,default,true,42,undefined"
+    );
+}
+
+#[test]
+fn suspended_object_rest_resolves_target_before_copying_properties() {
+    assert_eq!(
+        ok(r"
+            let target={}, original=target;
+            let source={get p(){log.push('get');return 7}};
+            function* g(){({...target[yield 'rest']}=source)}
+            let a=g();log.push(a.next().value,a.return('stop').value);
+            let b=g();log.push(b.next().value);target={};
+            log.push(b.next('r').done,original.r.p,String(target.r));
+        "),
+        "rest,stop,rest,get,true,7,undefined"
+    );
+}
+
+#[test]
+fn nested_suspended_object_pattern_closes_the_real_outer_array_iterator() {
+    assert_eq!(
+        ok(r"
+            let target={};
+            const source={ [Symbol.iterator](){return this},
+                next(){log.push('step');return {done:false,value:{p:2}}},
+                return(){log.push('close');return {}}
+            };
+            function* g(){[{p:target[yield 'key']}]=source}
+            let it=g();log.push(it.next().value);log.push(it.return('stop').value);
+        "),
+        "step,key,close,stop"
+    );
+}
+
+#[test]
+fn object_pattern_converts_computed_key_once_and_excludes_it_from_rest() {
+    assert_eq!(
+        ok(r"
+            let x, rest;
+            const sym=Symbol(), key={toString(){log.push('coerce');return 'a'}};
+            const source={a:1,b:2,[sym]:3,c:4};
+            function* g(){({[yield 'property']:x,[sym]:x,...rest}=source)}
+            let it=g();log.push(it.next().value);log.push(it.next(key).done,x,
+              String(rest.a),rest.b,String(rest[sym]),rest.c);
+        "),
+        "property,coerce,true,3,undefined,2,undefined,4"
+    );
+}
+
+#[test]
+fn async_object_assignment_uses_named_default_and_original_source_result() {
+    assert_eq!(
+        ok(r"
+            let x,source={};
+            async function f(){
+                let result=({[await Promise.resolve('a')]:x=function(){}}=source);
+                log.push(x.name,result===source);
+            }
+            f();
+        "),
+        "x,true"
+    );
+}
+
+#[test]
+fn pattern_records_a_noncallable_next_until_an_actual_step() {
+    assert_eq!(
+        ok(r"
+            var iterator={get next(){log.push('get-next');return undefined},
+                return(){log.push('close');return {}}};
+            var iterable={[Symbol.iterator](){return iterator}}, target={};
+            function* g(){[target[yield 'key']]=iterable}
+            var it=g();
+            log.push(it.next().value);
+            var exit=it.return(9);log.push(exit.value,exit.done);
+            it=g();log.push(it.next().value);
+            try{it.next('x')}catch(e){log.push(e.name)}
+        "),
+        "get-next,key,close,9,true,get-next,key,TypeError"
+    );
+}
+
+#[test]
+fn for_of_suspended_rest_reference_closes_without_calling_missing_next() {
+    assert_eq!(
+        ok(r"
+            var marker={tag:7};
+            var iterator={return(){log.push('close');throw marker}};
+            var iterable={[Symbol.iterator](){return iterator}};
+            function* g(){for ([...{}[yield 'key']] of [iterable]){}}
+            var it=g();log.push(it.next().value);
+            try{it.return()}catch(e){log.push(e===marker,e.tag)}
+        "),
+        "key,close,true,7"
+    );
+}
+
+#[test]
+fn empty_sync_patterns_close_without_invoking_next_and_elisions_skip_value_getter() {
+    assert_eq!(
+        ok(r"
+            var bad={get next(){log.push('next');return null},
+                return(){log.push('close');return {}}};
+            var iterable={[Symbol.iterator](){return bad}};
+            []=iterable;var []=iterable;
+            var good={next(){log.push('step');return {get done(){log.push('done');return false},
+                       get value(){throw Error('elision must not read value')}}},
+                       return(){log.push('end');return {}}};
+            var values={[Symbol.iterator](){return good}};
+            [,]=values;var [,]=values;
+        "),
+        "next,close,next,close,step,done,end,step,done,end"
+    );
+}
+
+#[test]
+fn sync_object_pattern_resolves_default_and_rest_target_before_getting_values() {
+    assert_eq!(
+        ok(r"
+            var target={};
+            var key=()=>{log.push('key');return 'answer'};
+            var src={get p(){log.push('get');return undefined}};
+            ({p:target[key()]=(log.push('default'),42)}=src);
+            log.push(target.answer);
+            ({...target[key()]}=src);
+            log.push(Object.hasOwn(target.answer,'p'));
+        "),
+        "key,get,default,42,key,get,true"
+    );
+}
+
+#[test]
+fn object_destructuring_getv_uses_primitive_receiver() {
+    assert_eq!(
+        ok(r"
+            Object.defineProperty(Number.prototype,'probe',{get:function(){'use strict';return typeof this}});
+            var a;({probe:a}=1);var {probe:b}=2;log.push(a,b);
+        "),
+        "number,number"
     );
 }

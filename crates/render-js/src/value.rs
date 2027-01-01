@@ -884,6 +884,8 @@ impl NativeFunction {
                 | Self::StrConcat
                 | Self::StrToLowerCase
                 | Self::StrToUpperCase
+                | Self::StrToLocaleLowerCase
+                | Self::StrToLocaleUpperCase
                 | Self::StrIsWellFormed
                 | Self::StrToWellFormed
                 | Self::StrHtml(_)
@@ -1264,6 +1266,8 @@ pub(crate) enum NativeFunction {
     StrSubstring,
     StrToLowerCase,
     StrToUpperCase,
+    StrToLocaleLowerCase,
+    StrToLocaleUpperCase,
     StrTrim,
     StrSplit,
     StrReplace,
@@ -1436,6 +1440,7 @@ pub(crate) enum NativeFunction {
     DateToGMTString,
     DateToDateString,
     DateToISOString,
+    DateToTemporalInstant,
     DateToJSON,
     DateParse,
     DateUTC,
@@ -10057,8 +10062,8 @@ impl Realm {
             ("padEnd", NativeFunction::StrPadEnd),
             ("toLowerCase", NativeFunction::StrToLowerCase),
             ("toUpperCase", NativeFunction::StrToUpperCase),
-            ("toLocaleLowerCase", NativeFunction::StrToLowerCase),
-            ("toLocaleUpperCase", NativeFunction::StrToUpperCase),
+            ("toLocaleLowerCase", NativeFunction::StrToLocaleLowerCase),
+            ("toLocaleUpperCase", NativeFunction::StrToLocaleUpperCase),
             ("trim", NativeFunction::StrTrim),
             ("trimStart", NativeFunction::StrTrimStart),
             ("trimEnd", NativeFunction::StrTrimEnd),
@@ -10688,6 +10693,7 @@ impl Realm {
             ("toUTCString", NativeFunction::DateToGMTString),
             ("toDateString", NativeFunction::DateToDateString),
             ("toISOString", NativeFunction::DateToISOString),
+            ("toTemporalInstant", NativeFunction::DateToTemporalInstant),
             ("toJSON", NativeFunction::DateToJSON),
         ] {
             let method = ObjectId(objects.len());
