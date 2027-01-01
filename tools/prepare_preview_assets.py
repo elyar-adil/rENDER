@@ -8,6 +8,10 @@ import re
 import shutil
 import tomllib
 
+from package_desktop import (
+    png_patch, png_window_content, png_window_corners, window_content_ready,
+)
+
 TARGETS = {
     "darwin-arm64": ("zip",),
     "darwin-x64": ("zip",),
@@ -19,6 +23,47 @@ def digest(path):
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
+def verify_smoke(folder, target, version):
+    """Validate the actual desktop packager report AND the captured pixels.
+
+    package_desktop.smoke emits [width, height, fixture_green_pixels], not
+    a width/height dictionary. A valid-looking report is insufficient: reuse
+    the producer's pixel checks on the original uploaded screenshots.
+    """
+    report = json.loads((folder / "smoke.json").read_text(encoding="utf-8"))
+    prefix = f"rENDER-{version}-{target}"
+    for check in ("headless", "native"):
+        observation = report.get(check)
+        if (not isinstance(observation, list) or len(observation) != 3
+                or any(type(value) is not int or value <= 0 for value in observation)
+                or observation[2] < 1000):
+            raise ValueError(f"{target}: missing passed {check} smoke dimensions and pixels")
+        screenshot = folder / f"{prefix}-{check}.png"
+        if not screenshot.is_file() or screenshot.is_symlink():
+            raise ValueError(f"{target}: missing {check} smoke screenshot")
+        try:
+            actual = png_patch(screenshot, (120, 100) if check == "headless" else None)
+        except (RuntimeError, OSError) as error:
+            raise ValueError(f"{target}: invalid {check} smoke screenshot") from error
+        if actual != observation:
+            raise ValueError(f"{target}: {check} smoke report differs from actual pixels")
+    if target.startswith("darwin"):
+        observation = report.get("macos_outer_window")
+        screenshot = folder / f"{prefix}-outer-window.png"
+        if (not isinstance(observation, dict) or observation.get("status") != "passed"
+                or not screenshot.is_file() or screenshot.is_symlink()):
+            raise ValueError(f"{target}: missing passed actual WindowServer smoke")
+        try:
+            corners = png_window_corners(screenshot)
+            content = png_window_content(screenshot)
+        except (RuntimeError, OSError) as error:
+            raise ValueError(f"{target}: invalid actual WindowServer screenshot") from error
+        if corners is None or not window_content_ready(content):
+            raise ValueError(f"{target}: actual WindowServer smoke failed")
+        actual = {"status": "passed", **corners, **content}
+        if observation != actual:
+            raise ValueError(f"{target}: WindowServer report differs from actual pixels")
+
 def prepare(root, out, version):
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise ValueError("invalid workspace version")
@@ -28,11 +73,7 @@ def prepare(root, out, version):
     sources = {}
     for target, suffixes in TARGETS.items():
         folder = root / f"rENDER-{target}"
-        report = json.loads((folder / "smoke.json").read_text(encoding="utf-8"))
-        for check in ("headless", "native"):
-            observation = report.get(check)
-            if not isinstance(observation, dict) or observation.get("width", 0) <= 0 or observation.get("height", 0) <= 0:
-                raise ValueError(f"{target}: missing passed {check} smoke dimensions")
+        verify_smoke(folder, target, version)
         wanted = {f"rENDER-{version}-{target}.{suffix}" for suffix in suffixes}
         checks = {}
         for line in (folder / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines():
