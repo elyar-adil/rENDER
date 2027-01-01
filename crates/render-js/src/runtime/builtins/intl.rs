@@ -1,19 +1,16 @@
 //! `Intl` (ECMA-402): `Collator`, `DateTimeFormat`, `NumberFormat`,
 //! `PluralRules`, `RelativeTimeFormat` and `Segmenter`, plus `Intl.getCanonicalLocales`.
 //!
-//! **Locale model.** Most formatters ship English data only. Relative time also
-//! supports Simplified and Traditional Chinese and several positional digit
-//! systems; `NumberFormat` supports those decimal digit mappings as well.
-//! Other formatters use English patterns and report the actual fallback
-//! rather than pretending an unsupported locale was honoured.
+//! **Locale model.** Each service resolves against actual locale data and
+//! reports its real fallback. Number, unit, relative time, duration,
+//! display-name, list, plural and collation data are versioned Unicode/CLDR
+//! sources. Locale coverage differs by service.
 //!
-//! **Numbers.** Decimal, percent and currency styles; grouping is the en-US
-//! three-digit grouping; `formatToParts` reports integer/group/decimal/fraction/
-//! minusSign/plusSign/percentSign/currency/nan/infinity. Currency fraction
-//! digits follow ISO 4217 for a small common set (JPY/KRW and the other
-//! zero-digit currencies get 0, the rest 2); symbols are the en-US symbols.
-//! Compact/scientific/engineering notation and Indian grouping are absent and
-//! throw a `RangeError` rather than producing a wrong string.
+//! **Numbers.** Decimal, currency, percent and unit formatting with exact
+//! mathematical input, decimal rounding, localized numbering/grouping,
+//! scientific, engineering and compact notation, and number ranges.
+//! **Plurals.** CLDR cardinal/ordinal rules and plural-range mappings;
+//! decimal digit options and real locale-specific compact exponents.
 //!
 //! **Dates.** `en-US` field order and names. The engine has no time-zone
 //! database (its `Date` treats local time as UTC), so `timeZone` accepts only
@@ -69,6 +66,7 @@ use duration_format::{
 mod number_patterns;
 mod number_range;
 mod number_rounding;
+mod plural_rules;
 use number_rounding::{Digits as NumberDigits, Mode as RoundingMode, Priority as RoundingPriority};
 mod unit_format;
 use unit_format::{Decimal as UnitDecimal, Grouping, NumberPartsOptions, UnitWidth};
@@ -178,6 +176,9 @@ pub(crate) enum IntlOp {
     CollatorCompare,
     CollatorBoundCompare,
     PluralRulesSelect,
+    PluralRulesSelectRange,
+    PluralRulesSupportedLocalesOf,
+    PluralRulesResolvedOptions,
     SegmenterSegment,
     SegmentsContaining,
     SegmentsToArray,
@@ -339,10 +340,11 @@ impl HourCycle {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PluralRulesOptions {
-    pub(crate) locale: String,
-    pub(crate) ordinal: bool,
-    pub(crate) minimum_fraction_digits: u8,
-    pub(crate) maximum_fraction_digits: u8,
+    locale: String,
+    ordinal: bool,
+    notation: NumberNotation,
+    long_compact: bool,
+    digits: NumberDigits,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -635,6 +637,17 @@ impl JsRuntime {
                     .collect();
                 Ok(JsValue::Object(self.create_array_from_values(&values)?))
             }
+            IntlOp::PluralRulesSupportedLocalesOf => {
+                let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
+                let options = self.intl_relative_options_object(arguments.get(1))?;
+                self.intl_relative_validate_matcher(dom, &options)?;
+                let values: Vec<_> = locales
+                    .into_iter()
+                    .filter(|locale| plural_rules::match_locale(locale).is_some())
+                    .map(|locale| JsValue::String(locale.into()))
+                    .collect();
+                Ok(JsValue::Object(self.create_array_from_values(&values)?))
+            }
             IntlOp::RelativeSupportedLocalesOf => {
                 let locales = self.intl_canonicalize_locale_list(dom, arguments.first())?;
                 let options = self.intl_relative_options_object(arguments.get(1))?;
@@ -810,8 +823,41 @@ impl JsRuntime {
             }
             IntlOp::PluralRulesSelect => {
                 let options = self.intl_plural_rules_receiver(receiver)?;
-                let number = self.intl_to_number(dom, arguments.first())?;
-                Ok(JsValue::String(plural_category(&options, number).into()))
+                let number = self.intl_mathematical_value(dom, arguments.first())?;
+                Ok(JsValue::String(
+                    plural_rules::select(&options, &number).into(),
+                ))
+            }
+            IntlOp::PluralRulesSelectRange => {
+                let options = self.intl_plural_rules_receiver(receiver)?;
+                let start = arguments
+                    .first()
+                    .filter(|v| !matches!(v, JsValue::Undefined))
+                    .ok_or_else(|| {
+                        JsError::type_error("Intl.PluralRules range requires both endpoints")
+                    })?;
+                let end = arguments
+                    .get(1)
+                    .filter(|v| !matches!(v, JsValue::Undefined))
+                    .ok_or_else(|| {
+                        JsError::type_error("Intl.PluralRules range requires both endpoints")
+                    })?;
+                // The two observable conversions precede the NaN rejection.
+                let start = self.intl_mathematical_value(dom, Some(start))?;
+                let end = self.intl_mathematical_value(dom, Some(end))?;
+                if start.is_nan() || end.is_nan() {
+                    return Err(self.range_error("Intl.PluralRules range endpoint is NaN"));
+                }
+                Ok(JsValue::String(
+                    plural_rules::select_range(&options, &start, &end).into(),
+                ))
+            }
+            IntlOp::PluralRulesResolvedOptions => {
+                let value = self.intl_receiver(receiver)?;
+                if !matches!(value, IntlValue::PluralRules(_)) {
+                    return Err(JsError::type_error("Illegal invocation"));
+                }
+                self.intl_resolved_options(&value)
             }
             IntlOp::SegmenterSegment => {
                 let options = self.intl_segmenter_receiver(receiver)?;
@@ -2594,35 +2640,57 @@ impl JsRuntime {
         locales: Option<&JsValue>,
         options: Option<&JsValue>,
     ) -> Result<PluralRulesOptions, JsError> {
-        let locale = self.intl_locale(dom, locales)?;
-        let options = Self::intl_options_object(options)?;
-        let kind = self
-            .intl_string_option(dom, &options, "type")?
-            .unwrap_or_else(|| "cardinal".to_owned());
-        let ordinal = match kind.as_str() {
-            "cardinal" => false,
-            "ordinal" => true,
-            _ => return Err(self.range_error("Invalid plural rules type")),
-        };
-        let notation = self
-            .intl_string_option(dom, &options, "notation")?
-            .unwrap_or_else(|| "standard".to_owned());
-        if notation != "standard" {
-            return Err(
-                self.range_error("Only standard notation is implemented by Intl.PluralRules")
-            );
-        }
-        let minimum_fraction_digits = self
-            .intl_integer_option(dom, &options, "minimumFractionDigits", 0, 100)?
-            .unwrap_or(0);
-        let maximum_fraction_digits = self
-            .intl_integer_option(dom, &options, "maximumFractionDigits", 0, 100)?
-            .unwrap_or(3);
-        Ok(PluralRulesOptions {
-            locale,
-            ordinal,
-            minimum_fraction_digits,
-            maximum_fraction_digits,
+        let requested = self.intl_canonicalize_locale_list(dom, locales)?;
+        let options = self.intl_relative_options_object(options)?;
+        let roots: Vec<_> = options
+            .iter()
+            .filter_map(|value| match value {
+                JsValue::Object(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        self.with_transient_roots(&roots, |runtime| {
+            runtime.intl_relative_validate_matcher(dom, &options)?;
+            let locale = requested
+                .iter()
+                .find_map(|locale| plural_rules::match_locale(locale))
+                .unwrap_or_else(|| "en-US".to_owned());
+            let ordinal = match runtime
+                .intl_string_option(dom, &options, "type")?
+                .as_deref()
+            {
+                None | Some("cardinal") => false,
+                Some("ordinal") => true,
+                _ => return Err(runtime.range_error("Invalid plural rules type")),
+            };
+            let notation = match runtime
+                .intl_string_option(dom, &options, "notation")?
+                .as_deref()
+            {
+                None | Some("standard") => NumberNotation::Standard,
+                Some("compact") => NumberNotation::Compact,
+                Some("scientific") => NumberNotation::Scientific,
+                Some("engineering") => NumberNotation::Engineering,
+                _ => return Err(runtime.range_error("Invalid PluralRules notation")),
+            };
+            // Unlike NumberFormat, PluralRules reads compactDisplay before
+            // SetNumberFormatDigitOptions, even if notation is not compact.
+            let long_compact = match runtime
+                .intl_string_option(dom, &options, "compactDisplay")?
+                .as_deref()
+            {
+                None | Some("short") => false,
+                Some("long") => true,
+                _ => return Err(runtime.range_error("Invalid compactDisplay")),
+            };
+            let digits = runtime.intl_number_digit_options(dom, &options, 0, 3, notation)?;
+            Ok(PluralRulesOptions {
+                locale,
+                ordinal,
+                notation,
+                long_compact,
+                digits,
+            })
         })
     }
 
@@ -2912,30 +2980,82 @@ impl JsRuntime {
                             "cardinal"
                         }
                         .into()
-                    ),
-                );
-                set!("minimumIntegerDigits", JsValue::Number(1.0));
-                set!(
-                    "minimumFractionDigits",
-                    JsValue::Number(f64::from(options.minimum_fraction_digits)),
+                    )
                 );
                 set!(
-                    "maximumFractionDigits",
-                    JsValue::Number(f64::from(options.maximum_fraction_digits)),
+                    "notation",
+                    JsValue::String(
+                        match options.notation {
+                            NumberNotation::Standard => "standard",
+                            NumberNotation::Compact => "compact",
+                            NumberNotation::Scientific => "scientific",
+                            NumberNotation::Engineering => "engineering",
+                        }
+                        .into()
+                    )
                 );
-                let categories: Vec<JsValue> = if options.ordinal {
-                    ["few", "one", "other", "two"]
-                        .into_iter()
-                        .map(|category| JsValue::String(category.into()))
-                        .collect()
-                } else {
-                    ["one", "other"]
-                        .into_iter()
-                        .map(|category| JsValue::String(category.into()))
-                        .collect()
-                };
-                let array = self.create_array_from_values(&categories)?;
+                if options.notation == NumberNotation::Compact {
+                    set!(
+                        "compactDisplay",
+                        JsValue::String(
+                            if options.long_compact {
+                                "long"
+                            } else {
+                                "short"
+                            }
+                            .into()
+                        )
+                    );
+                }
+                set!(
+                    "minimumIntegerDigits",
+                    JsValue::Number(f64::from(options.digits.minimum_integer))
+                );
+                if let Some((minimum, maximum)) = options.digits.fraction {
+                    set!("minimumFractionDigits", JsValue::Number(f64::from(minimum)));
+                    set!("maximumFractionDigits", JsValue::Number(f64::from(maximum)));
+                }
+                if let Some((minimum, maximum)) = options.digits.significant {
+                    set!(
+                        "minimumSignificantDigits",
+                        JsValue::Number(f64::from(minimum))
+                    );
+                    set!(
+                        "maximumSignificantDigits",
+                        JsValue::Number(f64::from(maximum))
+                    );
+                }
+                let categories: Vec<_> = plural_rules::categories(&options.locale, options.ordinal)
+                    .into_iter()
+                    .map(|category| JsValue::String(category.into()))
+                    .collect();
+                let array = self.with_transient_roots(&[object], |runtime| {
+                    runtime.create_array_from_values(&categories)
+                })?;
                 set!("pluralCategories", JsValue::Object(array));
+                set!(
+                    "roundingIncrement",
+                    JsValue::Number(f64::from(options.digits.increment))
+                );
+                set!(
+                    "roundingMode",
+                    JsValue::String(options.digits.mode.name().into())
+                );
+                set!(
+                    "roundingPriority",
+                    JsValue::String(options.digits.priority.name().into())
+                );
+                set!(
+                    "trailingZeroDisplay",
+                    JsValue::String(
+                        if options.digits.strip_if_integer {
+                            "stripIfInteger"
+                        } else {
+                            "auto"
+                        }
+                        .into()
+                    )
+                );
             }
             IntlValue::RelativeTimeFormat(options) => {
                 set!(
@@ -3341,6 +3461,8 @@ impl Realm {
                         IntlOp::CollatorSupportedLocalesOf
                     } else if kind == IntlKind::NumberFormat {
                         IntlOp::NumberSupportedLocalesOf
+                    } else if kind == IntlKind::PluralRules {
+                        IntlOp::PluralRulesSupportedLocalesOf
                     } else {
                         IntlOp::SupportedLocalesOf
                     },
@@ -3488,7 +3610,18 @@ impl Realm {
             }
             IntlKind::PluralRules => {
                 self.install_intl_method(prototype, IntlOp::PluralRulesSelect, "select", 1);
-                self.install_intl_method(prototype, IntlOp::ResolvedOptions, "resolvedOptions", 0);
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::PluralRulesSelectRange,
+                    "selectRange",
+                    2,
+                );
+                self.install_intl_method(
+                    prototype,
+                    IntlOp::PluralRulesResolvedOptions,
+                    "resolvedOptions",
+                    0,
+                );
             }
             IntlKind::RelativeTimeFormat => {
                 self.install_intl_method(prototype, IntlOp::RelativeFormat, "format", 2);
@@ -4232,31 +4365,6 @@ fn format_number_range(
         }
     }
     number_range::partition(&start_parts, &end_parts, range, approximately)
-}
-
-fn plural_category(options: &PluralRulesOptions, value: f64) -> &'static str {
-    if !value.is_finite() {
-        return "other";
-    }
-    let magnitude = value.abs();
-    if options.ordinal {
-        let integer = magnitude.trunc() as i64;
-        let mod10 = integer % 10;
-        let mod100 = integer % 100;
-        if mod10 == 1 && mod100 != 11 {
-            "one"
-        } else if mod10 == 2 && mod100 != 12 {
-            "two"
-        } else if mod10 == 3 && mod100 != 13 {
-            "few"
-        } else {
-            "other"
-        }
-    } else if magnitude == 1.0 {
-        "one"
-    } else {
-        "other"
-    }
 }
 
 fn segment_string(input: &JsString, granularity: Granularity) -> Vec<IntlSegment> {
@@ -5290,6 +5398,60 @@ mod tests {
         );
         assert_eq!(
             error_name("new Intl.DateTimeFormat('en-US',{dateStyle:'full',year:'numeric'})"),
+            "TypeError"
+        );
+    }
+
+    #[test]
+    fn plural_rules_actual_cldr_rounding_notation_and_ranges() {
+        assert_eq!(
+            ok("let p=new Intl.PluralRules('ar');[0,1,2,3,11,100].map(x=>p.select(x)).join(',')"),
+            "zero,one,two,few,many,other"
+        );
+        assert_eq!(
+            ok("new Intl.PluralRules('ar').resolvedOptions().pluralCategories.join(',')"),
+            "zero,one,two,few,many,other"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.PluralRules('ru',{minimumFractionDigits:2,maximumFractionDigits:2}).select(1)"
+            ),
+            "other"
+        );
+        assert_eq!(
+            ok("new Intl.PluralRules('fr',{notation:'compact'}).select(1500000)"),
+            "many"
+        );
+        assert_eq!(
+            ok("new Intl.PluralRules('fr',{notation:'scientific'}).select(.001)"),
+            "many"
+        );
+        assert_eq!(ok("new Intl.PluralRules('ar').selectRange(0,1)"), "zero");
+        // Current ECMA-402 ResolvePluralRange returns the category for
+        // identical formatted strings, including endpoints rounded alike.
+        assert_eq!(
+            ok("new Intl.PluralRules('en',{maximumFractionDigits:0}).selectRange(.9,1.1)"),
+            "one"
+        );
+        // Current ToIntlMathematicalValue accepts BigInts exactly. Russian
+        // cardinal rules distinguish the final decimal digits beyond 2^53.
+        assert_eq!(
+            ok("new Intl.PluralRules('ru').select(9007199254740993123456791n)"),
+            "one"
+        );
+        assert_eq!(
+            ok("Intl.PluralRules.supportedLocalesOf(['ar-EG','sl','gv','zz-ZZ']).join(',')"),
+            "ar-EG,sl,gv"
+        );
+        assert_eq!(
+            ok(
+                "let seen=[];try{new Intl.PluralRules('en').selectRange({valueOf(){seen.push('start');return NaN}},{valueOf(){seen.push('end');throw 7}})}catch(e){seen.push(e)} seen.join(',')"
+            ),
+            "start,end,7"
+        );
+        assert_eq!(error_name("Intl.PluralRules()"), "TypeError");
+        assert_eq!(
+            error_name("Intl.PluralRules.prototype.resolvedOptions.call(new Intl.NumberFormat())"),
             "TypeError"
         );
     }

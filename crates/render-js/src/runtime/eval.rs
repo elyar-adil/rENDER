@@ -8576,6 +8576,7 @@ impl JsRuntime {
                     | crate::runtime::builtins::intl::IntlKind::Locale
                     | crate::runtime::builtins::intl::IntlKind::ListFormat
                     | crate::runtime::builtins::intl::IntlKind::DisplayNames
+                    | crate::runtime::builtins::intl::IntlKind::PluralRules
                     | crate::runtime::builtins::intl::IntlKind::DurationFormat,
                 )) => Err(JsError::type_error("Intl constructor requires 'new'")),
                 Some(ObjectHost::IntlConstructor(

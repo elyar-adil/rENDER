@@ -541,6 +541,12 @@ fn relation(decimal: &Decimal, test: &str, compact_exponent: i32) -> bool {
     let (operand, modulo) = left.split_once(" % ").map_or((left, None), |(op, modulo)| {
         (op, modulo.parse::<u64>().ok())
     });
+    // Scientific notation may have a negative exponent. CLDR rule operands
+    // in this release compare c/e against nonnegative integers, so a negative
+    // value cannot equal any listed operand range.
+    if matches!(operand, "c" | "e") && compact_exponent < 0 && modulo.is_none() {
+        return not;
+    }
     let matched = decimal
         .operand(operand, modulo, compact_exponent)
         .is_some_and(|value| {
@@ -557,6 +563,16 @@ fn relation(decimal: &Decimal, test: &str, compact_exponent: i32) -> bool {
     matched != not
 }
 
+/// Evaluate the CLDR boolean rule grammar over exact decimal operands.
+pub(super) fn matches_plural_condition(decimal: &Decimal, rule: &str, exponent: i32) -> bool {
+    rule.is_empty()
+        || rule.split(" or ").any(|group| {
+            group
+                .split(" and ")
+                .all(|test| relation(decimal, test, exponent))
+        })
+}
+
 pub(super) fn plural(locale: &str, decimal: &Decimal, compact_exponent: i32) -> &'static str {
     let locale = data_locale(locale).unwrap_or("en");
     data()
@@ -565,13 +581,7 @@ pub(super) fn plural(locale: &str, decimal: &Decimal, compact_exponent: i32) -> 
         .and_then(|rules| {
             rules
                 .iter()
-                .find(|(_, rule)| {
-                    rule.split(" or ").any(|group| {
-                        group
-                            .split(" and ")
-                            .all(|test| relation(decimal, test, compact_exponent))
-                    })
-                })
+                .find(|(_, rule)| matches_plural_condition(decimal, rule, compact_exponent))
                 .map(|(category, _)| *category)
         })
         .unwrap_or("other")

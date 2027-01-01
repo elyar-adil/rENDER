@@ -1,0 +1,6326 @@
+# Unicode CLDR 48 supplemental plural rules/ranges and compact notation exponents.
+# See unit_data.LICENSE and docs/intl-plural-rules.md.
+P	af	cardinal	one	n = 1
+P	af	cardinal	other
+P	ak	cardinal	one	n = 0..1
+P	ak	cardinal	other
+P	am	cardinal	one	i = 0 or n = 1
+P	am	cardinal	other
+P	an	cardinal	one	n = 1
+P	an	cardinal	other
+P	ar	cardinal	zero	n = 0
+P	ar	cardinal	one	n = 1
+P	ar	cardinal	two	n = 2
+P	ar	cardinal	few	n % 100 = 3..10
+P	ar	cardinal	many	n % 100 = 11..99
+P	ar	cardinal	other
+P	ars	cardinal	zero	n = 0
+P	ars	cardinal	one	n = 1
+P	ars	cardinal	two	n = 2
+P	ars	cardinal	few	n % 100 = 3..10
+P	ars	cardinal	many	n % 100 = 11..99
+P	ars	cardinal	other
+P	as	cardinal	one	i = 0 or n = 1
+P	as	cardinal	other
+P	asa	cardinal	one	n = 1
+P	asa	cardinal	other
+P	ast	cardinal	one	i = 1 and v = 0
+P	ast	cardinal	other
+P	az	cardinal	one	n = 1
+P	az	cardinal	other
+P	bal	cardinal	one	n = 1
+P	bal	cardinal	other
+P	be	cardinal	one	n % 10 = 1 and n % 100 != 11
+P	be	cardinal	few	n % 10 = 2..4 and n % 100 != 12..14
+P	be	cardinal	many	n % 10 = 0 or n % 10 = 5..9 or n % 100 = 11..14
+P	be	cardinal	other
+P	bem	cardinal	one	n = 1
+P	bem	cardinal	other
+P	bez	cardinal	one	n = 1
+P	bez	cardinal	other
+P	bg	cardinal	one	n = 1
+P	bg	cardinal	other
+P	bho	cardinal	one	n = 0..1
+P	bho	cardinal	other
+P	blo	cardinal	zero	n = 0
+P	blo	cardinal	one	n = 1
+P	blo	cardinal	other
+P	bm	cardinal	other
+P	bn	cardinal	one	i = 0 or n = 1
+P	bn	cardinal	other
+P	bo	cardinal	other
+P	br	cardinal	one	n % 10 = 1 and n % 100 != 11,71,91
+P	br	cardinal	two	n % 10 = 2 and n % 100 != 12,72,92
+P	br	cardinal	few	n % 10 = 3..4,9 and n % 100 != 10..19,70..79,90..99
+P	br	cardinal	many	n != 0 and n % 1000000 = 0
+P	br	cardinal	other
+P	brx	cardinal	one	n = 1
+P	brx	cardinal	other
+P	bs	cardinal	one	v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11
+P	bs	cardinal	few	v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+P	bs	cardinal	other
+P	ca	cardinal	one	i = 1 and v = 0
+P	ca	cardinal	many	e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+P	ca	cardinal	other
+P	ce	cardinal	one	n = 1
+P	ce	cardinal	other
+P	ceb	cardinal	one	v = 0 and i = 1,2,3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9
+P	ceb	cardinal	other
+P	cgg	cardinal	one	n = 1
+P	cgg	cardinal	other
+P	chr	cardinal	one	n = 1
+P	chr	cardinal	other
+P	ckb	cardinal	one	n = 1
+P	ckb	cardinal	other
+P	cs	cardinal	one	i = 1 and v = 0
+P	cs	cardinal	few	i = 2..4 and v = 0
+P	cs	cardinal	many	v != 0
+P	cs	cardinal	other
+P	csw	cardinal	one	n = 0..1
+P	csw	cardinal	other
+P	cv	cardinal	zero	n = 0
+P	cv	cardinal	one	n = 1
+P	cv	cardinal	other
+P	cy	cardinal	zero	n = 0
+P	cy	cardinal	one	n = 1
+P	cy	cardinal	two	n = 2
+P	cy	cardinal	few	n = 3
+P	cy	cardinal	many	n = 6
+P	cy	cardinal	other
+P	da	cardinal	one	n = 1 or t != 0 and i = 0,1
+P	da	cardinal	other
+P	de	cardinal	one	i = 1 and v = 0
+P	de	cardinal	other
+P	doi	cardinal	one	i = 0 or n = 1
+P	doi	cardinal	other
+P	dsb	cardinal	one	v = 0 and i % 100 = 1 or f % 100 = 1
+P	dsb	cardinal	two	v = 0 and i % 100 = 2 or f % 100 = 2
+P	dsb	cardinal	few	v = 0 and i % 100 = 3..4 or f % 100 = 3..4
+P	dsb	cardinal	other
+P	dv	cardinal	one	n = 1
+P	dv	cardinal	other
+P	dz	cardinal	other
+P	ee	cardinal	one	n = 1
+P	ee	cardinal	other
+P	el	cardinal	one	n = 1
+P	el	cardinal	other
+P	en	cardinal	one	i = 1 and v = 0
+P	en	cardinal	other
+P	eo	cardinal	one	n = 1
+P	eo	cardinal	other
+P	es	cardinal	one	n = 1
+P	es	cardinal	many	e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+P	es	cardinal	other
+P	et	cardinal	one	i = 1 and v = 0
+P	et	cardinal	other
+P	eu	cardinal	one	n = 1
+P	eu	cardinal	other
+P	fa	cardinal	one	i = 0 or n = 1
+P	fa	cardinal	other
+P	ff	cardinal	one	i = 0,1
+P	ff	cardinal	other
+P	fi	cardinal	one	i = 1 and v = 0
+P	fi	cardinal	other
+P	fil	cardinal	one	v = 0 and i = 1,2,3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9
+P	fil	cardinal	other
+P	fo	cardinal	one	n = 1
+P	fo	cardinal	other
+P	fr	cardinal	one	i = 0,1
+P	fr	cardinal	many	e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+P	fr	cardinal	other
+P	fur	cardinal	one	n = 1
+P	fur	cardinal	other
+P	fy	cardinal	one	i = 1 and v = 0
+P	fy	cardinal	other
+P	ga	cardinal	one	n = 1
+P	ga	cardinal	two	n = 2
+P	ga	cardinal	few	n = 3..6
+P	ga	cardinal	many	n = 7..10
+P	ga	cardinal	other
+P	gd	cardinal	one	n = 1,11
+P	gd	cardinal	two	n = 2,12
+P	gd	cardinal	few	n = 3..10,13..19
+P	gd	cardinal	other
+P	gl	cardinal	one	i = 1 and v = 0
+P	gl	cardinal	other
+P	gsw	cardinal	one	n = 1
+P	gsw	cardinal	other
+P	gu	cardinal	one	i = 0 or n = 1
+P	gu	cardinal	other
+P	guw	cardinal	one	n = 0..1
+P	guw	cardinal	other
+P	gv	cardinal	one	v = 0 and i % 10 = 1
+P	gv	cardinal	two	v = 0 and i % 10 = 2
+P	gv	cardinal	few	v = 0 and i % 100 = 0,20,40,60,80
+P	gv	cardinal	many	v != 0
+P	gv	cardinal	other
+P	ha	cardinal	one	n = 1
+P	ha	cardinal	other
+P	haw	cardinal	one	n = 1
+P	haw	cardinal	other
+P	he	cardinal	one	i = 1 and v = 0 or i = 0 and v != 0
+P	he	cardinal	two	i = 2 and v = 0
+P	he	cardinal	other
+P	hi	cardinal	one	i = 0 or n = 1
+P	hi	cardinal	other
+P	hnj	cardinal	other
+P	hr	cardinal	one	v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11
+P	hr	cardinal	few	v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+P	hr	cardinal	other
+P	hsb	cardinal	one	v = 0 and i % 100 = 1 or f % 100 = 1
+P	hsb	cardinal	two	v = 0 and i % 100 = 2 or f % 100 = 2
+P	hsb	cardinal	few	v = 0 and i % 100 = 3..4 or f % 100 = 3..4
+P	hsb	cardinal	other
+P	hu	cardinal	one	n = 1
+P	hu	cardinal	other
+P	hy	cardinal	one	i = 0,1
+P	hy	cardinal	other
+P	ia	cardinal	one	i = 1 and v = 0
+P	ia	cardinal	other
+P	id	cardinal	other
+P	ie	cardinal	one	i = 1 and v = 0
+P	ie	cardinal	other
+P	ig	cardinal	other
+P	ii	cardinal	other
+P	io	cardinal	one	i = 1 and v = 0
+P	io	cardinal	other
+P	is	cardinal	one	t = 0 and i % 10 = 1 and i % 100 != 11 or t % 10 = 1 and t % 100 != 11
+P	is	cardinal	other
+P	it	cardinal	one	i = 1 and v = 0
+P	it	cardinal	many	e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+P	it	cardinal	other
+P	iu	cardinal	one	n = 1
+P	iu	cardinal	two	n = 2
+P	iu	cardinal	other
+P	ja	cardinal	other
+P	jbo	cardinal	other
+P	jgo	cardinal	one	n = 1
+P	jgo	cardinal	other
+P	jmc	cardinal	one	n = 1
+P	jmc	cardinal	other
+P	jv	cardinal	other
+P	jw	cardinal	other
+P	ka	cardinal	one	n = 1
+P	ka	cardinal	other
+P	kab	cardinal	one	i = 0,1
+P	kab	cardinal	other
+P	kaj	cardinal	one	n = 1
+P	kaj	cardinal	other
+P	kcg	cardinal	one	n = 1
+P	kcg	cardinal	other
+P	kde	cardinal	other
+P	kea	cardinal	other
+P	kk	cardinal	one	n = 1
+P	kk	cardinal	other
+P	kkj	cardinal	one	n = 1
+P	kkj	cardinal	other
+P	kl	cardinal	one	n = 1
+P	kl	cardinal	other
+P	km	cardinal	other
+P	kn	cardinal	one	i = 0 or n = 1
+P	kn	cardinal	other
+P	ko	cardinal	other
+P	kok	cardinal	one	i = 0 or n = 1
+P	kok	cardinal	other
+P	kok-Latn	cardinal	one	i = 0 or n = 1
+P	kok-Latn	cardinal	other
+P	ks	cardinal	one	n = 1
+P	ks	cardinal	other
+P	ksb	cardinal	one	n = 1
+P	ksb	cardinal	other
+P	ksh	cardinal	zero	n = 0
+P	ksh	cardinal	one	n = 1
+P	ksh	cardinal	other
+P	ku	cardinal	one	n = 1
+P	ku	cardinal	other
+P	kw	cardinal	zero	n = 0
+P	kw	cardinal	one	n = 1
+P	kw	cardinal	two	n % 100 = 2,22,42,62,82 or n % 1000 = 0 and n % 100000 = 1000..20000,40000,60000,80000 or n != 0 and n % 1000000 = 100000
+P	kw	cardinal	few	n % 100 = 3,23,43,63,83
+P	kw	cardinal	many	n != 1 and n % 100 = 1,21,41,61,81
+P	kw	cardinal	other
+P	ky	cardinal	one	n = 1
+P	ky	cardinal	other
+P	lag	cardinal	zero	n = 0
+P	lag	cardinal	one	i = 0,1 and n != 0
+P	lag	cardinal	other
+P	lb	cardinal	one	n = 1
+P	lb	cardinal	other
+P	lg	cardinal	one	n = 1
+P	lg	cardinal	other
+P	lij	cardinal	one	i = 1 and v = 0
+P	lij	cardinal	other
+P	lkt	cardinal	other
+P	lld	cardinal	one	i = 1 and v = 0
+P	lld	cardinal	many	e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+P	lld	cardinal	other
+P	ln	cardinal	one	n = 0..1
+P	ln	cardinal	other
+P	lo	cardinal	other
+P	lt	cardinal	one	n % 10 = 1 and n % 100 != 11..19
+P	lt	cardinal	few	n % 10 = 2..9 and n % 100 != 11..19
+P	lt	cardinal	many	f != 0
+P	lt	cardinal	other
+P	lv	cardinal	zero	n % 10 = 0 or n % 100 = 11..19 or v = 2 and f % 100 = 11..19
+P	lv	cardinal	one	n % 10 = 1 and n % 100 != 11 or v = 2 and f % 10 = 1 and f % 100 != 11 or v != 2 and f % 10 = 1
+P	lv	cardinal	other
+P	mas	cardinal	one	n = 1
+P	mas	cardinal	other
+P	mg	cardinal	one	n = 0..1
+P	mg	cardinal	other
+P	mgo	cardinal	one	n = 1
+P	mgo	cardinal	other
+P	mk	cardinal	one	v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11
+P	mk	cardinal	other
+P	ml	cardinal	one	n = 1
+P	ml	cardinal	other
+P	mn	cardinal	one	n = 1
+P	mn	cardinal	other
+P	mo	cardinal	one	i = 1 and v = 0
+P	mo	cardinal	few	v != 0 or n = 0 or n != 1 and n % 100 = 1..19
+P	mo	cardinal	other
+P	mr	cardinal	one	n = 1
+P	mr	cardinal	other
+P	ms	cardinal	other
+P	mt	cardinal	one	n = 1
+P	mt	cardinal	two	n = 2
+P	mt	cardinal	few	n = 0 or n % 100 = 3..10
+P	mt	cardinal	many	n % 100 = 11..19
+P	mt	cardinal	other
+P	my	cardinal	other
+P	nah	cardinal	one	n = 1
+P	nah	cardinal	other
+P	naq	cardinal	one	n = 1
+P	naq	cardinal	two	n = 2
+P	naq	cardinal	other
+P	nb	cardinal	one	n = 1
+P	nb	cardinal	other
+P	nd	cardinal	one	n = 1
+P	nd	cardinal	other
+P	ne	cardinal	one	n = 1
+P	ne	cardinal	other
+P	nl	cardinal	one	i = 1 and v = 0
+P	nl	cardinal	other
+P	nn	cardinal	one	n = 1
+P	nn	cardinal	other
+P	nnh	cardinal	one	n = 1
+P	nnh	cardinal	other
+P	no	cardinal	one	n = 1
+P	no	cardinal	other
+P	nqo	cardinal	other
+P	nr	cardinal	one	n = 1
+P	nr	cardinal	other
+P	nso	cardinal	one	n = 0..1
+P	nso	cardinal	other
+P	ny	cardinal	one	n = 1
+P	ny	cardinal	other
+P	nyn	cardinal	one	n = 1
+P	nyn	cardinal	other
+P	om	cardinal	one	n = 1
+P	om	cardinal	other
+P	or	cardinal	one	n = 1
+P	or	cardinal	other
+P	os	cardinal	one	n = 1
+P	os	cardinal	other
+P	osa	cardinal	other
+P	pa	cardinal	one	n = 0..1
+P	pa	cardinal	other
+P	pap	cardinal	one	n = 1
+P	pap	cardinal	other
+P	pcm	cardinal	one	i = 0 or n = 1
+P	pcm	cardinal	other
+P	pl	cardinal	one	i = 1 and v = 0
+P	pl	cardinal	few	v = 0 and i % 10 = 2..4 and i % 100 != 12..14
+P	pl	cardinal	many	v = 0 and i != 1 and i % 10 = 0..1 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 12..14
+P	pl	cardinal	other
+P	prg	cardinal	zero	n % 10 = 0 or n % 100 = 11..19 or v = 2 and f % 100 = 11..19
+P	prg	cardinal	one	n % 10 = 1 and n % 100 != 11 or v = 2 and f % 10 = 1 and f % 100 != 11 or v != 2 and f % 10 = 1
+P	prg	cardinal	other
+P	ps	cardinal	one	n = 1
+P	ps	cardinal	other
+P	pt	cardinal	one	i = 0..1
+P	pt	cardinal	many	e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+P	pt	cardinal	other
+P	pt-PT	cardinal	one	i = 1 and v = 0
+P	pt-PT	cardinal	many	e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+P	pt-PT	cardinal	other
+P	rm	cardinal	one	n = 1
+P	rm	cardinal	other
+P	ro	cardinal	one	i = 1 and v = 0
+P	ro	cardinal	few	v != 0 or n = 0 or n != 1 and n % 100 = 1..19
+P	ro	cardinal	other
+P	rof	cardinal	one	n = 1
+P	rof	cardinal	other
+P	ru	cardinal	one	v = 0 and i % 10 = 1 and i % 100 != 11
+P	ru	cardinal	few	v = 0 and i % 10 = 2..4 and i % 100 != 12..14
+P	ru	cardinal	many	v = 0 and i % 10 = 0 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 11..14
+P	ru	cardinal	other
+P	rwk	cardinal	one	n = 1
+P	rwk	cardinal	other
+P	sah	cardinal	other
+P	saq	cardinal	one	n = 1
+P	saq	cardinal	other
+P	sat	cardinal	one	n = 1
+P	sat	cardinal	two	n = 2
+P	sat	cardinal	other
+P	sc	cardinal	one	i = 1 and v = 0
+P	sc	cardinal	other
+P	scn	cardinal	one	i = 1 and v = 0
+P	scn	cardinal	many	e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+P	scn	cardinal	other
+P	sd	cardinal	one	n = 1
+P	sd	cardinal	other
+P	sdh	cardinal	one	n = 1
+P	sdh	cardinal	other
+P	se	cardinal	one	n = 1
+P	se	cardinal	two	n = 2
+P	se	cardinal	other
+P	seh	cardinal	one	n = 1
+P	seh	cardinal	other
+P	ses	cardinal	other
+P	sg	cardinal	other
+P	sgs	cardinal	one	n % 10 = 1 and n % 100 != 11
+P	sgs	cardinal	two	n = 2
+P	sgs	cardinal	few	n != 2 and n % 10 = 2..9 and n % 100 != 11..19
+P	sgs	cardinal	many	f != 0
+P	sgs	cardinal	other
+P	sh	cardinal	one	v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11
+P	sh	cardinal	few	v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+P	sh	cardinal	other
+P	shi	cardinal	one	i = 0 or n = 1
+P	shi	cardinal	few	n = 2..10
+P	shi	cardinal	other
+P	si	cardinal	one	n = 0,1 or i = 0 and f = 1
+P	si	cardinal	other
+P	sk	cardinal	one	i = 1 and v = 0
+P	sk	cardinal	few	i = 2..4 and v = 0
+P	sk	cardinal	many	v != 0
+P	sk	cardinal	other
+P	sl	cardinal	one	v = 0 and i % 100 = 1
+P	sl	cardinal	two	v = 0 and i % 100 = 2
+P	sl	cardinal	few	v = 0 and i % 100 = 3..4 or v != 0
+P	sl	cardinal	other
+P	sma	cardinal	one	n = 1
+P	sma	cardinal	two	n = 2
+P	sma	cardinal	other
+P	smi	cardinal	one	n = 1
+P	smi	cardinal	two	n = 2
+P	smi	cardinal	other
+P	smj	cardinal	one	n = 1
+P	smj	cardinal	two	n = 2
+P	smj	cardinal	other
+P	smn	cardinal	one	n = 1
+P	smn	cardinal	two	n = 2
+P	smn	cardinal	other
+P	sms	cardinal	one	n = 1
+P	sms	cardinal	two	n = 2
+P	sms	cardinal	other
+P	sn	cardinal	one	n = 1
+P	sn	cardinal	other
+P	so	cardinal	one	n = 1
+P	so	cardinal	other
+P	sq	cardinal	one	n = 1
+P	sq	cardinal	other
+P	sr	cardinal	one	v = 0 and i % 10 = 1 and i % 100 != 11 or f % 10 = 1 and f % 100 != 11
+P	sr	cardinal	few	v = 0 and i % 10 = 2..4 and i % 100 != 12..14 or f % 10 = 2..4 and f % 100 != 12..14
+P	sr	cardinal	other
+P	ss	cardinal	one	n = 1
+P	ss	cardinal	other
+P	ssy	cardinal	one	n = 1
+P	ssy	cardinal	other
+P	st	cardinal	one	n = 1
+P	st	cardinal	other
+P	su	cardinal	other
+P	sv	cardinal	one	i = 1 and v = 0
+P	sv	cardinal	other
+P	sw	cardinal	one	i = 1 and v = 0
+P	sw	cardinal	other
+P	syr	cardinal	one	n = 1
+P	syr	cardinal	other
+P	ta	cardinal	one	n = 1
+P	ta	cardinal	other
+P	te	cardinal	one	n = 1
+P	te	cardinal	other
+P	teo	cardinal	one	n = 1
+P	teo	cardinal	other
+P	th	cardinal	other
+P	ti	cardinal	one	n = 0..1
+P	ti	cardinal	other
+P	tig	cardinal	one	n = 1
+P	tig	cardinal	other
+P	tk	cardinal	one	n = 1
+P	tk	cardinal	other
+P	tl	cardinal	one	v = 0 and i = 1,2,3 or v = 0 and i % 10 != 4,6,9 or v != 0 and f % 10 != 4,6,9
+P	tl	cardinal	other
+P	tn	cardinal	one	n = 1
+P	tn	cardinal	other
+P	to	cardinal	other
+P	tpi	cardinal	other
+P	tr	cardinal	one	n = 1
+P	tr	cardinal	other
+P	ts	cardinal	one	n = 1
+P	ts	cardinal	other
+P	tzm	cardinal	one	n = 0..1 or n = 11..99
+P	tzm	cardinal	other
+P	ug	cardinal	one	n = 1
+P	ug	cardinal	other
+P	uk	cardinal	one	v = 0 and i % 10 = 1 and i % 100 != 11
+P	uk	cardinal	few	v = 0 and i % 10 = 2..4 and i % 100 != 12..14
+P	uk	cardinal	many	v = 0 and i % 10 = 0 or v = 0 and i % 10 = 5..9 or v = 0 and i % 100 = 11..14
+P	uk	cardinal	other
+P	und	cardinal	other
+P	ur	cardinal	one	i = 1 and v = 0
+P	ur	cardinal	other
+P	uz	cardinal	one	n = 1
+P	uz	cardinal	other
+P	ve	cardinal	one	n = 1
+P	ve	cardinal	other
+P	vec	cardinal	one	i = 1 and v = 0
+P	vec	cardinal	many	e = 0 and i != 0 and i % 1000000 = 0 and v = 0 or e != 0..5
+P	vec	cardinal	other
+P	vi	cardinal	other
+P	vo	cardinal	one	n = 1
+P	vo	cardinal	other
+P	vun	cardinal	one	n = 1
+P	vun	cardinal	other
+P	wa	cardinal	one	n = 0..1
+P	wa	cardinal	other
+P	wae	cardinal	one	n = 1
+P	wae	cardinal	other
+P	wo	cardinal	other
+P	xh	cardinal	one	n = 1
+P	xh	cardinal	other
+P	xog	cardinal	one	n = 1
+P	xog	cardinal	other
+P	yi	cardinal	one	i = 1 and v = 0
+P	yi	cardinal	other
+P	yo	cardinal	other
+P	yue	cardinal	other
+P	zh	cardinal	other
+P	zu	cardinal	one	i = 0 or n = 1
+P	zu	cardinal	other
+P	af	ordinal	other
+P	am	ordinal	other
+P	an	ordinal	other
+P	ar	ordinal	other
+P	as	ordinal	one	n = 1,5,7,8,9,10
+P	as	ordinal	two	n = 2,3
+P	as	ordinal	few	n = 4
+P	as	ordinal	many	n = 6
+P	as	ordinal	other
+P	ast	ordinal	other
+P	az	ordinal	one	i % 10 = 1,2,5,7,8 or i % 100 = 20,50,70,80
+P	az	ordinal	few	i % 10 = 3,4 or i % 1000 = 100,200,300,400,500,600,700,800,900
+P	az	ordinal	many	i = 0 or i % 10 = 6 or i % 100 = 40,60,90
+P	az	ordinal	other
+P	bal	ordinal	one	n = 1
+P	bal	ordinal	other
+P	be	ordinal	few	n % 10 = 2,3 and n % 100 != 12,13
+P	be	ordinal	other
+P	bg	ordinal	other
+P	blo	ordinal	zero	i = 0
+P	blo	ordinal	one	i = 1
+P	blo	ordinal	few	i = 2,3,4,5,6
+P	blo	ordinal	other
+P	bn	ordinal	one	n = 1,5,7,8,9,10
+P	bn	ordinal	two	n = 2,3
+P	bn	ordinal	few	n = 4
+P	bn	ordinal	many	n = 6
+P	bn	ordinal	other
+P	bs	ordinal	other
+P	ca	ordinal	one	n = 1,3
+P	ca	ordinal	two	n = 2
+P	ca	ordinal	few	n = 4
+P	ca	ordinal	other
+P	ce	ordinal	other
+P	cs	ordinal	other
+P	cv	ordinal	other
+P	cy	ordinal	zero	n = 0,7,8,9
+P	cy	ordinal	one	n = 1
+P	cy	ordinal	two	n = 2
+P	cy	ordinal	few	n = 3,4
+P	cy	ordinal	many	n = 5,6
+P	cy	ordinal	other
+P	da	ordinal	other
+P	de	ordinal	other
+P	dsb	ordinal	other
+P	el	ordinal	other
+P	en	ordinal	one	n % 10 = 1 and n % 100 != 11
+P	en	ordinal	two	n % 10 = 2 and n % 100 != 12
+P	en	ordinal	few	n % 10 = 3 and n % 100 != 13
+P	en	ordinal	other
+P	es	ordinal	other
+P	et	ordinal	other
+P	eu	ordinal	other
+P	fa	ordinal	other
+P	fi	ordinal	other
+P	fil	ordinal	one	n = 1
+P	fil	ordinal	other
+P	fr	ordinal	one	n = 1
+P	fr	ordinal	other
+P	fy	ordinal	other
+P	ga	ordinal	one	n = 1
+P	ga	ordinal	other
+P	gd	ordinal	one	n = 1,11
+P	gd	ordinal	two	n = 2,12
+P	gd	ordinal	few	n = 3,13
+P	gd	ordinal	other
+P	gl	ordinal	other
+P	gsw	ordinal	other
+P	gu	ordinal	one	n = 1
+P	gu	ordinal	two	n = 2,3
+P	gu	ordinal	few	n = 4
+P	gu	ordinal	many	n = 6
+P	gu	ordinal	other
+P	he	ordinal	other
+P	hi	ordinal	one	n = 1
+P	hi	ordinal	two	n = 2,3
+P	hi	ordinal	few	n = 4
+P	hi	ordinal	many	n = 6
+P	hi	ordinal	other
+P	hr	ordinal	other
+P	hsb	ordinal	other
+P	hu	ordinal	one	n = 1,5
+P	hu	ordinal	other
+P	hy	ordinal	one	n = 1
+P	hy	ordinal	other
+P	ia	ordinal	other
+P	id	ordinal	other
+P	ie	ordinal	other
+P	is	ordinal	other
+P	it	ordinal	many	n = 11,8,80,800
+P	it	ordinal	other
+P	ja	ordinal	other
+P	ka	ordinal	one	i = 1
+P	ka	ordinal	many	i = 0 or i % 100 = 2..20,40,60,80
+P	ka	ordinal	other
+P	kk	ordinal	many	n % 10 = 6 or n % 10 = 9 or n % 10 = 0 and n != 0
+P	kk	ordinal	other
+P	km	ordinal	other
+P	kn	ordinal	other
+P	ko	ordinal	other
+P	kok	ordinal	one	n = 1
+P	kok	ordinal	two	n = 2,3
+P	kok	ordinal	few	n = 4
+P	kok	ordinal	other
+P	kok-Latn	ordinal	one	n = 1
+P	kok-Latn	ordinal	two	n = 2,3
+P	kok-Latn	ordinal	few	n = 4
+P	kok-Latn	ordinal	other
+P	kw	ordinal	one	n = 1..4 or n % 100 = 1..4,21..24,41..44,61..64,81..84
+P	kw	ordinal	many	n = 5 or n % 100 = 5
+P	kw	ordinal	other
+P	ky	ordinal	other
+P	lij	ordinal	many	n = 11,8,80..89,800..899
+P	lij	ordinal	other
+P	lld	ordinal	many	n = 11,8,80,800
+P	lld	ordinal	other
+P	lo	ordinal	one	n = 1
+P	lo	ordinal	other
+P	lt	ordinal	other
+P	lv	ordinal	other
+P	mk	ordinal	one	i % 10 = 1 and i % 100 != 11
+P	mk	ordinal	two	i % 10 = 2 and i % 100 != 12
+P	mk	ordinal	many	i % 10 = 7,8 and i % 100 != 17,18
+P	mk	ordinal	other
+P	ml	ordinal	other
+P	mn	ordinal	other
+P	mo	ordinal	one	n = 1
+P	mo	ordinal	other
+P	mr	ordinal	one	n = 1
+P	mr	ordinal	two	n = 2,3
+P	mr	ordinal	few	n = 4
+P	mr	ordinal	other
+P	ms	ordinal	one	n = 1
+P	ms	ordinal	other
+P	my	ordinal	other
+P	nb	ordinal	other
+P	ne	ordinal	one	n = 1..4
+P	ne	ordinal	other
+P	nl	ordinal	other
+P	no	ordinal	other
+P	or	ordinal	one	n = 1,5,7..9
+P	or	ordinal	two	n = 2,3
+P	or	ordinal	few	n = 4
+P	or	ordinal	many	n = 6
+P	or	ordinal	other
+P	pa	ordinal	other
+P	pl	ordinal	other
+P	prg	ordinal	other
+P	ps	ordinal	other
+P	pt	ordinal	other
+P	ro	ordinal	one	n = 1
+P	ro	ordinal	other
+P	ru	ordinal	other
+P	sc	ordinal	many	n = 11,8,80,800
+P	sc	ordinal	other
+P	scn	ordinal	many	n = 11,8,80..89,800..899
+P	scn	ordinal	other
+P	sd	ordinal	other
+P	sh	ordinal	other
+P	si	ordinal	other
+P	sk	ordinal	other
+P	sl	ordinal	other
+P	sq	ordinal	one	n = 1
+P	sq	ordinal	many	n % 10 = 4 and n % 100 != 14
+P	sq	ordinal	other
+P	sr	ordinal	other
+P	sv	ordinal	one	n % 10 = 1,2 and n % 100 != 11,12
+P	sv	ordinal	other
+P	sw	ordinal	other
+P	ta	ordinal	other
+P	te	ordinal	other
+P	th	ordinal	other
+P	tk	ordinal	few	n % 10 = 6,9 or n = 10
+P	tk	ordinal	other
+P	tl	ordinal	one	n = 1
+P	tl	ordinal	other
+P	tpi	ordinal	other
+P	tr	ordinal	other
+P	uk	ordinal	few	n % 10 = 3 and n % 100 != 13
+P	uk	ordinal	other
+P	und	ordinal	other
+P	ur	ordinal	other
+P	uz	ordinal	other
+P	vec	ordinal	many	n = 11,8,80,800
+P	vec	ordinal	other
+P	vi	ordinal	one	n = 1
+P	vi	ordinal	other
+P	yue	ordinal	other
+P	zh	ordinal	other
+P	zu	ordinal	other
+R	af	one	other	other
+R	af	other	one	other
+R	af	other	other	other
+R	ak	one	one	other
+R	ak	one	other	other
+R	ak	other	one	one
+R	ak	other	other	other
+R	am	one	one	one
+R	am	one	other	other
+R	am	other	other	other
+R	an	one	other	other
+R	an	other	one	other
+R	an	other	other	other
+R	ar	few	few	few
+R	ar	few	many	many
+R	ar	few	other	other
+R	ar	many	few	few
+R	ar	many	many	many
+R	ar	many	other	other
+R	ar	one	few	few
+R	ar	one	many	many
+R	ar	one	other	other
+R	ar	one	two	other
+R	ar	other	few	few
+R	ar	other	many	many
+R	ar	other	one	other
+R	ar	other	other	other
+R	ar	other	two	other
+R	ar	two	few	few
+R	ar	two	many	many
+R	ar	two	other	other
+R	ar	zero	few	few
+R	ar	zero	many	many
+R	ar	zero	one	zero
+R	ar	zero	other	other
+R	ar	zero	two	zero
+R	as	one	one	one
+R	as	one	other	other
+R	as	other	other	other
+R	az	one	other	other
+R	az	other	one	one
+R	az	other	other	other
+R	be	few	few	few
+R	be	few	many	many
+R	be	few	one	one
+R	be	few	other	other
+R	be	many	few	few
+R	be	many	many	many
+R	be	many	one	one
+R	be	many	other	other
+R	be	one	few	few
+R	be	one	many	many
+R	be	one	one	one
+R	be	one	other	other
+R	be	other	few	few
+R	be	other	many	many
+R	be	other	one	one
+R	be	other	other	other
+R	bg	one	other	other
+R	bg	other	one	other
+R	bg	other	other	other
+R	bn	one	one	one
+R	bn	one	other	other
+R	bn	other	other	other
+R	bs	few	few	few
+R	bs	few	one	one
+R	bs	few	other	other
+R	bs	one	few	few
+R	bs	one	one	one
+R	bs	one	other	other
+R	bs	other	few	few
+R	bs	other	one	one
+R	bs	other	other	other
+R	ca	one	other	other
+R	ca	other	one	other
+R	ca	other	other	other
+R	cs	few	few	few
+R	cs	few	many	many
+R	cs	few	other	other
+R	cs	many	few	few
+R	cs	many	many	many
+R	cs	many	one	one
+R	cs	many	other	other
+R	cs	one	few	few
+R	cs	one	many	many
+R	cs	one	other	other
+R	cs	other	few	few
+R	cs	other	many	many
+R	cs	other	one	one
+R	cs	other	other	other
+R	cy	few	many	many
+R	cy	few	other	other
+R	cy	many	other	other
+R	cy	one	few	few
+R	cy	one	many	many
+R	cy	one	other	other
+R	cy	one	two	two
+R	cy	other	few	few
+R	cy	other	many	many
+R	cy	other	one	one
+R	cy	other	other	other
+R	cy	other	two	two
+R	cy	two	few	few
+R	cy	two	many	many
+R	cy	two	other	other
+R	cy	zero	few	few
+R	cy	zero	many	many
+R	cy	zero	one	one
+R	cy	zero	other	other
+R	cy	zero	two	two
+R	da	one	one	one
+R	da	one	other	other
+R	da	other	one	one
+R	da	other	other	other
+R	de	one	other	other
+R	de	other	one	one
+R	de	other	other	other
+R	el	one	other	other
+R	el	other	one	one
+R	el	other	other	other
+R	en	one	other	other
+R	en	other	one	other
+R	en	other	other	other
+R	es	one	other	other
+R	es	other	one	other
+R	es	other	other	other
+R	et	one	other	other
+R	et	other	one	other
+R	et	other	other	other
+R	eu	one	other	other
+R	eu	other	one	other
+R	eu	other	other	other
+R	fa	one	one	other
+R	fa	one	other	other
+R	fa	other	one	one
+R	fa	other	other	other
+R	fi	one	other	other
+R	fi	other	one	other
+R	fi	other	other	other
+R	fil	one	one	one
+R	fil	one	other	other
+R	fil	other	one	one
+R	fil	other	other	other
+R	fr	one	one	one
+R	fr	one	other	other
+R	fr	other	other	other
+R	ga	few	few	few
+R	ga	few	many	many
+R	ga	few	other	other
+R	ga	many	many	many
+R	ga	many	other	other
+R	ga	one	few	few
+R	ga	one	many	many
+R	ga	one	other	other
+R	ga	one	two	two
+R	ga	other	few	few
+R	ga	other	many	many
+R	ga	other	one	one
+R	ga	other	other	other
+R	ga	other	two	two
+R	ga	two	few	few
+R	ga	two	many	many
+R	ga	two	other	other
+R	gl	one	other	other
+R	gl	other	one	one
+R	gl	other	other	other
+R	gsw	one	other	other
+R	gsw	other	one	one
+R	gsw	other	other	other
+R	gu	one	one	one
+R	gu	one	other	other
+R	gu	other	other	other
+R	he	one	other	other
+R	he	one	two	other
+R	he	other	one	other
+R	he	other	other	other
+R	he	other	two	other
+R	he	two	other	other
+R	hi	one	one	one
+R	hi	one	other	other
+R	hi	other	other	other
+R	hr	few	few	few
+R	hr	few	one	one
+R	hr	few	other	other
+R	hr	one	few	few
+R	hr	one	one	one
+R	hr	one	other	other
+R	hr	other	few	few
+R	hr	other	one	one
+R	hr	other	other	other
+R	hu	one	other	other
+R	hu	other	one	one
+R	hu	other	other	other
+R	hy	one	one	one
+R	hy	one	other	other
+R	hy	other	other	other
+R	ia	one	other	other
+R	ia	other	one	other
+R	ia	other	other	other
+R	id	other	other	other
+R	io	one	other	other
+R	io	other	one	other
+R	io	other	other	other
+R	is	one	one	one
+R	is	one	other	other
+R	is	other	one	one
+R	is	other	other	other
+R	it	one	other	other
+R	it	other	one	one
+R	it	other	other	other
+R	ja	other	other	other
+R	ka	one	other	one
+R	ka	other	one	other
+R	ka	other	other	other
+R	kk	one	other	other
+R	kk	other	one	one
+R	kk	other	other	other
+R	km	other	other	other
+R	kn	one	one	one
+R	kn	one	other	other
+R	kn	other	other	other
+R	ko	other	other	other
+R	ky	one	other	other
+R	ky	other	one	one
+R	ky	other	other	other
+R	lij	one	other	other
+R	lij	other	one	one
+R	lij	other	other	other
+R	lo	other	other	other
+R	lt	few	few	few
+R	lt	few	many	many
+R	lt	few	one	one
+R	lt	few	other	other
+R	lt	many	few	few
+R	lt	many	many	many
+R	lt	many	one	one
+R	lt	many	other	other
+R	lt	one	few	few
+R	lt	one	many	many
+R	lt	one	one	one
+R	lt	one	other	other
+R	lt	other	few	few
+R	lt	other	many	many
+R	lt	other	one	one
+R	lt	other	other	other
+R	lv	one	one	one
+R	lv	one	other	other
+R	lv	one	zero	other
+R	lv	other	one	one
+R	lv	other	other	other
+R	lv	other	zero	other
+R	lv	zero	one	one
+R	lv	zero	other	other
+R	lv	zero	zero	other
+R	mk	one	one	other
+R	mk	one	other	other
+R	mk	other	one	other
+R	mk	other	other	other
+R	ml	one	other	other
+R	ml	other	one	one
+R	ml	other	other	other
+R	mn	one	other	other
+R	mn	other	one	one
+R	mn	other	other	other
+R	mr	one	one	one
+R	mr	one	other	other
+R	mr	other	other	other
+R	ms	other	other	other
+R	my	other	other	other
+R	nb	one	other	other
+R	nb	other	one	other
+R	nb	other	other	other
+R	ne	one	other	other
+R	ne	other	one	one
+R	ne	other	other	other
+R	nl	one	other	other
+R	nl	other	one	one
+R	nl	other	other	other
+R	no	one	other	other
+R	no	other	one	other
+R	no	other	other	other
+R	or	one	one	other
+R	or	one	other	other
+R	or	other	one	one
+R	or	other	other	other
+R	pa	one	one	one
+R	pa	one	other	other
+R	pa	other	one	one
+R	pa	other	other	other
+R	pcm	one	other	other
+R	pcm	other	one	other
+R	pcm	other	other	other
+R	pl	few	few	few
+R	pl	few	many	many
+R	pl	few	other	other
+R	pl	many	few	few
+R	pl	many	many	many
+R	pl	many	one	one
+R	pl	many	other	other
+R	pl	one	few	few
+R	pl	one	many	many
+R	pl	one	other	other
+R	pl	other	few	few
+R	pl	other	many	many
+R	pl	other	one	one
+R	pl	other	other	other
+R	ps	one	one	one
+R	ps	one	other	other
+R	ps	other	other	other
+R	pt	one	one	one
+R	pt	one	other	other
+R	pt	other	other	other
+R	ro	few	few	few
+R	ro	few	one	few
+R	ro	few	other	other
+R	ro	one	few	few
+R	ro	one	other	other
+R	ro	other	few	few
+R	ro	other	other	other
+R	ru	few	few	few
+R	ru	few	many	many
+R	ru	few	one	one
+R	ru	few	other	other
+R	ru	many	few	few
+R	ru	many	many	many
+R	ru	many	one	one
+R	ru	many	other	other
+R	ru	one	few	few
+R	ru	one	many	many
+R	ru	one	one	one
+R	ru	one	other	other
+R	ru	other	few	few
+R	ru	other	many	many
+R	ru	other	one	one
+R	ru	other	other	other
+R	sc	one	other	other
+R	sc	other	one	one
+R	sc	other	other	other
+R	scn	one	other	other
+R	scn	other	one	one
+R	scn	other	other	other
+R	sd	one	one	other
+R	sd	one	other	other
+R	sd	other	one	one
+R	sd	other	other	other
+R	si	one	one	one
+R	si	one	other	other
+R	si	other	one	other
+R	si	other	other	other
+R	sk	few	few	few
+R	sk	few	many	many
+R	sk	few	other	other
+R	sk	many	few	few
+R	sk	many	many	many
+R	sk	many	one	one
+R	sk	many	other	other
+R	sk	one	few	few
+R	sk	one	many	many
+R	sk	one	other	other
+R	sk	other	few	few
+R	sk	other	many	many
+R	sk	other	one	one
+R	sk	other	other	other
+R	sl	few	few	few
+R	sl	few	one	few
+R	sl	few	other	other
+R	sl	few	two	two
+R	sl	one	few	few
+R	sl	one	one	few
+R	sl	one	other	other
+R	sl	one	two	two
+R	sl	other	few	few
+R	sl	other	one	few
+R	sl	other	other	other
+R	sl	other	two	two
+R	sl	two	few	few
+R	sl	two	one	few
+R	sl	two	other	other
+R	sl	two	two	two
+R	sq	one	other	other
+R	sq	other	one	one
+R	sq	other	other	other
+R	sr	few	few	few
+R	sr	few	one	one
+R	sr	few	other	other
+R	sr	one	few	few
+R	sr	one	one	one
+R	sr	one	other	other
+R	sr	other	few	few
+R	sr	other	one	one
+R	sr	other	other	other
+R	sv	one	other	other
+R	sv	other	one	other
+R	sv	other	other	other
+R	sw	one	other	other
+R	sw	other	one	one
+R	sw	other	other	other
+R	ta	one	other	other
+R	ta	other	one	one
+R	ta	other	other	other
+R	te	one	other	other
+R	te	other	one	one
+R	te	other	other	other
+R	th	other	other	other
+R	tk	one	other	other
+R	tk	other	one	one
+R	tk	other	other	other
+R	tr	one	other	other
+R	tr	other	one	one
+R	tr	other	other	other
+R	ug	one	other	other
+R	ug	other	one	one
+R	ug	other	other	other
+R	uk	few	few	few
+R	uk	few	many	many
+R	uk	few	one	one
+R	uk	few	other	other
+R	uk	many	few	few
+R	uk	many	many	many
+R	uk	many	one	one
+R	uk	many	other	other
+R	uk	one	few	few
+R	uk	one	many	many
+R	uk	one	one	one
+R	uk	one	other	other
+R	uk	other	few	few
+R	uk	other	many	many
+R	uk	other	one	one
+R	uk	other	other	other
+R	ur	one	other	other
+R	ur	other	one	other
+R	ur	other	other	other
+R	uz	one	other	other
+R	uz	other	one	one
+R	uz	other	other	other
+R	vi	other	other	other
+R	yue	other	other	other
+R	zh	other	other	other
+R	zu	one	one	one
+R	zu	one	other	other
+R	zu	other	other	other
+C	af	short	3	3
+C	af	short	4	3
+C	af	short	5	3
+C	af	short	6	6
+C	af	short	7	6
+C	af	short	8	6
+C	af	short	9	9
+C	af	short	10	9
+C	af	short	11	9
+C	af	short	12	12
+C	af	short	13	12
+C	af	short	14	12
+C	af	long	3	3
+C	af	long	4	3
+C	af	long	5	3
+C	af	long	6	6
+C	af	long	7	6
+C	af	long	8	6
+C	af	long	9	9
+C	af	long	10	9
+C	af	long	11	9
+C	af	long	12	12
+C	af	long	13	12
+C	af	long	14	12
+C	ak	short	3	3
+C	ak	short	4	3
+C	ak	short	5	3
+C	ak	short	6	6
+C	ak	short	7	6
+C	ak	short	8	6
+C	ak	short	9	9
+C	ak	short	10	9
+C	ak	short	11	9
+C	ak	short	12	12
+C	ak	short	13	12
+C	ak	short	14	12
+C	ak	long	3	3
+C	ak	long	4	3
+C	ak	long	5	3
+C	ak	long	6	6
+C	ak	long	7	6
+C	ak	long	8	6
+C	ak	long	9	9
+C	ak	long	10	9
+C	ak	long	11	9
+C	ak	long	12	12
+C	ak	long	13	12
+C	ak	long	14	12
+C	am	short	3	3
+C	am	short	4	3
+C	am	short	5	3
+C	am	short	6	6
+C	am	short	7	6
+C	am	short	8	6
+C	am	short	9	9
+C	am	short	10	9
+C	am	short	11	9
+C	am	short	12	12
+C	am	short	13	12
+C	am	short	14	12
+C	am	long	3	3
+C	am	long	4	3
+C	am	long	5	3
+C	am	long	6	6
+C	am	long	7	6
+C	am	long	8	6
+C	am	long	9	9
+C	am	long	10	9
+C	am	long	11	9
+C	am	long	12	12
+C	am	long	13	12
+C	am	long	14	12
+C	an	short	3	3
+C	an	short	4	3
+C	an	short	5	3
+C	an	short	6	6
+C	an	short	7	6
+C	an	short	8	6
+C	an	short	9	9
+C	an	short	10	9
+C	an	short	11	9
+C	an	short	12	12
+C	an	short	13	12
+C	an	short	14	12
+C	an	long	3	3
+C	an	long	4	3
+C	an	long	5	3
+C	an	long	6	6
+C	an	long	7	6
+C	an	long	8	6
+C	an	long	9	9
+C	an	long	10	9
+C	an	long	11	9
+C	an	long	12	12
+C	an	long	13	12
+C	an	long	14	12
+C	ar	short	3	3
+C	ar	short	4	3
+C	ar	short	5	3
+C	ar	short	6	6
+C	ar	short	7	6
+C	ar	short	8	6
+C	ar	short	9	9
+C	ar	short	10	9
+C	ar	short	11	9
+C	ar	short	12	12
+C	ar	short	13	12
+C	ar	short	14	12
+C	ar	long	3	3
+C	ar	long	4	3
+C	ar	long	5	3
+C	ar	long	6	6
+C	ar	long	7	6
+C	ar	long	8	6
+C	ar	long	9	9
+C	ar	long	10	9
+C	ar	long	11	9
+C	ar	long	12	12
+C	ar	long	13	12
+C	ar	long	14	12
+C	as	short	3	3
+C	as	short	4	3
+C	as	short	5	5
+C	as	short	6	6
+C	as	short	7	6
+C	as	short	8	8
+C	as	short	9	9
+C	as	short	10	9
+C	as	short	11	9
+C	as	short	12	12
+C	as	short	13	12
+C	as	short	14	12
+C	as	long	3	3
+C	as	long	4	3
+C	as	long	5	5
+C	as	long	6	6
+C	as	long	7	6
+C	as	long	8	6
+C	as	long	9	9
+C	as	long	10	9
+C	as	long	11	9
+C	as	long	12	12
+C	as	long	13	12
+C	as	long	14	12
+C	asa	short	3	3
+C	asa	short	4	3
+C	asa	short	5	3
+C	asa	short	6	6
+C	asa	short	7	6
+C	asa	short	8	6
+C	asa	short	9	9
+C	asa	short	10	9
+C	asa	short	11	9
+C	asa	short	12	12
+C	asa	short	13	12
+C	asa	short	14	12
+C	asa	long	3	3
+C	asa	long	4	3
+C	asa	long	5	3
+C	asa	long	6	6
+C	asa	long	7	6
+C	asa	long	8	6
+C	asa	long	9	9
+C	asa	long	10	9
+C	asa	long	11	9
+C	asa	long	12	12
+C	asa	long	13	12
+C	asa	long	14	12
+C	ast	short	3	3
+C	ast	short	4	3
+C	ast	short	5	3
+C	ast	short	6	6
+C	ast	short	7	6
+C	ast	short	8	6
+C	ast	short	9	9
+C	ast	short	10	9
+C	ast	short	11	9
+C	ast	short	12	12
+C	ast	short	13	12
+C	ast	short	14	12
+C	ast	long	3	3
+C	ast	long	4	3
+C	ast	long	5	3
+C	ast	long	6	6
+C	ast	long	7	6
+C	ast	long	8	6
+C	ast	long	9	9
+C	ast	long	10	9
+C	ast	long	11	9
+C	ast	long	12	12
+C	ast	long	13	12
+C	ast	long	14	12
+C	az	short	3	3
+C	az	short	4	3
+C	az	short	5	3
+C	az	short	6	6
+C	az	short	7	6
+C	az	short	8	6
+C	az	short	9	9
+C	az	short	10	9
+C	az	short	11	9
+C	az	short	12	12
+C	az	short	13	12
+C	az	short	14	12
+C	az	long	3	3
+C	az	long	4	3
+C	az	long	5	3
+C	az	long	6	6
+C	az	long	7	6
+C	az	long	8	6
+C	az	long	9	9
+C	az	long	10	9
+C	az	long	11	9
+C	az	long	12	12
+C	az	long	13	12
+C	az	long	14	12
+C	bal	short	3	3
+C	bal	short	4	3
+C	bal	short	5	3
+C	bal	short	6	6
+C	bal	short	7	6
+C	bal	short	8	6
+C	bal	short	9	9
+C	bal	short	10	9
+C	bal	short	11	9
+C	bal	short	12	12
+C	bal	short	13	12
+C	bal	short	14	12
+C	bal	long	3	3
+C	bal	long	4	3
+C	bal	long	5	3
+C	bal	long	6	6
+C	bal	long	7	6
+C	bal	long	8	6
+C	bal	long	9	9
+C	bal	long	10	9
+C	bal	long	11	9
+C	bal	long	12	12
+C	bal	long	13	12
+C	bal	long	14	12
+C	be	short	3	3
+C	be	short	4	3
+C	be	short	5	3
+C	be	short	6	6
+C	be	short	7	6
+C	be	short	8	6
+C	be	short	9	9
+C	be	short	10	9
+C	be	short	11	9
+C	be	short	12	12
+C	be	short	13	12
+C	be	short	14	12
+C	be	long	3	3
+C	be	long	4	3
+C	be	long	5	3
+C	be	long	6	6
+C	be	long	7	6
+C	be	long	8	6
+C	be	long	9	9
+C	be	long	10	9
+C	be	long	11	9
+C	be	long	12	12
+C	be	long	13	12
+C	be	long	14	12
+C	bem	short	3	3
+C	bem	short	4	3
+C	bem	short	5	3
+C	bem	short	6	6
+C	bem	short	7	6
+C	bem	short	8	6
+C	bem	short	9	9
+C	bem	short	10	9
+C	bem	short	11	9
+C	bem	short	12	12
+C	bem	short	13	12
+C	bem	short	14	12
+C	bem	long	3	3
+C	bem	long	4	3
+C	bem	long	5	3
+C	bem	long	6	6
+C	bem	long	7	6
+C	bem	long	8	6
+C	bem	long	9	9
+C	bem	long	10	9
+C	bem	long	11	9
+C	bem	long	12	12
+C	bem	long	13	12
+C	bem	long	14	12
+C	bez	short	3	3
+C	bez	short	4	3
+C	bez	short	5	3
+C	bez	short	6	6
+C	bez	short	7	6
+C	bez	short	8	6
+C	bez	short	9	9
+C	bez	short	10	9
+C	bez	short	11	9
+C	bez	short	12	12
+C	bez	short	13	12
+C	bez	short	14	12
+C	bez	long	3	3
+C	bez	long	4	3
+C	bez	long	5	3
+C	bez	long	6	6
+C	bez	long	7	6
+C	bez	long	8	6
+C	bez	long	9	9
+C	bez	long	10	9
+C	bez	long	11	9
+C	bez	long	12	12
+C	bez	long	13	12
+C	bez	long	14	12
+C	bg	short	3	3
+C	bg	short	4	3
+C	bg	short	5	3
+C	bg	short	6	6
+C	bg	short	7	6
+C	bg	short	8	6
+C	bg	short	9	9
+C	bg	short	10	9
+C	bg	short	11	9
+C	bg	short	12	12
+C	bg	short	13	12
+C	bg	short	14	12
+C	bg	long	3	3
+C	bg	long	4	3
+C	bg	long	5	3
+C	bg	long	6	6
+C	bg	long	7	6
+C	bg	long	8	6
+C	bg	long	9	9
+C	bg	long	10	9
+C	bg	long	11	9
+C	bg	long	12	12
+C	bg	long	13	12
+C	bg	long	14	12
+C	bho	short	3	3
+C	bho	short	4	3
+C	bho	short	5	3
+C	bho	short	6	6
+C	bho	short	7	6
+C	bho	short	8	6
+C	bho	short	9	9
+C	bho	short	10	9
+C	bho	short	11	9
+C	bho	short	12	12
+C	bho	short	13	12
+C	bho	short	14	12
+C	bho	long	3	3
+C	bho	long	4	3
+C	bho	long	5	3
+C	bho	long	6	6
+C	bho	long	7	6
+C	bho	long	8	6
+C	bho	long	9	9
+C	bho	long	10	9
+C	bho	long	11	9
+C	bho	long	12	12
+C	bho	long	13	12
+C	bho	long	14	12
+C	blo	short	3	3
+C	blo	short	4	3
+C	blo	short	5	3
+C	blo	short	6	6
+C	blo	short	7	6
+C	blo	short	8	6
+C	blo	short	9	9
+C	blo	short	10	9
+C	blo	short	11	9
+C	blo	short	12	12
+C	blo	short	13	12
+C	blo	short	14	12
+C	blo	long	3	3
+C	blo	long	4	3
+C	blo	long	5	3
+C	blo	long	6	6
+C	blo	long	7	6
+C	blo	long	8	6
+C	blo	long	9	9
+C	blo	long	10	9
+C	blo	long	11	9
+C	blo	long	12	12
+C	blo	long	13	12
+C	blo	long	14	12
+C	bm	short	3	3
+C	bm	short	4	3
+C	bm	short	5	3
+C	bm	short	6	6
+C	bm	short	7	6
+C	bm	short	8	6
+C	bm	short	9	9
+C	bm	short	10	9
+C	bm	short	11	9
+C	bm	short	12	12
+C	bm	short	13	12
+C	bm	short	14	12
+C	bm	long	3	3
+C	bm	long	4	3
+C	bm	long	5	3
+C	bm	long	6	6
+C	bm	long	7	6
+C	bm	long	8	6
+C	bm	long	9	9
+C	bm	long	10	9
+C	bm	long	11	9
+C	bm	long	12	12
+C	bm	long	13	12
+C	bm	long	14	12
+C	bn	short	3	3
+C	bn	short	4	3
+C	bn	short	5	5
+C	bn	short	6	5
+C	bn	short	7	7
+C	bn	short	8	7
+C	bn	short	9	7
+C	bn	short	10	10
+C	bn	short	11	11
+C	bn	short	12	12
+C	bn	short	13	12
+C	bn	short	14	12
+C	bn	long	3	3
+C	bn	long	4	3
+C	bn	long	5	5
+C	bn	long	6	5
+C	bn	long	7	7
+C	bn	long	8	7
+C	bn	long	9	7
+C	bn	long	10	7
+C	bn	long	11	7
+C	bn	long	12	12
+C	bn	long	13	12
+C	bn	long	14	12
+C	bo	short	3	3
+C	bo	short	4	3
+C	bo	short	5	3
+C	bo	short	6	6
+C	bo	short	7	6
+C	bo	short	8	6
+C	bo	short	9	9
+C	bo	short	10	9
+C	bo	short	11	9
+C	bo	short	12	12
+C	bo	short	13	12
+C	bo	short	14	12
+C	bo	long	3	3
+C	bo	long	4	3
+C	bo	long	5	3
+C	bo	long	6	6
+C	bo	long	7	6
+C	bo	long	8	6
+C	bo	long	9	9
+C	bo	long	10	9
+C	bo	long	11	9
+C	bo	long	12	12
+C	bo	long	13	12
+C	bo	long	14	12
+C	br	short	3	3
+C	br	short	4	3
+C	br	short	5	3
+C	br	short	6	6
+C	br	short	7	6
+C	br	short	8	6
+C	br	short	9	9
+C	br	short	10	9
+C	br	short	11	9
+C	br	short	12	12
+C	br	short	13	12
+C	br	short	14	12
+C	br	long	3	3
+C	br	long	4	3
+C	br	long	5	3
+C	br	long	6	6
+C	br	long	7	6
+C	br	long	8	6
+C	br	long	9	9
+C	br	long	10	9
+C	br	long	11	9
+C	br	long	12	12
+C	br	long	13	12
+C	br	long	14	12
+C	brx	short	3	3
+C	brx	short	4	3
+C	brx	short	5	3
+C	brx	short	6	6
+C	brx	short	7	6
+C	brx	short	8	6
+C	brx	short	9	9
+C	brx	short	10	9
+C	brx	short	11	9
+C	brx	short	12	12
+C	brx	short	13	12
+C	brx	short	14	12
+C	brx	long	3	3
+C	brx	long	4	3
+C	brx	long	5	3
+C	brx	long	6	6
+C	brx	long	7	6
+C	brx	long	8	6
+C	brx	long	9	9
+C	brx	long	10	9
+C	brx	long	11	9
+C	brx	long	12	12
+C	brx	long	13	12
+C	brx	long	14	12
+C	bs	short	3	3
+C	bs	short	4	3
+C	bs	short	5	3
+C	bs	short	6	6
+C	bs	short	7	6
+C	bs	short	8	6
+C	bs	short	9	9
+C	bs	short	10	9
+C	bs	short	11	9
+C	bs	short	12	12
+C	bs	short	13	12
+C	bs	short	14	12
+C	bs	long	3	3
+C	bs	long	4	3
+C	bs	long	5	3
+C	bs	long	6	6
+C	bs	long	7	6
+C	bs	long	8	6
+C	bs	long	9	9
+C	bs	long	10	9
+C	bs	long	11	9
+C	bs	long	12	12
+C	bs	long	13	12
+C	bs	long	14	12
+C	ca	short	3	3
+C	ca	short	4	3
+C	ca	short	5	3
+C	ca	short	6	6
+C	ca	short	7	6
+C	ca	short	8	6
+C	ca	short	9	6
+C	ca	short	10	9
+C	ca	short	11	9
+C	ca	short	12	12
+C	ca	short	13	12
+C	ca	short	14	12
+C	ca	long	3	3
+C	ca	long	4	3
+C	ca	long	5	3
+C	ca	long	6	6
+C	ca	long	7	6
+C	ca	long	8	6
+C	ca	long	9	9
+C	ca	long	10	9
+C	ca	long	11	9
+C	ca	long	12	12
+C	ca	long	13	12
+C	ca	long	14	12
+C	ce	short	3	3
+C	ce	short	4	3
+C	ce	short	5	3
+C	ce	short	6	6
+C	ce	short	7	6
+C	ce	short	8	6
+C	ce	short	9	9
+C	ce	short	10	9
+C	ce	short	11	9
+C	ce	short	12	12
+C	ce	short	13	12
+C	ce	short	14	12
+C	ce	long	3	3
+C	ce	long	4	3
+C	ce	long	5	3
+C	ce	long	6	6
+C	ce	long	7	6
+C	ce	long	8	6
+C	ce	long	9	9
+C	ce	long	10	9
+C	ce	long	11	9
+C	ce	long	12	12
+C	ce	long	13	12
+C	ce	long	14	12
+C	ceb	short	3	3
+C	ceb	short	4	3
+C	ceb	short	5	3
+C	ceb	short	6	6
+C	ceb	short	7	6
+C	ceb	short	8	6
+C	ceb	short	9	9
+C	ceb	short	10	9
+C	ceb	short	11	9
+C	ceb	short	12	12
+C	ceb	short	13	12
+C	ceb	short	14	12
+C	ceb	long	3	3
+C	ceb	long	4	3
+C	ceb	long	5	3
+C	ceb	long	6	6
+C	ceb	long	7	6
+C	ceb	long	8	6
+C	ceb	long	9	9
+C	ceb	long	10	9
+C	ceb	long	11	9
+C	ceb	long	12	12
+C	ceb	long	13	12
+C	ceb	long	14	12
+C	cgg	short	3	3
+C	cgg	short	4	3
+C	cgg	short	5	3
+C	cgg	short	6	6
+C	cgg	short	7	6
+C	cgg	short	8	6
+C	cgg	short	9	9
+C	cgg	short	10	9
+C	cgg	short	11	9
+C	cgg	short	12	12
+C	cgg	short	13	12
+C	cgg	short	14	12
+C	cgg	long	3	3
+C	cgg	long	4	3
+C	cgg	long	5	3
+C	cgg	long	6	6
+C	cgg	long	7	6
+C	cgg	long	8	6
+C	cgg	long	9	9
+C	cgg	long	10	9
+C	cgg	long	11	9
+C	cgg	long	12	12
+C	cgg	long	13	12
+C	cgg	long	14	12
+C	chr	short	3	3
+C	chr	short	4	3
+C	chr	short	5	3
+C	chr	short	6	6
+C	chr	short	7	6
+C	chr	short	8	6
+C	chr	short	9	9
+C	chr	short	10	9
+C	chr	short	11	9
+C	chr	short	12	12
+C	chr	short	13	12
+C	chr	short	14	12
+C	chr	long	3	3
+C	chr	long	4	3
+C	chr	long	5	3
+C	chr	long	6	6
+C	chr	long	7	6
+C	chr	long	8	6
+C	chr	long	9	9
+C	chr	long	10	9
+C	chr	long	11	9
+C	chr	long	12	12
+C	chr	long	13	12
+C	chr	long	14	12
+C	ckb	short	3	3
+C	ckb	short	4	3
+C	ckb	short	5	3
+C	ckb	short	6	6
+C	ckb	short	7	6
+C	ckb	short	8	6
+C	ckb	short	9	9
+C	ckb	short	10	9
+C	ckb	short	11	9
+C	ckb	short	12	12
+C	ckb	short	13	12
+C	ckb	short	14	12
+C	ckb	long	3	3
+C	ckb	long	4	3
+C	ckb	long	5	3
+C	ckb	long	6	6
+C	ckb	long	7	6
+C	ckb	long	8	6
+C	ckb	long	9	9
+C	ckb	long	10	9
+C	ckb	long	11	9
+C	ckb	long	12	12
+C	ckb	long	13	12
+C	ckb	long	14	12
+C	cs	short	3	3
+C	cs	short	4	3
+C	cs	short	5	3
+C	cs	short	6	6
+C	cs	short	7	6
+C	cs	short	8	6
+C	cs	short	9	9
+C	cs	short	10	9
+C	cs	short	11	9
+C	cs	short	12	12
+C	cs	short	13	12
+C	cs	short	14	12
+C	cs	long	3	3
+C	cs	long	4	3
+C	cs	long	5	3
+C	cs	long	6	6
+C	cs	long	7	6
+C	cs	long	8	6
+C	cs	long	9	9
+C	cs	long	10	9
+C	cs	long	11	9
+C	cs	long	12	12
+C	cs	long	13	12
+C	cs	long	14	12
+C	csw	short	3	3
+C	csw	short	4	3
+C	csw	short	5	3
+C	csw	short	6	6
+C	csw	short	7	6
+C	csw	short	8	6
+C	csw	short	9	9
+C	csw	short	10	9
+C	csw	short	11	9
+C	csw	short	12	12
+C	csw	short	13	12
+C	csw	short	14	12
+C	csw	long	3	3
+C	csw	long	4	3
+C	csw	long	5	3
+C	csw	long	6	6
+C	csw	long	7	6
+C	csw	long	8	6
+C	csw	long	9	9
+C	csw	long	10	9
+C	csw	long	11	9
+C	csw	long	12	12
+C	csw	long	13	12
+C	csw	long	14	12
+C	cv	short	3	3
+C	cv	short	4	3
+C	cv	short	5	3
+C	cv	short	6	6
+C	cv	short	7	6
+C	cv	short	8	6
+C	cv	short	9	9
+C	cv	short	10	9
+C	cv	short	11	9
+C	cv	short	12	12
+C	cv	short	13	12
+C	cv	short	14	12
+C	cv	long	3	3
+C	cv	long	4	3
+C	cv	long	5	3
+C	cv	long	6	6
+C	cv	long	7	6
+C	cv	long	8	6
+C	cv	long	9	9
+C	cv	long	10	9
+C	cv	long	11	9
+C	cv	long	12	12
+C	cv	long	13	12
+C	cv	long	14	12
+C	cy	short	3	3
+C	cy	short	4	3
+C	cy	short	5	3
+C	cy	short	6	6
+C	cy	short	7	6
+C	cy	short	8	6
+C	cy	short	9	9
+C	cy	short	10	9
+C	cy	short	11	9
+C	cy	short	12	12
+C	cy	short	13	12
+C	cy	short	14	12
+C	cy	long	3	3
+C	cy	long	4	3
+C	cy	long	5	3
+C	cy	long	6	6
+C	cy	long	7	6
+C	cy	long	8	6
+C	cy	long	9	9
+C	cy	long	10	9
+C	cy	long	11	9
+C	cy	long	12	12
+C	cy	long	13	12
+C	cy	long	14	12
+C	da	short	3	3
+C	da	short	4	3
+C	da	short	5	3
+C	da	short	6	6
+C	da	short	7	6
+C	da	short	8	6
+C	da	short	9	9
+C	da	short	10	9
+C	da	short	11	9
+C	da	short	12	12
+C	da	short	13	12
+C	da	short	14	12
+C	da	long	3	3
+C	da	long	4	3
+C	da	long	5	3
+C	da	long	6	6
+C	da	long	7	6
+C	da	long	8	6
+C	da	long	9	9
+C	da	long	10	9
+C	da	long	11	9
+C	da	long	12	12
+C	da	long	13	12
+C	da	long	14	12
+C	de	short	3	0
+C	de	short	4	0
+C	de	short	5	0
+C	de	short	6	6
+C	de	short	7	6
+C	de	short	8	6
+C	de	short	9	9
+C	de	short	10	9
+C	de	short	11	9
+C	de	short	12	12
+C	de	short	13	12
+C	de	short	14	12
+C	de	long	3	3
+C	de	long	4	3
+C	de	long	5	3
+C	de	long	6	6
+C	de	long	7	6
+C	de	long	8	6
+C	de	long	9	9
+C	de	long	10	9
+C	de	long	11	9
+C	de	long	12	12
+C	de	long	13	12
+C	de	long	14	12
+C	doi	short	3	3
+C	doi	short	4	3
+C	doi	short	5	3
+C	doi	short	6	6
+C	doi	short	7	6
+C	doi	short	8	6
+C	doi	short	9	9
+C	doi	short	10	9
+C	doi	short	11	9
+C	doi	short	12	12
+C	doi	short	13	12
+C	doi	short	14	12
+C	doi	long	3	3
+C	doi	long	4	3
+C	doi	long	5	3
+C	doi	long	6	6
+C	doi	long	7	6
+C	doi	long	8	6
+C	doi	long	9	9
+C	doi	long	10	9
+C	doi	long	11	9
+C	doi	long	12	12
+C	doi	long	13	12
+C	doi	long	14	12
+C	dsb	short	3	3
+C	dsb	short	4	3
+C	dsb	short	5	3
+C	dsb	short	6	6
+C	dsb	short	7	6
+C	dsb	short	8	6
+C	dsb	short	9	9
+C	dsb	short	10	9
+C	dsb	short	11	9
+C	dsb	short	12	12
+C	dsb	short	13	12
+C	dsb	short	14	12
+C	dsb	long	3	3
+C	dsb	long	4	3
+C	dsb	long	5	3
+C	dsb	long	6	6
+C	dsb	long	7	6
+C	dsb	long	8	6
+C	dsb	long	9	9
+C	dsb	long	10	9
+C	dsb	long	11	9
+C	dsb	long	12	12
+C	dsb	long	13	12
+C	dsb	long	14	12
+C	dv	short	3	3
+C	dv	short	4	3
+C	dv	short	5	3
+C	dv	short	6	6
+C	dv	short	7	6
+C	dv	short	8	6
+C	dv	short	9	9
+C	dv	short	10	9
+C	dv	short	11	9
+C	dv	short	12	12
+C	dv	short	13	12
+C	dv	short	14	12
+C	dv	long	3	3
+C	dv	long	4	3
+C	dv	long	5	3
+C	dv	long	6	6
+C	dv	long	7	6
+C	dv	long	8	6
+C	dv	long	9	9
+C	dv	long	10	9
+C	dv	long	11	9
+C	dv	long	12	12
+C	dv	long	13	12
+C	dv	long	14	12
+C	dz	short	3	3
+C	dz	short	4	3
+C	dz	short	5	3
+C	dz	short	6	6
+C	dz	short	7	6
+C	dz	short	8	6
+C	dz	short	9	9
+C	dz	short	10	9
+C	dz	short	11	9
+C	dz	short	12	12
+C	dz	short	13	12
+C	dz	short	14	12
+C	dz	long	3	3
+C	dz	long	4	4
+C	dz	long	5	5
+C	dz	long	6	6
+C	dz	long	7	7
+C	dz	long	8	8
+C	dz	long	9	8
+C	dz	long	10	10
+C	dz	long	11	11
+C	dz	long	12	12
+C	dz	long	13	13
+C	dz	long	14	14
+C	ee	short	3	3
+C	ee	short	4	3
+C	ee	short	5	3
+C	ee	short	6	6
+C	ee	short	7	6
+C	ee	short	8	6
+C	ee	short	9	9
+C	ee	short	10	9
+C	ee	short	11	9
+C	ee	short	12	12
+C	ee	short	13	12
+C	ee	short	14	12
+C	ee	long	3	3
+C	ee	long	4	3
+C	ee	long	5	3
+C	ee	long	6	6
+C	ee	long	7	6
+C	ee	long	8	6
+C	ee	long	9	9
+C	ee	long	10	9
+C	ee	long	11	9
+C	ee	long	12	12
+C	ee	long	13	12
+C	ee	long	14	12
+C	el	short	3	3
+C	el	short	4	3
+C	el	short	5	3
+C	el	short	6	6
+C	el	short	7	6
+C	el	short	8	6
+C	el	short	9	9
+C	el	short	10	9
+C	el	short	11	9
+C	el	short	12	12
+C	el	short	13	12
+C	el	short	14	12
+C	el	long	3	3
+C	el	long	4	3
+C	el	long	5	3
+C	el	long	6	6
+C	el	long	7	6
+C	el	long	8	6
+C	el	long	9	9
+C	el	long	10	9
+C	el	long	11	9
+C	el	long	12	12
+C	el	long	13	12
+C	el	long	14	12
+C	en	short	3	3
+C	en	short	4	3
+C	en	short	5	3
+C	en	short	6	6
+C	en	short	7	6
+C	en	short	8	6
+C	en	short	9	9
+C	en	short	10	9
+C	en	short	11	9
+C	en	short	12	12
+C	en	short	13	12
+C	en	short	14	12
+C	en	long	3	3
+C	en	long	4	3
+C	en	long	5	3
+C	en	long	6	6
+C	en	long	7	6
+C	en	long	8	6
+C	en	long	9	9
+C	en	long	10	9
+C	en	long	11	9
+C	en	long	12	12
+C	en	long	13	12
+C	en	long	14	12
+C	eo	short	3	3
+C	eo	short	4	3
+C	eo	short	5	3
+C	eo	short	6	6
+C	eo	short	7	6
+C	eo	short	8	6
+C	eo	short	9	9
+C	eo	short	10	9
+C	eo	short	11	9
+C	eo	short	12	12
+C	eo	short	13	12
+C	eo	short	14	12
+C	eo	long	3	3
+C	eo	long	4	3
+C	eo	long	5	3
+C	eo	long	6	6
+C	eo	long	7	6
+C	eo	long	8	6
+C	eo	long	9	9
+C	eo	long	10	9
+C	eo	long	11	9
+C	eo	long	12	12
+C	eo	long	13	12
+C	eo	long	14	12
+C	es	short	3	3
+C	es	short	4	3
+C	es	short	5	3
+C	es	short	6	6
+C	es	short	7	6
+C	es	short	8	6
+C	es	short	9	6
+C	es	short	10	9
+C	es	short	11	9
+C	es	short	12	12
+C	es	short	13	12
+C	es	short	14	12
+C	es	long	3	3
+C	es	long	4	3
+C	es	long	5	3
+C	es	long	6	6
+C	es	long	7	6
+C	es	long	8	6
+C	es	long	9	9
+C	es	long	10	9
+C	es	long	11	9
+C	es	long	12	12
+C	es	long	13	12
+C	es	long	14	12
+C	et	short	3	3
+C	et	short	4	3
+C	et	short	5	3
+C	et	short	6	6
+C	et	short	7	6
+C	et	short	8	6
+C	et	short	9	9
+C	et	short	10	9
+C	et	short	11	9
+C	et	short	12	12
+C	et	short	13	12
+C	et	short	14	12
+C	et	long	3	3
+C	et	long	4	3
+C	et	long	5	3
+C	et	long	6	6
+C	et	long	7	6
+C	et	long	8	6
+C	et	long	9	9
+C	et	long	10	9
+C	et	long	11	9
+C	et	long	12	12
+C	et	long	13	12
+C	et	long	14	12
+C	eu	short	3	0
+C	eu	short	4	0
+C	eu	short	5	0
+C	eu	short	6	6
+C	eu	short	7	6
+C	eu	short	8	6
+C	eu	short	9	6
+C	eu	short	10	6
+C	eu	short	11	6
+C	eu	short	12	12
+C	eu	short	13	12
+C	eu	short	14	12
+C	eu	long	3	0
+C	eu	long	4	0
+C	eu	long	5	0
+C	eu	long	6	6
+C	eu	long	7	6
+C	eu	long	8	6
+C	eu	long	9	6
+C	eu	long	10	6
+C	eu	long	11	6
+C	eu	long	12	12
+C	eu	long	13	12
+C	eu	long	14	12
+C	fa	short	3	3
+C	fa	short	4	3
+C	fa	short	5	3
+C	fa	short	6	6
+C	fa	short	7	6
+C	fa	short	8	6
+C	fa	short	9	9
+C	fa	short	10	9
+C	fa	short	11	9
+C	fa	short	12	12
+C	fa	short	13	12
+C	fa	short	14	12
+C	fa	long	3	3
+C	fa	long	4	3
+C	fa	long	5	3
+C	fa	long	6	6
+C	fa	long	7	6
+C	fa	long	8	6
+C	fa	long	9	9
+C	fa	long	10	9
+C	fa	long	11	9
+C	fa	long	12	12
+C	fa	long	13	12
+C	fa	long	14	12
+C	ff	short	3	3
+C	ff	short	4	3
+C	ff	short	5	3
+C	ff	short	6	6
+C	ff	short	7	6
+C	ff	short	8	6
+C	ff	short	9	9
+C	ff	short	10	9
+C	ff	short	11	9
+C	ff	short	12	12
+C	ff	short	13	12
+C	ff	short	14	12
+C	ff	long	3	3
+C	ff	long	4	3
+C	ff	long	5	3
+C	ff	long	6	6
+C	ff	long	7	6
+C	ff	long	8	6
+C	ff	long	9	9
+C	ff	long	10	9
+C	ff	long	11	9
+C	ff	long	12	12
+C	ff	long	13	12
+C	ff	long	14	12
+C	fi	short	3	3
+C	fi	short	4	3
+C	fi	short	5	3
+C	fi	short	6	6
+C	fi	short	7	6
+C	fi	short	8	6
+C	fi	short	9	9
+C	fi	short	10	9
+C	fi	short	11	9
+C	fi	short	12	12
+C	fi	short	13	12
+C	fi	short	14	12
+C	fi	long	3	3
+C	fi	long	4	3
+C	fi	long	5	3
+C	fi	long	6	6
+C	fi	long	7	6
+C	fi	long	8	6
+C	fi	long	9	9
+C	fi	long	10	9
+C	fi	long	11	9
+C	fi	long	12	12
+C	fi	long	13	12
+C	fi	long	14	12
+C	fil	short	3	3
+C	fil	short	4	3
+C	fil	short	5	3
+C	fil	short	6	6
+C	fil	short	7	6
+C	fil	short	8	6
+C	fil	short	9	9
+C	fil	short	10	9
+C	fil	short	11	9
+C	fil	short	12	12
+C	fil	short	13	12
+C	fil	short	14	12
+C	fil	long	3	3
+C	fil	long	4	3
+C	fil	long	5	3
+C	fil	long	6	6
+C	fil	long	7	6
+C	fil	long	8	6
+C	fil	long	9	9
+C	fil	long	10	9
+C	fil	long	11	9
+C	fil	long	12	12
+C	fil	long	13	12
+C	fil	long	14	12
+C	fo	short	3	3
+C	fo	short	4	3
+C	fo	short	5	3
+C	fo	short	6	6
+C	fo	short	7	6
+C	fo	short	8	6
+C	fo	short	9	9
+C	fo	short	10	9
+C	fo	short	11	9
+C	fo	short	12	12
+C	fo	short	13	12
+C	fo	short	14	12
+C	fo	long	3	3
+C	fo	long	4	3
+C	fo	long	5	3
+C	fo	long	6	6
+C	fo	long	7	6
+C	fo	long	8	6
+C	fo	long	9	9
+C	fo	long	10	9
+C	fo	long	11	9
+C	fo	long	12	12
+C	fo	long	13	12
+C	fo	long	14	12
+C	fr	short	3	3
+C	fr	short	4	3
+C	fr	short	5	3
+C	fr	short	6	6
+C	fr	short	7	6
+C	fr	short	8	6
+C	fr	short	9	9
+C	fr	short	10	9
+C	fr	short	11	9
+C	fr	short	12	12
+C	fr	short	13	12
+C	fr	short	14	12
+C	fr	long	3	3
+C	fr	long	4	3
+C	fr	long	5	3
+C	fr	long	6	6
+C	fr	long	7	6
+C	fr	long	8	6
+C	fr	long	9	9
+C	fr	long	10	9
+C	fr	long	11	9
+C	fr	long	12	12
+C	fr	long	13	12
+C	fr	long	14	12
+C	fur	short	3	3
+C	fur	short	4	3
+C	fur	short	5	3
+C	fur	short	6	6
+C	fur	short	7	6
+C	fur	short	8	6
+C	fur	short	9	9
+C	fur	short	10	9
+C	fur	short	11	9
+C	fur	short	12	12
+C	fur	short	13	12
+C	fur	short	14	12
+C	fur	long	3	3
+C	fur	long	4	3
+C	fur	long	5	3
+C	fur	long	6	6
+C	fur	long	7	6
+C	fur	long	8	6
+C	fur	long	9	9
+C	fur	long	10	9
+C	fur	long	11	9
+C	fur	long	12	12
+C	fur	long	13	12
+C	fur	long	14	12
+C	fy	short	3	3
+C	fy	short	4	3
+C	fy	short	5	3
+C	fy	short	6	6
+C	fy	short	7	6
+C	fy	short	8	6
+C	fy	short	9	9
+C	fy	short	10	9
+C	fy	short	11	9
+C	fy	short	12	12
+C	fy	short	13	12
+C	fy	short	14	12
+C	fy	long	3	3
+C	fy	long	4	3
+C	fy	long	5	3
+C	fy	long	6	6
+C	fy	long	7	6
+C	fy	long	8	6
+C	fy	long	9	9
+C	fy	long	10	9
+C	fy	long	11	9
+C	fy	long	12	12
+C	fy	long	13	12
+C	fy	long	14	12
+C	ga	short	3	3
+C	ga	short	4	3
+C	ga	short	5	3
+C	ga	short	6	6
+C	ga	short	7	6
+C	ga	short	8	6
+C	ga	short	9	9
+C	ga	short	10	9
+C	ga	short	11	9
+C	ga	short	12	12
+C	ga	short	13	12
+C	ga	short	14	12
+C	ga	long	3	3
+C	ga	long	4	3
+C	ga	long	5	3
+C	ga	long	6	6
+C	ga	long	7	6
+C	ga	long	8	6
+C	ga	long	9	9
+C	ga	long	10	9
+C	ga	long	11	9
+C	ga	long	12	12
+C	ga	long	13	12
+C	ga	long	14	12
+C	gd	short	3	3
+C	gd	short	4	3
+C	gd	short	5	3
+C	gd	short	6	6
+C	gd	short	7	6
+C	gd	short	8	6
+C	gd	short	9	9
+C	gd	short	10	9
+C	gd	short	11	9
+C	gd	short	12	12
+C	gd	short	13	12
+C	gd	short	14	12
+C	gd	long	3	3
+C	gd	long	4	3
+C	gd	long	5	3
+C	gd	long	6	6
+C	gd	long	7	6
+C	gd	long	8	6
+C	gd	long	9	9
+C	gd	long	10	9
+C	gd	long	11	9
+C	gd	long	12	12
+C	gd	long	13	12
+C	gd	long	14	12
+C	gl	short	3	0
+C	gl	short	4	0
+C	gl	short	5	0
+C	gl	short	6	6
+C	gl	short	7	6
+C	gl	short	8	6
+C	gl	short	9	6
+C	gl	short	10	6
+C	gl	short	11	6
+C	gl	short	12	12
+C	gl	short	13	12
+C	gl	short	14	12
+C	gl	long	3	0
+C	gl	long	4	0
+C	gl	long	5	0
+C	gl	long	6	6
+C	gl	long	7	6
+C	gl	long	8	6
+C	gl	long	9	6
+C	gl	long	10	6
+C	gl	long	11	6
+C	gl	long	12	12
+C	gl	long	13	12
+C	gl	long	14	12
+C	gsw	short	3	3
+C	gsw	short	4	3
+C	gsw	short	5	3
+C	gsw	short	6	6
+C	gsw	short	7	6
+C	gsw	short	8	6
+C	gsw	short	9	9
+C	gsw	short	10	9
+C	gsw	short	11	9
+C	gsw	short	12	12
+C	gsw	short	13	12
+C	gsw	short	14	12
+C	gsw	long	3	3
+C	gsw	long	4	3
+C	gsw	long	5	3
+C	gsw	long	6	6
+C	gsw	long	7	6
+C	gsw	long	8	6
+C	gsw	long	9	9
+C	gsw	long	10	9
+C	gsw	long	11	9
+C	gsw	long	12	12
+C	gsw	long	13	12
+C	gsw	long	14	12
+C	gu	short	3	3
+C	gu	short	4	3
+C	gu	short	5	5
+C	gu	short	6	5
+C	gu	short	7	7
+C	gu	short	8	7
+C	gu	short	9	9
+C	gu	short	10	9
+C	gu	short	11	11
+C	gu	short	12	12
+C	gu	short	13	13
+C	gu	short	14	14
+C	gu	long	3	3
+C	gu	long	4	3
+C	gu	long	5	5
+C	gu	long	6	5
+C	gu	long	7	7
+C	gu	long	8	7
+C	gu	long	9	9
+C	gu	long	10	9
+C	gu	long	11	11
+C	gu	long	12	12
+C	gu	long	13	13
+C	gu	long	14	14
+C	gv	short	3	3
+C	gv	short	4	3
+C	gv	short	5	3
+C	gv	short	6	6
+C	gv	short	7	6
+C	gv	short	8	6
+C	gv	short	9	9
+C	gv	short	10	9
+C	gv	short	11	9
+C	gv	short	12	12
+C	gv	short	13	12
+C	gv	short	14	12
+C	gv	long	3	3
+C	gv	long	4	3
+C	gv	long	5	3
+C	gv	long	6	6
+C	gv	long	7	6
+C	gv	long	8	6
+C	gv	long	9	9
+C	gv	long	10	9
+C	gv	long	11	9
+C	gv	long	12	12
+C	gv	long	13	12
+C	gv	long	14	12
+C	ha	short	3	3
+C	ha	short	4	3
+C	ha	short	5	3
+C	ha	short	6	6
+C	ha	short	7	6
+C	ha	short	8	6
+C	ha	short	9	9
+C	ha	short	10	9
+C	ha	short	11	9
+C	ha	short	12	12
+C	ha	short	13	12
+C	ha	short	14	12
+C	ha	long	3	3
+C	ha	long	4	3
+C	ha	long	5	3
+C	ha	long	6	6
+C	ha	long	7	6
+C	ha	long	8	6
+C	ha	long	9	9
+C	ha	long	10	9
+C	ha	long	11	9
+C	ha	long	12	12
+C	ha	long	13	12
+C	ha	long	14	12
+C	haw	short	3	3
+C	haw	short	4	3
+C	haw	short	5	3
+C	haw	short	6	6
+C	haw	short	7	6
+C	haw	short	8	6
+C	haw	short	9	9
+C	haw	short	10	9
+C	haw	short	11	9
+C	haw	short	12	12
+C	haw	short	13	12
+C	haw	short	14	12
+C	haw	long	3	3
+C	haw	long	4	3
+C	haw	long	5	3
+C	haw	long	6	6
+C	haw	long	7	6
+C	haw	long	8	6
+C	haw	long	9	9
+C	haw	long	10	9
+C	haw	long	11	9
+C	haw	long	12	12
+C	haw	long	13	12
+C	haw	long	14	12
+C	he	short	3	3
+C	he	short	4	3
+C	he	short	5	3
+C	he	short	6	6
+C	he	short	7	6
+C	he	short	8	6
+C	he	short	9	9
+C	he	short	10	9
+C	he	short	11	9
+C	he	short	12	12
+C	he	short	13	12
+C	he	short	14	12
+C	he	long	3	3
+C	he	long	4	3
+C	he	long	5	3
+C	he	long	6	6
+C	he	long	7	6
+C	he	long	8	6
+C	he	long	9	9
+C	he	long	10	9
+C	he	long	11	9
+C	he	long	12	12
+C	he	long	13	12
+C	he	long	14	12
+C	hi	short	3	3
+C	hi	short	4	3
+C	hi	short	5	5
+C	hi	short	6	5
+C	hi	short	7	7
+C	hi	short	8	7
+C	hi	short	9	9
+C	hi	short	10	9
+C	hi	short	11	11
+C	hi	short	12	11
+C	hi	short	13	13
+C	hi	short	14	13
+C	hi	long	3	3
+C	hi	long	4	3
+C	hi	long	5	5
+C	hi	long	6	5
+C	hi	long	7	7
+C	hi	long	8	7
+C	hi	long	9	9
+C	hi	long	10	9
+C	hi	long	11	11
+C	hi	long	12	11
+C	hi	long	13	11
+C	hi	long	14	11
+C	hnj	short	3	3
+C	hnj	short	4	3
+C	hnj	short	5	3
+C	hnj	short	6	6
+C	hnj	short	7	6
+C	hnj	short	8	6
+C	hnj	short	9	9
+C	hnj	short	10	9
+C	hnj	short	11	9
+C	hnj	short	12	12
+C	hnj	short	13	12
+C	hnj	short	14	12
+C	hnj	long	3	3
+C	hnj	long	4	3
+C	hnj	long	5	3
+C	hnj	long	6	6
+C	hnj	long	7	6
+C	hnj	long	8	6
+C	hnj	long	9	9
+C	hnj	long	10	9
+C	hnj	long	11	9
+C	hnj	long	12	12
+C	hnj	long	13	12
+C	hnj	long	14	12
+C	hr	short	3	3
+C	hr	short	4	3
+C	hr	short	5	3
+C	hr	short	6	6
+C	hr	short	7	6
+C	hr	short	8	6
+C	hr	short	9	9
+C	hr	short	10	9
+C	hr	short	11	9
+C	hr	short	12	12
+C	hr	short	13	12
+C	hr	short	14	12
+C	hr	long	3	3
+C	hr	long	4	3
+C	hr	long	5	3
+C	hr	long	6	6
+C	hr	long	7	6
+C	hr	long	8	6
+C	hr	long	9	9
+C	hr	long	10	9
+C	hr	long	11	9
+C	hr	long	12	12
+C	hr	long	13	12
+C	hr	long	14	12
+C	hsb	short	3	3
+C	hsb	short	4	3
+C	hsb	short	5	3
+C	hsb	short	6	6
+C	hsb	short	7	6
+C	hsb	short	8	6
+C	hsb	short	9	9
+C	hsb	short	10	9
+C	hsb	short	11	9
+C	hsb	short	12	12
+C	hsb	short	13	12
+C	hsb	short	14	12
+C	hsb	long	3	3
+C	hsb	long	4	3
+C	hsb	long	5	3
+C	hsb	long	6	6
+C	hsb	long	7	6
+C	hsb	long	8	6
+C	hsb	long	9	9
+C	hsb	long	10	9
+C	hsb	long	11	9
+C	hsb	long	12	12
+C	hsb	long	13	12
+C	hsb	long	14	12
+C	hu	short	3	3
+C	hu	short	4	3
+C	hu	short	5	3
+C	hu	short	6	6
+C	hu	short	7	6
+C	hu	short	8	6
+C	hu	short	9	9
+C	hu	short	10	9
+C	hu	short	11	9
+C	hu	short	12	12
+C	hu	short	13	12
+C	hu	short	14	12
+C	hu	long	3	3
+C	hu	long	4	3
+C	hu	long	5	3
+C	hu	long	6	6
+C	hu	long	7	6
+C	hu	long	8	6
+C	hu	long	9	9
+C	hu	long	10	9
+C	hu	long	11	9
+C	hu	long	12	12
+C	hu	long	13	12
+C	hu	long	14	12
+C	hy	short	3	3
+C	hy	short	4	3
+C	hy	short	5	3
+C	hy	short	6	6
+C	hy	short	7	6
+C	hy	short	8	6
+C	hy	short	9	9
+C	hy	short	10	9
+C	hy	short	11	9
+C	hy	short	12	12
+C	hy	short	13	12
+C	hy	short	14	12
+C	hy	long	3	3
+C	hy	long	4	3
+C	hy	long	5	3
+C	hy	long	6	6
+C	hy	long	7	6
+C	hy	long	8	6
+C	hy	long	9	9
+C	hy	long	10	9
+C	hy	long	11	9
+C	hy	long	12	12
+C	hy	long	13	12
+C	hy	long	14	12
+C	ia	short	3	3
+C	ia	short	4	3
+C	ia	short	5	3
+C	ia	short	6	6
+C	ia	short	7	6
+C	ia	short	8	6
+C	ia	short	9	9
+C	ia	short	10	9
+C	ia	short	11	9
+C	ia	short	12	12
+C	ia	short	13	12
+C	ia	short	14	12
+C	ia	long	3	3
+C	ia	long	4	3
+C	ia	long	5	3
+C	ia	long	6	6
+C	ia	long	7	6
+C	ia	long	8	6
+C	ia	long	9	9
+C	ia	long	10	9
+C	ia	long	11	9
+C	ia	long	12	12
+C	ia	long	13	12
+C	ia	long	14	12
+C	id	short	3	3
+C	id	short	4	3
+C	id	short	5	3
+C	id	short	6	6
+C	id	short	7	6
+C	id	short	8	6
+C	id	short	9	9
+C	id	short	10	9
+C	id	short	11	9
+C	id	short	12	12
+C	id	short	13	12
+C	id	short	14	12
+C	id	long	3	3
+C	id	long	4	3
+C	id	long	5	3
+C	id	long	6	6
+C	id	long	7	6
+C	id	long	8	6
+C	id	long	9	9
+C	id	long	10	9
+C	id	long	11	9
+C	id	long	12	12
+C	id	long	13	12
+C	id	long	14	12
+C	ie	short	3	3
+C	ie	short	4	3
+C	ie	short	5	3
+C	ie	short	6	6
+C	ie	short	7	6
+C	ie	short	8	6
+C	ie	short	9	9
+C	ie	short	10	9
+C	ie	short	11	9
+C	ie	short	12	12
+C	ie	short	13	12
+C	ie	short	14	12
+C	ie	long	3	3
+C	ie	long	4	3
+C	ie	long	5	3
+C	ie	long	6	6
+C	ie	long	7	6
+C	ie	long	8	6
+C	ie	long	9	9
+C	ie	long	10	9
+C	ie	long	11	9
+C	ie	long	12	12
+C	ie	long	13	12
+C	ie	long	14	12
+C	ig	short	3	3
+C	ig	short	4	3
+C	ig	short	5	3
+C	ig	short	6	6
+C	ig	short	7	6
+C	ig	short	8	6
+C	ig	short	9	9
+C	ig	short	10	9
+C	ig	short	11	9
+C	ig	short	12	12
+C	ig	short	13	12
+C	ig	short	14	12
+C	ig	long	3	3
+C	ig	long	4	3
+C	ig	long	5	3
+C	ig	long	6	6
+C	ig	long	7	6
+C	ig	long	8	6
+C	ig	long	9	9
+C	ig	long	10	9
+C	ig	long	11	9
+C	ig	long	12	12
+C	ig	long	13	12
+C	ig	long	14	12
+C	ii	short	3	3
+C	ii	short	4	3
+C	ii	short	5	3
+C	ii	short	6	6
+C	ii	short	7	6
+C	ii	short	8	6
+C	ii	short	9	9
+C	ii	short	10	9
+C	ii	short	11	9
+C	ii	short	12	12
+C	ii	short	13	12
+C	ii	short	14	12
+C	ii	long	3	3
+C	ii	long	4	3
+C	ii	long	5	3
+C	ii	long	6	6
+C	ii	long	7	6
+C	ii	long	8	6
+C	ii	long	9	9
+C	ii	long	10	9
+C	ii	long	11	9
+C	ii	long	12	12
+C	ii	long	13	12
+C	ii	long	14	12
+C	io	short	3	3
+C	io	short	4	3
+C	io	short	5	3
+C	io	short	6	6
+C	io	short	7	6
+C	io	short	8	6
+C	io	short	9	9
+C	io	short	10	9
+C	io	short	11	9
+C	io	short	12	12
+C	io	short	13	12
+C	io	short	14	12
+C	io	long	3	3
+C	io	long	4	3
+C	io	long	5	3
+C	io	long	6	6
+C	io	long	7	6
+C	io	long	8	6
+C	io	long	9	9
+C	io	long	10	9
+C	io	long	11	9
+C	io	long	12	12
+C	io	long	13	12
+C	io	long	14	12
+C	is	short	3	3
+C	is	short	4	3
+C	is	short	5	3
+C	is	short	6	6
+C	is	short	7	6
+C	is	short	8	6
+C	is	short	9	9
+C	is	short	10	9
+C	is	short	11	9
+C	is	short	12	12
+C	is	short	13	12
+C	is	short	14	12
+C	is	long	3	3
+C	is	long	4	3
+C	is	long	5	3
+C	is	long	6	6
+C	is	long	7	6
+C	is	long	8	6
+C	is	long	9	9
+C	is	long	10	9
+C	is	long	11	9
+C	is	long	12	12
+C	is	long	13	12
+C	is	long	14	12
+C	it	short	3	3
+C	it	short	4	3
+C	it	short	5	3
+C	it	short	6	6
+C	it	short	7	6
+C	it	short	8	6
+C	it	short	9	9
+C	it	short	10	9
+C	it	short	11	9
+C	it	short	12	12
+C	it	short	13	12
+C	it	short	14	12
+C	it	long	3	3
+C	it	long	4	3
+C	it	long	5	3
+C	it	long	6	6
+C	it	long	7	6
+C	it	long	8	6
+C	it	long	9	9
+C	it	long	10	9
+C	it	long	11	9
+C	it	long	12	12
+C	it	long	13	12
+C	it	long	14	12
+C	iu	short	3	3
+C	iu	short	4	3
+C	iu	short	5	3
+C	iu	short	6	6
+C	iu	short	7	6
+C	iu	short	8	6
+C	iu	short	9	9
+C	iu	short	10	9
+C	iu	short	11	9
+C	iu	short	12	12
+C	iu	short	13	12
+C	iu	short	14	12
+C	iu	long	3	3
+C	iu	long	4	3
+C	iu	long	5	3
+C	iu	long	6	6
+C	iu	long	7	6
+C	iu	long	8	6
+C	iu	long	9	9
+C	iu	long	10	9
+C	iu	long	11	9
+C	iu	long	12	12
+C	iu	long	13	12
+C	iu	long	14	12
+C	ja	short	3	0
+C	ja	short	4	4
+C	ja	short	5	4
+C	ja	short	6	4
+C	ja	short	7	4
+C	ja	short	8	8
+C	ja	short	9	8
+C	ja	short	10	8
+C	ja	short	11	8
+C	ja	short	12	12
+C	ja	short	13	12
+C	ja	short	14	12
+C	ja	short	15	12
+C	ja	short	16	16
+C	ja	short	17	16
+C	ja	short	18	16
+C	ja	short	19	16
+C	ja	long	3	0
+C	ja	long	4	4
+C	ja	long	5	4
+C	ja	long	6	4
+C	ja	long	7	4
+C	ja	long	8	8
+C	ja	long	9	8
+C	ja	long	10	8
+C	ja	long	11	8
+C	ja	long	12	12
+C	ja	long	13	12
+C	ja	long	14	12
+C	ja	long	15	12
+C	ja	long	16	16
+C	ja	long	17	16
+C	ja	long	18	16
+C	ja	long	19	16
+C	jbo	short	3	3
+C	jbo	short	4	3
+C	jbo	short	5	3
+C	jbo	short	6	6
+C	jbo	short	7	6
+C	jbo	short	8	6
+C	jbo	short	9	9
+C	jbo	short	10	9
+C	jbo	short	11	9
+C	jbo	short	12	12
+C	jbo	short	13	12
+C	jbo	short	14	12
+C	jbo	long	3	3
+C	jbo	long	4	3
+C	jbo	long	5	3
+C	jbo	long	6	6
+C	jbo	long	7	6
+C	jbo	long	8	6
+C	jbo	long	9	9
+C	jbo	long	10	9
+C	jbo	long	11	9
+C	jbo	long	12	12
+C	jbo	long	13	12
+C	jbo	long	14	12
+C	jgo	short	3	3
+C	jgo	short	4	3
+C	jgo	short	5	3
+C	jgo	short	6	6
+C	jgo	short	7	6
+C	jgo	short	8	6
+C	jgo	short	9	9
+C	jgo	short	10	9
+C	jgo	short	11	9
+C	jgo	short	12	12
+C	jgo	short	13	12
+C	jgo	short	14	12
+C	jgo	long	3	3
+C	jgo	long	4	3
+C	jgo	long	5	3
+C	jgo	long	6	6
+C	jgo	long	7	6
+C	jgo	long	8	6
+C	jgo	long	9	9
+C	jgo	long	10	9
+C	jgo	long	11	9
+C	jgo	long	12	12
+C	jgo	long	13	12
+C	jgo	long	14	12
+C	jmc	short	3	3
+C	jmc	short	4	3
+C	jmc	short	5	3
+C	jmc	short	6	6
+C	jmc	short	7	6
+C	jmc	short	8	6
+C	jmc	short	9	9
+C	jmc	short	10	9
+C	jmc	short	11	9
+C	jmc	short	12	12
+C	jmc	short	13	12
+C	jmc	short	14	12
+C	jmc	long	3	3
+C	jmc	long	4	3
+C	jmc	long	5	3
+C	jmc	long	6	6
+C	jmc	long	7	6
+C	jmc	long	8	6
+C	jmc	long	9	9
+C	jmc	long	10	9
+C	jmc	long	11	9
+C	jmc	long	12	12
+C	jmc	long	13	12
+C	jmc	long	14	12
+C	jv	short	3	3
+C	jv	short	4	3
+C	jv	short	5	3
+C	jv	short	6	6
+C	jv	short	7	6
+C	jv	short	8	6
+C	jv	short	9	9
+C	jv	short	10	9
+C	jv	short	11	9
+C	jv	short	12	12
+C	jv	short	13	12
+C	jv	short	14	12
+C	jv	long	3	3
+C	jv	long	4	3
+C	jv	long	5	3
+C	jv	long	6	6
+C	jv	long	7	6
+C	jv	long	8	6
+C	jv	long	9	9
+C	jv	long	10	9
+C	jv	long	11	9
+C	jv	long	12	12
+C	jv	long	13	12
+C	jv	long	14	12
+C	ka	short	3	3
+C	ka	short	4	3
+C	ka	short	5	3
+C	ka	short	6	6
+C	ka	short	7	6
+C	ka	short	8	6
+C	ka	short	9	9
+C	ka	short	10	9
+C	ka	short	11	9
+C	ka	short	12	12
+C	ka	short	13	12
+C	ka	short	14	12
+C	ka	long	3	3
+C	ka	long	4	3
+C	ka	long	5	3
+C	ka	long	6	6
+C	ka	long	7	6
+C	ka	long	8	6
+C	ka	long	9	9
+C	ka	long	10	9
+C	ka	long	11	9
+C	ka	long	12	12
+C	ka	long	13	12
+C	ka	long	14	12
+C	kab	short	3	3
+C	kab	short	4	3
+C	kab	short	5	3
+C	kab	short	6	6
+C	kab	short	7	6
+C	kab	short	8	6
+C	kab	short	9	9
+C	kab	short	10	9
+C	kab	short	11	9
+C	kab	short	12	12
+C	kab	short	13	12
+C	kab	short	14	12
+C	kab	long	3	3
+C	kab	long	4	3
+C	kab	long	5	3
+C	kab	long	6	6
+C	kab	long	7	6
+C	kab	long	8	6
+C	kab	long	9	9
+C	kab	long	10	9
+C	kab	long	11	9
+C	kab	long	12	12
+C	kab	long	13	12
+C	kab	long	14	12
+C	kaj	short	3	3
+C	kaj	short	4	3
+C	kaj	short	5	3
+C	kaj	short	6	6
+C	kaj	short	7	6
+C	kaj	short	8	6
+C	kaj	short	9	9
+C	kaj	short	10	9
+C	kaj	short	11	9
+C	kaj	short	12	12
+C	kaj	short	13	12
+C	kaj	short	14	12
+C	kaj	long	3	3
+C	kaj	long	4	3
+C	kaj	long	5	3
+C	kaj	long	6	6
+C	kaj	long	7	6
+C	kaj	long	8	6
+C	kaj	long	9	9
+C	kaj	long	10	9
+C	kaj	long	11	9
+C	kaj	long	12	12
+C	kaj	long	13	12
+C	kaj	long	14	12
+C	kcg	short	3	3
+C	kcg	short	4	3
+C	kcg	short	5	3
+C	kcg	short	6	6
+C	kcg	short	7	6
+C	kcg	short	8	6
+C	kcg	short	9	9
+C	kcg	short	10	9
+C	kcg	short	11	9
+C	kcg	short	12	12
+C	kcg	short	13	12
+C	kcg	short	14	12
+C	kcg	long	3	3
+C	kcg	long	4	3
+C	kcg	long	5	3
+C	kcg	long	6	6
+C	kcg	long	7	6
+C	kcg	long	8	6
+C	kcg	long	9	9
+C	kcg	long	10	9
+C	kcg	long	11	9
+C	kcg	long	12	12
+C	kcg	long	13	12
+C	kcg	long	14	12
+C	kde	short	3	3
+C	kde	short	4	3
+C	kde	short	5	3
+C	kde	short	6	6
+C	kde	short	7	6
+C	kde	short	8	6
+C	kde	short	9	9
+C	kde	short	10	9
+C	kde	short	11	9
+C	kde	short	12	12
+C	kde	short	13	12
+C	kde	short	14	12
+C	kde	long	3	3
+C	kde	long	4	3
+C	kde	long	5	3
+C	kde	long	6	6
+C	kde	long	7	6
+C	kde	long	8	6
+C	kde	long	9	9
+C	kde	long	10	9
+C	kde	long	11	9
+C	kde	long	12	12
+C	kde	long	13	12
+C	kde	long	14	12
+C	kea	short	3	3
+C	kea	short	4	3
+C	kea	short	5	3
+C	kea	short	6	6
+C	kea	short	7	6
+C	kea	short	8	6
+C	kea	short	9	9
+C	kea	short	10	9
+C	kea	short	11	9
+C	kea	short	12	12
+C	kea	short	13	12
+C	kea	short	14	12
+C	kea	long	3	3
+C	kea	long	4	3
+C	kea	long	5	3
+C	kea	long	6	6
+C	kea	long	7	6
+C	kea	long	8	6
+C	kea	long	9	9
+C	kea	long	10	9
+C	kea	long	11	9
+C	kea	long	12	12
+C	kea	long	13	12
+C	kea	long	14	12
+C	kk	short	3	3
+C	kk	short	4	3
+C	kk	short	5	3
+C	kk	short	6	6
+C	kk	short	7	6
+C	kk	short	8	6
+C	kk	short	9	9
+C	kk	short	10	9
+C	kk	short	11	9
+C	kk	short	12	12
+C	kk	short	13	12
+C	kk	short	14	12
+C	kk	long	3	3
+C	kk	long	4	3
+C	kk	long	5	3
+C	kk	long	6	6
+C	kk	long	7	6
+C	kk	long	8	6
+C	kk	long	9	9
+C	kk	long	10	9
+C	kk	long	11	9
+C	kk	long	12	12
+C	kk	long	13	12
+C	kk	long	14	12
+C	kkj	short	3	3
+C	kkj	short	4	3
+C	kkj	short	5	3
+C	kkj	short	6	6
+C	kkj	short	7	6
+C	kkj	short	8	6
+C	kkj	short	9	9
+C	kkj	short	10	9
+C	kkj	short	11	9
+C	kkj	short	12	12
+C	kkj	short	13	12
+C	kkj	short	14	12
+C	kkj	long	3	3
+C	kkj	long	4	3
+C	kkj	long	5	3
+C	kkj	long	6	6
+C	kkj	long	7	6
+C	kkj	long	8	6
+C	kkj	long	9	9
+C	kkj	long	10	9
+C	kkj	long	11	9
+C	kkj	long	12	12
+C	kkj	long	13	12
+C	kkj	long	14	12
+C	kl	short	3	3
+C	kl	short	4	3
+C	kl	short	5	3
+C	kl	short	6	6
+C	kl	short	7	6
+C	kl	short	8	6
+C	kl	short	9	9
+C	kl	short	10	9
+C	kl	short	11	9
+C	kl	short	12	12
+C	kl	short	13	12
+C	kl	short	14	12
+C	kl	long	3	3
+C	kl	long	4	3
+C	kl	long	5	3
+C	kl	long	6	6
+C	kl	long	7	6
+C	kl	long	8	6
+C	kl	long	9	9
+C	kl	long	10	9
+C	kl	long	11	9
+C	kl	long	12	12
+C	kl	long	13	12
+C	kl	long	14	12
+C	km	short	3	3
+C	km	short	4	3
+C	km	short	5	3
+C	km	short	6	6
+C	km	short	7	6
+C	km	short	8	6
+C	km	short	9	9
+C	km	short	10	9
+C	km	short	11	9
+C	km	short	12	12
+C	km	short	13	12
+C	km	short	14	12
+C	km	long	3	3
+C	km	long	4	3
+C	km	long	5	3
+C	km	long	6	6
+C	km	long	7	6
+C	km	long	8	6
+C	km	long	9	9
+C	km	long	10	9
+C	km	long	11	9
+C	km	long	12	12
+C	km	long	13	12
+C	km	long	14	12
+C	kn	short	3	3
+C	kn	short	4	3
+C	kn	short	5	3
+C	kn	short	6	6
+C	kn	short	7	6
+C	kn	short	8	6
+C	kn	short	9	9
+C	kn	short	10	9
+C	kn	short	11	9
+C	kn	short	12	12
+C	kn	short	13	12
+C	kn	short	14	12
+C	kn	long	3	3
+C	kn	long	4	3
+C	kn	long	5	3
+C	kn	long	6	6
+C	kn	long	7	6
+C	kn	long	8	6
+C	kn	long	9	9
+C	kn	long	10	9
+C	kn	long	11	9
+C	kn	long	12	12
+C	kn	long	13	12
+C	kn	long	14	12
+C	ko	short	3	3
+C	ko	short	4	4
+C	ko	short	5	4
+C	ko	short	6	4
+C	ko	short	7	4
+C	ko	short	8	8
+C	ko	short	9	8
+C	ko	short	10	8
+C	ko	short	11	8
+C	ko	short	12	12
+C	ko	short	13	12
+C	ko	short	14	12
+C	ko	long	3	3
+C	ko	long	4	4
+C	ko	long	5	4
+C	ko	long	6	4
+C	ko	long	7	4
+C	ko	long	8	8
+C	ko	long	9	8
+C	ko	long	10	8
+C	ko	long	11	8
+C	ko	long	12	12
+C	ko	long	13	12
+C	ko	long	14	12
+C	kok	short	3	3
+C	kok	short	4	3
+C	kok	short	5	5
+C	kok	short	6	5
+C	kok	short	7	7
+C	kok	short	8	7
+C	kok	short	9	9
+C	kok	short	10	9
+C	kok	short	11	11
+C	kok	short	12	11
+C	kok	short	13	11
+C	kok	short	14	14
+C	kok	long	3	3
+C	kok	long	4	3
+C	kok	long	5	5
+C	kok	long	6	5
+C	kok	long	7	7
+C	kok	long	8	7
+C	kok	long	9	9
+C	kok	long	10	9
+C	kok	long	11	11
+C	kok	long	12	11
+C	kok	long	13	11
+C	kok	long	14	14
+C	kok-Latn	short	3	3
+C	kok-Latn	short	4	3
+C	kok-Latn	short	5	5
+C	kok-Latn	short	6	5
+C	kok-Latn	short	7	7
+C	kok-Latn	short	8	7
+C	kok-Latn	short	9	9
+C	kok-Latn	short	10	9
+C	kok-Latn	short	11	11
+C	kok-Latn	short	12	11
+C	kok-Latn	short	13	11
+C	kok-Latn	short	14	14
+C	kok-Latn	long	3	3
+C	kok-Latn	long	4	3
+C	kok-Latn	long	5	5
+C	kok-Latn	long	6	5
+C	kok-Latn	long	7	7
+C	kok-Latn	long	8	7
+C	kok-Latn	long	9	9
+C	kok-Latn	long	10	9
+C	kok-Latn	long	11	11
+C	kok-Latn	long	12	11
+C	kok-Latn	long	13	11
+C	kok-Latn	long	14	14
+C	ks	short	3	3
+C	ks	short	4	3
+C	ks	short	5	3
+C	ks	short	6	6
+C	ks	short	7	6
+C	ks	short	8	6
+C	ks	short	9	9
+C	ks	short	10	9
+C	ks	short	11	9
+C	ks	short	12	12
+C	ks	short	13	12
+C	ks	short	14	12
+C	ks	long	3	3
+C	ks	long	4	3
+C	ks	long	5	3
+C	ks	long	6	6
+C	ks	long	7	6
+C	ks	long	8	6
+C	ks	long	9	9
+C	ks	long	10	9
+C	ks	long	11	9
+C	ks	long	12	12
+C	ks	long	13	12
+C	ks	long	14	12
+C	ksb	short	3	3
+C	ksb	short	4	3
+C	ksb	short	5	3
+C	ksb	short	6	6
+C	ksb	short	7	6
+C	ksb	short	8	6
+C	ksb	short	9	9
+C	ksb	short	10	9
+C	ksb	short	11	9
+C	ksb	short	12	12
+C	ksb	short	13	12
+C	ksb	short	14	12
+C	ksb	long	3	3
+C	ksb	long	4	3
+C	ksb	long	5	3
+C	ksb	long	6	6
+C	ksb	long	7	6
+C	ksb	long	8	6
+C	ksb	long	9	9
+C	ksb	long	10	9
+C	ksb	long	11	9
+C	ksb	long	12	12
+C	ksb	long	13	12
+C	ksb	long	14	12
+C	ksh	short	3	3
+C	ksh	short	4	3
+C	ksh	short	5	3
+C	ksh	short	6	6
+C	ksh	short	7	6
+C	ksh	short	8	6
+C	ksh	short	9	9
+C	ksh	short	10	9
+C	ksh	short	11	9
+C	ksh	short	12	12
+C	ksh	short	13	12
+C	ksh	short	14	12
+C	ksh	long	3	3
+C	ksh	long	4	3
+C	ksh	long	5	3
+C	ksh	long	6	6
+C	ksh	long	7	6
+C	ksh	long	8	6
+C	ksh	long	9	9
+C	ksh	long	10	9
+C	ksh	long	11	9
+C	ksh	long	12	12
+C	ksh	long	13	12
+C	ksh	long	14	12
+C	ku	short	3	3
+C	ku	short	4	3
+C	ku	short	5	3
+C	ku	short	6	6
+C	ku	short	7	6
+C	ku	short	8	6
+C	ku	short	9	9
+C	ku	short	10	9
+C	ku	short	11	9
+C	ku	short	12	12
+C	ku	short	13	12
+C	ku	short	14	12
+C	ku	long	3	3
+C	ku	long	4	3
+C	ku	long	5	3
+C	ku	long	6	6
+C	ku	long	7	6
+C	ku	long	8	6
+C	ku	long	9	9
+C	ku	long	10	9
+C	ku	long	11	9
+C	ku	long	12	12
+C	ku	long	13	12
+C	ku	long	14	12
+C	kw	short	3	3
+C	kw	short	4	3
+C	kw	short	5	3
+C	kw	short	6	6
+C	kw	short	7	6
+C	kw	short	8	6
+C	kw	short	9	9
+C	kw	short	10	9
+C	kw	short	11	9
+C	kw	short	12	12
+C	kw	short	13	12
+C	kw	short	14	12
+C	kw	long	3	3
+C	kw	long	4	3
+C	kw	long	5	3
+C	kw	long	6	6
+C	kw	long	7	6
+C	kw	long	8	6
+C	kw	long	9	9
+C	kw	long	10	9
+C	kw	long	11	9
+C	kw	long	12	12
+C	kw	long	13	12
+C	kw	long	14	12
+C	ky	short	3	3
+C	ky	short	4	3
+C	ky	short	5	3
+C	ky	short	6	6
+C	ky	short	7	6
+C	ky	short	8	6
+C	ky	short	9	9
+C	ky	short	10	9
+C	ky	short	11	9
+C	ky	short	12	12
+C	ky	short	13	12
+C	ky	short	14	12
+C	ky	long	3	3
+C	ky	long	4	3
+C	ky	long	5	3
+C	ky	long	6	6
+C	ky	long	7	6
+C	ky	long	8	6
+C	ky	long	9	9
+C	ky	long	10	9
+C	ky	long	11	9
+C	ky	long	12	12
+C	ky	long	13	12
+C	ky	long	14	12
+C	lag	short	3	3
+C	lag	short	4	3
+C	lag	short	5	3
+C	lag	short	6	6
+C	lag	short	7	6
+C	lag	short	8	6
+C	lag	short	9	9
+C	lag	short	10	9
+C	lag	short	11	9
+C	lag	short	12	12
+C	lag	short	13	12
+C	lag	short	14	12
+C	lag	long	3	3
+C	lag	long	4	3
+C	lag	long	5	3
+C	lag	long	6	6
+C	lag	long	7	6
+C	lag	long	8	6
+C	lag	long	9	9
+C	lag	long	10	9
+C	lag	long	11	9
+C	lag	long	12	12
+C	lag	long	13	12
+C	lag	long	14	12
+C	lb	short	3	3
+C	lb	short	4	3
+C	lb	short	5	3
+C	lb	short	6	6
+C	lb	short	7	6
+C	lb	short	8	6
+C	lb	short	9	9
+C	lb	short	10	9
+C	lb	short	11	9
+C	lb	short	12	12
+C	lb	short	13	12
+C	lb	short	14	12
+C	lb	long	3	3
+C	lb	long	4	3
+C	lb	long	5	3
+C	lb	long	6	6
+C	lb	long	7	6
+C	lb	long	8	6
+C	lb	long	9	9
+C	lb	long	10	9
+C	lb	long	11	9
+C	lb	long	12	12
+C	lb	long	13	12
+C	lb	long	14	12
+C	lg	short	3	3
+C	lg	short	4	3
+C	lg	short	5	3
+C	lg	short	6	6
+C	lg	short	7	6
+C	lg	short	8	6
+C	lg	short	9	9
+C	lg	short	10	9
+C	lg	short	11	9
+C	lg	short	12	12
+C	lg	short	13	12
+C	lg	short	14	12
+C	lg	long	3	3
+C	lg	long	4	3
+C	lg	long	5	3
+C	lg	long	6	6
+C	lg	long	7	6
+C	lg	long	8	6
+C	lg	long	9	9
+C	lg	long	10	9
+C	lg	long	11	9
+C	lg	long	12	12
+C	lg	long	13	12
+C	lg	long	14	12
+C	lij	short	3	3
+C	lij	short	4	3
+C	lij	short	5	3
+C	lij	short	6	6
+C	lij	short	7	6
+C	lij	short	8	6
+C	lij	short	9	9
+C	lij	short	10	9
+C	lij	short	11	9
+C	lij	short	12	12
+C	lij	short	13	12
+C	lij	short	14	12
+C	lij	long	3	3
+C	lij	long	4	3
+C	lij	long	5	3
+C	lij	long	6	6
+C	lij	long	7	6
+C	lij	long	8	6
+C	lij	long	9	9
+C	lij	long	10	9
+C	lij	long	11	9
+C	lij	long	12	12
+C	lij	long	13	12
+C	lij	long	14	12
+C	lkt	short	3	3
+C	lkt	short	4	3
+C	lkt	short	5	3
+C	lkt	short	6	6
+C	lkt	short	7	6
+C	lkt	short	8	6
+C	lkt	short	9	9
+C	lkt	short	10	9
+C	lkt	short	11	9
+C	lkt	short	12	12
+C	lkt	short	13	12
+C	lkt	short	14	12
+C	lkt	long	3	3
+C	lkt	long	4	3
+C	lkt	long	5	3
+C	lkt	long	6	6
+C	lkt	long	7	6
+C	lkt	long	8	6
+C	lkt	long	9	9
+C	lkt	long	10	9
+C	lkt	long	11	9
+C	lkt	long	12	12
+C	lkt	long	13	12
+C	lkt	long	14	12
+C	lld	short	3	3
+C	lld	short	4	3
+C	lld	short	5	3
+C	lld	short	6	6
+C	lld	short	7	6
+C	lld	short	8	6
+C	lld	short	9	9
+C	lld	short	10	9
+C	lld	short	11	9
+C	lld	short	12	12
+C	lld	short	13	12
+C	lld	short	14	12
+C	lld	long	3	3
+C	lld	long	4	3
+C	lld	long	5	3
+C	lld	long	6	6
+C	lld	long	7	6
+C	lld	long	8	6
+C	lld	long	9	9
+C	lld	long	10	9
+C	lld	long	11	9
+C	lld	long	12	12
+C	lld	long	13	12
+C	lld	long	14	12
+C	ln	short	3	3
+C	ln	short	4	3
+C	ln	short	5	3
+C	ln	short	6	6
+C	ln	short	7	6
+C	ln	short	8	6
+C	ln	short	9	9
+C	ln	short	10	9
+C	ln	short	11	9
+C	ln	short	12	12
+C	ln	short	13	12
+C	ln	short	14	12
+C	ln	long	3	3
+C	ln	long	4	3
+C	ln	long	5	3
+C	ln	long	6	6
+C	ln	long	7	6
+C	ln	long	8	6
+C	ln	long	9	9
+C	ln	long	10	9
+C	ln	long	11	9
+C	ln	long	12	12
+C	ln	long	13	12
+C	ln	long	14	12
+C	lo	short	3	3
+C	lo	short	4	3
+C	lo	short	5	3
+C	lo	short	6	6
+C	lo	short	7	6
+C	lo	short	8	6
+C	lo	short	9	9
+C	lo	short	10	9
+C	lo	short	11	9
+C	lo	short	12	12
+C	lo	short	13	12
+C	lo	short	14	12
+C	lo	long	3	3
+C	lo	long	4	3
+C	lo	long	5	5
+C	lo	long	6	6
+C	lo	long	7	6
+C	lo	long	8	6
+C	lo	long	9	9
+C	lo	long	10	9
+C	lo	long	11	9
+C	lo	long	12	12
+C	lo	long	13	12
+C	lo	long	14	12
+C	lt	short	3	3
+C	lt	short	4	3
+C	lt	short	5	3
+C	lt	short	6	6
+C	lt	short	7	6
+C	lt	short	8	6
+C	lt	short	9	9
+C	lt	short	10	9
+C	lt	short	11	9
+C	lt	short	12	12
+C	lt	short	13	12
+C	lt	short	14	12
+C	lt	long	3	3
+C	lt	long	4	3
+C	lt	long	5	3
+C	lt	long	6	6
+C	lt	long	7	6
+C	lt	long	8	6
+C	lt	long	9	9
+C	lt	long	10	9
+C	lt	long	11	9
+C	lt	long	12	12
+C	lt	long	13	12
+C	lt	long	14	12
+C	lv	short	3	3
+C	lv	short	4	3
+C	lv	short	5	3
+C	lv	short	6	6
+C	lv	short	7	6
+C	lv	short	8	6
+C	lv	short	9	9
+C	lv	short	10	9
+C	lv	short	11	9
+C	lv	short	12	12
+C	lv	short	13	12
+C	lv	short	14	12
+C	lv	long	3	3
+C	lv	long	4	3
+C	lv	long	5	3
+C	lv	long	6	6
+C	lv	long	7	6
+C	lv	long	8	6
+C	lv	long	9	9
+C	lv	long	10	9
+C	lv	long	11	9
+C	lv	long	12	12
+C	lv	long	13	12
+C	lv	long	14	12
+C	mas	short	3	3
+C	mas	short	4	3
+C	mas	short	5	3
+C	mas	short	6	6
+C	mas	short	7	6
+C	mas	short	8	6
+C	mas	short	9	9
+C	mas	short	10	9
+C	mas	short	11	9
+C	mas	short	12	12
+C	mas	short	13	12
+C	mas	short	14	12
+C	mas	long	3	3
+C	mas	long	4	3
+C	mas	long	5	3
+C	mas	long	6	6
+C	mas	long	7	6
+C	mas	long	8	6
+C	mas	long	9	9
+C	mas	long	10	9
+C	mas	long	11	9
+C	mas	long	12	12
+C	mas	long	13	12
+C	mas	long	14	12
+C	mg	short	3	3
+C	mg	short	4	3
+C	mg	short	5	3
+C	mg	short	6	6
+C	mg	short	7	6
+C	mg	short	8	6
+C	mg	short	9	9
+C	mg	short	10	9
+C	mg	short	11	9
+C	mg	short	12	12
+C	mg	short	13	12
+C	mg	short	14	12
+C	mg	long	3	3
+C	mg	long	4	3
+C	mg	long	5	3
+C	mg	long	6	6
+C	mg	long	7	6
+C	mg	long	8	6
+C	mg	long	9	9
+C	mg	long	10	9
+C	mg	long	11	9
+C	mg	long	12	12
+C	mg	long	13	12
+C	mg	long	14	12
+C	mgo	short	3	3
+C	mgo	short	4	3
+C	mgo	short	5	3
+C	mgo	short	6	6
+C	mgo	short	7	6
+C	mgo	short	8	6
+C	mgo	short	9	9
+C	mgo	short	10	9
+C	mgo	short	11	9
+C	mgo	short	12	12
+C	mgo	short	13	12
+C	mgo	short	14	12
+C	mgo	long	3	3
+C	mgo	long	4	3
+C	mgo	long	5	3
+C	mgo	long	6	6
+C	mgo	long	7	6
+C	mgo	long	8	6
+C	mgo	long	9	9
+C	mgo	long	10	9
+C	mgo	long	11	9
+C	mgo	long	12	12
+C	mgo	long	13	12
+C	mgo	long	14	12
+C	mk	short	3	3
+C	mk	short	4	3
+C	mk	short	5	3
+C	mk	short	6	6
+C	mk	short	7	6
+C	mk	short	8	6
+C	mk	short	9	9
+C	mk	short	10	9
+C	mk	short	11	9
+C	mk	short	12	12
+C	mk	short	13	12
+C	mk	short	14	12
+C	mk	long	3	3
+C	mk	long	4	3
+C	mk	long	5	3
+C	mk	long	6	6
+C	mk	long	7	6
+C	mk	long	8	6
+C	mk	long	9	9
+C	mk	long	10	9
+C	mk	long	11	9
+C	mk	long	12	12
+C	mk	long	13	12
+C	mk	long	14	12
+C	ml	short	3	3
+C	ml	short	4	3
+C	ml	short	5	3
+C	ml	short	6	6
+C	ml	short	7	6
+C	ml	short	8	6
+C	ml	short	9	9
+C	ml	short	10	9
+C	ml	short	11	9
+C	ml	short	12	12
+C	ml	short	13	12
+C	ml	short	14	12
+C	ml	long	3	3
+C	ml	long	4	3
+C	ml	long	5	3
+C	ml	long	6	6
+C	ml	long	7	6
+C	ml	long	8	6
+C	ml	long	9	9
+C	ml	long	10	9
+C	ml	long	11	9
+C	ml	long	12	12
+C	ml	long	13	12
+C	ml	long	14	12
+C	mn	short	3	3
+C	mn	short	4	3
+C	mn	short	5	3
+C	mn	short	6	6
+C	mn	short	7	6
+C	mn	short	8	6
+C	mn	short	9	9
+C	mn	short	10	9
+C	mn	short	11	9
+C	mn	short	12	12
+C	mn	short	13	12
+C	mn	short	14	12
+C	mn	long	3	3
+C	mn	long	4	3
+C	mn	long	5	3
+C	mn	long	6	6
+C	mn	long	7	6
+C	mn	long	8	6
+C	mn	long	9	9
+C	mn	long	10	9
+C	mn	long	11	9
+C	mn	long	12	12
+C	mn	long	13	12
+C	mn	long	14	12
+C	mr	short	3	3
+C	mr	short	4	3
+C	mr	short	5	5
+C	mr	short	6	5
+C	mr	short	7	7
+C	mr	short	8	7
+C	mr	short	9	9
+C	mr	short	10	9
+C	mr	short	11	11
+C	mr	short	12	11
+C	mr	short	13	13
+C	mr	short	14	13
+C	mr	long	3	3
+C	mr	long	4	3
+C	mr	long	5	5
+C	mr	long	6	5
+C	mr	long	7	7
+C	mr	long	8	7
+C	mr	long	9	9
+C	mr	long	10	9
+C	mr	long	11	11
+C	mr	long	12	11
+C	mr	long	13	13
+C	mr	long	14	13
+C	ms	short	3	3
+C	ms	short	4	3
+C	ms	short	5	3
+C	ms	short	6	6
+C	ms	short	7	6
+C	ms	short	8	6
+C	ms	short	9	9
+C	ms	short	10	9
+C	ms	short	11	9
+C	ms	short	12	12
+C	ms	short	13	12
+C	ms	short	14	12
+C	ms	long	3	3
+C	ms	long	4	3
+C	ms	long	5	3
+C	ms	long	6	6
+C	ms	long	7	6
+C	ms	long	8	6
+C	ms	long	9	9
+C	ms	long	10	9
+C	ms	long	11	9
+C	ms	long	12	12
+C	ms	long	13	12
+C	ms	long	14	12
+C	mt	short	3	3
+C	mt	short	4	3
+C	mt	short	5	3
+C	mt	short	6	6
+C	mt	short	7	6
+C	mt	short	8	6
+C	mt	short	9	9
+C	mt	short	10	9
+C	mt	short	11	9
+C	mt	short	12	12
+C	mt	short	13	12
+C	mt	short	14	12
+C	mt	long	3	3
+C	mt	long	4	3
+C	mt	long	5	3
+C	mt	long	6	6
+C	mt	long	7	6
+C	mt	long	8	6
+C	mt	long	9	9
+C	mt	long	10	9
+C	mt	long	11	9
+C	mt	long	12	12
+C	mt	long	13	12
+C	mt	long	14	12
+C	my	short	3	3
+C	my	short	4	4
+C	my	short	5	5
+C	my	short	6	6
+C	my	short	7	7
+C	my	short	8	7
+C	my	short	9	7
+C	my	short	10	10
+C	my	short	11	11
+C	my	short	12	12
+C	my	short	13	13
+C	my	short	14	14
+C	my	long	3	3
+C	my	long	4	4
+C	my	long	5	5
+C	my	long	6	6
+C	my	long	7	7
+C	my	long	8	7
+C	my	long	9	7
+C	my	long	10	7
+C	my	long	11	11
+C	my	long	12	12
+C	my	long	13	13
+C	my	long	14	14
+C	naq	short	3	3
+C	naq	short	4	3
+C	naq	short	5	3
+C	naq	short	6	6
+C	naq	short	7	6
+C	naq	short	8	6
+C	naq	short	9	9
+C	naq	short	10	9
+C	naq	short	11	9
+C	naq	short	12	12
+C	naq	short	13	12
+C	naq	short	14	12
+C	naq	long	3	3
+C	naq	long	4	3
+C	naq	long	5	3
+C	naq	long	6	6
+C	naq	long	7	6
+C	naq	long	8	6
+C	naq	long	9	9
+C	naq	long	10	9
+C	naq	long	11	9
+C	naq	long	12	12
+C	naq	long	13	12
+C	naq	long	14	12
+C	nb	short	3	3
+C	nb	short	4	3
+C	nb	short	5	3
+C	nb	short	6	6
+C	nb	short	7	6
+C	nb	short	8	6
+C	nb	short	9	9
+C	nb	short	10	9
+C	nb	short	11	9
+C	nb	short	12	12
+C	nb	short	13	12
+C	nb	short	14	12
+C	nb	long	3	3
+C	nb	long	4	3
+C	nb	long	5	3
+C	nb	long	6	6
+C	nb	long	7	6
+C	nb	long	8	6
+C	nb	long	9	9
+C	nb	long	10	9
+C	nb	long	11	9
+C	nb	long	12	12
+C	nb	long	13	12
+C	nb	long	14	12
+C	nd	short	3	3
+C	nd	short	4	3
+C	nd	short	5	3
+C	nd	short	6	6
+C	nd	short	7	6
+C	nd	short	8	6
+C	nd	short	9	9
+C	nd	short	10	9
+C	nd	short	11	9
+C	nd	short	12	12
+C	nd	short	13	12
+C	nd	short	14	12
+C	nd	long	3	3
+C	nd	long	4	3
+C	nd	long	5	3
+C	nd	long	6	6
+C	nd	long	7	6
+C	nd	long	8	6
+C	nd	long	9	9
+C	nd	long	10	9
+C	nd	long	11	9
+C	nd	long	12	12
+C	nd	long	13	12
+C	nd	long	14	12
+C	ne	short	3	3
+C	ne	short	4	3
+C	ne	short	5	5
+C	ne	short	6	5
+C	ne	short	7	7
+C	ne	short	8	7
+C	ne	short	9	9
+C	ne	short	10	9
+C	ne	short	11	11
+C	ne	short	12	11
+C	ne	short	13	13
+C	ne	short	14	13
+C	ne	long	3	3
+C	ne	long	4	3
+C	ne	long	5	5
+C	ne	long	6	6
+C	ne	long	7	6
+C	ne	long	8	6
+C	ne	long	9	9
+C	ne	long	10	9
+C	ne	long	11	9
+C	ne	long	12	11
+C	ne	long	13	13
+C	ne	long	14	13
+C	nl	short	3	3
+C	nl	short	4	3
+C	nl	short	5	3
+C	nl	short	6	6
+C	nl	short	7	6
+C	nl	short	8	6
+C	nl	short	9	9
+C	nl	short	10	9
+C	nl	short	11	9
+C	nl	short	12	12
+C	nl	short	13	12
+C	nl	short	14	12
+C	nl	long	3	3
+C	nl	long	4	3
+C	nl	long	5	3
+C	nl	long	6	6
+C	nl	long	7	6
+C	nl	long	8	6
+C	nl	long	9	9
+C	nl	long	10	9
+C	nl	long	11	9
+C	nl	long	12	12
+C	nl	long	13	12
+C	nl	long	14	12
+C	nn	short	3	3
+C	nn	short	4	3
+C	nn	short	5	3
+C	nn	short	6	6
+C	nn	short	7	6
+C	nn	short	8	6
+C	nn	short	9	9
+C	nn	short	10	9
+C	nn	short	11	9
+C	nn	short	12	12
+C	nn	short	13	12
+C	nn	short	14	12
+C	nn	long	3	3
+C	nn	long	4	3
+C	nn	long	5	3
+C	nn	long	6	6
+C	nn	long	7	6
+C	nn	long	8	6
+C	nn	long	9	9
+C	nn	long	10	9
+C	nn	long	11	9
+C	nn	long	12	12
+C	nn	long	13	12
+C	nn	long	14	12
+C	nnh	short	3	3
+C	nnh	short	4	3
+C	nnh	short	5	3
+C	nnh	short	6	6
+C	nnh	short	7	6
+C	nnh	short	8	6
+C	nnh	short	9	9
+C	nnh	short	10	9
+C	nnh	short	11	9
+C	nnh	short	12	12
+C	nnh	short	13	12
+C	nnh	short	14	12
+C	nnh	long	3	3
+C	nnh	long	4	3
+C	nnh	long	5	3
+C	nnh	long	6	6
+C	nnh	long	7	6
+C	nnh	long	8	6
+C	nnh	long	9	9
+C	nnh	long	10	9
+C	nnh	long	11	9
+C	nnh	long	12	12
+C	nnh	long	13	12
+C	nnh	long	14	12
+C	no	short	3	3
+C	no	short	4	3
+C	no	short	5	3
+C	no	short	6	6
+C	no	short	7	6
+C	no	short	8	6
+C	no	short	9	9
+C	no	short	10	9
+C	no	short	11	9
+C	no	short	12	12
+C	no	short	13	12
+C	no	short	14	12
+C	no	long	3	3
+C	no	long	4	3
+C	no	long	5	3
+C	no	long	6	6
+C	no	long	7	6
+C	no	long	8	6
+C	no	long	9	9
+C	no	long	10	9
+C	no	long	11	9
+C	no	long	12	12
+C	no	long	13	12
+C	no	long	14	12
+C	nqo	short	3	3
+C	nqo	short	4	3
+C	nqo	short	5	3
+C	nqo	short	6	6
+C	nqo	short	7	6
+C	nqo	short	8	6
+C	nqo	short	9	9
+C	nqo	short	10	9
+C	nqo	short	11	9
+C	nqo	short	12	12
+C	nqo	short	13	12
+C	nqo	short	14	12
+C	nqo	long	3	3
+C	nqo	long	4	3
+C	nqo	long	5	3
+C	nqo	long	6	6
+C	nqo	long	7	6
+C	nqo	long	8	6
+C	nqo	long	9	9
+C	nqo	long	10	9
+C	nqo	long	11	9
+C	nqo	long	12	12
+C	nqo	long	13	12
+C	nqo	long	14	12
+C	nr	short	3	3
+C	nr	short	4	3
+C	nr	short	5	3
+C	nr	short	6	6
+C	nr	short	7	6
+C	nr	short	8	6
+C	nr	short	9	9
+C	nr	short	10	9
+C	nr	short	11	9
+C	nr	short	12	12
+C	nr	short	13	12
+C	nr	short	14	12
+C	nr	long	3	3
+C	nr	long	4	3
+C	nr	long	5	3
+C	nr	long	6	6
+C	nr	long	7	6
+C	nr	long	8	6
+C	nr	long	9	9
+C	nr	long	10	9
+C	nr	long	11	9
+C	nr	long	12	12
+C	nr	long	13	12
+C	nr	long	14	12
+C	nso	short	3	3
+C	nso	short	4	3
+C	nso	short	5	3
+C	nso	short	6	6
+C	nso	short	7	6
+C	nso	short	8	6
+C	nso	short	9	9
+C	nso	short	10	9
+C	nso	short	11	9
+C	nso	short	12	12
+C	nso	short	13	12
+C	nso	short	14	12
+C	nso	long	3	3
+C	nso	long	4	3
+C	nso	long	5	3
+C	nso	long	6	6
+C	nso	long	7	6
+C	nso	long	8	6
+C	nso	long	9	9
+C	nso	long	10	9
+C	nso	long	11	9
+C	nso	long	12	12
+C	nso	long	13	12
+C	nso	long	14	12
+C	ny	short	3	3
+C	ny	short	4	3
+C	ny	short	5	3
+C	ny	short	6	6
+C	ny	short	7	6
+C	ny	short	8	6
+C	ny	short	9	9
+C	ny	short	10	9
+C	ny	short	11	9
+C	ny	short	12	12
+C	ny	short	13	12
+C	ny	short	14	12
+C	ny	long	3	3
+C	ny	long	4	3
+C	ny	long	5	3
+C	ny	long	6	6
+C	ny	long	7	6
+C	ny	long	8	6
+C	ny	long	9	9
+C	ny	long	10	9
+C	ny	long	11	9
+C	ny	long	12	12
+C	ny	long	13	12
+C	ny	long	14	12
+C	nyn	short	3	3
+C	nyn	short	4	3
+C	nyn	short	5	3
+C	nyn	short	6	6
+C	nyn	short	7	6
+C	nyn	short	8	6
+C	nyn	short	9	9
+C	nyn	short	10	9
+C	nyn	short	11	9
+C	nyn	short	12	12
+C	nyn	short	13	12
+C	nyn	short	14	12
+C	nyn	long	3	3
+C	nyn	long	4	3
+C	nyn	long	5	3
+C	nyn	long	6	6
+C	nyn	long	7	6
+C	nyn	long	8	6
+C	nyn	long	9	9
+C	nyn	long	10	9
+C	nyn	long	11	9
+C	nyn	long	12	12
+C	nyn	long	13	12
+C	nyn	long	14	12
+C	om	short	3	3
+C	om	short	4	3
+C	om	short	5	3
+C	om	short	6	6
+C	om	short	7	6
+C	om	short	8	6
+C	om	short	9	9
+C	om	short	10	9
+C	om	short	11	9
+C	om	short	12	12
+C	om	short	13	12
+C	om	short	14	12
+C	om	long	3	3
+C	om	long	4	3
+C	om	long	5	3
+C	om	long	6	6
+C	om	long	7	6
+C	om	long	8	6
+C	om	long	9	9
+C	om	long	10	9
+C	om	long	11	9
+C	om	long	12	12
+C	om	long	13	12
+C	om	long	14	12
+C	or	short	3	3
+C	or	short	4	3
+C	or	short	5	3
+C	or	short	6	6
+C	or	short	7	6
+C	or	short	8	6
+C	or	short	9	9
+C	or	short	10	9
+C	or	short	11	9
+C	or	short	12	12
+C	or	short	13	12
+C	or	short	14	12
+C	or	long	3	3
+C	or	long	4	3
+C	or	long	5	3
+C	or	long	6	6
+C	or	long	7	6
+C	or	long	8	6
+C	or	long	9	9
+C	or	long	10	9
+C	or	long	11	9
+C	or	long	12	12
+C	or	long	13	12
+C	or	long	14	12
+C	os	short	3	3
+C	os	short	4	3
+C	os	short	5	3
+C	os	short	6	6
+C	os	short	7	6
+C	os	short	8	6
+C	os	short	9	9
+C	os	short	10	9
+C	os	short	11	9
+C	os	short	12	12
+C	os	short	13	12
+C	os	short	14	12
+C	os	long	3	3
+C	os	long	4	3
+C	os	long	5	3
+C	os	long	6	6
+C	os	long	7	6
+C	os	long	8	6
+C	os	long	9	9
+C	os	long	10	9
+C	os	long	11	9
+C	os	long	12	12
+C	os	long	13	12
+C	os	long	14	12
+C	osa	short	3	3
+C	osa	short	4	3
+C	osa	short	5	3
+C	osa	short	6	6
+C	osa	short	7	6
+C	osa	short	8	6
+C	osa	short	9	9
+C	osa	short	10	9
+C	osa	short	11	9
+C	osa	short	12	12
+C	osa	short	13	12
+C	osa	short	14	12
+C	osa	long	3	3
+C	osa	long	4	3
+C	osa	long	5	3
+C	osa	long	6	6
+C	osa	long	7	6
+C	osa	long	8	6
+C	osa	long	9	9
+C	osa	long	10	9
+C	osa	long	11	9
+C	osa	long	12	12
+C	osa	long	13	12
+C	osa	long	14	12
+C	pa	short	3	3
+C	pa	short	4	3
+C	pa	short	5	5
+C	pa	short	6	5
+C	pa	short	7	7
+C	pa	short	8	7
+C	pa	short	9	9
+C	pa	short	10	9
+C	pa	short	11	11
+C	pa	short	12	11
+C	pa	short	13	13
+C	pa	short	14	13
+C	pa	long	3	3
+C	pa	long	4	3
+C	pa	long	5	5
+C	pa	long	6	5
+C	pa	long	7	7
+C	pa	long	8	7
+C	pa	long	9	9
+C	pa	long	10	9
+C	pa	long	11	11
+C	pa	long	12	11
+C	pa	long	13	13
+C	pa	long	14	13
+C	pap	short	3	3
+C	pap	short	4	3
+C	pap	short	5	3
+C	pap	short	6	6
+C	pap	short	7	6
+C	pap	short	8	6
+C	pap	short	9	9
+C	pap	short	10	9
+C	pap	short	11	9
+C	pap	short	12	12
+C	pap	short	13	12
+C	pap	short	14	12
+C	pap	long	3	3
+C	pap	long	4	3
+C	pap	long	5	3
+C	pap	long	6	6
+C	pap	long	7	6
+C	pap	long	8	6
+C	pap	long	9	9
+C	pap	long	10	9
+C	pap	long	11	9
+C	pap	long	12	12
+C	pap	long	13	12
+C	pap	long	14	12
+C	pcm	short	3	3
+C	pcm	short	4	3
+C	pcm	short	5	3
+C	pcm	short	6	6
+C	pcm	short	7	6
+C	pcm	short	8	6
+C	pcm	short	9	9
+C	pcm	short	10	9
+C	pcm	short	11	9
+C	pcm	short	12	12
+C	pcm	short	13	12
+C	pcm	short	14	12
+C	pcm	long	3	3
+C	pcm	long	4	3
+C	pcm	long	5	3
+C	pcm	long	6	6
+C	pcm	long	7	6
+C	pcm	long	8	6
+C	pcm	long	9	9
+C	pcm	long	10	9
+C	pcm	long	11	9
+C	pcm	long	12	12
+C	pcm	long	13	12
+C	pcm	long	14	12
+C	pl	short	3	3
+C	pl	short	4	3
+C	pl	short	5	3
+C	pl	short	6	6
+C	pl	short	7	6
+C	pl	short	8	6
+C	pl	short	9	9
+C	pl	short	10	9
+C	pl	short	11	9
+C	pl	short	12	12
+C	pl	short	13	12
+C	pl	short	14	12
+C	pl	long	3	3
+C	pl	long	4	3
+C	pl	long	5	3
+C	pl	long	6	6
+C	pl	long	7	6
+C	pl	long	8	6
+C	pl	long	9	9
+C	pl	long	10	9
+C	pl	long	11	9
+C	pl	long	12	12
+C	pl	long	13	12
+C	pl	long	14	12
+C	prg	short	3	3
+C	prg	short	4	3
+C	prg	short	5	3
+C	prg	short	6	6
+C	prg	short	7	6
+C	prg	short	8	6
+C	prg	short	9	9
+C	prg	short	10	9
+C	prg	short	11	9
+C	prg	short	12	12
+C	prg	short	13	12
+C	prg	short	14	12
+C	prg	long	3	3
+C	prg	long	4	3
+C	prg	long	5	3
+C	prg	long	6	6
+C	prg	long	7	6
+C	prg	long	8	6
+C	prg	long	9	9
+C	prg	long	10	9
+C	prg	long	11	9
+C	prg	long	12	12
+C	prg	long	13	12
+C	prg	long	14	12
+C	ps	short	3	3
+C	ps	short	4	3
+C	ps	short	5	3
+C	ps	short	6	6
+C	ps	short	7	6
+C	ps	short	8	6
+C	ps	short	9	9
+C	ps	short	10	9
+C	ps	short	11	9
+C	ps	short	12	12
+C	ps	short	13	12
+C	ps	short	14	12
+C	ps	long	3	3
+C	ps	long	4	3
+C	ps	long	5	3
+C	ps	long	6	6
+C	ps	long	7	6
+C	ps	long	8	6
+C	ps	long	9	9
+C	ps	long	10	9
+C	ps	long	11	9
+C	ps	long	12	12
+C	ps	long	13	12
+C	ps	long	14	12
+C	pt	short	3	3
+C	pt	short	4	3
+C	pt	short	5	3
+C	pt	short	6	6
+C	pt	short	7	6
+C	pt	short	8	6
+C	pt	short	9	9
+C	pt	short	10	9
+C	pt	short	11	9
+C	pt	short	12	12
+C	pt	short	13	12
+C	pt	short	14	12
+C	pt	long	3	3
+C	pt	long	4	3
+C	pt	long	5	3
+C	pt	long	6	6
+C	pt	long	7	6
+C	pt	long	8	6
+C	pt	long	9	9
+C	pt	long	10	9
+C	pt	long	11	9
+C	pt	long	12	12
+C	pt	long	13	12
+C	pt	long	14	12
+C	pt-PT	short	3	3
+C	pt-PT	short	4	3
+C	pt-PT	short	5	3
+C	pt-PT	short	6	6
+C	pt-PT	short	7	6
+C	pt-PT	short	8	6
+C	pt-PT	short	9	9
+C	pt-PT	short	10	9
+C	pt-PT	short	11	9
+C	pt-PT	short	12	12
+C	pt-PT	short	13	12
+C	pt-PT	short	14	12
+C	pt-PT	long	3	3
+C	pt-PT	long	4	3
+C	pt-PT	long	5	3
+C	pt-PT	long	6	6
+C	pt-PT	long	7	6
+C	pt-PT	long	8	6
+C	pt-PT	long	9	9
+C	pt-PT	long	10	9
+C	pt-PT	long	11	9
+C	pt-PT	long	12	12
+C	pt-PT	long	13	12
+C	pt-PT	long	14	12
+C	rm	short	3	0
+C	rm	short	4	0
+C	rm	short	5	0
+C	rm	short	6	6
+C	rm	short	7	6
+C	rm	short	8	6
+C	rm	short	9	9
+C	rm	short	10	9
+C	rm	short	11	9
+C	rm	short	12	12
+C	rm	short	13	12
+C	rm	short	14	12
+C	rm	long	3	0
+C	rm	long	4	0
+C	rm	long	5	0
+C	rm	long	6	6
+C	rm	long	7	6
+C	rm	long	8	6
+C	rm	long	9	9
+C	rm	long	10	9
+C	rm	long	11	9
+C	rm	long	12	12
+C	rm	long	13	12
+C	rm	long	14	12
+C	ro	short	3	3
+C	ro	short	4	3
+C	ro	short	5	3
+C	ro	short	6	6
+C	ro	short	7	6
+C	ro	short	8	6
+C	ro	short	9	9
+C	ro	short	10	9
+C	ro	short	11	9
+C	ro	short	12	12
+C	ro	short	13	12
+C	ro	short	14	12
+C	ro	long	3	3
+C	ro	long	4	3
+C	ro	long	5	3
+C	ro	long	6	6
+C	ro	long	7	6
+C	ro	long	8	6
+C	ro	long	9	9
+C	ro	long	10	9
+C	ro	long	11	9
+C	ro	long	12	12
+C	ro	long	13	12
+C	ro	long	14	12
+C	rof	short	3	3
+C	rof	short	4	3
+C	rof	short	5	3
+C	rof	short	6	6
+C	rof	short	7	6
+C	rof	short	8	6
+C	rof	short	9	9
+C	rof	short	10	9
+C	rof	short	11	9
+C	rof	short	12	12
+C	rof	short	13	12
+C	rof	short	14	12
+C	rof	long	3	3
+C	rof	long	4	3
+C	rof	long	5	3
+C	rof	long	6	6
+C	rof	long	7	6
+C	rof	long	8	6
+C	rof	long	9	9
+C	rof	long	10	9
+C	rof	long	11	9
+C	rof	long	12	12
+C	rof	long	13	12
+C	rof	long	14	12
+C	ru	short	3	3
+C	ru	short	4	3
+C	ru	short	5	3
+C	ru	short	6	6
+C	ru	short	7	6
+C	ru	short	8	6
+C	ru	short	9	9
+C	ru	short	10	9
+C	ru	short	11	9
+C	ru	short	12	12
+C	ru	short	13	12
+C	ru	short	14	12
+C	ru	long	3	3
+C	ru	long	4	3
+C	ru	long	5	3
+C	ru	long	6	6
+C	ru	long	7	6
+C	ru	long	8	6
+C	ru	long	9	9
+C	ru	long	10	9
+C	ru	long	11	9
+C	ru	long	12	12
+C	ru	long	13	12
+C	ru	long	14	12
+C	rwk	short	3	3
+C	rwk	short	4	3
+C	rwk	short	5	3
+C	rwk	short	6	6
+C	rwk	short	7	6
+C	rwk	short	8	6
+C	rwk	short	9	9
+C	rwk	short	10	9
+C	rwk	short	11	9
+C	rwk	short	12	12
+C	rwk	short	13	12
+C	rwk	short	14	12
+C	rwk	long	3	3
+C	rwk	long	4	3
+C	rwk	long	5	3
+C	rwk	long	6	6
+C	rwk	long	7	6
+C	rwk	long	8	6
+C	rwk	long	9	9
+C	rwk	long	10	9
+C	rwk	long	11	9
+C	rwk	long	12	12
+C	rwk	long	13	12
+C	rwk	long	14	12
+C	sah	short	3	3
+C	sah	short	4	3
+C	sah	short	5	3
+C	sah	short	6	6
+C	sah	short	7	6
+C	sah	short	8	6
+C	sah	short	9	9
+C	sah	short	10	9
+C	sah	short	11	9
+C	sah	short	12	12
+C	sah	short	13	12
+C	sah	short	14	12
+C	sah	long	3	3
+C	sah	long	4	3
+C	sah	long	5	3
+C	sah	long	6	6
+C	sah	long	7	6
+C	sah	long	8	6
+C	sah	long	9	9
+C	sah	long	10	9
+C	sah	long	11	9
+C	sah	long	12	12
+C	sah	long	13	12
+C	sah	long	14	12
+C	saq	short	3	3
+C	saq	short	4	3
+C	saq	short	5	3
+C	saq	short	6	6
+C	saq	short	7	6
+C	saq	short	8	6
+C	saq	short	9	9
+C	saq	short	10	9
+C	saq	short	11	9
+C	saq	short	12	12
+C	saq	short	13	12
+C	saq	short	14	12
+C	saq	long	3	3
+C	saq	long	4	3
+C	saq	long	5	3
+C	saq	long	6	6
+C	saq	long	7	6
+C	saq	long	8	6
+C	saq	long	9	9
+C	saq	long	10	9
+C	saq	long	11	9
+C	saq	long	12	12
+C	saq	long	13	12
+C	saq	long	14	12
+C	sat	short	3	3
+C	sat	short	4	3
+C	sat	short	5	3
+C	sat	short	6	6
+C	sat	short	7	6
+C	sat	short	8	6
+C	sat	short	9	9
+C	sat	short	10	9
+C	sat	short	11	9
+C	sat	short	12	12
+C	sat	short	13	12
+C	sat	short	14	12
+C	sat	long	3	3
+C	sat	long	4	3
+C	sat	long	5	3
+C	sat	long	6	6
+C	sat	long	7	6
+C	sat	long	8	6
+C	sat	long	9	9
+C	sat	long	10	9
+C	sat	long	11	9
+C	sat	long	12	12
+C	sat	long	13	12
+C	sat	long	14	12
+C	sc	short	3	3
+C	sc	short	4	3
+C	sc	short	5	3
+C	sc	short	6	6
+C	sc	short	7	6
+C	sc	short	8	6
+C	sc	short	9	9
+C	sc	short	10	9
+C	sc	short	11	9
+C	sc	short	12	12
+C	sc	short	13	12
+C	sc	short	14	12
+C	sc	long	3	3
+C	sc	long	4	3
+C	sc	long	5	3
+C	sc	long	6	6
+C	sc	long	7	6
+C	sc	long	8	6
+C	sc	long	9	9
+C	sc	long	10	9
+C	sc	long	11	9
+C	sc	long	12	12
+C	sc	long	13	12
+C	sc	long	14	12
+C	scn	short	3	3
+C	scn	short	4	3
+C	scn	short	5	3
+C	scn	short	6	6
+C	scn	short	7	6
+C	scn	short	8	6
+C	scn	short	9	9
+C	scn	short	10	9
+C	scn	short	11	9
+C	scn	short	12	12
+C	scn	short	13	12
+C	scn	short	14	12
+C	scn	long	3	3
+C	scn	long	4	3
+C	scn	long	5	3
+C	scn	long	6	6
+C	scn	long	7	6
+C	scn	long	8	6
+C	scn	long	9	9
+C	scn	long	10	9
+C	scn	long	11	9
+C	scn	long	12	12
+C	scn	long	13	12
+C	scn	long	14	12
+C	sd	short	3	3
+C	sd	short	4	3
+C	sd	short	5	3
+C	sd	short	6	6
+C	sd	short	7	6
+C	sd	short	8	6
+C	sd	short	9	9
+C	sd	short	10	9
+C	sd	short	11	9
+C	sd	short	12	12
+C	sd	short	13	12
+C	sd	short	14	12
+C	sd	long	3	3
+C	sd	long	4	3
+C	sd	long	5	3
+C	sd	long	6	6
+C	sd	long	7	6
+C	sd	long	8	6
+C	sd	long	9	9
+C	sd	long	10	9
+C	sd	long	11	9
+C	sd	long	12	12
+C	sd	long	13	12
+C	sd	long	14	12
+C	sdh	short	3	3
+C	sdh	short	4	3
+C	sdh	short	5	3
+C	sdh	short	6	6
+C	sdh	short	7	6
+C	sdh	short	8	6
+C	sdh	short	9	9
+C	sdh	short	10	9
+C	sdh	short	11	9
+C	sdh	short	12	12
+C	sdh	short	13	12
+C	sdh	short	14	12
+C	sdh	long	3	3
+C	sdh	long	4	3
+C	sdh	long	5	3
+C	sdh	long	6	6
+C	sdh	long	7	6
+C	sdh	long	8	6
+C	sdh	long	9	9
+C	sdh	long	10	9
+C	sdh	long	11	9
+C	sdh	long	12	12
+C	sdh	long	13	12
+C	sdh	long	14	12
+C	se	short	3	3
+C	se	short	4	3
+C	se	short	5	3
+C	se	short	6	6
+C	se	short	7	6
+C	se	short	8	6
+C	se	short	9	9
+C	se	short	10	9
+C	se	short	11	9
+C	se	short	12	12
+C	se	short	13	12
+C	se	short	14	12
+C	se	long	3	3
+C	se	long	4	3
+C	se	long	5	3
+C	se	long	6	6
+C	se	long	7	6
+C	se	long	8	6
+C	se	long	9	9
+C	se	long	10	9
+C	se	long	11	9
+C	se	long	12	12
+C	se	long	13	12
+C	se	long	14	12
+C	seh	short	3	3
+C	seh	short	4	3
+C	seh	short	5	3
+C	seh	short	6	6
+C	seh	short	7	6
+C	seh	short	8	6
+C	seh	short	9	9
+C	seh	short	10	9
+C	seh	short	11	9
+C	seh	short	12	12
+C	seh	short	13	12
+C	seh	short	14	12
+C	seh	long	3	3
+C	seh	long	4	3
+C	seh	long	5	3
+C	seh	long	6	6
+C	seh	long	7	6
+C	seh	long	8	6
+C	seh	long	9	9
+C	seh	long	10	9
+C	seh	long	11	9
+C	seh	long	12	12
+C	seh	long	13	12
+C	seh	long	14	12
+C	ses	short	3	3
+C	ses	short	4	3
+C	ses	short	5	3
+C	ses	short	6	6
+C	ses	short	7	6
+C	ses	short	8	6
+C	ses	short	9	9
+C	ses	short	10	9
+C	ses	short	11	9
+C	ses	short	12	12
+C	ses	short	13	12
+C	ses	short	14	12
+C	ses	long	3	3
+C	ses	long	4	3
+C	ses	long	5	3
+C	ses	long	6	6
+C	ses	long	7	6
+C	ses	long	8	6
+C	ses	long	9	9
+C	ses	long	10	9
+C	ses	long	11	9
+C	ses	long	12	12
+C	ses	long	13	12
+C	ses	long	14	12
+C	sg	short	3	3
+C	sg	short	4	3
+C	sg	short	5	3
+C	sg	short	6	6
+C	sg	short	7	6
+C	sg	short	8	6
+C	sg	short	9	9
+C	sg	short	10	9
+C	sg	short	11	9
+C	sg	short	12	12
+C	sg	short	13	12
+C	sg	short	14	12
+C	sg	long	3	3
+C	sg	long	4	3
+C	sg	long	5	3
+C	sg	long	6	6
+C	sg	long	7	6
+C	sg	long	8	6
+C	sg	long	9	9
+C	sg	long	10	9
+C	sg	long	11	9
+C	sg	long	12	12
+C	sg	long	13	12
+C	sg	long	14	12
+C	sgs	short	3	3
+C	sgs	short	4	3
+C	sgs	short	5	3
+C	sgs	short	6	6
+C	sgs	short	7	6
+C	sgs	short	8	6
+C	sgs	short	9	9
+C	sgs	short	10	9
+C	sgs	short	11	9
+C	sgs	short	12	12
+C	sgs	short	13	12
+C	sgs	short	14	12
+C	sgs	long	3	3
+C	sgs	long	4	3
+C	sgs	long	5	3
+C	sgs	long	6	6
+C	sgs	long	7	6
+C	sgs	long	8	6
+C	sgs	long	9	9
+C	sgs	long	10	9
+C	sgs	long	11	9
+C	sgs	long	12	12
+C	sgs	long	13	12
+C	sgs	long	14	12
+C	shi	short	3	3
+C	shi	short	4	3
+C	shi	short	5	3
+C	shi	short	6	6
+C	shi	short	7	6
+C	shi	short	8	6
+C	shi	short	9	9
+C	shi	short	10	9
+C	shi	short	11	9
+C	shi	short	12	12
+C	shi	short	13	12
+C	shi	short	14	12
+C	shi	long	3	3
+C	shi	long	4	3
+C	shi	long	5	3
+C	shi	long	6	6
+C	shi	long	7	6
+C	shi	long	8	6
+C	shi	long	9	9
+C	shi	long	10	9
+C	shi	long	11	9
+C	shi	long	12	12
+C	shi	long	13	12
+C	shi	long	14	12
+C	si	short	3	3
+C	si	short	4	3
+C	si	short	5	3
+C	si	short	6	6
+C	si	short	7	6
+C	si	short	8	6
+C	si	short	9	9
+C	si	short	10	9
+C	si	short	11	9
+C	si	short	12	12
+C	si	short	13	12
+C	si	short	14	12
+C	si	long	3	3
+C	si	long	4	3
+C	si	long	5	3
+C	si	long	6	6
+C	si	long	7	6
+C	si	long	8	6
+C	si	long	9	9
+C	si	long	10	9
+C	si	long	11	9
+C	si	long	12	12
+C	si	long	13	12
+C	si	long	14	12
+C	sk	short	3	3
+C	sk	short	4	3
+C	sk	short	5	3
+C	sk	short	6	6
+C	sk	short	7	6
+C	sk	short	8	6
+C	sk	short	9	9
+C	sk	short	10	9
+C	sk	short	11	9
+C	sk	short	12	12
+C	sk	short	13	12
+C	sk	short	14	12
+C	sk	long	3	3
+C	sk	long	4	3
+C	sk	long	5	3
+C	sk	long	6	6
+C	sk	long	7	6
+C	sk	long	8	6
+C	sk	long	9	9
+C	sk	long	10	9
+C	sk	long	11	9
+C	sk	long	12	12
+C	sk	long	13	12
+C	sk	long	14	12
+C	sl	short	3	3
+C	sl	short	4	3
+C	sl	short	5	3
+C	sl	short	6	6
+C	sl	short	7	6
+C	sl	short	8	6
+C	sl	short	9	9
+C	sl	short	10	9
+C	sl	short	11	9
+C	sl	short	12	12
+C	sl	short	13	12
+C	sl	short	14	12
+C	sl	long	3	3
+C	sl	long	4	3
+C	sl	long	5	3
+C	sl	long	6	6
+C	sl	long	7	6
+C	sl	long	8	6
+C	sl	long	9	9
+C	sl	long	10	9
+C	sl	long	11	9
+C	sl	long	12	12
+C	sl	long	13	12
+C	sl	long	14	12
+C	sma	short	3	3
+C	sma	short	4	3
+C	sma	short	5	3
+C	sma	short	6	6
+C	sma	short	7	6
+C	sma	short	8	6
+C	sma	short	9	9
+C	sma	short	10	9
+C	sma	short	11	9
+C	sma	short	12	12
+C	sma	short	13	12
+C	sma	short	14	12
+C	sma	long	3	3
+C	sma	long	4	3
+C	sma	long	5	3
+C	sma	long	6	6
+C	sma	long	7	6
+C	sma	long	8	6
+C	sma	long	9	9
+C	sma	long	10	9
+C	sma	long	11	9
+C	sma	long	12	12
+C	sma	long	13	12
+C	sma	long	14	12
+C	smj	short	3	3
+C	smj	short	4	3
+C	smj	short	5	3
+C	smj	short	6	6
+C	smj	short	7	6
+C	smj	short	8	6
+C	smj	short	9	9
+C	smj	short	10	9
+C	smj	short	11	9
+C	smj	short	12	12
+C	smj	short	13	12
+C	smj	short	14	12
+C	smj	long	3	3
+C	smj	long	4	3
+C	smj	long	5	3
+C	smj	long	6	6
+C	smj	long	7	6
+C	smj	long	8	6
+C	smj	long	9	9
+C	smj	long	10	9
+C	smj	long	11	9
+C	smj	long	12	12
+C	smj	long	13	12
+C	smj	long	14	12
+C	smn	short	3	3
+C	smn	short	4	3
+C	smn	short	5	3
+C	smn	short	6	6
+C	smn	short	7	6
+C	smn	short	8	6
+C	smn	short	9	9
+C	smn	short	10	9
+C	smn	short	11	9
+C	smn	short	12	12
+C	smn	short	13	12
+C	smn	short	14	12
+C	smn	long	3	3
+C	smn	long	4	3
+C	smn	long	5	3
+C	smn	long	6	6
+C	smn	long	7	6
+C	smn	long	8	6
+C	smn	long	9	9
+C	smn	long	10	9
+C	smn	long	11	9
+C	smn	long	12	12
+C	smn	long	13	12
+C	smn	long	14	12
+C	sms	short	3	3
+C	sms	short	4	3
+C	sms	short	5	3
+C	sms	short	6	6
+C	sms	short	7	6
+C	sms	short	8	6
+C	sms	short	9	9
+C	sms	short	10	9
+C	sms	short	11	9
+C	sms	short	12	12
+C	sms	short	13	12
+C	sms	short	14	12
+C	sms	long	3	3
+C	sms	long	4	3
+C	sms	long	5	3
+C	sms	long	6	6
+C	sms	long	7	6
+C	sms	long	8	6
+C	sms	long	9	9
+C	sms	long	10	9
+C	sms	long	11	9
+C	sms	long	12	12
+C	sms	long	13	12
+C	sms	long	14	12
+C	sn	short	3	3
+C	sn	short	4	3
+C	sn	short	5	3
+C	sn	short	6	6
+C	sn	short	7	6
+C	sn	short	8	6
+C	sn	short	9	9
+C	sn	short	10	9
+C	sn	short	11	9
+C	sn	short	12	12
+C	sn	short	13	12
+C	sn	short	14	12
+C	sn	long	3	3
+C	sn	long	4	3
+C	sn	long	5	3
+C	sn	long	6	6
+C	sn	long	7	6
+C	sn	long	8	6
+C	sn	long	9	9
+C	sn	long	10	9
+C	sn	long	11	9
+C	sn	long	12	12
+C	sn	long	13	12
+C	sn	long	14	12
+C	so	short	3	3
+C	so	short	4	3
+C	so	short	5	3
+C	so	short	6	6
+C	so	short	7	6
+C	so	short	8	6
+C	so	short	9	9
+C	so	short	10	9
+C	so	short	11	9
+C	so	short	12	12
+C	so	short	13	12
+C	so	short	14	12
+C	so	long	3	3
+C	so	long	4	3
+C	so	long	5	3
+C	so	long	6	6
+C	so	long	7	6
+C	so	long	8	6
+C	so	long	9	9
+C	so	long	10	9
+C	so	long	11	9
+C	so	long	12	12
+C	so	long	13	12
+C	so	long	14	12
+C	sq	short	3	3
+C	sq	short	4	3
+C	sq	short	5	3
+C	sq	short	6	6
+C	sq	short	7	6
+C	sq	short	8	6
+C	sq	short	9	9
+C	sq	short	10	9
+C	sq	short	11	9
+C	sq	short	12	12
+C	sq	short	13	12
+C	sq	short	14	12
+C	sq	long	3	3
+C	sq	long	4	3
+C	sq	long	5	3
+C	sq	long	6	6
+C	sq	long	7	6
+C	sq	long	8	6
+C	sq	long	9	9
+C	sq	long	10	9
+C	sq	long	11	9
+C	sq	long	12	12
+C	sq	long	13	12
+C	sq	long	14	12
+C	sr	short	3	3
+C	sr	short	4	3
+C	sr	short	5	3
+C	sr	short	6	6
+C	sr	short	7	6
+C	sr	short	8	6
+C	sr	short	9	9
+C	sr	short	10	9
+C	sr	short	11	9
+C	sr	short	12	12
+C	sr	short	13	12
+C	sr	short	14	12
+C	sr	long	3	3
+C	sr	long	4	3
+C	sr	long	5	3
+C	sr	long	6	6
+C	sr	long	7	6
+C	sr	long	8	6
+C	sr	long	9	9
+C	sr	long	10	9
+C	sr	long	11	9
+C	sr	long	12	12
+C	sr	long	13	12
+C	sr	long	14	12
+C	ss	short	3	3
+C	ss	short	4	3
+C	ss	short	5	3
+C	ss	short	6	6
+C	ss	short	7	6
+C	ss	short	8	6
+C	ss	short	9	9
+C	ss	short	10	9
+C	ss	short	11	9
+C	ss	short	12	12
+C	ss	short	13	12
+C	ss	short	14	12
+C	ss	long	3	3
+C	ss	long	4	3
+C	ss	long	5	3
+C	ss	long	6	6
+C	ss	long	7	6
+C	ss	long	8	6
+C	ss	long	9	9
+C	ss	long	10	9
+C	ss	long	11	9
+C	ss	long	12	12
+C	ss	long	13	12
+C	ss	long	14	12
+C	ssy	short	3	3
+C	ssy	short	4	3
+C	ssy	short	5	3
+C	ssy	short	6	6
+C	ssy	short	7	6
+C	ssy	short	8	6
+C	ssy	short	9	9
+C	ssy	short	10	9
+C	ssy	short	11	9
+C	ssy	short	12	12
+C	ssy	short	13	12
+C	ssy	short	14	12
+C	ssy	long	3	3
+C	ssy	long	4	3
+C	ssy	long	5	3
+C	ssy	long	6	6
+C	ssy	long	7	6
+C	ssy	long	8	6
+C	ssy	long	9	9
+C	ssy	long	10	9
+C	ssy	long	11	9
+C	ssy	long	12	12
+C	ssy	long	13	12
+C	ssy	long	14	12
+C	st	short	3	3
+C	st	short	4	3
+C	st	short	5	3
+C	st	short	6	6
+C	st	short	7	6
+C	st	short	8	6
+C	st	short	9	9
+C	st	short	10	9
+C	st	short	11	9
+C	st	short	12	12
+C	st	short	13	12
+C	st	short	14	12
+C	st	long	3	3
+C	st	long	4	3
+C	st	long	5	3
+C	st	long	6	6
+C	st	long	7	6
+C	st	long	8	6
+C	st	long	9	9
+C	st	long	10	9
+C	st	long	11	9
+C	st	long	12	12
+C	st	long	13	12
+C	st	long	14	12
+C	su	short	3	3
+C	su	short	4	3
+C	su	short	5	3
+C	su	short	6	6
+C	su	short	7	6
+C	su	short	8	6
+C	su	short	9	9
+C	su	short	10	9
+C	su	short	11	9
+C	su	short	12	12
+C	su	short	13	12
+C	su	short	14	12
+C	su	long	3	3
+C	su	long	4	3
+C	su	long	5	3
+C	su	long	6	6
+C	su	long	7	6
+C	su	long	8	6
+C	su	long	9	9
+C	su	long	10	9
+C	su	long	11	9
+C	su	long	12	12
+C	su	long	13	12
+C	su	long	14	12
+C	sv	short	3	3
+C	sv	short	4	3
+C	sv	short	5	3
+C	sv	short	6	6
+C	sv	short	7	6
+C	sv	short	8	6
+C	sv	short	9	9
+C	sv	short	10	9
+C	sv	short	11	9
+C	sv	short	12	12
+C	sv	short	13	12
+C	sv	short	14	12
+C	sv	long	3	3
+C	sv	long	4	3
+C	sv	long	5	3
+C	sv	long	6	6
+C	sv	long	7	6
+C	sv	long	8	6
+C	sv	long	9	9
+C	sv	long	10	9
+C	sv	long	11	9
+C	sv	long	12	12
+C	sv	long	13	12
+C	sv	long	14	12
+C	sw	short	3	3
+C	sw	short	4	3
+C	sw	short	5	3
+C	sw	short	6	6
+C	sw	short	7	6
+C	sw	short	8	6
+C	sw	short	9	9
+C	sw	short	10	9
+C	sw	short	11	9
+C	sw	short	12	12
+C	sw	short	13	12
+C	sw	short	14	12
+C	sw	long	3	3
+C	sw	long	4	3
+C	sw	long	5	3
+C	sw	long	6	6
+C	sw	long	7	6
+C	sw	long	8	6
+C	sw	long	9	9
+C	sw	long	10	9
+C	sw	long	11	9
+C	sw	long	12	12
+C	sw	long	13	12
+C	sw	long	14	12
+C	syr	short	3	3
+C	syr	short	4	3
+C	syr	short	5	3
+C	syr	short	6	6
+C	syr	short	7	6
+C	syr	short	8	6
+C	syr	short	9	9
+C	syr	short	10	9
+C	syr	short	11	9
+C	syr	short	12	12
+C	syr	short	13	12
+C	syr	short	14	12
+C	syr	long	3	3
+C	syr	long	4	3
+C	syr	long	5	3
+C	syr	long	6	6
+C	syr	long	7	6
+C	syr	long	8	6
+C	syr	long	9	9
+C	syr	long	10	9
+C	syr	long	11	9
+C	syr	long	12	12
+C	syr	long	13	12
+C	syr	long	14	12
+C	ta	short	3	3
+C	ta	short	4	3
+C	ta	short	5	3
+C	ta	short	6	6
+C	ta	short	7	6
+C	ta	short	8	6
+C	ta	short	9	9
+C	ta	short	10	9
+C	ta	short	11	9
+C	ta	short	12	12
+C	ta	short	13	12
+C	ta	short	14	12
+C	ta	long	3	3
+C	ta	long	4	3
+C	ta	long	5	3
+C	ta	long	6	6
+C	ta	long	7	6
+C	ta	long	8	6
+C	ta	long	9	9
+C	ta	long	10	9
+C	ta	long	11	9
+C	ta	long	12	12
+C	ta	long	13	12
+C	ta	long	14	12
+C	te	short	3	3
+C	te	short	4	3
+C	te	short	5	3
+C	te	short	6	6
+C	te	short	7	6
+C	te	short	8	6
+C	te	short	9	9
+C	te	short	10	9
+C	te	short	11	9
+C	te	short	12	12
+C	te	short	13	12
+C	te	short	14	12
+C	te	long	3	3
+C	te	long	4	3
+C	te	long	5	3
+C	te	long	6	6
+C	te	long	7	6
+C	te	long	8	6
+C	te	long	9	9
+C	te	long	10	9
+C	te	long	11	9
+C	te	long	12	12
+C	te	long	13	12
+C	te	long	14	12
+C	teo	short	3	3
+C	teo	short	4	3
+C	teo	short	5	3
+C	teo	short	6	6
+C	teo	short	7	6
+C	teo	short	8	6
+C	teo	short	9	9
+C	teo	short	10	9
+C	teo	short	11	9
+C	teo	short	12	12
+C	teo	short	13	12
+C	teo	short	14	12
+C	teo	long	3	3
+C	teo	long	4	3
+C	teo	long	5	3
+C	teo	long	6	6
+C	teo	long	7	6
+C	teo	long	8	6
+C	teo	long	9	9
+C	teo	long	10	9
+C	teo	long	11	9
+C	teo	long	12	12
+C	teo	long	13	12
+C	teo	long	14	12
+C	th	short	3	3
+C	th	short	4	3
+C	th	short	5	3
+C	th	short	6	6
+C	th	short	7	6
+C	th	short	8	6
+C	th	short	9	9
+C	th	short	10	9
+C	th	short	11	9
+C	th	short	12	12
+C	th	short	13	12
+C	th	short	14	12
+C	th	long	3	3
+C	th	long	4	4
+C	th	long	5	5
+C	th	long	6	6
+C	th	long	7	6
+C	th	long	8	6
+C	th	long	9	9
+C	th	long	10	10
+C	th	long	11	11
+C	th	long	12	12
+C	th	long	13	12
+C	th	long	14	12
+C	ti	short	3	3
+C	ti	short	4	3
+C	ti	short	5	3
+C	ti	short	6	6
+C	ti	short	7	6
+C	ti	short	8	6
+C	ti	short	9	9
+C	ti	short	10	9
+C	ti	short	11	9
+C	ti	short	12	12
+C	ti	short	13	12
+C	ti	short	14	12
+C	ti	long	3	3
+C	ti	long	4	3
+C	ti	long	5	3
+C	ti	long	6	6
+C	ti	long	7	6
+C	ti	long	8	6
+C	ti	long	9	9
+C	ti	long	10	9
+C	ti	long	11	9
+C	ti	long	12	12
+C	ti	long	13	12
+C	ti	long	14	12
+C	tig	short	3	3
+C	tig	short	4	3
+C	tig	short	5	3
+C	tig	short	6	6
+C	tig	short	7	6
+C	tig	short	8	6
+C	tig	short	9	9
+C	tig	short	10	9
+C	tig	short	11	9
+C	tig	short	12	12
+C	tig	short	13	12
+C	tig	short	14	12
+C	tig	long	3	3
+C	tig	long	4	3
+C	tig	long	5	3
+C	tig	long	6	6
+C	tig	long	7	6
+C	tig	long	8	6
+C	tig	long	9	9
+C	tig	long	10	9
+C	tig	long	11	9
+C	tig	long	12	12
+C	tig	long	13	12
+C	tig	long	14	12
+C	tk	short	3	3
+C	tk	short	4	3
+C	tk	short	5	3
+C	tk	short	6	6
+C	tk	short	7	6
+C	tk	short	8	6
+C	tk	short	9	9
+C	tk	short	10	9
+C	tk	short	11	9
+C	tk	short	12	12
+C	tk	short	13	12
+C	tk	short	14	12
+C	tk	long	3	3
+C	tk	long	4	3
+C	tk	long	5	3
+C	tk	long	6	6
+C	tk	long	7	6
+C	tk	long	8	6
+C	tk	long	9	9
+C	tk	long	10	9
+C	tk	long	11	9
+C	tk	long	12	12
+C	tk	long	13	12
+C	tk	long	14	12
+C	tn	short	3	3
+C	tn	short	4	3
+C	tn	short	5	3
+C	tn	short	6	6
+C	tn	short	7	6
+C	tn	short	8	6
+C	tn	short	9	9
+C	tn	short	10	9
+C	tn	short	11	9
+C	tn	short	12	12
+C	tn	short	13	12
+C	tn	short	14	12
+C	tn	long	3	3
+C	tn	long	4	3
+C	tn	long	5	3
+C	tn	long	6	6
+C	tn	long	7	6
+C	tn	long	8	6
+C	tn	long	9	9
+C	tn	long	10	9
+C	tn	long	11	9
+C	tn	long	12	12
+C	tn	long	13	12
+C	tn	long	14	12
+C	to	short	3	3
+C	to	short	4	4
+C	to	short	5	5
+C	to	short	6	6
+C	to	short	7	6
+C	to	short	8	6
+C	to	short	9	9
+C	to	short	10	9
+C	to	short	11	9
+C	to	short	12	12
+C	to	short	13	12
+C	to	short	14	12
+C	to	long	3	3
+C	to	long	4	4
+C	to	long	5	5
+C	to	long	6	6
+C	to	long	7	6
+C	to	long	8	6
+C	to	long	9	9
+C	to	long	10	9
+C	to	long	11	9
+C	to	long	12	12
+C	to	long	13	12
+C	to	long	14	12
+C	tpi	short	3	3
+C	tpi	short	4	3
+C	tpi	short	5	3
+C	tpi	short	6	6
+C	tpi	short	7	6
+C	tpi	short	8	6
+C	tpi	short	9	9
+C	tpi	short	10	9
+C	tpi	short	11	9
+C	tpi	short	12	12
+C	tpi	short	13	12
+C	tpi	short	14	12
+C	tpi	long	3	3
+C	tpi	long	4	3
+C	tpi	long	5	3
+C	tpi	long	6	6
+C	tpi	long	7	6
+C	tpi	long	8	6
+C	tpi	long	9	9
+C	tpi	long	10	9
+C	tpi	long	11	9
+C	tpi	long	12	12
+C	tpi	long	13	12
+C	tpi	long	14	12
+C	tr	short	3	3
+C	tr	short	4	3
+C	tr	short	5	3
+C	tr	short	6	6
+C	tr	short	7	6
+C	tr	short	8	6
+C	tr	short	9	9
+C	tr	short	10	9
+C	tr	short	11	9
+C	tr	short	12	12
+C	tr	short	13	12
+C	tr	short	14	12
+C	tr	long	3	3
+C	tr	long	4	3
+C	tr	long	5	3
+C	tr	long	6	6
+C	tr	long	7	6
+C	tr	long	8	6
+C	tr	long	9	9
+C	tr	long	10	9
+C	tr	long	11	9
+C	tr	long	12	12
+C	tr	long	13	12
+C	tr	long	14	12
+C	ts	short	3	3
+C	ts	short	4	3
+C	ts	short	5	3
+C	ts	short	6	6
+C	ts	short	7	6
+C	ts	short	8	6
+C	ts	short	9	9
+C	ts	short	10	9
+C	ts	short	11	9
+C	ts	short	12	12
+C	ts	short	13	12
+C	ts	short	14	12
+C	ts	long	3	3
+C	ts	long	4	3
+C	ts	long	5	3
+C	ts	long	6	6
+C	ts	long	7	6
+C	ts	long	8	6
+C	ts	long	9	9
+C	ts	long	10	9
+C	ts	long	11	9
+C	ts	long	12	12
+C	ts	long	13	12
+C	ts	long	14	12
+C	tzm	short	3	3
+C	tzm	short	4	3
+C	tzm	short	5	3
+C	tzm	short	6	6
+C	tzm	short	7	6
+C	tzm	short	8	6
+C	tzm	short	9	9
+C	tzm	short	10	9
+C	tzm	short	11	9
+C	tzm	short	12	12
+C	tzm	short	13	12
+C	tzm	short	14	12
+C	tzm	long	3	3
+C	tzm	long	4	3
+C	tzm	long	5	3
+C	tzm	long	6	6
+C	tzm	long	7	6
+C	tzm	long	8	6
+C	tzm	long	9	9
+C	tzm	long	10	9
+C	tzm	long	11	9
+C	tzm	long	12	12
+C	tzm	long	13	12
+C	tzm	long	14	12
+C	ug	short	3	3
+C	ug	short	4	3
+C	ug	short	5	3
+C	ug	short	6	6
+C	ug	short	7	6
+C	ug	short	8	6
+C	ug	short	9	9
+C	ug	short	10	9
+C	ug	short	11	9
+C	ug	short	12	12
+C	ug	short	13	12
+C	ug	short	14	12
+C	ug	long	3	3
+C	ug	long	4	3
+C	ug	long	5	3
+C	ug	long	6	6
+C	ug	long	7	6
+C	ug	long	8	6
+C	ug	long	9	9
+C	ug	long	10	9
+C	ug	long	11	9
+C	ug	long	12	12
+C	ug	long	13	12
+C	ug	long	14	12
+C	uk	short	3	3
+C	uk	short	4	3
+C	uk	short	5	3
+C	uk	short	6	6
+C	uk	short	7	6
+C	uk	short	8	6
+C	uk	short	9	9
+C	uk	short	10	9
+C	uk	short	11	9
+C	uk	short	12	12
+C	uk	short	13	12
+C	uk	short	14	12
+C	uk	long	3	3
+C	uk	long	4	3
+C	uk	long	5	3
+C	uk	long	6	6
+C	uk	long	7	6
+C	uk	long	8	6
+C	uk	long	9	9
+C	uk	long	10	9
+C	uk	long	11	9
+C	uk	long	12	12
+C	uk	long	13	12
+C	uk	long	14	12
+C	und	short	3	3
+C	und	short	4	3
+C	und	short	5	3
+C	und	short	6	6
+C	und	short	7	6
+C	und	short	8	6
+C	und	short	9	9
+C	und	short	10	9
+C	und	short	11	9
+C	und	short	12	12
+C	und	short	13	12
+C	und	short	14	12
+C	und	long	3	3
+C	und	long	4	3
+C	und	long	5	3
+C	und	long	6	6
+C	und	long	7	6
+C	und	long	8	6
+C	und	long	9	9
+C	und	long	10	9
+C	und	long	11	9
+C	und	long	12	12
+C	und	long	13	12
+C	und	long	14	12
+C	ur	short	3	3
+C	ur	short	4	3
+C	ur	short	5	5
+C	ur	short	6	5
+C	ur	short	7	7
+C	ur	short	8	7
+C	ur	short	9	9
+C	ur	short	10	9
+C	ur	short	11	11
+C	ur	short	12	11
+C	ur	short	13	12
+C	ur	short	14	12
+C	ur	long	3	3
+C	ur	long	4	3
+C	ur	long	5	5
+C	ur	long	6	5
+C	ur	long	7	7
+C	ur	long	8	7
+C	ur	long	9	9
+C	ur	long	10	9
+C	ur	long	11	11
+C	ur	long	12	11
+C	ur	long	13	12
+C	ur	long	14	12
+C	uz	short	3	3
+C	uz	short	4	3
+C	uz	short	5	3
+C	uz	short	6	6
+C	uz	short	7	6
+C	uz	short	8	6
+C	uz	short	9	9
+C	uz	short	10	9
+C	uz	short	11	9
+C	uz	short	12	12
+C	uz	short	13	12
+C	uz	short	14	12
+C	uz	long	3	3
+C	uz	long	4	3
+C	uz	long	5	3
+C	uz	long	6	6
+C	uz	long	7	6
+C	uz	long	8	6
+C	uz	long	9	9
+C	uz	long	10	9
+C	uz	long	11	9
+C	uz	long	12	12
+C	uz	long	13	12
+C	uz	long	14	12
+C	ve	short	3	3
+C	ve	short	4	3
+C	ve	short	5	3
+C	ve	short	6	6
+C	ve	short	7	6
+C	ve	short	8	6
+C	ve	short	9	9
+C	ve	short	10	9
+C	ve	short	11	9
+C	ve	short	12	12
+C	ve	short	13	12
+C	ve	short	14	12
+C	ve	long	3	3
+C	ve	long	4	3
+C	ve	long	5	3
+C	ve	long	6	6
+C	ve	long	7	6
+C	ve	long	8	6
+C	ve	long	9	9
+C	ve	long	10	9
+C	ve	long	11	9
+C	ve	long	12	12
+C	ve	long	13	12
+C	ve	long	14	12
+C	vec	short	3	3
+C	vec	short	4	3
+C	vec	short	5	3
+C	vec	short	6	6
+C	vec	short	7	6
+C	vec	short	8	6
+C	vec	short	9	9
+C	vec	short	10	9
+C	vec	short	11	9
+C	vec	short	12	12
+C	vec	short	13	12
+C	vec	short	14	12
+C	vec	long	3	3
+C	vec	long	4	3
+C	vec	long	5	3
+C	vec	long	6	6
+C	vec	long	7	6
+C	vec	long	8	6
+C	vec	long	9	9
+C	vec	long	10	9
+C	vec	long	11	9
+C	vec	long	12	12
+C	vec	long	13	12
+C	vec	long	14	12
+C	vi	short	3	3
+C	vi	short	4	3
+C	vi	short	5	3
+C	vi	short	6	6
+C	vi	short	7	6
+C	vi	short	8	6
+C	vi	short	9	9
+C	vi	short	10	9
+C	vi	short	11	9
+C	vi	short	12	12
+C	vi	short	13	12
+C	vi	short	14	12
+C	vi	long	3	3
+C	vi	long	4	3
+C	vi	long	5	3
+C	vi	long	6	6
+C	vi	long	7	6
+C	vi	long	8	6
+C	vi	long	9	9
+C	vi	long	10	9
+C	vi	long	11	9
+C	vi	long	12	12
+C	vi	long	13	12
+C	vi	long	14	12
+C	vo	short	3	3
+C	vo	short	4	3
+C	vo	short	5	3
+C	vo	short	6	6
+C	vo	short	7	6
+C	vo	short	8	6
+C	vo	short	9	9
+C	vo	short	10	9
+C	vo	short	11	9
+C	vo	short	12	12
+C	vo	short	13	12
+C	vo	short	14	12
+C	vo	long	3	3
+C	vo	long	4	3
+C	vo	long	5	3
+C	vo	long	6	6
+C	vo	long	7	6
+C	vo	long	8	6
+C	vo	long	9	9
+C	vo	long	10	9
+C	vo	long	11	9
+C	vo	long	12	12
+C	vo	long	13	12
+C	vo	long	14	12
+C	vun	short	3	3
+C	vun	short	4	3
+C	vun	short	5	3
+C	vun	short	6	6
+C	vun	short	7	6
+C	vun	short	8	6
+C	vun	short	9	9
+C	vun	short	10	9
+C	vun	short	11	9
+C	vun	short	12	12
+C	vun	short	13	12
+C	vun	short	14	12
+C	vun	long	3	3
+C	vun	long	4	3
+C	vun	long	5	3
+C	vun	long	6	6
+C	vun	long	7	6
+C	vun	long	8	6
+C	vun	long	9	9
+C	vun	long	10	9
+C	vun	long	11	9
+C	vun	long	12	12
+C	vun	long	13	12
+C	vun	long	14	12
+C	wa	short	3	3
+C	wa	short	4	3
+C	wa	short	5	3
+C	wa	short	6	6
+C	wa	short	7	6
+C	wa	short	8	6
+C	wa	short	9	9
+C	wa	short	10	9
+C	wa	short	11	9
+C	wa	short	12	12
+C	wa	short	13	12
+C	wa	short	14	12
+C	wa	long	3	3
+C	wa	long	4	3
+C	wa	long	5	3
+C	wa	long	6	6
+C	wa	long	7	6
+C	wa	long	8	6
+C	wa	long	9	9
+C	wa	long	10	9
+C	wa	long	11	9
+C	wa	long	12	12
+C	wa	long	13	12
+C	wa	long	14	12
+C	wae	short	3	3
+C	wae	short	4	3
+C	wae	short	5	3
+C	wae	short	6	6
+C	wae	short	7	6
+C	wae	short	8	6
+C	wae	short	9	9
+C	wae	short	10	9
+C	wae	short	11	9
+C	wae	short	12	12
+C	wae	short	13	12
+C	wae	short	14	12
+C	wae	long	3	3
+C	wae	long	4	3
+C	wae	long	5	3
+C	wae	long	6	6
+C	wae	long	7	6
+C	wae	long	8	6
+C	wae	long	9	9
+C	wae	long	10	9
+C	wae	long	11	9
+C	wae	long	12	12
+C	wae	long	13	12
+C	wae	long	14	12
+C	wo	short	3	3
+C	wo	short	4	3
+C	wo	short	5	3
+C	wo	short	6	6
+C	wo	short	7	6
+C	wo	short	8	6
+C	wo	short	9	9
+C	wo	short	10	9
+C	wo	short	11	9
+C	wo	short	12	12
+C	wo	short	13	12
+C	wo	short	14	12
+C	wo	long	3	3
+C	wo	long	4	3
+C	wo	long	5	3
+C	wo	long	6	6
+C	wo	long	7	6
+C	wo	long	8	6
+C	wo	long	9	9
+C	wo	long	10	9
+C	wo	long	11	9
+C	wo	long	12	12
+C	wo	long	13	12
+C	wo	long	14	12
+C	xh	short	3	3
+C	xh	short	4	3
+C	xh	short	5	3
+C	xh	short	6	6
+C	xh	short	7	6
+C	xh	short	8	6
+C	xh	short	9	9
+C	xh	short	10	9
+C	xh	short	11	9
+C	xh	short	12	12
+C	xh	short	13	12
+C	xh	short	14	12
+C	xh	long	3	3
+C	xh	long	4	3
+C	xh	long	5	3
+C	xh	long	6	6
+C	xh	long	7	6
+C	xh	long	8	6
+C	xh	long	9	9
+C	xh	long	10	9
+C	xh	long	11	9
+C	xh	long	12	12
+C	xh	long	13	12
+C	xh	long	14	12
+C	xog	short	3	3
+C	xog	short	4	3
+C	xog	short	5	3
+C	xog	short	6	6
+C	xog	short	7	6
+C	xog	short	8	6
+C	xog	short	9	9
+C	xog	short	10	9
+C	xog	short	11	9
+C	xog	short	12	12
+C	xog	short	13	12
+C	xog	short	14	12
+C	xog	long	3	3
+C	xog	long	4	3
+C	xog	long	5	3
+C	xog	long	6	6
+C	xog	long	7	6
+C	xog	long	8	6
+C	xog	long	9	9
+C	xog	long	10	9
+C	xog	long	11	9
+C	xog	long	12	12
+C	xog	long	13	12
+C	xog	long	14	12
+C	yi	short	3	3
+C	yi	short	4	3
+C	yi	short	5	3
+C	yi	short	6	6
+C	yi	short	7	6
+C	yi	short	8	6
+C	yi	short	9	9
+C	yi	short	10	9
+C	yi	short	11	9
+C	yi	short	12	12
+C	yi	short	13	12
+C	yi	short	14	12
+C	yi	long	3	3
+C	yi	long	4	3
+C	yi	long	5	3
+C	yi	long	6	6
+C	yi	long	7	6
+C	yi	long	8	6
+C	yi	long	9	9
+C	yi	long	10	9
+C	yi	long	11	9
+C	yi	long	12	12
+C	yi	long	13	12
+C	yi	long	14	12
+C	yo	short	3	3
+C	yo	short	4	3
+C	yo	short	5	3
+C	yo	short	6	6
+C	yo	short	7	6
+C	yo	short	8	6
+C	yo	short	9	9
+C	yo	short	10	9
+C	yo	short	11	9
+C	yo	short	12	12
+C	yo	short	13	12
+C	yo	short	14	12
+C	yo	long	3	3
+C	yo	long	4	3
+C	yo	long	5	3
+C	yo	long	6	6
+C	yo	long	7	6
+C	yo	long	8	6
+C	yo	long	9	9
+C	yo	long	10	9
+C	yo	long	11	9
+C	yo	long	12	12
+C	yo	long	13	12
+C	yo	long	14	12
+C	yue	short	3	3
+C	yue	short	4	4
+C	yue	short	5	4
+C	yue	short	6	4
+C	yue	short	7	4
+C	yue	short	8	8
+C	yue	short	9	8
+C	yue	short	10	8
+C	yue	short	11	8
+C	yue	short	12	12
+C	yue	short	13	12
+C	yue	short	14	12
+C	yue	long	3	3
+C	yue	long	4	4
+C	yue	long	5	4
+C	yue	long	6	4
+C	yue	long	7	4
+C	yue	long	8	8
+C	yue	long	9	8
+C	yue	long	10	8
+C	yue	long	11	8
+C	yue	long	12	12
+C	yue	long	13	12
+C	yue	long	14	12
+C	zh	short	3	0
+C	zh	short	4	4
+C	zh	short	5	4
+C	zh	short	6	4
+C	zh	short	7	4
+C	zh	short	8	8
+C	zh	short	9	8
+C	zh	short	10	8
+C	zh	short	11	8
+C	zh	short	12	12
+C	zh	short	13	12
+C	zh	short	14	12
+C	zh	long	3	0
+C	zh	long	4	4
+C	zh	long	5	4
+C	zh	long	6	4
+C	zh	long	7	4
+C	zh	long	8	8
+C	zh	long	9	8
+C	zh	long	10	8
+C	zh	long	11	8
+C	zh	long	12	12
+C	zh	long	13	12
+C	zh	long	14	12
+C	zu	short	3	3
+C	zu	short	4	3
+C	zu	short	5	3
+C	zu	short	6	6
+C	zu	short	7	6
+C	zu	short	8	6
+C	zu	short	9	9
+C	zu	short	10	9
+C	zu	short	11	9
+C	zu	short	12	12
+C	zu	short	13	12
+C	zu	short	14	12
+C	zu	long	3	3
+C	zu	long	4	3
+C	zu	long	5	3
+C	zu	long	6	6
+C	zu	long	7	6
+C	zu	long	8	6
+C	zu	long	9	9
+C	zu	long	10	9
+C	zu	long	11	9
+C	zu	long	12	12
+C	zu	long	13	12
+C	zu	long	14	12
