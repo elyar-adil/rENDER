@@ -118,6 +118,14 @@ impl GpuHealth {
     }
 }
 
+/// Mutually exclusive state of the most recent native presentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentationState {
+    Ready,
+    DrawablePending,
+    Backpressure,
+}
+
 /// A wgpu swapchain presenter for the browser window.
 pub struct GpuPresenter {
     device: wgpu::Device,
@@ -139,8 +147,7 @@ pub struct GpuPresenter {
     presented_frames: u64,
     skipped_frames: u64,
     backpressured_frames: u64,
-    present_pending: bool,
-    pending_backpressure: bool,
+    presentation_state: PresentationState,
     submissions: GpuSubmissions,
     health: Arc<GpuHealth>,
     synchronous_benchmark: bool,
@@ -268,8 +275,7 @@ impl GpuPresenter {
             presented_frames: 0,
             skipped_frames: 0,
             backpressured_frames: 0,
-            present_pending: false,
-            pending_backpressure: false,
+            presentation_state: PresentationState::Ready,
             submissions: GpuSubmissions::default(),
             health,
             synchronous_benchmark,
@@ -312,7 +318,7 @@ impl GpuPresenter {
 
     fn poll_gpu(&mut self, wait: bool) -> Result<(), String> {
         if let Some(error) = self.health.error() {
-            self.present_pending = true;
+            self.presentation_state = PresentationState::DrawablePending;
             return Err(error);
         }
         let mode = if wait {
@@ -321,7 +327,7 @@ impl GpuPresenter {
             wgpu::PollType::Poll
         };
         if let Err(error) = self.device.poll(mode) {
-            self.present_pending = true;
+            self.presentation_state = PresentationState::DrawablePending;
             // A Poll/indefinite wait has no timeout or foreign submission
             // index. Treat a returned device polling error as fatal even if
             // the loss callback has not been delivered yet.
@@ -330,7 +336,7 @@ impl GpuPresenter {
             return Err(error);
         }
         if let Some(error) = self.health.error() {
-            self.present_pending = true;
+            self.presentation_state = PresentationState::DrawablePending;
             return Err(error);
         }
         Ok(())
@@ -344,11 +350,10 @@ impl GpuPresenter {
         width: u32,
         height: u32,
     ) -> Result<Option<wgpu::SurfaceTexture>, String> {
-        self.present_pending = true;
-        self.pending_backpressure = false;
+        self.presentation_state = PresentationState::DrawablePending;
         self.poll_gpu(false)?;
         if !self.synchronous_benchmark && !self.submissions.can_submit() {
-            self.pending_backpressure = true;
+            self.presentation_state = PresentationState::Backpressure;
             self.backpressured_frames = self.backpressured_frames.saturating_add(1);
             if self.trace_presentations {
                 eprintln!(
@@ -560,8 +565,7 @@ impl GpuPresenter {
         // in-flight frames, allowing input and other app work to continue.
         self.poll_gpu(self.synchronous_benchmark)?;
         self.presented_frames = self.presented_frames.saturating_add(1);
-        self.present_pending = false;
-        self.pending_backpressure = false;
+        self.presentation_state = PresentationState::Ready;
         if self.trace_presentations {
             eprintln!(
                 "render-browser GPU drawable submitted: frame={} {}x{} completed={} in_flight={}",
@@ -818,11 +822,11 @@ fn create_frame_texture(
 
 impl PlatformPresenter for GpuPresenter {
     fn needs_present_retry(&self) -> bool {
-        self.present_pending || self.health.error().is_some()
+        self.presentation_state != PresentationState::Ready || self.health.error().is_some()
     }
 
     fn retry_delay(&self) -> Duration {
-        if self.pending_backpressure {
+        if self.presentation_state == PresentationState::Backpressure {
             Duration::from_millis(8)
         } else {
             Duration::from_millis(50)
