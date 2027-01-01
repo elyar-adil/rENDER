@@ -2705,7 +2705,7 @@ mod tests {
             "Arial 16px normal line height is {arial_height}"
         );
         assert!(
-            (16.0..28.0).contains(&cjk_request_height),
+            (16.0..28.0).contains(&cjk_height),
             "{} 16px normal line height is {cjk_height}",
             cjk_request.family
         );
