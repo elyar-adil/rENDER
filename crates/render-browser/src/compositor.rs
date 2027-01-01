@@ -119,6 +119,18 @@ pub trait PlatformPresenter: Send {
         false
     }
 
+    /// Ordinary drawable retries keep the existing low-frequency delay.
+    /// A saturated GPU submission queue can wake sooner without busy polling.
+    fn retry_delay(&self) -> Duration {
+        Duration::from_millis(50)
+    }
+
+    /// A fatal GPU device error is different from transient drawable
+    /// unavailability. The shell may replace that sink with CPU presentation.
+    fn device_failed(&self) -> bool {
+        false
+    }
+
     /// Composites one page surface at `origin` into the last full frame and
     /// presents the window without touching the chrome.
     ///

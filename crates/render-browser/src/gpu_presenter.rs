@@ -4,13 +4,14 @@
 //! [`GpuPresenter`] through the [`PlatformPresenter`] contract. The presenter
 //! uploads the frame into a texture, draws one fullscreen triangle through a
 //! wgpu render pipeline, and presents the window swapchain. That keeps the
-//! presentation on the same worker thread as the scroll composition while
-//! moving the final blit and scan-out off the CPU.
+//! presentation on the shell's event thread after the worker result passes
+//! current-page acceptance, while the GPU queue executes the final blit.
 //!
 //! The softbuffer presenter remains the fallback when no adapter/surface is
 //! available, so a machine without a usable D3D12 device still runs the shell.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use render_core::paint::Surface;
@@ -54,6 +55,69 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 /// wgpu requires buffer-copy rows to start on a 256-byte boundary.
 const COPY_BYTES_PER_ROW_ALIGNMENT: usize = 256;
 
+/// Bound outstanding submissions rather than waiting for every frame on
+/// the app event thread. A rejected third submission is retried with the
+/// latest accepted CPU frame; no stale pending frame is queued here.
+const MAX_GPU_IN_FLIGHT: u64 = 2;
+
+#[derive(Default)]
+struct GpuSubmissions {
+    submitted: u64,
+    completed: Arc<AtomicU64>,
+}
+
+impl GpuSubmissions {
+    fn in_flight(&self) -> u64 {
+        self.submitted
+            .saturating_sub(self.completed.load(Ordering::Acquire))
+    }
+
+    fn can_submit(&self) -> bool {
+        self.in_flight() < MAX_GPU_IN_FLIGHT
+    }
+
+    fn next_serial(&self) -> Result<u64, String> {
+        self.submitted
+            .checked_add(1)
+            .ok_or_else(|| "GPU submission serial overflow".to_owned())
+    }
+
+    fn record(&mut self, queue: &wgpu::Queue, serial: u64) {
+        self.submitted = serial;
+        let completed = Arc::clone(&self.completed);
+        queue.on_submitted_work_done(move || {
+            // Queue completion is ordered. Even if callbacks are delivered
+            // in an unexpected order, a late old callback cannot release a
+            // newer submission's slot.
+            completed.fetch_max(serial, Ordering::Release);
+        });
+    }
+}
+
+#[derive(Default)]
+struct GpuHealth {
+    failure: Mutex<Option<String>>,
+}
+
+impl GpuHealth {
+    fn fail(&self, message: String) {
+        let mut failure = self
+            .failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if failure.is_none() {
+            *failure = Some(message);
+        }
+    }
+
+    fn error(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
 /// A wgpu swapchain presenter for the browser window.
 pub struct GpuPresenter {
     device: wgpu::Device,
@@ -74,23 +138,45 @@ pub struct GpuPresenter {
     backend: String,
     presented_frames: u64,
     skipped_frames: u64,
+    backpressured_frames: u64,
     present_pending: bool,
+    pending_backpressure: bool,
+    submissions: GpuSubmissions,
+    health: Arc<GpuHealth>,
+    synchronous_benchmark: bool,
     trace_presentations: bool,
 }
 
 impl GpuPresenter {
     /// Creates the GPU surface on the current thread.
     ///
-    /// The surface, device and queue are `Send`, so the compositor worker can
-    /// take ownership of the presenter and present on its own thread. On a
-    /// machine with no usable D3D12 adapter this returns an error and the shell
-    /// falls back to its softbuffer presenter.
+    /// The shell's event thread retains the presenter and only submits
+    /// current-identity accepted pixels. On a machine with no usable GPU
+    /// adapter this returns an error and the shell uses softbuffer.
     ///
     /// # Errors
     ///
     /// Returns a human-readable error when the window surface, adapter, device
     /// or pipeline cannot be created.
     pub fn new(window: Arc<Window>) -> Result<Self, String> {
+        Self::new_with_mode(window, false)
+    }
+
+    /// Preserve the existing synchronous GPU benchmark's measured contract:
+    /// it still waits for each submitted frame's GPU work, rather than
+    /// accidentally measuring only the new asynchronous submission cost.
+    /// Production shell windows do not use this constructor.
+    /// # Errors
+    /// Returns the same initialization errors as the ordinary presenter.
+    pub fn new_synchronous_for_benchmark(window: Arc<Window>) -> Result<Self, String> {
+        Self::new_with_mode(window, true)
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "device, swapchain, health and pipeline are initialized together"
+    )]
+    fn new_with_mode(window: Arc<Window>, synchronous_benchmark: bool) -> Result<Self, String> {
         let size = window.inner_size();
         let backends = if cfg!(target_os = "windows") {
             wgpu::Backends::DX12
@@ -117,6 +203,15 @@ impl GpuPresenter {
             ..Default::default()
         }))
         .map_err(|error| format!("request GPU device: {error}"))?;
+        let health = Arc::new(GpuHealth::default());
+        let lost_health = Arc::clone(&health);
+        device.set_device_lost_callback(move |reason, message| {
+            lost_health.fail(format!("GPU device lost ({reason:?}): {message}"));
+        });
+        let error_health = Arc::clone(&health);
+        device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+            error_health.fail(format!("GPU device error: {error}"));
+        }));
         let capabilities = surface.get_capabilities(&adapter);
         let format = capabilities
             .formats
@@ -172,7 +267,12 @@ impl GpuPresenter {
             backend: format!("{:?}", adapter_info.backend),
             presented_frames: 0,
             skipped_frames: 0,
+            backpressured_frames: 0,
             present_pending: false,
+            pending_backpressure: false,
+            submissions: GpuSubmissions::default(),
+            health,
+            synchronous_benchmark,
             trace_presentations: std::env::var_os("RENDER_DEBUG_PRESENT").is_some(),
         })
     }
@@ -195,10 +295,9 @@ impl GpuPresenter {
         &self.backend
     }
 
-    /// Number of frames this presenter actually handed to the swapchain.
-    ///
-    /// A minimized or occluded window can skip a frame without failing the
-    /// compositor, so the benchmark uses this counter as its success check.
+    /// Number of frames handed to the swapchain, not a physical scanout
+    /// count. The explicit synchronous benchmark also waits for their GPU
+    /// completion before using this counter as its original success check.
     #[must_use]
     pub const fn presented_frames(&self) -> u64 {
         self.presented_frames
@@ -209,6 +308,69 @@ impl GpuPresenter {
     #[must_use]
     pub const fn skipped_frames(&self) -> u64 {
         self.skipped_frames
+    }
+
+    fn poll_gpu(&mut self, wait: bool) -> Result<(), String> {
+        if let Some(error) = self.health.error() {
+            self.present_pending = true;
+            return Err(error);
+        }
+        let mode = if wait {
+            wgpu::PollType::wait_indefinitely()
+        } else {
+            wgpu::PollType::Poll
+        };
+        if let Err(error) = self.device.poll(mode) {
+            self.present_pending = true;
+            // A Poll/indefinite wait has no timeout or foreign submission
+            // index. Treat a returned device polling error as fatal even if
+            // the loss callback has not been delivered yet.
+            let error = format!("poll GPU frame: {error}");
+            self.health.fail(error.clone());
+            return Err(error);
+        }
+        if let Some(error) = self.health.error() {
+            self.present_pending = true;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Reserve a drawable and a bounded queue slot *before* any texture
+    /// writes. Backpressure or occlusion therefore cannot accumulate staging
+    /// uploads. The app retains/retries the newest accepted frame instead.
+    fn prepare_drawable(
+        &mut self,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<wgpu::SurfaceTexture>, String> {
+        self.present_pending = true;
+        self.pending_backpressure = false;
+        self.poll_gpu(false)?;
+        if !self.synchronous_benchmark && !self.submissions.can_submit() {
+            self.pending_backpressure = true;
+            self.backpressured_frames = self.backpressured_frames.saturating_add(1);
+            if self.trace_presentations {
+                eprintln!(
+                    "render-browser GPU backpressure: in_flight={} skipped={}",
+                    self.submissions.in_flight(),
+                    self.backpressured_frames
+                );
+            }
+            return Ok(None);
+        }
+        self.resize(width, height)?;
+        let frame = self.acquire_frame()?;
+        if frame.is_none() {
+            self.skipped_frames = self.skipped_frames.saturating_add(1);
+            if self.trace_presentations {
+                eprintln!(
+                    "render-browser GPU drawable unavailable: skipped={} presented={}",
+                    self.skipped_frames, self.presented_frames
+                );
+            }
+        }
+        Ok(frame)
     }
 
     fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
@@ -262,14 +424,14 @@ impl GpuPresenter {
         }
     }
 
-    fn upload_and_present(&mut self) -> Result<(), String> {
+    fn upload_and_present(&mut self, drawable: wgpu::SurfaceTexture) -> Result<(), String> {
         let width = self.width;
         let height = self.height;
         if width == 0 || height == 0 || self.base.len() != frame_pixels(width, height)? {
             return Err("GPU base frame and surface sizes differ".to_owned());
         }
         fill_rgba(&self.base, width, height, &mut self.rgba)?;
-        self.upload_rgba_region(0, 0, width, height)
+        self.upload_rgba_region(0, 0, width, height, drawable)
     }
 
     /// Uploads one rectangle of the CPU frame and presents the window.
@@ -283,9 +445,10 @@ impl GpuPresenter {
         origin_y: u32,
         width: u32,
         height: u32,
+        drawable: wgpu::SurfaceTexture,
     ) -> Result<(), String> {
         self.upload_region(origin_x, origin_y, width, height)?;
-        self.present_texture()
+        self.present_texture(drawable)
     }
 
     /// Converts and uploads one rectangle, without presenting.
@@ -358,21 +521,8 @@ impl GpuPresenter {
     }
 
     /// Draws the uploaded texture and hands the swapchain image to the window.
-    fn present_texture(&mut self) -> Result<(), String> {
-        let Some(frame) = self.acquire_frame()? else {
-            // A minimized/initially occluded window may not hand out a
-            // drawable. Keep the pending state so a static first frame is
-            // retried even if no further scroll or DOM mutation occurs.
-            self.skipped_frames = self.skipped_frames.saturating_add(1);
-            self.present_pending = true;
-            if self.trace_presentations {
-                eprintln!(
-                    "render-browser GPU drawable unavailable: skipped={} presented={}",
-                    self.skipped_frames, self.presented_frames
-                );
-            }
-            return Ok(());
-        };
+    fn present_texture(&mut self, frame: wgpu::SurfaceTexture) -> Result<(), String> {
+        let serial = self.submissions.next_serial()?;
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -403,16 +553,23 @@ impl GpuPresenter {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit(Some(encoder.finish()));
+        self.submissions.record(&self.queue, serial);
         self.queue.present(frame);
-        self.device
-            .poll(wgpu::PollType::wait_indefinitely())
-            .map_err(|error| format!("wait for the GPU frame: {error}"))?;
+        // Only the explicit historical GPU benchmark waits. The actual shell
+        // performs a nonblocking error/callback poll and submits at most two
+        // in-flight frames, allowing input and other app work to continue.
+        self.poll_gpu(self.synchronous_benchmark)?;
         self.presented_frames = self.presented_frames.saturating_add(1);
         self.present_pending = false;
+        self.pending_backpressure = false;
         if self.trace_presentations {
             eprintln!(
-                "render-browser GPU drawable submitted: frame={} {}x{}",
-                self.presented_frames, self.width, self.height
+                "render-browser GPU drawable submitted: frame={} {}x{} completed={} in_flight={}",
+                self.presented_frames,
+                self.width,
+                self.height,
+                self.submissions.completed.load(Ordering::Acquire),
+                self.submissions.in_flight()
             );
         }
         Ok(())
@@ -661,7 +818,19 @@ fn create_frame_texture(
 
 impl PlatformPresenter for GpuPresenter {
     fn needs_present_retry(&self) -> bool {
-        self.present_pending
+        self.present_pending || self.health.error().is_some()
+    }
+
+    fn retry_delay(&self) -> Duration {
+        if self.pending_backpressure {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(50)
+        }
+    }
+
+    fn device_failed(&self) -> bool {
+        self.health.error().is_some()
     }
 
     fn present_frame(
@@ -678,7 +847,6 @@ impl PlatformPresenter for GpuPresenter {
                 frame.len()
             ));
         }
-        self.resize(width, height)?;
         let row_bytes = rgba_row_bytes(width)?;
         let expected_rgba = row_bytes
             .checked_mul(
@@ -693,12 +861,17 @@ impl PlatformPresenter for GpuPresenter {
             .map(|(_, _, width, height)| u64::from(*width) * u64::from(*height))
             .sum();
         if damage.is_empty()
+            || self.width != width
+            || self.height != height
             || self.base.len() != frame.len()
             || self.rgba.len() != expected_rgba
             || damaged_area.saturating_mul(4) >= u64::from(width) * u64::from(height) * 3
         {
             return self.present_full(frame, width, height);
         }
+        let Some(drawable) = self.prepare_drawable(width, height)? else {
+            return Ok(());
+        };
         for &(x, y, region_width, region_height) in damage {
             let right = x.saturating_add(region_width).min(width);
             let bottom = y.saturating_add(region_height).min(height);
@@ -751,7 +924,7 @@ impl PlatformPresenter for GpuPresenter {
             }
             self.upload_region(x, y, region_width, region_height)?;
         }
-        self.present_texture()
+        self.present_texture(drawable)
     }
 
     fn prefers_rgba_page(&self) -> bool {
@@ -766,12 +939,14 @@ impl PlatformPresenter for GpuPresenter {
                 frame.len()
             ));
         }
-        self.resize(width, height)?;
+        let Some(drawable) = self.prepare_drawable(width, height)? else {
+            return Ok(());
+        };
         self.base.clear();
         self.base.extend_from_slice(frame);
         self.width = width;
         self.height = height;
-        self.upload_and_present()
+        self.upload_and_present(drawable)
     }
 
     fn present_page(
@@ -804,6 +979,9 @@ impl PlatformPresenter for GpuPresenter {
         }) {
             return Err("native GPU overlay exceeds current page".to_owned());
         }
+        let Some(drawable) = self.prepare_drawable(self.width, self.height)? else {
+            return Ok(started.elapsed());
+        };
         let row_bytes = rgba_row_bytes(self.width)?;
         let (copy_width, copy_height) = write_page_rgba(
             &mut self.rgba,
@@ -820,7 +998,7 @@ impl PlatformPresenter for GpuPresenter {
         // `base` is only the source for a later full-window upload; the scroll
         // path updates the upload buffer directly so the unchanged chrome is
         // neither converted nor transferred again.
-        self.upload_rgba_region(origin_x, origin_y, copy_width, copy_height)?;
+        self.upload_rgba_region(origin_x, origin_y, copy_width, copy_height, drawable)?;
         Ok(started.elapsed())
     }
 }
@@ -1190,5 +1368,109 @@ mod tests {
         let mut expected = Vec::new();
         fill_rgba(&reference, width, height, &mut expected).unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn gpu_submission_slots_are_bounded_and_late_callbacks_cannot_rewind() {
+        use super::{GpuHealth, GpuSubmissions, MAX_GPU_IN_FLIGHT};
+        use std::sync::atomic::Ordering;
+
+        let mut submissions = GpuSubmissions::default();
+        assert_eq!(submissions.in_flight(), 0);
+        for serial in 1..=MAX_GPU_IN_FLIGHT {
+            assert!(submissions.can_submit());
+            assert_eq!(submissions.next_serial().unwrap(), serial);
+            submissions.submitted = serial;
+        }
+        assert!(!submissions.can_submit());
+        submissions.completed.fetch_max(1, Ordering::Release);
+        assert!(submissions.can_submit());
+        submissions.submitted = MAX_GPU_IN_FLIGHT + 1;
+        assert!(!submissions.can_submit());
+        submissions
+            .completed
+            .fetch_max(MAX_GPU_IN_FLIGHT, Ordering::Release);
+        submissions.completed.fetch_max(1, Ordering::Release);
+        assert_eq!(submissions.in_flight(), 1);
+        submissions
+            .completed
+            .fetch_max(MAX_GPU_IN_FLIGHT + 1, Ordering::Release);
+        assert_eq!(submissions.in_flight(), 0);
+
+        let health = GpuHealth::default();
+        assert!(health.error().is_none());
+        health.fail("actual first device error".to_owned());
+        health.fail("later device error".to_owned());
+        assert_eq!(health.error().as_deref(), Some("actual first device error"));
+    }
+
+    /// Requires actual GPU queue callbacks and a real device destruction,
+    /// never substitutes a fabricated completion or error. The on-device
+    /// validation lane explicitly enables ignored GPU tests.
+    #[test]
+    #[ignore = "requires an actual wgpu adapter"]
+    fn actual_gpu_nonblocking_poll_completes_submissions_and_reports_device_loss() {
+        use super::{GpuHealth, GpuSubmissions};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .expect("actual GPU adapter required");
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("actual GPU device");
+        let health = Arc::new(GpuHealth::default());
+        let lost_health = Arc::clone(&health);
+        device.set_device_lost_callback(move |reason, message| {
+            lost_health.fail(format!("actual GPU lost ({reason:?}): {message}"));
+        });
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("actual nonblocking queue validation"),
+            size: 4096,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut submissions = GpuSubmissions::default();
+        for _ in 0..2 {
+            assert!(submissions.can_submit());
+            let mut encoder =
+                device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            encoder.clear_buffer(&buffer, 0, None);
+            let serial = submissions.next_serial().unwrap();
+            queue.submit(Some(encoder.finish()));
+            submissions.record(&queue, serial);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while submissions.in_flight() != 0 {
+            device
+                .poll(wgpu::PollType::Poll)
+                .expect("nonblocking actual GPU poll");
+            assert!(
+                Instant::now() < deadline,
+                "actual GPU submission callback timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(submissions.can_submit());
+        assert!(health.error().is_none());
+        device.destroy();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while health.error().is_none() {
+            let _ = device.poll(wgpu::PollType::Poll);
+            assert!(
+                Instant::now() < deadline,
+                "actual GPU device-loss callback timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

@@ -126,7 +126,7 @@ fn run(event_loop: &ActiveEventLoop) -> Result<Report, String> {
             size.width, size.height
         ));
     }
-    let mut presenter = GpuPresenter::new(Arc::clone(&window))?;
+    let mut presenter = GpuPresenter::new_synchronous_for_benchmark(Arc::clone(&window))?;
     let adapter = presenter.adapter_name().to_owned();
     let backend = presenter.backend().to_owned();
     let viewport = PhysicalSize {

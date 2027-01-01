@@ -1,0 +1,154 @@
+name: Validate bounded asynchronous native GPU presentation
+on:
+  push:
+    branches: [validation/gpu-async-jan1]
+permissions:
+  contents: read
+jobs:
+  actual-native:
+    if: github.ref == 'refs/heads/validation/gpu-async-jan1'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      CARGO_BUILD_JOBS: "2"
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.101.0
+          components: clippy, rustfmt
+      - name: Verify exact native source and install actual X11 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          sudo apt-get update
+          packages=(pkg-config libdav1d-dev xvfb xauth libx11-6 libxcb1 libx11-xcb1 libxcb-shm0 libxcb-render0 libxext6 libxcursor1 libxi6 libxrandr2 libxinerama1 libxfixes3 libxrender1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libwayland-cursor0 libwayland-egl1 libegl1 libgl1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core fonts-liberation fonts-noto-cjk python3-pil python3-xlib)
+          sudo apt-get install -y "${packages[@]}"
+          pkg-config --atleast-version=1.3.0 dav1d
+          /usr/bin/python3 -c 'import Xlib,PIL; print("native X11 capture dependencies ready")'
+          mkdir -p "$RUNNER_TEMP/native-async-proof"
+          { git show -s --format='%H %T'; uname -a; lscpu; rustc -vV; cargo --version; dpkg-query -W "${packages[@]}"; } > "$RUNNER_TEMP/native-async-proof/provenance.txt"
+      - name: Build exact synchronous control before candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline=17509ba8f84801e878941eca7147ac38ad1d5018
+          git worktree add --detach "$RUNNER_TEMP/synchronous-baseline" "$baseline"
+          test "$(git -C "$RUNNER_TEMP/synchronous-baseline" rev-parse HEAD)" = "$baseline"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target"
+          (cd "$RUNNER_TEMP/synchronous-baseline" && cargo build --locked --release -p render-browser --bin render-browser)
+          cp target/release/render-browser "$RUNNER_TEMP/synchronous-browser"
+          { git -C "$RUNNER_TEMP/synchronous-baseline" show -s --format='%H %T'; sha256sum "$RUNNER_TEMP/synchronous-browser"; } >> "$RUNNER_TEMP/native-async-proof/provenance.txt"
+      - name: Unchanged strict and focused native presenter raw tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all --check
+          cargo clippy --locked -p render-browser --all-targets -- -D warnings
+          cargo test --locked --release -p render-browser --bin render-browser retained_native_scrollbar_patch_matches_full_global_canvas_and_preserves_raw_page -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-async-proof/frame-unit.log"
+          cargo test --locked --release -p render-browser --bin render-browser accepted_overlay_replaces_only_current_thumb_and_rejects_bad_bounds -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-async-proof/softbuffer-unit.log"
+          cargo test --locked --release -p render-browser --lib accepted_overlay_rgba_matches_complete_window_without_touching_padding -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-async-proof/gpu-unit.log"
+          cargo test --locked --release -p render-browser --bin render-browser gpu_scroll_owns_worker_rgba_and_cpu_retry_materializes_only_current_pixels -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-async-proof/gpu-ownership-unit.log"
+          cargo test --locked --release -p render-browser --bin render-browser rgba_native_thumb_packs_only_current_bounded_pixels_and_matches_packed_source -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-async-proof/gpu-roi-unit.log"
+          cargo test --locked --release -p render-browser --lib gpu_submission_slots_are_bounded_and_late_callbacks_cannot_rewind -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-async-proof/queue-unit.log"
+          cargo test --locked --release -p render-browser --bin render-browser gpu_backpressure_retry_presents_latest_cpu_frame_without_retaining_old_submission -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-async-proof/app-queue-unit.log"
+          cargo test --locked --release -p render-browser --lib actual_gpu_nonblocking_poll_completes_submissions_and_reports_device_loss -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/native-async-proof/actual-device-loss.log"
+          cargo build --locked --release -p render-browser --bin render-browser
+          sha256sum target/release/render-browser >> "$RUNNER_TEMP/native-async-proof/provenance.txt"
+      - name: Unchanged exact native visible diagnostic on both sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dpr in 1 2; do
+            for model in synchronous asynchronous; do
+              browser="$RUNNER_TEMP/synchronous-browser"
+              if [ "$model" = asynchronous ]; then browser="$GITHUB_WORKSPACE/target/release/render-browser"; fi
+              out="$RUNNER_TEMP/native-async-proof/$model-dpr$dpr-diagnostic"
+              xvfb-run -a -s '-screen 0 2560x2048x24 -dpi 96 -nolisten tcp'                 /usr/bin/python3 tools/test_native_scroll_overlay.py --browser "$browser" --out "$out" --dpr "$dpr" --backend gpu --diagnostic --expect-gpu-lazy
+            done
+          done
+      - name: Paired actual native clean timings, alternating source order
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dpr in 1 2; do
+            for pair in 0 1 2 3; do
+              models=(synchronous asynchronous)
+              if (( pair % 2 )); then models=(asynchronous synchronous); fi
+              for model in "${models[@]}"; do
+                browser="$RUNNER_TEMP/synchronous-browser"
+                if [ "$model" = asynchronous ]; then browser="$GITHUB_WORKSPACE/target/release/render-browser"; fi
+                out="$RUNNER_TEMP/native-async-proof/$model-dpr$dpr-pair$pair"
+                xvfb-run -a -s '-screen 0 2560x2048x24 -dpi 96 -nolisten tcp'                   /usr/bin/python3 tools/test_native_scroll_overlay.py --browser "$browser" --out "$out" --dpr "$dpr" --backend gpu
+              done
+            done
+          done
+          /usr/bin/python3 - "$RUNNER_TEMP/native-async-proof" <<'PYREPORT'
+          import json, pathlib, statistics, math, sys
+          root=pathlib.Path(sys.argv[1])
+          for dpr in (1,2):
+              def read(model,mode): return json.loads((root/f"{model}-dpr{dpr}-{mode}"/"result.json").read_text())
+              baseline=read("synchronous","diagnostic")
+              candidate=read("asynchronous","diagnostic")
+              assert baseline["identical"] and candidate["identical"]
+              assert baseline["page_sha"]==candidate["page_sha"]
+              assert candidate["max_in_flight"]<=2
+              samples={"synchronous":[],"asynchronous":[]}
+              for pair in range(4):
+                  a=read("synchronous",f"pair{pair}")
+                  b=read("asynchronous",f"pair{pair}")
+                  assert a["identical"] and b["identical"] and a["page_sha"]==b["page_sha"], "same-position raw page differs across actual sources"
+                  for model,report in (("synchronous",a),("asynchronous",b)):
+                      samples[model]+=report["samples_ms"]
+              for model,vals in samples.items():
+                  vals.sort()
+                  assert len(vals)==32
+                  result={"model":model,"dpr":dpr,"n":len(vals),"median_ms":statistics.median(vals),"p95_ms":vals[math.ceil(.95*len(vals))-1],"under_8_33ms":sum(x<=8.33 for x in vals)}
+                  print(json.dumps(result))
+                  with (root/"paired-summary.jsonl").open("a") as f: f.write(json.dumps(result)+"\n")
+          PYREPORT
+      - name: Actual sequential, burst and temporary native occlusion correctness
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dpr in 1 2; do
+            for model in synchronous asynchronous; do
+              browser="$RUNNER_TEMP/synchronous-browser"
+              flags=()
+              if [ "$model" = asynchronous ]; then
+                browser="$GITHUB_WORKSPACE/target/release/render-browser"
+                flags+=(--expect-async)
+              fi
+              for mode in sequential burst occluded; do
+                out="$RUNNER_TEMP/native-async-proof/$model-dpr$dpr-stress-$mode"
+                xvfb-run -a -s '-screen 0 2560x2048x24 -dpi 96 -nolisten tcp'                   /usr/bin/python3 tools/test_native_gpu_burst.py --browser "$browser" --out "$out" --dpr "$dpr" --mode "$mode" "${flags[@]}"
+              done
+            done
+          done
+          /usr/bin/python3 - "$RUNNER_TEMP/native-async-proof" <<'PYBURST'
+          import json,pathlib,sys
+          root=pathlib.Path(sys.argv[1])
+          for dpr in (1,2):
+              def read(model,mode):
+                  return json.loads((root/f"{model}-dpr{dpr}-stress-{mode}"/"result.json").read_text())
+              expected=read("synchronous","sequential")["page_sha"]
+              for model in ("synchronous","asynchronous"):
+                  for mode in ("sequential","burst","occluded"):
+                      value=read(model,mode)
+                      assert value["inputs"]==12 and value["identical"] and value["page_sha"]==expected, (dpr,model,mode,"lost/stale final page")
+                      if model=="asynchronous": assert value["max_in_flight"]<=2
+              print(f"ACTUAL_BURST_PAGE_EXACT dpr={dpr} six real native windows")
+          PYBURST
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-async-actual-proof
+          path: ${{ runner.temp }}/native-async-proof
+          if-no-files-found: error
+          retention-days: 14

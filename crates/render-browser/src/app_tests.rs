@@ -9511,3 +9511,58 @@ fn scaled_image_cache_releases_native_tab_and_navigation_sources() {
     assert!(!app.pages[&first].frame.contains(&0x00d9_2047));
     assert_eq!(first_image.strong_count(), 0, "navigated original retained");
 }
+
+#[test]
+fn gpu_backpressure_retry_presents_latest_cpu_frame_without_retaining_old_submission() {
+    struct BusySink {
+        frames: Arc<Mutex<Vec<Vec<u32>>>>,
+        pending: bool,
+    }
+    impl PlatformPresenter for BusySink {
+        fn present_full(&mut self, frame: &[u32], _: u32, _: u32) -> Result<(), String> {
+            self.frames.lock().unwrap().push(frame.to_vec());
+            self.pending = self.frames.lock().unwrap().len() == 1;
+            Ok(())
+        }
+
+        fn needs_present_retry(&self) -> bool {
+            self.pending
+        }
+
+        fn retry_delay(&self) -> Duration {
+            Duration::from_millis(8)
+        }
+
+        fn present_page(&mut self, _: &Surface, _: u32, _: u32) -> Result<Duration, String> {
+            Ok(Duration::ZERO)
+        }
+    }
+
+    let (mut app, _) = headless_app_with("<p>latest retained frame</p>");
+    app.frame_size = WindowSize::new(2, 2);
+    app.frame = vec![0x0011_2233; 4];
+    app.frame_damage.mark_full();
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    *app.presenter.lock().unwrap() = Some(Box::new(BusySink {
+        frames: Arc::clone(&frames),
+        pending: false,
+    }));
+    let before = Instant::now();
+    app.present().expect("busy GPU queue is transient");
+    let deadline = app.presentation_retry.deadline.unwrap();
+    assert!(deadline >= before + Duration::from_millis(8));
+    assert!(deadline < Instant::now() + Duration::from_millis(10));
+    assert!(app.frame_damage.full);
+
+    // A current newer render can replace the CPU frame while the GPU queue
+    // is full. The retry must read this new frame, not a saved old upload.
+    app.frame = vec![0x00aa_bbcc; 4];
+    assert!(app.presentation_retry.take_due(deadline));
+    app.present().unwrap();
+    assert_eq!(
+        frames.lock().unwrap().as_slice(),
+        &[vec![0x0011_2233; 4], vec![0x00aa_bbcc; 4]]
+    );
+    assert!(!app.frame_damage.full);
+    assert_eq!(app.presentation_retry.deadline, None);
+}

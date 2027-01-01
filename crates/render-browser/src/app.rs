@@ -278,8 +278,11 @@ pub(super) struct PresentationRetry {
 
 impl PresentationRetry {
     pub(super) fn defer(&mut self, now: Instant, hidden_screenshot: bool) {
-        self.deadline =
-            (!self.occluded && !hidden_screenshot).then_some(now + Duration::from_millis(50));
+        self.defer_after(now, hidden_screenshot, Duration::from_millis(50));
+    }
+
+    pub(super) fn defer_after(&mut self, now: Instant, hidden_screenshot: bool, delay: Duration) {
+        self.deadline = (!self.occluded && !hidden_screenshot).then_some(now + delay);
     }
 
     pub(super) fn clear(&mut self) {
@@ -2822,7 +2825,7 @@ impl BrowserApp {
             .ok_or_else(|| io::Error::other("cannot present a zero-width frame"))?;
         let height = NonZeroU32::new(self.frame_size.height)
             .ok_or_else(|| io::Error::other("cannot present a zero-height frame"))?;
-        let needs_retry = {
+        let (result, needs_retry, retry_delay, device_failed) = {
             let mut slot = self
                 .presenter
                 .lock()
@@ -2846,21 +2849,65 @@ impl BrowserApp {
             if let Some(window) = &self.window {
                 window.pre_present_notify();
             }
-            presenter
-                .present_frame(&self.frame, width.get(), height.get(), &damaged)
-                .map_err(io::Error::other)?;
-            presenter.needs_present_retry()
+            let result = presenter.present_frame(&self.frame, width.get(), height.get(), &damaged);
+            (
+                result,
+                presenter.needs_present_retry(),
+                presenter.retry_delay(),
+                presenter.device_failed(),
+            )
         };
+        if let Err(error) = result {
+            if device_failed && self.window.is_some() {
+                self.recover_failed_gpu_presenter(&error)?;
+                // The failed sink was removed before creating the CPU sink.
+                // Only the latest current full frame is replayed; no queued
+                // GPU submission or older scroll generation is retried.
+                return self.present();
+            }
+            return Err(io::Error::other(error).into());
+        }
         if needs_retry {
             // The upload may have completed without acquiring a drawable.
             // Preserve the last complete raster and retry; do not lose the
             // only paint request of an otherwise static window.
             self.frame_damage.mark_full();
-            self.presentation_retry
-                .defer(Instant::now(), self.screenshot.is_some());
+            self.presentation_retry.defer_after(
+                Instant::now(),
+                self.screenshot.is_some(),
+                retry_delay,
+            );
         } else {
             self.presentation_retry.clear();
         }
+        Ok(())
+    }
+
+    /// A fatal GPU device failure cannot keep retrying the dead queue. Drop
+    /// its surface first, then install the ordinary platform CPU presenter.
+    /// The existing app frame/damage state remains the only retry source.
+    fn recover_failed_gpu_presenter(&mut self, error: &str) -> Result<(), Box<dyn Error>> {
+        let window = self
+            .window
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no native window for CPU fallback"))?
+            .clone();
+        let failed = self
+            .presenter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(failed);
+        let context = Context::new(window.clone())?;
+        let presenter = SoftbufferPresenter::new(&context, window).map_err(io::Error::other)?;
+        *self
+            .presenter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(presenter));
+        self.context = Some(context);
+        self.frame_damage.mark_full();
+        self.presentation_retry.clear();
+        eprintln!("render-browser GPU device failed ({error}); recovered CPU presentation");
         Ok(())
     }
 
