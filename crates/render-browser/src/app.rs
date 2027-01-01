@@ -3280,7 +3280,14 @@ impl BrowserApp {
             request,
             page.page.runtime().is_pending_video_fetch(request.id),
             |outgoing| self.cookies.decorate_request(outgoing),
-        );
+        )
+        .and_then(|transfer| {
+            if page.page.runtime().is_pending_nested_fetch(request.id) {
+                transfer.restrict_nested()
+            } else {
+                Ok(transfer)
+            }
+        });
         let transfer = transfer.map(
             |cors::Transfer {
                  policy,
@@ -3464,7 +3471,7 @@ impl BrowserApp {
     }
 
     pub(super) fn install_source(&mut self, id: TabId, source: PageSource, loading: bool) {
-        self.install_document(id, source, loading, None, Vec::new(), false);
+        self.install_document(id, source, loading, None, Vec::new(), None);
     }
 
     fn install_document(
@@ -3474,7 +3481,7 @@ impl BrowserApp {
         loading: bool,
         stream: Option<Arc<NavigationStream>>,
         preview_keys: Vec<ImageResourceKey>,
-        network_document: bool,
+        network_document: Option<bool>,
     ) {
         if id == self.tabs.active_id() {
             self.dismiss_popup();
@@ -3498,8 +3505,11 @@ impl BrowserApp {
             let (document, early) = stream.map(|s| s.finish()).unwrap_or_default();
             verified_stream = document.is_some();
             page.set_parsed_source(source, document);
+            page.page
+                .runtime_mut()
+                .set_nested_network_allowed(network_document.unwrap_or(false));
             page.favicon.reset(
-                network_document
+                network_document.is_some()
                     && loading
                     && matches!(
                         page.navigation.committed().target.history_url().scheme(),
@@ -4431,7 +4441,14 @@ impl BrowserApp {
                 if response.status.is_success() && self.pages.contains_key(&id) {
                     self.activity.record(&final_url);
                 }
-                self.install_document(id, source, true, stream, preview_keys, true);
+                self.install_document(
+                    id,
+                    source,
+                    true,
+                    stream,
+                    preview_keys,
+                    Some(cors::allows_nested_network(&response)),
+                );
             }
             Err(message) => self.install_source(
                 id,

@@ -434,6 +434,16 @@ pub struct JsRuntime {
     /// Supplies the text of documents and scripts that nested browsing contexts
     /// load by URL.
     document_loader: Option<Box<dyn DocumentLoader>>,
+    /// Network-backed frame navigation and classic script loading. Never blocks the runtime.
+    pending_nested_fetches: BTreeMap<u64, nested::NestedFetch>,
+    nested_scripts: BTreeMap<NodeId, nested::FrameScriptQueue>,
+    frame_sources: BTreeMap<NodeId, nested::FrameSource>,
+    next_frame_generation: u64,
+    frames_loading: BTreeSet<NodeId>,
+    frames_ready_for_window_load: BTreeMap<NodeId, (u64, RealmId)>,
+    pending_page_load: bool,
+    nested_network_allowed: bool,
+    nested_meta_csp: Option<(DomRevision, bool)>,
     /// Dedicated workers by id. A worker is an isolated realm in this runtime
     /// (see [`worker`] for the execution model).
     workers: BTreeMap<u64, worker::WorkerRecord>,
@@ -714,6 +724,15 @@ impl JsRuntime {
             internal_tasks: BTreeMap::new(),
             nested_scan_revision: None,
             document_loader: None,
+            pending_nested_fetches: BTreeMap::new(),
+            nested_scripts: BTreeMap::new(),
+            frame_sources: BTreeMap::new(),
+            next_frame_generation: 1,
+            frames_loading: BTreeSet::new(),
+            frames_ready_for_window_load: BTreeMap::new(),
+            pending_page_load: false,
+            nested_network_allowed: false,
+            nested_meta_csp: None,
             workers: BTreeMap::new(),
             next_worker_id: 1,
             pending_worker_scripts: BTreeMap::new(),
@@ -1382,6 +1401,10 @@ impl JsRuntime {
     /// microtask checkpoint); a failure rejects the promise with a
     /// `TypeError` or fires the `readystatechange`/`error` callbacks.
     pub fn settle_fetch(&mut self, dom: &mut Dom, id: u64, outcome: Result<FetchOutcome, String>) {
+        if let Some(resource) = self.pending_nested_fetches.remove(&id) {
+            self.settle_nested_fetch(dom, id, resource, outcome);
+            return;
+        }
         // A worker script is fetched through the same transfer queue as
         // `fetch()`, but its response starts a realm rather than settling a
         // promise or XHR object.
