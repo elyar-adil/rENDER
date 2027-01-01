@@ -7229,11 +7229,26 @@ fn root_wheel_does_not_scroll_unreachable_nested_overflow() {
 }
 
 #[test]
+fn nested_wheel_consumes_inner_then_outer_then_root_with_real_worker() {
+    check_native_nested_wheel(false);
+}
+
+/// Native classic metrics reserve the horizontal scrollbar that is induced
+/// by the inner vertical gutter. Chrome's real wheel input first reaches
+/// scrollTop100, then115, then chains outward on the next discrete event.
+/// macOS's default is overlay; the no-gutter case above is portable.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn classic_nested_wheel_consumes_remaining_inner_gutter_then_outer_then_root() {
+    check_native_nested_wheel(true);
+}
+
 #[allow(
     clippy::float_cmp,
-    reason = "integer wheel deltas and bounds must be exact"
+    clippy::too_many_lines,
+    reason = "one actual native worker oracle follows exact nested wheel deltas, hit targets and accepted pixels"
 )]
-fn nested_wheel_consumes_inner_then_outer_then_root_with_real_worker() {
+fn check_native_nested_wheel(classic: bool) {
     let fonts = Arc::new(SystemFontBackend::load().unwrap());
     let worker_fonts = Arc::clone(&fonts);
     let loader = render_browser::font_faces::DocumentFontLoader::new();
@@ -7245,11 +7260,16 @@ fn nested_wheel_consumes_inner_then_outer_then_root_with_real_worker() {
         || {},
     )
     .unwrap();
-    let (mut app, tab) = headless_app_with_render_worker(
-        "<!doctype html><style>html,body{margin:0;padding:0} #outer{width:180px;height:150px;overflow:auto} #inner{width:160px;height:100px;overflow:auto} #red,#green{width:160px;height:100px} #red{background:#e02020} #green{background:#20e020} #outertail{height:150px;background:#2040e0} #roottail{height:1000px;background:white}</style><div id=outer><div id=inner><div id=red></div><div id=green></div></div><div id=outertail></div></div><div id=roottail></div>",
-        worker,
-        fonts,
-    );
+    let scrollbar = if classic {
+        "#inner,#outer{scrollbar-width:auto}"
+    } else {
+        "#inner,#outer{scrollbar-width:none}"
+    };
+    // Make the original no-gutter fixture explicit on every platform;
+    // the separate classic case uses the platform's actual 15px gutter.
+    let html = "<!doctype html><style>html,body{margin:0;padding:0} #outer{width:180px;height:150px;overflow:auto} #inner{width:160px;height:100px;overflow:auto} #red,#green{width:160px;height:100px} #red{background:#e02020} #green{background:#20e020} #outertail{height:150px;background:#2040e0} #roottail{height:1000px;background:white}</style><div id=outer><div id=inner><div id=red></div><div id=green></div></div><div id=outertail></div></div><div id=roottail></div>"
+        .replace("</style>", &format!("{scrollbar}</style>"));
+    let (mut app, tab) = headless_app_with_render_worker(&html, worker, fonts);
     let scale = 1.5;
     app.layout = Some(ChromeLayout::new(800, 600, scale, app.tabs.tabs()));
     let top = app.layout.as_ref().unwrap().chrome_height as f32;
@@ -7307,6 +7327,22 @@ fn nested_wheel_consumes_inner_then_outer_then_root_with_real_worker() {
         page.frame[pixel * page.surface_size.width as usize + pixel],
         0x0020_e020
     );
+    if classic {
+        // Classic vertical gutter induces a 15px high horizontal bar.
+        // Independent Chrome native wheel oracle: this second wheel
+        // consumes the remaining 15px in the inner scroller, not outer.
+        wheel(&mut app, 130.0);
+        let page = &app.pages[&tab];
+        let offsets = page.page.runtime().element_scroll_offsets();
+        assert_eq!(offsets.get(&inner), Some(&(0.0, 115.0)));
+        assert_eq!(offsets.get(&outer).copied().unwrap_or_default(), (0.0, 0.0));
+        assert_eq!(page.scroll.offset_y(), 0.0);
+        assert_eq!(app.content_node_at_cursor(), Some(green));
+        assert_eq!(
+            page.frame[pixel * page.surface_size.width as usize + pixel],
+            0x0020_e020
+        );
+    }
     wheel(&mut app, 130.0);
     let page = &app.pages[&tab];
     assert_eq!(
