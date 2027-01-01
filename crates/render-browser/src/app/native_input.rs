@@ -130,7 +130,7 @@ impl NativeInput {
     }
 
     #[cfg(test)]
-    pub(super) fn queued_len(&self) -> usize {
+    pub(crate) fn queued_len(&self) -> usize {
         self.pending.len()
     }
 
@@ -140,6 +140,43 @@ impl NativeInput {
 }
 
 impl BrowserApp {
+    // The native app integration tests are a sibling module. Expose only
+    // test adapters, keeping production queue work and completion types local.
+    #[cfg(test)]
+    pub(crate) fn native_test_origin(&self) -> Option<Origin> {
+        self.native_origin()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_test_invalidate(&mut self) {
+        self.invalidate_native_input();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_test_enqueue_direct(&mut self, origin: Origin, event: PageDomEvent) {
+        self.enqueue_native_work(
+            Work {
+                origin,
+                phase: Phase::Direct,
+                event: Some(event),
+                mouse: None,
+                completion: Completion::None,
+            },
+            0,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_test_enqueue_wheel_target(
+        &mut self,
+        origin: Origin,
+        cursor: Point,
+        target: Option<NodeId>,
+        delta: f32,
+    ) {
+        self.enqueue_native_wheel_target(origin, cursor, target, delta);
+    }
+
     pub(super) fn native_origin(&self) -> Option<Origin> {
         if self.active_preview_visible() {
             return None;

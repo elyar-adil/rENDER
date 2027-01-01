@@ -7106,7 +7106,7 @@ fn native_wheel_burst_submits_before_page_work_and_redraw_cannot_repeat_it() {
     app.handle_mouse_wheel(MouseScrollDelta::PixelDelta(PhysicalPosition::new(
         0.0, -40.0,
     )));
-    app.invalidate_native_input();
+    app.native_test_invalidate();
     assert!(!app.flush_pending_scroll_before_page_work());
     assert!(!app.flush_pending_scroll());
     assert!((app.pages[&tab].scroll.offset_y() - 128.0).abs() < f32::EPSILON);
@@ -7135,16 +7135,10 @@ fn wheel_waits_for_prior_tracked_dom_action_and_preserves_every_bounded_batch() 
     let document = dom.document();
     let a = find_id(dom, "a");
     let b = find_id(dom, "b");
-    let origin = app.native_origin().unwrap();
-    app.enqueue_native_work(
-        Work {
-            origin,
-            phase: Phase::Direct,
-            event: Some(PageDomEvent::new(document, "beforewheel")),
-            mouse: None,
-            completion: Completion::None,
-        },
-        0,
+    let origin = app.native_test_origin().unwrap();
+    app.native_test_enqueue_direct(
+        origin,
+        render_core::page::PageDomEvent::new(document, "beforewheel"),
     );
     assert!(
         app.native_input.pending(),
@@ -7162,7 +7156,7 @@ fn wheel_waits_for_prior_tracked_dom_action_and_preserves_every_bounded_batch() 
     // A pathological sequence exceeding the native queue's fixed limit must
     // backpressure older work, not discard any distinct-target wheel batch.
     for i in 0..140 {
-        app.enqueue_native_wheel_target(
+        app.native_test_enqueue_wheel_target(
             origin,
             app.cursor,
             Some(if i % 2 == 0 { a } else { b }),
