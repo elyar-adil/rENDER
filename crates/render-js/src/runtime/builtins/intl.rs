@@ -99,6 +99,7 @@ enum DateTimeDefaults {
     Date,
     Time,
     All,
+    Zoned(super::temporal::time_zone::DateTimeZone),
 }
 
 impl DateTimeDefaults {
@@ -125,7 +126,7 @@ impl DateTimeDefaults {
         match self {
             Self::Date => date,
             Self::Time => time,
-            Self::Constructor | Self::All => date || time,
+            Self::Constructor | Self::All | Self::Zoned(_) => date || time,
         }
     }
 }
@@ -2578,11 +2579,19 @@ impl JsRuntime {
                 locale.push_str(value);
             }
         }
-        let time_zone = self
-            .intl_string_option(dom, options, "timeZone")?
-            .unwrap_or_else(|| "UTC".to_owned());
-        let zone =
-            DateTimeZone::parse(&time_zone).ok_or_else(|| self.range_error("Invalid timeZone"))?;
+        let zone = if let DateTimeDefaults::Zoned(zone) = defaults {
+            if self.intl_get_option(dom, options, "timeZone")?.is_some() {
+                return Err(JsError::type_error(
+                    "ZonedDateTime.toLocaleString does not accept a timeZone option",
+                ));
+            }
+            zone
+        } else {
+            let time_zone = self
+                .intl_string_option(dom, options, "timeZone")?
+                .unwrap_or_else(|| "UTC".to_owned());
+            DateTimeZone::parse(&time_zone).ok_or_else(|| self.range_error("Invalid timeZone"))?
+        };
         let mut fields = Vec::new();
         for (name, symbol, values) in [
             ("weekday", 'E', &["short", "long", "narrow"][..]),
@@ -2729,8 +2738,14 @@ impl JsRuntime {
                 if defaults != DateTimeDefaults::Time {
                     symbols.extend(['y', 'M', 'd']);
                 }
-                if matches!(defaults, DateTimeDefaults::Time | DateTimeDefaults::All) {
+                if matches!(
+                    defaults,
+                    DateTimeDefaults::Time | DateTimeDefaults::All | DateTimeDefaults::Zoned(_)
+                ) {
                     symbols.extend([hour_symbol, 'm', 's']);
+                }
+                if matches!(defaults, DateTimeDefaults::Zoned(_)) {
+                    symbols.push('z');
                 }
                 for symbol in symbols {
                     let field = DateField { symbol, width: 1 };
@@ -3430,6 +3445,42 @@ impl JsRuntime {
             defaults,
         )?;
         let parts = self.date_time_format_parts(&options, input)?;
+        Ok(JsValue::String(
+            parts
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect::<String>()
+                .into(),
+        ))
+    }
+
+    /// `ZonedDateTime`'s locale method uses its own timezone (never one from the
+    /// options bag). It formats the actual instant without converting to a
+    /// plain wall time or losing fractional epoch precision.
+    pub(super) fn intl_zoned_to_locale_string(
+        &mut self,
+        dom: &mut Dom,
+        nanos: i128,
+        calendar: CalendarId,
+        zone: super::temporal::time_zone::DateTimeZone,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let options = self.intl_date_time_options_with_defaults(
+            dom,
+            arguments.first(),
+            arguments.get(1),
+            DateTimeDefaults::Zoned(zone),
+        )?;
+        if calendar != CalendarId::Iso && calendar.name() != options.calendar {
+            return Err(self.range_error("Temporal and formatter calendars disagree"));
+        }
+        let parts = self.date_time_format_parts(
+            &options,
+            DateTimeInput {
+                epoch_nanos: nanos,
+                is_plain: false,
+            },
+        )?;
         Ok(JsValue::String(
             parts
                 .into_iter()

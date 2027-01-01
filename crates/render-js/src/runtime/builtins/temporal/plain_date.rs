@@ -57,7 +57,7 @@ impl JsRuntime {
         self.calendar_date_value(CalendarDate::iso(date))
     }
 
-    fn calendar_date_value(&mut self, date: CalendarDate) -> Result<JsValue, JsError> {
+    pub(super) fn calendar_date_value(&mut self, date: CalendarDate) -> Result<JsValue, JsError> {
         if !date_within_limits(date.iso) {
             return Err(self.range_error("Temporal.PlainDate is outside the representable range"));
         }
@@ -307,12 +307,9 @@ impl JsRuntime {
                     let date = match value {
                         TemporalValue::PlainDate(date) => date,
                         TemporalValue::PlainDateTime(datetime) => datetime.calendar_date(),
-                        TemporalValue::ZonedDateTime(zoned) => CalendarDate::iso(
-                            zoned
-                                .local()
-                                .ok_or_else(|| self.range_error("invalid zoned date-time"))?
-                                .date,
-                        ),
+                        TemporalValue::ZonedDateTime(zoned) => zoned
+                            .calendar_date()
+                            .ok_or_else(|| self.range_error("invalid zoned date-time"))?,
                         _ => {
                             return Err(JsError::type_error("expected a Temporal date-like value"));
                         }
@@ -658,7 +655,8 @@ impl JsRuntime {
                 "Temporal.PlainDate cannot be converted to a primitive; use compare() or toString()",
             )),
             TemporalMethod::ToZonedDateTime => {
-                let date = self.date_of(receiver)?;
+                let calendar_date = self.calendar_date_of(receiver)?;
+                let date = calendar_date.iso;
                 let (zone, time) = if let JsValue::Object(object) = &first {
                     let time_zone = self.get_member(dom, *object, "timeZone")?;
                     if matches!(time_zone, JsValue::Undefined) {
@@ -681,7 +679,7 @@ impl JsRuntime {
                     )
                 }
                 .ok_or_else(|| self.range_error("invalid zoned wall time"))?;
-                self.zoned_value(nanos, zone)
+                self.calendar_zoned_value(nanos, zone, calendar_date.calendar)
             }
             TemporalMethod::ToPlainDateTime => {
                 let date = self.calendar_date_of(receiver)?;

@@ -256,11 +256,10 @@ impl JsRuntime {
             JsValue::Object(object) => match self.temporal_host(*object) {
                 Some(TemporalValue::PlainDate(date)) => Ok(date.calendar),
                 Some(TemporalValue::PlainDateTime(datetime)) => Ok(datetime.calendar),
-                Some(
-                    TemporalValue::PlainMonthDay(_)
-                    | TemporalValue::PlainYearMonth(_)
-                    | TemporalValue::ZonedDateTime(_),
-                ) => Ok(CalendarId::Iso),
+                Some(TemporalValue::ZonedDateTime(zoned)) => Ok(zoned.calendar),
+                Some(TemporalValue::PlainMonthDay(_) | TemporalValue::PlainYearMonth(_)) => {
+                    Ok(CalendarId::Iso)
+                }
                 _ => Err(JsError::type_error(
                     "calendar must be a string or a Temporal object",
                 )),

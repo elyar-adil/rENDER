@@ -371,8 +371,8 @@ fn zoned_date_time_fixed_offsets_preserve_full_epoch_range_and_nanoseconds() {
         "RangeError"
     );
     assert_eq!(
-        throws("new Temporal.ZonedDateTime(0n,'UTC','hebrew')"),
-        "RangeError"
+        ok("new Temporal.ZonedDateTime(0n,'UTC','hebrew').toString()"),
+        "1970-01-01T00:00:00+00:00[UTC][u-ca=hebrew]"
     );
 }
 
@@ -684,5 +684,93 @@ fn plain_calendar_constructors_and_methods_validate_argument_kinds_and_order() {
         reads.join('|')
         "),
         "day|month|year|TypeError"
+    );
+}
+
+#[test]
+fn zoned_date_time_preserves_calendar_and_timezone_independently() {
+    assert_eq!(
+        ok(
+            r"const z=Temporal.ZonedDateTime.from('2024-02-21T23:45:00+02:00[+02:00][u-ca=hebrew]');
+        [z.calendarId,z.year,z.month,z.monthCode,z.day,z.daysInMonth,z.inLeapYear].join('|')"
+        ),
+        "hebrew|5784|6|M05L|12|30|true"
+    );
+    assert_eq!(
+        ok(
+            r"const z=Temporal.ZonedDateTime.from('2024-02-21T23:45:00+02:00[+02:00][u-ca=hebrew]');
+        [z.with({day:20}).toString(),z.with({year:5785}).toString(),z.add({years:1}).toString(),z.subtract({months:2}).toString(),z.until(z.add({years:1,days:2,hours:3}),{largestUnit:'year'}).toString()].join('|')"
+        ),
+        "2024-02-29T23:45:00+02:00[+02:00][u-ca=hebrew]|2025-03-12T23:45:00+02:00[+02:00][u-ca=hebrew]|2025-03-12T23:45:00+02:00[+02:00][u-ca=hebrew]|2023-12-24T23:45:00+02:00[+02:00][u-ca=hebrew]|P1Y2DT3H"
+    );
+    assert_eq!(
+        ok(
+            r"const z=Temporal.ZonedDateTime.from('2024-02-21T23:45:00+02:00[+02:00][u-ca=hebrew]');
+        [z.withCalendar('iso8601').toString(),z.withTimeZone('America/New_York').toString(),z.equals(z.withCalendar('iso8601')),z.toPlainDate().toString(),z.toPlainDateTime().toString(),Temporal.PlainDate.from(z).toString(),Temporal.PlainDateTime.from(z).toString()].join('|')"
+        ),
+        "2024-02-21T23:45:00+02:00[+02:00]|2024-02-21T16:45:00-05:00[America/New_York][u-ca=hebrew]|false|2024-02-21[u-ca=hebrew]|2024-02-21T23:45:00[u-ca=hebrew]|2024-02-21[u-ca=hebrew]|2024-02-21T23:45:00[u-ca=hebrew]"
+    );
+    assert_eq!(
+        throws(
+            "const z=Temporal.ZonedDateTime.from('2024-02-21T23:45:00+02:00[+02:00][u-ca=hebrew]'); z.until(z.withCalendar('iso8601'))"
+        ),
+        "RangeError"
+    );
+    assert_eq!(
+        ok(
+            r"const z=Temporal.ZonedDateTime.from('2024-03-09T23:30:00-05:00[America/New_York][u-ca=hebrew]');
+        [z.add({days:1}).toString(),z.add({hours:24}).toString(),z.round('day').toString(),z.startOfDay().toString(),z.getTimeZoneTransition('next').toString()].join('|')"
+        ),
+        "2024-03-10T23:30:00-04:00[America/New_York][u-ca=hebrew]|2024-03-11T00:30:00-04:00[America/New_York][u-ca=hebrew]|2024-03-10T00:00:00-05:00[America/New_York][u-ca=hebrew]|2024-03-09T00:00:00-05:00[America/New_York][u-ca=hebrew]|2024-03-10T03:00:00-04:00[America/New_York][u-ca=hebrew]"
+    );
+    assert_eq!(
+        ok(
+            "Temporal.ZonedDateTime.from({calendar:'hebrew',year:5784,monthCode:'M05L',day:12,hour:23,minute:45,timeZone:'+02:00'}).toString()"
+        ),
+        "2024-02-21T23:45:00+02:00[+02:00][u-ca=hebrew]"
+    );
+    assert_eq!(
+        ok(
+            "Temporal.PlainDate.from('2024-02-21[u-ca=hebrew]').toZonedDateTime('+02:00').toString()"
+        ),
+        "2024-02-21T00:00:00+02:00[+02:00][u-ca=hebrew]"
+    );
+    assert_eq!(
+        ok(
+            "Temporal.PlainDateTime.from('2024-02-21T23:45[u-ca=hebrew]').toZonedDateTime('+02:00').toString()"
+        ),
+        "2024-02-21T23:45:00+02:00[+02:00][u-ca=hebrew]"
+    );
+}
+
+#[test]
+fn zoned_date_time_locale_string_uses_its_own_zone() {
+    assert_eq!(
+        ok("new Temporal.ZonedDateTime(0n,'+01:00').toLocaleString('en').includes('GMT+1')"),
+        "true"
+    );
+    assert_eq!(
+        ok(
+            "new Temporal.ZonedDateTime(0n,'Europe/Vienna').toLocaleString('en-US',{timeZoneName:'long'}).includes('Central European Standard Time')"
+        ),
+        "true"
+    );
+    assert_eq!(
+        ok(
+            "Temporal.ZonedDateTime.from('2024-02-21T23:45:00+02:00[+02:00][u-ca=hebrew]').toLocaleString('en-US-u-ca-hebrew',{year:'numeric',month:'long',day:'numeric'})"
+        ),
+        "12 Adar I 5784"
+    );
+    assert_eq!(
+        throws("new Temporal.ZonedDateTime(0n,'UTC','hebrew').toLocaleString('en-US')"),
+        "RangeError"
+    );
+    assert_eq!(
+        throws("new Temporal.ZonedDateTime(0n,'UTC').toLocaleString('en-US',{timeZone:'UTC'})"),
+        "TypeError"
+    );
+    assert_eq!(
+        throws("new Intl.DateTimeFormat().format(new Temporal.ZonedDateTime(0n,'UTC'))"),
+        "TypeError"
     );
 }

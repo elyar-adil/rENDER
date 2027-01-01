@@ -26,6 +26,12 @@ pub(super) enum ZoneId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::runtime) struct DateTimeZone(ZoneId);
 
+impl From<ZoneId> for DateTimeZone {
+    fn from(zone: ZoneId) -> Self {
+        Self(zone)
+    }
+}
+
 impl DateTimeZone {
     pub(in crate::runtime) fn parse(text: &str) -> Option<Self> {
         ZoneId::parse_identifier(text).map(Self)

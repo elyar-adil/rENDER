@@ -1,17 +1,18 @@
 //! `Temporal.ZonedDateTime`: exact epoch nanoseconds and a timezone identity
-//! with ISO 8601 calendar semantics. Named-zone rules are supplied by the
+//! with a civil calendar identity. Named-zone rules are supplied by the
 //! bundled IANA timezone provider; all observable JS algorithms live here.
 
+use super::calendar::{self, CalendarDate, CalendarDateTime, CalendarId};
 use super::duration::{DurationRecord, balance_time};
-use super::format::{Precision, calendar_text, date_text, time_text};
+use super::format::{Precision, date_text, time_text};
 use super::instant::{bigint_of, nanos_of_bigint, seconds_precision};
 use super::iso::{
-    IsoDateTime, MIDNIGHT, NANOS_PER_SECOND, add_days, add_iso_date, datetime_epoch_nanos,
-    datetime_from_epoch_nanos, datetime_within_limits, difference_iso_date, epoch_days,
-    instant_within_limits, is_valid_date, time_nanos,
+    IsoDateTime, MIDNIGHT, NANOS_PER_SECOND, add_days, datetime_epoch_nanos,
+    datetime_from_epoch_nanos, datetime_within_limits, epoch_days, instant_within_limits,
+    is_valid_date, time_nanos,
 };
 use super::options::{CalendarDisplay, DifferenceSettings, UnitGroup};
-use super::plain_date::{DateBag, plain_date_getter_value};
+use super::plain_date::CalendarBag;
 use super::rounding::{RoundingMode, Unit, increment_is_valid, round_instant, round_to_increment};
 use super::time_zone::{Disambiguation, ZoneId, offset_text, round_offset_minute};
 use super::{Surface, TemporalKind, TemporalMethod, TemporalValue, argument, member};
@@ -22,11 +23,19 @@ use render_dom::Dom;
 pub(crate) struct ZonedDateTime {
     pub(super) nanos: i128,
     pub(super) zone: ZoneId,
+    pub(super) calendar: CalendarId,
 }
 
 impl ZonedDateTime {
     pub(super) fn local(self) -> Option<IsoDateTime> {
         self.zone.local_datetime(self.nanos)
+    }
+
+    pub(super) fn calendar_date(self) -> Option<CalendarDate> {
+        Some(CalendarDate {
+            iso: self.local()?.date,
+            calendar: self.calendar,
+        })
     }
 }
 
@@ -54,7 +63,7 @@ enum OffsetBehavior {
 
 #[derive(Default)]
 struct ZonedBag {
-    date: DateBag,
+    date: CalendarBag,
     time: [Option<f64>; 6],
     offset: Option<i128>,
     zone: Option<ZoneId>,
@@ -62,10 +71,12 @@ struct ZonedBag {
 
 impl ZonedBag {
     fn any_field(&self) -> bool {
-        self.date.year.is_some()
-            || self.date.month.is_some()
-            || self.date.month_code.is_some()
-            || self.date.day.is_some()
+        self.date.date.year.is_some()
+            || self.date.date.month.is_some()
+            || self.date.date.month_code.is_some()
+            || self.date.date.day.is_some()
+            || self.date.era.is_some()
+            || self.date.era_year.is_some()
             || self.offset.is_some()
             || self.time.iter().any(Option::is_some)
     }
@@ -128,12 +139,25 @@ fn interpret(
 
 impl JsRuntime {
     pub(super) fn zoned_value(&mut self, nanos: i128, zone: ZoneId) -> Result<JsValue, JsError> {
+        self.calendar_zoned_value(nanos, zone, CalendarId::Iso)
+    }
+
+    pub(super) fn calendar_zoned_value(
+        &mut self,
+        nanos: i128,
+        zone: ZoneId,
+        calendar: CalendarId,
+    ) -> Result<JsValue, JsError> {
         if !instant_within_limits(nanos) {
             return Err(self.range_error("Temporal.ZonedDateTime is outside its epoch range"));
         }
         self.temporal_instance(
             TemporalKind::ZonedDateTime,
-            TemporalValue::ZonedDateTime(ZonedDateTime { nanos, zone }),
+            TemporalValue::ZonedDateTime(ZonedDateTime {
+                nanos,
+                zone,
+                calendar,
+            }),
         )
     }
 
@@ -187,27 +211,20 @@ impl JsRuntime {
         };
         let zone = ZoneId::parse_identifier(&zone.to_lossy())
             .ok_or_else(|| self.range_error("invalid time zone identifier"))?;
-        self.zoned_calendar_constructor(&argument(arguments, 2))?;
+        let calendar = self.constructor_calendar_identifier(&argument(arguments, 2))?;
         let prototype =
             self.temporal_prototype_for(dom, TemporalKind::ZonedDateTime, new_target)?;
         self.ensure_heap_capacity(1)?;
         Ok(JsValue::Object(self.realm.allocate_host(
             Some(prototype),
             crate::value::ObjectHost::Temporal(Box::new(TemporalValue::ZonedDateTime(
-                ZonedDateTime { nanos, zone },
+                ZonedDateTime {
+                    nanos,
+                    zone,
+                    calendar,
+                },
             ))),
         )))
-    }
-
-    fn zoned_calendar_constructor(&mut self, value: &JsValue) -> Result<(), JsError> {
-        match value {
-            JsValue::Undefined => Ok(()),
-            JsValue::String(text) if text.to_lossy().eq_ignore_ascii_case("iso8601") => Ok(()),
-            JsValue::String(_) => {
-                Err(self.range_error("unsupported calendar identifier; only iso8601 is available"))
-            }
-            _ => Err(JsError::type_error("calendar identifier must be a string")),
-        }
     }
 
     /// Convert a string or `ZonedDateTime` object into a timezone identifier.
@@ -269,10 +286,13 @@ impl JsRuntime {
         object: ObjectId,
         partial: bool,
         require_zone: bool,
+        calendar: CalendarId,
     ) -> Result<ZonedBag, JsError> {
         let mut bag = ZonedBag::default();
         for field in [
             "day",
+            "era",
+            "eraYear",
             "hour",
             "microsecond",
             "millisecond",
@@ -285,7 +305,9 @@ impl JsRuntime {
             "timeZone",
             "year",
         ] {
-            if partial && field == "timeZone" {
+            if (partial && field == "timeZone")
+                || (matches!(field, "era" | "eraYear") && !calendar.has_era())
+            {
                 continue;
             }
             let value = self.get_member(dom, object, field)?;
@@ -296,6 +318,10 @@ impl JsRuntime {
                 continue;
             }
             match field {
+                "era" => bag.date.era = Some(self.temporal_field_string(dom, &value)?),
+                "eraYear" => {
+                    bag.date.era_year = Some(self.to_integer_with_truncation(dom, &value)?);
+                }
                 "timeZone" => bag.zone = Some(self.to_temporal_zone(&value)?),
                 "offset" => {
                     let text = self.temporal_field_string(dom, &value)?;
@@ -307,7 +333,7 @@ impl JsRuntime {
                 "monthCode" => {
                     let text = self.temporal_field_string(dom, &value)?;
                     self.check_month_code_syntax(&text)?;
-                    bag.date.month_code = Some(text);
+                    bag.date.date.month_code = Some(text);
                 }
                 field => {
                     let number = self.to_integer_with_truncation(dom, &value)?;
@@ -316,15 +342,15 @@ impl JsRuntime {
                             if number <= 0.0 {
                                 return Err(self.range_error("day must be positive"));
                             }
-                            bag.date.day = Some(number);
+                            bag.date.date.day = Some(number);
                         }
                         "month" => {
                             if number <= 0.0 {
                                 return Err(self.range_error("month must be positive"));
                             }
-                            bag.date.month = Some(number);
+                            bag.date.date.month = Some(number);
                         }
-                        "year" => bag.date.year = Some(number),
+                        "year" => bag.date.date.year = Some(number),
                         "hour" => bag.time[0] = Some(number),
                         "minute" => bag.time[1] = Some(number),
                         "second" => bag.time[2] = Some(number),
@@ -395,11 +421,16 @@ impl JsRuntime {
         object: ObjectId,
     ) -> Result<super::duration::RelativeTo, JsError> {
         let calendar = self.get_member(dom, object, "calendar")?;
-        self.calendar_id(&calendar)?;
-        let bag = self.read_zoned_fields(dom, object, false, false)?;
-        let date = self.date_from_bag(&bag.date, true)?;
+        let calendar = self.temporal_calendar_identifier(&calendar)?;
+        let bag = self.read_zoned_fields(dom, object, false, false, calendar)?;
+        let date = self.calendar_date_from_bag(calendar, &bag.date, true)?.iso;
         let time = self.time_from_bag(&bag.time, true)?;
         let Some(zone) = bag.zone else {
+            if calendar != CalendarId::Iso {
+                return Err(self.range_error(
+                    "non-ISO calendar not yet supported for plain relativeTo arithmetic",
+                ));
+            }
             return Ok(super::duration::RelativeTo::Plain(date));
         };
         let behavior = bag
@@ -421,6 +452,7 @@ impl JsRuntime {
         Ok(super::duration::RelativeTo::Zoned(ZonedDateTime {
             nanos,
             zone,
+            calendar,
         }))
     }
 
@@ -437,10 +469,12 @@ impl JsRuntime {
                     return Ok(zoned);
                 }
                 let calendar = self.get_member(dom, *object, "calendar")?;
-                self.calendar_id(&calendar)?;
-                let bag = self.read_zoned_fields(dom, *object, false, true)?;
+                let calendar = self.temporal_calendar_identifier(&calendar)?;
+                let bag = self.read_zoned_fields(dom, *object, false, true, calendar)?;
                 let opts = self.zoned_options(dom, options, OffsetOption::Reject)?;
-                let date = self.date_from_bag(&bag.date, opts.constrain)?;
+                let date = self
+                    .calendar_date_from_bag(calendar, &bag.date, opts.constrain)?
+                    .iso;
                 let time = self.time_from_bag(&bag.time, opts.constrain)?;
                 let zone = bag
                     .zone
@@ -453,7 +487,11 @@ impl JsRuntime {
                         });
                 let nanos =
                     self.checked_interpret(zone, IsoDateTime { date, time }, behavior, opts)?;
-                Ok(ZonedDateTime { nanos, zone })
+                Ok(ZonedDateTime {
+                    nanos,
+                    zone,
+                    calendar,
+                })
             }
             JsValue::String(text) => {
                 let parsed = super::parse::parse_date_time(&text.to_lossy())
@@ -470,13 +508,11 @@ impl JsRuntime {
                 })?;
                 let zone = ZoneId::parse_identifier(&annotation)
                     .ok_or_else(|| self.range_error("invalid timezone annotation"))?;
-                if parsed
-                    .calendar
-                    .as_deref()
-                    .is_some_and(|calendar| !calendar.eq_ignore_ascii_case("iso8601"))
-                {
-                    return Err(self.range_error("only the iso8601 calendar is supported"));
-                }
+                let calendar = match parsed.calendar.as_deref() {
+                    None => CalendarId::Iso,
+                    Some(id) => CalendarId::parse(id)
+                        .ok_or_else(|| self.range_error("unsupported calendar identifier"))?,
+                };
                 let opts = self.zoned_options(dom, options, OffsetOption::Reject)?;
                 let nanos = if let Some(time) = parsed.time {
                     let behavior = if parsed.utc {
@@ -503,7 +539,11 @@ impl JsRuntime {
                         .filter(|n| instant_within_limits(*n))
                         .ok_or_else(|| self.range_error("start of day is outside instant range"))?
                 };
-                Ok(ZonedDateTime { nanos, zone })
+                Ok(ZonedDateTime {
+                    nanos,
+                    zone,
+                    calendar,
+                })
             }
             _ => Err(JsError::type_error(
                 "expected a ZonedDateTime, string or object",
@@ -520,7 +560,7 @@ impl JsRuntime {
         match method {
             M::EpochNanoseconds => Ok(JsValue::BigInt(bigint_of(zdt.nanos))),
             M::EpochMilliseconds => Ok(JsValue::Number(zdt.nanos.div_euclid(1_000_000) as f64)),
-            M::CalendarId => Ok(JsValue::String("iso8601".into())),
+            M::CalendarId => Ok(JsValue::String(zdt.calendar.name().into())),
             M::TimeZoneId => Ok(JsValue::String(
                 zdt.zone
                     .name()
@@ -553,7 +593,15 @@ impl JsRuntime {
                     M::Millisecond => JsValue::Number(f64::from(local.time.millisecond)),
                     M::Microsecond => JsValue::Number(f64::from(local.time.microsecond)),
                     M::Nanosecond => JsValue::Number(f64::from(local.time.nanosecond)),
-                    _ => return plain_date_getter_value(local.date, method),
+                    _ => {
+                        return self.calendar_date_getter_value(
+                            CalendarDate {
+                                iso: local.date,
+                                calendar: zdt.calendar,
+                            },
+                            method,
+                        );
+                    }
                 })
             }
         }
@@ -581,6 +629,7 @@ impl JsRuntime {
         let rounded = ZonedDateTime {
             nanos: round_instant(zdt.nanos, increment, mode),
             zone: zdt.zone,
+            calendar: zdt.calendar,
         };
         self.format_zoned(rounded, precision, calendar, show_offset, zone_name)
     }
@@ -614,7 +663,7 @@ impl JsRuntime {
             text.push_str(&name);
             text.push(']');
         }
-        text.push_str(calendar_text(calendar));
+        text.push_str(&calendar::annotation(zdt.calendar, calendar));
         Ok(JsValue::String(text.into()))
     }
 
@@ -643,25 +692,29 @@ impl JsRuntime {
         }
         let base = self.checked_local(zdt)?;
         let old_offset = self.checked_offset(zdt)?;
-        let bag = self.read_zoned_fields(dom, *object, true, false)?;
+        let mut bag = self.read_zoned_fields(dom, *object, true, false, zdt.calendar)?;
         if !bag.any_field() {
             return Err(JsError::type_error("with requires at least one field"));
         }
-        let replaces_month = bag.date.month.is_some() || bag.date.month_code.is_some();
-        let merged_date = DateBag {
-            day: Some(bag.date.day.unwrap_or(f64::from(base.date.day))),
-            year: Some(bag.date.year.unwrap_or(f64::from(base.date.year))),
-            month: if replaces_month {
-                bag.date.month
-            } else {
-                Some(f64::from(base.date.month))
-            },
-            month_code: if replaces_month {
-                bag.date.month_code
-            } else {
-                Some(super::iso::month_code(base.date.month))
-            },
-        };
+        let fields = CalendarDate {
+            iso: base.date,
+            calendar: zdt.calendar,
+        }
+        .fields()
+        .ok_or_else(|| self.range_error("calendar date unavailable"))?;
+        let merged = &mut bag.date;
+        if merged.date.day.is_none() {
+            merged.date.day = Some(f64::from(fields.day));
+        }
+        if merged.date.year.is_none() && merged.era.is_none() && merged.era_year.is_none() {
+            merged.date.year = Some(f64::from(fields.year));
+        }
+        if merged.date.month.is_none() && merged.date.month_code.is_none() {
+            merged.date.month_code = Some(fields.month_code);
+            if zdt.calendar == CalendarId::Iso {
+                merged.date.month = Some(f64::from(fields.month));
+            }
+        }
         let base_fields = [
             f64::from(base.time.hour),
             f64::from(base.time.minute),
@@ -672,7 +725,9 @@ impl JsRuntime {
         ];
         let merged_time = std::array::from_fn(|i| Some(bag.time[i].unwrap_or(base_fields[i])));
         let opts = self.zoned_options(dom, options, OffsetOption::Prefer)?;
-        let date = self.date_from_bag(&merged_date, opts.constrain)?;
+        let date = self
+            .calendar_date_from_bag(zdt.calendar, &bag.date, opts.constrain)?
+            .iso;
         let time = self.time_from_bag(&merged_time, opts.constrain)?;
         let nanos = self.checked_interpret(
             zdt.zone,
@@ -683,7 +738,7 @@ impl JsRuntime {
             },
             opts,
         )?;
-        self.zoned_value(nanos, zdt.zone)
+        self.calendar_zoned_value(nanos, zdt.zone, zdt.calendar)
     }
 
     /// Calendar portions of a duration advance local date first; clock
@@ -701,17 +756,23 @@ impl JsRuntime {
             || duration.days != 0.0
         {
             let local = self.checked_local(zdt)?;
-            let date = add_iso_date(
-                local.date,
-                duration.years as i64,
-                duration.months as i64,
-                duration.weeks as i64,
-                duration.days as i64,
+            let date = calendar::add(
+                CalendarDate {
+                    iso: local.date,
+                    calendar: zdt.calendar,
+                },
+                [
+                    duration.years as i64,
+                    duration.months as i64,
+                    duration.weeks as i64,
+                    duration.days as i64,
+                ],
                 constrain,
             )
             .ok_or_else(|| {
                 self.range_error("calendar date addition is outside the representable range")
-            })?;
+            })?
+            .iso;
             let dt = IsoDateTime {
                 date,
                 time: local.time,
@@ -754,7 +815,7 @@ impl JsRuntime {
             return Err(self.range_error("invalid ZonedDateTime rounding unit or increment"));
         }
         if unit == Unit::Nanosecond && increment == 1 {
-            return self.zoned_value(zdt.nanos, zdt.zone);
+            return self.calendar_zoned_value(zdt.nanos, zdt.zone, zdt.calendar);
         }
         let local = self.checked_local(zdt)?;
         let nanos = if unit == Unit::Day {
@@ -800,7 +861,7 @@ impl JsRuntime {
                 },
             )?
         };
-        self.zoned_value(nanos, zdt.zone)
+        self.calendar_zoned_value(nanos, zdt.zone, zdt.calendar)
     }
 
     /// Compute a difference with ISO dates first and the exact time remainder.
@@ -819,9 +880,10 @@ impl JsRuntime {
         let to = self.checked_local(ZonedDateTime {
             nanos: end,
             zone: start.zone,
+            calendar: start.calendar,
         })?;
         let mut ns = end - start.nanos;
-        let mut date_parts = (0, 0, 0, 0);
+        let mut date_parts = [0; 4];
         if largest <= Unit::Day && from.date != to.date {
             let sign = if end < start.nanos { 1 } else { -1 };
             let mut correction = i64::from(
@@ -853,14 +915,25 @@ impl JsRuntime {
             let (date, remainder) =
                 found.ok_or_else(|| self.range_error("zoned difference cannot balance dates"))?;
             ns = remainder;
-            date_parts = difference_iso_date(from.date, date, largest);
+            date_parts = calendar::difference(
+                CalendarDate {
+                    iso: from.date,
+                    calendar: start.calendar,
+                },
+                CalendarDate {
+                    iso: date,
+                    calendar: start.calendar,
+                },
+                largest,
+            )
+            .ok_or_else(|| self.range_error("calendar difference outside range"))?;
         }
         let time = balance_time(ns, largest.max(Unit::Hour));
         Ok(DurationRecord::from_array([
-            date_parts.0 as f64,
-            date_parts.1 as f64,
-            date_parts.2 as f64,
-            date_parts.3 as f64,
+            date_parts[0] as f64,
+            date_parts[1] as f64,
+            date_parts[2] as f64,
+            date_parts[3] as f64,
             time[1] as f64,
             time[2] as f64,
             time[3] as f64,
@@ -1015,6 +1088,9 @@ impl JsRuntime {
         since: bool,
     ) -> Result<JsValue, JsError> {
         let other = self.to_temporal_zoned_datetime(dom, item, &JsValue::Undefined)?;
+        if zdt.calendar != other.calendar {
+            return Err(self.range_error("calendar identifiers differ"));
+        }
         let options = Self::options_object(options)?;
         let settings = self.difference_settings(
             dom,
@@ -1047,7 +1123,7 @@ impl JsRuntime {
         match method {
             M::From => {
                 let value = self.to_temporal_zoned_datetime(dom, &first, &second)?;
-                return self.zoned_value(value.nanos, value.zone);
+                return self.calendar_zoned_value(value.nanos, value.zone, value.calendar);
             }
             M::Compare => {
                 let a = self.to_temporal_zoned_datetime(dom, &first, &JsValue::Undefined)?;
@@ -1065,19 +1141,21 @@ impl JsRuntime {
             M::Equals => {
                 let other = self.to_temporal_zoned_datetime(dom, &first, &JsValue::Undefined)?;
                 Ok(JsValue::Boolean(
-                    zdt.nanos == other.nanos && zdt.zone.equivalent(other.zone),
+                    zdt.nanos == other.nanos
+                        && zdt.zone.equivalent(other.zone)
+                        && zdt.calendar == other.calendar,
                 ))
             }
             M::WithTimeZone => {
                 let zone = self.to_temporal_zone(&first)?;
-                self.zoned_value(zdt.nanos, zone)
+                self.calendar_zoned_value(zdt.nanos, zone, zdt.calendar)
             }
             M::WithCalendar => {
                 if matches!(first, JsValue::Undefined) {
                     return Err(JsError::type_error("calendar is required"));
                 }
-                self.calendar_id(&first)?;
-                self.zoned_value(zdt.nanos, zdt.zone)
+                let calendar = self.temporal_calendar_identifier(&first)?;
+                self.calendar_zoned_value(zdt.nanos, zdt.zone, calendar)
             }
             M::With => self.zoned_with(dom, zdt, &first, &second),
             M::WithPlainTime => {
@@ -1095,7 +1173,7 @@ impl JsRuntime {
                     )
                 }
                 .ok_or_else(|| self.range_error("cannot resolve wall time"))?;
-                self.zoned_value(nanos, zdt.zone)
+                self.calendar_zoned_value(nanos, zdt.zone, zdt.calendar)
             }
             M::StartOfDay => {
                 let local = self.checked_local(zdt)?;
@@ -1103,7 +1181,7 @@ impl JsRuntime {
                     .zone
                     .start_of_day(local.date)
                     .ok_or_else(|| self.range_error("cannot find start of day"))?;
-                self.zoned_value(nanos, zdt.zone)
+                self.calendar_zoned_value(nanos, zdt.zone, zdt.calendar)
             }
             M::GetTimeZoneTransition => {
                 let direction = if let JsValue::String(text) = &first {
@@ -1128,7 +1206,7 @@ impl JsRuntime {
                     .transition(zdt.nanos, direction)
                     .filter(|n| instant_within_limits(*n))
                 {
-                    Some(nanos) => self.zoned_value(nanos, zdt.zone),
+                    Some(nanos) => self.calendar_zoned_value(nanos, zdt.zone, zdt.calendar),
                     None => Ok(JsValue::Null),
                 }
             }
@@ -1139,13 +1217,20 @@ impl JsRuntime {
                 }
                 let constrain = self.overflow_option(dom, Self::options_object(&second)?)?;
                 let nanos = self.zoned_add_record(zdt, duration, constrain)?;
-                self.zoned_value(nanos, zdt.zone)
+                self.calendar_zoned_value(nanos, zdt.zone, zdt.calendar)
             }
             M::Round => self.zoned_round(dom, zdt, &first),
             M::Until | M::Since => {
                 self.zoned_difference(dom, zdt, &first, &second, method == M::Since)
             }
             M::ToString => self.zoned_text(dom, zdt, &first),
+            M::ToLocaleString => self.intl_zoned_to_locale_string(
+                dom,
+                zdt.nanos,
+                zdt.calendar,
+                zdt.zone.into(),
+                arguments,
+            ),
             M::ToJSON => self.format_zoned(zdt, Precision::Auto, CalendarDisplay::Auto, true, None),
             M::ValueOf => Err(JsError::type_error(
                 "use Temporal.ZonedDateTime.compare or equals instead of valueOf",
@@ -1153,7 +1238,10 @@ impl JsRuntime {
             M::ToInstant => self.instant_value(zdt.nanos),
             M::ToPlainDate => {
                 let local = self.checked_local(zdt)?;
-                self.plain_date_value(local.date)
+                self.calendar_date_value(CalendarDate {
+                    iso: local.date,
+                    calendar: zdt.calendar,
+                })
             }
             M::ToPlainTime => {
                 let local = self.checked_local(zdt)?;
@@ -1164,7 +1252,7 @@ impl JsRuntime {
             }
             M::ToPlainDateTime => {
                 let local = self.checked_local(zdt)?;
-                self.plain_date_time_value(local)
+                self.calendar_date_time_value(CalendarDateTime::from_iso(local, zdt.calendar))
             }
             other => self.zoned_getter(zdt, other),
         }
@@ -1190,6 +1278,7 @@ pub(super) const SURFACE: Surface = Surface {
         member("equals", TemporalMethod::Equals, 1),
         member("toString", TemporalMethod::ToString, 0),
         member("toJSON", TemporalMethod::ToJSON, 0),
+        member("toLocaleString", TemporalMethod::ToLocaleString, 0),
         member("valueOf", TemporalMethod::ValueOf, 0),
         member("startOfDay", TemporalMethod::StartOfDay, 0),
         member(

@@ -143,7 +143,7 @@ impl JsRuntime {
                             zoned
                                 .local()
                                 .ok_or_else(|| self.range_error("invalid zoned date-time"))?,
-                            CalendarId::Iso,
+                            zoned.calendar,
                         ),
                         TemporalValue::PlainDate(date) => CalendarDateTime {
                             date: date.iso,
@@ -684,18 +684,13 @@ impl JsRuntime {
             }
             TemporalMethod::ToZonedDateTime => {
                 let datetime = self.datetime_of(receiver)?;
-                if datetime.calendar != CalendarId::Iso {
-                    return Err(
-                        self.range_error("non-ISO calendar not yet supported by ZonedDateTime")
-                    );
-                }
                 let zone = self.to_temporal_zone(&first)?;
                 let options = Self::options_object(&argument(arguments, 1))?;
                 let choice = self.zoned_disambiguation_option(dom, options)?;
                 let nanos = zone
                     .resolve(datetime.iso(), choice)
                     .ok_or_else(|| self.range_error("ambiguous or invalid zoned wall time"))?;
-                self.zoned_value(nanos, zone)
+                self.calendar_zoned_value(nanos, zone, datetime.calendar)
             }
             TemporalMethod::ToPlainDate => {
                 let datetime = self.datetime_of(receiver)?;

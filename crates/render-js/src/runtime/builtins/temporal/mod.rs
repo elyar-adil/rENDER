@@ -1,6 +1,6 @@
 //! The `Temporal` namespace (TC39 Temporal proposal). `PlainDate` supports
 //! and `PlainDateTime` support calendar-bearing dates via the shared calendar
-//! provider; other date-time values currently remain ISO-only. `ZonedDateTime` uses bundled IANA data.
+//! provider; `ZonedDateTime` combines that provider with bundled IANA data.
 //!
 //! Each class is one file that owns its constructor, static functions,
 //! getters and prototype methods, described by a [`Surface`] table. Instances
