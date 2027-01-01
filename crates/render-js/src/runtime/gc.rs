@@ -267,6 +267,10 @@ pub(super) fn mark_host(
         | ObjectHost::TemporalConstructor(_)
         | ObjectHost::Temporal(_)
         | ObjectHost::IntlConstructor(_)
+        // WeakRef targets are intentionally not strong graph edges.
+        | ObjectHost::WeakRefConstructor
+        | ObjectHost::FinalizationRegistryConstructor
+        | ObjectHost::WeakRef(_)
         | ObjectHost::CollectionConstructor(_)
         | ObjectHost::TypedArrayConstructor(_)
         | ObjectHost::DataViewConstructor
@@ -426,6 +430,13 @@ pub(super) fn mark_host(
         }
         ObjectHost::AsyncFromSyncClose { iterator } => {
             mark_object(runtime, marked, work, *iterator);
+        }
+        ObjectHost::FinalizationRegistry { cleanup, cells, .. } => {
+            mark_object(runtime, marked, work, *cleanup);
+            for cell in cells {
+                // Neither the target nor unregister token is a strong edge.
+                mark_value(runtime, marked, work, &cell.held);
+            }
         }
         ObjectHost::Collection { kind, entries, .. } if !kind.is_weak() => {
             for (key, value) in entries {
@@ -591,6 +602,9 @@ impl JsRuntime {
         for value in &self.new_target_stack {
             mark_value(self, &mut marked, &mut work, value);
         }
+        for root in &self.kept_weak_objects {
+            mark_object(self, &mut marked, &mut work, *root);
+        }
         for root in &self.transient_roots {
             mark_object(self, &mut marked, &mut work, *root);
         }
@@ -637,6 +651,10 @@ impl JsRuntime {
                 super::nested::InternalTask::PostMessage { data, .. }
                 | super::nested::InternalTask::WorkerMessage { data, .. }
                 | super::nested::InternalTask::WorkerPageMessage { data, .. } => data,
+                super::nested::InternalTask::FinalizationCleanup { registry } => {
+                    mark_object(self, &mut marked, &mut work, *registry);
+                    continue;
+                }
                 super::nested::InternalTask::WorkerLoad { .. }
                 | super::nested::InternalTask::LoadFrame { .. }
                 | super::nested::InternalTask::FrameLoad { .. } => continue,
@@ -796,6 +814,7 @@ impl JsRuntime {
             );
         }
         let mut weak_collections = Vec::new();
+        let mut finalization_registries = Vec::new();
         // WeakMap entries are ephemerons: reaching the map alone does not
         // make its keys live. If we see the map first, defer a value until
         // its key is reached elsewhere. This solves chains across multiple
@@ -806,6 +825,9 @@ impl JsRuntime {
             let Some(current) = self.realm.object(object) else {
                 continue;
             };
+            if matches!(current.host, ObjectHost::FinalizationRegistry { .. }) {
+                finalization_registries.push(object);
+            }
             if !waiting.is_empty() {
                 let mut cursor = waiting.remove(&object);
                 while let Some(index) = cursor {
@@ -902,6 +924,10 @@ impl JsRuntime {
             },
             |index| self.regexes.release(index),
         );
+        // The ephemeron fixed point and sweep are complete: generational
+        // identities cannot alias a replacement object's slot, and dead object
+        // properties have released their reference-counted symbol payloads.
+        self.queue_dead_finalizations(finalization_registries);
         if gc_trace_enabled() {
             eprintln!(
                 "render-core js gc: reclaimed {reclaimed} of {before} live objects (heap now {})",

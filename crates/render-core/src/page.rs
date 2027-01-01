@@ -1506,6 +1506,7 @@ impl Page {
             || self.event_loop.pending_timer_count() > 0
             || self.event_loop.pending_microtask_count() > 0
             || self.runtime.has_pending_media_jobs()
+            || self.runtime.has_unqueued_finalization_cleanup()
     }
 
     /// Run the runtime's queued microtasks now, outside a page task.
@@ -1523,6 +1524,7 @@ impl Page {
         self.event_loop.ready_task_count() > 0
             || self.event_loop.pending_microtask_count() > 0
             || self.runtime.has_pending_media_jobs()
+            || self.runtime.has_unqueued_finalization_cleanup()
     }
 
     /// Drain network transfers queued by `fetch()`/`XMLHttpRequest` since the
@@ -1615,6 +1617,11 @@ impl Page {
             self.runtime
                 .invoke_microtask(self.document.dom_mut(), microtask)?;
         }
+        if !self.event_loop.has_suspended_checkpoint()
+            && self.event_loop.pending_microtask_count() == 0
+        {
+            self.runtime.clear_kept_objects();
+        }
         // A worker script started by this settlement may have registered
         // timers or internal tasks. They must enter the page event loop now,
         // because there is no surrounding runnable to drain them.
@@ -1633,6 +1640,8 @@ impl Page {
                     if let Ok(timer_id) = self.event_loop.set_timeout(delay, PageTask::Timer { id })
                     {
                         self.js_timers.insert(id, timer_id);
+                    } else {
+                        self.runtime.abandon_unqueued_finalization_cleanup(id);
                     }
                 }
                 TimerRequest::Cancel { id } => {
@@ -1656,6 +1665,11 @@ impl Page {
             .next_timer_deadline()
             .into_iter()
             .chain(next_media)
+            .chain(
+                self.runtime
+                    .has_unqueued_finalization_cleanup()
+                    .then(|| self.event_loop.now()),
+            )
             .min()
     }
 
@@ -1816,6 +1830,9 @@ impl Page {
         if !self.has_suspended_checkpoint() {
             self.advance_video_playback();
         }
+        if self.runtime.has_unqueued_finalization_cleanup() {
+            self.schedule_runtime_timers();
+        }
         let mut executions = std::mem::take(&mut self.suspended_executions);
         let event_loop = &mut self.event_loop;
         let runtime = &mut self.runtime;
@@ -1879,7 +1896,8 @@ impl Page {
                     task => execute_task(runtime, dom, task),
                 };
                 executions.push(PageExecution { job, result });
-                for request in runtime.take_pending_timer_requests() {
+                let mut timer_requests = runtime.take_pending_timer_requests().into_iter();
+                while let Some(request) = timer_requests.next() {
                     match request {
                         TimerRequest::Schedule { id, delay_ms } => {
                             let delay = timer_delay_duration(delay_ms);
@@ -1888,6 +1906,15 @@ impl Page {
                                     js_timers.insert(id, timer_id);
                                 }
                                 Err(error) => {
+                                    runtime.abandon_unqueued_finalization_cleanup(id);
+                                    // The bounded scheduler drops the rest of these
+                                    // undelivered requests; only queued finalization
+                                    // roots are explicitly released here.
+                                    for remaining in timer_requests {
+                                        if let TimerRequest::Schedule { id, .. } = remaining {
+                                            runtime.abandon_unqueued_finalization_cleanup(id);
+                                        }
+                                    }
                                     if let Some(execution) = executions.last_mut()
                                         && execution.result.is_ok()
                                     {
@@ -1961,6 +1988,9 @@ impl Page {
 
         // The checkpoint drained (or discarded) every microtask; the external
         // root set is stale from here on.
+        // ClearKeptObjects is an HTML microtask-checkpoint step, not a
+        // per-callback operation. A time-sliced checkpoint returns above.
+        self.runtime.clear_kept_objects();
         if self.runtime.uses_media_source_tasks() {
             self.refresh_runtime_job_roots();
         } else {
@@ -2103,6 +2133,7 @@ impl Page {
     /// Handler failures are contained: a throwing `ontimeupdate` must not
     /// abort the pump that is advancing playback.
     fn drain_runtime_microtasks(&mut self) {
+        let mut completed = true;
         while let Some(microtask) = self.runtime.take_next_microtask() {
             if microtask.is_media_source_task() {
                 if self
@@ -2115,6 +2146,7 @@ impl Page {
                     let mut jobs = vec![microtask];
                     jobs.extend(self.runtime.take_pending_microtasks());
                     self.runtime.restore_pending_jobs(jobs);
+                    completed = false;
                     break;
                 }
                 continue;
@@ -2125,6 +2157,12 @@ impl Page {
             {
                 eprintln!("render-core microtask failed: {error}");
             }
+        }
+        if completed
+            && !self.event_loop.has_suspended_checkpoint()
+            && self.event_loop.pending_microtask_count() == 0
+        {
+            self.runtime.clear_kept_objects();
         }
         self.refresh_runtime_job_roots();
     }
@@ -2787,6 +2825,53 @@ mod tests {
             .unwrap();
         assert_eq!(rest.task_results[0].0, second);
         assert_eq!(text_of(page.document().dom(), "log"), "200MET");
+    }
+
+    #[test]
+    fn finalization_cleanup_from_idle_gc_wakes_page_as_a_future_task() {
+        let mut page = Page::new("<p id=log></p>");
+        page.queue_script("var target={}, registry=new FinalizationRegistry(held=>document.getElementById('log').textContent=held); registry.register(target,'done');target=null;").unwrap();
+        page.run_one_turn_without_render().unwrap().unwrap();
+        assert_eq!(text_of(page.document().dom(), "log"), "");
+        page.runtime_mut().collect_garbage();
+        assert!(page.has_pending_immediate_work());
+        assert_eq!(page.next_wake_deadline(), Some(Duration::ZERO));
+        assert_eq!(text_of(page.document().dom(), "log"), "");
+        page.run_one_turn_without_render().unwrap().unwrap();
+        assert_eq!(text_of(page.document().dom(), "log"), "done");
+    }
+
+    #[test]
+    fn weak_ref_keep_alive_spans_suspended_checkpoint_but_not_next_turn() {
+        let mut page = Page::new("<p id=log></p>");
+        page.queue_script(
+            "const log=document.getElementById('log');
+             var ref=new WeakRef({answer:42});
+             log.textContent='S';
+             queueMicrotask(()=>{log.textContent+=ref.deref().answer;});
+             queueMicrotask(()=>{log.textContent+=ref.deref().answer;});",
+        )
+        .unwrap();
+        for expected in ["S", "S42"] {
+            let slice = page
+                .pump_at_most_without_render_until(
+                    Duration::ZERO,
+                    8,
+                    Some(std::time::Instant::now()),
+                )
+                .unwrap();
+            assert_eq!(slice.executed_turns, 0);
+            assert!(page.has_suspended_checkpoint());
+            assert_eq!(text_of(page.document().dom(), "log"), expected);
+            page.runtime_mut().collect_garbage();
+        }
+        page.run_one_turn_without_render().unwrap().unwrap();
+        assert_eq!(text_of(page.document().dom(), "log"), "S4242");
+        page.runtime_mut().collect_garbage();
+        page.queue_script("log.textContent+=String(ref.deref());")
+            .unwrap();
+        page.run_one_turn_without_render().unwrap().unwrap();
+        assert_eq!(text_of(page.document().dom(), "log"), "S4242undefined");
     }
 
     #[test]

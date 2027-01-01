@@ -219,7 +219,7 @@ impl JsRuntime {
 
     /// `CanBeHeldWeakly` (ECMA-262 9.13): an object, or a symbol that is not
     /// registered with `Symbol.for`.
-    fn can_be_held_weakly(&self, value: &JsValue) -> bool {
+    pub(in crate::runtime) fn can_be_held_weakly(&self, value: &JsValue) -> bool {
         match value {
             JsValue::Object(_) => true,
             JsValue::Symbol(symbol) => !self

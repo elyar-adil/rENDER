@@ -1000,6 +1000,11 @@ impl JsRuntime {
             NativeFunction::CloneNode => {
                 self.dispatch_dom_native(dom, NativeFunction::CloneNode, receiver, arguments)
             }
+            NativeFunction::WeakRefDeref => self.weak_ref_deref(receiver),
+            NativeFunction::FinalizationRegister => self.finalization_register(receiver, arguments),
+            NativeFunction::FinalizationUnregister => {
+                self.finalization_unregister(receiver, arguments)
+            }
             NativeFunction::CollectionAdd(_)
             | NativeFunction::CollectionClear(_)
             | NativeFunction::CollectionDelete(_)
