@@ -51,17 +51,24 @@ jobs:
           printf '%s\n' "$ENGINE_CRATES_TREE" "$ENGINE_CARGO_MANIFEST" "$ENGINE_CARGO_LOCK" | tee evidence/candidate-source-identity.txt
           git log -1 --format='%H %T' HEAD | tee evidence/validation-identity.txt
           git worktree add --detach "$RUNNER_TEMP/late-meta-baseline" "$BASELINE"
-          target="$GITHUB_WORKSPACE/target"
+          # Distinct Cargo targets are mandatory for distinct source
+          # checkouts. Sharing one returned the baseline binary unrebuilt
+          # and left stale dependency APIs in the candidate's test build.
+          target="$RUNNER_TEMP/late-meta-baseline-target"
           (
             cd "$RUNNER_TEMP/late-meta-baseline"
             CARGO_TARGET_DIR="$target" cargo build --locked --release -p render-browser --bin render-headless
           ) 2>&1 | tee evidence/baseline-build.log
           cp "$target/release/render-headless" "$RUNNER_TEMP/render-headless-baseline"
           sha256sum "$RUNNER_TEMP/render-headless-baseline" | tee evidence/baseline-binary-sha256.txt
+          # Only discard derived baseline objects; retain the immutable
+          # actual executable and all raw baseline build logs.
+          rm -rf -- "$target"
       - name: Build actual candidate and run eight independently authored HTTP cases
         run: |
           cargo build --locked --release -p render-browser --bin render-headless 2>&1 | tee evidence/candidate-build.log
           sha256sum target/release/render-headless | tee evidence/candidate-binary-sha256.txt
+          test "$(cut -d' ' -f1 evidence/baseline-binary-sha256.txt)" != "$(cut -d' ' -f1 evidence/candidate-binary-sha256.txt)"
           python3 tools/wpt/late_meta_encoding_validation.py \
             --baseline "$RUNNER_TEMP/render-headless-baseline" \
             --candidate target/release/render-headless \
