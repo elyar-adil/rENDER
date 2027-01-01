@@ -1,0 +1,92 @@
+name: Late meta encoding validation
+
+on:
+  push:
+    branches: [validation/late-meta-encoding-20270101]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native-encoding:
+    if: github.ref == 'refs/heads/validation/late-meta-encoding-20270101'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      BASELINE: 17509ba8f84801e878941eca7147ac38ad1d5018
+      ENGINE_CANDIDATE: 869765ca98af3071469cda6efc1957eb059c38bd
+      CARGO_BUILD_JOBS: 2
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Install actual headless browser and font dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdav1d-dev fonts-dejavu-core fonts-liberation fonts-noto-cjk
+          pkg-config --atleast-version=1.3.0 dav1d
+          command -v google-chrome
+          mkdir -p evidence
+          google-chrome --version | tee evidence/chrome-version.txt
+          rustc --version --verbose | tee evidence/rust-version.txt
+      - name: Verify source identity and build same-runner baseline
+        run: |
+          git diff --exit-code "$ENGINE_CANDIDATE" HEAD -- crates Cargo.toml Cargo.lock
+          git log -1 --format='%H %T' "$BASELINE" | tee evidence/baseline-identity.txt
+          git log -1 --format='%H %T' "$ENGINE_CANDIDATE" | tee evidence/candidate-identity.txt
+          git log -1 --format='%H %T' HEAD | tee evidence/validation-identity.txt
+          git worktree add --detach "$RUNNER_TEMP/late-meta-baseline" "$BASELINE"
+          target="$GITHUB_WORKSPACE/target"
+          (
+            cd "$RUNNER_TEMP/late-meta-baseline"
+            CARGO_TARGET_DIR="$target" cargo build --locked --release -p render-browser --bin render-headless
+          ) 2>&1 | tee evidence/baseline-build.log
+          cp "$target/release/render-headless" "$RUNNER_TEMP/render-headless-baseline"
+          sha256sum "$RUNNER_TEMP/render-headless-baseline" | tee evidence/baseline-binary-sha256.txt
+      - name: Build actual candidate and run eight independently authored HTTP cases
+        run: |
+          cargo build --locked --release -p render-browser --bin render-headless 2>&1 | tee evidence/candidate-build.log
+          sha256sum target/release/render-headless | tee evidence/candidate-binary-sha256.txt
+          python3 tools/wpt/late_meta_encoding_validation.py \
+            --baseline "$RUNNER_TEMP/render-headless-baseline" \
+            --candidate target/release/render-headless \
+            --chrome "$(command -v google-chrome)" --output evidence/http 2>&1 | tee evidence/neutral.log
+      - name: Full HTML and streaming pipeline correctness
+        if: always()
+        run: |
+          cargo test --locked --release -p render-html --lib -- --show-output 2>&1 | tee evidence/html-full.log
+          for test in tentative_late_meta_restart_reuses_only_verified_ascii_prefix_resources ordinary_legacy_fallback_still_discovers_ascii_head_before_eof late_meta_restart_rejects_unverified_replacement_prefix byte_at_a_time_handles_bom_legacy_encodings_and_incomplete_scalars changed_source_is_discarded_and_dropping_the_navigation_cancels_unclaimed_work; do
+            cargo test --locked --release -p render-browser --lib "pipeline::tests::$test" -- --exact --nocapture 2>&1 | tee "evidence/$test.log"
+            grep -F 'test result: ok. 1 passed; 0 failed' "evidence/$test.log"
+          done
+      - name: Actual application loopback resource ownership and existing streaming
+        if: always()
+        run: |
+          for test in late_meta_navigation_decodes_text_and_applies_resources_once streaming_prepares_css_script_and_image_before_document_eof; do
+            cargo test --locked --release -p render-browser --bin render-browser "app_tests::$test" -- --exact --nocapture 2>&1 | tee "evidence/$test.log"
+            grep -F 'test result: ok. 1 passed; 0 failed' "evidence/$test.log"
+          done
+      - name: Unchanged full optimized browser and strict formatting
+        if: always()
+        run: |
+          cargo test --locked --release -p render-browser --lib -- --show-output --test-threads=1 2>&1 | tee evidence/browser-lib-full.log
+      - name: Strict all-targets lint and format
+        if: always()
+        run: |
+          cargo fmt --all --check 2>&1 | tee evidence/fmt.log
+          cargo clippy --locked --release -p render-html -p render-browser --all-targets -- -D warnings 2>&1 | tee evidence/clippy.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: late-meta-encoding-raw-${{ github.sha }}
+          path: evidence/
+          if-no-files-found: error

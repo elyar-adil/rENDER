@@ -8,7 +8,10 @@ use render_core::document::{
     Document, DocumentRenderOptions, ExternalStyleSheets, streaming_stylesheet_url,
 };
 use render_core::dom::{Dom, DomRevision, NodeId, NodeKind};
-use render_core::html::{DocumentParser, HtmlDecodeOptions, HtmlEncodingSource, decode_html_bytes};
+use render_core::html::{
+    DocumentParser, HtmlDecodeOptions, HtmlEncodingSource, decode_html_bytes,
+    decode_html_document_bytes,
+};
 use render_core::image::{
     DecodedImage, ImageFormat, ImageLimits, ImageResourceKey, ImageResources, ImageSource,
     decode_image, sniff_image_format,
@@ -721,6 +724,11 @@ struct State {
     consumed: usize,
     decoder: Option<encoding_rs::Decoder>,
     decoded_bytes: usize,
+    // Only a tentative fallback may be re-decoded. Before its first
+    // non-ASCII/stateful byte, parser-created resource URLs are invariant
+    // across HTML-compatible encodings and can be fetched speculatively.
+    tentative_ascii_prefix: Option<usize>,
+    tentative_ascii_open: bool,
     stopped: bool,
     document: Option<Document>,
     source: Option<Arc<str>>,
@@ -1002,6 +1010,8 @@ impl NavigationStream {
                     consumed: 0,
                     decoder: None,
                     decoded_bytes: 0,
+                    tentative_ascii_prefix: None,
+                    tentative_ascii_open: false,
                     stopped: false,
                     document: None,
                     source: None,
@@ -1440,6 +1450,40 @@ impl State {
     }
 
     fn feed(&mut self, bytes: &[u8], last: bool) {
+        if self.tentative_ascii_prefix.is_none() {
+            self.feed_decoded(bytes, last, true);
+            return;
+        }
+        if !self.tentative_ascii_open {
+            self.feed_decoded(bytes, last, false);
+            return;
+        }
+        // Printable ASCII plus TAB/CR/LF is encoding-invariant in the
+        // initial state of supported HTML encodings. In particular, do not
+        // consider ESC or any other stateful/control byte safe. Complete
+        // tokens crossing the boundary can only be discovered in the
+        // deferred half, so no uncertain URL can be submitted.
+        let safe = bytes
+            .iter()
+            .position(|byte| !matches!(*byte, b'\t' | b'\r' | b'\n' | 0x20..=0x7e))
+            .unwrap_or(bytes.len());
+        if let Some(prefix) = self.tentative_ascii_prefix.as_mut() {
+            *prefix += safe;
+        }
+        if safe == bytes.len() {
+            self.feed_decoded(bytes, last, true);
+        } else {
+            if safe != 0 {
+                self.feed_decoded(&bytes[..safe], false, true);
+            }
+            self.tentative_ascii_open = false;
+            if !self.stopped {
+                self.feed_decoded(&bytes[safe..], last, false);
+            }
+        }
+    }
+
+    fn feed_decoded(&mut self, bytes: &[u8], last: bool, discover: bool) {
         let Some(decoder) = &mut self.decoder else {
             return;
         };
@@ -1460,7 +1504,7 @@ impl State {
             }
             let text = std::str::from_utf8(&buffer[..written]).expect("decoder emits UTF-8");
             self.parser.push(text, |dom, node| {
-                if !self.cancelled.load(Ordering::Acquire) {
+                if discover && !self.cancelled.load(Ordering::Acquire) {
                     self.discovery.discover(dom, node);
                 }
             });
@@ -1469,6 +1513,15 @@ impl State {
             }
         }
         self.consumed += offset;
+    }
+
+    fn verified_tentative_prefix(&self, response: &[u8], canonical: &str) -> bool {
+        self.tentative_ascii_prefix
+            .and_then(|len| response.get(..len))
+            .and_then(|prefix| std::str::from_utf8(prefix).ok())
+            .is_some_and(|prefix| {
+                canonical.starts_with(prefix) && self.parser.matches_source_prefix(prefix)
+            })
     }
 
     fn begin(&mut self, url: &Url, headers: &[Header], body: &[u8], last: bool) {
@@ -1513,6 +1566,12 @@ impl State {
         if !last && probe.len() < 1024 && decision.source == HtmlEncodingSource::Fallback {
             return;
         }
+        // No valid charset yet: retain only encoding-invariant ASCII
+        // prefix work until the authoritative decode. Ordinary ASCII head
+        // CSS/scripts still overlap transfer. BOM/transport/early-meta
+        // streaming is unchanged.
+        self.tentative_ascii_open = decision.source == HtmlEncodingSource::Fallback;
+        self.tentative_ascii_prefix = self.tentative_ascii_open.then_some(0);
         // A BOM can override the explicit charset. The provisional parser
         // must use the same UTF-8 encoding its admission proof assumes.
         self.preview_eligible &= decision.encoding == encoding_rs::UTF_8;
@@ -1628,7 +1687,7 @@ impl NavigationStream {
                 .and_then(|c| c.charset.clone()),
             ..HtmlDecodeOptions::default()
         };
-        let Ok(decoded) = decode_html_bytes(&response.body, &options) else {
+        let Ok(decoded) = decode_html_document_bytes(&response.body, &options) else {
             state.cancel_early();
             return;
         };
@@ -1647,6 +1706,24 @@ impl NavigationStream {
                 state.cancel_early();
             } else {
                 state.document = Some(Document::from_parsed(output));
+                state.source = Some(decoded.text.into());
+            }
+        } else if decoded.diagnostics.iter().any(|diagnostic| {
+            diagnostic.code == render_core::html::HtmlDecodeDiagnosticCode::LateMetaEncodingChange
+        }) && state.verified_tentative_prefix(&response.body, &decoded.text)
+        {
+            // Discard the tentative DOM and reparse the authoritative text.
+            // Only complete resource tokens in the verified ASCII prefix
+            // were ever admitted. Their exact FetchRequest handles and
+            // byte-validated prepared products can be claimed once by the
+            // canonical DOM's normal loading plan; unclaimed work is dropped.
+            // No script ran and no preview was published for this tentative
+            // encoding. Later uncertain resources are discovered normally.
+            let document = Document::parse(&decoded.text);
+            if self.cancelled.load(Ordering::Acquire) {
+                state.cancel_early();
+            } else {
+                state.document = Some(document);
                 state.source = Some(decoded.text.into());
             }
         } else {
@@ -2477,6 +2554,143 @@ mod tests {
             let doc = doc.expect("streamed DOM");
             assert!(serialize_html_fragment(doc.dom(), doc.dom().document()).contains(expected));
         }
+    }
+
+    #[test]
+    fn tentative_late_meta_restart_reuses_only_verified_ascii_prefix_resources() {
+        let worker = worker();
+        let ascii = format!(
+            "<!doctype html><head><link rel=stylesheet href=/sheet><script defer src=/code></script><!--{}-->",
+            "x".repeat(1400)
+        );
+        let prefix = format!("{ascii}<!--春--><script defer src='/中文'></script>");
+        let body = format!("{prefix}<meta charset=utf-8></head><body><p>中文</p>");
+        let response = html(body.as_bytes(), "text/html");
+        let parser = stream(&worker, &response);
+        parser.on_body(
+            &response.final_url,
+            200,
+            &response.headers,
+            prefix.as_bytes(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let state = lock(&parser.state);
+            if state.consumed >= prefix.len() {
+                assert_eq!(state.tentative_ascii_prefix, Some(ascii.len() + 4));
+                assert!(!state.tentative_ascii_open);
+                assert_eq!(state.discovery.resources.requests.len(), 2);
+                assert!(
+                    state
+                        .discovery
+                        .resources
+                        .requests
+                        .iter()
+                        .all(|request| matches!(request.request.url.path(), "/sheet" | "/code"))
+                );
+                assert!(!state.preview_eligible);
+                break;
+            }
+            drop(state);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "tentative prefix not consumed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        parser.on_response(&response);
+        let response = complete_final(&parser, response);
+        let (document, early) = parser.finish();
+        let document = document.expect("new canonical parsed DOM");
+        assert!(
+            serialize_html_fragment(document.dom(), document.dom().document()).contains("中文")
+        );
+        assert_eq!(early.requests.len(), 2);
+        assert!(
+            early
+                .requests
+                .iter()
+                .all(|request| matches!(request.request.url.path(), "/sheet" | "/code"))
+        );
+        let canonical =
+            decode_html_document_bytes(&response.body, &HtmlDecodeOptions::default()).unwrap();
+        assert_eq!(canonical.source, HtmlEncodingSource::Meta);
+        assert_eq!(canonical.text, body);
+    }
+
+    #[test]
+    fn ordinary_legacy_fallback_still_discovers_ascii_head_before_eof() {
+        let worker = worker();
+        let prefix = format!(
+            "<!doctype html><head><link rel=stylesheet href=/sheet><!--{}--></head><body>",
+            "x".repeat(1400)
+        );
+        let mut body = prefix.as_bytes().to_vec();
+        body.extend_from_slice(b"<p>price \x80</p>");
+        let response = html(&body, "text/html");
+        let parser = stream(&worker, &response);
+        parser.on_body(
+            &response.final_url,
+            200,
+            &response.headers,
+            prefix.as_bytes(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let state = lock(&parser.state);
+            if state.consumed >= prefix.len() {
+                assert_eq!(state.tentative_ascii_prefix, Some(prefix.len()));
+                assert_eq!(state.discovery.resources.requests.len(), 1);
+                assert_eq!(
+                    state.discovery.resources.requests[0].request.url.path(),
+                    "/sheet"
+                );
+                break;
+            }
+            drop(state);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "legacy prefix not consumed before EOF"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        parser.on_response(&response);
+        let _response = complete_final(&parser, response);
+        let (document, early) = parser.finish();
+        let document = document.expect("unchanged legacy DOM");
+        assert!(
+            serialize_html_fragment(document.dom(), document.dom().document()).contains("price €")
+        );
+        assert_eq!(early.requests.len(), 1);
+    }
+
+    #[test]
+    fn late_meta_restart_rejects_unverified_replacement_prefix() {
+        let worker = worker();
+        let old = format!("<link rel=stylesheet href=/old><!--{}-->", "x".repeat(1400));
+        let body = format!("{}<meta charset=utf-8><p>中文", old.replace("/old", "/new"));
+        let response = html(body.as_bytes(), "text/html");
+        let parser = stream(&worker, &response);
+        parser.on_body(&response.final_url, 200, &response.headers, old.as_bytes());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let state = lock(&parser.state);
+            if state.consumed >= old.len() {
+                assert_eq!(state.discovery.resources.requests.len(), 1);
+                break;
+            }
+            drop(state);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "old prefix not consumed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        parser.on_response(&response);
+        let _response = complete_final(&parser, response);
+        let (document, early) = parser.finish();
+        assert!(document.is_none());
+        assert!(early.requests.is_empty());
     }
 
     #[test]

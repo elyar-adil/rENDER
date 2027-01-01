@@ -202,6 +202,20 @@ pub fn parse_html_fragment_with_scripting(
     builder.parse_fragment(context)
 }
 
+/// Inspect *attached, parser-created* meta elements in token order without
+/// executing script, making requests, or publishing a tentative document.
+/// Stop when the caller recognizes an authoritative declaration. The real
+/// tree builder supplies raw-text, foreign-content and template semantics;
+/// an ASCII search alone is not a parser.
+pub(super) fn inspect_document_meta(input: &str, mut inspect: impl FnMut(&Dom, NodeId) -> bool) {
+    let input = normalize_newlines(input);
+    let mut builder = TreeBuilder::new(&input);
+    builder.advance_until(usize::MAX, true, &mut |dom, node| {
+        matches!(dom.node(node).map(render_dom::Node::kind), Some(NodeKind::Element(element)) if element.namespace == Namespace::Html && element.local_name == "meta")
+            && inspect(dom, node)
+    });
+}
+
 /// "Preprocessing the input stream" (13.2.3.5): every U+000D CARRIAGE RETURN
 /// and every CRLF pair becomes a single U+000A LINE FEED before tokenization.
 /// A parser that skips this keeps a raw CR in text, where the suite (and every
@@ -315,6 +329,13 @@ impl DocumentParser {
     #[must_use]
     pub fn matches_source(&self, source: &str) -> bool {
         self.input == normalize_newlines(source)
+    }
+
+    /// Verify an already-parsed, encoding-invariant prefix against the final
+    /// response before reusing speculative work after an encoding restart.
+    #[must_use]
+    pub fn matches_source_prefix(&self, source: &str) -> bool {
+        self.input.starts_with(normalize_newlines(source).as_ref())
     }
 
     /// Deliver the only real EOF, including any final unterminated token.
@@ -555,6 +576,18 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn advance(&mut self, max_nodes: usize, last: bool, resource: &mut impl FnMut(&Dom, NodeId)) {
+        self.advance_until(max_nodes, last, &mut |dom, node| {
+            resource(dom, node);
+            false
+        });
+    }
+
+    fn advance_until(
+        &mut self,
+        max_nodes: usize,
+        last: bool,
+        resource: &mut impl FnMut(&Dom, NodeId) -> bool,
+    ) {
         while self.dom.node_count() <= max_nodes {
             // The very first token of a fragment can already be a CDATA
             // section when its context is an SVG or MathML element.
@@ -591,8 +624,10 @@ impl<'a> TreeBuilder<'a> {
                     break;
                 }
             }
-            if let Some(node) = self.resource.take() {
-                resource(&self.dom, node);
+            if let Some(node) = self.resource.take()
+                && resource(&self.dom, node)
+            {
+                break;
             }
             if is_eof {
                 break;

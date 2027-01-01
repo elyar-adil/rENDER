@@ -37,7 +37,7 @@ use render_core::document::{
 };
 use render_core::dom::{NodeId, NodeKind};
 use render_core::event_loop::TaskId;
-use render_core::html::{HtmlDecodeOptions, decode_html_bytes};
+use render_core::html::{HtmlDecodeOptions, decode_html_bytes, decode_html_document_bytes};
 use render_core::image::{
     ImageLimits, ImageResourceKey, ImageResources, ImageSelectionContext, ImageSource,
 };
@@ -2821,7 +2821,12 @@ fn load_document(
                     return Ok((document, response.final_url, early));
                 }
             }
-            let decoded = decode_html_bytes(
+            let decode = if media_type == Some("text/plain") {
+                decode_html_bytes
+            } else {
+                decode_html_document_bytes
+            };
+            let decoded = decode(
                 &response.body,
                 &HtmlDecodeOptions {
                     transport_encoding_label: response
@@ -2858,7 +2863,7 @@ fn load_document(
                     bytes.len()
                 ));
             }
-            let decoded = decode_html_bytes(&bytes, &HtmlDecodeOptions::default())
+            let decoded = decode_html_document_bytes(&bytes, &HtmlDecodeOptions::default())
                 .map_err(|error| format!("HTML decoding failed: {error}"))?;
             Ok((
                 Document::parse(&decoded.text),
