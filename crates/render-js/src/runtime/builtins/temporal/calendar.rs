@@ -392,6 +392,48 @@ pub(crate) fn difference(one: CalendarDate, two: CalendarDate, largest: Unit) ->
     let end = two.calendar.project(two.iso)?;
     let result = start.try_until_with_options(&end, options).ok()?;
     let sign = if result.is_negative { -1 } else { 1 };
+    // In lunar calendars a leap month absent in a target year can
+    // constrain to a different regular month during addition. Calendar
+    // difference must not count that constrained anniversary as a whole
+    // year when the end's original month code/day precedes it (or follows
+    // it when going backward). Compare the civil fields before constraining.
+    if largest == Unit::Year
+        && matches!(
+            one.calendar,
+            CalendarId::Chinese | CalendarId::Dangi | CalendarId::Hebrew
+        )
+    {
+        let first = one.fields()?;
+        let last = two.fields()?;
+        let mut years = i64::from(last.year) - i64::from(first.year);
+        let order = (&last.month_code, last.day).cmp(&(&first.month_code, first.day));
+        if years > 0 && order.is_lt() {
+            years -= 1;
+        } else if years < 0 && order.is_gt() {
+            years += 1;
+        }
+        if years.unsigned_abs() < u64::from(result.years) {
+            // Determine the remaining month count on day-one anchors so a
+            // clamped February/leap-month day does not leak into subsequent
+            // months. Apply all parts to the original civil date once.
+            let to_month_start = |date: CalendarDate, day: u8| CalendarDate {
+                iso: iso::date_from_epoch_days(iso::epoch_days(date.iso) - i64::from(day - 1)),
+                ..date
+            };
+            let first_month = to_month_start(one, first.day);
+            let last_month = to_month_start(two, last.day);
+            let after_years = add(first_month, [years, 0, 0, 0], true)?;
+            let [_, mut months, _, _] = difference(after_years, last_month, Unit::Month)?;
+            if months != 0
+                && (i64::from(last.day) - i64::from(first.day)).signum() == -months.signum()
+            {
+                months -= months.signum();
+            }
+            let anchor = add(one, [years, months, 0, 0], true)?;
+            let days = iso::epoch_days(two.iso) - iso::epoch_days(anchor.iso);
+            return Some([years, months, 0, days]);
+        }
+    }
     Some([
         sign * i64::from(result.years),
         sign * i64::from(result.months),

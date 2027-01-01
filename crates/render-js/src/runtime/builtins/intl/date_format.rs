@@ -13,7 +13,14 @@ use super::{
     date_pattern::{self, Field, Kind, Token},
     unit_format,
 };
-use crate::runtime::{JsRuntime, builtins::temporal::time_zone::DateTimeZone};
+use crate::runtime::{
+    JsRuntime,
+    builtins::temporal::{
+        calendar::{CalendarFields, CalendarId},
+        iso::IsoDate,
+        time_zone::DateTimeZone,
+    },
+};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -119,14 +126,12 @@ pub(super) fn temporal_options(
             } else {
                 // CLDR skeletons generate the correct punctuation and spacing
                 // for the remaining field set (e.g. MonthDay without a year).
-                date_pattern::components(data, &fields, decimal)
+                date_pattern::components_for_calendar(data, options.calendar, &fields, decimal)
             }
         };
-        let date_tokens = options
-            .date_style
-            .as_deref()
-            .and_then(|s| data.style("date", s))
-            .map_or_else(Vec::new, |s| filtered(date_pattern::parse(s)));
+        let date_tokens = options.date_style.as_deref().map_or_else(Vec::new, |s| {
+            filtered(date_pattern::date_style(data, options.calendar, s))
+        });
         let time_tokens = options
             .time_style
             .as_deref()
@@ -164,7 +169,7 @@ pub(super) fn temporal_options(
                 }
             }
         }
-        date_pattern::components(data, &fields, decimal)
+        date_pattern::components_for_calendar(data, options.calendar, &fields, decimal)
     };
     if pattern.is_empty() {
         return None;
@@ -328,6 +333,8 @@ fn zone_name(
     if let Some(name) = data
         .zone_name(&requested, unit, kind)
         .or_else(|| data.zone_name(zone, unit, kind))
+        .or_else(|| data.zone_name(date_locale_data::cldr_zone(&requested), unit, kind))
+        .or_else(|| data.zone_name(date_locale_data::cldr_zone(zone), unit, kind))
         .or_else(|| {
             date_locale_data::metazone(&requested, time)
                 .or_else(|| date_locale_data::metazone(zone, time))
@@ -353,6 +360,75 @@ pub(super) fn parts(
 ) -> Option<Vec<(String, String)>> {
     parts_for_pattern(options, input, &options.pattern)
 }
+/// Stable CLDR era indexes for ECMA civil calendars. Japanese's proleptic
+/// CE/BCE dates have Gregorian era names; later labels use the actual modern
+/// era records at the end of CLDR's historical table.
+fn era_key(calendar: CalendarId, fields: &CalendarFields) -> Option<&'static str> {
+    Some(match calendar {
+        CalendarId::Buddhist
+        | CalendarId::Indian
+        | CalendarId::Hebrew
+        | CalendarId::Ethioaa
+        | CalendarId::Persian => "0",
+        CalendarId::Coptic => "1",
+        CalendarId::Ethiopic => {
+            if fields.era.as_deref() == Some("aa") {
+                "0"
+            } else {
+                "1"
+            }
+        }
+        CalendarId::IslamicCivil | CalendarId::IslamicTabular | CalendarId::IslamicUmmAlQura => {
+            if fields.era.as_deref() == Some("bh") {
+                "1"
+            } else {
+                "0"
+            }
+        }
+        CalendarId::Roc => {
+            if fields.era.as_deref() == Some("broc") {
+                "0"
+            } else {
+                "1"
+            }
+        }
+        CalendarId::Japanese => match fields.era.as_deref()? {
+            "meiji" => "232",
+            "taisho" => "233",
+            "showa" => "234",
+            "heisei" => "235",
+            "reiwa" => "236",
+            _ => return None,
+        },
+        CalendarId::Gregorian | CalendarId::Iso => {
+            if fields.year <= 0 {
+                "0"
+            } else {
+                "1"
+            }
+        }
+        CalendarId::Chinese | CalendarId::Dangi => return None,
+    })
+}
+
+/// CLDR Hebrew uses fixed month-name indexes, including the extra Adar I
+/// slot. Chinese and Dangi use month codes plus a localized leap pattern,
+/// not the ordinal month number shifted by a leap insertion.
+fn month_key(calendar: CalendarId, fields: &CalendarFields) -> Option<String> {
+    let code = fields.month_code.get(1..3)?.parse::<u8>().ok()?;
+    if calendar == CalendarId::Hebrew {
+        return Some(
+            match (code, fields.month_code.ends_with('L'), fields.in_leap_year) {
+                (5, true, _) => "6".to_owned(),
+                (6, false, true) => "7-yeartype-leap".to_owned(),
+                (n, _, _) if n >= 6 => (n + 1).to_string(),
+                (n, _, _) => n.to_string(),
+            },
+        );
+    }
+    Some(code.to_string())
+}
+
 fn parts_for_pattern(
     options: &DateTimeFormatOptions,
     input: Input,
@@ -369,7 +445,28 @@ fn parts_for_pattern(
         JsRuntime::date_components(local as f64);
     let data = &options.data;
     let daykey = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][weekday as usize];
-    let era_year = if year <= 0 { 1 - year } else { year };
+    let calendar = CalendarId::parse(options.calendar)?;
+    // The overwhelmingly common Gregorian/ISO path retains direct arithmetic.
+    // Other calendars use the same real ICU4X provider as Temporal.
+    let civil = if matches!(calendar, CalendarId::Gregorian | CalendarId::Iso) {
+        None
+    } else {
+        Some(calendar.fields(IsoDate {
+            year,
+            month: u8::try_from(month + 1).ok()?,
+            day: u8::try_from(day).ok()?,
+        })?)
+    };
+    let era_year = civil.as_ref().map_or_else(
+        || if year <= 0 { 1 - year } else { year },
+        |f| f.era_year.unwrap_or(f.year),
+    );
+    let month_key = if let Some(fields) = &civil {
+        month_key(calendar, fields)?
+    } else {
+        (month + 1).to_string()
+    };
+    let civil_day = civil.as_ref().map_or(day, |f| i32::from(f.day));
     let mut result: Vec<(String, String)> = Vec::with_capacity(pattern.len());
     for token in pattern {
         let Token::Field(field) = token else {
@@ -379,23 +476,61 @@ fn parts_for_pattern(
             continue;
         };
         let (kind, value, numeric) = match field.symbol {
-            'G' => (
-                "era",
-                data.era(
-                    match field.width {
-                        4 => "eraNames",
-                        5 => "eraNarrow",
-                        _ => "eraAbbr",
-                    },
-                    if year <= 0 { "0" } else { "1" },
-                )?
-                .to_owned(),
-                false,
+            'G' => {
+                let width = match field.width {
+                    4 => "eraNames",
+                    5 => "eraNarrow",
+                    _ => "eraAbbr",
+                };
+                let value = if let Some(fields) = &civil {
+                    if let Some(name) = fields
+                        .era
+                        .as_deref()
+                        .and_then(|era| data.era(width, era))
+                        .or_else(|| era_key(calendar, fields).and_then(|key| data.era(width, key)))
+                    {
+                        name.to_owned()
+                    } else if calendar == CalendarId::Japanese {
+                        let gregory = date_locale_data::locale_data(&options.locale)?;
+                        gregory
+                            .era(width, if year <= 0 { "0" } else { "1" })?
+                            .to_owned()
+                    } else {
+                        return None;
+                    }
+                } else {
+                    data.era(width, if year <= 0 { "0" } else { "1" })?
+                        .to_owned()
+                };
+                ("era", value, false)
+            }
+            'r' if matches!(calendar, CalendarId::Chinese | CalendarId::Dangi) => (
+                "relatedYear",
+                number(civil.as_ref()?.year, field.width),
+                true,
             ),
+            'U' if matches!(calendar, CalendarId::Chinese | CalendarId::Dangi) => {
+                // 1984 was Jia-Zi, the first year of the sexagenary cycle.
+                // Use the calculated actual calendar year and CLDR's real
+                // localized cyclic year names.
+                let index = (civil.as_ref()?.year - 1984).rem_euclid(60) + 1;
+                (
+                    "yearName",
+                    data.cyclic_year(width_name(field.width), &index.to_string())?
+                        .to_owned(),
+                    false,
+                )
+            }
             'y' | 'u' | 'r' => (
-                "year",
+                if matches!(calendar, CalendarId::Chinese | CalendarId::Dangi) {
+                    "relatedYear"
+                } else {
+                    "year"
+                },
                 number(
-                    if field.width == 2 {
+                    if field.width == 2
+                        && !matches!(calendar, CalendarId::Chinese | CalendarId::Dangi)
+                    {
                         era_year.rem_euclid(100)
                     } else {
                         era_year
@@ -404,23 +539,45 @@ fn parts_for_pattern(
                 ),
                 true,
             ),
-            'M' | 'L' if field.width <= 2 => ("month", number(month + 1, field.width), true),
-            'M' | 'L' => (
-                "month",
-                data.name(
-                    "months",
-                    if field.symbol == 'L' {
-                        "stand-alone"
+            'M' | 'L' => {
+                let context = if field.symbol == 'L' {
+                    "stand-alone"
+                } else {
+                    "format"
+                };
+                let numeric = field.width <= 2;
+                let width = if calendar == CalendarId::Hebrew && field.width <= 2 {
+                    "abbreviated"
+                } else {
+                    width_name(field.width)
+                };
+                let mut value = if numeric {
+                    let month = if calendar == CalendarId::Hebrew {
+                        i32::from(civil.as_ref()?.month)
                     } else {
-                        "format"
-                    },
-                    width_name(field.width),
-                    &(month + 1).to_string(),
-                )?
-                .to_owned(),
-                false,
-            ),
-            'd' => ("day", number(day, field.width), true),
+                        month_key.parse().ok()?
+                    };
+                    number(month, field.width)
+                } else {
+                    data.name("months", context, width, &month_key)?.to_owned()
+                };
+                if matches!(calendar, CalendarId::Chinese | CalendarId::Dangi)
+                    && civil.as_ref()?.month_code.ends_with('L')
+                {
+                    let pattern = if numeric {
+                        data.month_leap_pattern("numeric", "all")
+                    } else {
+                        data.month_leap_pattern(context, width)
+                    }?;
+                    if numeric {
+                        value = localized_digits(&value, &options.numbering);
+                    }
+                    ("month", pattern.replace("{0}", &value), false)
+                } else {
+                    ("month", value, numeric)
+                }
+            }
+            'd' => ("day", number(civil_day, field.width), true),
             'E' | 'e' | 'c' => (
                 "weekday",
                 data.name(
@@ -471,7 +628,18 @@ fn parts_for_pattern(
             'a' | 'b' | 'B' => {
                 let key = if hour < 12 { "am" } else { "pm" };
                 let flex = if field.symbol == 'B' {
-                    data.flexible_period((hour * 60 + minute) as u16)
+                    let minute_of_day = (hour * 60 + minute) as u16;
+                    let exact = if second == 0 && millis == 0 {
+                        // Flexible B presents midnight as the enclosing night
+                        // interval; the separate b symbol presents midnight
+                        // explicitly. Noon retains CLDR's exact period.
+                        data.exact_period(minute_of_day)
+                            .filter(|name| *name != "midnight")
+                    } else {
+                        None
+                    };
+                    exact
+                        .or_else(|| data.flexible_period(minute_of_day))
                         .unwrap_or(key)
                 } else if field.symbol == 'b' && minute == 0 && second == 0 && millis == 0 {
                     match hour {
@@ -551,6 +719,8 @@ pub(super) fn range(
     let changes = [
         ("era", "G"),
         ("year", "y"),
+        ("relatedYear", "r"),
+        ("yearName", "U"),
         ("month", "M"),
         ("day", "d"),
         ("weekday", "d"),
@@ -574,8 +744,9 @@ pub(super) fn range(
                     .map(|(_, value)| value)
         })
         .map(|(_, key)| *key);
-    if let Some(pattern) =
-        difference.and_then(|kind| date_pattern::interval_pattern(&options.data, &wanted, kind))
+    if options.calendar != "iso8601"
+        && let Some(pattern) =
+            difference.and_then(|kind| date_pattern::interval_pattern(&options.data, &wanted, kind))
     {
         let a = parts_for_pattern(options, start, &pattern)?;
         let b = parts_for_pattern(options, end, &pattern)?;

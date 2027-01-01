@@ -226,6 +226,23 @@ impl JsRuntime {
         )
     }
 
+    /// Temporal constructors accept an identifier, not a date-like string or
+    /// object. Other calendar conversion operations use the broader resolver.
+    pub(super) fn constructor_calendar_identifier(
+        &mut self,
+        value: &JsValue,
+    ) -> Result<super::calendar::CalendarId, JsError> {
+        use super::calendar::CalendarId;
+        match value {
+            JsValue::Undefined => Ok(CalendarId::Iso),
+            JsValue::String(text) => CalendarId::parse(&text.to_lossy())
+                .ok_or_else(|| self.range_error("unsupported calendar identifier")),
+            _ => Err(JsError::type_error(
+                "calendar constructor argument must be a string",
+            )),
+        }
+    }
+
     /// Resolve a genuine supported calendar identifier from a string or the
     /// intrinsic slots of a Temporal object. An annotated ISO date string
     /// names its calendar, while unannotated ISO strings default to ISO.

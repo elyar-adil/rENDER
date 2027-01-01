@@ -584,3 +584,83 @@ fn plain_datetime_reads_calendar_fields_in_temporal_order() {
         "buddhist"
     );
 }
+
+#[test]
+fn plain_datetime_difference_adjusts_opposing_clock_direction() {
+    assert_eq!(
+        ok(r"
+        const a=Temporal.PlainDateTime.from('2026-01-06T11:02:00[u-ca=gregory]');
+        const b=Temporal.PlainDateTime.from('2026-01-07T09:02:00[u-ca=gregory]');
+        [a.until(b).toString(),b.until(a).toString(),a.since(b).toString()].join('|')
+        "),
+        "PT22H|-PT22H|-PT22H"
+    );
+}
+
+#[test]
+fn plain_date_time_locale_methods_use_intrinsic_calendar_formatter() {
+    assert_eq!(
+        ok(r"
+        const dt=Temporal.PlainDateTime.from('2021-08-04T00:30:45.123456789');
+        const options={timeZone:'Pacific/Apia',year:'numeric',month:'numeric',day:'numeric',
+          hour:'numeric',minute:'numeric',second:'numeric',hourCycle:'h23'};
+        [dt.toLocaleString('en-US', options),
+         dt.toLocaleString('en-US',options)===new Intl.DateTimeFormat('en-US',options).format(dt),
+         dt.toPlainDate().toLocaleString('en-US',{year:'numeric',month:'long',day:'numeric'})].join('|')
+        "),
+        "8/4/2021, 00:30:45|true|August 4, 2021"
+    );
+    assert_eq!(
+        throws(
+            "Temporal.PlainDateTime.from('2020-01-01T00:00[u-ca=hebrew]').toLocaleString('en-US')"
+        ),
+        "RangeError"
+    );
+}
+
+#[test]
+fn lunar_difference_preserves_unconstrained_anniversary_month_code() {
+    assert_eq!(
+        ok(r"
+        const cal='chinese';
+        const a=Temporal.PlainDate.from({calendar:cal,year:2001,monthCode:'M04L',day:1});
+        const b=Temporal.PlainDate.from({calendar:cal,year:2002,monthCode:'M04',day:1});
+        const c=Temporal.PlainDate.from({calendar:cal,year:2000,monthCode:'M04',day:1});
+        [a.until(b,{largestUnit:'years'}).toString(),
+         a.until(c,{largestUnit:'years'}).toString()].join('|')
+        "),
+        "P12M|-P1Y"
+    );
+}
+
+#[test]
+fn plain_calendar_constructors_and_methods_validate_argument_kinds_and_order() {
+    for source in [
+        "new Temporal.PlainDate(2024,1,1,'2024-01-01[u-ca=iso8601]')",
+        "new Temporal.PlainDateTime(2024,1,1,0,0,0,0,0,0,'2024-01-01[u-ca=iso8601]')",
+        "Temporal.PlainDate.from('2024-01-01T00:00Z',true)",
+        "Temporal.PlainDateTime.from('2024-01-01T00:00Z',true)",
+        "new Temporal.PlainDate(2024,1,1).with({day:0},true)",
+        "new Temporal.PlainDateTime(2024,1,1).with({day:0},true)",
+        "new Temporal.PlainDateTime(2024,1,1).round('year')",
+    ] {
+        assert_eq!(throws(source), "RangeError", "{source}");
+    }
+    assert_eq!(
+        throws("new Temporal.PlainDate(2024,1,1).withCalendar()"),
+        "TypeError"
+    );
+    assert_eq!(
+        throws("new Temporal.PlainDateTime(2024,1,1).withCalendar()"),
+        "TypeError"
+    );
+    assert_eq!(
+        ok(r"
+        const reads=[];
+        const d={get year(){reads.push('year');return 2024},get month(){reads.push('month');return 1},get day(){reads.push('day');return 1}};
+        try{Temporal.PlainDate.from(d,true)}catch(e){reads.push(e.name)}
+        reads.join('|')
+        "),
+        "day|month|year|TypeError"
+    );
+}

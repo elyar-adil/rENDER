@@ -35,6 +35,26 @@ impl DateTimeZone {
         self.0.name()
     }
 
+    /// ECMA-402 primary identifiers from the same actual bundled IANA
+    /// provider used for conversion. Keep the finite result lazy and avoid
+    /// interning every zone in the runtime simply to enumerate its name.
+    pub(in crate::runtime) fn available_primary_names() -> Vec<&'static str> {
+        static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+        let names = NAMES.get_or_init(|| {
+            let database = DATABASE.get_or_init(TimeZoneDatabase::bundled);
+            let mut names = std::collections::BTreeSet::from(["UTC".to_owned()]);
+            for name in database.available() {
+                if let Ok(zone) = database.get(name.as_str())
+                    && let Some(primary) = zone.primary_iana_name()
+                {
+                    names.insert(primary.to_owned());
+                }
+            }
+            names.into_iter().collect()
+        });
+        names.iter().map(String::as_str).collect()
+    }
+
     /// Timezone's historical offset, DST state and primary IANA identifier.
     /// The requested identifier is preserved separately for resolvedOptions.
     pub(in crate::runtime) fn offset_info(

@@ -28,7 +28,7 @@ impl Field {
     pub(super) const fn kind(self) -> Option<Kind> {
         Some(match self.symbol {
             'G' => Kind::Era,
-            'y' | 'u' | 'r' => Kind::Year,
+            'y' | 'u' | 'r' | 'U' => Kind::Year,
             'M' | 'L' => Kind::Month,
             'd' => Kind::Day,
             'E' | 'e' | 'c' => Kind::Weekday,
@@ -212,7 +212,12 @@ pub(super) fn adapt(mut tokens: Vec<Token>, skeleton: &[Field], wanted: &[Field]
             Kind::Zone | Kind::Fraction | Kind::DayPeriod => *field = desired,
             Kind::Hour => {
                 field.symbol = desired.symbol;
-                field.width = desired.width;
+                // As with other pattern fields, a matching CLDR skeleton can
+                // intentionally specify a different display width. In 24-hour
+                // patterns Hm commonly selects HH:mm even for numeric hours.
+                if desired.width != source.width {
+                    field.width = desired.width;
+                }
             }
             // CLDR may intentionally use different fields in the actual
             // pattern for a skeleton. Keep its width when the requested
@@ -332,6 +337,144 @@ fn date_width(wanted: &[Field]) -> &'static str {
     } else {
         "short"
     }
+}
+
+/// ISO calendar presentation follows ISO year-month-day order; localized
+/// names and digits are still sourced from the same genuine locale data.
+fn iso_date_component(wanted: &[Field]) -> Vec<Token> {
+    let year = field_for(wanted, Kind::Year);
+    let month = field_for(wanted, Kind::Month);
+    let day = field_for(wanted, Kind::Day);
+    let era = field_for(wanted, Kind::Era);
+    let weekday = field_for(wanted, Kind::Weekday);
+    let count = [year, month, day].into_iter().flatten().count();
+    let numeric = month.is_none_or(|month| month.width <= 2);
+    let mut result = Vec::new();
+    if let Some(era) = era {
+        result.push(Token::Field(era));
+        if count > 0 || weekday.is_some() {
+            push_literal(&mut result, " ");
+        }
+    }
+    for mut field in [year, month, day].into_iter().flatten() {
+        if let Some(last) = result.last()
+            && matches!(last, Token::Field(old) if old.kind() != Some(Kind::Era))
+        {
+            push_literal(&mut result, if numeric { "-" } else { " " });
+        }
+        if numeric && count > 1 && matches!(field.kind(), Some(Kind::Month | Kind::Day)) {
+            field.width = 2;
+        }
+        result.push(Token::Field(field));
+    }
+    if let Some(weekday) = weekday {
+        if count > 0 {
+            push_literal(&mut result, ", ");
+        }
+        result.push(Token::Field(weekday));
+    }
+    result
+}
+
+pub(super) fn date_style(data: &LocaleData, calendar: &str, style: &str) -> Vec<Token> {
+    if calendar != "iso8601" {
+        return data.style("date", style).map_or_else(Vec::new, parse);
+    }
+    let mut fields = vec![
+        Field {
+            symbol: 'y',
+            width: 1,
+        },
+        Field {
+            symbol: 'M',
+            width: match style {
+                "short" => 2,
+                "medium" => 3,
+                _ => 4,
+            },
+        },
+        Field {
+            symbol: 'd',
+            width: 1,
+        },
+    ];
+    if style == "full" {
+        fields.push(Field {
+            symbol: 'E',
+            width: 4,
+        });
+    }
+    iso_date_component(&fields)
+}
+
+pub(super) fn components_for_calendar(
+    data: &LocaleData,
+    calendar: &str,
+    wanted: &[Field],
+    decimal: &str,
+) -> Vec<Token> {
+    if matches!(calendar, "chinese" | "dangi") {
+        let mut tokens = components(data, wanted, decimal);
+        // CLDR skeletons for lunar calendars may use cyclic-year U alone.
+        // ECMA-402 numeric year needs the related Gregorian year; for a
+        // textual month include the real locale's year-only combination.
+        if let Some(year) = field_for(wanted, Kind::Year)
+            && tokens
+                .iter()
+                .any(|token| matches!(token, Token::Field(f) if f.symbol == 'U'))
+            && !tokens
+                .iter()
+                .any(|token| matches!(token, Token::Field(f) if matches!(f.symbol, 'y' | 'r')))
+        {
+            let textual_month = field_for(wanted, Kind::Month).is_some_and(|month| month.width > 2);
+            let replacement = if textual_month {
+                let year_tokens = component(data, &[year], decimal);
+                let first = year_tokens.iter().position(
+                    |token| matches!(token, Token::Field(f) if f.kind() == Some(Kind::Year)),
+                );
+                let last = year_tokens.iter().rposition(
+                    |token| matches!(token, Token::Field(f) if f.kind() == Some(Kind::Year)),
+                );
+                match (first, last) {
+                    (Some(first), Some(last)) if year_tokens[first..=last].iter().any(|token| matches!(token, Token::Field(f) if matches!(f.symbol, 'r' | 'y'))) =>
+                        year_tokens[first..=last].to_vec(),
+                    _ => vec![Token::Field(Field { symbol: 'r', width: year.width })],
+                }
+            } else {
+                vec![Token::Field(Field {
+                    symbol: 'r',
+                    width: year.width,
+                })]
+            };
+            tokens = tokens
+                .into_iter()
+                .flat_map(|token| {
+                    if matches!(token, Token::Field(f) if f.symbol == 'U') {
+                        replacement.clone()
+                    } else {
+                        vec![token]
+                    }
+                })
+                .collect();
+        }
+        return tokens;
+    }
+    if calendar != "iso8601" {
+        return components(data, wanted, decimal);
+    }
+    let (date_fields, time_fields): (Vec<_>, Vec<_>) = wanted
+        .iter()
+        .copied()
+        .partition(|field| field.kind().is_some_and(is_date));
+    let date_tokens = iso_date_component(&date_fields);
+    let time_tokens = component(data, &time_fields, decimal);
+    if date_tokens.is_empty() {
+        return time_tokens;
+    }
+    if time_tokens.is_empty() {
+        return date_tokens;
+    }
+    join(data, date_tokens, time_tokens, date_width(&date_fields))
 }
 
 pub(super) fn components(data: &LocaleData, wanted: &[Field], decimal: &str) -> Vec<Token> {

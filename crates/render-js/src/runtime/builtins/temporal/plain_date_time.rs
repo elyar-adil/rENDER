@@ -97,6 +97,9 @@ impl JsRuntime {
                 }
                 _ => self.to_integer_with_truncation(dom, &value)?,
             };
+            if matches!(name, "day" | "month") && number <= 0.0 {
+                return Err(self.range_error("day and month must be positive"));
+            }
             match name {
                 "day" => bag.date.day = Some(number),
                 "eraYear" => bag.era_year = Some(number),
@@ -121,6 +124,16 @@ impl JsRuntime {
         item: &JsValue,
         options: Option<ObjectId>,
     ) -> Result<CalendarDateTime, JsError> {
+        let options = options.map_or(JsValue::Undefined, JsValue::Object);
+        self.to_temporal_datetime_with_options(dom, item, &options)
+    }
+
+    fn to_temporal_datetime_with_options(
+        &mut self,
+        dom: &mut Dom,
+        item: &JsValue,
+        options: &JsValue,
+    ) -> Result<CalendarDateTime, JsError> {
         match item {
             JsValue::Object(object) => {
                 if let Some(value) = self.temporal_host(*object) {
@@ -141,13 +154,13 @@ impl JsRuntime {
                             return Err(JsError::type_error("expected a Temporal date-time value"));
                         }
                     };
-                    self.overflow_option(dom, options)?;
+                    self.overflow_option(dom, Self::options_object(options)?)?;
                     return Ok(datetime);
                 }
                 let calendar = self.get_member(dom, *object, "calendar")?;
                 let calendar = self.temporal_calendar_identifier(&calendar)?;
                 let (date_bag, time_bag) = self.read_datetime_bag(dom, *object, calendar)?;
-                let constrain = self.overflow_option(dom, options)?;
+                let constrain = self.overflow_option(dom, Self::options_object(options)?)?;
                 let date = self.calendar_date_from_bag(calendar, &date_bag, constrain)?;
                 let time = self.time_from_bag(&time_bag, constrain)?;
                 Ok(CalendarDateTime {
@@ -170,7 +183,7 @@ impl JsRuntime {
                     Some(id) => CalendarId::parse(id)
                         .ok_or_else(|| self.range_error("unsupported calendar identifier"))?,
                 };
-                self.overflow_option(dom, options)?;
+                self.overflow_option(dom, Self::options_object(options)?)?;
                 let date = super::iso::regulate_date(
                     parsed.date.year,
                     i64::from(parsed.date.month),
@@ -234,7 +247,7 @@ impl JsRuntime {
                 *slot = Some(self.to_integer_with_truncation(dom, &value)?);
             }
         }
-        let calendar = self.temporal_calendar_identifier(&argument(arguments, 9))?;
+        let calendar = self.constructor_calendar_identifier(&argument(arguments, 9))?;
         if !(-1e6..=1e6).contains(&year)
             || !(-1e6..=1e6).contains(&month)
             || !(-1e6..=1e6).contains(&day)
@@ -313,8 +326,8 @@ impl JsRuntime {
         let date_sign = i64::from(order_dates(to.date, from.date));
         let mut adjusted = to.date;
         if time_sign != 0 && time_sign == -date_sign {
-            adjusted = add_iso_date(to.date, 0, 0, 0, -time_sign, true).unwrap_or(to.date);
-            time_diff += i128::from(time_sign) * NANOS_PER_DAY;
+            adjusted = add_iso_date(to.date, 0, 0, 0, time_sign, true)?;
+            time_diff -= i128::from(time_sign) * NANOS_PER_DAY;
         }
         let date_largest = largest.min(Unit::Day);
         let [years, months, weeks, days] = calendar::difference(
@@ -511,8 +524,8 @@ impl JsRuntime {
                 return Err(JsError::type_error("round requires an options argument"));
             }
             JsValue::String(text) => match Unit::parse(&(text).to_lossy()) {
-                Some(unit) => (1, RoundingMode::HalfExpand, Some(unit)),
-                None => return Err(self.range_error("invalid smallestUnit")),
+                Some(unit) if unit >= Unit::Day => (1, RoundingMode::HalfExpand, Some(unit)),
+                _ => return Err(self.range_error("invalid smallestUnit")),
             },
             other => {
                 let options = Self::options_object(other)?;
@@ -592,8 +605,8 @@ impl JsRuntime {
         let first = argument(arguments, 0);
         match method {
             TemporalMethod::From => {
-                let options = Self::options_object(&argument(arguments, 1))?;
-                let datetime = self.to_temporal_datetime(dom, &first, options)?;
+                let datetime =
+                    self.to_temporal_datetime_with_options(dom, &first, &argument(arguments, 1))?;
                 self.calendar_date_time_value(datetime)
             }
             TemporalMethod::Compare => {
@@ -622,7 +635,15 @@ impl JsRuntime {
                     self.datetime_to_string(dom, datetime, &first)?.into(),
                 ))
             }
-            TemporalMethod::ToJSON | TemporalMethod::ToLocaleString => {
+            TemporalMethod::ToLocaleString => {
+                let datetime = self.datetime_of(receiver)?;
+                self.intl_temporal_to_locale_string(
+                    dom,
+                    TemporalValue::PlainDateTime(datetime),
+                    arguments,
+                )
+            }
+            TemporalMethod::ToJSON => {
                 let datetime = self.datetime_of(receiver)?;
                 Ok(JsValue::String(
                     (format!(
@@ -652,6 +673,9 @@ impl JsRuntime {
             }
             TemporalMethod::WithCalendar => {
                 let datetime = self.datetime_of(receiver)?;
+                if matches!(first, JsValue::Undefined) {
+                    return Err(JsError::type_error("withCalendar requires a calendar"));
+                }
                 let calendar = self.temporal_calendar_identifier(&first)?;
                 self.calendar_date_time_value(CalendarDateTime {
                     calendar,

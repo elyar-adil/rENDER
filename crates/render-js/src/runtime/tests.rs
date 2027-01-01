@@ -5426,9 +5426,20 @@ fn date_annex_b_year_accessors_and_gmt_alias() {
                 results.push(Date.prototype.toGMTString === Date.prototype.toUTCString);
                 results.push(Date.prototype.toUTCString.name);
                 results.push(new Date(0).toTimeString());
-                results.push(new Date(0).toLocaleTimeString());
-                results.push(new Date(0).toLocaleDateString());
-                results.push(new Date(0).toLocaleString() === new Date(0).toString());
+                // ECMA-402 Date locale methods are not aliases of Date.prototype.toString.
+                // Lock locale/time zone for actual locale text and separately compare
+                // the default locale path to an equivalently configured formatter.
+                var d = new Date(0), utc = { timeZone: 'UTC' };
+                results.push(d.toLocaleTimeString('en-US', utc));
+                results.push(d.toLocaleDateString('en-US', utc));
+                results.push(d.toLocaleString('en-US', utc));
+                results.push(d.toLocaleDateString('de-DE', utc));
+                results.push(d.toLocaleString('en-US', utc) !== d.toString());
+                results.push(d.toLocaleString() === new Intl.DateTimeFormat(undefined, {
+                    year:'numeric', month:'numeric', day:'numeric', hour:'numeric',
+                    minute:'numeric', second:'numeric'
+                }).format(d));
+                results.push(new Date(NaN).toLocaleString('en-US', utc));
                 results.join(',');
             ",
         )
@@ -5437,7 +5448,7 @@ fn date_annex_b_year_accessors_and_gmt_alias() {
         outcome.value,
         JsValue::String(
             "70,true,true,true,true,true,toUTCString,00:00:00 GMT+0000,\
-             00:00:00 GMT+0000,Thu Jan 01 1970,true"
+             12:00:00 AM,1/1/1970,1/1/1970, 12:00:00 AM,1.1.1970,true,true,Invalid Date"
                 .into()
         )
     );

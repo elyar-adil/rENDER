@@ -202,7 +202,11 @@ impl JsRuntime {
         if matches!(value, JsValue::Undefined) {
             return Ok(None);
         }
-        self.to_integer_with_truncation(dom, &value).map(Some)
+        let number = self.to_integer_with_truncation(dom, &value)?;
+        if matches!(name, "day" | "month") && number <= 0.0 {
+            return Err(self.range_error("day and month must be positive"));
+        }
+        Ok(Some(number))
     }
 
     /// The syntax of a `monthCode`: `M` and two digits, then an optional `L`.
@@ -287,6 +291,16 @@ impl JsRuntime {
         item: &JsValue,
         options: Option<ObjectId>,
     ) -> Result<CalendarDate, JsError> {
+        let options = options.map_or(JsValue::Undefined, JsValue::Object);
+        self.to_temporal_calendar_date_with_options(dom, item, &options)
+    }
+
+    fn to_temporal_calendar_date_with_options(
+        &mut self,
+        dom: &mut Dom,
+        item: &JsValue,
+        options: &JsValue,
+    ) -> Result<CalendarDate, JsError> {
         match item {
             JsValue::Object(object) => {
                 if let Some(value) = self.temporal_host(*object) {
@@ -303,13 +317,13 @@ impl JsRuntime {
                             return Err(JsError::type_error("expected a Temporal date-like value"));
                         }
                     };
-                    self.overflow_option(dom, options)?;
+                    self.overflow_option(dom, Self::options_object(options)?)?;
                     return Ok(date);
                 }
                 let id = self.get_member(dom, *object, "calendar")?;
                 let id = self.temporal_calendar_identifier(&id)?;
                 let bag = self.read_calendar_fields(dom, *object, id)?;
-                let constrain = self.overflow_option(dom, options)?;
+                let constrain = self.overflow_option(dom, Self::options_object(options)?)?;
                 self.calendar_date_from_bag(id, &bag, constrain)
             }
             JsValue::String(text) => {
@@ -324,7 +338,7 @@ impl JsRuntime {
                     Some(id) => CalendarId::parse(id)
                         .ok_or_else(|| self.range_error("unsupported calendar identifier"))?,
                 };
-                self.overflow_option(dom, options)?;
+                self.overflow_option(dom, Self::options_object(options)?)?;
                 let iso = regulate_date(
                     parsed.date.year,
                     i64::from(parsed.date.month),
@@ -376,7 +390,7 @@ impl JsRuntime {
         let month = self.to_integer_with_truncation(dom, &argument(arguments, 1))?;
         let day = self.to_integer_with_truncation(dom, &argument(arguments, 2))?;
         let calendar = argument(arguments, 3);
-        let calendar = self.temporal_calendar_identifier(&calendar)?;
+        let calendar = self.constructor_calendar_identifier(&calendar)?;
         if !(-1e6..=1e6).contains(&year)
             || !(-1e6..=1e6).contains(&month)
             || !(-1e6..=1e6).contains(&day)
@@ -407,11 +421,11 @@ impl JsRuntime {
         dom: &mut Dom,
         date: CalendarDate,
         item: &JsValue,
-        options: Option<ObjectId>,
+        options: &JsValue,
         sign: i64,
     ) -> Result<JsValue, JsError> {
         let duration = self.to_temporal_duration(dom, item)?;
-        let constrain = self.overflow_option(dom, options)?;
+        let constrain = self.overflow_option(dom, Self::options_object(options)?)?;
         let balanced_days = balance_time(duration.time_nanos(), Unit::Day)[0];
         let exact = duration.exact();
         let parts = [
@@ -583,8 +597,11 @@ impl JsRuntime {
         let first = argument(arguments, 0);
         match method {
             TemporalMethod::From => {
-                let options = Self::options_of(arguments)?;
-                let date = self.to_temporal_calendar_date(dom, &first, options)?;
+                let date = self.to_temporal_calendar_date_with_options(
+                    dom,
+                    &first,
+                    &argument(arguments, 1),
+                )?;
                 self.calendar_date_value(date)
             }
             TemporalMethod::Compare => {
@@ -594,15 +611,17 @@ impl JsRuntime {
             }
             TemporalMethod::Add | TemporalMethod::Subtract => {
                 let date = self.calendar_date_of(receiver)?;
-                let options = Self::options_of(arguments)?;
                 let sign = if method == TemporalMethod::Add { 1 } else { -1 };
-                self.add_to_date(dom, date, &first, options, sign)
+                self.add_to_date(dom, date, &first, &argument(arguments, 1), sign)
             }
             TemporalMethod::Until => self.date_difference(dom, receiver, arguments, false),
             TemporalMethod::Since => self.date_difference(dom, receiver, arguments, true),
             TemporalMethod::With => self.date_with(dom, receiver, arguments),
             TemporalMethod::WithCalendar => {
                 let date = self.calendar_date_of(receiver)?;
+                if matches!(first, JsValue::Undefined) {
+                    return Err(JsError::type_error("withCalendar requires a calendar"));
+                }
                 let calendar = self.temporal_calendar_identifier(&first)?;
                 self.calendar_date_value(CalendarDate {
                     iso: date.iso,
@@ -632,8 +651,8 @@ impl JsRuntime {
                 ))
             }
             TemporalMethod::ToLocaleString => {
-                let date = self.date_of(receiver)?;
-                Ok(JsValue::String(date_text(date).into()))
+                let date = self.calendar_date_of(receiver)?;
+                self.intl_temporal_to_locale_string(dom, TemporalValue::PlainDate(date), arguments)
             }
             TemporalMethod::ValueOf => Err(JsError::type_error(
                 "Temporal.PlainDate cannot be converted to a primitive; use compare() or toString()",

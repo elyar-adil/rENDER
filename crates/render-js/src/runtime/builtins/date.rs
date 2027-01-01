@@ -128,7 +128,7 @@ impl JsRuntime {
                 }
                 self.call_with_this(dom, method, &[], JsValue::Object(receiver))
             }
-            NativeFunction::DateToDateString | NativeFunction::DateToLocaleDateString => {
+            NativeFunction::DateToDateString => {
                 let ms = self.require_date_value(receiver)?;
                 if !ms.is_finite() {
                     return Ok(JsValue::String(("Invalid Date".to_owned()).into()));
@@ -144,7 +144,7 @@ impl JsRuntime {
                     .into(),
                 ))
             }
-            NativeFunction::DateToTimeString | NativeFunction::DateToLocaleTimeString => {
+            NativeFunction::DateToTimeString => {
                 let ms = self.require_date_value(receiver)?;
                 Ok(JsValue::String((Self::format_date_time_string(ms)).into()))
             }
@@ -174,9 +174,15 @@ impl JsRuntime {
             NativeFunction::DateGetValue | NativeFunction::DateValueOf => {
                 Ok(JsValue::Number(self.require_date_value(receiver)?))
             }
-            NativeFunction::DateToString | NativeFunction::DateToLocaleString => {
+            NativeFunction::DateToString => {
                 let ms = self.require_date_value(receiver)?;
                 Ok(JsValue::String((Self::format_date_utc(ms)).into()))
+            }
+            NativeFunction::DateToLocaleDateString
+            | NativeFunction::DateToLocaleTimeString
+            | NativeFunction::DateToLocaleString => {
+                let ms = self.require_date_value(receiver)?;
+                self.intl_date_to_locale_string(dom, ms, function, arguments)
             }
             NativeFunction::DateToGMTString => {
                 let ms = self.require_date_value(receiver)?;

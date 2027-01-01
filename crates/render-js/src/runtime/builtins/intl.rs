@@ -90,6 +90,46 @@ mod relative_time;
 use locale::LocaleTag;
 use relative_time::{RelativeLocale, RelativeOptions, RelativeStyle, RelativeUnit};
 
+/// `DateTimeFormat` and Date locale methods have distinct ECMA-402
+/// required/default field groups. The public constructor accepts any fields
+/// but defaults to date components, while Date.toLocaleString defaults to all.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DateTimeDefaults {
+    Constructor,
+    Date,
+    Time,
+    All,
+}
+
+impl DateTimeDefaults {
+    fn satisfies(self, field: DateField) -> bool {
+        let date = matches!(
+            field.kind(),
+            Some(
+                DateFieldKind::Weekday
+                    | DateFieldKind::Year
+                    | DateFieldKind::Month
+                    | DateFieldKind::Day
+            )
+        );
+        let time = matches!(
+            field.kind(),
+            Some(
+                DateFieldKind::DayPeriod
+                    | DateFieldKind::Hour
+                    | DateFieldKind::Minute
+                    | DateFieldKind::Second
+                    | DateFieldKind::Fraction
+            )
+        );
+        match self {
+            Self::Date => date,
+            Self::Time => time,
+            Self::Constructor | Self::All => date || time,
+        }
+    }
+}
+
 /// `ToDateTimeFormattable` preserves intrinsic Temporal slots, and converts
 /// every other input with the observable `ToNumber` operation.
 #[derive(Clone, Copy)]
@@ -551,7 +591,25 @@ impl JsRuntime {
                 // capabilities, not the many calendar and IANA zone names
                 // known to CLDR but not yet implemented in DateTimeFormat.
                 let values = match key.as_str() {
-                    "calendar" => vec!["gregory"],
+                    "calendar" => [
+                        "buddhist",
+                        "chinese",
+                        "coptic",
+                        "dangi",
+                        "ethioaa",
+                        "ethiopic",
+                        "gregory",
+                        "hebrew",
+                        "indian",
+                        "islamic-civil",
+                        "islamic-tbla",
+                        "islamic-umalqura",
+                        "iso8601",
+                        "japanese",
+                        "persian",
+                        "roc",
+                    ]
+                    .to_vec(),
                     "collation" => collator::available_collations().to_vec(),
                     "currency" => {
                         let display = DisplayOptions {
@@ -572,7 +630,9 @@ impl JsRuntime {
                             .collect()
                     }
                     "numberingSystem" => unit_format::numbering_systems(),
-                    "timeZone" => vec!["UTC"],
+                    "timeZone" => {
+                        super::temporal::time_zone::DateTimeZone::available_primary_names()
+                    }
                     "unit" => unit_format::SIMPLE_UNITS.to_vec(),
                     _ => return Err(self.range_error("Invalid Intl.supportedValuesOf key")),
                 };
@@ -2367,6 +2427,21 @@ impl JsRuntime {
         locales: Option<&JsValue>,
         options: Option<&JsValue>,
     ) -> Result<DateTimeFormatOptions, JsError> {
+        self.intl_date_time_options_with_defaults(
+            dom,
+            locales,
+            options,
+            DateTimeDefaults::Constructor,
+        )
+    }
+
+    fn intl_date_time_options_with_defaults(
+        &mut self,
+        dom: &mut Dom,
+        locales: Option<&JsValue>,
+        options: Option<&JsValue>,
+        defaults: DateTimeDefaults,
+    ) -> Result<DateTimeFormatOptions, JsError> {
         let requested = self.intl_canonicalize_locale_list(dom, locales)?;
         let options = self.intl_relative_options_object(options)?;
         let roots: Vec<_> = options
@@ -2377,7 +2452,7 @@ impl JsRuntime {
             })
             .collect();
         self.with_transient_roots(&roots, |runtime| {
-            runtime.intl_date_time_format_options_object(dom, &requested, &options)
+            runtime.intl_date_time_format_options_object(dom, &requested, &options, defaults)
         })
     }
 
@@ -2386,6 +2461,7 @@ impl JsRuntime {
         dom: &mut Dom,
         requested: &[String],
         options: &Option<JsValue>,
+        defaults: DateTimeDefaults,
     ) -> Result<DateTimeFormatOptions, JsError> {
         use crate::runtime::builtins::temporal::time_zone::DateTimeZone;
         self.intl_relative_validate_matcher(dom, options)?;
@@ -2423,20 +2499,29 @@ impl JsRuntime {
         let cal_extension = extension
             .as_ref()
             .and_then(|tag| tag.keyword("ca"))
-            .filter(|v| matches!(v.as_str(), "gregory" | "iso8601"));
-        // Do not claim a non-Gregorian calendar before actual calendar-specific
-        // names and date arithmetic are integrated. Unknown calendar options
-        // are resolved to the supported default, as required by ResolveLocale.
-        let calendar = if calendar_option
+            .and_then(|value| CalendarId::parse(&value))
+            .map(CalendarId::name);
+        let candidate = calendar_option
             .as_deref()
-            .filter(|v| matches!(*v, "gregory" | "iso8601"))
-            .or(cal_extension.as_deref())
-            == Some("iso8601")
-        {
-            "iso8601"
-        } else {
-            "gregory"
-        };
+            .and_then(CalendarId::parse)
+            .map(CalendarId::name)
+            .or(cal_extension)
+            .unwrap_or_else(|| date_locale_data::default_calendar(&locale));
+        // Do not expose a calendar without actual language/calendar data.
+        // ResolveLocale falls back to the locale default for unknown options.
+        let (calendar, data) =
+            if let Some(data) = date_locale_data::locale_calendar_data(&locale, candidate) {
+                (candidate, data)
+            } else {
+                let default = date_locale_data::default_calendar(&locale);
+                date_locale_data::locale_calendar_data(&locale, default)
+                    .map(|data| (default, data))
+                    .or_else(|| {
+                        date_locale_data::locale_calendar_data(&locale, "gregory")
+                            .map(|data| ("gregory", data))
+                    })
+                    .ok_or_else(|| self.range_error("Date locale data unavailable"))?
+            };
         let nu_extension = extension
             .as_ref()
             .and_then(|tag| tag.keyword("nu"))
@@ -2474,7 +2559,7 @@ impl JsRuntime {
                 .unwrap_or(preferred),
         };
         let mut keys = Vec::new();
-        if cal_extension.as_deref() == Some(calendar) {
+        if cal_extension == Some(calendar) {
             keys.push(("ca", calendar));
         }
         if hour12.is_none() && hc_extension.as_deref() == Some(date_format::hour_cycle(hour_symbol))
@@ -2566,13 +2651,23 @@ impl JsRuntime {
         {
             return Err(self.range_error("Invalid timeStyle"));
         }
+        if (defaults == DateTimeDefaults::Date && time_style.is_some())
+            || (defaults == DateTimeDefaults::Time && date_style.is_some())
+        {
+            return Err(JsError::type_error(
+                "Date method does not accept this style",
+            ));
+        }
         if !fields.is_empty() && (date_style.is_some() || time_style.is_some()) {
             return Err(JsError::type_error(
                 "Cannot combine dateStyle or timeStyle with explicit components",
             ));
         }
-        let data = date_locale_data::locale_data(&locale)
-            .ok_or_else(|| self.range_error("Date locale data unavailable"))?;
+        // Calendars without an era ignore era for their available formats, but
+        // option validation above has already performed observable reads.
+        if matches!(calendar, "dangi" | "chinese") {
+            fields.retain(|f| f.kind() != Some(DateFieldKind::Era));
+        }
         let decimal = date_locale_data::decimal_symbol(&locale, &numbering);
         if fields
             .iter()
@@ -2583,10 +2678,9 @@ impl JsRuntime {
         }
         let requested_fields = std::sync::Arc::from(fields.clone());
         let pattern = if date_style.is_some() || time_style.is_some() {
-            let date_tokens = date_style
-                .as_deref()
-                .and_then(|style| data.style("date", style))
-                .map_or_else(Vec::new, date_pattern::parse);
+            let date_tokens = date_style.as_deref().map_or_else(Vec::new, |style| {
+                date_pattern::date_style(&data, calendar, style)
+            });
             let time = time_style
                 .as_deref()
                 .and_then(|style| data.style("time", style))
@@ -2623,31 +2717,29 @@ impl JsRuntime {
                 date_tokens
             }
         } else {
-            // ECMA-402 defaults to year/month/day when no date or time
-            // component (other than Era/TimeZoneName) was explicitly selected.
-            if !fields.iter().any(|field| {
-                matches!(
-                    field.kind(),
-                    Some(
-                        DateFieldKind::Weekday
-                            | DateFieldKind::Year
-                            | DateFieldKind::Month
-                            | DateFieldKind::Day
-                            | DateFieldKind::DayPeriod
-                            | DateFieldKind::Hour
-                            | DateFieldKind::Minute
-                            | DateFieldKind::Second
-                            | DateFieldKind::Fraction
-                    )
-                )
-            }) {
-                fields.extend(
-                    ['y', 'M', 'd']
-                        .into_iter()
-                        .map(|symbol| DateField { symbol, width: 1 }),
-                );
+            // Era and zone alone do not satisfy the required field group.
+            // Add only the method's default fields, keeping expressly requested
+            // components (e.g. time in Date.toLocaleDateString) intact.
+            if !fields
+                .iter()
+                .copied()
+                .any(|field| defaults.satisfies(field))
+            {
+                let mut symbols = Vec::with_capacity(6);
+                if defaults != DateTimeDefaults::Time {
+                    symbols.extend(['y', 'M', 'd']);
+                }
+                if matches!(defaults, DateTimeDefaults::Time | DateTimeDefaults::All) {
+                    symbols.extend([hour_symbol, 'm', 's']);
+                }
+                for symbol in symbols {
+                    let field = DateField { symbol, width: 1 };
+                    if !fields.iter().any(|old| old.kind() == field.kind()) {
+                        fields.push(field);
+                    }
+                }
             }
-            date_pattern::components(&data, &fields, decimal)
+            date_pattern::components_for_calendar(&data, calendar, &fields, decimal)
         };
         Ok(DateTimeFormatOptions {
             locale,
@@ -3308,6 +3400,61 @@ impl JsRuntime {
         };
         let object = self.intl_segment_data(&input, entry);
         Ok(JsValue::Object(object))
+    }
+
+    /// Date's locale methods preserve the original epoch and use the actual
+    /// timezone, locale and ECMA-402 default field group.
+    pub(super) fn intl_date_to_locale_string(
+        &mut self,
+        dom: &mut Dom,
+        milliseconds: f64,
+        function: NativeFunction,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let Some(input) = DateTimeInput::legacy(milliseconds) else {
+            return Ok(JsValue::String("Invalid Date".into()));
+        };
+        let defaults = match function {
+            NativeFunction::DateToLocaleDateString => DateTimeDefaults::Date,
+            NativeFunction::DateToLocaleTimeString => DateTimeDefaults::Time,
+            _ => DateTimeDefaults::All,
+        };
+        let options = self.intl_date_time_options_with_defaults(
+            dom,
+            arguments.first(),
+            arguments.get(1),
+            defaults,
+        )?;
+        let parts = self.date_time_format_parts(&options, input)?;
+        Ok(JsValue::String(
+            parts
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect::<String>()
+                .into(),
+        ))
+    }
+
+    /// Temporal locale methods use the intrinsic `DateTimeFormat` pipeline,
+    /// preserving validated calendar slots and observable option reads.
+    pub(super) fn intl_temporal_to_locale_string(
+        &mut self,
+        dom: &mut Dom,
+        value: TemporalValue,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        let options =
+            self.intl_date_time_format_options(dom, arguments.first(), arguments.get(1))?;
+        let (options, input) =
+            self.date_time_format_record(&options, DateTimeFormattable::Temporal(value))?;
+        let parts = self.date_time_format_parts(&options, input)?;
+        Ok(JsValue::String(
+            parts
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect::<String>()
+                .into(),
+        ))
     }
 
     fn date_time_formattable(
@@ -4520,7 +4667,7 @@ mod tests {
         );
         assert_eq!(
             ok(
-                "Intl.supportedValuesOf('unit').includes('microsecond') && Intl.supportedValuesOf('numberingSystem').includes('tols') && Intl.supportedValuesOf('calendar').join(',')==='gregory'"
+                "Intl.supportedValuesOf('unit').includes('microsecond') && Intl.supportedValuesOf('numberingSystem').includes('tols') && Intl.supportedValuesOf('calendar').join(',')==='buddhist,chinese,coptic,dangi,ethioaa,ethiopic,gregory,hebrew,indian,islamic-civil,islamic-tbla,islamic-umalqura,iso8601,japanese,persian,roc' && Intl.supportedValuesOf('timeZone').includes('America/New_York') && !Intl.supportedValuesOf('timeZone').includes('US/Eastern') && !Intl.supportedValuesOf('timeZone').includes('+01:00')"
             ),
             "true"
         );
@@ -5364,6 +5511,79 @@ mod tests {
                 "var f = new Intl.DateTimeFormat('en-US',{timeZone:'UTC',year:'numeric'}).format; f(new Date(Date.UTC(2026,10,2)))"
             ),
             "2026"
+        );
+    }
+
+    #[test]
+    fn date_time_format_projects_real_calendars_and_leap_months() {
+        assert_eq!(
+            ok(r"
+          const d=new Date(Date.UTC(2024,2,15));
+          function fields(cal,opts){
+            const f=new Intl.DateTimeFormat('en',{calendar:cal,timeZone:'UTC',...opts});
+            return [f.resolvedOptions().calendar,
+              ...f.formatToParts(d).filter(p=>p.type!=='literal').map(p=>p.type+':'+p.value)];
+          }
+          const b=fields('buddhist',{year:'numeric',month:'numeric',day:'numeric'});
+          const h=fields('hebrew',{year:'numeric',month:'long',day:'numeric'});
+          [b.includes('year:2567'),h.includes('year:5784'),h.includes('month:Adar II')].join('|')
+        "),
+            "true|true|true"
+        );
+        assert_eq!(
+            ok(r"
+          const f=new Intl.DateTimeFormat('zh-CN',{calendar:'chinese',timeZone:'UTC',year:'numeric',month:'long',day:'numeric'});
+          const p=f.formatToParts(new Date(Date.UTC(2020,4,23)));
+          [p.some(t=>t.type==='relatedYear'&&t.value==='2020'),
+           p.some(t=>t.type==='month'&&t.value.includes('闰'))].join('|')
+        "),
+            "true|true"
+        );
+        assert_eq!(
+            ok(
+                "new Intl.DateTimeFormat('de-DE',{calendar:'iso8601',timeZone:'UTC'}).format(new Date(Date.UTC(2026,0,4)))"
+            ),
+            "2026-01-04"
+        );
+    }
+
+    #[test]
+    fn date_time_zone_primary_names_and_cldr_aliases_are_real() {
+        assert_eq!(
+            ok(r"
+          const names=Intl.supportedValuesOf('timeZone');
+          const a=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Calcutta',timeZoneName:'long',hour:'numeric'});
+          const b=new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Kolkata',timeZoneName:'long',hour:'numeric'});
+          [names.includes('UTC'),names.includes('Etc/GMT+12'),names.includes('Australia/Sydney'),
+           names.includes('Asia/Kolkata'),a.format(0)===b.format(0)].join('|')
+        "),
+            "true|true|true|true|true"
+        );
+    }
+
+    #[test]
+    fn date_locale_methods_use_real_timezone_and_distinct_default_fields() {
+        assert_eq!(
+            ok(r"
+          const d=new Date(Date.UTC(2024,0,1,12,3,5));
+          const opts={timeZone:'America/New_York',hourCycle:'h23'};
+          [d.toLocaleString('en-US',opts),d.toLocaleDateString('en-US',opts),
+           d.toLocaleTimeString('en-US',opts),
+           d.toLocaleDateString('en-US',{timeZone:'America/New_York',hour:'2-digit',hourCycle:'h23'})].join('|')
+        "),
+            "1/1/2024, 07:03:05|1/1/2024|07:03:05|1/1/2024, 07"
+        );
+        assert_eq!(
+            error_name("new Date(0).toLocaleDateString('en',{timeStyle:'short'})"),
+            "TypeError"
+        );
+        assert_eq!(
+            error_name("new Date(0).toLocaleTimeString('en',{dateStyle:'short'})"),
+            "TypeError"
+        );
+        assert_eq!(
+            ok("new Date(NaN).toLocaleString(undefined,{timeZone:'invalid'})"),
+            "Invalid Date"
         );
     }
 
