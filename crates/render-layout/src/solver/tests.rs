@@ -1418,7 +1418,7 @@ fn float_percentage_edges_and_min_max_widths_use_full_containing_block() {
 }
 
 #[test]
-fn auto_width_float_shrinks_to_available_band_but_edges_keep_full_basis() {
+fn auto_width_float_sizes_from_containing_block_before_placement() {
     let (output, _, layout) = pipeline(
         "<!doctype html><body><div id='parent'><div id='obstruction'></div><div id='auto'>aa aa aa aa aa aa aa aa aa aa</div></div></body>",
         "html,body,div { display:block; margin:0; padding:0 } #parent { width:200px } #obstruction { float:left; width:110px; height:50px } #auto { float:left; width:auto; margin:0 5%; padding:0 5%; font-size:10px; line-height:10px }",
@@ -1428,14 +1428,66 @@ fn auto_width_float_shrinks_to_available_band_but_edges_keep_full_basis() {
     let FragmentKind::Box(geometry) = &float.kind else {
         panic!("expected float box")
     };
-    // 90px remains in the band; 4 percentage edges remain 10px each.
-    // The shrink-to-fit content width is 50px, not 90px or a new %-basis.
-    assert_eq!(float.rect.origin.x, 120.0);
-    assert_eq!(float.rect.origin.y, 0.0);
-    assert_eq!(float.rect.size.width, 70.0);
-    assert_eq!(geometry.content_rect.size.width, 50.0);
+    // CSS 2.2 §10.3.5: the full 200px containing block supplies
+    // 160px after the four 10px edges. The reference font's measured
+    // max-content width is only 122.5px; use that actual smaller width,
+    // then move below the obstruction rather than resizing to its band.
+    // The original fixture's band-based sizing assertion contradicted
+    // the standard. A separate fixed-advance fixture below checks the
+    // 160px clamp against an independent real Chromium oracle.
+    assert_eq!(float.rect.origin.x, 10.0);
+    assert_eq!(float.rect.origin.y, 50.0);
+    assert_eq!(float.rect.size.width, 142.5);
+    assert_eq!(geometry.content_rect.size.width, 122.5);
     assert_eq!(geometry.margin.left, 10.0);
     assert_eq!(geometry.padding.left, 10.0);
+}
+
+#[test]
+fn fixed_inline_advances_force_float_to_full_available_content_width() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=parent><div id=first></div><div id=auto><span></span> <span></span> <span></span> <span></span> <span></span></div></div></body>",
+        "html,body,div { display:block; margin:0; padding:0 } #parent { width:200px; display:flow-root } #first { float:left; width:110px; height:50px } #auto { float:left; margin:0 5%; padding:0 5%; font:10px/10px monospace } #auto span { display:inline-block; width:40px; height:10px; vertical-align:top }",
+        200.0,
+    );
+    let float = fragment(&layout, find(&output.dom, "#auto"));
+    // Exact independent Chromium geometry, without relying on glyph
+    // advances: five 40px boxes cannot fit 160px, but can wrap.
+    assert_eq!(float.rect, PhysicalRect::new(10.0, 50.0, 180.0, 20.0));
+    let FragmentKind::Box(geometry) = &float.kind else {
+        panic!("expected float box");
+    };
+    assert_eq!(geometry.content_rect.size.width, 160.0);
+    assert_eq!(geometry.margin.left, 10.0);
+    assert_eq!(geometry.margin.right, 10.0);
+    assert_eq!(geometry.padding.left, 10.0);
+    assert_eq!(geometry.padding.right, 10.0);
+}
+
+#[test]
+fn later_source_float_cannot_move_above_an_earlier_float_that_wrapped() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=parent><div id=first></div><div id=second></div><div id=third></div></div>",
+        "html,body,div { display:block; margin:0; padding:0 } #parent { width:100px; display:flow-root } #first,#second,#third { float:right; height:20px } #first { width:70px } #second { width:50px } #third { width:20px }",
+        100.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#first"), PhysicalRect::new(30.0, 0.0, 70.0, 20.0));
+    assert_eq!(rect("#second"), PhysicalRect::new(50.0, 20.0, 50.0, 20.0));
+    assert_eq!(rect("#third"), PhysicalRect::new(30.0, 20.0, 20.0, 20.0));
+}
+
+#[test]
+fn float_tries_the_earliest_obstruction_bottom_before_taller_neighbors() {
+    let (output, _, layout) = pipeline(
+        "<!doctype html><body><div id=parent><div id=short></div><div id=tall></div><div id=next></div></div>",
+        "html,body,div { display:block; margin:0; padding:0 } #parent { width:100px; display:flow-root } #short {float:left; width:60px; height:10px} #tall {float:right; width:40px; height:40px} #next {float:left; width:50px; height:20px}",
+        100.0,
+    );
+    let rect = |selector| fragment(&layout, find(&output.dom, selector)).rect;
+    assert_eq!(rect("#short"), PhysicalRect::new(0.0, 0.0, 60.0, 10.0));
+    assert_eq!(rect("#tall"), PhysicalRect::new(60.0, 0.0, 40.0, 40.0));
+    assert_eq!(rect("#next"), PhysicalRect::new(0.0, 10.0, 50.0, 20.0));
 }
 
 #[test]
@@ -6306,5 +6358,25 @@ fn max_content_inline_wrap_is_invariant_under_horizontal_translation() {
                 "size={size} offset={offset} narrower={narrower:?}"
             );
         }
+    }
+}
+
+#[test]
+fn reference_line_box_preserves_used_height_and_baseline_exactly() {
+    use crate::solver::{TextMeasure, TextMeasurer};
+
+    // The nominal face supplies 0.8em ascent and 0.2em descent. At 36px,
+    // the former independent f32 sums produced 54.000004 rather than 54.
+    for (font_size, height) in [(12.0_f32, 18.0_f32), (24.0, 36.0), (36.0, 54.0)] {
+        let metrics = TextMeasure {
+            advance: 0.0,
+            ascent: font_size * 0.8,
+            descent: font_size * 0.2,
+        };
+        let expected_baseline =
+            (height - (metrics.ascent + metrics.descent)) / 2.0 + metrics.ascent;
+        let (ascent, descent) = SimpleTextMeasurer.line_box_metrics(height, metrics);
+        assert_eq!(ascent.to_bits(), expected_baseline.to_bits());
+        assert_eq!((ascent + descent).to_bits(), height.to_bits());
     }
 }

@@ -207,10 +207,12 @@ pub trait TextMeasurer: Sync {
     /// grid; the deterministic reference measurer keeps fractional CSS pixels.
     fn line_box_metrics(&self, line_height: f32, metrics: TextMeasure) -> (f32, f32) {
         let half_leading = (line_height - (metrics.ascent + metrics.descent)) / 2.0;
-        (
-            half_leading + metrics.ascent,
-            half_leading + metrics.descent,
-        )
+        let baseline = half_leading + metrics.ascent;
+        // Preserve the authoritative used line-height. Rounding two
+        // independent half-leading sums can make their union one ULP
+        // taller than the author's line-height (e.g. 36px * 1.5).
+        // The baseline stays unchanged; descent is its complementary extent.
+        (baseline, line_height - baseline)
     }
 
     /// The face's x-height in CSS pixels, used by `vertical-align: middle`
