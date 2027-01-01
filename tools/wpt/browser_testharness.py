@@ -10,25 +10,134 @@ is an incomplete result, not a pass.
 """
 from html.parser import HTMLParser
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import tempfile
+from urllib.parse import urlsplit
 
 import browser_reftest as browser
 
 
+PIN = "c7fdee80f3f17b4e9813964916afdfd57ace863f"
+# Only real Window globals at this stage. Worker/secure/server/testdriver
+# variants retain their original inventory entries without a fake adapter.
+WINDOW_WRAPPERS = {
+    ".window.html": (".window.js", "WindowHandler"),
+    ".any.html": (".any.js", "AnyHtmlHandler"),
+    ".any.window-module.html": (".any.js", "WindowModulesHandler"),
+}
+
+
+def generated_window(url):
+    if not browser.supported_document(url):
+        return None
+    path=browser.safe_path(url)
+    for suffix,(source_suffix,handler) in WINDOW_WRAPPERS.items():
+        if path.endswith(suffix):
+            return path[:-len(suffix)]+source_suffix,handler
+    return None
+
+
 def metadata(kind,source,url,data):
-    if kind!="testharness" or not browser.supported_document(url) or browser.safe_path(url)!=source:
-        return None,"non-HTML, generated, substituted, or dynamic test URL"
+    if kind!="testharness" or not browser.supported_document(url):
+        return None,"non-HTML, substituted, or dynamic test URL"
+    generated=generated_window(url)
+    if browser.safe_path(url)!=source and (not generated or generated[0]!=source):
+        return None,"generated context not connected or source mismatch"
     meta=data[1]
-    if not isinstance(meta,dict) or any(k not in ("timeout",) for k in meta):
-        return None,"testdriver, generated or unsupported harness environment"
+    is_generated=browser.safe_path(url)!=source
+    allowed=("timeout","script_metadata") if is_generated else ("timeout",)
+    if not isinstance(meta,dict) or any(k not in allowed for k in meta):
+        return None,"testdriver or unsupported harness environment"
     if meta.get("timeout") not in (None,"long"):
         return None,"unknown timeout metadata"
-    return {"long_timeout":meta.get("timeout")=="long"},None
+    if is_generated:
+        # These are the real upstream Window wrapper's supported META
+        # directives, not substitute code. The official handler reads them
+        # itself from the original JS file. Keep testdriver and unrecognized
+        # directives outside this adapter rather than ignoring a dependency.
+        directives=meta.get("script_metadata",[])
+        if not isinstance(directives,list):
+            return None,"invalid script metadata"
+        for item in directives:
+            if not isinstance(item,list) or len(item)!=2 or any(not isinstance(v,str) for v in item):
+                return None,"invalid script metadata"
+            key,value=item
+            if key not in ("title","script","global","timeout","variant","spec"):
+                return None,"unknown script metadata"
+            if key=="script" and "testdriver" in value.lower():
+                return None,"testdriver script not connected"
+    profile={"long_timeout":meta.get("timeout")=="long"}
+    if is_generated:
+        profile["generated_window"]=generated[1]
+    return profile,None
+
+
+class OfficialWindowServer:
+    """Serve a generated Window document with the pinned upstream handler.
+
+    Only this isolated loopback service invokes official WPT Python wrappers.
+    No arbitrary Python/asis/pipe route is registered, and the outer static
+    server still blocks every external origin, secure/dynamic context and bad
+    resource. The original test JS, META directives and upstream wrapper bytes
+    are unchanged. A missing/mismatched wrapper is never a pass.
+    """
+    def __init__(self,root):
+        self.root=Path(root).resolve()
+        revision=subprocess.check_output(["git","-C",str(self.root),"rev-parse","HEAD"],text=True).strip()
+        if revision!=PIN:
+            raise ValueError("generated WPT handlers require exact pinned source")
+        subprocess.run(["git","-C",str(self.root),"diff","--quiet","HEAD","--",
+                        "tools/serve","tools/wptserve","tools/manifest","tools/localpaths.py",
+                        "tools/third_party"],check=True)
+        # Use the official project's vendored import paths, not reimplemented
+        # wrapper templates or assumptions about META directives.
+        sys.path.insert(0,str(self.root/"tools"))
+        import localpaths
+        from serve import serve
+        from wptserve.server import WebTestHttpd
+        if Path(localpaths.repo_root).resolve()!=self.root:
+            raise ValueError("WPT generated handler checkout differs")
+        routes=[("GET","*"+suffix,getattr(serve,handler)(base_path=str(self.root)))
+                for suffix,(_,handler) in WINDOW_WRAPPERS.items()]
+        self.http=WebTestHttpd(host="127.0.0.1",port=0,doc_root=str(self.root),routes=routes)
+        self.http.start()
+
+    def response(self,url,source,handler):
+        expected=generated_window(url)
+        if expected!=(source,handler):
+            raise ValueError("generated WPT source mismatch")
+        file=(self.root/source).resolve()
+        if not file.is_relative_to(self.root) or not file.is_file():
+            raise ValueError("generated WPT source missing from pinned checkout")
+        # Do not run dynamic substituted headers in this deliberately limited
+        # adapter. The upstream handler still emits the original static ones.
+        browser.static_headers(file,self.root)
+        target=urlsplit(url)
+        address=target.path+("?" + target.query if target.query else "")
+        conn=http.client.HTTPConnection("127.0.0.1",self.http.port,timeout=15)
+        try:
+            conn.request("GET",address)
+            response=conn.getresponse()
+            data=response.read()
+            ignored={"content-length","transfer-encoding","connection","upgrade","proxy-connection","trailer","keep-alive"}
+            headers=[(k,v) for k,v in response.getheaders() if k.lower() not in ignored]
+            evidence={"source":source,"handler":handler,"revision":PIN,
+                      "source_sha256":hashlib.sha256(file.read_bytes()).hexdigest(),
+                      "wrapper_sha256":hashlib.sha256(data).hexdigest(),
+                      "status":response.status}
+            return response.status,headers,data,evidence
+        finally:
+            conn.close()
+
+    def close(self):
+        self.http.stop()
+
 
 def reporter(token):
     # The token names the transport marker only; test logic is never changed.
@@ -38,12 +147,12 @@ def reporter(token):
   try { setup({debug:true}); } catch (exception) {}
   var results = [];
   add_result_callback(function(test) {
-    results.push({name:String(test.name),status:Number(test.status)});
+    results.push({name:String(test.name),status:Number(test.status),message:String(test.message||"")});
   });
   add_completion_callback(function(tests,status,asserts) {
     var finalTests = [];
     for (var i=0;i<tests.length;i++) {
-      finalTests.push({name:String(tests[i].name),status:Number(tests[i].status)});
+      finalTests.push({name:String(tests[i].name),status:Number(tests[i].status),message:String(tests[i].message||"")});
     }
     var record = {token:token,harnessStatus:Number(status.status),
       numTests:tests.length,results:results,finalTests:finalTests,
@@ -59,6 +168,30 @@ def reporter(token):
 
 
 class HarnessHandler(browser.StaticHandler):
+    def generated_response(self,url,path):
+        target=getattr(self.server,"generated_target",None)
+        if target is None:
+            return None
+        expected_url,source,handler=target
+        # Fragments are navigation state, not part of the HTTP request.
+        if browser.normalized_url(url)[:2]!=browser.normalized_url(expected_url)[:2]:
+            return None
+        if generated_window(url)!=(source,handler):
+            return 501,[("Content-Type","text/plain")],b"generated WPT source mismatch"
+        if self.headers.get("Range"):
+            return 501,[("Content-Type","text/plain")],b"generated WPT range request not connected"
+        try:
+            upstream=getattr(self.server,"official_window_server",None)
+            if upstream is None:
+                upstream=OfficialWindowServer(self.server.root)
+                self.server.official_window_server=upstream
+            status,headers,data,evidence=upstream.response(url,source,handler)
+            self.server.generated_evidence=evidence
+            return status,headers,data
+        except (OSError,ValueError,ImportError,subprocess.CalledProcessError) as error:
+            self.server.generated_evidence={"source":source,"handler":handler,"error":str(error)}
+            return 501,[("Content-Type","text/plain")],b"official generated WPT wrapper unavailable"
+
     def content(self,file,path):
         original=super().content(file,path)
         token=getattr(self.server,"report_token",None)
@@ -132,6 +265,10 @@ class Driver:
         token="render-wpt-report-"+secrets.token_hex(16)
         self.http.report_token=token
         self.http.reporter_hashes=None
+        self.http.generated_evidence=None
+        profile=row.get("browser_harness",{})
+        generated=profile.get("generated_window")
+        self.http.generated_target=(url,row["source"],generated) if generated else None
         mark=self.http.mark()
         target=self.http.origin+"/"+url.lstrip("/")
         limit=max(timeout,60) if row.get("browser_harness",{}).get("long_timeout") else min(timeout,20)
@@ -157,12 +294,15 @@ class Driver:
                       "scripts_executed","scripts_failed","scripts_threw","testharness_evidence")}
             evidence.update(requests=len(events),bad_requests=bad[:10],exit_status=proc.returncode,
                             reporter=self.http.reporter_hashes)
+            if generated:
+                evidence["generated_wrapper"]=self.http.generated_evidence
             if info.get("timed_out"):return dict(outcome="timeout",evidence=evidence)
             if proc.returncode<0:return dict(outcome="crash",evidence=evidence)
             if bad:
                 status="infrastructure" if any(e["status"] in (404,500) for e in bad) else "unsupported"
                 return dict(outcome=status,evidence=evidence)
             if (proc.returncode or not finished or not self.http.reporter_hashes or not dom.is_file()
+                or (generated and not valid_generated_evidence(row,self.http.generated_evidence))
                 or not isinstance(info.get("final_url"),str)
                 or browser.normalized_url(info["final_url"])!=browser.normalized_url(target)
                 or info.get("ready_state")!="complete" or not info.get("dom_elements") or not events
@@ -182,7 +322,21 @@ class Driver:
             return dict(outcome=status,evidence=evidence)
 
 
+def valid_generated_evidence(original,evidence):
+    handler=original.get("browser_harness",{}).get("generated_window")
+    if not handler:
+        return True
+    return (isinstance(evidence,dict) and evidence.get("status")==200
+            and evidence.get("revision")==PIN and evidence.get("handler")==handler
+            and evidence.get("source")==original.get("source")
+            and all(isinstance(evidence.get(k),str) and len(evidence[k])==64
+                    and all(c in "0123456789abcdef" for c in evidence[k])
+                    for k in ("source_sha256","wrapper_sha256")))
+
+
 def validate_pass(original,evidence):
+    if not valid_generated_evidence(original,evidence.get("generated_wrapper")):
+        raise ValueError("generated testharness pass without official upstream wrapper evidence")
     if (not evidence.get("reporter") or evidence.get("exit_status")!=0
         or not evidence.get("requests") or not evidence.get("dom_elements")
         or any(len(evidence["reporter"].get(k,""))!=64 for k in ("original","callback"))

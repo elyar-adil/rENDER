@@ -239,6 +239,20 @@ class StaticHandler(http.server.BaseHTTPRequestHandler):
             file=(self.server.root/path).resolve()
             if not file.is_relative_to(self.server.root):
                 return self._deny(403,url,"static path escaped the checkout")
+            generated=self.generated_response(url,path)
+            if generated is not None:
+                status,headers,data=generated
+                # Use the actual upstream end-to-end response headers,
+                # including its Date/Server, without adding a duplicate pair.
+                self.send_response_only(status)
+                for name,value in headers:
+                    self.send_header(name,value)
+                self.send_header("Content-Length",str(len(data)))
+                self.end_headers()
+                if body:
+                    self.wfile.write(data)
+                self.server.record(status,url)
+                return
             if not file.is_file():
                 return self._deny(404,url,"missing file in pinned checkout")
             try:
@@ -265,6 +279,10 @@ class StaticHandler(http.server.BaseHTTPRequestHandler):
             # Failed writes and invalid URLs never look like genuine resources.
             self.server.record(500,self.path,type(error).__name__)
 
+    def generated_response(self,url,path):
+        # A testharness subclass can explicitly connect an upstream WPT
+        # generated-document handler. Static reftests never fabricate one.
+        return None
     def content(self,file,path):
         return file.read_bytes()
 
@@ -279,6 +297,9 @@ def server(root,handler=None):
         http.shutdown()
         http.server_close()
         thread.join()
+        wrapper=getattr(http,"official_window_server",None)
+        if wrapper is not None:
+            wrapper.close()
 
 
 def compare_pixels(a,b):
