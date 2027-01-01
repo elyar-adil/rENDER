@@ -159,6 +159,26 @@ impl JsRuntime {
                 JsValue::Object(object) => Some(object),
                 _ => None,
             });
+        self.create_event_object_with_prototype(
+            interface, prototype, event_type, bubbles, cancelable, composed, trusted,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        reason = "the Event initialization dictionary, interface, and prototype"
+    )]
+    fn create_event_object_with_prototype(
+        &mut self,
+        interface: &str,
+        prototype: Option<ObjectId>,
+        event_type: &str,
+        bubbles: bool,
+        cancelable: bool,
+        composed: bool,
+        trusted: bool,
+    ) -> Result<ObjectId, JsError> {
         self.ensure_heap_capacity(1)?;
         let event = self.realm.create_object(prototype);
         self.set_event_host(event);
@@ -367,6 +387,8 @@ impl JsRuntime {
     pub(in crate::runtime) fn event_constructor(
         &mut self,
         dom: &mut Dom,
+        constructor: ObjectId,
+        target: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let event_type = self.to_string_coerced(dom, required_argument(arguments, 0, "Event")?)?;
@@ -379,9 +401,25 @@ impl JsRuntime {
             None | Some(JsValue::Undefined | JsValue::Null) => (false, false, false),
             _ => return Err(JsError::type_error("EventInit must be an object")),
         };
-        let event =
-            self.create_event_object(&event_type.to_key(), bubbles, cancelable, composed, false)?;
-        Ok(JsValue::Object(event))
+        let prototype = match self.get_member(dom, target, "prototype")? {
+            JsValue::Object(prototype) => Some(prototype),
+            _ => match self.realm.get_property(constructor, "prototype") {
+                Some(JsValue::Object(prototype)) => Some(prototype),
+                _ => None,
+            },
+        };
+        self.with_transient_roots(prototype.as_slice(), |runtime| {
+            let event = runtime.create_event_object_with_prototype(
+                "Event",
+                prototype,
+                &event_type.to_key(),
+                bubbles,
+                cancelable,
+                composed,
+                false,
+            )?;
+            Ok(JsValue::Object(event))
+        })
     }
 
     fn event_target(&self, receiver: ObjectId) -> Result<Stop, JsError> {

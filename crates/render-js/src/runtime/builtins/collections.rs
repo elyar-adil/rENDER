@@ -237,31 +237,31 @@ impl JsRuntime {
         kind: CollectionKind,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        self.ensure_heap_capacity(1)?;
-        let prototype = self
-            .realm
-            .get_property(constructor, "prototype")
-            .and_then(|value| match value {
-                JsValue::Object(object) => Some(object),
-                _ => None,
-            });
-        let collection = self.realm.collection(kind, prototype);
-        let iterable = first_argument(arguments);
-        if matches!(iterable, JsValue::Null | JsValue::Undefined) {
-            return Ok(JsValue::Object(collection));
-        }
-        // ECMA-262 24.1.1.1 steps 6-7: the adder is read once, and it must be callable.
-        let adder_name = if kind.is_map() { "set" } else { "add" };
-        let adder = match self.get_member(dom, collection, adder_name)? {
-            JsValue::Object(adder) if Self::is_callable_object(adder, &self.realm) => adder,
-            _ => {
-                return Err(JsError::type_error(format!(
-                    "the collection's '{adder_name}' is not a function"
-                )));
+        let prototype = self.new_target_intrinsic_prototype(dom, constructor, |realm| {
+            realm.collection_intrinsic_prototype(kind)
+        })?;
+        self.with_transient_roots(&[prototype], |runtime| {
+            runtime.ensure_heap_capacity(1)?;
+            let collection = runtime.realm.collection(kind, Some(prototype));
+            runtime.transient_roots.push(collection);
+            let iterable = first_argument(arguments);
+            if matches!(iterable, JsValue::Null | JsValue::Undefined) {
+                return Ok(JsValue::Object(collection));
             }
-        };
-        self.add_entries_from_iterable(dom, collection, kind, adder, &iterable)?;
-        Ok(JsValue::Object(collection))
+            // ECMA-262 24.1.1.1: the observable adder lookup occurs on the
+            // finished subclass instance, before the iterable is consumed.
+            let adder_name = if kind.is_map() { "set" } else { "add" };
+            let adder = match runtime.get_member(dom, collection, adder_name)? {
+                JsValue::Object(adder) if Self::is_callable_object(adder, &runtime.realm) => adder,
+                _ => {
+                    return Err(JsError::type_error(format!(
+                        "the collection's '{adder_name}' is not a function"
+                    )));
+                }
+            };
+            runtime.add_entries_from_iterable(dom, collection, kind, adder, &iterable)?;
+            Ok(JsValue::Object(collection))
+        })
     }
 
     /// `AddEntriesFromIterable` (ECMA-262 24.1.1.2): each item is handed to the

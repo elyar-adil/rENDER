@@ -122,14 +122,14 @@ pub(super) fn mark_function(
     for environment in function.captured_environment.iter() {
         mark_environment(runtime, marked, work, marked_environments, environment);
     }
-    // Class metadata keeps the home object and parent constructor alive, and
+    // Class metadata keeps the home object and class constructor alive, and
     // the class body environment needed by field initializers.
     if let Some(class) = &function.class {
         if let Some(home) = class.home_object {
             mark_object(runtime, marked, work, home);
         }
-        if let Some(super_constructor) = class.super_constructor {
-            mark_object(runtime, marked, work, super_constructor);
+        if let Some(constructor) = class.constructor_object {
+            mark_object(runtime, marked, work, constructor);
         }
         for environment in &class.environment {
             mark_environment(runtime, marked, work, marked_environments, environment);

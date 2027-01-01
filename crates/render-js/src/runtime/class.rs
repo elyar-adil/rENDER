@@ -31,9 +31,7 @@ use crate::parser::ClassElement;
 use crate::parser::ClassElementKind;
 use crate::parser::Expr;
 use crate::parser::FunctionKind;
-use crate::parser::PARAMETER_REST_MARKER;
 use crate::parser::PropertyKey;
-use crate::parser::Statement;
 use crate::parser::VariableKind;
 use crate::runtime::JsRuntime;
 use crate::runtime::builtins::object::PropertyName;
@@ -164,20 +162,14 @@ impl JsRuntime {
                     JsValue::Null => (None, None),
                     // A user arrow, method, generator, or async function has no
                     // [[Construct]], so it cannot be extended (§15.7.14 step 6.a).
-                    JsValue::Object(object)
-                        if Self::is_callable_object(object, &self.realm)
-                            && (!matches!(
-                                self.realm.host(object),
-                                Some(ObjectHost::UserFunction(_))
-                            ) || self.is_constructor(object)) =>
-                    {
+                    JsValue::Object(object) if self.is_constructor(object) => {
                         // The evaluated heritage may itself be a temporary
                         // anonymous class or a callable proxy. Root it before
                         // a superclass prototype getter can allocate.
                         self.transient_roots.push(object);
                         // `Get(superclass, "prototype")` runs a getter, and the
                         // result must be an object or null (§15.7.14 step 7.a).
-                        let prototype = match self.get_value(dom, object, "prototype")? {
+                        let prototype = match self.get_member(dom, object, "prototype")? {
                             JsValue::Object(prototype) => Some(prototype),
                             JsValue::Null => None,
                             _ => {
@@ -332,14 +324,6 @@ impl JsRuntime {
             .find(|element| !element.is_static && element.kind == ClassElementKind::Constructor);
         let (parameters, body) = match constructor_element {
             Some(element) => (element.parameters.clone(), element.body.clone()),
-            None if derived => (
-                vec![format!("{PARAMETER_REST_MARKER}args")],
-                vec![Statement::Expression(Expr::SuperCall {
-                    arguments: vec![Expr::Spread(Box::new(Expr::Identifier("args".to_owned())))],
-                    offset: 0,
-                })]
-                .into(),
-            ),
             None => (Vec::new(), std::sync::Arc::default()),
         };
         let fields: Vec<ClassFieldDefinition> = elements
@@ -357,7 +341,8 @@ impl JsRuntime {
             .collect();
         let class_metadata = Rc::new(ClassFunction {
             home_object: None,
-            super_constructor,
+            constructor_object: None,
+            default_derived: derived && constructor_element.is_none(),
             derived,
             fields,
             private_names: private_names.clone(),
@@ -406,6 +391,7 @@ impl JsRuntime {
             if let Some(class) = function.class.take() {
                 let updated = Rc::new(ClassFunction {
                     home_object: Some(prototype),
+                    constructor_object: Some(constructor),
                     ..(*class).clone()
                 });
                 function.class = Some(updated);
@@ -429,7 +415,8 @@ impl JsRuntime {
             };
             let metadata = Rc::new(ClassFunction {
                 home_object: Some(home),
-                super_constructor: None,
+                constructor_object: None,
+                default_derived: false,
                 derived: false,
                 fields: Vec::new(),
                 private_names: private_names.clone(),
@@ -490,7 +477,8 @@ impl JsRuntime {
         self.class_frames.push(ClassFrame {
             function: Some(Rc::new(ClassFunction {
                 home_object: Some(constructor),
-                super_constructor: None,
+                constructor_object: None,
+                default_derived: false,
                 derived: false,
                 fields: Vec::new(),
                 private_names: private_names.clone(),

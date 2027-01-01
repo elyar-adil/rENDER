@@ -4391,3 +4391,63 @@ fn symbol_wrapper_uses_observable_primitive_conversion_and_construct_rejection()
         "true|1|[Symbol.toPrimitive]|false|true|true|Symbol(token)|10|1|Symbol(token)|1"
     );
 }
+
+#[test]
+fn default_derived_construct_forwards_list_without_iterator_but_explicit_super_spreads() {
+    assert_eq!(
+        ok(
+            "class A { constructor(v) { this.v = v; }} class B extends A { field = 8; } class C extends A { constructor(...a) { super(...a); }} var called = 0; var save = Array.prototype[Symbol.iterator]; Array.prototype[Symbol.iterator] = function() { called++; throw 42; }; var b = new B(3); var x; try { new C(4); } catch (e) { x = e; } Array.prototype[Symbol.iterator] = save; [b.v,b.field,x,called,B.length].join()"
+        ),
+        "3,8,42,1,0"
+    );
+}
+
+#[test]
+fn super_preserves_returned_object_and_resolves_live_parent() {
+    assert_eq!(
+        ok(
+            "var original = Object.create(null); function A() { return original; } class B extends A { field = 9; } class C extends A { constructor(){ super(); }} var b = new B(); var c = new C(); var kept = (b === original && c === original && Object.getPrototypeOf(original) === null && b.field === 9); function X() { this.x = 11; } Object.setPrototypeOf(B,X); Object.setPrototypeOf(C,X); [kept,new B().x,new C().x].join()"
+        ),
+        "true,11,11"
+    );
+}
+
+#[test]
+fn intrinsic_new_target_prototypes_and_collection_adder_before_iteration() {
+    assert_eq!(
+        ok(
+            "var seen = []; class M extends Map { set(k,v) { seen.push(Object.getPrototypeOf(this) === M.prototype,k); return super.set(k,v); }} var m = new M([[1,2]]); class S extends Set { add(v) { seen.push(this instanceof S,v); return super.add(v); }} var s = new S([3]); class W extends WeakMap {} var key = {}; var w = new W([[key,6]]); class V extends WeakSet {} var v = new V([key]); class P extends Promise {} var p = new P(()=>{}); class E extends AggregateError {} var e = new E([1],'x',{cause:2}); class F extends Function {} var f = new F('return 5'); [seen.join('|'), m.get(1),s.has(3),w instanceof W,w.get(key),v instanceof V,v.has(key),p instanceof P,e instanceof E,e.errors[0],e.cause,f instanceof F,f()].join()"
+        ),
+        "true|1|true|3,2,true,true,6,true,true,true,true,1,2,true,5"
+    );
+}
+
+#[test]
+fn intrinsic_new_target_fallback_survives_rebinding_and_observes_proxy_get() {
+    assert_eq!(
+        ok(
+            "var a = []; function Target(){} Target.prototype = null; var base = [Map,Set,WeakMap,WeakSet,Promise,AggregateError,Function]; var protos = base.map(x=>x.prototype); for(var i=0;i<base.length;i++){ var c=base[i]; var args=c===Promise?[()=>{}]:c===AggregateError?[[]]:[]; a.push(Object.getPrototypeOf(Reflect.construct(c,args,Target))===protos[i]); } var log=[]; var nt = new Proxy(function(){},{get(t,k){log.push(k);return t[k];}}); nt.prototype = {set(k,v){log.push(k+':'+v);}}; Reflect.construct(Map,[[[2,3]]],nt); [a.join('|'),log.join('|')].join()"
+        ),
+        "true|true|true|true|true|true|true,prototype|2:3"
+    );
+}
+
+#[test]
+fn aggregate_error_constructor_inherits_error_and_has_builtin_metadata() {
+    assert_eq!(
+        ok(
+            "var name=Object.getOwnPropertyDescriptor(AggregateError,'name'), len=Object.getOwnPropertyDescriptor(AggregateError,'length'); [Object.getPrototypeOf(AggregateError)===Error,name.value,name.writable,name.enumerable,name.configurable,len.value,len.writable,len.enumerable,len.configurable].join()"
+        ),
+        "true,AggregateError,false,false,true,2,false,false,true"
+    );
+}
+
+#[test]
+fn aggregate_error_observes_array_iterator_and_cause_before_errors() {
+    assert_eq!(
+        ok(
+            "var trace=[]; var source=[0]; Object.defineProperty(source,Symbol.iterator,{get(){trace.push('iterator');return function*(){yield 7}}}); var message={toString(){trace.push('message');return 'ok'}}; var options={get cause(){trace.push('cause');return 6}}; var error=new AggregateError(source,message,options); [trace.join('|'),error.message,error.cause,error.errors.join()].join()"
+        ),
+        "message|cause|iterator,ok,6,7"
+    );
+}

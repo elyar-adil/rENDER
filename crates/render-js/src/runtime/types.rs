@@ -512,9 +512,11 @@ pub(super) struct ClassFunction {
     /// The object `super.property` starts from (the class prototype for
     /// instance methods, the constructor for static methods).
     pub(super) home_object: Option<ObjectId>,
-    /// The parent constructor for derived classes; `None` for base classes
-    /// and non-constructors.
-    pub(super) super_constructor: Option<ObjectId>,
+    /// The actual class constructor, used to observe its live [[Prototype]]
+    /// for both implicit and explicit derived construction.
+    pub(super) constructor_object: Option<ObjectId>,
+    /// A synthesized derived constructor forwards its argument list directly.
+    pub(super) default_derived: bool,
     pub(super) derived: bool,
     /// Instance fields initialized by a constructor (base) or by its
     /// `super()` call (derived).

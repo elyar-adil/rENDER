@@ -2535,6 +2535,15 @@ impl CollectionOrder {
 }
 
 impl CollectionKind {
+    const fn prototype_index(self) -> usize {
+        match self {
+            Self::Map => 0,
+            Self::WeakMap => 1,
+            Self::Set => 2,
+            Self::WeakSet => 3,
+        }
+    }
+
     pub(crate) const fn is_map(self) -> bool {
         matches!(self, Self::Map | Self::WeakMap)
     }
@@ -3902,6 +3911,8 @@ pub struct RealmRecord {
     promise_prototype: ObjectId,
     /// `%Map.prototype%`, the prototype `Map.groupBy` creates its result with.
     map_prototype: ObjectId,
+    collection_prototypes: [ObjectId; 4],
+    aggregate_error_prototype: ObjectId,
     element_prototype: ObjectId,
     /// The prototype of every DOM interface, by interface name.
     dom_prototypes: BTreeMap<&'static str, ObjectId>,
@@ -4452,13 +4463,14 @@ impl Realm {
         let bigint_prototype =
             Self::install_bigint(objects, global, object_prototype, function_prototype);
         Self::install_math(objects, global, object_prototype);
-        let (promise_constructor, promise_prototype) = Self::install_promise(
-            objects,
-            global,
-            object_prototype,
-            function_prototype,
-            error_prototype,
-        );
+        let (promise_constructor, promise_prototype, aggregate_error_prototype) =
+            Self::install_promise(
+                objects,
+                global,
+                object_prototype,
+                function_prototype,
+                error_prototype,
+            );
         let suppressed_error_prototype =
             Self::install_suppressed_error(objects, global, function_prototype, error_prototype);
         let shadow_realm_prototype =
@@ -4510,8 +4522,9 @@ impl Realm {
             async_from_sync_iterator_prototype,
             async_generator_function_prototype,
         ) = Self::install_async_iteration(objects, object_prototype, function_prototype);
-        let map_prototype =
+        let collection_prototypes =
             Self::install_collections(objects, global, object_prototype, function_prototype);
+        let map_prototype = collection_prototypes[0];
         Self::install_typed_arrays(
             objects,
             global,
@@ -4665,6 +4678,8 @@ impl Realm {
             bigint_prototype,
             promise_prototype,
             map_prototype,
+            collection_prototypes,
+            aggregate_error_prototype,
             element_prototype,
             dom_prototypes,
             iterator_prototype,
@@ -7283,8 +7298,8 @@ impl Realm {
         global: ObjectId,
         object_prototype: ObjectId,
         function_prototype: ObjectId,
-    ) -> ObjectId {
-        let mut map_prototype = object_prototype;
+    ) -> [ObjectId; 4] {
+        let mut prototypes = [object_prototype; 4];
         for (name, kind) in [
             ("Map", CollectionKind::Map),
             ("WeakMap", CollectionKind::WeakMap),
@@ -7292,9 +7307,7 @@ impl Realm {
             ("WeakSet", CollectionKind::WeakSet),
         ] {
             let prototype = ObjectId(objects.len());
-            if kind == CollectionKind::Map {
-                map_prototype = prototype;
-            }
+            prototypes[kind.prototype_index()] = prototype;
             objects.push(JsObject {
                 prototype: Some(object_prototype),
                 ..JsObject::default()
@@ -7472,7 +7485,7 @@ impl Realm {
                 },
             );
         }
-        map_prototype
+        prototypes
     }
 
     /// Install the typed-array family (ECMA-262 23.2): `%TypedArray%`, the
@@ -12500,7 +12513,7 @@ impl Realm {
         object_prototype: ObjectId,
         function_prototype: ObjectId,
         error_prototype: ObjectId,
-    ) -> (ObjectId, ObjectId) {
+    ) -> (ObjectId, ObjectId, ObjectId) {
         let promise = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(function_prototype),
@@ -12545,7 +12558,8 @@ impl Realm {
             },
         );
         Self::install_promise_statics(objects, promise, function_prototype);
-        Self::install_aggregate_error(objects, global, function_prototype, error_prototype);
+        let aggregate_error_prototype =
+            Self::install_aggregate_error(objects, global, error_prototype);
         // `Promise.prototype[Symbol.toStringTag] === "Promise"`
         {
             let tag = JsSymbol::well_known("@@toStringTag");
@@ -12574,7 +12588,7 @@ impl Realm {
                 configurable: true,
             },
         );
-        (promise, prototype)
+        (promise, prototype, aggregate_error_prototype)
     }
 
     /// `AggregateError`, the rejection reason `Promise.any` produces.
@@ -12588,17 +12602,23 @@ impl Realm {
     fn install_aggregate_error(
         objects: &mut ObjectSlots,
         global: ObjectId,
-        function_prototype: ObjectId,
         error_prototype: ObjectId,
-    ) {
+    ) -> ObjectId {
         let prototype = ObjectId(objects.len());
         objects.push(JsObject {
             prototype: Some(error_prototype),
             ..JsObject::default()
         });
+        let error_constructor = match objects[error_prototype.0].properties.get("constructor") {
+            Some(descriptor) => match &descriptor.value {
+                JsValue::Object(constructor) => *constructor,
+                _ => unreachable!("Error.prototype.constructor is intrinsic"),
+            },
+            None => unreachable!("Error is installed before AggregateError"),
+        };
         let constructor = ObjectId(objects.len());
         objects.push(JsObject {
-            prototype: Some(function_prototype),
+            prototype: Some(error_constructor),
             host: ObjectHost::AggregateErrorConstructor,
             ..JsObject::default()
         });
@@ -12615,11 +12635,11 @@ impl Realm {
         );
         objects[constructor.0].properties.insert(
             "name",
-            PropertyDescriptor::builtin(JsValue::String(("AggregateError".to_owned()).into())),
+            Self::function_metadata_slot(JsValue::String(("AggregateError".to_owned()).into())),
         );
         objects[constructor.0]
             .properties
-            .insert("length", PropertyDescriptor::builtin(JsValue::Number(2.0)));
+            .insert("length", Self::function_metadata_slot(JsValue::Number(2.0)));
         for (name, value) in [("name", "AggregateError"), ("message", "")] {
             objects[prototype.0].properties.insert(
                 name.to_owned(),
@@ -12648,6 +12668,7 @@ impl Realm {
                 configurable: true,
             },
         );
+        prototype
     }
 
     /// `SuppressedError` (ECMA-262 explicit resource management), returning
@@ -13709,6 +13730,22 @@ impl Realm {
 }
 
 impl RealmRecord {
+    pub(crate) const fn function_intrinsic_prototype(&self) -> ObjectId {
+        self.function_prototype
+    }
+
+    pub(crate) const fn promise_intrinsic_prototype(&self) -> ObjectId {
+        self.promise_prototype
+    }
+
+    pub(crate) const fn aggregate_error_intrinsic_prototype(&self) -> ObjectId {
+        self.aggregate_error_prototype
+    }
+
+    pub(crate) const fn collection_intrinsic_prototype(&self, kind: CollectionKind) -> ObjectId {
+        self.collection_prototypes[kind.prototype_index()]
+    }
+
     pub(crate) const fn ordinary_object_prototype(&self) -> ObjectId {
         self.object_prototype
     }
@@ -13810,6 +13847,8 @@ impl RealmRecord {
             self.map_prototype,
             self.element_prototype,
         ]);
+        roots.extend(self.collection_prototypes);
+        roots.push(self.aggregate_error_prototype);
         roots.extend(self.dom_prototypes.values().copied());
         roots.push(self.error_prototype);
         roots.push(self.throw_type_error);

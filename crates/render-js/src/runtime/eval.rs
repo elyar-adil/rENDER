@@ -2144,7 +2144,10 @@ impl JsRuntime {
                         "super() is only valid in derived constructors",
                     ));
                 }
-                let Some(super_constructor) = class.super_constructor else {
+                let Some(super_constructor) = class
+                    .constructor_object
+                    .and_then(|constructor| self.realm.get_prototype(constructor))
+                else {
                     return Err(JsError::type_error(
                         "super() called in a class without a parent constructor",
                     ));
@@ -2164,6 +2167,9 @@ impl JsRuntime {
                         .last()
                         .cloned()
                         .unwrap_or(JsValue::Object(super_constructor));
+                    if !self.is_constructor(super_constructor) {
+                        return Err(JsError::type_error("super is not a constructor"));
+                    }
                     let instance =
                         self.construct_with_target(dom, super_constructor, &values, target)?;
                     let JsValue::Object(instance) = instance else {
@@ -2171,17 +2177,9 @@ impl JsRuntime {
                             "super constructor returned a non-object",
                         ));
                     };
-                    // A built-in parent builds its instance from its own prototype;
-                    // `super()` must re-parent it onto `new.target.prototype`, or a
-                    // subclass of `Error`, `Map`, `Array`, `Event`… would not be an
-                    // instance of itself (ECMA-262 `OrdinaryCreateFromConstructor`).
-                    if let Some(JsValue::Object(new_target)) = self.new_target_stack.last().cloned()
-                        && let Some(JsValue::Object(prototype)) =
-                            self.realm.get_property(new_target, "prototype")
-                        && self.realm.get_prototype(instance) != Some(prototype)
-                    {
-                        self.realm.set_prototype(instance, Some(prototype));
-                    }
+                    // [[Construct]] returns the object to bind, which can be an
+                    // explicit object returned by a user or a Proxy. Never mutate
+                    // its prototype; the parent constructor handles NewTarget.
                     self.bind_this(JsValue::Object(instance))?;
                     self.run_instance_fields(dom, &class, instance)?;
                     Ok(JsValue::Object(instance))
@@ -7688,6 +7686,8 @@ impl JsRuntime {
                 | ObjectHost::PromiseConstructor
                 | ObjectHost::EventConstructor
                 | ObjectHost::DomConstructor
+                | ObjectHost::DomNodeConstructor(_)
+                | ObjectHost::DomExceptionConstructor
                 | ObjectHost::DomParserConstructor
                 | ObjectHost::CssStyleSheetConstructor
                 | ObjectHost::ImageConstructor
@@ -8003,7 +8003,25 @@ impl JsRuntime {
                     ))
                 })
             }
-            Some(ObjectHost::FunctionConstructor) => self.function_constructor(dom, arguments),
+            Some(ObjectHost::FunctionConstructor) => {
+                // CreateDynamicFunction parses the argument strings before the
+                // observable lookup on NewTarget. Its freshly allocated function
+                // must inherit from the actual NewTarget's intrinsic prototype.
+                let value = self.function_constructor(dom, arguments)?;
+                let JsValue::Object(function) = value else {
+                    unreachable!("Function constructor returns an object")
+                };
+                self.with_transient_roots(&[function], |runtime| {
+                    let prototype = runtime.get_constructor_prototype(
+                        dom,
+                        target,
+                        RealmRecord::function_intrinsic_prototype,
+                    )?;
+                    let applied = runtime.realm.set_prototype(function, Some(prototype));
+                    debug_assert!(applied);
+                    Ok(JsValue::Object(function))
+                })
+            }
             // OrdinaryCreateFromConstructor(NewTarget, %Date.prototype%): after the
             // value is converted, the prototype comes from new.target.
             Some(ObjectHost::DateConstructor) => {
@@ -8028,7 +8046,7 @@ impl JsRuntime {
             }
             // Like every `Error` subclass, `AggregateError` needs `new`.
             Some(ObjectHost::AggregateErrorConstructor) => {
-                self.aggregate_error_constructor(dom, constructor, arguments)
+                self.aggregate_error_constructor(dom, constructor, &new_target, arguments)
             }
             // `new.target` supplies the prototype; `SuppressedError` also works without `new`.
             Some(ObjectHost::SuppressedErrorConstructor) => {
@@ -8043,11 +8061,13 @@ impl JsRuntime {
             Some(ObjectHost::IntlConstructor(kind)) => {
                 self.intl_construct(dom, kind, constructor, Some(&new_target), arguments)
             }
-            Some(ObjectHost::PromiseConstructor) => self.construct_promise(dom, arguments),
+            Some(ObjectHost::PromiseConstructor) => self.construct_promise(dom, target, arguments),
             Some(ObjectHost::Canvas(
                 crate::runtime::builtins::canvas::CanvasObject::Constructor(kind),
             )) => self.canvas_construct(dom, kind, arguments),
-            Some(ObjectHost::EventConstructor) => self.event_constructor(dom, arguments),
+            Some(ObjectHost::EventConstructor) => {
+                self.event_constructor(dom, constructor, target, arguments)
+            }
             Some(ObjectHost::DomNodeConstructor(kind)) => {
                 self.construct_dom_node(dom, kind, arguments)
             }
@@ -8170,7 +8190,27 @@ impl JsRuntime {
                         Err(JsError::type_error("class method is not a constructor"))
                     }
                     Some(class) => {
-                        if class.derived {
+                        if class.default_derived {
+                            // ECMA-262 15.7.14 default derived [[Construct]]:
+                            // the original ArgumentsList is forwarded as is,
+                            // without materializing or iterating an Array.
+                            let parent = self
+                                .realm
+                                .get_prototype(constructor)
+                                .filter(|parent| self.is_constructor(*parent))
+                                .ok_or_else(|| JsError::type_error("super is not a constructor"))?;
+                            let value =
+                                self.construct_with_target(dom, parent, arguments, new_target)?;
+                            let JsValue::Object(instance) = value else {
+                                return Err(JsError::type_error(
+                                    "super constructor returned a non-object",
+                                ));
+                            };
+                            self.with_transient_roots(&[instance], |runtime| {
+                                runtime.run_instance_fields(dom, &class, instance)?;
+                                Ok(JsValue::Object(instance))
+                            })
+                        } else if class.derived {
                             // A derived constructor receives `this` from its
                             // `super()` call; call_user returns the final
                             // `this` on normal completion.
@@ -8555,7 +8595,7 @@ impl JsRuntime {
                 // AggregateError (ECMA-262 20.5.7.1) may be called without `new`;
                 // its NewTarget is then the active function.
                 Some(ObjectHost::AggregateErrorConstructor) => {
-                    self.aggregate_error_constructor(dom, callee, arguments)
+                    self.aggregate_error_constructor(dom, callee, &JsValue::Undefined, arguments)
                 }
                 Some(ObjectHost::SuppressedErrorConstructor) => {
                     self.suppressed_error_constructor(dom, &JsValue::Object(callee), arguments)

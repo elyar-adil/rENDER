@@ -13,6 +13,7 @@
     clippy::wrong_self_convention
 )]
 
+use super::object::PropertyName;
 use crate::JsError;
 use crate::JsErrorKind;
 use crate::JsValue;
@@ -27,6 +28,7 @@ use crate::value::JsSymbol;
 use crate::value::NativeFunction;
 use crate::value::ObjectHost;
 use crate::value::PropertyDescriptor;
+use crate::value::RealmRecord;
 use render_dom::Dom;
 
 impl JsRuntime {
@@ -496,6 +498,7 @@ impl JsRuntime {
     pub(in crate::runtime) fn construct_promise(
         &mut self,
         dom: &mut Dom,
+        target: ObjectId,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
         let executor = JsRuntime::require_callable_object(
@@ -505,8 +508,16 @@ impl JsRuntime {
         // Construction can be entered without a native call frame. Resolving
         // functions keep the promise record alive, but not its JS wrapper.
         self.with_transient_roots(&[executor], |runtime| {
+            let prototype = runtime.get_constructor_prototype(
+                dom,
+                target,
+                RealmRecord::promise_intrinsic_prototype,
+            )?;
+            runtime.transient_roots.push(prototype);
             let (index, object) = runtime.create_promise_record()?;
             runtime.transient_roots.push(object);
+            let applied = runtime.realm.set_prototype(object, Some(prototype));
+            debug_assert!(applied);
             let (resolve, reject) = runtime.create_resolving_functions(index)?;
             runtime.transient_roots.push(reject);
             if let Err(error) = runtime.call(
@@ -1163,7 +1174,7 @@ impl JsRuntime {
             Combinator::Any => {
                 let errors = self.combinator_values(store, store::ERRORS);
                 let reason =
-                    self.construct_aggregate_error(dom, &errors, "All promises were rejected")?;
+                    self.construct_aggregate_error(&errors, "All promises were rejected")?;
                 let reject = self.store_function(store, store::REJECT);
                 self.call_with_this(dom, reject, &[reason], JsValue::Undefined)?;
                 Ok(())
@@ -1417,24 +1428,23 @@ impl JsRuntime {
     /// Build the `AggregateError` a combinator rejects with.
     fn construct_aggregate_error(
         &mut self,
-        dom: &mut Dom,
         errors: &[JsValue],
         message: &str,
     ) -> Result<JsValue, JsError> {
-        let constructor = self
+        let prototype = self
             .realm
-            .global("AggregateError")
-            .and_then(|value| match value {
-                JsValue::Object(constructor) => Some(constructor),
-                _ => None,
-            })
-            .ok_or_else(|| JsError::type_error("AggregateError is not installed"))?;
-        let errors = JsValue::Object(self.create_array_from_values(errors)?);
-        self.aggregate_error_constructor(
-            dom,
-            constructor,
-            &[errors, JsValue::String((message.to_owned()).into())],
-        )
+            .record(self.realm.current_realm())
+            .aggregate_error_intrinsic_prototype();
+        let errors = self.create_array_from_values(errors)?;
+        self.with_transient_roots(&[errors, prototype], |runtime| {
+            runtime.ensure_heap_capacity(1)?;
+            let object = runtime
+                .realm
+                .create_error(prototype, Some(message.to_owned()));
+            // Promise.any already has a list of rejection reasons; the spec
+            // creates an Array from that list, without iterating it again.
+            Ok(runtime.finalize_aggregate_error(object, errors))
+        })
     }
 
     /// Drain an iterable into a list. Used by `new AggregateError(errors)`,
@@ -1444,27 +1454,15 @@ impl JsRuntime {
         dom: &mut Dom,
         value: &JsValue,
     ) -> Result<Vec<JsValue>, JsError> {
-        match value {
-            JsValue::String(text) => {
-                return Ok(text
-                    .code_point_strings()
-                    .into_iter()
-                    .map(JsValue::String)
-                    .collect());
-            }
-            JsValue::Object(object)
-                if matches!(self.realm.host(*object), Some(ObjectHost::Array)) =>
-            {
-                return self.array_elements_for(dom, *object);
-            }
-            _ => {}
-        }
+        // Always obtain the observable iterator: even Arrays and primitive
+        // strings may have a different @@iterator or an accessor for it.
         let Some((iterator, next)) = self.get_iterator(dom, value)? else {
             return Err(JsError::type_error(format!(
                 "{} is not iterable",
                 describe_iterable(value)
             )));
         };
+        self.transient_roots.extend([iterator, next]);
         let mut values = Vec::new();
         loop {
             if values.len() >= MAX_COMBINATOR_ELEMENTS {
@@ -1473,7 +1471,10 @@ impl JsRuntime {
                 ));
             }
             match self.iterator_next(dom, iterator, next)? {
-                Some(value) => values.push(value),
+                Some(value) => {
+                    self.pin_value(&value);
+                    values.push(value);
+                }
                 None => return Ok(values),
             }
         }
@@ -1489,29 +1490,67 @@ impl JsRuntime {
         &mut self,
         dom: &mut Dom,
         constructor: ObjectId,
+        new_target: &JsValue,
         arguments: &[JsValue],
     ) -> Result<JsValue, JsError> {
-        let prototype = self
-            .realm
-            .get_property(constructor, "prototype")
-            .and_then(|value| match value {
-                JsValue::Object(prototype) => Some(prototype),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                JsError::type_error("AggregateError constructor prototype is not an object")
-            })?;
-        // `errors` is required to be iterable: `new AggregateError()` is a
-        // TypeError, not an error with no `errors`.
-        let iterable = arguments.first().cloned().unwrap_or(JsValue::Undefined);
-        let errors = self.iterate_combinator_source(dom, &iterable)?;
-        let errors = self.create_array_from_values(&errors)?;
-        let message = arguments
-            .get(1)
-            .filter(|value| !matches!(value, JsValue::Undefined))
-            .map(|value| value.to_js_string().to_lossy());
-        self.ensure_heap_capacity(1)?;
-        let object = self.realm.create_error(prototype, message);
+        let target = match new_target {
+            JsValue::Object(target) => *target,
+            _ => constructor,
+        };
+        let prototype = self.get_constructor_prototype(
+            dom,
+            target,
+            RealmRecord::aggregate_error_intrinsic_prototype,
+        )?;
+        self.aggregate_error_with_prototype(dom, prototype, arguments)
+    }
+
+    /// `AggregateError`'s message and cause are processed before consuming the
+    /// argument iterable. All temporarily allocated identities stay rooted
+    /// during any script-capable getter, iterator, or allocation.
+    fn aggregate_error_with_prototype(
+        &mut self,
+        dom: &mut Dom,
+        prototype: ObjectId,
+        arguments: &[JsValue],
+    ) -> Result<JsValue, JsError> {
+        self.with_transient_roots(&[prototype], |runtime| {
+            let message = match arguments.get(1) {
+                None | Some(JsValue::Undefined) => None,
+                Some(value) => Some(runtime.to_string_value(dom, value)?.to_lossy()),
+            };
+            runtime.ensure_heap_capacity(1)?;
+            let object = runtime.realm.create_error(prototype, message);
+            runtime.transient_roots.push(object);
+            if let Some(&JsValue::Object(options)) = arguments.get(2)
+                && runtime.has_property_value(
+                    dom,
+                    options,
+                    &PropertyName::String("cause".to_owned()),
+                )?
+            {
+                let cause = runtime.get_member(dom, options, "cause")?;
+                runtime.realm.define_property(
+                    object,
+                    "cause",
+                    PropertyDescriptor {
+                        getter: None,
+                        setter: None,
+                        value: cause,
+                        writable: true,
+                        enumerable: false,
+                        configurable: true,
+                    },
+                );
+            }
+            let iterable = arguments.first().cloned().unwrap_or(JsValue::Undefined);
+            let errors = runtime.iterate_combinator_source(dom, &iterable)?;
+            let errors = runtime.create_array_from_values(&errors)?;
+            Ok(runtime.finalize_aggregate_error(object, errors))
+        })
+    }
+    /// Install the actual errors Array and native error stack.
+    fn finalize_aggregate_error(&mut self, object: ObjectId, errors: ObjectId) -> JsValue {
         self.realm.define_property(
             object,
             "errors",
@@ -1528,16 +1567,16 @@ impl JsRuntime {
             let name = self
                 .realm
                 .get_property(object, "name")
-                .unwrap_or_else(|| JsValue::String(("AggregateError".to_owned()).into()))
+                .unwrap_or_else(|| JsValue::String("AggregateError".to_owned().into()))
                 .to_js_string();
             let header = match self.realm.get_property(object, "message") {
                 Some(JsValue::String(text)) if !text.is_empty() => format!("{name}: {text}"),
-                _ => (name).to_key(),
+                _ => name.to_key(),
             };
             format!("{header}{}", self.stack_frame_lines())
         };
         self.store_error_stack(object, stack);
-        Ok(JsValue::Object(object))
+        JsValue::Object(object)
     }
 }
 

@@ -151,18 +151,23 @@
 
   // ----------------------------------------------------------------- events
   var markMouseEvent = global.__render_mark_mouse_event;
+  var constructEventParent = Reflect.construct;
   delete global.__render_mark_mouse_event;
   function defineEvent(name, Parent, defaults) {
     var constructor = function (type, init) {
       if (arguments.length === 0) {
         throw new TypeError("Failed to construct '" + name + "': 1 argument required, but only 0 present.");
       }
-      var event = new Parent(type, init);
+      if (new.target === undefined) {
+        throw new TypeError("Failed to construct '" + name + "': use the 'new' operator.");
+      }
+      // Preserve the actual subclass NewTarget through the event hierarchy.
+      // Parent construction, not the caller's super(), chooses its prototype.
+      var event = constructEventParent(Parent, [type, init], new.target);
       if (name === 'MouseEvent') markMouseEvent(event);
       for (var key in defaults) {
         event[key] = init && init[key] !== undefined ? init[key] : defaults[key];
       }
-      Object.setPrototypeOf(event, constructor.prototype);
       return event;
     };
     defineProperty(constructor, 'name', { value: name, configurable: true });
