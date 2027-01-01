@@ -1137,7 +1137,17 @@ impl JsRuntime {
         event_type: &str,
         bubbles: bool,
     ) -> Result<bool, JsError> {
-        self.dispatch_event_inner(dom, target, event, event_type, bubbles, None)
+        if !matches!(event_type, "load" | "error")
+            || !crate::runtime::nested::is_html_element(dom, target, "script")
+        {
+            return self.dispatch_event_inner(dom, target, event, event_type, bubbles, None);
+        }
+        // Compilation may allocate and collect; the native-created Event must
+        // remain rooted before dispatch has installed its flags and path.
+        self.with_transient_roots(&[event], |runtime| {
+            runtime.sync_script_content_handler(dom, target, event_type)?;
+            runtime.dispatch_event_inner(dom, target, event, event_type, bubbles, None)
+        })
     }
 
     /// HTML "the end": Window is the sole invocation target of a page load,

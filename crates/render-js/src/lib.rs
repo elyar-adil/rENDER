@@ -37,8 +37,9 @@ pub use runtime::{
     ConsoleLevel, ConsoleMessage, DocumentLoader, DocumentReadyState, DynamicModuleUnit,
     ElementMetrics, ElementRect, ElementScrollOffsets, FetchCredentials, FetchOutcome,
     FormSubmissionRequest, GeometryHost, GeometrySnapshot, HistoryRequest, JsMicrotask, JsRuntime,
-    ModuleLoader, NavigationRequest, PendingFetch, PendingModuleLoad, ScrollRequest, TimerEntry,
-    TimerHandler, TimerKind, TimerRequest, ViewportGeometryProjection,
+    ModuleLoader, NavigationRequest, NestedScriptAudit, NestedScriptAuditRecord, PendingFetch,
+    PendingModuleLoad, ScrollRequest, TimerEntry, TimerHandler, TimerKind, TimerRequest,
+    ViewportGeometryProjection,
 };
 pub use value::{JsObject, JsSymbol, JsValue, ObjectId, PropertyDescriptor, Realm, RealmId};
 

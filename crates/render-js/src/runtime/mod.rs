@@ -90,7 +90,7 @@ mod tagged_template_tests;
 pub use module::{DynamicModuleUnit, ModuleLoader, PendingModuleLoad};
 mod named_access;
 mod nested;
-pub use nested::DocumentLoader;
+pub use nested::{DocumentLoader, NestedScriptAudit, NestedScriptAuditRecord};
 #[cfg(test)]
 mod form_tests;
 #[cfg(test)]
@@ -354,6 +354,7 @@ pub struct JsRuntime {
     event_flags: BTreeMap<ObjectId, types::EventFlags>,
     click_in_progress: BTreeSet<NodeId>,
     event_handlers: BTreeMap<NodeId, BTreeMap<String, ObjectId>>,
+    script_handler_contents: BTreeMap<NodeId, BTreeMap<String, body_load::ScriptHandlerContent>>,
     /// The document base URL that reflected URL attributes resolve against,
     /// keyed by document and DOM revision (see `reflect.rs`). A parser can
     /// create multiple independent documents at the same arena revision.
@@ -434,6 +435,18 @@ pub struct JsRuntime {
     /// Supplies the text of documents and scripts that nested browsing contexts
     /// load by URL.
     document_loader: Option<Box<dyn DocumentLoader>>,
+    /// Network-backed frame navigation and classic script loading. Never blocks the runtime.
+    pending_nested_fetches: BTreeMap<u64, nested::NestedFetch>,
+    nested_scripts: BTreeMap<NodeId, nested::FrameScriptQueue>,
+    /// Explicit diagnostic mode; ordinary pages never emit child-script URLs.
+    nested_script_audit: Option<nested::NestedScriptAudit>,
+    frame_sources: BTreeMap<NodeId, nested::FrameSource>,
+    next_frame_generation: u64,
+    frames_loading: BTreeSet<NodeId>,
+    frames_ready_for_window_load: BTreeMap<NodeId, (u64, RealmId)>,
+    pending_page_load: bool,
+    nested_network_allowed: bool,
+    nested_meta_csp: Option<(DomRevision, bool)>,
     /// Dedicated workers by id. A worker is an isolated realm in this runtime
     /// (see [`worker`] for the execution model).
     workers: BTreeMap<u64, worker::WorkerRecord>,
@@ -671,6 +684,7 @@ impl JsRuntime {
             event_flags: BTreeMap::new(),
             click_in_progress: BTreeSet::new(),
             event_handlers: BTreeMap::new(),
+            script_handler_contents: BTreeMap::new(),
             reflection_base_cache: None,
             global_bindings: vec![types::GlobalBindingMap::default()],
             this_binding_key: Rc::from("this"),
@@ -717,6 +731,16 @@ impl JsRuntime {
             internal_tasks: BTreeMap::new(),
             nested_scan_revision: None,
             document_loader: None,
+            pending_nested_fetches: BTreeMap::new(),
+            nested_scripts: BTreeMap::new(),
+            nested_script_audit: None,
+            frame_sources: BTreeMap::new(),
+            next_frame_generation: 1,
+            frames_loading: BTreeSet::new(),
+            frames_ready_for_window_load: BTreeMap::new(),
+            pending_page_load: false,
+            nested_network_allowed: false,
+            nested_meta_csp: None,
             workers: BTreeMap::new(),
             next_worker_id: 1,
             pending_worker_scripts: BTreeMap::new(),
@@ -1386,6 +1410,10 @@ impl JsRuntime {
     /// microtask checkpoint); a failure rejects the promise with a
     /// `TypeError` or fires the `readystatechange`/`error` callbacks.
     pub fn settle_fetch(&mut self, dom: &mut Dom, id: u64, outcome: Result<FetchOutcome, String>) {
+        if let Some(resource) = self.pending_nested_fetches.remove(&id) {
+            self.settle_nested_fetch(dom, id, resource, outcome);
+            return;
+        }
         // A worker script is fetched through the same transfer queue as
         // `fetch()`, but its response starts a realm rather than settling a
         // promise or XHR object.
@@ -1756,6 +1784,18 @@ impl JsRuntime {
         extra_properties: &[(&str, JsValue)],
     ) -> Result<bool, JsError> {
         self.ensure_prelude(dom);
+        if event_type == "load" && self.realm_of_document(target) == Some(RealmId::default()) {
+            // The actual browser embedding dispatches a native Document load
+            // through this entry point, not through test-only helpers. Delay
+            // it for current child frames using the same runtime path.
+            self.steps_remaining = self.limits.max_execution_steps;
+            self.calls_active = 0;
+            self.dom_nodes_created = 0;
+            self.environment.clear();
+            self.dispatch_page_load(dom)?;
+            self.queue_mutation_deliveries(dom);
+            return Ok(true);
+        }
         if (matches!(event_type, "load" | "DOMContentLoaded")
             || event_type == "readystatechange" && self.ready_state != DocumentReadyState::Loading)
             && let Some(realm) = self.realm_of_document(target)

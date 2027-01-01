@@ -45,7 +45,7 @@ use render_core::import_map::ImportMap;
 use render_core::interaction::{FormEnctype, FormMethod, plan_form_submission};
 use render_core::js::{
     DocumentReadyState, DynamicModuleUnit, ElementRect, FetchCredentials, FormSubmissionRequest,
-    HistoryRequest, PendingFetch,
+    HistoryRequest, NestedScriptAudit, PendingFetch,
 };
 use render_core::layout::{LayoutOptions, PhysicalSize};
 use render_core::module_graph::{ModuleGraph, module_key};
@@ -209,6 +209,8 @@ pub struct HeadlessReport {
     /// Strict audit-only evidence. An ordinary headless health object retains
     /// exactly its existing fields.
     pub reftest_evidence: Option<ReftestEvidence>,
+    /// Native child execution trace, only for explicit harness audits.
+    pub nested_script_audit: Option<NestedScriptAudit>,
 }
 
 #[derive(Clone, Debug)]
@@ -319,9 +321,34 @@ impl HeadlessReport {
                 evidence.blocked_file_fonts
             );
         }
+        if let Some(audit) = &self.nested_script_audit {
+            append_nested_script_audit_json(&mut json, audit);
+        }
         json.push('}');
         json
     }
+}
+
+fn append_nested_script_audit_json(json: &mut String, audit: &NestedScriptAudit) {
+    use std::fmt::Write as _;
+    let _ = write!(
+        json,
+        ",\"nested_script_audit\":{{\"truncated\":{},\"records\":[",
+        audit.truncated
+    );
+    for (index, record) in audit.records.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        let _ = write!(
+            json,
+            "{{\"document\":{},\"script\":{},\"status\":{}}}",
+            json_string(record.document.as_str()),
+            json_string(record.script.as_str()),
+            json_string(record.status)
+        );
+    }
+    json.push_str("]}");
 }
 
 /// Runs one page to settlement and returns its offscreen raster.
@@ -526,7 +553,7 @@ impl HeadlessSession {
         let transport = build_transport(options.proxy.as_deref())?;
         let mut cookies = CookieJar::default();
         let mut network = None;
-        let (document, final_url, early) = load_document(
+        let (document, final_url, early, nested_allowed) = load_document(
             &transport,
             &mut network,
             &mut cookies,
@@ -557,6 +584,10 @@ impl HeadlessSession {
             ..PageOptions::default()
         };
         let mut page = Page::from_document_unrendered(document, page_options, &final_url);
+        page.runtime_mut()
+            .set_nested_network_allowed(nested_allowed);
+        page.runtime_mut()
+            .set_nested_script_audit(options.wpt_harness_report.is_some());
         // Scripts must see the same geometry the renderer uses. Without this
         // the runtime defaults to 1024x768/DPR 1, so responsive pages sniff a
         // tablet viewport and choose the wrong markup and image variants.
@@ -825,6 +856,7 @@ impl HeadlessSession {
             client_geometry: self.options.client_geometry,
             dom_html,
             reftest_evidence,
+            nested_script_audit: self.page.runtime_mut().take_nested_script_audit(),
         })
     }
 
@@ -1106,7 +1138,7 @@ impl HeadlessSession {
             return Ok(());
         }
         self.early = EarlyResources::default();
-        let (document, final_url, early) =
+        let (document, final_url, early, nested_allowed) =
             load_document(&self.transport, &mut self.network, &mut self.cookies, load)?;
         self.early = early;
         self.navigations = self.navigations.saturating_add(1);
@@ -1122,7 +1154,7 @@ impl HeadlessSession {
         }
         .map_err(|error| error.to_string())?;
         self.traversals.clear();
-        self.reset_document(document, final_url);
+        self.reset_document(document, final_url, nested_allowed);
         self.sync_history_position();
         self.page
             .runtime_mut()
@@ -1134,10 +1166,16 @@ impl HeadlessSession {
     /// Replace the displayed document while keeping the transport, cookie jar,
     /// font backend and the overall audit deadline. Every per-document cache
     /// and lifecycle flag starts over; counters aggregate over the audit.
-    fn reset_document(&mut self, document: Document, final_url: Url) {
+    fn reset_document(&mut self, document: Document, final_url: Url, nested_allowed: bool) {
         self.fetch_queue = PageFetchQueue::default();
         let page_options = self.page_options;
         self.page = Page::from_document_unrendered(document, page_options, &final_url);
+        self.page
+            .runtime_mut()
+            .set_nested_network_allowed(nested_allowed);
+        self.page
+            .runtime_mut()
+            .set_nested_script_audit(self.options.wpt_harness_report.is_some());
         self.page.runtime_mut().install_viewport(
             self.options.viewport_width as f32,
             self.options.viewport_height as f32,
@@ -1624,6 +1662,11 @@ impl HeadlessSession {
             self.page.runtime().is_pending_video_fetch(request.id),
             |outgoing| self.cookies.decorate_request(outgoing),
         )?;
+        let transfer = if self.page.runtime().is_pending_nested_fetch(request.id) {
+            transfer.restrict_nested()?
+        } else {
+            transfer
+        };
         let sender = self.fetch_queue.sender.clone();
         let transport = self.transport.clone();
         let cancel = self.fetch_queue.cancel.clone();
@@ -1926,6 +1969,7 @@ impl HeadlessSession {
                 || self.scripts_pending
                 || self.images_pending
                 || self.fonts_pending
+                || self.page.prepare_connected_frames()
                 || self.page.has_pending_immediate_work()
                 || !self.page.pending_module_load_queue_empty()
             {
@@ -2745,7 +2789,7 @@ fn load_document(
     network: &mut Option<NetworkWorker>,
     cookies: &mut CookieJar,
     load: &DocumentLoad,
-) -> Result<(Document, Url, EarlyResources), String> {
+) -> Result<(Document, Url, EarlyResources, bool), String> {
     let url = &load.url;
     match url.scheme() {
         "http" | "https" => {
@@ -2787,6 +2831,7 @@ fn load_document(
                 .fetch(&request, &CancelToken::default())
                 .map_err(|error| format!("navigation to {url} failed: {error}"))?;
             let _ = cookies.absorb_response(&response);
+            let nested_allowed = cors::allows_nested_network(&response);
             if response.body.len() > MAX_PAGE_BYTES {
                 return Err(format!(
                     "navigation body is {} bytes; limit is {MAX_PAGE_BYTES}",
@@ -2818,7 +2863,7 @@ fn load_document(
                 // and the fallback document would fetch them a second time.
                 stream.finalize_response(&response);
                 if let (Some(document), early) = stream.finish() {
-                    return Ok((document, response.final_url, early));
+                    return Ok((document, response.final_url, early, nested_allowed));
                 }
             }
             let decoded = decode_html_bytes(
@@ -2844,6 +2889,7 @@ fn load_document(
                 Document::parse(&html),
                 response.final_url,
                 EarlyResources::default(),
+                nested_allowed,
             ))
         }
         "file" => {
@@ -2864,6 +2910,7 @@ fn load_document(
                 Document::parse(&decoded.text),
                 url.clone(),
                 EarlyResources::default(),
+                false,
             ))
         }
         scheme => Err(format!(

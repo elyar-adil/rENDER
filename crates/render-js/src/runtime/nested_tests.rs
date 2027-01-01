@@ -482,3 +482,367 @@ fn a_srcdoc_body_onload_runs_in_its_own_window_and_parser_order() {
         "head,body,after"
     );
 }
+
+fn network_page(html: &str, allowed: bool) -> (Dom, JsRuntime) {
+    let dom = parse_document(html).dom;
+    let mut runtime = JsRuntime::with_limits_and_url(
+        &dom,
+        RuntimeLimits::default(),
+        &Url::parse(PAGE_URL).unwrap(),
+    );
+    runtime.set_nested_network_allowed(allowed);
+    (dom, runtime)
+}
+
+fn resource(content_type: &str, body: &str) -> crate::FetchOutcome {
+    crate::FetchOutcome {
+        status: 200,
+        status_text: "OK".into(),
+        headers: vec![("Content-Type".into(), content_type.into())],
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+#[test]
+fn network_frame_and_external_scripts_are_asynchronous_ordered_and_delay_load() {
+    let (mut dom, mut runtime) = network_page("<iframe src='child/frame.html'></iframe>", true);
+    run(
+        &mut dom,
+        &mut runtime,
+        "var order=[]; var f=document.querySelector('iframe'); f.addEventListener('load',()=>order.push('frame')); addEventListener('load',()=>order.push('parent'));",
+    );
+    let document = dom.document();
+    runtime
+        .dispatch_dom_event(&mut dom, document, "load", false, false, false, &[])
+        .unwrap();
+    settle(&mut dom, &mut runtime);
+    assert_eq!(run(&mut dom, &mut runtime, "order.join()"), "");
+    let requests = runtime.take_pending_fetch_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url, "http://example.test/child/frame.html");
+    assert!(runtime.is_pending_nested_fetch(requests[0].id));
+    let html = "<script>parent.order.push('inline-start');</script><script src='a.js'></script><script>parent.order.push('inline-mid');</script><script src='b.js'></script><script>addEventListener('load',()=>parent.order.push('child'));</script>";
+    runtime.settle_fetch(
+        &mut dom,
+        requests[0].id,
+        Ok(resource("text/html; charset=UTF-8", html)),
+    );
+    settle(&mut dom, &mut runtime);
+    let scripts = runtime.take_pending_fetch_requests();
+    assert_eq!(
+        scripts
+            .iter()
+            .map(|request| request.url.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "http://example.test/child/a.js",
+            "http://example.test/child/b.js"
+        ]
+    );
+    assert_eq!(run(&mut dom, &mut runtime, "order.join()"), "inline-start");
+    runtime.settle_fetch(
+        &mut dom,
+        scripts[1].id,
+        Ok(resource("text/javascript", "parent.order.push('b')")),
+    );
+    settle(&mut dom, &mut runtime);
+    assert_eq!(run(&mut dom, &mut runtime, "order.join()"), "inline-start");
+    runtime.settle_fetch(
+        &mut dom,
+        scripts[0].id,
+        Ok(resource("application/javascript", "parent.order.push('a')")),
+    );
+    settle(&mut dom, &mut runtime);
+    assert_eq!(
+        run(&mut dom, &mut runtime, "order.join()"),
+        "inline-start,a,inline-mid,b,child,frame,parent"
+    );
+    assert_eq!(runtime.take_pending_fetch_requests(), []);
+    assert_eq!(
+        run(&mut dom, &mut runtime, "f.contentWindow.location.href"),
+        "http://example.test/child/frame.html"
+    );
+}
+
+#[test]
+fn stale_frame_completions_do_not_cross_navigation_generations() {
+    let (mut dom, mut runtime) = network_page("<iframe src='a.html'></iframe>", true);
+    run(
+        &mut dom,
+        &mut runtime,
+        "var f=document.querySelector('iframe'); var loads=0; f.addEventListener('load',()=>loads++);",
+    );
+    settle(&mut dom, &mut runtime);
+    let old = runtime.take_pending_fetch_requests().pop().unwrap();
+    run(&mut dom, &mut runtime, "f.setAttribute('src','b.html')");
+    settle(&mut dom, &mut runtime);
+    let middle = runtime.take_pending_fetch_requests().pop().unwrap();
+    run(&mut dom, &mut runtime, "f.setAttribute('src','a.html')");
+    settle(&mut dom, &mut runtime);
+    let new = runtime.take_pending_fetch_requests().pop().unwrap();
+    assert_ne!(old.id, new.id);
+    runtime.settle_fetch(
+        &mut dom,
+        old.id,
+        Ok(resource("text/html", "<script>parent.stale=1;</script>")),
+    );
+    runtime.settle_fetch(
+        &mut dom,
+        middle.id,
+        Ok(resource("text/html", "<script>parent.stale=2;</script>")),
+    );
+    settle(&mut dom, &mut runtime);
+    assert_eq!(
+        run(&mut dom, &mut runtime, "[typeof stale,loads].join()"),
+        "undefined,0"
+    );
+    runtime.settle_fetch(
+        &mut dom,
+        new.id,
+        Ok(resource("text/html", "<script>parent.fresh=3;</script>")),
+    );
+    settle(&mut dom, &mut runtime);
+    assert_eq!(
+        run(&mut dom, &mut runtime, "[typeof stale,fresh,loads].join()"),
+        "undefined,3,1"
+    );
+}
+
+#[test]
+fn restricted_frame_network_and_foreign_documents_fail_closed() {
+    for (html, allowed) in [
+        ("<iframe src='https://other.test/secret'></iframe>", true),
+        ("<iframe sandbox src='denied.html'></iframe>", true),
+        ("<iframe src='denied.html'></iframe>", false),
+        (
+            "<meta http-equiv='Content-Security-Policy' content=\"frame-src 'none'\"><iframe src='denied.html'></iframe>",
+            true,
+        ),
+    ] {
+        let (mut dom, mut runtime) = network_page(html, allowed);
+        runtime.dispatch_page_load(&mut dom).unwrap();
+        settle(&mut dom, &mut runtime);
+        assert!(runtime.take_pending_fetch_requests().is_empty(), "{html}");
+        assert_eq!(
+            run(
+                &mut dom,
+                &mut runtime,
+                "document.querySelector('iframe').contentDocument===null"
+            ),
+            "true",
+            "{html}"
+        );
+    }
+    for (name, value) in [
+        ("X-Frame-Options", "DENY"),
+        ("Content-Security-Policy", "frame-ancestors 'none'"),
+    ] {
+        let (mut dom, mut runtime) = network_page("<iframe src='child.html'></iframe>", true);
+        runtime.dispatch_page_load(&mut dom).unwrap();
+        settle(&mut dom, &mut runtime);
+        let req = runtime.take_pending_fetch_requests().pop().unwrap();
+        let mut response = resource("text/html", "<script>parent.secret=true;</script>");
+        response.headers.push((name.into(), value.into()));
+        runtime.settle_fetch(&mut dom, req.id, Ok(response));
+        settle(&mut dom, &mut runtime);
+        assert_eq!(
+            run(
+                &mut dom,
+                &mut runtime,
+                "[typeof secret,document.querySelector('iframe').contentDocument===null].join()"
+            ),
+            "undefined,true"
+        );
+    }
+}
+
+#[test]
+fn a_document_without_scripts_still_loads_its_connected_network_frame() {
+    let (mut dom, mut runtime) = network_page("<iframe src='child.html'></iframe>", true);
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    settle(&mut dom, &mut runtime);
+    let requests = runtime.take_pending_fetch_requests();
+    assert_eq!(requests.len(), 1);
+    runtime.settle_fetch(
+        &mut dom,
+        requests[0].id,
+        Ok(resource("text/html", "<p id=child>loaded</p>")),
+    );
+    settle(&mut dom, &mut runtime);
+    assert_eq!(
+        run(
+            &mut dom,
+            &mut runtime,
+            "document.querySelector('iframe').contentDocument.getElementById('child').textContent"
+        ),
+        "loaded"
+    );
+}
+
+#[test]
+fn network_frame_script_execution_errors_and_resource_errors_dispatch_separately() {
+    let (mut dom, mut runtime) = network_page("<iframe src='child.html'></iframe>", true);
+    assert!(runtime.take_nested_script_audit().is_none());
+    runtime.set_nested_script_audit(true);
+    run(
+        &mut dom,
+        &mut runtime,
+        "var log=[]; document.querySelector('iframe').addEventListener('load',()=>log.push('frame')); addEventListener('load',()=>log.push('parent'));",
+    );
+    runtime.dispatch_page_load(&mut dom).unwrap();
+    settle(&mut dom, &mut runtime);
+    let frame = runtime.take_pending_fetch_requests().pop().unwrap();
+    let html = r#"<script>addEventListener('error',e=>parent.log.push('window:'+e.error.name));parent.log.push('inline');</script><script src='ok.js' onload="parent.log.push('ok-load')" onerror="parent.log.push('ok-error')"></script><script src='syntax.js' onload="parent.log.push('syntax-load')" onerror="parent.log.push('syntax-error')"></script><script src='runtime.js' onload="parent.log.push('runtime-load')" onerror="parent.log.push('runtime-error')"></script><script src='missing.js' onload="parent.log.push('missing-load')" onerror="parent.log.push('missing-error')"></script><script>addEventListener('load',()=>parent.log.push('child'));</script>"#;
+    runtime.settle_fetch(&mut dom, frame.id, Ok(resource("text/html", html)));
+    settle(&mut dom, &mut runtime);
+    let reqs = runtime.take_pending_fetch_requests();
+    assert_eq!(reqs.len(), 4);
+    for (req, result) in reqs.iter().zip([
+        Ok(resource("text/javascript", "parent.log.push('ok');")),
+        Ok(resource("text/javascript", "let = ;")),
+        Ok(resource("text/javascript", "throw new TypeError('oops');")),
+        Err("network failed".into()),
+    ]) {
+        runtime.settle_fetch(&mut dom, req.id, result);
+    }
+    settle(&mut dom, &mut runtime);
+    // Independent Chrome159 oracle: a successful script transfer still fires
+    // its load event when compilation/evaluation reports a window error.
+    assert_eq!(
+        run(&mut dom, &mut runtime, "log.join()"),
+        "inline,ok,ok-load,window:SyntaxError,syntax-load,window:TypeError,runtime-load,missing-error,child,frame,parent"
+    );
+    let audit = runtime
+        .take_nested_script_audit()
+        .expect("explicit host audit");
+    assert!(!audit.truncated);
+    assert_eq!(audit.records.len(), 4);
+    let base = Url::parse(PAGE_URL).unwrap();
+    assert!(
+        audit
+            .records
+            .iter()
+            .all(|record| record.document == base.join("child.html").unwrap())
+    );
+    assert_eq!(
+        audit
+            .records
+            .iter()
+            .map(|record| (
+                record.script.path_segments().unwrap().next_back().unwrap(),
+                record.status
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("ok.js", "completed"),
+            ("syntax.js", "execution-error"),
+            ("runtime.js", "execution-error"),
+            ("missing.js", "fetch-failed")
+        ]
+    );
+    assert!(runtime.take_nested_script_audit().is_none());
+}
+
+#[test]
+fn unknown_frame_mime_uses_positive_html_sniffing_without_promoting_inert_types() {
+    for (mime, headers, text, allowed) in [
+        (
+            None,
+            vec![],
+            "<!dOcTyPe hTmL><script>parent.mark=1;</script>",
+            true,
+        ),
+        (
+            Some("application/unknown"),
+            vec![],
+            "<HTML><script>parent.mark=1;</script>",
+            true,
+        ),
+        (
+            None,
+            vec![],
+            " \t\n<DIV><script>parent.mark=1;</script>",
+            true,
+        ),
+        (
+            None,
+            vec![("X-Content-Type-Options", "nosniff")],
+            "<!doctype html><script>parent.mark=1;</script>",
+            false,
+        ),
+        (
+            Some("text/plain"),
+            vec![],
+            "<!doctype html><script>parent.mark=1;</script>",
+            false,
+        ),
+        (
+            Some("text/html"),
+            vec![("Content-Disposition", "attachment")],
+            "<!doctype html><script>parent.mark=1;</script>",
+            false,
+        ),
+        (
+            None,
+            vec![],
+            "<SCRIPTURE><script>parent.mark=1;</script>",
+            false,
+        ),
+    ] {
+        let (mut dom, mut runtime) = network_page("<iframe src='child.html'></iframe>", true);
+        runtime.dispatch_page_load(&mut dom).unwrap();
+        settle(&mut dom, &mut runtime);
+        let req = runtime.take_pending_fetch_requests().pop().unwrap();
+        let mut response = resource("text/html", text);
+        response.headers.clear();
+        if let Some(mime) = mime {
+            response.headers.push(("Content-Type".into(), mime.into()));
+        }
+        response.headers.extend(
+            headers
+                .into_iter()
+                .map(|(name, value)| (name.into(), value.into())),
+        );
+        runtime.settle_fetch(&mut dom, req.id, Ok(response));
+        settle(&mut dom, &mut runtime);
+        assert_eq!(
+            run(&mut dom, &mut runtime, "typeof mark"),
+            if allowed { "number" } else { "undefined" }
+        );
+    }
+}
+
+#[test]
+fn script_content_handler_idl_replacement_does_not_reactivate_unchanged_markup() {
+    let html = r#"<script id=s onload="log.push('content')"></script>"#;
+    let (mut dom, mut runtime) = network_page(html, true);
+    run(
+        &mut dom,
+        &mut runtime,
+        "var log=[];var s=document.getElementById('s');s.onload=()=>log.push('idl');",
+    );
+    let mut nodes = vec![dom.document()];
+    let script = loop {
+        let node = nodes.pop().expect("script element");
+        if dom.attribute(node, "id").ok().flatten() == Some("s") {
+            break node;
+        }
+        nodes.extend(dom.children(node).unwrap_or_default());
+    };
+    runtime
+        .dispatch_dom_event(&mut dom, script, "load", false, false, false, &[])
+        .unwrap();
+    run(&mut dom, &mut runtime, "s.onload=null;");
+    runtime
+        .dispatch_dom_event(&mut dom, script, "load", false, false, false, &[])
+        .unwrap();
+    run(
+        &mut dom,
+        &mut runtime,
+        r#"s.setAttribute('onload',"log.push('new-content')");"#,
+    );
+    runtime
+        .dispatch_dom_event(&mut dom, script, "load", false, false, false, &[])
+        .unwrap();
+    assert_eq!(run(&mut dom, &mut runtime, "log.join()"), "idl,new-content");
+}

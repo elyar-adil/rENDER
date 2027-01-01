@@ -1607,6 +1607,7 @@ impl PageState {
             || self.pending_fonts.is_some()
             || self.images_block_document_load()
             || self.navigation.pending.is_some()
+            || self.page.prepare_connected_frames()
         {
             return None;
         }

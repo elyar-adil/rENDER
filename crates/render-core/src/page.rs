@@ -1533,6 +1533,17 @@ impl Page {
         self.runtime.take_pending_fetch_requests()
     }
 
+    /// Discover connected frames before deciding whether the parent load
+    /// event is ready, and admit any new internal frame timers to the page.
+    #[must_use]
+    pub fn prepare_connected_frames(&mut self) -> bool {
+        let waiting = self
+            .runtime
+            .prepare_connected_frames(self.document.dom_mut());
+        self.schedule_runtime_timers();
+        waiting
+    }
+
     /// Whether the runtime still holds undrained `fetch()`/XHR requests.
     #[must_use]
     pub fn pending_fetch_queue_empty(&self) -> bool {
